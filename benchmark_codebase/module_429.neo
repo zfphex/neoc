@@ -1,0 +1,600 @@
+use std.module_429.*
+
+struct Data_429_0:
+    id: i64
+    val_0: u32
+    tag: str
+
+enum State_429_0:
+    Idle
+    Active(Data_429_0)
+    Done
+
+struct Data_429_1:
+    id: i64
+    val_1: u32
+    tag: str
+
+enum State_429_1:
+    Idle
+    Active(Data_429_1)
+    Done
+
+struct Data_429_2:
+    id: i64
+    val_2: u32
+    tag: str
+
+enum State_429_2:
+    Idle
+    Active(Data_429_2)
+    Done
+
+struct Data_429_3:
+    id: i64
+    val_3: u32
+    tag: str
+
+enum State_429_3:
+    Idle
+    Active(Data_429_3)
+    Done
+
+struct Data_429_4:
+    id: i64
+    val_4: u32
+    tag: str
+
+enum State_429_4:
+    Idle
+    Active(Data_429_4)
+    Done
+
+struct Data_429_5:
+    id: i64
+    val_5: u32
+    tag: str
+
+enum State_429_5:
+    Idle
+    Active(Data_429_5)
+    Done
+
+struct Data_429_6:
+    id: i64
+    val_6: u32
+    tag: str
+
+enum State_429_6:
+    Idle
+    Active(Data_429_6)
+    Done
+
+struct Data_429_7:
+    id: i64
+    val_7: u32
+    tag: str
+
+enum State_429_7:
+    Idle
+    Active(Data_429_7)
+    Done
+
+struct Data_429_8:
+    id: i64
+    val_8: u32
+    tag: str
+
+enum State_429_8:
+    Idle
+    Active(Data_429_8)
+    Done
+
+struct Data_429_9:
+    id: i64
+    val_9: u32
+    tag: str
+
+enum State_429_9:
+    Idle
+    Active(Data_429_9)
+    Done
+
+struct Data_429_10:
+    id: i64
+    val_10: u32
+    tag: str
+
+enum State_429_10:
+    Idle
+    Active(Data_429_10)
+    Done
+
+struct Data_429_11:
+    id: i64
+    val_11: u32
+    tag: str
+
+enum State_429_11:
+    Idle
+    Active(Data_429_11)
+    Done
+
+struct Data_429_12:
+    id: i64
+    val_12: u32
+    tag: str
+
+enum State_429_12:
+    Idle
+    Active(Data_429_12)
+    Done
+
+struct Data_429_13:
+    id: i64
+    val_13: u32
+    tag: str
+
+enum State_429_13:
+    Idle
+    Active(Data_429_13)
+    Done
+
+struct Data_429_14:
+    id: i64
+    val_14: u32
+    tag: str
+
+enum State_429_14:
+    Idle
+    Active(Data_429_14)
+    Done
+
+fn compute_429_0(d: Data_429_0, st: State_429_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_0.Idle:
+            return acc
+        State_429_0.Active(data):
+            return acc + data.id
+        State_429_0.Done:
+            return acc * 2
+
+fn compute_429_1(d: Data_429_1, st: State_429_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_1.Idle:
+            return acc
+        State_429_1.Active(data):
+            return acc + data.id
+        State_429_1.Done:
+            return acc * 2
+
+fn compute_429_2(d: Data_429_2, st: State_429_2) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_2.Idle:
+            return acc
+        State_429_2.Active(data):
+            return acc + data.id
+        State_429_2.Done:
+            return acc * 2
+
+fn compute_429_3(d: Data_429_3, st: State_429_3) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_3.Idle:
+            return acc
+        State_429_3.Active(data):
+            return acc + data.id
+        State_429_3.Done:
+            return acc * 2
+
+fn compute_429_4(d: Data_429_4, st: State_429_4) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_4.Idle:
+            return acc
+        State_429_4.Active(data):
+            return acc + data.id
+        State_429_4.Done:
+            return acc * 2
+
+fn compute_429_5(d: Data_429_5, st: State_429_5) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_5.Idle:
+            return acc
+        State_429_5.Active(data):
+            return acc + data.id
+        State_429_5.Done:
+            return acc * 2
+
+fn compute_429_6(d: Data_429_6, st: State_429_6) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_6.Idle:
+            return acc
+        State_429_6.Active(data):
+            return acc + data.id
+        State_429_6.Done:
+            return acc * 2
+
+fn compute_429_7(d: Data_429_7, st: State_429_7) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_7.Idle:
+            return acc
+        State_429_7.Active(data):
+            return acc + data.id
+        State_429_7.Done:
+            return acc * 2
+
+fn compute_429_8(d: Data_429_8, st: State_429_8) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_8.Idle:
+            return acc
+        State_429_8.Active(data):
+            return acc + data.id
+        State_429_8.Done:
+            return acc * 2
+
+fn compute_429_9(d: Data_429_9, st: State_429_9) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_9.Idle:
+            return acc
+        State_429_9.Active(data):
+            return acc + data.id
+        State_429_9.Done:
+            return acc * 2
+
+fn compute_429_10(d: Data_429_10, st: State_429_10) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_10.Idle:
+            return acc
+        State_429_10.Active(data):
+            return acc + data.id
+        State_429_10.Done:
+            return acc * 2
+
+fn compute_429_11(d: Data_429_11, st: State_429_11) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_11.Idle:
+            return acc
+        State_429_11.Active(data):
+            return acc + data.id
+        State_429_11.Done:
+            return acc * 2
+
+fn compute_429_12(d: Data_429_12, st: State_429_12) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_12.Idle:
+            return acc
+        State_429_12.Active(data):
+            return acc + data.id
+        State_429_12.Done:
+            return acc * 2
+
+fn compute_429_13(d: Data_429_13, st: State_429_13) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_13.Idle:
+            return acc
+        State_429_13.Active(data):
+            return acc + data.id
+        State_429_13.Done:
+            return acc * 2
+
+fn compute_429_14(d: Data_429_14, st: State_429_14) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_14.Idle:
+            return acc
+        State_429_14.Active(data):
+            return acc + data.id
+        State_429_14.Done:
+            return acc * 2
+
+fn compute_429_15(d: Data_429_0, st: State_429_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_0.Idle:
+            return acc
+        State_429_0.Active(data):
+            return acc + data.id
+        State_429_0.Done:
+            return acc * 2
+
+fn compute_429_16(d: Data_429_1, st: State_429_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_1.Idle:
+            return acc
+        State_429_1.Active(data):
+            return acc + data.id
+        State_429_1.Done:
+            return acc * 2
+
+fn compute_429_17(d: Data_429_2, st: State_429_2) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_2.Idle:
+            return acc
+        State_429_2.Active(data):
+            return acc + data.id
+        State_429_2.Done:
+            return acc * 2
+
+fn compute_429_18(d: Data_429_3, st: State_429_3) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_3.Idle:
+            return acc
+        State_429_3.Active(data):
+            return acc + data.id
+        State_429_3.Done:
+            return acc * 2
+
+fn compute_429_19(d: Data_429_4, st: State_429_4) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_4.Idle:
+            return acc
+        State_429_4.Active(data):
+            return acc + data.id
+        State_429_4.Done:
+            return acc * 2
+
+fn compute_429_20(d: Data_429_5, st: State_429_5) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_5.Idle:
+            return acc
+        State_429_5.Active(data):
+            return acc + data.id
+        State_429_5.Done:
+            return acc * 2
+
+fn compute_429_21(d: Data_429_6, st: State_429_6) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_6.Idle:
+            return acc
+        State_429_6.Active(data):
+            return acc + data.id
+        State_429_6.Done:
+            return acc * 2
+
+fn compute_429_22(d: Data_429_7, st: State_429_7) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_7.Idle:
+            return acc
+        State_429_7.Active(data):
+            return acc + data.id
+        State_429_7.Done:
+            return acc * 2
+
+fn compute_429_23(d: Data_429_8, st: State_429_8) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_8.Idle:
+            return acc
+        State_429_8.Active(data):
+            return acc + data.id
+        State_429_8.Done:
+            return acc * 2
+
+fn compute_429_24(d: Data_429_9, st: State_429_9) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_9.Idle:
+            return acc
+        State_429_9.Active(data):
+            return acc + data.id
+        State_429_9.Done:
+            return acc * 2
+
+fn compute_429_25(d: Data_429_10, st: State_429_10) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_10.Idle:
+            return acc
+        State_429_10.Active(data):
+            return acc + data.id
+        State_429_10.Done:
+            return acc * 2
+
+fn compute_429_26(d: Data_429_11, st: State_429_11) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_11.Idle:
+            return acc
+        State_429_11.Active(data):
+            return acc + data.id
+        State_429_11.Done:
+            return acc * 2
+
+fn compute_429_27(d: Data_429_12, st: State_429_12) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_12.Idle:
+            return acc
+        State_429_12.Active(data):
+            return acc + data.id
+        State_429_12.Done:
+            return acc * 2
+
+fn compute_429_28(d: Data_429_13, st: State_429_13) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_13.Idle:
+            return acc
+        State_429_13.Active(data):
+            return acc + data.id
+        State_429_13.Done:
+            return acc * 2
+
+fn compute_429_29(d: Data_429_14, st: State_429_14) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_14.Idle:
+            return acc
+        State_429_14.Active(data):
+            return acc + data.id
+        State_429_14.Done:
+            return acc * 2
+
+fn compute_429_30(d: Data_429_0, st: State_429_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_0.Idle:
+            return acc
+        State_429_0.Active(data):
+            return acc + data.id
+        State_429_0.Done:
+            return acc * 2
+
+fn compute_429_31(d: Data_429_1, st: State_429_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_429_1.Idle:
+            return acc
+        State_429_1.Active(data):
+            return acc + data.id
+        State_429_1.Done:
+            return acc * 2
+

@@ -1,0 +1,600 @@
+use std.module_71.*
+
+struct Data_71_0:
+    id: i64
+    val_0: u32
+    tag: str
+
+enum State_71_0:
+    Idle
+    Active(Data_71_0)
+    Done
+
+struct Data_71_1:
+    id: i64
+    val_1: u32
+    tag: str
+
+enum State_71_1:
+    Idle
+    Active(Data_71_1)
+    Done
+
+struct Data_71_2:
+    id: i64
+    val_2: u32
+    tag: str
+
+enum State_71_2:
+    Idle
+    Active(Data_71_2)
+    Done
+
+struct Data_71_3:
+    id: i64
+    val_3: u32
+    tag: str
+
+enum State_71_3:
+    Idle
+    Active(Data_71_3)
+    Done
+
+struct Data_71_4:
+    id: i64
+    val_4: u32
+    tag: str
+
+enum State_71_4:
+    Idle
+    Active(Data_71_4)
+    Done
+
+struct Data_71_5:
+    id: i64
+    val_5: u32
+    tag: str
+
+enum State_71_5:
+    Idle
+    Active(Data_71_5)
+    Done
+
+struct Data_71_6:
+    id: i64
+    val_6: u32
+    tag: str
+
+enum State_71_6:
+    Idle
+    Active(Data_71_6)
+    Done
+
+struct Data_71_7:
+    id: i64
+    val_7: u32
+    tag: str
+
+enum State_71_7:
+    Idle
+    Active(Data_71_7)
+    Done
+
+struct Data_71_8:
+    id: i64
+    val_8: u32
+    tag: str
+
+enum State_71_8:
+    Idle
+    Active(Data_71_8)
+    Done
+
+struct Data_71_9:
+    id: i64
+    val_9: u32
+    tag: str
+
+enum State_71_9:
+    Idle
+    Active(Data_71_9)
+    Done
+
+struct Data_71_10:
+    id: i64
+    val_10: u32
+    tag: str
+
+enum State_71_10:
+    Idle
+    Active(Data_71_10)
+    Done
+
+struct Data_71_11:
+    id: i64
+    val_11: u32
+    tag: str
+
+enum State_71_11:
+    Idle
+    Active(Data_71_11)
+    Done
+
+struct Data_71_12:
+    id: i64
+    val_12: u32
+    tag: str
+
+enum State_71_12:
+    Idle
+    Active(Data_71_12)
+    Done
+
+struct Data_71_13:
+    id: i64
+    val_13: u32
+    tag: str
+
+enum State_71_13:
+    Idle
+    Active(Data_71_13)
+    Done
+
+struct Data_71_14:
+    id: i64
+    val_14: u32
+    tag: str
+
+enum State_71_14:
+    Idle
+    Active(Data_71_14)
+    Done
+
+fn compute_71_0(d: Data_71_0, st: State_71_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_0.Idle:
+            return acc
+        State_71_0.Active(data):
+            return acc + data.id
+        State_71_0.Done:
+            return acc * 2
+
+fn compute_71_1(d: Data_71_1, st: State_71_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_1.Idle:
+            return acc
+        State_71_1.Active(data):
+            return acc + data.id
+        State_71_1.Done:
+            return acc * 2
+
+fn compute_71_2(d: Data_71_2, st: State_71_2) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_2.Idle:
+            return acc
+        State_71_2.Active(data):
+            return acc + data.id
+        State_71_2.Done:
+            return acc * 2
+
+fn compute_71_3(d: Data_71_3, st: State_71_3) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_3.Idle:
+            return acc
+        State_71_3.Active(data):
+            return acc + data.id
+        State_71_3.Done:
+            return acc * 2
+
+fn compute_71_4(d: Data_71_4, st: State_71_4) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_4.Idle:
+            return acc
+        State_71_4.Active(data):
+            return acc + data.id
+        State_71_4.Done:
+            return acc * 2
+
+fn compute_71_5(d: Data_71_5, st: State_71_5) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_5.Idle:
+            return acc
+        State_71_5.Active(data):
+            return acc + data.id
+        State_71_5.Done:
+            return acc * 2
+
+fn compute_71_6(d: Data_71_6, st: State_71_6) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_6.Idle:
+            return acc
+        State_71_6.Active(data):
+            return acc + data.id
+        State_71_6.Done:
+            return acc * 2
+
+fn compute_71_7(d: Data_71_7, st: State_71_7) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_7.Idle:
+            return acc
+        State_71_7.Active(data):
+            return acc + data.id
+        State_71_7.Done:
+            return acc * 2
+
+fn compute_71_8(d: Data_71_8, st: State_71_8) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_8.Idle:
+            return acc
+        State_71_8.Active(data):
+            return acc + data.id
+        State_71_8.Done:
+            return acc * 2
+
+fn compute_71_9(d: Data_71_9, st: State_71_9) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_9.Idle:
+            return acc
+        State_71_9.Active(data):
+            return acc + data.id
+        State_71_9.Done:
+            return acc * 2
+
+fn compute_71_10(d: Data_71_10, st: State_71_10) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_10.Idle:
+            return acc
+        State_71_10.Active(data):
+            return acc + data.id
+        State_71_10.Done:
+            return acc * 2
+
+fn compute_71_11(d: Data_71_11, st: State_71_11) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_11.Idle:
+            return acc
+        State_71_11.Active(data):
+            return acc + data.id
+        State_71_11.Done:
+            return acc * 2
+
+fn compute_71_12(d: Data_71_12, st: State_71_12) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_12.Idle:
+            return acc
+        State_71_12.Active(data):
+            return acc + data.id
+        State_71_12.Done:
+            return acc * 2
+
+fn compute_71_13(d: Data_71_13, st: State_71_13) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_13.Idle:
+            return acc
+        State_71_13.Active(data):
+            return acc + data.id
+        State_71_13.Done:
+            return acc * 2
+
+fn compute_71_14(d: Data_71_14, st: State_71_14) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_14.Idle:
+            return acc
+        State_71_14.Active(data):
+            return acc + data.id
+        State_71_14.Done:
+            return acc * 2
+
+fn compute_71_15(d: Data_71_0, st: State_71_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_0.Idle:
+            return acc
+        State_71_0.Active(data):
+            return acc + data.id
+        State_71_0.Done:
+            return acc * 2
+
+fn compute_71_16(d: Data_71_1, st: State_71_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_1.Idle:
+            return acc
+        State_71_1.Active(data):
+            return acc + data.id
+        State_71_1.Done:
+            return acc * 2
+
+fn compute_71_17(d: Data_71_2, st: State_71_2) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_2.Idle:
+            return acc
+        State_71_2.Active(data):
+            return acc + data.id
+        State_71_2.Done:
+            return acc * 2
+
+fn compute_71_18(d: Data_71_3, st: State_71_3) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_3.Idle:
+            return acc
+        State_71_3.Active(data):
+            return acc + data.id
+        State_71_3.Done:
+            return acc * 2
+
+fn compute_71_19(d: Data_71_4, st: State_71_4) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_4.Idle:
+            return acc
+        State_71_4.Active(data):
+            return acc + data.id
+        State_71_4.Done:
+            return acc * 2
+
+fn compute_71_20(d: Data_71_5, st: State_71_5) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_5.Idle:
+            return acc
+        State_71_5.Active(data):
+            return acc + data.id
+        State_71_5.Done:
+            return acc * 2
+
+fn compute_71_21(d: Data_71_6, st: State_71_6) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_6.Idle:
+            return acc
+        State_71_6.Active(data):
+            return acc + data.id
+        State_71_6.Done:
+            return acc * 2
+
+fn compute_71_22(d: Data_71_7, st: State_71_7) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_7.Idle:
+            return acc
+        State_71_7.Active(data):
+            return acc + data.id
+        State_71_7.Done:
+            return acc * 2
+
+fn compute_71_23(d: Data_71_8, st: State_71_8) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_8.Idle:
+            return acc
+        State_71_8.Active(data):
+            return acc + data.id
+        State_71_8.Done:
+            return acc * 2
+
+fn compute_71_24(d: Data_71_9, st: State_71_9) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_9.Idle:
+            return acc
+        State_71_9.Active(data):
+            return acc + data.id
+        State_71_9.Done:
+            return acc * 2
+
+fn compute_71_25(d: Data_71_10, st: State_71_10) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_10.Idle:
+            return acc
+        State_71_10.Active(data):
+            return acc + data.id
+        State_71_10.Done:
+            return acc * 2
+
+fn compute_71_26(d: Data_71_11, st: State_71_11) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_11.Idle:
+            return acc
+        State_71_11.Active(data):
+            return acc + data.id
+        State_71_11.Done:
+            return acc * 2
+
+fn compute_71_27(d: Data_71_12, st: State_71_12) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_12.Idle:
+            return acc
+        State_71_12.Active(data):
+            return acc + data.id
+        State_71_12.Done:
+            return acc * 2
+
+fn compute_71_28(d: Data_71_13, st: State_71_13) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_13.Idle:
+            return acc
+        State_71_13.Active(data):
+            return acc + data.id
+        State_71_13.Done:
+            return acc * 2
+
+fn compute_71_29(d: Data_71_14, st: State_71_14) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_14.Idle:
+            return acc
+        State_71_14.Active(data):
+            return acc + data.id
+        State_71_14.Done:
+            return acc * 2
+
+fn compute_71_30(d: Data_71_0, st: State_71_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_0.Idle:
+            return acc
+        State_71_0.Active(data):
+            return acc + data.id
+        State_71_0.Done:
+            return acc * 2
+
+fn compute_71_31(d: Data_71_1, st: State_71_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_71_1.Idle:
+            return acc
+        State_71_1.Active(data):
+            return acc + data.id
+        State_71_1.Done:
+            return acc * 2
+

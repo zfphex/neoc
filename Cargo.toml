@@ -1,0 +1,16 @@
+[package]
+name = "neolang"
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+debug = true
+
+[dependencies]
+
+[dev-dependencies]
+criterion = { version = "0.5.1", features = ["html_reports"] }
+
+[[bench]]
+name = "frontend_benchmarks"
+harness = false

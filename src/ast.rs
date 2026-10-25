@@ -1,0 +1,368 @@
+use std::marker::PhantomData;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExprId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StmtId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeclId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PatternId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct List<T> {
+    pub start: u32,
+    pub len: u32,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> List<T> {
+    pub const EMPTY: Self = Self {
+        start: 0,
+        len: 0,
+        _marker: PhantomData,
+    };
+
+    pub fn new(start: u32, len: u32) -> Self {
+        Self {
+            start,
+            len,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    NotEq,
+    Lt,
+    Gt,
+    LtEq,
+    GtEq,
+    Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    Ref,
+    Mut,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Param {
+    pub is_ref: bool,
+    pub is_mut: bool,
+    pub name: (u32, u32),
+    pub ty: TypeId,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EnumVariant {
+    pub name: (u32, u32),
+    pub payload: Option<List<TypeId>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NamedArg {
+    pub name: (u32, u32),
+    pub value: ExprId,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MatchArm {
+    pub pat: PatternId,
+    pub body: List<StmtId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ExprKind {
+    IntLit(i128),
+    FloatLit(f64),
+    StringLit(u32, u32),
+    BoolLit(bool),
+    Ident(u32, u32),
+    Path(List<(u32, u32)>),
+    Binary(BinaryOp, ExprId, ExprId),
+    Unary(UnaryOp, ExprId),
+    Call(ExprId, List<ExprId>),
+    NamedCall(ExprId, List<NamedArg>),
+    FieldAccess(ExprId, (u32, u32)),
+    IndexAccess(ExprId, ExprId),
+    Try(ExprId),
+    MethodCall(ExprId, (u32, u32), List<ExprId>),
+    If(ExprId, List<StmtId>, List<StmtId>),
+    IfLet(PatternId, ExprId, List<StmtId>, List<StmtId>),
+    Match(ExprId, List<MatchArm>),
+    GenericInst(ExprId, List<TypeId>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum StmtKind {
+    VarDecl {
+        is_mut: bool,
+        is_ref: bool,
+        name: (u32, u32),
+        ty: Option<TypeId>,
+        init: Option<ExprId>,
+    },
+    Assign {
+        target: ExprId,
+        op: Option<BinaryOp>,
+        value: ExprId,
+    },
+    Expr(ExprId),
+    Return(Option<ExprId>),
+    Loop {
+        var: (u32, u32),
+        range: ExprId,
+        body: List<StmtId>,
+    },
+    Break,
+    Continue,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DeclKind {
+    Use((u32, u32)),
+    Struct {
+        name: (u32, u32),
+        fields: List<Param>,
+    },
+    Enum {
+        name: (u32, u32),
+        variants: List<EnumVariant>,
+    },
+    Function {
+        name: (u32, u32),
+        params: List<Param>,
+        return_type: Option<TypeId>,
+        body: List<StmtId>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TypeKind {
+    Named((u32, u32)),
+    Generic((u32, u32), List<TypeId>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PatternKind {
+    Ident((u32, u32)),
+    Path((u32, u32), (u32, u32)),
+    TupleOrCall((u32, u32), List<PatternId>),
+    Typed((u32, u32), TypeId),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AstArena {
+    pub exprs: Vec<ExprKind>,
+    pub stmts: Vec<StmtKind>,
+    pub decls: Vec<DeclKind>,
+    pub types: Vec<TypeKind>,
+    pub patterns: Vec<PatternKind>,
+    pub expr_list: Vec<ExprId>,
+    pub stmt_list: Vec<StmtId>,
+    pub decl_list: Vec<DeclId>,
+    pub type_list: Vec<TypeId>,
+    pub pattern_list: Vec<PatternId>,
+    pub span_list: Vec<(u32, u32)>,
+    pub named_args: Vec<NamedArg>,
+    pub params: Vec<Param>,
+    pub variants: Vec<EnumVariant>,
+    pub match_arms: Vec<MatchArm>,
+}
+
+fn alloc_list<T>(buf: &mut Vec<T>, items: impl IntoIterator<Item = T>) -> List<T> {
+    let start = buf.len() as u32;
+    buf.extend(items);
+    List::new(start, buf.len() as u32 - start)
+}
+
+fn list_slice<T>(buf: &[T], list: List<T>) -> &[T] {
+    let start = list.start as usize;
+    &buf[start..start + list.len as usize]
+}
+
+impl AstArena {
+    pub fn new() -> Self {
+        Self {
+            exprs: Vec::with_capacity(512),
+            stmts: Vec::with_capacity(512),
+            decls: Vec::with_capacity(128),
+            types: Vec::with_capacity(128),
+            patterns: Vec::with_capacity(128),
+            expr_list: Vec::with_capacity(256),
+            stmt_list: Vec::with_capacity(256),
+            decl_list: Vec::with_capacity(64),
+            type_list: Vec::with_capacity(64),
+            pattern_list: Vec::with_capacity(64),
+            span_list: Vec::with_capacity(64),
+            named_args: Vec::with_capacity(64),
+            params: Vec::with_capacity(64),
+            variants: Vec::with_capacity(64),
+            match_arms: Vec::with_capacity(64),
+        }
+    }
+
+    pub fn alloc_expr(&mut self, kind: ExprKind) -> ExprId {
+        let id = ExprId(self.exprs.len() as u32);
+        self.exprs.push(kind);
+        id
+    }
+
+    pub fn alloc_stmt(&mut self, kind: StmtKind) -> StmtId {
+        let id = StmtId(self.stmts.len() as u32);
+        self.stmts.push(kind);
+        id
+    }
+
+    pub fn alloc_decl(&mut self, kind: DeclKind) -> DeclId {
+        let id = DeclId(self.decls.len() as u32);
+        self.decls.push(kind);
+        id
+    }
+
+    pub fn alloc_type(&mut self, kind: TypeKind) -> TypeId {
+        let id = TypeId(self.types.len() as u32);
+        self.types.push(kind);
+        id
+    }
+
+    pub fn alloc_pattern(&mut self, kind: PatternKind) -> PatternId {
+        let id = PatternId(self.patterns.len() as u32);
+        self.patterns.push(kind);
+        id
+    }
+
+    pub fn alloc_expr_list(&mut self, items: impl IntoIterator<Item = ExprId>) -> List<ExprId> {
+        alloc_list(&mut self.expr_list, items)
+    }
+
+    pub fn alloc_stmt_list(&mut self, items: impl IntoIterator<Item = StmtId>) -> List<StmtId> {
+        alloc_list(&mut self.stmt_list, items)
+    }
+
+    pub fn alloc_decl_list(&mut self, items: impl IntoIterator<Item = DeclId>) -> List<DeclId> {
+        alloc_list(&mut self.decl_list, items)
+    }
+
+    pub fn alloc_type_list(&mut self, items: impl IntoIterator<Item = TypeId>) -> List<TypeId> {
+        alloc_list(&mut self.type_list, items)
+    }
+
+    pub fn alloc_pattern_list(
+        &mut self,
+        items: impl IntoIterator<Item = PatternId>,
+    ) -> List<PatternId> {
+        alloc_list(&mut self.pattern_list, items)
+    }
+
+    pub fn alloc_span_list(
+        &mut self,
+        items: impl IntoIterator<Item = (u32, u32)>,
+    ) -> List<(u32, u32)> {
+        alloc_list(&mut self.span_list, items)
+    }
+
+    pub fn alloc_named_args(
+        &mut self,
+        items: impl IntoIterator<Item = NamedArg>,
+    ) -> List<NamedArg> {
+        alloc_list(&mut self.named_args, items)
+    }
+
+    pub fn alloc_params(&mut self, items: impl IntoIterator<Item = Param>) -> List<Param> {
+        alloc_list(&mut self.params, items)
+    }
+
+    pub fn alloc_variants(
+        &mut self,
+        items: impl IntoIterator<Item = EnumVariant>,
+    ) -> List<EnumVariant> {
+        alloc_list(&mut self.variants, items)
+    }
+
+    pub fn alloc_match_arms(
+        &mut self,
+        items: impl IntoIterator<Item = MatchArm>,
+    ) -> List<MatchArm> {
+        alloc_list(&mut self.match_arms, items)
+    }
+
+    pub fn expr_slice(&self, list: List<ExprId>) -> &[ExprId] {
+        list_slice(&self.expr_list, list)
+    }
+
+    pub fn stmt_slice(&self, list: List<StmtId>) -> &[StmtId] {
+        list_slice(&self.stmt_list, list)
+    }
+
+    pub fn decl_slice(&self, list: List<DeclId>) -> &[DeclId] {
+        list_slice(&self.decl_list, list)
+    }
+
+    pub fn type_slice(&self, list: List<TypeId>) -> &[TypeId] {
+        list_slice(&self.type_list, list)
+    }
+
+    pub fn pattern_slice(&self, list: List<PatternId>) -> &[PatternId] {
+        list_slice(&self.pattern_list, list)
+    }
+
+    pub fn span_slice(&self, list: List<(u32, u32)>) -> &[(u32, u32)] {
+        list_slice(&self.span_list, list)
+    }
+
+    pub fn named_arg_slice(&self, list: List<NamedArg>) -> &[NamedArg] {
+        list_slice(&self.named_args, list)
+    }
+
+    pub fn param_slice(&self, list: List<Param>) -> &[Param] {
+        list_slice(&self.params, list)
+    }
+
+    pub fn variant_slice(&self, list: List<EnumVariant>) -> &[EnumVariant] {
+        list_slice(&self.variants, list)
+    }
+
+    pub fn match_arm_slice(&self, list: List<MatchArm>) -> &[MatchArm] {
+        list_slice(&self.match_arms, list)
+    }
+
+    pub fn clear(&mut self) {
+        self.exprs.clear();
+        self.stmts.clear();
+        self.decls.clear();
+        self.types.clear();
+        self.patterns.clear();
+        self.expr_list.clear();
+        self.stmt_list.clear();
+        self.decl_list.clear();
+        self.type_list.clear();
+        self.pattern_list.clear();
+        self.span_list.clear();
+        self.named_args.clear();
+        self.params.clear();
+        self.variants.clear();
+        self.match_arms.clear();
+    }
+}

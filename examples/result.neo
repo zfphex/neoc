@@ -1,0 +1,22 @@
+fn parse_pos(n: i64) -> Result[i64]:
+    if n < 0:
+        return Err("negative number")
+    return Ok(n)
+
+fn double(n: i64) -> Result[i64]:
+    v = parse_pos(n)?
+    return Ok(v * 2)
+
+fn main():
+    if Ok(v) = double(21):
+        print("ok", v)
+    else:
+        print("unexpected err")
+
+    assert(double(21).is_ok())
+
+    if Err(msg) = double(-3):
+        print("err msg:", msg)
+
+    c = double(10).crash("double failed")
+    print("value", c)

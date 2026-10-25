@@ -1,0 +1,600 @@
+use std.module_409.*
+
+struct Data_409_0:
+    id: i64
+    val_0: u32
+    tag: str
+
+enum State_409_0:
+    Idle
+    Active(Data_409_0)
+    Done
+
+struct Data_409_1:
+    id: i64
+    val_1: u32
+    tag: str
+
+enum State_409_1:
+    Idle
+    Active(Data_409_1)
+    Done
+
+struct Data_409_2:
+    id: i64
+    val_2: u32
+    tag: str
+
+enum State_409_2:
+    Idle
+    Active(Data_409_2)
+    Done
+
+struct Data_409_3:
+    id: i64
+    val_3: u32
+    tag: str
+
+enum State_409_3:
+    Idle
+    Active(Data_409_3)
+    Done
+
+struct Data_409_4:
+    id: i64
+    val_4: u32
+    tag: str
+
+enum State_409_4:
+    Idle
+    Active(Data_409_4)
+    Done
+
+struct Data_409_5:
+    id: i64
+    val_5: u32
+    tag: str
+
+enum State_409_5:
+    Idle
+    Active(Data_409_5)
+    Done
+
+struct Data_409_6:
+    id: i64
+    val_6: u32
+    tag: str
+
+enum State_409_6:
+    Idle
+    Active(Data_409_6)
+    Done
+
+struct Data_409_7:
+    id: i64
+    val_7: u32
+    tag: str
+
+enum State_409_7:
+    Idle
+    Active(Data_409_7)
+    Done
+
+struct Data_409_8:
+    id: i64
+    val_8: u32
+    tag: str
+
+enum State_409_8:
+    Idle
+    Active(Data_409_8)
+    Done
+
+struct Data_409_9:
+    id: i64
+    val_9: u32
+    tag: str
+
+enum State_409_9:
+    Idle
+    Active(Data_409_9)
+    Done
+
+struct Data_409_10:
+    id: i64
+    val_10: u32
+    tag: str
+
+enum State_409_10:
+    Idle
+    Active(Data_409_10)
+    Done
+
+struct Data_409_11:
+    id: i64
+    val_11: u32
+    tag: str
+
+enum State_409_11:
+    Idle
+    Active(Data_409_11)
+    Done
+
+struct Data_409_12:
+    id: i64
+    val_12: u32
+    tag: str
+
+enum State_409_12:
+    Idle
+    Active(Data_409_12)
+    Done
+
+struct Data_409_13:
+    id: i64
+    val_13: u32
+    tag: str
+
+enum State_409_13:
+    Idle
+    Active(Data_409_13)
+    Done
+
+struct Data_409_14:
+    id: i64
+    val_14: u32
+    tag: str
+
+enum State_409_14:
+    Idle
+    Active(Data_409_14)
+    Done
+
+fn compute_409_0(d: Data_409_0, st: State_409_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_0.Idle:
+            return acc
+        State_409_0.Active(data):
+            return acc + data.id
+        State_409_0.Done:
+            return acc * 2
+
+fn compute_409_1(d: Data_409_1, st: State_409_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_1.Idle:
+            return acc
+        State_409_1.Active(data):
+            return acc + data.id
+        State_409_1.Done:
+            return acc * 2
+
+fn compute_409_2(d: Data_409_2, st: State_409_2) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_2.Idle:
+            return acc
+        State_409_2.Active(data):
+            return acc + data.id
+        State_409_2.Done:
+            return acc * 2
+
+fn compute_409_3(d: Data_409_3, st: State_409_3) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_3.Idle:
+            return acc
+        State_409_3.Active(data):
+            return acc + data.id
+        State_409_3.Done:
+            return acc * 2
+
+fn compute_409_4(d: Data_409_4, st: State_409_4) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_4.Idle:
+            return acc
+        State_409_4.Active(data):
+            return acc + data.id
+        State_409_4.Done:
+            return acc * 2
+
+fn compute_409_5(d: Data_409_5, st: State_409_5) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_5.Idle:
+            return acc
+        State_409_5.Active(data):
+            return acc + data.id
+        State_409_5.Done:
+            return acc * 2
+
+fn compute_409_6(d: Data_409_6, st: State_409_6) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_6.Idle:
+            return acc
+        State_409_6.Active(data):
+            return acc + data.id
+        State_409_6.Done:
+            return acc * 2
+
+fn compute_409_7(d: Data_409_7, st: State_409_7) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_7.Idle:
+            return acc
+        State_409_7.Active(data):
+            return acc + data.id
+        State_409_7.Done:
+            return acc * 2
+
+fn compute_409_8(d: Data_409_8, st: State_409_8) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_8.Idle:
+            return acc
+        State_409_8.Active(data):
+            return acc + data.id
+        State_409_8.Done:
+            return acc * 2
+
+fn compute_409_9(d: Data_409_9, st: State_409_9) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_9.Idle:
+            return acc
+        State_409_9.Active(data):
+            return acc + data.id
+        State_409_9.Done:
+            return acc * 2
+
+fn compute_409_10(d: Data_409_10, st: State_409_10) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_10.Idle:
+            return acc
+        State_409_10.Active(data):
+            return acc + data.id
+        State_409_10.Done:
+            return acc * 2
+
+fn compute_409_11(d: Data_409_11, st: State_409_11) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_11.Idle:
+            return acc
+        State_409_11.Active(data):
+            return acc + data.id
+        State_409_11.Done:
+            return acc * 2
+
+fn compute_409_12(d: Data_409_12, st: State_409_12) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_12.Idle:
+            return acc
+        State_409_12.Active(data):
+            return acc + data.id
+        State_409_12.Done:
+            return acc * 2
+
+fn compute_409_13(d: Data_409_13, st: State_409_13) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_13.Idle:
+            return acc
+        State_409_13.Active(data):
+            return acc + data.id
+        State_409_13.Done:
+            return acc * 2
+
+fn compute_409_14(d: Data_409_14, st: State_409_14) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_14.Idle:
+            return acc
+        State_409_14.Active(data):
+            return acc + data.id
+        State_409_14.Done:
+            return acc * 2
+
+fn compute_409_15(d: Data_409_0, st: State_409_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_0.Idle:
+            return acc
+        State_409_0.Active(data):
+            return acc + data.id
+        State_409_0.Done:
+            return acc * 2
+
+fn compute_409_16(d: Data_409_1, st: State_409_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_1.Idle:
+            return acc
+        State_409_1.Active(data):
+            return acc + data.id
+        State_409_1.Done:
+            return acc * 2
+
+fn compute_409_17(d: Data_409_2, st: State_409_2) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_2.Idle:
+            return acc
+        State_409_2.Active(data):
+            return acc + data.id
+        State_409_2.Done:
+            return acc * 2
+
+fn compute_409_18(d: Data_409_3, st: State_409_3) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_3.Idle:
+            return acc
+        State_409_3.Active(data):
+            return acc + data.id
+        State_409_3.Done:
+            return acc * 2
+
+fn compute_409_19(d: Data_409_4, st: State_409_4) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_4.Idle:
+            return acc
+        State_409_4.Active(data):
+            return acc + data.id
+        State_409_4.Done:
+            return acc * 2
+
+fn compute_409_20(d: Data_409_5, st: State_409_5) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_5.Idle:
+            return acc
+        State_409_5.Active(data):
+            return acc + data.id
+        State_409_5.Done:
+            return acc * 2
+
+fn compute_409_21(d: Data_409_6, st: State_409_6) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_6.Idle:
+            return acc
+        State_409_6.Active(data):
+            return acc + data.id
+        State_409_6.Done:
+            return acc * 2
+
+fn compute_409_22(d: Data_409_7, st: State_409_7) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_7.Idle:
+            return acc
+        State_409_7.Active(data):
+            return acc + data.id
+        State_409_7.Done:
+            return acc * 2
+
+fn compute_409_23(d: Data_409_8, st: State_409_8) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_8.Idle:
+            return acc
+        State_409_8.Active(data):
+            return acc + data.id
+        State_409_8.Done:
+            return acc * 2
+
+fn compute_409_24(d: Data_409_9, st: State_409_9) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_9.Idle:
+            return acc
+        State_409_9.Active(data):
+            return acc + data.id
+        State_409_9.Done:
+            return acc * 2
+
+fn compute_409_25(d: Data_409_10, st: State_409_10) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_10.Idle:
+            return acc
+        State_409_10.Active(data):
+            return acc + data.id
+        State_409_10.Done:
+            return acc * 2
+
+fn compute_409_26(d: Data_409_11, st: State_409_11) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_11.Idle:
+            return acc
+        State_409_11.Active(data):
+            return acc + data.id
+        State_409_11.Done:
+            return acc * 2
+
+fn compute_409_27(d: Data_409_12, st: State_409_12) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_12.Idle:
+            return acc
+        State_409_12.Active(data):
+            return acc + data.id
+        State_409_12.Done:
+            return acc * 2
+
+fn compute_409_28(d: Data_409_13, st: State_409_13) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_13.Idle:
+            return acc
+        State_409_13.Active(data):
+            return acc + data.id
+        State_409_13.Done:
+            return acc * 2
+
+fn compute_409_29(d: Data_409_14, st: State_409_14) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_14.Idle:
+            return acc
+        State_409_14.Active(data):
+            return acc + data.id
+        State_409_14.Done:
+            return acc * 2
+
+fn compute_409_30(d: Data_409_0, st: State_409_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_0.Idle:
+            return acc
+        State_409_0.Active(data):
+            return acc + data.id
+        State_409_0.Done:
+            return acc * 2
+
+fn compute_409_31(d: Data_409_1, st: State_409_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_409_1.Idle:
+            return acc
+        State_409_1.Active(data):
+            return acc + data.id
+        State_409_1.Done:
+            return acc * 2
+

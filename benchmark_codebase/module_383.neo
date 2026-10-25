@@ -1,0 +1,600 @@
+use std.module_383.*
+
+struct Data_383_0:
+    id: i64
+    val_0: u32
+    tag: str
+
+enum State_383_0:
+    Idle
+    Active(Data_383_0)
+    Done
+
+struct Data_383_1:
+    id: i64
+    val_1: u32
+    tag: str
+
+enum State_383_1:
+    Idle
+    Active(Data_383_1)
+    Done
+
+struct Data_383_2:
+    id: i64
+    val_2: u32
+    tag: str
+
+enum State_383_2:
+    Idle
+    Active(Data_383_2)
+    Done
+
+struct Data_383_3:
+    id: i64
+    val_3: u32
+    tag: str
+
+enum State_383_3:
+    Idle
+    Active(Data_383_3)
+    Done
+
+struct Data_383_4:
+    id: i64
+    val_4: u32
+    tag: str
+
+enum State_383_4:
+    Idle
+    Active(Data_383_4)
+    Done
+
+struct Data_383_5:
+    id: i64
+    val_5: u32
+    tag: str
+
+enum State_383_5:
+    Idle
+    Active(Data_383_5)
+    Done
+
+struct Data_383_6:
+    id: i64
+    val_6: u32
+    tag: str
+
+enum State_383_6:
+    Idle
+    Active(Data_383_6)
+    Done
+
+struct Data_383_7:
+    id: i64
+    val_7: u32
+    tag: str
+
+enum State_383_7:
+    Idle
+    Active(Data_383_7)
+    Done
+
+struct Data_383_8:
+    id: i64
+    val_8: u32
+    tag: str
+
+enum State_383_8:
+    Idle
+    Active(Data_383_8)
+    Done
+
+struct Data_383_9:
+    id: i64
+    val_9: u32
+    tag: str
+
+enum State_383_9:
+    Idle
+    Active(Data_383_9)
+    Done
+
+struct Data_383_10:
+    id: i64
+    val_10: u32
+    tag: str
+
+enum State_383_10:
+    Idle
+    Active(Data_383_10)
+    Done
+
+struct Data_383_11:
+    id: i64
+    val_11: u32
+    tag: str
+
+enum State_383_11:
+    Idle
+    Active(Data_383_11)
+    Done
+
+struct Data_383_12:
+    id: i64
+    val_12: u32
+    tag: str
+
+enum State_383_12:
+    Idle
+    Active(Data_383_12)
+    Done
+
+struct Data_383_13:
+    id: i64
+    val_13: u32
+    tag: str
+
+enum State_383_13:
+    Idle
+    Active(Data_383_13)
+    Done
+
+struct Data_383_14:
+    id: i64
+    val_14: u32
+    tag: str
+
+enum State_383_14:
+    Idle
+    Active(Data_383_14)
+    Done
+
+fn compute_383_0(d: Data_383_0, st: State_383_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_0.Idle:
+            return acc
+        State_383_0.Active(data):
+            return acc + data.id
+        State_383_0.Done:
+            return acc * 2
+
+fn compute_383_1(d: Data_383_1, st: State_383_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_1.Idle:
+            return acc
+        State_383_1.Active(data):
+            return acc + data.id
+        State_383_1.Done:
+            return acc * 2
+
+fn compute_383_2(d: Data_383_2, st: State_383_2) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_2.Idle:
+            return acc
+        State_383_2.Active(data):
+            return acc + data.id
+        State_383_2.Done:
+            return acc * 2
+
+fn compute_383_3(d: Data_383_3, st: State_383_3) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_3.Idle:
+            return acc
+        State_383_3.Active(data):
+            return acc + data.id
+        State_383_3.Done:
+            return acc * 2
+
+fn compute_383_4(d: Data_383_4, st: State_383_4) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_4.Idle:
+            return acc
+        State_383_4.Active(data):
+            return acc + data.id
+        State_383_4.Done:
+            return acc * 2
+
+fn compute_383_5(d: Data_383_5, st: State_383_5) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_5.Idle:
+            return acc
+        State_383_5.Active(data):
+            return acc + data.id
+        State_383_5.Done:
+            return acc * 2
+
+fn compute_383_6(d: Data_383_6, st: State_383_6) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_6.Idle:
+            return acc
+        State_383_6.Active(data):
+            return acc + data.id
+        State_383_6.Done:
+            return acc * 2
+
+fn compute_383_7(d: Data_383_7, st: State_383_7) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_7.Idle:
+            return acc
+        State_383_7.Active(data):
+            return acc + data.id
+        State_383_7.Done:
+            return acc * 2
+
+fn compute_383_8(d: Data_383_8, st: State_383_8) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_8.Idle:
+            return acc
+        State_383_8.Active(data):
+            return acc + data.id
+        State_383_8.Done:
+            return acc * 2
+
+fn compute_383_9(d: Data_383_9, st: State_383_9) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_9.Idle:
+            return acc
+        State_383_9.Active(data):
+            return acc + data.id
+        State_383_9.Done:
+            return acc * 2
+
+fn compute_383_10(d: Data_383_10, st: State_383_10) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_10.Idle:
+            return acc
+        State_383_10.Active(data):
+            return acc + data.id
+        State_383_10.Done:
+            return acc * 2
+
+fn compute_383_11(d: Data_383_11, st: State_383_11) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_11.Idle:
+            return acc
+        State_383_11.Active(data):
+            return acc + data.id
+        State_383_11.Done:
+            return acc * 2
+
+fn compute_383_12(d: Data_383_12, st: State_383_12) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_12.Idle:
+            return acc
+        State_383_12.Active(data):
+            return acc + data.id
+        State_383_12.Done:
+            return acc * 2
+
+fn compute_383_13(d: Data_383_13, st: State_383_13) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_13.Idle:
+            return acc
+        State_383_13.Active(data):
+            return acc + data.id
+        State_383_13.Done:
+            return acc * 2
+
+fn compute_383_14(d: Data_383_14, st: State_383_14) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_14.Idle:
+            return acc
+        State_383_14.Active(data):
+            return acc + data.id
+        State_383_14.Done:
+            return acc * 2
+
+fn compute_383_15(d: Data_383_0, st: State_383_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_0.Idle:
+            return acc
+        State_383_0.Active(data):
+            return acc + data.id
+        State_383_0.Done:
+            return acc * 2
+
+fn compute_383_16(d: Data_383_1, st: State_383_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_1.Idle:
+            return acc
+        State_383_1.Active(data):
+            return acc + data.id
+        State_383_1.Done:
+            return acc * 2
+
+fn compute_383_17(d: Data_383_2, st: State_383_2) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_2.Idle:
+            return acc
+        State_383_2.Active(data):
+            return acc + data.id
+        State_383_2.Done:
+            return acc * 2
+
+fn compute_383_18(d: Data_383_3, st: State_383_3) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_3.Idle:
+            return acc
+        State_383_3.Active(data):
+            return acc + data.id
+        State_383_3.Done:
+            return acc * 2
+
+fn compute_383_19(d: Data_383_4, st: State_383_4) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_4.Idle:
+            return acc
+        State_383_4.Active(data):
+            return acc + data.id
+        State_383_4.Done:
+            return acc * 2
+
+fn compute_383_20(d: Data_383_5, st: State_383_5) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_5.Idle:
+            return acc
+        State_383_5.Active(data):
+            return acc + data.id
+        State_383_5.Done:
+            return acc * 2
+
+fn compute_383_21(d: Data_383_6, st: State_383_6) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_6.Idle:
+            return acc
+        State_383_6.Active(data):
+            return acc + data.id
+        State_383_6.Done:
+            return acc * 2
+
+fn compute_383_22(d: Data_383_7, st: State_383_7) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_7.Idle:
+            return acc
+        State_383_7.Active(data):
+            return acc + data.id
+        State_383_7.Done:
+            return acc * 2
+
+fn compute_383_23(d: Data_383_8, st: State_383_8) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_8.Idle:
+            return acc
+        State_383_8.Active(data):
+            return acc + data.id
+        State_383_8.Done:
+            return acc * 2
+
+fn compute_383_24(d: Data_383_9, st: State_383_9) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_9.Idle:
+            return acc
+        State_383_9.Active(data):
+            return acc + data.id
+        State_383_9.Done:
+            return acc * 2
+
+fn compute_383_25(d: Data_383_10, st: State_383_10) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_10.Idle:
+            return acc
+        State_383_10.Active(data):
+            return acc + data.id
+        State_383_10.Done:
+            return acc * 2
+
+fn compute_383_26(d: Data_383_11, st: State_383_11) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_11.Idle:
+            return acc
+        State_383_11.Active(data):
+            return acc + data.id
+        State_383_11.Done:
+            return acc * 2
+
+fn compute_383_27(d: Data_383_12, st: State_383_12) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_12.Idle:
+            return acc
+        State_383_12.Active(data):
+            return acc + data.id
+        State_383_12.Done:
+            return acc * 2
+
+fn compute_383_28(d: Data_383_13, st: State_383_13) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_13.Idle:
+            return acc
+        State_383_13.Active(data):
+            return acc + data.id
+        State_383_13.Done:
+            return acc * 2
+
+fn compute_383_29(d: Data_383_14, st: State_383_14) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_14.Idle:
+            return acc
+        State_383_14.Active(data):
+            return acc + data.id
+        State_383_14.Done:
+            return acc * 2
+
+fn compute_383_30(d: Data_383_0, st: State_383_0) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_0.Idle:
+            return acc
+        State_383_0.Active(data):
+            return acc + data.id
+        State_383_0.Done:
+            return acc * 2
+
+fn compute_383_31(d: Data_383_1, st: State_383_1) -> i64:
+    mut acc = d.id
+    loop i in 0..50:
+        if i == 25:
+            continue
+        acc += i * 3
+    match st:
+        State_383_1.Idle:
+            return acc
+        State_383_1.Active(data):
+            return acc + data.id
+        State_383_1.Done:
+            return acc * 2
+
