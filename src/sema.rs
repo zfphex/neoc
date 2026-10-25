@@ -610,7 +610,7 @@ impl Sema {
         }
     }
 
-    fn extract_table_column(
+    pub fn extract_table_column(
         &self,
         arena: &AstArena,
         src: &str,

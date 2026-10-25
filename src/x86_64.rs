@@ -137,6 +137,17 @@ impl Assembler {
         self.emit_modrm_disp(d & 7, b & 7, offset);
     }
 
+    pub fn mov_reg_mem32(&mut self, dst: Reg, base: Reg, offset: i32) {
+        let d = dst as u8;
+        let b = base as u8;
+        let rex = (if d >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x8B);
+        self.emit_modrm_disp(d & 7, b & 7, offset);
+    }
+
     pub fn add_reg_reg(&mut self, dst: Reg, src: Reg) {
         let d = dst as u8;
         let s = src as u8;
@@ -203,13 +214,25 @@ impl Assembler {
         });
     }
 
+    pub fn call_reg(&mut self, reg: Reg) {
+        let r = reg as u8;
+        if r >= 8 {
+            self.emit_u8(0x41);
+            self.emit_u8(0xFF);
+            self.emit_u8(0xD0 + (r - 8));
+        } else {
+            self.emit_u8(0xFF);
+            self.emit_u8(0xD0 + r);
+        }
+    }
+
     pub fn vmovups_ymm_mem(&mut self, ymm: u8, base: Reg, offset: i32) {
         let b = base as u8;
         let r_bit = if ymm >= 8 { 0 } else { 0x80 };
         let b_bit = if b >= 8 { 0 } else { 0x20 };
         self.emit_u8(0xC4);
         self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
-        self.emit_u8(0x7D);
+        self.emit_u8(0x7C);
         self.emit_u8(0x10);
         self.emit_modrm_disp(ymm & 7, b & 7, offset);
     }
@@ -220,7 +243,7 @@ impl Assembler {
         let b_bit = if b >= 8 { 0 } else { 0x20 };
         self.emit_u8(0xC4);
         self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
-        self.emit_u8(0x7D);
+        self.emit_u8(0x7C);
         self.emit_u8(0x11);
         self.emit_modrm_disp(ymm & 7, b & 7, offset);
     }
@@ -231,7 +254,7 @@ impl Assembler {
         let vvvv = (!src1 & 0x0F) << 3;
         self.emit_u8(0xC4);
         self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
-        self.emit_u8(vvvv | 0x04 | 0x01);
+        self.emit_u8(vvvv | 0x04);
         self.emit_u8(0x58);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
     }
@@ -242,9 +265,84 @@ impl Assembler {
         let vvvv = (!src1 & 0x0F) << 3;
         self.emit_u8(0xC4);
         self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
-        self.emit_u8(vvvv | 0x04 | 0x01);
+        self.emit_u8(vvvv | 0x04);
         self.emit_u8(0x59);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    pub fn vsubps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x04);
+        self.emit_u8(0x5C);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    pub fn vdivps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x04);
+        self.emit_u8(0x5E);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    pub fn vmovups_ymm_sib(&mut self, ymm: u8, base: Reg, index: Reg, scale_pow: u8, disp: i32) {
+        let b = base as u8;
+        let idx = index as u8;
+        let r_bit = if ymm >= 8 { 0 } else { 0x80 };
+        let x_bit = if idx >= 8 { 0 } else { 0x40 };
+        let b_bit = if b >= 8 { 0 } else { 0x20 };
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | x_bit | b_bit | 0x01);
+        self.emit_u8(0x7C);
+        self.emit_u8(0x10);
+        self.emit_u8(0x84 | ((ymm & 7) << 3));
+        self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
+        self.emit_u32(disp as u32);
+    }
+
+    pub fn vmovups_sib_ymm(&mut self, base: Reg, index: Reg, scale_pow: u8, disp: i32, ymm: u8) {
+        let b = base as u8;
+        let idx = index as u8;
+        let r_bit = if ymm >= 8 { 0 } else { 0x80 };
+        let x_bit = if idx >= 8 { 0 } else { 0x40 };
+        let b_bit = if b >= 8 { 0 } else { 0x20 };
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | x_bit | b_bit | 0x01);
+        self.emit_u8(0x7C);
+        self.emit_u8(0x11);
+        self.emit_u8(0x84 | ((ymm & 7) << 3));
+        self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
+        self.emit_u32(disp as u32);
+    }
+
+    pub fn vbroadcastss_ymm_mem(&mut self, ymm: u8, base: Reg, disp: i32) {
+        let b = base as u8;
+        let r_bit = if ymm >= 8 { 0 } else { 0x80 };
+        let b_bit = if b >= 8 { 0 } else { 0x20 };
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x02);
+        self.emit_u8(0x7D);
+        self.emit_u8(0x18);
+        self.emit_modrm_disp(ymm & 7, b & 7, disp);
+    }
+
+    pub fn vblendvps_ymm(&mut self, dst: u8, src1: u8, src2: u8, mask: u8) {
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x03);
+        self.emit_u8(vvvv | 0x04 | 0x01);
+        self.emit_u8(0x4A);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        self.emit_u8((mask & 0x0F) << 4);
     }
 
     fn emit_modrm_disp(&mut self, reg: u8, base: u8, offset: i32) {

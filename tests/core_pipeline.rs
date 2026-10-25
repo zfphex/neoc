@@ -284,3 +284,275 @@ fn main() -> int:
         assert_eq!(result, 42);
     }
 }
+
+#[test]
+fn test_region_bump_allocator() {
+    let mut region = neolang::region::Region::new();
+    let slice1 = region.alloc_slice(&[10i64, 20, 30, 40]);
+    assert_eq!(slice1.len(), 4);
+    assert_eq!(slice1[0], 10);
+    assert_eq!(slice1[3], 40);
+
+    let slice2 = region.alloc_slice(&[1.5f32, 2.5, 3.5]);
+    assert_eq!(slice2.len(), 3);
+    assert_eq!(slice2[1], 2.5);
+
+    region.reset();
+    let slice3 = region.alloc_slice(&[99u32, 100]);
+    assert_eq!(slice3.len(), 2);
+    assert_eq!(slice3[0], 99);
+}
+
+#[test]
+fn test_reflection_registry_and_metadata() {
+    let mut reg = neolang::reflection::ReflectionRegistry::new();
+    reg.register_struct(neolang::reflection::ReflectStruct {
+        name: "Vec2".to_string(),
+        total_size: 8,
+        fields: vec![
+            neolang::reflection::ReflectField {
+                name: "x".to_string(),
+                offset: 0,
+                size: 4,
+                type_name: "f32".to_string(),
+            },
+            neolang::reflection::ReflectField {
+                name: "y".to_string(),
+                offset: 4,
+                size: 4,
+                type_name: "f32".to_string(),
+            },
+        ],
+    });
+
+    reg.register_table(neolang::reflection::ReflectTable {
+        name: "Particles".to_string(),
+        cap: Some(65536),
+        columns: vec![
+            neolang::reflection::ReflectColumn {
+                name: "pos.x".to_string(),
+                bit_idx: 0,
+                elem_size: 4,
+            },
+            neolang::reflection::ReflectColumn {
+                name: "pos.y".to_string(),
+                bit_idx: 1,
+                elem_size: 4,
+            },
+        ],
+    });
+
+    assert!(reg.get_struct("Vec2").is_some());
+    assert!(reg.get_table("Particles").is_some());
+
+    let bytes = reg.serialize_to_bytes();
+    assert!(bytes.starts_with(b"NEOREFL1"));
+
+    let pe = neolang::pe::PeEmitter::with_reflection(&[0xC3], 0, &bytes);
+    let path = std::path::PathBuf::from("target/test_reflected.exe");
+    assert!(pe.write_exe(&path).is_ok());
+    assert!(path.exists());
+}
+
+#[test]
+fn test_parallel_dispatcher_rows_and_hazards() {
+    let dispatcher = neolang::parallel::ParallelDispatcher::new();
+    let mut data = vec![0u32; 1000];
+    let ptr = data.as_mut_ptr() as usize;
+
+    dispatcher.dispatch_rows(1000, move |start, end| {
+        let base = ptr as *mut u32;
+        for i in start..end {
+            unsafe {
+                *base.add(i as usize) = i * 2;
+            }
+        }
+    });
+
+    for i in 0..1000 {
+        assert_eq!(data[i], i as u32 * 2);
+    }
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    let flag_a = Arc::new(AtomicU32::new(0));
+    let flag_b = Arc::new(AtomicU32::new(0));
+
+    let fa = Arc::clone(&flag_a);
+    let fb = Arc::clone(&flag_b);
+
+    dispatcher.dispatch_two_tasks(
+        false,
+        move || {
+            fa.store(1, Ordering::SeqCst);
+        },
+        move || {
+            fb.store(2, Ordering::SeqCst);
+        },
+    );
+
+    assert_eq!(flag_a.load(Ordering::SeqCst), 1);
+    assert_eq!(flag_b.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_runtime_builtin_calls() {
+    let src = r#"
+fn main() -> int:
+    assert_eq(10 + 5, 15)
+    print(15)
+    return 15
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let main_offset = module.entry_point.expect("main entry point found");
+
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(main_offset);
+        assert_eq!(result, 15);
+    }
+}
+
+#[test]
+fn test_sys_avx2_vector_execution() {
+    let src = r#"
+struct Vec2:
+    x: f32
+    y: f32
+
+table Particles(cap = 65536):
+    pos: Vec2
+    vel: Vec2
+
+sys integrate_motion(mut p: Particles, dt: f32):
+    loop i in p.rows:
+        p.pos.x[i] += p.vel.x[i] * dt
+        p.pos.y[i] += p.vel.y[i] * dt
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let sys_offset = module.sys_offsets[0].expect("sys offset found");
+
+    let mut table = TableStorage::new(&[4, 4, 4, 4], 64);
+    for i in 0..16 {
+        table.spawn();
+        let px = table.column_ptr(0) as *mut f32;
+        let py = table.column_ptr(1) as *mut f32;
+        let vx = table.column_ptr(2) as *mut f32;
+        let vy = table.column_ptr(3) as *mut f32;
+        unsafe {
+            *px.add(i) = 10.0 + i as f32;
+            *py.add(i) = 20.0 + i as f32;
+            *vx.add(i) = 2.0;
+            *vy.add(i) = 4.0;
+        }
+    }
+
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let sys_fn: extern "C" fn(*mut neolang::table::TableHeader, u64) = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(sys_offset))
+        };
+        let mut header = table.as_header();
+        let dt_bits = 0.5f32.to_bits() as u64;
+        sys_fn(&mut header, dt_bits);
+
+        let px = table.column_ptr(0) as *mut f32;
+        let py = table.column_ptr(1) as *mut f32;
+        for i in 0..16 {
+            unsafe {
+                let expected_x = (10.0 + i as f32) + 2.0 * 0.5;
+                let expected_y = (20.0 + i as f32) + 4.0 * 0.5;
+                assert_eq!(*px.add(i), expected_x);
+                assert_eq!(*py.add(i), expected_y);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_arbitrary_sys_columns_and_operations() {
+    let src = r#"
+table Enemies(cap = 1024):
+    health: f32
+    shield: f32
+    armor: f32
+
+sys apply_damage(mut e: Enemies, mult: f32):
+    loop i in e.rows:
+        e.health[i] -= e.shield[i] * mult
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let sys_offset = module.sys_offsets[0].expect("sys offset found");
+
+    let mut table = TableStorage::new(&[4, 4, 4], 64);
+    for i in 0..8 {
+        table.spawn();
+        let h = table.column_ptr(0) as *mut f32;
+        let s = table.column_ptr(1) as *mut f32;
+        let a = table.column_ptr(2) as *mut f32;
+        unsafe {
+            *h.add(i) = 100.0;
+            *s.add(i) = 10.0 + (i as f32) * 2.0;
+            *a.add(i) = 5.0;
+        }
+    }
+
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let sys_fn: extern "C" fn(*mut neolang::table::TableHeader, u64) = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(sys_offset))
+        };
+        let mut header = table.as_header();
+        let mult_bits = 1.5f32.to_bits() as u64;
+        sys_fn(&mut header, mult_bits);
+
+        let h = table.column_ptr(0) as *mut f32;
+        for i in 0..8 {
+            unsafe {
+                let shield_val = 10.0 + (i as f32) * 2.0;
+                let expected_h = 100.0 - shield_val * 1.5;
+                assert_eq!(*h.add(i), expected_h);
+            }
+        }
+    }
+}

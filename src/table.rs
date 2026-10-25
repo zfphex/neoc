@@ -14,6 +14,16 @@ pub struct Slot {
     pub generation: u32,
 }
 
+#[repr(C)]
+pub struct TableHeader {
+    pub count: u32,
+    pub capacity: u32,
+    pub free_head: u32,
+    pub slots: *mut Slot,
+    pub dense_to_slot: *mut u32,
+    pub columns: *mut *mut u8,
+}
+
 pub struct TableStorage {
     pub count: u32,
     pub capacity: u32,
@@ -199,6 +209,17 @@ impl TableStorage {
 
     pub fn column_ptr(&self, col_idx: usize) -> *mut u8 {
         self.columns[col_idx]
+    }
+
+    pub fn as_header(&mut self) -> TableHeader {
+        TableHeader {
+            count: self.count,
+            capacity: self.capacity,
+            free_head: self.free_head,
+            slots: self.slots,
+            dense_to_slot: self.dense_to_slot,
+            columns: self.columns.as_mut_ptr(),
+        }
     }
 }
 

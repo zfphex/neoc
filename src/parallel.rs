@@ -88,3 +88,72 @@ impl ParallelPipeline {
     }
 }
 
+pub struct ParallelDispatcher {
+    num_threads: usize,
+}
+
+impl Default for ParallelDispatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ParallelDispatcher {
+    pub fn new() -> Self {
+        let num_threads = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        Self { num_threads }
+    }
+
+    pub fn dispatch_rows<F>(&self, total_rows: u32, f: F)
+    where
+        F: Fn(u32, u32) + Send + Sync + 'static + Copy,
+    {
+        if total_rows == 0 {
+            return;
+        }
+
+        let threads = self.num_threads.min(total_rows as usize).max(1);
+        let chunk_size = (total_rows + threads as u32 - 1) / threads as u32;
+        let mut handles = Vec::with_capacity(threads);
+
+        for t in 0..threads {
+            let start = t as u32 * chunk_size;
+            let end = ((t as u32 + 1) * chunk_size).min(total_rows);
+            if start >= end {
+                break;
+            }
+
+            let handle = thread::spawn(move || {
+                f(start, end);
+            });
+            handles.push(handle);
+        }
+
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn dispatch_two_tasks<F1, F2>(
+        &self,
+        conflict: bool,
+        task_a: F1,
+        task_b: F2,
+    ) where
+        F1: FnOnce() + Send + 'static,
+        F2: FnOnce() + Send + 'static,
+    {
+        if conflict {
+            task_a();
+            task_b();
+        } else {
+            let handle_a = thread::spawn(task_a);
+            let handle_b = thread::spawn(task_b);
+            let _ = handle_a.join();
+            let _ = handle_b.join();
+        }
+    }
+}
+
