@@ -1,0 +1,32 @@
+struct Vec2:
+    x: f32
+    y: f32
+
+table Particles(cap = 65536):
+    pos: Vec2
+    vel: Vec2
+    health: f32
+    active: b8
+
+view Collider:
+    pos: Vec2
+    vel: Vec2
+    radius: f32
+
+proto Integrator:
+    step: sys(mut c: Collider, dt: f32) reads(pos, vel) writes(pos)
+    dampen: sys(mut c: Collider, factor: f32) reads(vel) writes(vel)
+
+sys integrate_motion(mut p: Particles, dt: f32):
+    loop i in p.rows where p.active[i]:
+        p.pos.x[i] += p.vel.x[i] * dt
+        p.pos.y[i] += p.vel.y[i] * dt
+
+fn first_half(data: [f32]) -> [f32] from data:
+    data[0..data.len() / 2]
+
+fn main():
+    scope:
+        task1 = spawn integrate_motion(world.particles, 0.016)
+    parallel:
+        integrate_motion(world.particles, 0.016)

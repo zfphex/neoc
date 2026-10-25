@@ -70,8 +70,24 @@ pub enum UnaryOp {
 pub struct Param {
     pub is_ref: bool,
     pub is_mut: bool,
+    pub is_own: bool,
     pub name: (u32, u32),
     pub ty: TypeId,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProtoSlot {
+    pub name: (u32, u32),
+    pub params: List<Param>,
+    pub return_type: Option<TypeId>,
+    pub reads: List<(u32, u32)>,
+    pub writes: List<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BindMapping {
+    pub slot: (u32, u32),
+    pub sys_fn: (u32, u32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +128,7 @@ pub enum ExprKind {
     IfLet(PatternId, ExprId, List<StmtId>, List<StmtId>),
     Match(ExprId, List<MatchArm>),
     GenericInst(ExprId, List<TypeId>),
+    Spawn(ExprId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,6 +150,25 @@ pub enum StmtKind {
     Loop {
         var: (u32, u32),
         range: ExprId,
+        where_cond: Option<ExprId>,
+        body: List<StmtId>,
+    },
+    Scope {
+        body: List<StmtId>,
+    },
+    Parallel {
+        body: List<StmtId>,
+    },
+    ParallelLoop {
+        is_gpu: bool,
+        var: (u32, u32),
+        range: ExprId,
+        where_cond: Option<ExprId>,
+        body: List<StmtId>,
+    },
+    With {
+        is_mut: bool,
+        target: ExprId,
         body: List<StmtId>,
     },
     Break,
@@ -154,7 +190,31 @@ pub enum DeclKind {
         name: (u32, u32),
         params: List<Param>,
         return_type: Option<TypeId>,
+        from_source: Option<(u32, u32)>,
         body: List<StmtId>,
+    },
+    Table {
+        name: (u32, u32),
+        cap: Option<u64>,
+        fields: List<Param>,
+    },
+    Sys {
+        name: (u32, u32),
+        params: List<Param>,
+        body: List<StmtId>,
+    },
+    View {
+        name: (u32, u32),
+        fields: List<Param>,
+    },
+    Proto {
+        name: (u32, u32),
+        slots: List<ProtoSlot>,
+    },
+    Bind {
+        name: (u32, u32),
+        proto: (u32, u32),
+        mappings: List<BindMapping>,
     },
 }
 
@@ -162,6 +222,7 @@ pub enum DeclKind {
 pub enum TypeKind {
     Named((u32, u32)),
     Generic((u32, u32), List<TypeId>),
+    Slice(TypeId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -189,6 +250,8 @@ pub struct AstArena {
     pub params: Vec<Param>,
     pub variants: Vec<EnumVariant>,
     pub match_arms: Vec<MatchArm>,
+    pub proto_slots: Vec<ProtoSlot>,
+    pub bind_mappings: Vec<BindMapping>,
 }
 
 fn alloc_list<T>(buf: &mut Vec<T>, items: impl IntoIterator<Item = T>) -> List<T> {
@@ -220,6 +283,8 @@ impl AstArena {
             params: Vec::with_capacity(64),
             variants: Vec::with_capacity(64),
             match_arms: Vec::with_capacity(64),
+            proto_slots: Vec::with_capacity(32),
+            bind_mappings: Vec::with_capacity(32),
         }
     }
 
@@ -308,6 +373,20 @@ impl AstArena {
         alloc_list(&mut self.match_arms, items)
     }
 
+    pub fn alloc_proto_slots(
+        &mut self,
+        items: impl IntoIterator<Item = ProtoSlot>,
+    ) -> List<ProtoSlot> {
+        alloc_list(&mut self.proto_slots, items)
+    }
+
+    pub fn alloc_bind_mappings(
+        &mut self,
+        items: impl IntoIterator<Item = BindMapping>,
+    ) -> List<BindMapping> {
+        alloc_list(&mut self.bind_mappings, items)
+    }
+
     pub fn expr_slice(&self, list: List<ExprId>) -> &[ExprId] {
         list_slice(&self.expr_list, list)
     }
@@ -348,6 +427,14 @@ impl AstArena {
         list_slice(&self.match_arms, list)
     }
 
+    pub fn proto_slot_slice(&self, list: List<ProtoSlot>) -> &[ProtoSlot] {
+        list_slice(&self.proto_slots, list)
+    }
+
+    pub fn bind_mapping_slice(&self, list: List<BindMapping>) -> &[BindMapping] {
+        list_slice(&self.bind_mappings, list)
+    }
+
     pub fn clear(&mut self) {
         self.exprs.clear();
         self.stmts.clear();
@@ -364,5 +451,7 @@ impl AstArena {
         self.params.clear();
         self.variants.clear();
         self.match_arms.clear();
+        self.proto_slots.clear();
+        self.bind_mappings.clear();
     }
 }

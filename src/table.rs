@@ -1,0 +1,226 @@
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Handle {
+    pub slot_idx: u32,
+    pub generation: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Slot {
+    pub dense_idx: u32,
+    pub generation: u32,
+}
+
+pub struct TableStorage {
+    pub count: u32,
+    pub capacity: u32,
+    pub free_head: u32,
+    pub num_columns: u32,
+    pub column_elem_sizes: Vec<usize>,
+    pub slots: *mut Slot,
+    pub slots_capacity: u32,
+    pub dense_to_slot: *mut u32,
+    pub columns: Vec<*mut u8>,
+}
+
+impl TableStorage {
+    pub fn new(column_elem_sizes: &[usize], initial_cap: u32) -> Self {
+        let capacity = if initial_cap == 0 { 64 } else { (initial_cap + 15) & !15 };
+        let num_columns = column_elem_sizes.len() as u32;
+
+        let slots_layout = Layout::array::<Slot>(capacity as usize).unwrap();
+        let slots = unsafe { alloc_zeroed(slots_layout) as *mut Slot };
+
+        let dense_layout = Layout::array::<u32>(capacity as usize).unwrap();
+        let dense_to_slot = unsafe { alloc_zeroed(dense_layout) as *mut u32 };
+
+        unsafe {
+            for i in 0..capacity {
+                let next = if i + 1 < capacity { i + 1 } else { u32::MAX };
+                (*slots.add(i as usize)).dense_idx = next;
+                (*slots.add(i as usize)).generation = 1;
+            }
+        }
+
+        let mut columns = Vec::with_capacity(num_columns as usize);
+        for &elem_size in column_elem_sizes {
+            let padded_rows = ((capacity + 15) & !15) as usize;
+            let col_bytes = (padded_rows * elem_size + 63) & !63;
+            let layout = Layout::from_size_align(col_bytes, 64).unwrap();
+            let col_ptr = unsafe { alloc_zeroed(layout) };
+            columns.push(col_ptr);
+        }
+
+        Self {
+            count: 0,
+            capacity,
+            free_head: 0,
+            num_columns,
+            column_elem_sizes: column_elem_sizes.to_vec(),
+            slots,
+            slots_capacity: capacity,
+            dense_to_slot,
+            columns,
+        }
+    }
+
+    pub fn reserve(&mut self, new_cap: u32) {
+        if new_cap <= self.capacity {
+            return;
+        }
+        let padded_cap = ((new_cap + 15) & !15) as usize;
+
+        let old_slots_layout = Layout::array::<Slot>(self.slots_capacity as usize).unwrap();
+        let new_slots_layout = Layout::array::<Slot>(padded_cap).unwrap();
+        let new_slots = unsafe { alloc_zeroed(new_slots_layout) as *mut Slot };
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.slots, new_slots, self.slots_capacity as usize);
+            for i in self.slots_capacity as usize..padded_cap {
+                let next = if i + 1 < padded_cap { (i + 1) as u32 } else { self.free_head };
+                (*new_slots.add(i)).dense_idx = next;
+                (*new_slots.add(i)).generation = 1;
+            }
+            dealloc(self.slots as *mut u8, old_slots_layout);
+        }
+        self.free_head = self.slots_capacity;
+        self.slots = new_slots;
+
+        let old_dense_layout = Layout::array::<u32>(self.capacity as usize).unwrap();
+        let new_dense_layout = Layout::array::<u32>(padded_cap).unwrap();
+        let new_dense = unsafe { alloc_zeroed(new_dense_layout) as *mut u32 };
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.dense_to_slot, new_dense, self.count as usize);
+            dealloc(self.dense_to_slot as *mut u8, old_dense_layout);
+        }
+        self.dense_to_slot = new_dense;
+
+        for (c_idx, col_ptr) in self.columns.iter_mut().enumerate() {
+            let elem_size = self.column_elem_sizes[c_idx];
+            let old_bytes = (((self.capacity + 15) & !15) as usize * elem_size + 63) & !63;
+            let new_bytes = (padded_cap * elem_size + 63) & !63;
+
+            let old_layout = Layout::from_size_align(old_bytes, 64).unwrap();
+            let new_layout = Layout::from_size_align(new_bytes, 64).unwrap();
+
+            let new_col = unsafe { alloc_zeroed(new_layout) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(*col_ptr, new_col, self.count as usize * elem_size);
+                dealloc(*col_ptr, old_layout);
+            }
+            *col_ptr = new_col;
+        }
+
+        self.capacity = padded_cap as u32;
+        self.slots_capacity = padded_cap as u32;
+    }
+
+    pub fn spawn(&mut self) -> Handle {
+        if self.count >= self.capacity {
+            self.reserve(self.capacity * 2);
+        }
+
+        let slot_idx = self.free_head;
+        assert!(slot_idx != u32::MAX, "Table slots exhausted");
+
+        let dense_idx = self.count;
+        self.count += 1;
+
+        unsafe {
+            let slot = &mut *self.slots.add(slot_idx as usize);
+            self.free_head = slot.dense_idx;
+            slot.dense_idx = dense_idx;
+            let generation = slot.generation;
+
+            *self.dense_to_slot.add(dense_idx as usize) = slot_idx;
+
+            Handle {
+                slot_idx,
+                generation,
+            }
+        }
+    }
+
+    pub fn destroy(&mut self, handle: Handle) -> bool {
+        if handle.slot_idx >= self.slots_capacity {
+            return false;
+        }
+
+        unsafe {
+            let slot = &mut *self.slots.add(handle.slot_idx as usize);
+            if slot.generation != handle.generation {
+                return false;
+            }
+
+            let victim_dense = slot.dense_idx;
+            let last_dense = self.count - 1;
+
+            if victim_dense != last_dense {
+                for (c_idx, &col_ptr) in self.columns.iter().enumerate() {
+                    let elem_size = self.column_elem_sizes[c_idx];
+                    let src = col_ptr.add(last_dense as usize * elem_size);
+                    let dst = col_ptr.add(victim_dense as usize * elem_size);
+                    std::ptr::copy_nonoverlapping(src, dst, elem_size);
+                }
+
+                let moved_slot_idx = *self.dense_to_slot.add(last_dense as usize);
+                *self.dense_to_slot.add(victim_dense as usize) = moved_slot_idx;
+                (*self.slots.add(moved_slot_idx as usize)).dense_idx = victim_dense;
+            }
+
+            self.count -= 1;
+            slot.generation = slot.generation.wrapping_add(1);
+            if slot.generation == 0 {
+                slot.generation = 1;
+            }
+            slot.dense_idx = self.free_head;
+            self.free_head = handle.slot_idx;
+
+            true
+        }
+    }
+
+    pub fn get_row(&self, handle: Handle) -> Option<u32> {
+        if handle.slot_idx >= self.slots_capacity {
+            return None;
+        }
+        unsafe {
+            let slot = &*self.slots.add(handle.slot_idx as usize);
+            if slot.generation == handle.generation {
+                Some(slot.dense_idx)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn column_ptr(&self, col_idx: usize) -> *mut u8 {
+        self.columns[col_idx]
+    }
+}
+
+impl Drop for TableStorage {
+    fn drop(&mut self) {
+        if self.capacity == 0 {
+            return;
+        }
+        unsafe {
+            let slots_layout = Layout::array::<Slot>(self.slots_capacity as usize).unwrap();
+            dealloc(self.slots as *mut u8, slots_layout);
+
+            let dense_layout = Layout::array::<u32>(self.capacity as usize).unwrap();
+            dealloc(self.dense_to_slot as *mut u8, dense_layout);
+
+            let padded_rows = ((self.capacity + 15) & !15) as usize;
+            for (c_idx, &col_ptr) in self.columns.iter().enumerate() {
+                let elem_size = self.column_elem_sizes[c_idx];
+                let col_bytes = (padded_rows * elem_size + 63) & !63;
+                let layout = Layout::from_size_align(col_bytes, 64).unwrap();
+                dealloc(col_ptr, layout);
+            }
+        }
+    }
+}

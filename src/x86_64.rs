@@ -1,0 +1,316 @@
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Reg {
+    Rax = 0,
+    Rcx = 1,
+    Rdx = 2,
+    Rbx = 3,
+    Rsp = 4,
+    Rbp = 5,
+    Rsi = 6,
+    Rdi = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cond {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Reloc {
+    pub symbol_id: u32,
+    pub patch_offset: usize,
+}
+
+pub struct Assembler {
+    pub code: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+}
+
+impl Assembler {
+    pub fn new() -> Self {
+        Self {
+            code: Vec::with_capacity(4096),
+            relocs: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline(always)]
+    pub fn emit_u8(&mut self, b: u8) {
+        self.code.push(b);
+    }
+
+    #[inline(always)]
+    pub fn emit_u32(&mut self, val: u32) {
+        self.code.extend_from_slice(&val.to_le_bytes());
+    }
+
+    #[inline(always)]
+    pub fn emit_u64(&mut self, val: u64) {
+        self.code.extend_from_slice(&val.to_le_bytes());
+    }
+
+    pub fn push_reg(&mut self, reg: Reg) {
+        let r = reg as u8;
+        if r >= 8 {
+            self.emit_u8(0x41);
+            self.emit_u8(0x50 + (r - 8));
+        } else {
+            self.emit_u8(0x50 + r);
+        }
+    }
+
+    pub fn pop_reg(&mut self, reg: Reg) {
+        let r = reg as u8;
+        if r >= 8 {
+            self.emit_u8(0x41);
+            self.emit_u8(0x58 + (r - 8));
+        } else {
+            self.emit_u8(0x58 + r);
+        }
+    }
+
+    pub fn prologue(&mut self, stack_size: u32) {
+        self.push_reg(Reg::Rbp);
+        self.emit_u8(0x48);
+        self.emit_u8(0x89);
+        self.emit_u8(0xE5);
+        if stack_size > 0 {
+            let aligned = (stack_size + 15) & !15;
+            self.emit_u8(0x48);
+            self.emit_u8(0x81);
+            self.emit_u8(0xEC);
+            self.emit_u32(aligned);
+        }
+    }
+
+    pub fn epilogue(&mut self) {
+        self.emit_u8(0xC9);
+        self.emit_u8(0xC3);
+    }
+
+    pub fn mov_reg_imm64(&mut self, reg: Reg, imm: u64) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0xB8 + (r & 7));
+        self.emit_u64(imm);
+    }
+
+    pub fn mov_reg_reg(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if s >= 8 { 4 } else { 0 }) | (if d >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x89);
+        self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
+    }
+
+    pub fn mov_mem_reg(&mut self, base: Reg, offset: i32, src: Reg) {
+        let b = base as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if s >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x89);
+        self.emit_modrm_disp(s & 7, b & 7, offset);
+    }
+
+    pub fn mov_reg_mem(&mut self, dst: Reg, base: Reg, offset: i32) {
+        let d = dst as u8;
+        let b = base as u8;
+        let rex = 0x48 | (if d >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x8B);
+        self.emit_modrm_disp(d & 7, b & 7, offset);
+    }
+
+    pub fn add_reg_reg(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if s >= 8 { 4 } else { 0 }) | (if d >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x01);
+        self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
+    }
+
+    pub fn sub_reg_reg(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if s >= 8 { 4 } else { 0 }) | (if d >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x29);
+        self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
+    }
+
+    pub fn imul_reg_reg(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if d >= 8 { 4 } else { 0 }) | (if s >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xAF);
+        self.emit_u8(0xC0 | ((d & 7) << 3) | (s & 7));
+    }
+
+    pub fn cmp_reg_reg(&mut self, a: Reg, b: Reg) {
+        let ra = a as u8;
+        let rb = b as u8;
+        let rex = 0x48 | (if rb >= 8 { 4 } else { 0 }) | (if ra >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x39);
+        self.emit_u8(0xC0 | ((rb & 7) << 3) | (ra & 7));
+    }
+
+    pub fn jmp_rel32(&mut self, rel32: i32) {
+        self.emit_u8(0xE9);
+        self.emit_u32(rel32 as u32);
+    }
+
+    pub fn jcc_rel32(&mut self, cond: Cond, rel32: i32) {
+        self.emit_u8(0x0F);
+        let op = match cond {
+            Cond::Eq => 0x84,
+            Cond::NotEq => 0x85,
+            Cond::Lt => 0x8C,
+            Cond::LtEq => 0x8E,
+            Cond::Gt => 0x8F,
+            Cond::GtEq => 0x8D,
+        };
+        self.emit_u8(op);
+        self.emit_u32(rel32 as u32);
+    }
+
+    pub fn call_rel32(&mut self, symbol_id: u32) {
+        self.emit_u8(0xE8);
+        let patch_offset = self.code.len();
+        self.emit_u32(0);
+        self.relocs.push(Reloc {
+            symbol_id,
+            patch_offset,
+        });
+    }
+
+    pub fn vmovups_ymm_mem(&mut self, ymm: u8, base: Reg, offset: i32) {
+        let b = base as u8;
+        let r_bit = if ymm >= 8 { 0 } else { 0x80 };
+        let b_bit = if b >= 8 { 0 } else { 0x20 };
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(0x7D);
+        self.emit_u8(0x10);
+        self.emit_modrm_disp(ymm & 7, b & 7, offset);
+    }
+
+    pub fn vmovups_mem_ymm(&mut self, base: Reg, offset: i32, ymm: u8) {
+        let b = base as u8;
+        let r_bit = if ymm >= 8 { 0 } else { 0x80 };
+        let b_bit = if b >= 8 { 0 } else { 0x20 };
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(0x7D);
+        self.emit_u8(0x11);
+        self.emit_modrm_disp(ymm & 7, b & 7, offset);
+    }
+
+    pub fn vaddps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x04 | 0x01);
+        self.emit_u8(0x58);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    pub fn vmulps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x04 | 0x01);
+        self.emit_u8(0x59);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    fn emit_modrm_disp(&mut self, reg: u8, base: u8, offset: i32) {
+        if offset >= -128 && offset <= 127 {
+            self.emit_u8(0x40 | (reg << 3) | base);
+            self.emit_u8(offset as u8);
+        } else {
+            self.emit_u8(0x80 | (reg << 3) | base);
+            self.emit_u32(offset as u32);
+        }
+    }
+
+    pub fn backpatch(&mut self, symbol_offsets: &[Option<usize>]) {
+        for r in &self.relocs {
+            if let Some(target_offset) = symbol_offsets.get(r.symbol_id as usize).copied().flatten() {
+                let next_ip = r.patch_offset + 4;
+                let rel32 = (target_offset as i64 - next_ip as i64) as i32;
+                let bytes = rel32.to_le_bytes();
+                self.code[r.patch_offset..r.patch_offset + 4].copy_from_slice(&bytes);
+            }
+        }
+    }
+}
+
+pub struct RegAlloc {
+    var_locations: Vec<VarLoc>,
+    next_stack_offset: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum VarLoc {
+    Register(Reg),
+    Stack(i32),
+}
+
+const GP_REGISTER_POOL: [Reg; 6] = [
+    Reg::Rbx,
+    Reg::R12,
+    Reg::R13,
+    Reg::R14,
+    Reg::R15,
+    Reg::Rsi,
+];
+
+impl RegAlloc {
+    pub fn new() -> Self {
+        Self {
+            var_locations: Vec::with_capacity(32),
+            next_stack_offset: 8,
+        }
+    }
+
+    pub fn alloc_var(&mut self) -> VarLoc {
+        let idx = self.var_locations.len();
+        let loc = if idx < GP_REGISTER_POOL.len() {
+            VarLoc::Register(GP_REGISTER_POOL[idx])
+        } else {
+            let offset = self.next_stack_offset;
+            self.next_stack_offset += 8;
+            VarLoc::Stack(offset)
+        };
+        self.var_locations.push(loc);
+        loc
+    }
+
+    pub fn total_stack_bytes(&self) -> u32 {
+        self.next_stack_offset as u32
+    }
+}

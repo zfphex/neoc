@@ -1,0 +1,709 @@
+use rustc_hash::FxHashMap;
+use crate::ast::*;
+
+pub const TYPE_VOID: u32 = 0;
+pub const TYPE_BOOL: u32 = 1;
+pub const TYPE_I8: u32 = 2;
+pub const TYPE_I16: u32 = 3;
+pub const TYPE_I32: u32 = 4;
+pub const TYPE_I64: u32 = 5;
+pub const TYPE_U8: u32 = 6;
+pub const TYPE_U16: u32 = 7;
+pub const TYPE_U32: u32 = 8;
+pub const TYPE_U64: u32 = 9;
+pub const TYPE_F32: u32 = 10;
+pub const TYPE_F64: u32 = 11;
+pub const TYPE_STR: u32 = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SemType {
+    Void,
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+    Str,
+    Slice(u32),
+    Handle(u32),
+    Struct(u32),
+    Enum(u32),
+    Table(u32),
+    View(u32),
+}
+
+impl SemType {
+    pub fn size_bytes(self, sema: &Sema) -> usize {
+        match self {
+            SemType::Void => 0,
+            SemType::Bool | SemType::I8 | SemType::U8 => 1,
+            SemType::I16 | SemType::U16 => 2,
+            SemType::I32 | SemType::U32 | SemType::F32 => 4,
+            SemType::I64 | SemType::U64 | SemType::F64 | SemType::Str => 8,
+            SemType::Slice(_) => 16,
+            SemType::Handle(_) => 8,
+            SemType::Struct(id) => {
+                let s = &sema.structs[id as usize];
+                s.total_size
+            }
+            SemType::Enum(_) => 16,
+            SemType::Table(_) => 8,
+            SemType::View(_) => 8,
+        }
+    }
+}
+
+pub struct StructField {
+    pub name: String,
+    pub ty: SemType,
+    pub offset: usize,
+}
+
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<StructField>,
+    pub total_size: usize,
+}
+
+pub struct TableColumn {
+    pub name: String,
+    pub ty: SemType,
+    pub bit_idx: u8,
+}
+
+pub struct TableDef {
+    pub name: String,
+    pub cap: Option<u64>,
+    pub columns: Vec<TableColumn>,
+    pub column_map: FxHashMap<String, u8>,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TableAccessMask {
+    pub read_mask: u64,
+    pub write_mask: u64,
+}
+
+impl TableAccessMask {
+    #[inline(always)]
+    pub fn conflicts_with(self, other: TableAccessMask) -> bool {
+        let hazard_a = self.write_mask & (other.read_mask | other.write_mask);
+        let hazard_b = other.write_mask & self.read_mask;
+        (hazard_a | hazard_b) != 0
+    }
+}
+
+pub struct SysDef {
+    pub name: String,
+    pub table_param: String,
+    pub table_id: u32,
+    pub access_mask: TableAccessMask,
+}
+
+pub struct ViewDef {
+    pub name: String,
+    pub fields: Vec<(String, SemType)>,
+}
+
+pub struct ProtoSlotDef {
+    pub name: String,
+    pub read_cols: Vec<String>,
+    pub write_cols: Vec<String>,
+}
+
+pub struct ProtoDef {
+    pub name: String,
+    pub slots: Vec<ProtoSlotDef>,
+}
+
+pub struct BindDef {
+    pub name: String,
+    pub proto_name: String,
+    pub mappings: Vec<(String, String)>,
+}
+
+pub struct FnDef {
+    pub name: String,
+    pub params: Vec<(String, SemType, PassMode)>,
+    pub ret_type: SemType,
+    pub from_source: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PassMode {
+    Borrow,
+    BorrowMut,
+    Own,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VarState {
+    Uninit,
+    Init,
+    Moved,
+}
+
+pub struct VarInfo {
+    pub name: String,
+    pub ty: SemType,
+    pub mode: PassMode,
+    pub state: VarState,
+    pub borrow_count: u32,
+}
+
+pub struct Sema {
+    pub types: Vec<SemType>,
+    pub structs: Vec<StructDef>,
+    pub struct_map: FxHashMap<String, u32>,
+    pub tables: Vec<TableDef>,
+    pub table_map: FxHashMap<String, u32>,
+    pub sys_funcs: Vec<SysDef>,
+    pub sys_map: FxHashMap<String, u32>,
+    pub views: Vec<ViewDef>,
+    pub view_map: FxHashMap<String, u32>,
+    pub protos: Vec<ProtoDef>,
+    pub proto_map: FxHashMap<String, u32>,
+    pub binds: Vec<BindDef>,
+    pub bind_map: FxHashMap<String, u32>,
+    pub functions: Vec<FnDef>,
+    pub fn_map: FxHashMap<String, u32>,
+    pub vars: Vec<VarInfo>,
+    pub errors: Vec<String>,
+}
+
+impl Sema {
+    pub fn new() -> Self {
+        let mut sema = Self {
+            types: Vec::with_capacity(64),
+            structs: Vec::with_capacity(32),
+            struct_map: FxHashMap::default(),
+            tables: Vec::with_capacity(32),
+            table_map: FxHashMap::default(),
+            sys_funcs: Vec::with_capacity(32),
+            sys_map: FxHashMap::default(),
+            views: Vec::with_capacity(32),
+            view_map: FxHashMap::default(),
+            protos: Vec::with_capacity(32),
+            proto_map: FxHashMap::default(),
+            binds: Vec::with_capacity(32),
+            bind_map: FxHashMap::default(),
+            functions: Vec::with_capacity(64),
+            fn_map: FxHashMap::default(),
+            vars: Vec::with_capacity(64),
+            errors: Vec::new(),
+        };
+
+        sema.types.push(SemType::Void);
+        sema.types.push(SemType::Bool);
+        sema.types.push(SemType::I8);
+        sema.types.push(SemType::I16);
+        sema.types.push(SemType::I32);
+        sema.types.push(SemType::I64);
+        sema.types.push(SemType::U8);
+        sema.types.push(SemType::U16);
+        sema.types.push(SemType::U32);
+        sema.types.push(SemType::U64);
+        sema.types.push(SemType::F32);
+        sema.types.push(SemType::F64);
+        sema.types.push(SemType::Str);
+
+        sema
+    }
+
+    pub fn resolve_type_name(&self, name: &str) -> Option<SemType> {
+        match name {
+            "void" => Some(SemType::Void),
+            "bool" | "b8" => Some(SemType::Bool),
+            "i8" => Some(SemType::I8),
+            "i16" => Some(SemType::I16),
+            "i32" | "int" => Some(SemType::I32),
+            "i64" => Some(SemType::I64),
+            "u8" => Some(SemType::U8),
+            "u16" => Some(SemType::U16),
+            "u32" => Some(SemType::U32),
+            "u64" => Some(SemType::U64),
+            "f32" | "float" => Some(SemType::F32),
+            "f64" => Some(SemType::F64),
+            "str" | "String" => Some(SemType::Str),
+            _ => {
+                if let Some(&id) = self.struct_map.get(name) {
+                    Some(SemType::Struct(id))
+                } else if let Some(&id) = self.table_map.get(name) {
+                    Some(SemType::Table(id))
+                } else if let Some(&id) = self.view_map.get(name) {
+                    Some(SemType::View(id))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn resolve_ast_type(&self, arena: &AstArena, src: &str, ty_id: TypeId) -> SemType {
+        match arena.types[ty_id.0 as usize] {
+            TypeKind::Named(span) => {
+                let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+                self.resolve_type_name(name).unwrap_or(SemType::Void)
+            }
+            TypeKind::Generic(span, args) => {
+                let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+                let arg_slice = arena.type_slice(args);
+                if name == "Handle" && !arg_slice.is_empty() {
+                    let inner = self.resolve_ast_type(arena, src, arg_slice[0]);
+                    let inner_id = self.type_id_of(inner);
+                    SemType::Handle(inner_id)
+                } else if (name == "Slice" || name == "Vec") && !arg_slice.is_empty() {
+                    let inner = self.resolve_ast_type(arena, src, arg_slice[0]);
+                    let inner_id = self.type_id_of(inner);
+                    SemType::Slice(inner_id)
+                } else {
+                    self.resolve_type_name(name).unwrap_or(SemType::Void)
+                }
+            }
+            TypeKind::Slice(inner_id) => {
+                let inner = self.resolve_ast_type(arena, src, inner_id);
+                let id = self.type_id_of(inner);
+                SemType::Slice(id)
+            }
+        }
+    }
+
+    pub fn type_id_of(&self, ty: SemType) -> u32 {
+        for (i, &t) in self.types.iter().enumerate() {
+            if t == ty {
+                return i as u32;
+            }
+        }
+        self.types.len() as u32
+    }
+
+    pub fn register_decls(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
+        let decl_slice = arena.decl_slice(decls);
+
+        for &decl_id in decl_slice {
+            match arena.decls[decl_id.0 as usize] {
+                DeclKind::Struct { name, fields } => {
+                    let sname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let field_slice = arena.param_slice(fields);
+                    let mut sfields = Vec::with_capacity(field_slice.len());
+                    let mut offset = 0;
+                    for p in field_slice {
+                        let fname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                        let fty = self.resolve_ast_type(arena, src, p.ty);
+                        let size = fty.size_bytes(self);
+                        sfields.push(StructField {
+                            name: fname,
+                            ty: fty,
+                            offset,
+                        });
+                        offset += size;
+                    }
+                    let sid = self.structs.len() as u32;
+                    self.structs.push(StructDef {
+                        name: sname.clone(),
+                        fields: sfields,
+                        total_size: offset,
+                    });
+                    self.struct_map.insert(sname, sid);
+                }
+                DeclKind::Table { name, cap, fields } => {
+                    let tname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let field_slice = arena.param_slice(fields);
+                    let mut columns = Vec::new();
+                    let mut column_map = FxHashMap::default();
+                    let mut bit_idx = 0;
+
+                    for p in field_slice {
+                        let fname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                        let fty = self.resolve_ast_type(arena, src, p.ty);
+
+                        if let SemType::Struct(sid) = fty {
+                            let sdef = &self.structs[sid as usize];
+                            for sf in &sdef.fields {
+                                if bit_idx >= 64 {
+                                    self.errors.push(format!("Table {} exceeds maximum of 64 columns", tname));
+                                    break;
+                                }
+                                let col_name = format!("{}.{}", fname, sf.name);
+                                columns.push(TableColumn {
+                                    name: col_name.clone(),
+                                    ty: sf.ty,
+                                    bit_idx,
+                                });
+                                column_map.insert(col_name, bit_idx);
+                                bit_idx += 1;
+                            }
+                        } else {
+                            if bit_idx >= 64 {
+                                self.errors.push(format!("Table {} exceeds maximum of 64 columns", tname));
+                                break;
+                            }
+                            columns.push(TableColumn {
+                                name: fname.clone(),
+                                ty: fty,
+                                bit_idx,
+                            });
+                            column_map.insert(fname, bit_idx);
+                            bit_idx += 1;
+                        }
+                    }
+
+                    let tid = self.tables.len() as u32;
+                    self.tables.push(TableDef {
+                        name: tname.clone(),
+                        cap,
+                        columns,
+                        column_map,
+                    });
+                    self.table_map.insert(tname, tid);
+                }
+                DeclKind::View { name, fields } => {
+                    let vname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let field_slice = arena.param_slice(fields);
+                    let mut vfields = Vec::with_capacity(field_slice.len());
+                    for p in field_slice {
+                        let fname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                        let fty = self.resolve_ast_type(arena, src, p.ty);
+                        vfields.push((fname, fty));
+                    }
+                    let vid = self.views.len() as u32;
+                    self.views.push(ViewDef {
+                        name: vname.clone(),
+                        fields: vfields,
+                    });
+                    self.view_map.insert(vname, vid);
+                }
+                DeclKind::Proto { name, slots } => {
+                    let pname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let slot_slice = arena.proto_slot_slice(slots);
+                    let mut pslots = Vec::with_capacity(slot_slice.len());
+                    for s in slot_slice {
+                        let sname = src[s.name.0 as usize..s.name.0 as usize + s.name.1 as usize].to_string();
+                        let read_slice = arena.span_slice(s.reads);
+                        let write_slice = arena.span_slice(s.writes);
+                        let rcols = read_slice.iter().map(|sp| src[sp.0 as usize..sp.0 as usize + sp.1 as usize].to_string()).collect();
+                        let wcols = write_slice.iter().map(|sp| src[sp.0 as usize..sp.0 as usize + sp.1 as usize].to_string()).collect();
+                        pslots.push(ProtoSlotDef {
+                            name: sname,
+                            read_cols: rcols,
+                            write_cols: wcols,
+                        });
+                    }
+                    let pid = self.protos.len() as u32;
+                    self.protos.push(ProtoDef {
+                        name: pname.clone(),
+                        slots: pslots,
+                    });
+                    self.proto_map.insert(pname, pid);
+                }
+                DeclKind::Sys { name, params, body } => {
+                    let sys_name = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let param_slice = arena.param_slice(params);
+                    let mut table_param = String::new();
+                    let mut table_id = 0;
+                    if !param_slice.is_empty() {
+                        let p = param_slice[0];
+                        table_param = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                        let ty = self.resolve_ast_type(arena, src, p.ty);
+                        if let SemType::Table(tid) = ty {
+                            table_id = tid;
+                        }
+                    }
+
+                    let mask = self.compute_sys_mask(arena, src, table_id, &table_param, body);
+                    let sys_id = self.sys_funcs.len() as u32;
+                    self.sys_funcs.push(SysDef {
+                        name: sys_name.clone(),
+                        table_param,
+                        table_id,
+                        access_mask: mask,
+                    });
+                    self.sys_map.insert(sys_name, sys_id);
+                }
+                DeclKind::Function { name, params, return_type, from_source, body: _ } => {
+                    let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let param_slice = arena.param_slice(params);
+                    let mut fparams = Vec::with_capacity(param_slice.len());
+                    for p in param_slice {
+                        let pname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                        let pty = self.resolve_ast_type(arena, src, p.ty);
+                        let mode = if p.is_own {
+                            PassMode::Own
+                        } else if p.is_mut {
+                            PassMode::BorrowMut
+                        } else {
+                            PassMode::Borrow
+                        };
+                        fparams.push((pname, pty, mode));
+                    }
+                    let ret_ty = return_type.map(|t| self.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
+                    let from_src = from_source.map(|sp| src[sp.0 as usize..sp.0 as usize + sp.1 as usize].to_string());
+                    let fid = self.functions.len() as u32;
+                    self.functions.push(FnDef {
+                        name: fname.clone(),
+                        params: fparams,
+                        ret_type: ret_ty,
+                        from_source: from_src,
+                    });
+                    self.fn_map.insert(fname, fid);
+                }
+                DeclKind::Bind { name, proto, mappings } => {
+                    let bname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let pname = src[proto.0 as usize..proto.0 as usize + proto.1 as usize].to_string();
+                    let map_slice = arena.bind_mapping_slice(mappings);
+                    let mut bmappings = Vec::with_capacity(map_slice.len());
+                    for m in map_slice {
+                        let slot_name = src[m.slot.0 as usize..m.slot.0 as usize + m.slot.1 as usize].to_string();
+                        let sys_name = src[m.sys_fn.0 as usize..m.sys_fn.0 as usize + m.sys_fn.1 as usize].to_string();
+                        bmappings.push((slot_name, sys_name));
+                    }
+                    let bid = self.binds.len() as u32;
+                    self.binds.push(BindDef {
+                        name: bname.clone(),
+                        proto_name: pname,
+                        mappings: bmappings,
+                    });
+                    self.bind_map.insert(bname, bid);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn check_bind(&self, bind_idx: usize) -> Result<(), String> {
+        let bind = &self.binds[bind_idx];
+        let proto_id = *self.proto_map.get(&bind.proto_name).ok_or_else(|| {
+            format!("Protocol {} not found for bind {}", bind.proto_name, bind.name)
+        })?;
+        let proto = &self.protos[proto_id as usize];
+
+        for slot in &proto.slots {
+            let sys_name = bind.mappings.iter().find(|(s, _)| s == &slot.name).map(|(_, m)| m).ok_or_else(|| {
+                format!("Bind {} missing implementation for slot {}", bind.name, slot.name)
+            })?;
+            let sys_id = *self.sys_map.get(sys_name).ok_or_else(|| {
+                format!("Sys function {} not found for slot {}", sys_name, slot.name)
+            })?;
+            let sys = &self.sys_funcs[sys_id as usize];
+
+            let mut proto_read_mask = 0u64;
+            let mut proto_write_mask = 0u64;
+            if (sys.table_id as usize) < self.tables.len() {
+                let table = &self.tables[sys.table_id as usize];
+                for col in &slot.read_cols {
+                    if let Some(&bit) = table.column_map.get(col) {
+                        proto_read_mask |= 1 << bit;
+                    }
+                }
+                for col in &slot.write_cols {
+                    if let Some(&bit) = table.column_map.get(col) {
+                        proto_write_mask |= 1 << bit;
+                    }
+                }
+            }
+
+            let s_read = sys.access_mask.read_mask;
+            let s_write = sys.access_mask.write_mask;
+            let violation = (s_read & !proto_read_mask) | (s_write & !proto_write_mask);
+            if violation != 0 {
+                return Err(format!(
+                    "Mask check failed for {} in bind {}: sys access exceeds proto slot declaration",
+                    sys_name, bind.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_sys_mask(
+        &self,
+        arena: &AstArena,
+        src: &str,
+        table_id: u32,
+        table_param: &str,
+        body: List<StmtId>,
+    ) -> TableAccessMask {
+        let mut mask = TableAccessMask::default();
+        if (table_id as usize) >= self.tables.len() {
+            return mask;
+        }
+        let table = &self.tables[table_id as usize];
+        let stmts = arena.stmt_slice(body);
+
+        for &stmt_id in stmts {
+            self.walk_stmt_for_mask(arena, src, table, table_param, stmt_id, &mut mask);
+        }
+        mask
+    }
+
+    fn walk_stmt_for_mask(
+        &self,
+        arena: &AstArena,
+        src: &str,
+        table: &TableDef,
+        table_param: &str,
+        stmt_id: StmtId,
+        mask: &mut TableAccessMask,
+    ) {
+        match arena.stmts[stmt_id.0 as usize] {
+            StmtKind::Assign { target, op, value } => {
+                if let Some(col_bit) = self.extract_table_column(arena, src, table_param, target) {
+                    mask.write_mask |= 1 << col_bit;
+                    if op.is_some() {
+                        mask.read_mask |= 1 << col_bit;
+                    }
+                }
+                self.walk_expr_for_mask(arena, src, table, table_param, value, mask);
+            }
+            StmtKind::Expr(expr_id) => {
+                self.walk_expr_for_mask(arena, src, table, table_param, expr_id, mask);
+            }
+            StmtKind::Loop { var: _, range, where_cond, body } => {
+                self.walk_expr_for_mask(arena, src, table, table_param, range, mask);
+                if let Some(wc) = where_cond {
+                    self.walk_expr_for_mask(arena, src, table, table_param, wc, mask);
+                }
+                for &s in arena.stmt_slice(body) {
+                    self.walk_stmt_for_mask(arena, src, table, table_param, s, mask);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_expr_for_mask(
+        &self,
+        arena: &AstArena,
+        src: &str,
+        table: &TableDef,
+        table_param: &str,
+        expr_id: ExprId,
+        mask: &mut TableAccessMask,
+    ) {
+        if let Some(col_bit) = self.extract_table_column(arena, src, table_param, expr_id) {
+            mask.read_mask |= 1 << col_bit;
+            return;
+        }
+
+        match arena.exprs[expr_id.0 as usize] {
+            ExprKind::Binary(_, lhs, rhs) => {
+                self.walk_expr_for_mask(arena, src, table, table_param, lhs, mask);
+                self.walk_expr_for_mask(arena, src, table, table_param, rhs, mask);
+            }
+            ExprKind::Unary(_, sub) => {
+                self.walk_expr_for_mask(arena, src, table, table_param, sub, mask);
+            }
+            ExprKind::IndexAccess(base, idx) => {
+                self.walk_expr_for_mask(arena, src, table, table_param, base, mask);
+                self.walk_expr_for_mask(arena, src, table, table_param, idx, mask);
+            }
+            ExprKind::FieldAccess(base, _) => {
+                self.walk_expr_for_mask(arena, src, table, table_param, base, mask);
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_table_column(
+        &self,
+        arena: &AstArena,
+        src: &str,
+        table_param: &str,
+        expr_id: ExprId,
+    ) -> Option<u8> {
+        let mut path = Vec::new();
+        let mut curr = expr_id;
+
+        loop {
+            match arena.exprs[curr.0 as usize] {
+                ExprKind::IndexAccess(base, _) => {
+                    curr = base;
+                }
+                ExprKind::Path(spans) => {
+                    let slice = arena.span_slice(spans);
+                    if !slice.is_empty() {
+                        let first = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                        if first == table_param {
+                            let mut col_parts = Vec::new();
+                            for sp in &slice[1..] {
+                                col_parts.push(&src[sp.0 as usize..sp.0 as usize + sp.1 as usize]);
+                            }
+                            let col_name = col_parts.join(".");
+                            for t in &self.tables {
+                                if let Some(&bit) = t.column_map.get(&col_name) {
+                                    return Some(bit);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                ExprKind::FieldAccess(base, span) => {
+                    let field = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+                    path.push(field);
+                    curr = base;
+                }
+                ExprKind::Ident(s, l) => {
+                    let ident = &src[s as usize..s as usize + l as usize];
+                    if ident == table_param {
+                        path.reverse();
+                        let col_name = path.join(".");
+                        for t in &self.tables {
+                            if let Some(&bit) = t.column_map.get(&col_name) {
+                                return Some(bit);
+                            }
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        None
+    }
+
+    pub fn check_borrow_move(&mut self, var_idx: usize) -> Result<(), String> {
+        if var_idx >= self.vars.len() {
+            return Ok(());
+        }
+        let var = &mut self.vars[var_idx];
+        if var.state == VarState::Moved {
+            return Err(format!("Use of moved value: {}", var.name));
+        }
+        if var.borrow_count > 0 {
+            return Err(format!("Cannot move borrowed value: {}", var.name));
+        }
+        var.state = VarState::Moved;
+        Ok(())
+    }
+
+    pub fn check_borrow_mut(&mut self, var_idx: usize) -> Result<(), String> {
+        if var_idx >= self.vars.len() {
+            return Ok(());
+        }
+        let var = &mut self.vars[var_idx];
+        if var.state == VarState::Moved {
+            return Err(format!("Use of moved value: {}", var.name));
+        }
+        if var.borrow_count > 0 {
+            return Err(format!("Cannot borrow {} as mutable while already borrowed", var.name));
+        }
+        var.borrow_count += 1;
+        Ok(())
+    }
+
+    pub fn check_suspension_safety(&self) -> Result<(), String> {
+        for v in &self.vars {
+            if v.borrow_count > 0 {
+                return Err(format!("Active borrow of {} cannot cross suspension point", v.name));
+            }
+        }
+        Ok(())
+    }
+}

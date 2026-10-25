@@ -1,5 +1,12 @@
 pub mod ast;
+pub mod compiler;
+pub mod fiber;
+pub mod jit;
 pub mod lexer;
 pub mod parallel;
 pub mod parser;
+pub mod pe;
+pub mod sema;
+pub mod table;
 pub mod token;
+pub mod x86_64;
