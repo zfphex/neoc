@@ -17,6 +17,7 @@ pub enum TokenKind {
     False,
     Mut,
     Ref,
+    Borrow,
     Own,
     Table,
     Sys,

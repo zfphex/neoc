@@ -1,0 +1,23 @@
+struct Buffer:
+    id: int
+    size: int
+
+fn inspect(b: Buffer) -> int:
+    b.size
+
+fn consume(own b: Buffer) -> int:
+    b.id + b.size
+
+fn first_slice(data: [int]) -> [int] from data:
+    data[0..2]
+
+fn main() -> int:
+    mut b1 = Buffer(id: 1, size: 64)
+    mut b2 = Buffer(id: 2, size: 128)
+    sz1 = inspect(b1)
+    sz2 = inspect(b1)
+    res = consume(b2)
+    print(sz1)
+    print(sz2)
+    print(res)
+    sz1 + sz2 + res

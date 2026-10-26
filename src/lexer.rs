@@ -268,6 +268,7 @@ impl<'a> Lexer<'a> {
                 _ => TokenKind::Ident,
             },
             6 => match word {
+                b"borrow" => TokenKind::Borrow,
                 b"struct" => TokenKind::Struct,
                 b"return" => TokenKind::Return,
                 b"writes" => TokenKind::Writes,

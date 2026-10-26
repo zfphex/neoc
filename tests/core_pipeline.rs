@@ -993,3 +993,178 @@ fn main() -> int:
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_ownership_struct_borrow_rejection() {
+    let src = r#"
+struct InvalidBorrow:
+    borrow x: int
+
+struct InvalidMut:
+    mut y: int
+
+struct InvalidSlice:
+    items: [int]
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    assert!(sema.errors.iter().any(|e| e.contains("Struct InvalidBorrow field x cannot be a borrow")));
+    assert!(sema.errors.iter().any(|e| e.contains("Struct InvalidMut field y cannot be a borrow")));
+    assert!(sema.errors.iter().any(|e| e.contains("Struct InvalidSlice field items cannot be a slice")));
+}
+
+#[test]
+fn test_ownership_affine_move_and_use_after_move() {
+    let src = r#"
+fn consume(own val: int):
+    val
+
+fn main():
+    mut x: int = 42
+    consume(x)
+    consume(x)
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    assert!(sema.errors.iter().any(|e| e.contains("Use of moved value: x")));
+}
+
+#[test]
+fn test_ownership_with_block_borrow_rules() {
+    let src = r#"
+fn consume(own val: int):
+    val
+
+fn test_cannot_move():
+    mut x: int = 10
+    with mut x:
+        consume(x)
+
+fn test_cannot_double_borrow():
+    mut y: int = 20
+    with mut y:
+        with mut y:
+            y += 1
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    assert!(sema.errors.iter().any(|e| e.contains("Cannot move borrowed value: x")));
+    assert!(sema.errors.iter().any(|e| e.contains("Cannot borrow y as mutable while already borrowed")));
+}
+
+#[test]
+fn test_ownership_suspension_safety() {
+    let src = r#"
+fn dummy():
+    1
+
+fn main():
+    mut x: int = 100
+    with x:
+        spawn dummy()
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    assert!(sema.errors.iter().any(|e| e.contains("Active borrow of x cannot cross suspension point")));
+}
+
+#[test]
+fn test_ownership_return_provenance() {
+    let src = r#"
+fn invalid_missing_from(data: [int]) -> [int]:
+    data
+
+fn invalid_provenance(data: [int], other: [int]) -> [int] from data:
+    other
+
+fn valid_provenance(data: [int]) -> [int] from data:
+    data[0..2]
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    assert!(sema.errors.iter().any(|e| e.contains("must declare its source parameter via 'from <param>'")));
+    assert!(sema.errors.iter().any(|e| e.contains("Return expression does not derive from source parameter: data")));
+}
+
+#[test]
+fn test_ownership_with_block_jit_execution() {
+    let src = r#"
+struct Point:
+    x: int
+    y: int
+
+fn main() -> int:
+    mut p = Point(x: 10, y: 20)
+    with mut p:
+        p.x += 5
+        p.y += 10
+    p.x + p.y
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 45);
+    }
+}

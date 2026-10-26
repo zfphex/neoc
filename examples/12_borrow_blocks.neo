@@ -1,0 +1,16 @@
+struct Transform:
+    x: int
+    y: int
+    scale: int
+
+fn main() -> int:
+    mut t = Transform(x: 10, y: 20, scale: 1)
+    with mut t:
+        t.x += 15
+        t.y += 25
+        t.scale = 2
+    with t:
+        print(t.x)
+        print(t.y)
+        print(t.scale)
+    t.x + t.y + t.scale

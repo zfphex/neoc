@@ -335,7 +335,13 @@ impl Sema {
                     let mut offset = 0;
                     for p in field_slice {
                         let fname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                        if p.is_ref || p.is_mut {
+                            self.errors.push(format!("Struct {} field {} cannot be a borrow", sname, fname));
+                        }
                         let fty = self.resolve_ast_type(arena, src, p.ty);
+                        if matches!(fty, SemType::Slice(_)) {
+                            self.errors.push(format!("Struct {} field {} cannot be a slice", sname, fname));
+                        }
                         let size = fty.size_bytes(self);
                         sfields.push(StructField {
                             name: fname,
@@ -512,6 +518,9 @@ impl Sema {
                     }
                     let ret_ty = return_type.map(|t| self.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
                     let from_src = from_source.map(|sp| src[sp.0 as usize..sp.0 as usize + sp.1 as usize].to_string());
+                    if matches!(ret_ty, SemType::Slice(_)) && from_src.is_none() {
+                        self.errors.push(format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname));
+                    }
                     let fid = self.functions.len() as u32;
                     self.functions.push(FnDef {
                         name: fname.clone(),
@@ -540,6 +549,15 @@ impl Sema {
                     self.bind_map.insert(bname, bid);
                 }
                 _ => {}
+            }
+        }
+
+        for &decl_id in decl_slice {
+            if let DeclKind::Function { name, body, .. } = arena.decls[decl_id.0 as usize] {
+                let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                if let Some(&fid) = self.fn_map.get(fname) {
+                    self.validate_function(arena, src, fid, body);
+                }
             }
         }
     }
@@ -773,5 +791,320 @@ impl Sema {
             }
         }
         Ok(())
+    }
+
+    pub fn find_var(&self, name: &str) -> Option<usize> {
+        self.vars.iter().rposition(|v| v.name == name)
+    }
+
+    fn get_expr_root_ident(&self, arena: &AstArena, src: &str, expr_id: ExprId) -> Option<String> {
+        let mut curr = expr_id;
+        loop {
+            if (curr.0 as usize) >= arena.exprs.len() {
+                return None;
+            }
+            match arena.exprs[curr.0 as usize] {
+                ExprKind::Ident(s, l) => return Some(src[s as usize..s as usize + l as usize].to_string()),
+                ExprKind::FieldAccess(base, _) => curr = base,
+                ExprKind::IndexAccess(base, _) => curr = base,
+                _ => return None,
+            }
+        }
+    }
+
+    fn expr_references_ident(&self, arena: &AstArena, src: &str, expr_id: ExprId, target: &str) -> bool {
+        let mut stack = vec![expr_id];
+        while let Some(curr) = stack.pop() {
+            if (curr.0 as usize) >= arena.exprs.len() {
+                continue;
+            }
+            match arena.exprs[curr.0 as usize] {
+                ExprKind::Ident(s, l) => {
+                    if &src[s as usize..s as usize + l as usize] == target {
+                        return true;
+                    }
+                }
+                ExprKind::FieldAccess(base, _) | ExprKind::Unary(_, base) => stack.push(base),
+                ExprKind::IndexAccess(base, idx) => {
+                    stack.push(base);
+                    stack.push(idx);
+                }
+                ExprKind::Binary(_, lhs, rhs) => {
+                    stack.push(lhs);
+                    stack.push(rhs);
+                }
+                ExprKind::Call(callee, args) => {
+                    stack.push(callee);
+                    for &a in arena.expr_slice(args) {
+                        stack.push(a);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub fn validate_function(
+        &mut self,
+        arena: &AstArena,
+        src: &str,
+        fn_id: u32,
+        body: List<StmtId>,
+    ) {
+        let fdef = &self.functions[fn_id as usize];
+        let from_source = fdef.from_source.clone();
+        self.vars.clear();
+
+        for (pname, pty, mode) in &fdef.params {
+            self.vars.push(VarInfo {
+                name: pname.clone(),
+                ty: *pty,
+                mode: *mode,
+                state: VarState::Init,
+                borrow_count: 0,
+            });
+        }
+
+        let stmts = arena.stmt_slice(body);
+        for (i, &stmt_id) in stmts.iter().enumerate() {
+            let is_last = i + 1 == stmts.len();
+            self.check_stmt(arena, src, stmt_id, &from_source, is_last);
+        }
+    }
+
+    fn check_stmt(
+        &mut self,
+        arena: &AstArena,
+        src: &str,
+        stmt_id: StmtId,
+        from_source: &Option<String>,
+        is_last: bool,
+    ) {
+        match arena.stmts[stmt_id.0 as usize] {
+            StmtKind::VarDecl { name, init, is_ref, is_mut, .. } => {
+                let vname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                if let Some(ie) = init {
+                    self.check_expr(arena, src, ie);
+                }
+                let mode = if is_mut {
+                    PassMode::BorrowMut
+                } else if is_ref {
+                    PassMode::Borrow
+                } else {
+                    PassMode::Own
+                };
+                self.vars.push(VarInfo {
+                    name: vname,
+                    ty: SemType::Void,
+                    mode,
+                    state: VarState::Init,
+                    borrow_count: 0,
+                });
+            }
+            StmtKind::Assign { target, value, .. } => {
+                self.check_expr(arena, src, value);
+                if let ExprKind::Ident(s, l) = arena.exprs[target.0 as usize] {
+                    let name = &src[s as usize..s as usize + l as usize];
+                    if let Some(idx) = self.find_var(name) {
+                        self.vars[idx].state = VarState::Init;
+                    }
+                }
+            }
+            StmtKind::With { is_mut, target, body } => {
+                let root_opt = self.get_expr_root_ident(arena, src, target);
+                let mut target_idx = None;
+                if let Some(ref root) = root_opt {
+                    if let Some(idx) = self.find_var(root) {
+                        if is_mut {
+                            if let Err(e) = self.check_borrow_mut(idx) {
+                                self.errors.push(e);
+                            } else {
+                                target_idx = Some(idx);
+                            }
+                        } else {
+                            if self.vars[idx].state == VarState::Moved {
+                                self.errors.push(format!("Use of moved value: {}", self.vars[idx].name));
+                            } else {
+                                self.vars[idx].borrow_count += 1;
+                                target_idx = Some(idx);
+                            }
+                        }
+                    }
+                }
+                let stmts = arena.stmt_slice(body);
+                for (i, &s) in stmts.iter().enumerate() {
+                    let last = is_last && i + 1 == stmts.len();
+                    self.check_stmt(arena, src, s, from_source, last);
+                }
+                if let Some(idx) = target_idx {
+                    if self.vars[idx].borrow_count > 0 {
+                        self.vars[idx].borrow_count -= 1;
+                    }
+                }
+            }
+            StmtKind::Scope { body } | StmtKind::Parallel { body } => {
+                if matches!(arena.stmts[stmt_id.0 as usize], StmtKind::Parallel { .. }) {
+                    if let Err(e) = self.check_suspension_safety() {
+                        self.errors.push(e);
+                    }
+                }
+                for &s in arena.stmt_slice(body) {
+                    self.check_stmt(arena, src, s, from_source, false);
+                }
+            }
+            StmtKind::Loop { where_cond, body, range, .. } | StmtKind::ParallelLoop { where_cond, body, range, .. } => {
+                self.check_expr(arena, src, range);
+                if let Some(wc) = where_cond {
+                    self.check_expr(arena, src, wc);
+                }
+                for &s in arena.stmt_slice(body) {
+                    self.check_stmt(arena, src, s, from_source, false);
+                }
+            }
+            StmtKind::Return(opt_expr) => {
+                if let Some(ret_e) = opt_expr {
+                    self.check_expr(arena, src, ret_e);
+                    if let Some(source_name) = from_source {
+                        if !self.expr_references_ident(arena, src, ret_e, source_name) {
+                            self.errors.push(format!(
+                                "Return expression does not derive from source parameter: {}",
+                                source_name
+                            ));
+                        }
+                    }
+                }
+            }
+            StmtKind::Expr(e) => {
+                self.check_expr(arena, src, e);
+                if is_last {
+                    if let Some(source_name) = from_source {
+                        if !self.expr_references_ident(arena, src, e, source_name) {
+                            self.errors.push(format!(
+                                "Return expression does not derive from source parameter: {}",
+                                source_name
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_expr(&mut self, arena: &AstArena, src: &str, expr_id: ExprId) {
+        if (expr_id.0 as usize) >= arena.exprs.len() {
+            return;
+        }
+        match arena.exprs[expr_id.0 as usize] {
+            ExprKind::Ident(s, l) => {
+                let name = &src[s as usize..s as usize + l as usize];
+                if let Some(idx) = self.find_var(name) {
+                    if self.vars[idx].state == VarState::Moved {
+                        self.errors.push(format!("Use of moved value: {}", name));
+                    }
+                }
+            }
+            ExprKind::Spawn(sub) => {
+                if let Err(e) = self.check_suspension_safety() {
+                    self.errors.push(e);
+                }
+                self.check_expr(arena, src, sub);
+            }
+            ExprKind::Call(callee, args) => {
+                self.check_expr(arena, src, callee);
+                let arg_slice = arena.expr_slice(args);
+                let callee_id = if let ExprKind::Ident(cs, cl) = arena.exprs[callee.0 as usize] {
+                    let cname = &src[cs as usize..cs as usize + cl as usize];
+                    self.fn_map.get(cname).copied()
+                } else {
+                    None
+                };
+
+                for (i, &arg) in arg_slice.iter().enumerate() {
+                    self.check_expr(arena, src, arg);
+                    let mode = callee_id.and_then(|id| {
+                        self.functions.get(id as usize).and_then(|f| f.params.get(i).map(|p| p.2))
+                    });
+                    if let Some(mode) = mode {
+                        if let Some(root) = self.get_expr_root_ident(arena, src, arg) {
+                            if let Some(vidx) = self.find_var(&root) {
+                                match mode {
+                                    PassMode::Own => {
+                                        if let Err(e) = self.check_borrow_move(vidx) {
+                                            self.errors.push(e);
+                                        }
+                                    }
+                                    PassMode::BorrowMut => {
+                                        if let Err(e) = self.check_borrow_mut(vidx) {
+                                            self.errors.push(e);
+                                        } else {
+                                            self.vars[vidx].borrow_count -= 1;
+                                        }
+                                    }
+                                    PassMode::Borrow => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::Binary(_, lhs, rhs) => {
+                self.check_expr(arena, src, lhs);
+                self.check_expr(arena, src, rhs);
+            }
+            ExprKind::Unary(_, sub) => {
+                self.check_expr(arena, src, sub);
+            }
+            ExprKind::FieldAccess(base, _) => {
+                self.check_expr(arena, src, base);
+            }
+            ExprKind::IndexAccess(base, idx) => {
+                self.check_expr(arena, src, base);
+                self.check_expr(arena, src, idx);
+            }
+            ExprKind::NamedCall(callee, named_args) => {
+                self.check_expr(arena, src, callee);
+                for arg in arena.named_arg_slice(named_args) {
+                    self.check_expr(arena, src, arg.value);
+                }
+            }
+            ExprKind::MethodCall(base, _, args) => {
+                self.check_expr(arena, src, base);
+                for &a in arena.expr_slice(args) {
+                    self.check_expr(arena, src, a);
+                }
+            }
+            ExprKind::If(cond, then_body, else_body) => {
+                self.check_expr(arena, src, cond);
+                for &s in arena.stmt_slice(then_body) {
+                    self.check_stmt(arena, src, s, &None, false);
+                }
+                for &s in arena.stmt_slice(else_body) {
+                    self.check_stmt(arena, src, s, &None, false);
+                }
+            }
+            ExprKind::IfLet(_, cond, then_body, else_body) => {
+                self.check_expr(arena, src, cond);
+                for &s in arena.stmt_slice(then_body) {
+                    self.check_stmt(arena, src, s, &None, false);
+                }
+                for &s in arena.stmt_slice(else_body) {
+                    self.check_stmt(arena, src, s, &None, false);
+                }
+            }
+            ExprKind::Match(expr, arms) => {
+                self.check_expr(arena, src, expr);
+                for arm in arena.match_arm_slice(arms) {
+                    for &s in arena.stmt_slice(arm.body) {
+                        self.check_stmt(arena, src, s, &None, false);
+                    }
+                }
+            }
+            ExprKind::GenericInst(base, _) | ExprKind::Try(base) => {
+                self.check_expr(arena, src, base);
+            }
+            _ => {}
+        }
     }
 }

@@ -129,7 +129,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
 
-                let is_ref = self.match_kind(TokenKind::Ref);
+                let is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
                 let is_mut = self.match_kind(TokenKind::Mut);
                 let is_own = self.match_kind(TokenKind::Own);
                 let fname_span = self.span();
@@ -226,7 +226,7 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         while !self.is_at_end() && self.peek() != TokenKind::RParen {
             let prev_pos = self.pos;
-            let is_ref = self.match_kind(TokenKind::Ref);
+            let is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
             let is_mut = self.match_kind(TokenKind::Mut);
             let is_own = self.match_kind(TokenKind::Own);
             let pname = self.span();
@@ -346,7 +346,7 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         while !self.is_at_end() && self.peek() != TokenKind::RParen {
             let prev_pos = self.pos;
-            let is_ref = self.match_kind(TokenKind::Ref);
+            let is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
             let is_mut = self.match_kind(TokenKind::Mut);
             let is_own = self.match_kind(TokenKind::Own);
             let pname = self.span();
@@ -446,7 +446,7 @@ impl<'a> Parser<'a> {
                         let mut params = Vec::new();
                         while !self.is_at_end() && self.peek() != TokenKind::RParen {
                             let prev_p = self.pos;
-                            let is_ref = self.match_kind(TokenKind::Ref);
+                            let is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
                             let is_mut = self.match_kind(TokenKind::Mut);
                             let is_own = self.match_kind(TokenKind::Own);
                             let pname = self.span();
@@ -627,7 +627,7 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self, arena: &mut AstArena) -> Option<StmtId> {
         match self.peek() {
-            TokenKind::Mut | TokenKind::Ref | TokenKind::Own => self.parse_var_decl(arena),
+            TokenKind::Mut | TokenKind::Ref | TokenKind::Borrow | TokenKind::Own => self.parse_var_decl(arena),
             TokenKind::If => self.parse_if(arena),
             TokenKind::Loop => self.parse_loop(arena),
             TokenKind::Match => self.parse_match_stmt(arena),
@@ -649,7 +649,7 @@ impl<'a> Parser<'a> {
 
     fn parse_var_decl(&mut self, arena: &mut AstArena) -> Option<StmtId> {
         let is_mut = self.match_kind(TokenKind::Mut);
-        let is_ref = self.match_kind(TokenKind::Ref);
+        let is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
         let _is_own = self.match_kind(TokenKind::Own);
         let name_span = self.span();
         if !self.expect(TokenKind::Ident) {
@@ -1184,7 +1184,7 @@ impl<'a> Parser<'a> {
                 let sub = self.parse_expr(arena, 7)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Neg, sub)))
             }
-            TokenKind::Ref => {
+            TokenKind::Ref | TokenKind::Borrow => {
                 self.advance();
                 let sub = self.parse_expr(arena, 7)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Ref, sub)))

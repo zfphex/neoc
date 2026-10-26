@@ -923,7 +923,11 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            _ => {}
+            StmtKind::With { body, .. } => {
+                for &b in self.arena.stmt_slice(body) {
+                    self.compile_stmt(b);
+                }
+            }
         }
     }
 
