@@ -22,8 +22,8 @@ fn check_handle(enemies: Enemies, h: int) -> int:
         return 0
 
 fn main() -> int:
-    slot = Slot(dense_idx = 0, generation = 1)
-    tbl = TableMock(count = 1, capacity = 16, free_head = 0, pad = 0, slots = slot, dense_to_slot = 0, columns = 0)
+    slot = Slot(dense_idx: 0, generation: 1)
+    tbl = TableMock(count: 1, capacity: 16, free_head: 0, pad: 0, slots: slot, dense_to_slot: 0, columns: 0)
     valid_handle: int = 4294967296
     invalid_handle: int = 8589934592
     r1 = check_handle(tbl, valid_handle)

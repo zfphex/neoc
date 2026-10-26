@@ -999,7 +999,7 @@ impl<'a> Parser<'a> {
 
                     while !self.is_at_end() && self.peek() != TokenKind::RParen {
                         let prev_pos = self.pos;
-                        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && (self.tokens[self.pos + 1].kind == TokenKind::Colon || self.tokens[self.pos + 1].kind == TokenKind::Eq) {
+                        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1].kind == TokenKind::Colon {
                             is_named = true;
                             let nspan = self.span();
                             self.advance();

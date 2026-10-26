@@ -898,14 +898,14 @@ fn worker2(s: Shared, dummy: int):
     s.v2 = 200
 
 fn test_scope() -> int:
-    s = Shared(v1 = 0, v2 = 0)
+    s = Shared(v1: 0, v2: 0)
     scope:
         spawn worker1(s, 0)
         spawn worker2(s, 0)
     s.v1 + s.v2
 
 fn test_parallel() -> int:
-    s = Shared(v1 = 0, v2 = 0)
+    s = Shared(v1: 0, v2: 0)
     parallel:
         worker1(s, 0)
         worker2(s, 0)

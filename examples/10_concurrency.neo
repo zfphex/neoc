@@ -13,7 +13,7 @@ fn worker_c(s: State, dummy: int):
     s.task_c = 30
 
 fn main() -> int:
-    s = State(task_a = 0, task_b = 0, task_c = 0)
+    s = State(task_a: 0, task_b: 0, task_c: 0)
     scope:
         spawn worker_a(s, 0)
         spawn worker_b(s, 0)

@@ -22,8 +22,8 @@ fn subslice_and_sum(data: [int]) -> int:
     total
 
 fn main() -> int:
-    buf = Buffer(a = 10, b = 20, c = 30, d = 40)
-    s = SliceHolder(ptr = buf, len = 4)
+    buf = Buffer(a: 10, b: 20, c: 30, d: 40)
+    s = SliceHolder(ptr: buf, len: 4)
     res1 = sum_slice(s)
     res2 = subslice_and_sum(s)
     print(res1)

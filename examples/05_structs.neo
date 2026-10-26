@@ -3,7 +3,7 @@ struct Vec2:
     y: int
 
 fn main() -> int:
-    v1 = Vec2(x = 10, y = 20)
+    v1 = Vec2(x: 10, y: 20)
     v2 = Vec2(30, 40)
     v1.x += 5
     v2.y = 50
