@@ -21,6 +21,37 @@ pub extern "C" fn neolang_assert_eq_i64(a: i64, b: i64) {
     assert_eq!(a, b, "Assertion failed: {} != {}", a, b);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_spawn_task(fn_ptr: usize, arg0: usize, arg1: usize) -> usize {
+    let handle = std::thread::spawn(move || {
+        let f: extern "C" fn(usize, usize) = unsafe { std::mem::transmute(fn_ptr) };
+        f(arg0, arg1);
+    });
+    Box::into_raw(Box::new(handle)) as usize
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_join_task(handle_ptr: usize) {
+    if handle_ptr != 0 {
+        let handle = unsafe { Box::from_raw(handle_ptr as *mut std::thread::JoinHandle<()>) };
+        let _ = handle.join();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_parallel_dispatch(f1: usize, a1: usize, f2: usize, a2: usize) {
+    let h1 = std::thread::spawn(move || {
+        let f: extern "C" fn(usize) = unsafe { std::mem::transmute(f1) };
+        f(a1);
+    });
+    let h2 = std::thread::spawn(move || {
+        let f: extern "C" fn(usize) = unsafe { std::mem::transmute(f2) };
+        f(a2);
+    });
+    let _ = h1.join();
+    let _ = h2.join();
+}
+
 pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     let mut map = FxHashMap::default();
     map.insert("print".to_string(), neolang_print_i64 as *const () as usize);
@@ -28,5 +59,8 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("print_f64".to_string(), neolang_print_f64 as *const () as usize);
     map.insert("print_str".to_string(), neolang_print_str as *const () as usize);
     map.insert("assert_eq".to_string(), neolang_assert_eq_i64 as *const () as usize);
+    map.insert("neolang_spawn_task".to_string(), neolang_spawn_task as *const () as usize);
+    map.insert("neolang_join_task".to_string(), neolang_join_task as *const () as usize);
+    map.insert("neolang_parallel_dispatch".to_string(), neolang_parallel_dispatch as *const () as usize);
     map
 }

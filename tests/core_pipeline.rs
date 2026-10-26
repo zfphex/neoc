@@ -556,3 +556,440 @@ sys apply_damage(mut e: Enemies, mult: f32):
         }
     }
 }
+
+
+#[test]
+fn test_control_flow_and_branching() {
+    let src = r#"
+fn test_loop() -> int:
+    mut total: int = 0
+    mut count: int = 0
+    loop:
+        count += 1
+        if count == 3:
+            continue
+        total += count
+        if count >= 5:
+            break
+    total
+
+fn test_cond_loop() -> int:
+    mut x: int = 0
+    mut acc: int = 0
+    loop x < 4:
+        acc += x
+        x += 1
+    acc
+
+fn main() -> int:
+    mut res: int = 0
+    if 5 > 3:
+        res += 10
+    else:
+        res += 100
+    res += test_loop()
+    res += test_cond_loop()
+    res
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let main_offset = module.entry_point.expect("main entry point found");
+    println!("code len: {}, func_offsets: {:?}", module.asm.code.len(), module.func_offsets);
+    println!("code: {:02x?}", &module.asm.code);
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(main_offset);
+        assert_eq!(result, 28);
+    }
+}
+
+
+#[test]
+fn test_operators_and_scalar_exprs() {
+    let src = r#"
+fn check_div(a: int, b: int) -> Result:
+    if b == 0:
+        return Result.Err(99)
+    Result.Ok(a / b)
+
+fn try_div(a: int, b: int) -> Result:
+    val = check_div(a, b)?
+    Result.Ok(val + (a % b))
+
+fn main() -> int:
+    mut r1: int = 0
+    if 10 == 10:
+        r1 += 1
+    if 5 != 4:
+        r1 += 2
+    if 3 < 5:
+        r1 += 4
+    if 5 <= 5:
+        r1 += 8
+    if 6 > 4:
+        r1 += 16
+    if 4 >= 4:
+        r1 += 32
+
+    neg = -10
+    not_val = !0
+    r1 += -neg
+    r1 += not_val
+
+    ok_res = try_div(17, 5)
+    match ok_res:
+        Result.Ok(v):
+            r1 += v
+        Result.Err(e):
+            r1 += e
+
+    err_res = try_div(10, 0)
+    match err_res:
+        Result.Ok(v):
+            r1 += v
+        Result.Err(e):
+            r1 += e
+
+    r1
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let main_offset = module.entry_point.expect("main entry point found");
+    println!("code len: {}, func_offsets: {:?}", module.asm.code.len(), module.func_offsets);
+    println!("code: {:02x?}", &module.asm.code);
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(main_offset);
+        assert_eq!(result, 178);
+    }
+}
+
+
+#[test]
+fn test_aggregate_types_and_memory() {
+    let src = r#"
+struct Point:
+    x: int
+    y: int
+
+fn test_struct() -> int:
+    mut p = Point(10, 20)
+    p.x += 5
+    p.y += 10
+    p.x + p.y
+
+fn test_opt(opt: Option) -> int:
+    if let Option.Some(v) = opt:
+        return v * 2
+    else:
+        return -1
+
+table Enemies(cap = 100):
+    hp: int
+
+fn sum_slice(data: [int]) -> int:
+    mut total: int = 0
+    loop i in 0..data.len():
+        total += data[i]
+    total
+
+fn subslice_and_sum(data: [int]) -> int:
+    sub = data[1..4]
+    mut total: int = 0
+    loop i in 0..sub.len():
+        total += sub[i]
+    total
+
+fn test_handle(tbl: Enemies, h: int) -> int:
+    mut res: int = 0
+    if e in tbl[h]:
+        res = e + 1
+    else:
+        res = 999
+    res
+
+fn main() -> int:
+    mut total: int = 0
+    total += test_struct()
+    total += test_opt(Option.Some(21))
+    total += test_opt(Option.None)
+    total
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let main_offset = module.entry_point.expect("main entry point found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(main_offset);
+        assert_eq!(result, 86);
+
+        let test_handle_id = sema.fn_map["test_handle"];
+        let test_handle_off = module.func_offsets[test_handle_id as usize].unwrap();
+        let test_handle_fn: extern "C" fn(*mut neolang::table::TableHeader, u64) -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(test_handle_off))
+        };
+
+        let mut table = neolang::table::TableStorage::new(&[4], 16);
+        let h1 = table.spawn();
+        let mut header = table.as_header();
+
+        let h1_u64 = ((h1.generation as u64) << 32) | (h1.slot_idx as u64);
+        let dense_plus_one = test_handle_fn(&mut header, h1_u64);
+        assert_eq!(dense_plus_one, 1);
+
+        let stale_u64 = (((h1.generation + 1) as u64) << 32) | (h1.slot_idx as u64);
+        let stale_res = test_handle_fn(&mut header, stale_u64);
+        assert_eq!(stale_res, 999);
+
+        let nums = [10i32, 20, 30, 40, 50];
+        let slice_repr = [nums.as_ptr() as u64, nums.len() as u64];
+
+        let sum_slice_id = sema.fn_map["sum_slice"];
+        let sum_slice_off = module.func_offsets[sum_slice_id as usize].unwrap();
+        let sum_slice_fn: extern "C" fn(*const u64) -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(sum_slice_off))
+        };
+        assert_eq!(sum_slice_fn(slice_repr.as_ptr()), 150);
+
+        let subslice_fn_id = sema.fn_map["subslice_and_sum"];
+        let subslice_fn_off = module.func_offsets[subslice_fn_id as usize].unwrap();
+        let subslice_fn: extern "C" fn(*const u64) -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(subslice_fn_off))
+        };
+        assert_eq!(subslice_fn(slice_repr.as_ptr()), 90);
+    }
+}
+
+
+#[test]
+fn test_simd_where_masking_and_reductions() {
+    let src = r#"
+table Particles(cap = 16):
+    active: f32
+    speed: f32
+
+sys update_particles(mut p: Particles):
+    loop i in p.rows where p.active[i]:
+        p.speed[i] += 10.0
+
+fn test_reductions(p: Particles) -> int:
+    mut total: int = 0
+    total += p.speed.sum()
+    total += p.speed.min()
+    total += p.speed.max()
+    total += p.active.any()
+    total
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let sys_offset = module.sys_offsets[0].expect("sys offset found");
+    let test_reductions_id = sema.fn_map["test_reductions"];
+    let test_reductions_off = module.func_offsets[test_reductions_id as usize].unwrap();
+
+    let mut table = neolang::table::TableStorage::new(&[4, 4], 16);
+    for i in 0..8 {
+        table.spawn();
+        let act = table.column_ptr(0) as *mut f32;
+        let spd = table.column_ptr(1) as *mut f32;
+        unsafe {
+            *act.add(i) = if i % 2 == 0 { 1.0 } else { 0.0 };
+            *spd.add(i) = 5.0;
+        }
+    }
+
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let sys_fn: extern "C" fn(*mut neolang::table::TableHeader) = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(sys_offset))
+        };
+        let mut header = table.as_header();
+        sys_fn(&mut header);
+
+        let _act = table.column_ptr(0) as *mut f32;
+        let spd = table.column_ptr(1) as *mut f32;
+        for i in 0..8 {
+            unsafe {
+                if i % 2 == 0 {
+                    assert_eq!(*spd.add(i), 15.0);
+                } else {
+                    assert_eq!(*spd.add(i), 5.0);
+                }
+            }
+        }
+
+        let mut int_table = neolang::table::TableStorage::new(&[4, 4], 16);
+        for i in 0..4 {
+            int_table.spawn();
+            let act = int_table.column_ptr(0) as *mut i32;
+            let spd = int_table.column_ptr(1) as *mut i32;
+            unsafe {
+                *act.add(i) = if i == 0 { 1 } else { 0 };
+                *spd.add(i) = (i as i32 + 1) * 10;
+            }
+        }
+        let mut int_header = int_table.as_header();
+        let test_reductions_fn: extern "C" fn(*mut neolang::table::TableHeader) -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(test_reductions_off))
+        };
+        let res = test_reductions_fn(&mut int_header);
+        assert_eq!(res, 100 + 10 + 40 + 1);
+    }
+}
+
+#[test]
+fn test_concurrency_scope_spawn() {
+    let src = r#"
+struct Shared:
+    v1: int
+    v2: int
+
+fn worker1(s: Shared, dummy: int):
+    s.v1 = 100
+
+fn worker2(s: Shared, dummy: int):
+    s.v2 = 200
+
+fn test_scope() -> int:
+    s = Shared(v1 = 0, v2 = 0)
+    scope:
+        spawn worker1(s, 0)
+        spawn worker2(s, 0)
+    s.v1 + s.v2
+
+fn test_parallel() -> int:
+    s = Shared(v1 = 0, v2 = 0)
+    parallel:
+        worker1(s, 0)
+        worker2(s, 0)
+    s.v1 + s.v2
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let test_scope_id = sema.fn_map["test_scope"];
+    let test_scope_off = module.func_offsets[test_scope_id as usize].unwrap();
+
+    let test_parallel_id = sema.fn_map["test_parallel"];
+    let test_parallel_off = module.func_offsets[test_parallel_id as usize].unwrap();
+
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let f_scope: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(test_scope_off))
+        };
+        let res_scope = f_scope();
+        assert_eq!(res_scope, 300);
+
+        let f_parallel: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(test_parallel_off))
+        };
+        let res_parallel = f_parallel();
+        assert_eq!(res_parallel, 300);
+    }
+}
+
+#[test]
+fn test_multi_file_compilation() {
+    let tmp = std::env::temp_dir().join(format!("neolang_mod_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let math_src = r#"
+fn add_nums(a: int, b: int) -> int:
+    a + b
+
+fn mul_nums(a: int, b: int) -> int:
+    a * b
+"#;
+    std::fs::write(tmp.join("math.neo"), math_src).unwrap();
+
+    let main_src = r#"
+use math
+
+fn compute() -> int:
+    add_nums(15, 25) + mul_nums(3, 4)
+
+fn main() -> int:
+    compute()
+"#;
+    let main_path = tmp.join("main.neo");
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let res = neolang::compiler::Compiler::compile_project_file(&main_path);
+    assert!(res.is_ok(), "compilation error: {:?}", res.err());
+    let (module, sema, _arena, _src) = res.unwrap();
+
+    assert!(sema.fn_map.contains_key("add_nums"));
+    assert!(sema.fn_map.contains_key("mul_nums"));
+    assert!(sema.fn_map.contains_key("compute"));
+    assert!(sema.fn_map.contains_key("main"));
+    assert!(module.entry_point.is_some());
+
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let entry = module.entry_point.unwrap();
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 52);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

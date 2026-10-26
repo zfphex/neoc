@@ -30,21 +30,36 @@ pub struct Lexer<'a> {
     line: u32,
     indent_stack: Vec<usize>,
     at_line_start: bool,
+    base_offset: u32,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
+        Self::new_with_offset(src, 0)
+    }
+
+    pub fn new_with_offset(src: &'a str, base_offset: u32) -> Self {
         Self {
             bytes: src.as_bytes(),
             pos: 0,
             line: 1,
             indent_stack: vec![0],
             at_line_start: true,
+            base_offset,
         }
+    }
+
+    #[inline(always)]
+    fn push_tok(&self, tokens: &mut Tokens, kind: TokenKind, start: usize, len: usize, line: u32) {
+        tokens.push(kind, start as u32 + self.base_offset, len as u32, line);
     }
 
     pub fn lex(&mut self, tokens: &mut Tokens) {
         tokens.clear();
+        self.lex_append(tokens);
+    }
+
+    pub fn lex_append(&mut self, tokens: &mut Tokens) {
         while self.pos < self.bytes.len() {
             if self.at_line_start {
                 self.handle_indentation(tokens);
@@ -71,7 +86,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 self.line += 1;
                 self.at_line_start = true;
-                tokens.push(TokenKind::Newline, start as u32, 1, self.line - 1);
+                self.push_tok(tokens, TokenKind::Newline, start, 1, self.line - 1);
                 continue;
             }
 
@@ -95,9 +110,9 @@ impl<'a> Lexer<'a> {
 
         while self.indent_stack.len() > 1 {
             self.indent_stack.pop();
-            tokens.push(TokenKind::Dedent, self.pos as u32, 0, self.line);
+            self.push_tok(tokens, TokenKind::Dedent, self.pos, 0, self.line);
         }
-        tokens.push(TokenKind::Eof, self.pos as u32, 0, self.line);
+        self.push_tok(tokens, TokenKind::Eof, self.pos, 0, self.line);
     }
 
     #[inline(always)]
@@ -144,11 +159,11 @@ impl<'a> Lexer<'a> {
         let current_indent = *self.indent_stack.last().unwrap();
         if indent_spaces > current_indent {
             self.indent_stack.push(indent_spaces);
-            tokens.push(TokenKind::Indent, self.pos as u32, 0, self.line);
+            self.push_tok(tokens, TokenKind::Indent, self.pos, 0, self.line);
         } else if indent_spaces < current_indent {
             while self.indent_stack.len() > 1 && *self.indent_stack.last().unwrap() > indent_spaces {
                 self.indent_stack.pop();
-                tokens.push(TokenKind::Dedent, self.pos as u32, 0, self.line);
+                self.push_tok(tokens, TokenKind::Dedent, self.pos, 0, self.line);
             }
         }
     }
@@ -172,7 +187,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let len = self.pos - start;
-        tokens.push(TokenKind::StringLit, start as u32, len as u32, self.line);
+        self.push_tok(tokens, TokenKind::StringLit, start, len, self.line);
     }
 
     fn lex_number(&mut self, tokens: &mut Tokens) {
@@ -197,7 +212,7 @@ impl<'a> Lexer<'a> {
         } else {
             TokenKind::IntLit
         };
-        tokens.push(kind, start as u32, len as u32, self.line);
+        self.push_tok(tokens, kind, start, len, self.line);
     }
 
     #[inline(always)]
@@ -266,7 +281,7 @@ impl<'a> Lexer<'a> {
             _ => TokenKind::Ident,
         };
 
-        tokens.push(kind, start as u32, len as u32, self.line);
+        self.push_tok(tokens, kind, start, len, self.line);
     }
 
     fn lex_operator_or_punct(&mut self, tokens: &mut Tokens) {
@@ -312,6 +327,6 @@ impl<'a> Lexer<'a> {
         };
 
         self.pos += len;
-        tokens.push(kind, start as u32, len as u32, self.line);
+        self.push_tok(tokens, kind, start, len, self.line);
     }
 }

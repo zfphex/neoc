@@ -71,6 +71,18 @@ pub struct StructDef {
     pub total_size: usize,
 }
 
+pub struct EnumVariantDef {
+    pub name: String,
+    pub discriminant: u32,
+    pub payload_types: Vec<SemType>,
+}
+
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<EnumVariantDef>,
+    pub variant_map: FxHashMap<String, u32>,
+}
+
 pub struct TableColumn {
     pub name: String,
     pub ty: SemType,
@@ -161,6 +173,8 @@ pub struct Sema {
     pub types: Vec<SemType>,
     pub structs: Vec<StructDef>,
     pub struct_map: FxHashMap<String, u32>,
+    pub enums: Vec<EnumDef>,
+    pub enum_map: FxHashMap<String, u32>,
     pub tables: Vec<TableDef>,
     pub table_map: FxHashMap<String, u32>,
     pub sys_funcs: Vec<SysDef>,
@@ -183,6 +197,8 @@ impl Sema {
             types: Vec::with_capacity(64),
             structs: Vec::with_capacity(32),
             struct_map: FxHashMap::default(),
+            enums: Vec::with_capacity(32),
+            enum_map: FxHashMap::default(),
             tables: Vec::with_capacity(32),
             table_map: FxHashMap::default(),
             sys_funcs: Vec::with_capacity(32),
@@ -213,6 +229,28 @@ impl Sema {
         sema.types.push(SemType::F64);
         sema.types.push(SemType::Str);
 
+        let opt_variants = vec![
+            EnumVariantDef { name: "None".to_string(), discriminant: 0, payload_types: Vec::new() },
+            EnumVariantDef { name: "Some".to_string(), discriminant: 1, payload_types: Vec::new() },
+        ];
+        let mut opt_map = FxHashMap::default();
+        opt_map.insert("None".to_string(), 0);
+        opt_map.insert("Some".to_string(), 1);
+        let opt_id = sema.enums.len() as u32;
+        sema.enums.push(EnumDef { name: "Option".to_string(), variants: opt_variants, variant_map: opt_map });
+        sema.enum_map.insert("Option".to_string(), opt_id);
+
+        let res_variants = vec![
+            EnumVariantDef { name: "Ok".to_string(), discriminant: 0, payload_types: Vec::new() },
+            EnumVariantDef { name: "Err".to_string(), discriminant: 1, payload_types: Vec::new() },
+        ];
+        let mut res_map = FxHashMap::default();
+        res_map.insert("Ok".to_string(), 0);
+        res_map.insert("Err".to_string(), 1);
+        let res_id = sema.enums.len() as u32;
+        sema.enums.push(EnumDef { name: "Result".to_string(), variants: res_variants, variant_map: res_map });
+        sema.enum_map.insert("Result".to_string(), res_id);
+
         sema
     }
 
@@ -234,6 +272,8 @@ impl Sema {
             _ => {
                 if let Some(&id) = self.struct_map.get(name) {
                     Some(SemType::Struct(id))
+                } else if let Some(&id) = self.enum_map.get(name) {
+                    Some(SemType::Enum(id))
                 } else if let Some(&id) = self.table_map.get(name) {
                     Some(SemType::Table(id))
                 } else if let Some(&id) = self.view_map.get(name) {
@@ -311,6 +351,34 @@ impl Sema {
                         total_size: offset,
                     });
                     self.struct_map.insert(sname, sid);
+                }
+                DeclKind::Enum { name, variants } => {
+                    let ename = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let var_slice = arena.variant_slice(variants);
+                    let mut evariants = Vec::with_capacity(var_slice.len());
+                    let mut variant_map = FxHashMap::default();
+                    for (i, v) in var_slice.iter().enumerate() {
+                        let vname = src[v.name.0 as usize..v.name.0 as usize + v.name.1 as usize].to_string();
+                        let mut payload_types = Vec::new();
+                        if let Some(payload_list) = v.payload {
+                            for &ty_id in arena.type_slice(payload_list) {
+                                payload_types.push(self.resolve_ast_type(arena, src, ty_id));
+                            }
+                        }
+                        evariants.push(EnumVariantDef {
+                            name: vname.clone(),
+                            discriminant: i as u32,
+                            payload_types,
+                        });
+                        variant_map.insert(vname, i as u32);
+                    }
+                    let eid = self.enums.len() as u32;
+                    self.enums.push(EnumDef {
+                        name: ename.clone(),
+                        variants: evariants,
+                        variant_map,
+                    });
+                    self.enum_map.insert(ename, eid);
                 }
                 DeclKind::Table { name, cap, fields } => {
                     let tname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();

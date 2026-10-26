@@ -1,0 +1,28 @@
+enum Status:
+    Pending
+    Active
+    Error(int)
+
+fn handle_status(s: Status) -> int:
+    match s:
+        Status.Pending:
+            return 1
+        Status.Active:
+            return 2
+        Status.Error(code):
+            return code
+
+fn main() -> int:
+    s1 = Status.Pending
+    s2 = Status.Active
+    s3 = Status.Error(404)
+
+    r1 = handle_status(s1)
+    r2 = handle_status(s2)
+    r3 = handle_status(s3)
+
+    print(r1)
+    print(r2)
+    print(r3)
+
+    r1 + r2 + r3

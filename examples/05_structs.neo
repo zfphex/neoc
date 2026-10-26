@@ -1,0 +1,16 @@
+struct Vec2:
+    x: int
+    y: int
+
+fn main() -> int:
+    v1 = Vec2(x = 10, y = 20)
+    v2 = Vec2(30, 40)
+    v1.x += 5
+    v2.y = 50
+
+    print(v1.x)
+    print(v1.y)
+    print(v2.x)
+    print(v2.y)
+
+    v1.x + v1.y + v2.x + v2.y

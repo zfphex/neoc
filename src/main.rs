@@ -1,15 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use neolang::ast::AstArena;
 use neolang::compiler::Compiler;
 use neolang::jit::JitEngine;
-use neolang::lexer::Lexer;
 use neolang::parallel::ParallelPipeline;
-use neolang::parser::Parser;
 use neolang::pe::PeEmitter;
-use neolang::sema::Sema;
-use neolang::token::Tokens;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,24 +68,14 @@ fn print_help() {
 }
 
 fn build_file(input_path: &Path, output_path: &Path) {
-    let src = match fs::read_to_string(input_path) {
-        Ok(s) => s,
+    let (module, sema, _arena, _src) = match Compiler::compile_project_file(input_path) {
+        Ok(m) => m,
         Err(e) => {
-            eprintln!("Error reading {}: {}", input_path.display(), e);
+            eprintln!("Error compiling {}: {}", input_path.display(), e);
             return;
         }
     };
 
-    let mut tokens = Tokens::new();
-    let mut lexer = Lexer::new(&src);
-    lexer.lex(&mut tokens);
-
-    let mut arena = AstArena::new();
-    let mut parser = Parser::new(&tokens, &src);
-    let decls = parser.parse_program(&mut arena);
-
-    let mut sema = Sema::new();
-    sema.register_decls(&arena, &src, decls);
     if !sema.errors.is_empty() {
         for err in &sema.errors {
             eprintln!("Error: {}", err);
@@ -98,10 +83,7 @@ fn build_file(input_path: &Path, output_path: &Path) {
         return;
     }
 
-    let mut compiler = Compiler::new(&arena, &src, &sema);
-    let module = compiler.compile_program(decls);
     let entry = module.entry_point.unwrap_or(0) as u32;
-
     let pe = PeEmitter::new(&module.asm.code, entry);
     match pe.write_exe(output_path) {
         Ok(()) => {
@@ -114,33 +96,20 @@ fn build_file(input_path: &Path, output_path: &Path) {
 }
 
 fn run_file(input_path: &Path) {
-    let src = match fs::read_to_string(input_path) {
-        Ok(s) => s,
+    let (module, sema, _arena, _src) = match Compiler::compile_project_file(input_path) {
+        Ok(m) => m,
         Err(e) => {
-            eprintln!("Error reading {}: {}", input_path.display(), e);
+            eprintln!("Error compiling {}: {}", input_path.display(), e);
             return;
         }
     };
 
-    let mut tokens = Tokens::new();
-    let mut lexer = Lexer::new(&src);
-    lexer.lex(&mut tokens);
-
-    let mut arena = AstArena::new();
-    let mut parser = Parser::new(&tokens, &src);
-    let decls = parser.parse_program(&mut arena);
-
-    let mut sema = Sema::new();
-    sema.register_decls(&arena, &src, decls);
     if !sema.errors.is_empty() {
         for err in &sema.errors {
             eprintln!("Error: {}", err);
         }
         return;
     }
-
-    let mut compiler = Compiler::new(&arena, &src, &sema);
-    let module = compiler.compile_program(decls);
 
     if let Some(entry) = module.entry_point {
         if let Some(jit) = JitEngine::new(&module.asm.code) {

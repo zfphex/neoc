@@ -1,0 +1,40 @@
+enum Result:
+    Ok(int)
+    Err(int)
+
+fn try_divide(a: int, b: int) -> Result:
+    if b == 0:
+        return Result.Err(1)
+    Result.Ok(a / b)
+
+fn compute_flow(x: int, y: int) -> Result:
+    v = try_divide(x, y)?
+    Result.Ok(v + 5)
+
+fn main() -> int:
+    add = 10 + 5
+    div = 20 / 4
+    rem = 23 % 5
+
+    r1 = compute_flow(40, 2)
+    mut val1: int = 0
+    match r1:
+        Result.Ok(v):
+            val1 = v
+        Result.Err(e):
+            val1 = 0
+
+    r2 = compute_flow(40, 0)
+    mut val2: int = 0
+    match r2:
+        Result.Ok(v):
+            val2 = 0
+        Result.Err(e):
+            val2 = 99
+
+    print(add)
+    print(div)
+    print(rem)
+    print(val1)
+    print(val2)
+    val1 + val2

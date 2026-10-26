@@ -1,0 +1,31 @@
+struct SliceHolder:
+    ptr: i64
+    len: i64
+
+struct Buffer:
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+
+fn sum_slice(data: [int]) -> int:
+    mut total: int = 0
+    loop i in 0..data.len():
+        total += data[i]
+    total
+
+fn subslice_and_sum(data: [int]) -> int:
+    sub = data[1..4]
+    mut total: int = 0
+    loop i in 0..sub.len():
+        total += sub[i]
+    total
+
+fn main() -> int:
+    buf = Buffer(a = 10, b = 20, c = 30, d = 40)
+    s = SliceHolder(ptr = buf, len = 4)
+    res1 = sum_slice(s)
+    res2 = subslice_and_sum(s)
+    print(res1)
+    print(res2)
+    res1 + res2

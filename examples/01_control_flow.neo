@@ -1,0 +1,17 @@
+fn test_branch(x: int) -> int:
+    if x > 10:
+        return 100
+    else:
+        if x == 5:
+            return 50
+        else:
+            return 10
+
+fn main() -> int:
+    a = test_branch(15)
+    b = test_branch(5)
+    c = test_branch(2)
+    print(a)
+    print(b)
+    print(c)
+    a + b + c

@@ -677,8 +677,15 @@ impl<'a> Parser<'a> {
 
     fn parse_if(&mut self, arena: &mut AstArena) -> Option<StmtId> {
         self.advance();
+        if self.peek() == TokenKind::Ident {
+            let span = self.span();
+            if &self.src[span.0 as usize..span.0 as usize + span.1 as usize] == "let" {
+                self.advance();
+            }
+        }
+        let saved_pos = self.pos;
         if let Some(pat) = self.parse_pattern(arena) {
-            if self.match_kind(TokenKind::Eq) {
+            if self.match_kind(TokenKind::Eq) || self.match_kind(TokenKind::In) {
                 let expr = self.parse_expr(arena, 0)?;
                 self.expect(TokenKind::Colon);
                 let then_branch = self.parse_block(arena);
@@ -691,6 +698,7 @@ impl<'a> Parser<'a> {
                 let if_expr = arena.alloc_expr(ExprKind::IfLet(pat, expr, then_branch, else_branch));
                 return Some(arena.alloc_stmt(StmtKind::Expr(if_expr)));
             }
+            self.pos = saved_pos;
         }
 
         let cond = self.parse_expr(arena, 0)?;
@@ -709,20 +717,42 @@ impl<'a> Parser<'a> {
 
     fn parse_loop(&mut self, arena: &mut AstArena) -> Option<StmtId> {
         self.advance();
-        let var_span = self.span();
-        self.expect(TokenKind::Ident);
-        self.expect(TokenKind::In);
-        let range = self.parse_expr(arena, 0)?;
-        let mut where_cond = None;
-        if self.match_kind(TokenKind::Where) {
-            where_cond = self.parse_expr(arena, 0);
+        if self.match_kind(TokenKind::Colon) {
+            let body = self.parse_block(arena);
+            return Some(arena.alloc_stmt(StmtKind::Loop {
+                var: (0, 0),
+                range: ExprId(u32::MAX),
+                where_cond: None,
+                body,
+            }));
         }
+
+        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1].kind == TokenKind::In {
+            let var_span = self.span();
+            self.advance();
+            self.expect(TokenKind::In);
+            let range = self.parse_expr(arena, 0)?;
+            let mut where_cond = None;
+            if self.match_kind(TokenKind::Where) {
+                where_cond = self.parse_expr(arena, 0);
+            }
+            self.expect(TokenKind::Colon);
+            let body = self.parse_block(arena);
+            return Some(arena.alloc_stmt(StmtKind::Loop {
+                var: var_span,
+                range,
+                where_cond,
+                body,
+            }));
+        }
+
+        let cond = self.parse_expr(arena, 0)?;
         self.expect(TokenKind::Colon);
         let body = self.parse_block(arena);
         Some(arena.alloc_stmt(StmtKind::Loop {
-            var: var_span,
-            range,
-            where_cond,
+            var: (0, 0),
+            range: cond,
+            where_cond: None,
             body,
         }))
     }
@@ -969,7 +999,7 @@ impl<'a> Parser<'a> {
 
                     while !self.is_at_end() && self.peek() != TokenKind::RParen {
                         let prev_pos = self.pos;
-                        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1].kind == TokenKind::Colon {
+                        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && (self.tokens[self.pos + 1].kind == TokenKind::Colon || self.tokens[self.pos + 1].kind == TokenKind::Eq) {
                             is_named = true;
                             let nspan = self.span();
                             self.advance();
@@ -1166,7 +1196,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Spawn => {
                 self.advance();
-                let sub = self.parse_expr(arena, 7)?;
+                let sub = self.parse_expr(arena, 6)?;
                 Some(arena.alloc_expr(ExprKind::Spawn(sub)))
             }
             TokenKind::Bang => {

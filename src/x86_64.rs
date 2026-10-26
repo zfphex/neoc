@@ -128,6 +128,17 @@ impl Assembler {
         self.emit_modrm_disp(s & 7, b & 7, offset);
     }
 
+    pub fn mov_mem_reg32(&mut self, base: Reg, offset: i32, src: Reg) {
+        let b = base as u8;
+        let s = src as u8;
+        let rex = (if s >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x89);
+        self.emit_modrm_disp(s & 7, b & 7, offset);
+    }
+
     pub fn mov_reg_mem(&mut self, dst: Reg, base: Reg, offset: i32) {
         let d = dst as u8;
         let b = base as u8;
@@ -214,6 +225,20 @@ impl Assembler {
         });
     }
 
+    pub fn lea_reg_rip_rel32(&mut self, reg: Reg, symbol_id: u32) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 4 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0x8D);
+        self.emit_u8(((r & 7) << 3) | 5);
+        let patch_offset = self.code.len();
+        self.emit_u32(0);
+        self.relocs.push(Reloc {
+            symbol_id,
+            patch_offset,
+        });
+    }
+
     pub fn call_reg(&mut self, reg: Reg) {
         let r = reg as u8;
         if r >= 8 {
@@ -224,6 +249,124 @@ impl Assembler {
             self.emit_u8(0xFF);
             self.emit_u8(0xD0 + r);
         }
+    }
+
+    pub fn test_reg_reg(&mut self, r1: Reg, r2: Reg) {
+        let a = r1 as u8;
+        let b = r2 as u8;
+        let rex = 0x48 | (if b >= 8 { 4 } else { 0 }) | (if a >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x85);
+        self.emit_u8(0xC0 | ((b & 7) << 3) | (a & 7));
+    }
+
+    pub fn cmp_reg_imm32(&mut self, reg: Reg, imm: i32) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0x81);
+        self.emit_u8(0xF8 | (r & 7));
+        self.emit_u32(imm as u32);
+    }
+
+    pub fn setcc_al(&mut self, cond: Cond) {
+        self.emit_u8(0x0F);
+        let op = match cond {
+            Cond::Eq => 0x94,
+            Cond::NotEq => 0x95,
+            Cond::Lt => 0x9C,
+            Cond::LtEq => 0x9E,
+            Cond::Gt => 0x9F,
+            Cond::GtEq => 0x9D,
+        };
+        self.emit_u8(op);
+        self.emit_u8(0xC0);
+    }
+
+    pub fn movzx_rax_al(&mut self) {
+        self.emit_u8(0x48);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB6);
+        self.emit_u8(0xC0);
+    }
+
+    pub fn cqo(&mut self) {
+        self.emit_u8(0x48);
+        self.emit_u8(0x99);
+    }
+
+    pub fn idiv_reg(&mut self, reg: Reg) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0xF7);
+        self.emit_u8(0xF8 | (r & 7));
+    }
+
+    pub fn neg_reg(&mut self, reg: Reg) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0xF7);
+        self.emit_u8(0xD8 | (r & 7));
+    }
+
+    pub fn not_reg(&mut self, reg: Reg) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0xF7);
+        self.emit_u8(0xD0 | (r & 7));
+    }
+
+    pub fn lea_reg_mem(&mut self, dst: Reg, base: Reg, offset: i32) {
+        let d = dst as u8;
+        let b = base as u8;
+        let rex = 0x48 | (if d >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x8D);
+        self.emit_modrm_disp(d & 7, b & 7, offset);
+    }
+
+    pub fn shr_reg_imm8(&mut self, reg: Reg, imm: u8) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0xC1);
+        self.emit_u8(0xE8 | (r & 7));
+        self.emit_u8(imm);
+    }
+
+    pub fn and_reg_imm32(&mut self, reg: Reg, imm: u32) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0x81);
+        self.emit_u8(0xE0 | (r & 7));
+        self.emit_u32(imm);
+    }
+
+    pub fn vcmpps_ymm(&mut self, dst: u8, src1: u8, src2: u8, imm: u8) {
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x04);
+        self.emit_u8(0xC2);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        self.emit_u8(imm);
+    }
+
+    pub fn vxorps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x04);
+        self.emit_u8(0x57);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
     }
 
     pub fn vmovups_ymm_mem(&mut self, ymm: u8, base: Reg, offset: i32) {
@@ -348,9 +491,15 @@ impl Assembler {
     fn emit_modrm_disp(&mut self, reg: u8, base: u8, offset: i32) {
         if offset >= -128 && offset <= 127 {
             self.emit_u8(0x40 | (reg << 3) | base);
+            if base == 4 {
+                self.emit_u8(0x24);
+            }
             self.emit_u8(offset as u8);
         } else {
             self.emit_u8(0x80 | (reg << 3) | base);
+            if base == 4 {
+                self.emit_u8(0x24);
+            }
             self.emit_u32(offset as u32);
         }
     }
@@ -391,7 +540,7 @@ impl RegAlloc {
     pub fn new() -> Self {
         Self {
             var_locations: Vec::with_capacity(32),
-            next_stack_offset: 8,
+            next_stack_offset: 0,
         }
     }
 
@@ -400,12 +549,17 @@ impl RegAlloc {
         let loc = if idx < GP_REGISTER_POOL.len() {
             VarLoc::Register(GP_REGISTER_POOL[idx])
         } else {
-            let offset = self.next_stack_offset;
             self.next_stack_offset += 8;
-            VarLoc::Stack(offset)
+            VarLoc::Stack(self.next_stack_offset)
         };
         self.var_locations.push(loc);
         loc
+    }
+
+    pub fn alloc_stack_bytes(&mut self, bytes: u32) -> i32 {
+        let aligned = ((bytes + 7) & !7) as i32;
+        self.next_stack_offset += aligned;
+        self.next_stack_offset
     }
 
     pub fn total_stack_bytes(&self) -> u32 {

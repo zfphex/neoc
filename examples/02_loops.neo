@@ -1,0 +1,25 @@
+fn test_loops() -> int:
+    mut count: int = 0
+    loop:
+        count += 1
+        if count == 3:
+            break
+
+    mut while_count: int = 0
+    loop while_count < 3:
+        while_count += 1
+
+    mut range_sum: int = 0
+    loop i in 0..10:
+        if i == 2:
+            continue
+        if i == 5:
+            break
+        range_sum += i
+
+    count + while_count + range_sum
+
+fn main() -> int:
+    res = test_loops()
+    print(res)
+    res

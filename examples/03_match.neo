@@ -1,0 +1,19 @@
+enum Shape:
+    Point
+    Circle(int)
+
+fn describe_shape(s: Shape) -> int:
+    match s:
+        Shape.Point:
+            return 1
+        Shape.Circle(r):
+            return r * 10
+
+fn main() -> int:
+    p = Shape.Point
+    c = Shape.Circle(7)
+    res_p = describe_shape(p)
+    res_c = describe_shape(c)
+    print(res_p)
+    print(res_c)
+    res_p + res_c
