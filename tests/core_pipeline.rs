@@ -128,6 +128,7 @@ fn test_runtime_table_soa_handles() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn test_x86_64_jit_execution() {
     let mut asm = Assembler::new();
     asm.prologue(0);
@@ -135,6 +136,22 @@ fn test_x86_64_jit_execution() {
     asm.mov_reg_imm64(Reg::Rcx, 2);
     asm.add_reg_reg(Reg::Rax, Reg::Rcx);
     asm.epilogue();
+
+    if let Some(jit) = JitEngine::new(&asm.code) {
+        let result = jit.exec_fn();
+        assert_eq!(result, 42);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn test_aarch64_jit_execution() {
+    let mut asm = neolang::aarch64::Arm64Assembler::new();
+    asm.prologue(0);
+    asm.mov_reg_imm64(neolang::aarch64::AReg::X0, 40);
+    asm.mov_reg_imm64(neolang::aarch64::AReg::X1, 2);
+    asm.add_reg_reg(neolang::aarch64::AReg::X0, neolang::aarch64::AReg::X1);
+    asm.epilogue(0);
 
     if let Some(jit) = JitEngine::new(&asm.code) {
         let result = jit.exec_fn();
@@ -212,6 +229,22 @@ fn test_pe_emitter_output() {
     let pe = neolang::pe::PeEmitter::new(&asm.code, 0);
     let path = std::path::PathBuf::from("target/test_binary.exe");
     assert!(pe.write_exe(&path).is_ok());
+    assert!(path.exists());
+    let metadata = std::fs::metadata(&path).unwrap();
+    assert!(metadata.len() >= 1024);
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn test_macho_emitter_output() {
+    let mut asm = neolang::aarch64::Arm64Assembler::new();
+    asm.prologue(0);
+    asm.mov_reg_imm64(neolang::aarch64::AReg::X0, 42);
+    asm.epilogue(0);
+
+    let macho = neolang::macho::MachOEmitter::new(&asm.code, 0);
+    let path = std::path::PathBuf::from("target/test_binary_macho");
+    assert!(macho.write_exe(&path).is_ok());
     assert!(path.exists());
     let metadata = std::fs::metadata(&path).unwrap();
     assert!(metadata.len() >= 1024);

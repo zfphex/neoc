@@ -1,0 +1,673 @@
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum AReg {
+    X0 = 0,
+    X1 = 1,
+    X2 = 2,
+    X3 = 3,
+    X4 = 4,
+    X5 = 5,
+    X6 = 6,
+    X7 = 7,
+    X8 = 8,
+    X9 = 9,
+    X10 = 10,
+    X11 = 11,
+    X12 = 12,
+    X13 = 13,
+    X14 = 14,
+    X15 = 15,
+    X16 = 16,
+    X17 = 17,
+    X18 = 18,
+    X19 = 19,
+    X20 = 20,
+    X21 = 21,
+    X22 = 22,
+    X23 = 23,
+    X24 = 24,
+    X25 = 25,
+    X26 = 26,
+    X27 = 27,
+    X28 = 28,
+    X29 = 29, // Frame Pointer (FP)
+    X30 = 30, // Link Register (LR)
+    Sp = 31,  // Stack Pointer
+    Xzr = 32, // Zero Register
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArmCond {
+    Eq = 0,
+    Ne = 1,
+    Ge = 10,
+    Lt = 11,
+    Gt = 12,
+    Le = 13,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ArmReloc {
+    pub symbol_id: u32,
+    pub patch_offset: usize,
+}
+
+pub struct Arm64Assembler {
+    pub code: Vec<u8>,
+    pub relocs: Vec<ArmReloc>,
+}
+
+impl Default for Arm64Assembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Arm64Assembler {
+    pub fn new() -> Self {
+        Self {
+            code: Vec::with_capacity(4096),
+            relocs: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline(always)]
+    pub fn emit_u32(&mut self, val: u32) {
+        self.code.extend_from_slice(&val.to_le_bytes());
+    }
+
+    #[inline(always)]
+    fn reg_num(reg: AReg) -> u32 {
+        match reg {
+            AReg::Xzr => 31,
+            _ => reg as u32,
+        }
+    }
+
+    pub fn prologue(&mut self, stack_size: u32) {
+        // stp x29, x30, [sp, -16]!
+        self.emit_u32(0xA9BF7BFD);
+        // mov x29, sp -> add x29, sp, #0
+        self.emit_u32(0x910003FD);
+        // Save callee-saved registers x19-x24 (6 registers = 3 pairs)
+        // stp x19, x20, [sp, -16]!
+        self.emit_u32(0xA9BF53F3);
+        // stp x21, x22, [sp, -16]!
+        self.emit_u32(0xA9BF5BF5);
+        // stp x23, x24, [sp, -16]!
+        self.emit_u32(0xA9BF63F7);
+
+        if stack_size > 0 {
+            let aligned = (stack_size + 15) & !15;
+            self.sub_sp_imm(aligned);
+        }
+    }
+
+    pub fn epilogue(&mut self, stack_size: u32) {
+        if stack_size > 0 {
+            let aligned = (stack_size + 15) & !15;
+            self.add_sp_imm(aligned);
+        }
+        // ldp x23, x24, [sp], #16
+        self.emit_u32(0xA8C163F7);
+        // ldp x21, x22, [sp], #16
+        self.emit_u32(0xA8C15BF5);
+        // ldp x19, x20, [sp], #16
+        self.emit_u32(0xA8C153F3);
+        // ldp x29, x30, [sp], #16
+        self.emit_u32(0xA8C17BFD);
+        // ret
+        self.emit_u32(0xD65F03C0);
+    }
+
+    pub fn sub_sp_imm(&mut self, mut imm: u32) {
+        while imm > 4080 {
+            self.emit_u32(0xD1000000 | (4080 << 10) | (31 << 5) | 31);
+            imm -= 4080;
+        }
+        if imm > 0 {
+            let aligned = (imm + 15) & !15;
+            self.emit_u32(0xD1000000 | ((aligned & 0xFFF) << 10) | (31 << 5) | 31);
+        }
+    }
+
+    pub fn add_sp_imm(&mut self, mut imm: u32) {
+        while imm > 4080 {
+            self.emit_u32(0x91000000 | (4080 << 10) | (31 << 5) | 31);
+            imm -= 4080;
+        }
+        if imm > 0 {
+            let aligned = (imm + 15) & !15;
+            self.emit_u32(0x91000000 | ((aligned & 0xFFF) << 10) | (31 << 5) | 31);
+        }
+    }
+
+    pub fn push_reg(&mut self, reg: AReg) {
+        let r = Self::reg_num(reg);
+        // str Xt, [sp, -16]!
+        // 0xF8000000 | (0x1F0 << 12) | (0b11 << 10) | (31 << 5) | r
+        self.emit_u32(0xF81F0FE0 | r);
+    }
+
+    pub fn pop_reg(&mut self, reg: AReg) {
+        let r = Self::reg_num(reg);
+        // ldr Xt, [sp], 16
+        // 0xF8400000 | (0x010 << 12) | (0b01 << 10) | (31 << 5) | r
+        self.emit_u32(0xF84107E0 | r);
+    }
+
+    pub fn mov_reg_imm64(&mut self, reg: AReg, imm: u64) {
+        let rd = Self::reg_num(reg);
+        if imm == 0 {
+            // movz Xd, #0, lsl 0
+            self.emit_u32(0xD2800000 | rd);
+            return;
+        }
+
+        let mut first = true;
+        for i in 0..4 {
+            let chunk = ((imm >> (i * 16)) & 0xFFFF) as u32;
+            if chunk != 0 || (first && i == 3) {
+                if first {
+                    // movz Xd, #chunk, lsl (i * 16)
+                    self.emit_u32(0xD2800000 | (i << 21) | (chunk << 5) | rd);
+                    first = false;
+                } else {
+                    // movk Xd, #chunk, lsl (i * 16)
+                    self.emit_u32(0xF2800000 | (i << 21) | (chunk << 5) | rd);
+                }
+            }
+        }
+    }
+
+    pub fn mov_reg_reg(&mut self, dst: AReg, src: AReg) {
+        let rd = Self::reg_num(dst);
+        let rm = Self::reg_num(src);
+        // orr Xd, XZR, Xm
+        self.emit_u32(0xAA0003E0 | (rm << 16) | rd);
+    }
+
+    pub fn add_reg_reg(&mut self, dst: AReg, src: AReg) {
+        self.add_reg_reg_3(dst, dst, src);
+    }
+
+    pub fn add_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // add Xd, Xn, Xm
+        self.emit_u32(0x8B000000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn sub_reg_reg(&mut self, dst: AReg, src: AReg) {
+        self.sub_reg_reg_3(dst, dst, src);
+    }
+
+    pub fn sub_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // sub Xd, Xn, Xm
+        self.emit_u32(0xCB000000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn imul_reg_reg(&mut self, dst: AReg, src: AReg) {
+        let rd = Self::reg_num(dst);
+        let rm = Self::reg_num(src);
+        // mul Xd, Xd, Xm -> madd Xd, Xd, Xm, XZR
+        self.emit_u32(0x9B007C00 | (rm << 16) | (rd << 5) | rd);
+    }
+
+    pub fn sdiv_reg_reg(&mut self, dst: AReg, a: AReg, b: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // sdiv Xd, Xn, Xm
+        self.emit_u32(0x9AC00C00 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn msub_reg_reg(&mut self, dst: AReg, a: AReg, b: AReg, c: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        let ra = Self::reg_num(c);
+        // msub Xd, Xn, Xm, Xa -> Xa - (Xn * Xm)
+        self.emit_u32(0x9B008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd);
+    }
+
+    pub fn cmp_reg_reg(&mut self, a: AReg, b: AReg) {
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // cmp Xn, Xm -> subs XZR, Xn, Xm
+        self.emit_u32(0xEB00001F | (rm << 16) | (rn << 5));
+    }
+
+    pub fn cmp_reg_imm32(&mut self, a: AReg, imm: i32) {
+        let rn = Self::reg_num(a);
+        if imm >= 0 && imm <= 4095 {
+            // cmp Xn, #imm -> subs XZR, Xn, #imm
+            self.emit_u32(0xF100001F | ((imm as u32) << 10) | (rn << 5));
+        } else {
+            self.mov_reg_imm64(AReg::X9, imm as u64);
+            self.cmp_reg_reg(a, AReg::X9);
+        }
+    }
+
+    pub fn test_reg_reg(&mut self, a: AReg, b: AReg) {
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // tst Xn, Xm -> ands XZR, Xn, Xm
+        self.emit_u32(0xEA00001F | (rm << 16) | (rn << 5));
+    }
+
+    pub fn cset_reg(&mut self, dst: AReg, cond: ArmCond) {
+        let rd = Self::reg_num(dst);
+        // cset Xd, cond -> csinc Xd, XZR, XZR, invert(cond)
+        let inv = match cond {
+            ArmCond::Eq => ArmCond::Ne as u32,
+            ArmCond::Ne => ArmCond::Eq as u32,
+            ArmCond::Lt => ArmCond::Ge as u32,
+            ArmCond::Le => ArmCond::Gt as u32,
+            ArmCond::Gt => ArmCond::Le as u32,
+            ArmCond::Ge => ArmCond::Lt as u32,
+        };
+        self.emit_u32(0x9A9F07E0 | (inv << 12) | rd);
+    }
+
+    pub fn neg_reg(&mut self, reg: AReg) {
+        let rd = Self::reg_num(reg);
+        // neg Xd, Xd -> sub Xd, XZR, Xd
+        self.emit_u32(0xCB0003E0 | (rd << 16) | rd);
+    }
+
+    pub fn not_reg(&mut self, reg: AReg) {
+        let rd = Self::reg_num(reg);
+        // mvn Xd, Xd -> orn Xd, XZR, Xd
+        self.emit_u32(0xAA2003E0 | (rd << 16) | rd);
+    }
+
+    pub fn shr_reg_imm8(&mut self, reg: AReg, imm: u8) {
+        let rd = Self::reg_num(reg);
+        let shift = (imm & 63) as u32;
+        // lsr Xd, Xd, #shift -> ubfm Xd, Xd, #shift, #63
+        self.emit_u32(0xD3400000 | (shift << 16) | (63 << 10) | (rd << 5) | rd);
+    }
+
+    pub fn and_reg_imm32(&mut self, reg: AReg, imm: u32) {
+        self.mov_reg_imm64(AReg::X9, imm as u64);
+        let rd = Self::reg_num(reg);
+        // and Xd, Xd, X9
+        self.emit_u32(0x8A000000 | (9 << 16) | (rd << 5) | rd);
+    }
+
+    pub fn lea_reg_mem(&mut self, dst: AReg, base: AReg, offset: i32) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(base);
+        if offset >= 0 && offset <= 4095 {
+            // add Xd, Xn, #offset
+            self.emit_u32(0x91000000 | ((offset as u32) << 10) | (rn << 5) | rd);
+        } else if offset < 0 && (-offset) <= 4095 {
+            // sub Xd, Xn, #(-offset)
+            let abs_off = (-offset) as u32;
+            self.emit_u32(0xD1000000 | (abs_off << 10) | (rn << 5) | rd);
+        } else {
+            self.mov_reg_imm64(AReg::X9, offset.unsigned_abs() as u64);
+            if offset >= 0 {
+                self.add_reg_reg_3(dst, base, AReg::X9);
+            } else {
+                self.sub_reg_reg_3(dst, base, AReg::X9);
+            }
+        }
+    }
+
+    pub fn mov_reg_mem(&mut self, dst: AReg, base: AReg, offset: i32) {
+        let rt = Self::reg_num(dst);
+        let rn = Self::reg_num(base);
+        if offset >= 0 && (offset % 8 == 0) && (offset / 8) < 4096 {
+            // ldr Xt, [Xn, #pimm]
+            let pimm = (offset / 8) as u32;
+            self.emit_u32(0xF9400000 | (pimm << 10) | (rn << 5) | rt);
+        } else if offset >= -256 && offset <= 255 {
+            // ldur Xt, [Xn, #simm9]
+            let simm = (offset as u32) & 0x1FF;
+            self.emit_u32(0xF8400000 | (simm << 12) | (rn << 5) | rt);
+        } else {
+            self.lea_reg_mem(AReg::X9, base, offset);
+            self.emit_u32(0xF9400000 | (9 << 5) | rt);
+        }
+    }
+
+    pub fn mov_reg_mem32(&mut self, dst: AReg, base: AReg, offset: i32) {
+        let rt = Self::reg_num(dst);
+        let rn = Self::reg_num(base);
+        if offset >= 0 && (offset % 4 == 0) && (offset / 4) < 4096 {
+            // ldr Wt, [Xn, #pimm]
+            let pimm = (offset / 4) as u32;
+            self.emit_u32(0xB9400000 | (pimm << 10) | (rn << 5) | rt);
+        } else if offset >= -256 && offset <= 255 {
+            // ldur Wt, [Xn, #simm9]
+            let simm = (offset as u32) & 0x1FF;
+            self.emit_u32(0xB8400000 | (simm << 12) | (rn << 5) | rt);
+        } else {
+            self.lea_reg_mem(AReg::X9, base, offset);
+            self.emit_u32(0xB9400000 | (9 << 5) | rt);
+        }
+    }
+
+    pub fn mov_mem_reg(&mut self, base: AReg, offset: i32, src: AReg) {
+        let rt = Self::reg_num(src);
+        let rn = Self::reg_num(base);
+        if offset >= 0 && (offset % 8 == 0) && (offset / 8) < 4096 {
+            // str Xt, [Xn, #pimm]
+            let pimm = (offset / 8) as u32;
+            self.emit_u32(0xF9000000 | (pimm << 10) | (rn << 5) | rt);
+        } else if offset >= -256 && offset <= 255 {
+            // stur Xt, [Xn, #simm9]
+            let simm = (offset as u32) & 0x1FF;
+            self.emit_u32(0xF8000000 | (simm << 12) | (rn << 5) | rt);
+        } else {
+            self.lea_reg_mem(AReg::X9, base, offset);
+            self.emit_u32(0xF9000000 | (9 << 5) | rt);
+        }
+    }
+
+    pub fn mov_mem_reg32(&mut self, base: AReg, offset: i32, src: AReg) {
+        let rt = Self::reg_num(src);
+        let rn = Self::reg_num(base);
+        if offset >= 0 && (offset % 4 == 0) && (offset / 4) < 4096 {
+            // str Wt, [Xn, #pimm]
+            let pimm = (offset / 4) as u32;
+            self.emit_u32(0xB9000000 | (pimm << 10) | (rn << 5) | rt);
+        } else if offset >= -256 && offset <= 255 {
+            // stur Wt, [Xn, #simm9]
+            let simm = (offset as u32) & 0x1FF;
+            self.emit_u32(0xB8000000 | (simm << 12) | (rn << 5) | rt);
+        } else {
+            self.lea_reg_mem(AReg::X9, base, offset);
+            self.emit_u32(0xB9000000 | (9 << 5) | rt);
+        }
+    }
+
+    pub fn jmp_rel32(&mut self, rel_bytes: i32) {
+        let imm26 = ((rel_bytes / 4) as u32) & 0x03FFFFFF;
+        // b <rel>
+        self.emit_u32(0x14000000 | imm26);
+    }
+
+    pub fn jcc_rel32(&mut self, cond: ArmCond, rel_bytes: i32) {
+        let imm19 = ((rel_bytes / 4) as u32) & 0x7FFFF;
+        let c = cond as u32;
+        // b.cond <rel>
+        self.emit_u32(0x54000000 | (imm19 << 5) | c);
+    }
+
+    pub fn call_rel32(&mut self, symbol_id: u32) {
+        let patch_offset = self.code.len();
+        // bl 0 (to be backpatched)
+        self.emit_u32(0x94000000);
+        self.relocs.push(ArmReloc {
+            symbol_id,
+            patch_offset,
+        });
+    }
+
+    pub fn adr_reg_rel21(&mut self, reg: AReg, symbol_id: u32) {
+        let rd = Self::reg_num(reg);
+        let patch_offset = self.code.len();
+        // adr Xd, 0 (to be backpatched)
+        self.emit_u32(0x10000000 | rd);
+        self.relocs.push(ArmReloc {
+            symbol_id,
+            patch_offset,
+        });
+    }
+
+    pub fn call_reg(&mut self, reg: AReg) {
+        let rn = Self::reg_num(reg);
+        // blr Xn
+        self.emit_u32(0xD63F0000 | (rn << 5));
+    }
+
+    pub fn patch_b(&mut self, offset: usize, target: usize) {
+        let diff = (target as i64) - (offset as i64);
+        let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
+        let insn = 0x14000000 | imm26;
+        self.code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
+    pub fn patch_b_cond(&mut self, offset: usize, target: usize, cond: ArmCond) {
+        let diff = (target as i64) - (offset as i64);
+        let imm19 = ((diff / 4) as u32) & 0x7FFFF;
+        let c = cond as u32;
+        let insn = 0x54000000 | (imm19 << 5) | c;
+        self.code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
+    pub fn backpatch(&mut self, symbol_offsets: &[Option<usize>]) {
+        for reloc in &self.relocs {
+            if let Some(Some(target_off)) = symbol_offsets.get(reloc.symbol_id as usize) {
+                let diff = (*target_off as i64) - (reloc.patch_offset as i64);
+                let current_insn = u32::from_le_bytes(
+                    self.code[reloc.patch_offset..reloc.patch_offset + 4].try_into().unwrap()
+                );
+                if (current_insn & 0x1F000000) == 0x10000000 {
+                    // adr Xd, <diff>
+                    let rd = current_insn & 0x1F;
+                    let imm21 = (diff as u32) & 0x1FFFFF;
+                    let insn = 0x10000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd;
+                    self.code[reloc.patch_offset..reloc.patch_offset + 4].copy_from_slice(&insn.to_le_bytes());
+                } else {
+                    // bl <diff>
+                    let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
+                    let insn = 0x94000000 | imm26;
+                    self.code[reloc.patch_offset..reloc.patch_offset + 4].copy_from_slice(&insn.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    // --- NEON Vector Instructions (128-bit) ---
+
+    pub fn neon_fadd(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fadd Vd.4s, Vn.4s, Vm.4s
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4E20D400 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_fsub(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fsub Vd.4s, Vn.4s, Vm.4s
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4EA0D400 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_fmul(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fmul Vd.4s, Vn.4s, Vm.4s
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4E20DC00 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_fdiv(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fdiv Vd.4s, Vn.4s, Vm.4s
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4E20FC00 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_mov(&mut self, dst: u8, src: u8) {
+        // orr Vd.16b, Vn.16b, Vn.16b (mov)
+        let vd = (dst & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x4EA01C00 | (vn << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_dup_scalar(&mut self, dst: u8, src_gp: AReg) {
+        // dup Vd.4s, Wn
+        let vd = (dst & 31) as u32;
+        let wn = Self::reg_num(src_gp);
+        self.emit_u32(0x4E040C00 | (wn << 5) | vd);
+    }
+
+    pub fn neon_bsl(&mut self, dst: u8, src_true: u8, src_false: u8) {
+        // bsl Vd.16b, Vn.16b, Vm.16b (Vd = (Vd & Vn) | (~Vd & Vm))
+        let vd = (dst & 31) as u32;
+        let vn = (src_true & 31) as u32;
+        let vm = (src_false & 31) as u32;
+        self.emit_u32(0x6E601C00 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_zero(&mut self, dst: u8) {
+        // eor Vd.16b, Vd.16b, Vd.16b
+        let vd = (dst & 31) as u32;
+        self.emit_u32(0x6E201C00 | (vd << 16) | (vd << 5) | vd);
+    }
+
+    pub fn neon_fcmeq(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fcmeq Vd.4s, Vn.4s, Vm.4s
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4E20E400 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_fcmgt(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fcmgt Vd.4s, Vn.4s, Vm.4s
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x6EA0E400 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_load_128_offset(&mut self, vt: u8, base: AReg, offset: i32) {
+        let vd = (vt & 31) as u32;
+        let rn = Self::reg_num(base);
+        if offset >= 0 && (offset % 16 == 0) && (offset / 16) < 4096 {
+            // ldr Qt, [Xn, #pimm]
+            let pimm = (offset / 16) as u32;
+            self.emit_u32(0x3DC00000 | (pimm << 10) | (rn << 5) | vd);
+        } else {
+            self.lea_reg_mem(AReg::X9, base, offset);
+            self.emit_u32(0x3DC00000 | (9 << 5) | vd);
+        }
+    }
+
+    pub fn neon_store_128_offset(&mut self, vt: u8, base: AReg, offset: i32) {
+        let vd = (vt & 31) as u32;
+        let rn = Self::reg_num(base);
+        if offset >= 0 && (offset % 16 == 0) && (offset / 16) < 4096 {
+            // str Qt, [Xn, #pimm]
+            let pimm = (offset / 16) as u32;
+            self.emit_u32(0x3D800000 | (pimm << 10) | (rn << 5) | vd);
+        } else {
+            self.lea_reg_mem(AReg::X9, base, offset);
+            self.emit_u32(0x3D800000 | (9 << 5) | vd);
+        }
+    }
+
+    pub fn neon_load_128_indexed(&mut self, vt: u8, base: AReg, idx: AReg) {
+        let vd = (vt & 31) as u32;
+        let rn = Self::reg_num(base);
+        let rm = Self::reg_num(idx);
+        // ldr Qt, [Xn, Xm]
+        self.emit_u32(0x3CE06800 | (rm << 16) | (rn << 5) | vd);
+    }
+
+    pub fn neon_store_128_indexed(&mut self, vt: u8, base: AReg, idx: AReg) {
+        let vd = (vt & 31) as u32;
+        let rn = Self::reg_num(base);
+        let rm = Self::reg_num(idx);
+        // str Qt, [Xn, Xm]
+        self.emit_u32(0x3CA06800 | (rm << 16) | (rn << 5) | vd);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmVarLoc {
+    Register(AReg),
+    Stack(i32),
+}
+
+const ARM64_GP_REGISTER_POOL: [AReg; 6] = [
+    AReg::X19,
+    AReg::X20,
+    AReg::X21,
+    AReg::X22,
+    AReg::X23,
+    AReg::X24,
+];
+
+pub struct Arm64RegAlloc {
+    var_locations: Vec<ArmVarLoc>,
+    next_stack_offset: i32,
+}
+
+impl Default for Arm64RegAlloc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Arm64RegAlloc {
+    pub fn new() -> Self {
+        Self {
+            var_locations: Vec::with_capacity(32),
+            next_stack_offset: 48,
+        }
+    }
+
+    pub fn alloc_var(&mut self) -> ArmVarLoc {
+        let idx = self.var_locations.len();
+        let loc = if idx < ARM64_GP_REGISTER_POOL.len() {
+            ArmVarLoc::Register(ARM64_GP_REGISTER_POOL[idx])
+        } else {
+            self.next_stack_offset += 16;
+            ArmVarLoc::Stack(self.next_stack_offset)
+        };
+        self.var_locations.push(loc);
+        loc
+    }
+
+    pub fn alloc_stack_bytes(&mut self, bytes: u32) -> i32 {
+        let aligned = ((bytes + 15) & !15) as i32;
+        self.next_stack_offset += aligned;
+        self.next_stack_offset
+    }
+
+    pub fn total_stack_bytes(&self) -> u32 {
+        self.next_stack_offset as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_arm64_instructions_and_jit() {
+        let mut asm = Arm64Assembler::new();
+        // Return 42 from a function:
+        // prologue(0)
+        asm.prologue(0);
+        // mov x0, #40
+        asm.mov_reg_imm64(AReg::X0, 40);
+        // mov x1, #2
+        asm.mov_reg_imm64(AReg::X1, 2);
+        // add x0, x0, x1
+        asm.add_reg_reg(AReg::X0, AReg::X1);
+        // epilogue(0)
+        asm.epilogue(0);
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let jit = crate::jit::JitEngine::new(&asm.code).expect("JIT engine allocation");
+            let result = jit.exec_fn();
+            assert_eq!(result, 42);
+        }
+    }
+}

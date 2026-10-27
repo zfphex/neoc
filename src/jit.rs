@@ -16,10 +16,47 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[cfg(windows)]
 const MEM_COMMIT: u32 = 0x1000;
+#[cfg(windows)]
 const MEM_RESERVE: u32 = 0x2000;
+#[cfg(windows)]
 const MEM_RELEASE: u32 = 0x8000;
+#[cfg(windows)]
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+
+    fn pthread_jit_write_protect_np(enabled: i32);
+
+    fn sys_icache_invalidate(start: *mut c_void, len: usize);
+}
+
+#[cfg(target_os = "macos")]
+const PROT_READ: i32 = 0x01;
+#[cfg(target_os = "macos")]
+const PROT_WRITE: i32 = 0x02;
+#[cfg(target_os = "macos")]
+const PROT_EXEC: i32 = 0x04;
+#[cfg(target_os = "macos")]
+const MAP_PRIVATE: i32 = 0x0002;
+#[cfg(target_os = "macos")]
+const MAP_ANON: i32 = 0x1000;
+#[cfg(target_os = "macos")]
+const MAP_JIT: i32 = 0x0800;
+#[cfg(target_os = "macos")]
+const MAP_FAILED: *mut c_void = !0 as *mut c_void;
 
 pub struct JitEngine {
     pub exec_mem: *mut c_void,
@@ -28,29 +65,64 @@ pub struct JitEngine {
 
 impl JitEngine {
     pub fn new(code: &[u8]) -> Option<Self> {
-        let size = (code.len() + 4095) & !4095;
+        if code.is_empty() {
+            return None;
+        }
+
+        #[cfg(windows)]
+        let page_size = 4096;
+        #[cfg(target_os = "macos")]
+        let page_size = 16384;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let page_size = 4096;
+
+        let size = (code.len() + page_size - 1) & !(page_size - 1);
+
+        #[cfg(windows)]
         let exec_mem = unsafe {
-            #[cfg(windows)]
-            {
-                VirtualAlloc(
-                    std::ptr::null_mut(),
-                    size,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_EXECUTE_READWRITE,
-                )
-            }
-            #[cfg(not(windows))]
-            {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+
+        #[cfg(target_os = "macos")]
+        let exec_mem = unsafe {
+            let ptr = mmap(
+                std::ptr::null_mut(),
+                size,
+                PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANON | MAP_JIT,
+                -1,
+                0,
+            );
+            if ptr == MAP_FAILED {
                 std::ptr::null_mut()
+            } else {
+                ptr
             }
         };
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let exec_mem: *mut c_void = std::ptr::null_mut();
 
         if exec_mem.is_null() {
             return None;
         }
 
         unsafe {
+            #[cfg(target_os = "macos")]
+            pthread_jit_write_protect_np(0);
+
             std::ptr::copy_nonoverlapping(code.as_ptr(), exec_mem as *mut u8, code.len());
+
+            #[cfg(target_os = "macos")]
+            {
+                pthread_jit_write_protect_np(1);
+                sys_icache_invalidate(exec_mem, code.len());
+            }
         }
 
         Some(Self { exec_mem, size })
@@ -79,6 +151,10 @@ impl Drop for JitEngine {
                 #[cfg(windows)]
                 {
                     VirtualFree(self.exec_mem, 0, MEM_RELEASE);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    munmap(self.exec_mem, self.size);
                 }
             }
         }

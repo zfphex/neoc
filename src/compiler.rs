@@ -14,12 +14,14 @@ pub struct CompiledModule {
     pub entry_point: Option<usize>,
 }
 
+#[allow(dead_code)]
 struct LoopContext {
     break_patches: Vec<usize>,
     continue_target: Option<usize>,
     continue_patches: Vec<usize>,
 }
 
+#[allow(dead_code)]
 pub struct Compiler<'a> {
     pub arena: &'a AstArena,
     pub src: &'a str,
@@ -34,6 +36,7 @@ pub struct Compiler<'a> {
     scope_tasks: Vec<i32>,
 }
 
+#[allow(dead_code)]
 impl<'a> Compiler<'a> {
     pub fn new(arena: &'a AstArena, src: &'a str, sema: &'a Sema) -> Self {
         Self {
@@ -124,33 +127,41 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn compile_program(&mut self, decls: List<DeclId>) -> CompiledModule {
-        let decl_slice = self.arena.decl_slice(decls);
-
-        for &decl_id in decl_slice {
-            match self.arena.decls[decl_id.0 as usize] {
-                DeclKind::Function { name, params, body, .. } => {
-                    let fname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
-                    let func_id = *self.sema.fn_map.get(fname).unwrap_or(&0);
-                    self.compile_function(func_id, params, body);
-                }
-                DeclKind::Sys { name, params, body } => {
-                    let sname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
-                    let sys_id = *self.sema.sys_map.get(sname).unwrap_or(&0);
-                    self.compile_sys(sys_id, params, body);
-                }
-                _ => {}
-            }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut arm_compiler = crate::compiler_arm64::Arm64Compiler::new(self.arena, self.src, self.sema);
+            arm_compiler.compile_program(decls)
         }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let decl_slice = self.arena.decl_slice(decls);
 
-        self.asm.backpatch(&self.func_offsets);
+            for &decl_id in decl_slice {
+                match self.arena.decls[decl_id.0 as usize] {
+                    DeclKind::Function { name, params, body, .. } => {
+                        let fname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                        let func_id = *self.sema.fn_map.get(fname).unwrap_or(&0);
+                        self.compile_function(func_id, params, body);
+                    }
+                    DeclKind::Sys { name, params, body } => {
+                        let sname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                        let sys_id = *self.sema.sys_map.get(sname).unwrap_or(&0);
+                        self.compile_sys(sys_id, params, body);
+                    }
+                    _ => {}
+                }
+            }
 
-        let entry = self.sema.fn_map.get("main").copied().and_then(|id| self.func_offsets[id as usize]);
+            self.asm.backpatch(&self.func_offsets);
 
-        CompiledModule {
-            asm: std::mem::replace(&mut self.asm, Assembler::new()),
-            func_offsets: std::mem::take(&mut self.func_offsets),
-            sys_offsets: std::mem::take(&mut self.sys_offsets),
-            entry_point: entry,
+            let entry = self.sema.fn_map.get("main").copied().and_then(|id| self.func_offsets[id as usize]);
+
+            CompiledModule {
+                asm: std::mem::replace(&mut self.asm, Assembler::new()),
+                func_offsets: std::mem::take(&mut self.func_offsets),
+                sys_offsets: std::mem::take(&mut self.sys_offsets),
+                entry_point: entry,
+            }
         }
     }
 

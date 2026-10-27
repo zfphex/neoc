@@ -4,6 +4,7 @@ use std::time::Instant;
 use neolang::compiler::Compiler;
 use neolang::jit::JitEngine;
 use neolang::parallel::ParallelPipeline;
+#[cfg(windows)]
 use neolang::pe::PeEmitter;
 
 fn main() {
@@ -16,14 +17,21 @@ fn main() {
     match args[0].as_str() {
         "build" => {
             if args.len() < 2 {
-                eprintln!("Usage: neolang build <file.neo> [-o out.exe]");
+                eprintln!("Usage: neolang build <file.neo> [-o out]");
                 return;
             }
             let input_path = Path::new(&args[1]);
             let output_path = if args.len() >= 4 && args[2] == "-o" {
                 PathBuf::from(&args[3])
             } else {
-                input_path.with_extension("exe")
+                #[cfg(windows)]
+                {
+                    input_path.with_extension("exe")
+                }
+                #[cfg(not(windows))]
+                {
+                    input_path.with_extension("")
+                }
             };
             build_file(input_path, &output_path);
         }
@@ -84,14 +92,29 @@ fn build_file(input_path: &Path, output_path: &Path) {
     }
 
     let entry = module.entry_point.unwrap_or(0) as u32;
-    let pe = PeEmitter::new(&module.asm.code, entry);
-    match pe.write_exe(output_path) {
-        Ok(()) => {
-            println!("Built {}", output_path.display());
+
+    #[cfg(windows)]
+    {
+        let pe = PeEmitter::new(&module.asm.code, entry);
+        match pe.write_exe(output_path) {
+            Ok(()) => println!("Built {}", output_path.display()),
+            Err(e) => eprintln!("Error writing {}: {}", output_path.display(), e),
         }
-        Err(e) => {
-            eprintln!("Error writing {}: {}", output_path.display(), e);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let macho = neolang::macho::MachOEmitter::new(&module.asm.code, entry);
+        match macho.write_exe(output_path) {
+            Ok(()) => println!("Built {}", output_path.display()),
+            Err(e) => eprintln!("Error writing {}: {}", output_path.display(), e),
         }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = entry;
+        eprintln!("Binary emission is not supported on this platform.");
     }
 }
 

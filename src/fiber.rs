@@ -26,6 +26,7 @@ impl Fiber {
         let stack_top = unsafe { stack_base.add(size) };
         let mut sp = stack_top;
 
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             sp = sp.sub(8);
             *(sp as *mut usize) = entry as usize;
@@ -42,6 +43,17 @@ impl Fiber {
             *(sp as *mut usize) = 0;
             sp = sp.sub(8);
             *(sp as *mut usize) = 0;
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            sp = sp.sub(160);
+            let slots = sp as *mut usize;
+            for i in 0..20 {
+                *slots.add(i) = 0;
+            }
+            // Slot 9 is x30 (Link Register / return address)
+            *slots.add(9) = entry as usize;
         }
 
         Self {
@@ -145,7 +157,42 @@ pub unsafe fn switch_context(from_sp: *mut *mut u8, to_sp: *mut u8) {
             );
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            std::arch::asm!(
+                "stp x19, x20, [sp, -16]!",
+                "stp x21, x22, [sp, -16]!",
+                "stp x23, x24, [sp, -16]!",
+                "stp x25, x26, [sp, -16]!",
+                "stp x27, x28, [sp, -16]!",
+                "stp x29, x30, [sp, -16]!",
+                "stp d8,  d9,  [sp, -16]!",
+                "stp d10, d11, [sp, -16]!",
+                "stp d12, d13, [sp, -16]!",
+                "stp d14, d15, [sp, -16]!",
+                "mov {tmp}, sp",
+                "str {tmp}, [{from_sp}]",
+                "mov sp, {to_sp}",
+                "ldp d14, d15, [sp], 16",
+                "ldp d12, d13, [sp], 16",
+                "ldp d10, d11, [sp], 16",
+                "ldp d8,  d9,  [sp], 16",
+                "ldp x29, x30, [sp], 16",
+                "ldp x27, x28, [sp], 16",
+                "ldp x25, x26, [sp], 16",
+                "ldp x23, x24, [sp], 16",
+                "ldp x21, x22, [sp], 16",
+                "ldp x19, x20, [sp], 16",
+                "ret",
+                from_sp = in(reg) from_sp,
+                to_sp = in(reg) to_sp,
+                tmp = out(reg) _,
+                options(nostack)
+            );
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (from_sp, to_sp);
     }
