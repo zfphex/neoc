@@ -242,6 +242,7 @@ impl<'a> Lexer<'a> {
                 b"own" => TokenKind::Own,
                 b"sys" => TokenKind::Sys,
                 b"gpu" => TokenKind::Gpu,
+                b"set" => TokenKind::Set,
                 _ => TokenKind::Ident,
             },
             4 => match word {

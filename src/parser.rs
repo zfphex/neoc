@@ -217,6 +217,43 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_set_block_items(&mut self, arena: &mut AstArena) -> Vec<SetParam> {
+        let mut set_params = Vec::new();
+        self.expect(TokenKind::Colon);
+        self.skip_newlines();
+        if self.match_kind(TokenKind::Indent) {
+            while !self.is_at_end() && self.peek() != TokenKind::Dedent {
+                let prev_pos = self.pos;
+                self.skip_newlines();
+                if self.peek() == TokenKind::Dedent {
+                    break;
+                }
+                let sname_span = self.span();
+                if self.expect(TokenKind::Ident) {
+                    self.expect(TokenKind::Colon);
+                    if let Some(ty) = self.parse_type(arena) {
+                        self.expect(TokenKind::Eq);
+                        if let Some(default_val) = self.parse_expr(arena, 0) {
+                            set_params.push(SetParam {
+                                name: sname_span,
+                                ty,
+                                default_val,
+                            });
+                        }
+                    }
+                } else {
+                    self.advance();
+                }
+                self.skip_newlines();
+                if self.pos == prev_pos {
+                    self.advance();
+                }
+            }
+            self.match_kind(TokenKind::Dedent);
+        }
+        set_params
+    }
+
     fn parse_fn(&mut self, arena: &mut AstArena) -> Option<DeclId> {
         self.advance();
         let name_span = self.span();
@@ -262,15 +299,74 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Ident);
         }
 
-        self.expect(TokenKind::Colon);
-        let body = self.parse_block(arena);
+        let mut set_params = Vec::new();
+        if self.match_kind(TokenKind::Set) {
+            set_params = self.parse_set_block_items(arena);
+        }
 
+        self.skip_newlines();
+        self.expect(TokenKind::Colon);
+        self.skip_newlines();
+
+        let mut stmts = Vec::new();
+        if self.match_kind(TokenKind::Indent) {
+            while !self.is_at_end() && self.peek() != TokenKind::Dedent {
+                self.skip_newlines();
+                if self.peek() == TokenKind::Dedent {
+                    break;
+                }
+                if self.match_kind(TokenKind::Set) {
+                    if self.peek() == TokenKind::Colon {
+                        let items = self.parse_set_block_items(arena);
+                        set_params.extend(items);
+                    } else {
+                        let sname_span = self.span();
+                        if self.expect(TokenKind::Ident) {
+                            self.expect(TokenKind::Colon);
+                            if let Some(ty) = self.parse_type(arena) {
+                                self.expect(TokenKind::Eq);
+                                if let Some(default_val) = self.parse_expr(arena, 0) {
+                                    set_params.push(SetParam {
+                                        name: sname_span,
+                                        ty,
+                                        default_val,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    self.skip_newlines();
+                } else {
+                    break;
+                }
+            }
+
+            while !self.is_at_end() && self.peek() != TokenKind::Dedent {
+                let prev_pos = self.pos;
+                self.skip_newlines();
+                if self.peek() == TokenKind::Dedent {
+                    break;
+                }
+                if let Some(stmt) = self.parse_stmt(arena) {
+                    stmts.push(stmt);
+                }
+                self.skip_newlines();
+                if self.pos == prev_pos {
+                    self.advance();
+                }
+            }
+            self.match_kind(TokenKind::Dedent);
+        }
+
+        let body = arena.alloc_stmt_list(stmts);
         let params = arena.alloc_params(params);
+        let set_params = arena.alloc_set_params(set_params);
         Some(arena.alloc_decl(DeclKind::Function {
             name: name_span,
             params,
             return_type,
             from_source,
+            set_params,
             body,
         }))
     }

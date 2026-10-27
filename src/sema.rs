@@ -140,11 +140,21 @@ pub struct BindDef {
     pub mappings: Vec<(String, String)>,
 }
 
+#[derive(Clone, Debug)]
+pub struct SetParamDef {
+    pub name: String,
+    pub ty: SemType,
+    pub offset: u32,
+    pub default_expr: ExprId,
+}
+
 pub struct FnDef {
     pub name: String,
     pub params: Vec<(String, SemType, PassMode)>,
     pub ret_type: SemType,
     pub from_source: Option<String>,
+    pub set_params: Vec<SetParamDef>,
+    pub set_block_size: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -500,7 +510,7 @@ impl Sema {
                     });
                     self.sys_map.insert(sys_name, sys_id);
                 }
-                DeclKind::Function { name, params, return_type, from_source, body: _ } => {
+                DeclKind::Function { name, params, return_type, from_source, set_params, body: _ } => {
                     let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
                     let param_slice = arena.param_slice(params);
                     let mut fparams = Vec::with_capacity(param_slice.len());
@@ -521,12 +531,32 @@ impl Sema {
                     if matches!(ret_ty, SemType::Slice(_)) && from_src.is_none() {
                         self.errors.push(format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname));
                     }
+
+                    let set_slice = arena.set_param_slice(set_params);
+                    let mut fset_params = Vec::with_capacity(set_slice.len());
+                    let mut set_offset = 0;
+                    for sp in set_slice {
+                        let sp_name = src[sp.name.0 as usize..sp.name.0 as usize + sp.name.1 as usize].to_string();
+                        let sp_ty = self.resolve_ast_type(arena, src, sp.ty);
+                        fset_params.push(SetParamDef {
+                            name: sp_name,
+                            ty: sp_ty,
+                            offset: set_offset as u32,
+                            default_expr: sp.default_val,
+                        });
+                        set_offset += 8;
+                    }
+                    let total_set_size = ((set_offset + 15) & !15) as u32;
+                    let set_block_size = total_set_size.max(16);
+
                     let fid = self.functions.len() as u32;
                     self.functions.push(FnDef {
                         name: fname.clone(),
                         params: fparams,
                         ret_type: ret_ty,
                         from_source: from_src,
+                        set_params: fset_params,
+                        set_block_size,
                     });
                     self.fn_map.insert(fname, fid);
                 }
@@ -861,6 +891,16 @@ impl Sema {
                 name: pname.clone(),
                 ty: *pty,
                 mode: *mode,
+                state: VarState::Init,
+                borrow_count: 0,
+            });
+        }
+
+        for sp in &fdef.set_params {
+            self.vars.push(VarInfo {
+                name: sp.name.clone(),
+                ty: sp.ty,
+                mode: PassMode::Borrow,
                 state: VarState::Init,
                 borrow_count: 0,
             });

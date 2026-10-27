@@ -25,6 +25,11 @@ pub struct Arm64Compiler<'a> {
     scope_tasks: Vec<i32>,
 }
 
+enum ArmSetCallRoot {
+    Direct(List<ExprId>),
+    Method(ExprId, List<ExprId>),
+}
+
 impl<'a> Arm64Compiler<'a> {
     pub fn new(arena: &'a AstArena, src: &'a str, sema: &'a Sema) -> Self {
         Self {
@@ -109,6 +114,28 @@ impl<'a> Arm64Compiler<'a> {
                     }
                     ArmVarLoc::Stack(off) => {
                         self.asm.mov_mem_reg(AReg::X29, -off, param_regs[i]);
+                    }
+                }
+            }
+        }
+
+        let set_params = self.sema.functions[func_id as usize].set_params.clone();
+        if !set_params.is_empty() {
+            let cfg_reg = if param_slice.len() < param_regs.len() {
+                param_regs[param_slice.len()]
+            } else {
+                AReg::X10
+            };
+            for sp in &set_params {
+                let loc = self.reg_alloc.alloc_var();
+                self.var_map.insert(sp.name.clone(), loc);
+                match loc {
+                    ArmVarLoc::Register(r) => {
+                        self.asm.mov_reg_mem(r, cfg_reg, sp.offset as i32);
+                    }
+                    ArmVarLoc::Stack(off) => {
+                        self.asm.mov_reg_mem(AReg::X9, cfg_reg, sp.offset as i32);
+                        self.asm.mov_mem_reg(AReg::X29, -off, AReg::X9);
                     }
                 }
             }
@@ -837,7 +864,137 @@ impl<'a> Arm64Compiler<'a> {
         }
     }
 
+    fn try_unravel_set_call(&self, expr_id: ExprId) -> Option<(ArmSetCallRoot, u32, Vec<(&'a str, ExprId)>)> {
+        let mut curr = expr_id;
+        let mut setters = Vec::new();
+
+        loop {
+            match self.arena.exprs[curr.0 as usize] {
+                ExprKind::MethodCall(base, mspan, margs) => {
+                    let mname = &self.src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize];
+
+                    if let Some(&fid) = self.sema.fn_map.get(mname) {
+                        let fdef = &self.sema.functions[fid as usize];
+                        if !fdef.set_params.is_empty() {
+                            let all_match = setters.iter().all(|(s, _)| fdef.set_params.iter().any(|p| p.name == *s));
+                            if all_match {
+                                setters.reverse();
+                                return Some((ArmSetCallRoot::Method(base, margs), fid, setters));
+                            }
+                        }
+                    }
+
+                    let arg_slice = self.arena.expr_slice(margs);
+                    if arg_slice.len() == 1 {
+                        setters.push((mname, arg_slice[0]));
+                        curr = base;
+                    } else {
+                        return None;
+                    }
+                }
+                ExprKind::Call(callee, args) => {
+                    if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
+                        let fname = &self.src[s as usize..s as usize + l as usize];
+                        if let Some(&fid) = self.sema.fn_map.get(fname) {
+                            let fdef = &self.sema.functions[fid as usize];
+                            if !fdef.set_params.is_empty() {
+                                let all_match = setters.iter().all(|(s, _)| fdef.set_params.iter().any(|p| p.name == *s));
+                                if all_match {
+                                    setters.reverse();
+                                    return Some((ArmSetCallRoot::Direct(args), fid, setters));
+                                }
+                            }
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn compile_set_call(&mut self, root: ArmSetCallRoot, fid: u32, setters: &[(&str, ExprId)]) -> AReg {
+        let (desc_size, set_params) = {
+            let f = &self.sema.functions[fid as usize];
+            (f.set_block_size.max(16), f.set_params.clone())
+        };
+        let desc_off = self.reg_alloc.alloc_stack_bytes(desc_size);
+
+        // 1. Emit defaults
+        for sp in &set_params {
+            let val_reg = self.compile_expr(sp.default_expr);
+            let off_in_frame = -desc_off + (sp.offset as i32);
+            self.asm.mov_mem_reg(AReg::X29, off_in_frame, val_reg);
+        }
+
+        // 2. Emit setters (overrides)
+        for (s_name, arg_expr) in setters {
+            if let Some(sp) = set_params.iter().find(|p| p.name == *s_name) {
+                let val_reg = self.compile_expr(*arg_expr);
+                let off_in_frame = -desc_off + (sp.offset as i32);
+                self.asm.mov_mem_reg(AReg::X29, off_in_frame, val_reg);
+            }
+        }
+
+        // 3. Evaluate positional arguments
+        let param_regs = [
+            AReg::X0, AReg::X1, AReg::X2, AReg::X3,
+            AReg::X4, AReg::X5, AReg::X6, AReg::X7,
+        ];
+        let mut pos_count = 0;
+
+        match root {
+            ArmSetCallRoot::Direct(args) => {
+                let actual_args = self.arena.expr_slice(args);
+                for &arg in actual_args {
+                    let r = self.compile_expr(arg);
+                    self.asm.push_reg(r);
+                    pos_count += 1;
+                }
+                for i in (0..pos_count).rev() {
+                    if i < param_regs.len() {
+                        self.asm.pop_reg(param_regs[i]);
+                    } else {
+                        self.asm.pop_reg(AReg::X10);
+                    }
+                }
+            }
+            ArmSetCallRoot::Method(base, args) => {
+                let b_reg = self.compile_expr(base);
+                self.asm.push_reg(b_reg);
+                pos_count += 1;
+
+                let actual_args = self.arena.expr_slice(args);
+                for &arg in actual_args {
+                    let r = self.compile_expr(arg);
+                    self.asm.push_reg(r);
+                    pos_count += 1;
+                }
+                for i in (0..pos_count).rev() {
+                    if i < param_regs.len() {
+                        self.asm.pop_reg(param_regs[i]);
+                    } else {
+                        self.asm.pop_reg(AReg::X10);
+                    }
+                }
+            }
+        }
+
+        // 4. Pass the config descriptor pointer in param_regs[pos_count]
+        if pos_count < param_regs.len() {
+            self.asm.lea_reg_mem(param_regs[pos_count], AReg::X29, -desc_off);
+        }
+
+        // 5. Emit call
+        self.asm.call_rel32(fid);
+
+        AReg::X0
+    }
+
     fn compile_expr(&mut self, expr_id: ExprId) -> AReg {
+        if let Some((root, fid, setters)) = self.try_unravel_set_call(expr_id) {
+            return self.compile_set_call(root, fid, &setters);
+        }
         match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::IntLit(val) => {
                 self.asm.mov_reg_imm64(AReg::X0, val as u64);

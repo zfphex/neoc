@@ -76,6 +76,13 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct SetParam {
+    pub name: (u32, u32),
+    pub ty: TypeId,
+    pub default_val: ExprId,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct ProtoSlot {
     pub name: (u32, u32),
     pub params: List<Param>,
@@ -191,6 +198,7 @@ pub enum DeclKind {
         params: List<Param>,
         return_type: Option<TypeId>,
         from_source: Option<(u32, u32)>,
+        set_params: List<SetParam>,
         body: List<StmtId>,
     },
     Table {
@@ -248,6 +256,7 @@ pub struct AstArena {
     pub span_list: Vec<(u32, u32)>,
     pub named_args: Vec<NamedArg>,
     pub params: Vec<Param>,
+    pub set_params: Vec<SetParam>,
     pub variants: Vec<EnumVariant>,
     pub match_arms: Vec<MatchArm>,
     pub proto_slots: Vec<ProtoSlot>,
@@ -281,6 +290,7 @@ impl AstArena {
             span_list: Vec::with_capacity(64),
             named_args: Vec::with_capacity(64),
             params: Vec::with_capacity(64),
+            set_params: Vec::with_capacity(32),
             variants: Vec::with_capacity(64),
             match_arms: Vec::with_capacity(64),
             proto_slots: Vec::with_capacity(32),
@@ -359,6 +369,10 @@ impl AstArena {
         alloc_list(&mut self.params, items)
     }
 
+    pub fn alloc_set_params(&mut self, items: impl IntoIterator<Item = SetParam>) -> List<SetParam> {
+        alloc_list(&mut self.set_params, items)
+    }
+
     pub fn alloc_variants(
         &mut self,
         items: impl IntoIterator<Item = EnumVariant>,
@@ -419,6 +433,10 @@ impl AstArena {
         list_slice(&self.params, list)
     }
 
+    pub fn set_param_slice(&self, list: List<SetParam>) -> &[SetParam] {
+        list_slice(&self.set_params, list)
+    }
+
     pub fn variant_slice(&self, list: List<EnumVariant>) -> &[EnumVariant] {
         list_slice(&self.variants, list)
     }
@@ -449,6 +467,7 @@ impl AstArena {
         self.span_list.clear();
         self.named_args.clear();
         self.params.clear();
+        self.set_params.clear();
         self.variants.clear();
         self.match_arms.clear();
         self.proto_slots.clear();

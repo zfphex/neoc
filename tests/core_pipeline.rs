@@ -1201,3 +1201,50 @@ fn main() -> int:
         assert_eq!(main_fn(), 45);
     }
 }
+
+#[test]
+fn test_set_block_builder_calls() {
+    let src = r#"
+fn button(ui: int, label: int) -> int:
+    set width: int = 80
+    set height: int = 28
+    set color: int = 12345
+
+    return ui + label + width + height + color
+
+fn calc(base: int) -> int:
+    set factor: int = 2
+
+    return base * factor
+
+fn main() -> int:
+    a = button(1, 2)
+    b = button(10, 20).width(100).color(500)
+    mut ui_val = 10
+    c = ui_val.button(20).width(calc(50).factor(3))
+    return a + b + c
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0);
+
+    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 25667);
+    }
+}

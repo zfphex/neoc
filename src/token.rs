@@ -34,6 +34,7 @@ pub enum TokenKind {
     Reads,
     Writes,
     From,
+    Set,
     Bang,
     Ident,
     IntLit,

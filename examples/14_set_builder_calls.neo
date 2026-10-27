@@ -1,0 +1,31 @@
+# Fluent Call Builders with Set Parameters & Stack Descriptors (Option 1 ABI)
+
+fn button(ui_id: int, label_code: int) -> int:
+    set width: int = 80
+    set height: int = 28
+    set color: int = 12345
+    set icon: int = 0
+
+    # Function body executes AFTER caller's builder chain completes
+    return ui_id + label_code + width + height + color + icon
+
+fn calc_width(base: int) -> int:
+    set padding: int = 16
+
+    return base + padding
+
+fn main() -> int:
+    # 1. Calling with default set arguments
+    btn1 = button(1, 100)
+    print(btn1)
+
+    # 2. Overriding set fields via chained method calls
+    btn2 = button(2, 200).width(120).color(500)
+    print(btn2)
+
+    # 3. Chained calls with UFCS syntax and nested builders
+    mut ui = 3
+    btn3 = ui.button(300).width(calc_width(100).padding(20)).icon(7)
+    print(btn3)
+
+    return btn1 + btn2 + btn3
