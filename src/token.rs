@@ -101,6 +101,7 @@ impl Tokens {
         }
     }
 
+    #[inline(always)]
     pub fn push(&mut self, kind: TokenKind, start: u32, len: u32, line: u32) {
         self.items.push(Token {
             kind,
@@ -110,22 +111,27 @@ impl Tokens {
         });
     }
 
+    #[inline(always)]
     pub fn clear(&mut self) {
         self.items.clear();
     }
 
+    #[inline(always)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
+    #[inline(always)]
     pub fn get(&self, idx: usize) -> Token {
         self.items[idx]
     }
 
+    #[inline(always)]
     pub fn get_str<'a>(&self, idx: usize, src: &'a str) -> &'a str {
         let tok = self.items[idx];
         let start = tok.start as usize;
@@ -136,6 +142,7 @@ impl Tokens {
 impl std::ops::Index<usize> for Tokens {
     type Output = Token;
 
+    #[inline(always)]
     fn index(&self, index: usize) -> &Self::Output {
         &self.items[index]
     }

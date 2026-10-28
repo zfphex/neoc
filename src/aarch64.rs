@@ -65,9 +65,13 @@ impl Default for Arm64Assembler {
 
 impl Arm64Assembler {
     pub fn new() -> Self {
+        Self::with_capacity(4096, 64)
+    }
+
+    pub fn with_capacity(code_cap: usize, reloc_cap: usize) -> Self {
         Self {
-            code: Vec::with_capacity(4096),
-            relocs: Vec::with_capacity(64),
+            code: Vec::with_capacity(code_cap),
+            relocs: Vec::with_capacity(reloc_cap),
         }
     }
 
@@ -181,6 +185,9 @@ impl Arm64Assembler {
     }
 
     pub fn mov_reg_reg(&mut self, dst: AReg, src: AReg) {
+        if dst == src {
+            return;
+        }
         let rd = Self::reg_num(dst);
         let rm = Self::reg_num(src);
         // orr Xd, XZR, Xm

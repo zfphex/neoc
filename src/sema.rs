@@ -345,6 +345,14 @@ impl Sema {
 
     pub fn register_signatures(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
         let decl_slice = arena.decl_slice(decls);
+        let n = decl_slice.len();
+        self.structs.reserve(n / 4);
+        self.struct_map.reserve(n / 4);
+        self.enums.reserve(n / 4);
+        self.enum_map.reserve(n / 4);
+        self.functions.reserve(n / 2);
+        self.fn_map.reserve(n / 2);
+        self.field_map.reserve(n);
 
         for &decl_id in decl_slice {
             match arena.decls[decl_id.0 as usize] {

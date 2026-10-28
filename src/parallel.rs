@@ -46,6 +46,8 @@ impl ParallelPipeline {
 
             let handle = thread::spawn(move || {
                 let mut results = Vec::new();
+                let mut tokens = Tokens::with_capacity(4096);
+                let mut parser_scratch = crate::parser::ParserScratch::new();
 
                 loop {
                     let i = idx_ref.fetch_add(1, Ordering::Relaxed);
@@ -55,19 +57,20 @@ impl ParallelPipeline {
 
                     let path = &paths_ref[i];
                     if let Ok(source) = fs::read_to_string(path) {
-                        let mut tokens = Tokens::with_capacity(4096);
                         let mut arena = AstArena::new();
+                        tokens.clear();
 
                         let mut lexer = Lexer::new(&source);
                         lexer.lex(&mut tokens);
 
-                        let mut parser = Parser::new(&tokens, &source);
+                        let mut parser = Parser::new_with_scratch(&tokens, &source, parser_scratch);
                         let _decls = parser.parse_program(&mut arena);
+                        parser_scratch = parser.take_scratch();
 
                         results.push(ParsedFile {
                             path: path.clone(),
                             source,
-                            tokens,
+                            tokens: tokens.clone(),
                             arena,
                         });
                     }

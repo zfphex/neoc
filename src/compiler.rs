@@ -49,8 +49,8 @@ impl<'a> Compiler<'a> {
             src,
             sema,
             asm: Assembler::new(),
-            func_offsets: vec![None; sema.functions.len().max(16)],
-            sys_offsets: vec![None; sema.sys_funcs.len().max(16)],
+            func_offsets: Vec::new(),
+            sys_offsets: Vec::new(),
             host_symbols: crate::runtime::get_runtime_symbols(),
             var_map: FxHashMap::default(),
             reg_alloc: RegAlloc::new(),
@@ -142,6 +142,10 @@ impl<'a> Compiler<'a> {
         #[cfg(not(target_arch = "aarch64"))]
         {
             let decl_slice = self.arena.decl_slice(decls);
+            let est_code = (decl_slice.len() * 256).max(4096);
+            if self.asm.code.capacity() < est_code {
+                self.asm.code.reserve(est_code - self.asm.code.capacity());
+            }
 
             for &decl_id in decl_slice {
                 match self.arena.decls[decl_id.0 as usize] {

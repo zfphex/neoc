@@ -42,9 +42,13 @@ pub struct Assembler {
 
 impl Assembler {
     pub fn new() -> Self {
+        Self::with_capacity(4096, 64)
+    }
+
+    pub fn with_capacity(code_cap: usize, reloc_cap: usize) -> Self {
         Self {
-            code: Vec::with_capacity(4096),
-            relocs: Vec::with_capacity(64),
+            code: Vec::with_capacity(code_cap),
+            relocs: Vec::with_capacity(reloc_cap),
         }
     }
 
@@ -111,6 +115,9 @@ impl Assembler {
     }
 
     pub fn mov_reg_reg(&mut self, dst: Reg, src: Reg) {
+        if dst == src {
+            return;
+        }
         let d = dst as u8;
         let s = src as u8;
         let rex = 0x48 | (if s >= 8 { 4 } else { 0 }) | (if d >= 8 { 1 } else { 0 });
