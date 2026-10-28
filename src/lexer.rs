@@ -577,3 +577,78 @@ impl<'a> Lexer<'a> {
         self.push_tok(tokens, kind, start, len, self.line);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vector_string_scanning() {
+        // Strings spanning less than 16 bytes, exactly 16 bytes, and multiple 16-byte NEON chunks
+        let src = r#"
+            "short"
+            "exact_16_bytes_"
+            "longer string spanning multiple vector chunks with \n escape and \" quotes"
+        "#;
+        let mut tokens = Tokens::new();
+        let mut lexer = Lexer::new(src);
+        lexer.lex(&mut tokens);
+
+        let string_tokens: Vec<&str> = tokens.as_slice().iter()
+            .filter(|t| t.kind() == TokenKind::StringLit)
+            .map(|t| t.as_str(src))
+            .collect();
+
+        assert_eq!(string_tokens.len(), 3);
+        assert_eq!(string_tokens[0], "\"short\"");
+        assert_eq!(string_tokens[1], "\"exact_16_bytes_\"");
+        assert_eq!(string_tokens[2], "\"longer string spanning multiple vector chunks with \\n escape and \\\" quotes\"");
+    }
+
+    #[test]
+    fn test_swar_indentation_levels() {
+        let src = "fn main():\n    let x = 1\n        let y = 2\n    let z = 3\n";
+        let mut tokens = Tokens::new();
+        let mut lexer = Lexer::new(src);
+        lexer.lex(&mut tokens);
+
+        let kinds: Vec<TokenKind> = tokens.as_slice().iter().map(|t| t.kind()).collect();
+        assert!(kinds.contains(&TokenKind::Indent));
+        assert!(kinds.contains(&TokenKind::Dedent));
+    }
+
+    #[test]
+    fn test_jump_table_delimiters() {
+        let src = ": ( ) [ ] { } ,";
+        let mut tokens = Tokens::new();
+        let mut lexer = Lexer::new(src);
+        lexer.lex(&mut tokens);
+
+        let kinds: Vec<TokenKind> = tokens.as_slice().iter().map(|t| t.kind()).collect();
+        assert_eq!(kinds, vec![
+            TokenKind::Colon,
+            TokenKind::LParen,
+            TokenKind::RParen,
+            TokenKind::LBracket,
+            TokenKind::RBracket,
+            TokenKind::LBrace,
+            TokenKind::RBrace,
+            TokenKind::Comma,
+            TokenKind::Eof,
+        ]);
+    }
+
+    #[test]
+    fn test_keyword_swar_recognition() {
+        let src = "fn if in as use mut ref own sys gpu set else loop true enum view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel";
+        let mut tokens = Tokens::new();
+        let mut lexer = Lexer::new(src);
+        lexer.lex(&mut tokens);
+
+        for tok in tokens.as_slice() {
+            if tok.kind() != TokenKind::Eof {
+                assert_ne!(tok.kind(), TokenKind::Ident, "Keyword '{}' was misclassified as an Ident", tok.as_str(src));
+            }
+        }
+    }
+}

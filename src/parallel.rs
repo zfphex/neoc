@@ -33,40 +33,44 @@ impl ParallelPipeline {
         }
 
         let num_threads = self.num_threads.min(paths.len());
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        const CHUNK_SIZE: usize = 8;
         let mut all_results = Vec::with_capacity(paths.len());
 
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(num_threads);
             for _ in 0..num_threads {
                 let handle = s.spawn(|| {
-                    let mut results = Vec::new();
+                    let mut results = Vec::with_capacity(paths.len() / num_threads + CHUNK_SIZE);
                     let mut parser_scratch = crate::parser::ParserScratch::new();
 
                     loop {
-                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= paths.len() {
+                        let start_idx = next_chunk.fetch_add(CHUNK_SIZE, std::sync::atomic::Ordering::Relaxed);
+                        if start_idx >= paths.len() {
                             break;
                         }
+                        let end_idx = (start_idx + CHUNK_SIZE).min(paths.len());
 
-                        let path = &paths[i];
-                        if let Ok(source) = fs::read_to_string(path) {
-                            let mut arena = AstArena::with_decl_capacity(64);
-                            let mut tokens = Tokens::with_capacity(source.len() / 3);
+                        for i in start_idx..end_idx {
+                            let path = &paths[i];
+                            if let Ok(source) = fs::read_to_string(path) {
+                                let mut arena = AstArena::with_decl_capacity(64);
+                                let mut tokens = Tokens::with_capacity(source.len() / 3);
 
-                            let mut lexer = Lexer::new(&source);
-                            lexer.lex(&mut tokens);
+                                let mut lexer = Lexer::new(&source);
+                                lexer.lex(&mut tokens);
 
-                            let mut parser = Parser::new_with_scratch(&tokens, &source, parser_scratch).with_lazy_bodies(true);
-                            let _decls = parser.parse_program(&mut arena);
-                            parser_scratch = parser.take_scratch();
+                                let mut parser = Parser::new_with_scratch(&tokens, &source, parser_scratch).with_lazy_bodies(true);
+                                let _decls = parser.parse_program(&mut arena);
+                                parser_scratch = parser.take_scratch();
 
-                            results.push(ParsedFile {
-                                path: path.clone(),
-                                source,
-                                tokens,
-                                arena,
-                            });
+                                results.push(ParsedFile {
+                                    path: path.clone(),
+                                    source,
+                                    tokens,
+                                    arena,
+                                });
+                            }
                         }
                     }
                     results
@@ -90,39 +94,43 @@ impl ParallelPipeline {
         }
 
         let num_threads = self.num_threads.min(sources.len());
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        const CHUNK_SIZE: usize = 8;
         let mut all_results = Vec::with_capacity(sources.len());
 
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(num_threads);
             for _ in 0..num_threads {
                 let handle = s.spawn(|| {
-                    let mut results = Vec::new();
+                    let mut results = Vec::with_capacity(sources.len() / num_threads + CHUNK_SIZE);
                     let mut parser_scratch = crate::parser::ParserScratch::new();
 
                     loop {
-                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= sources.len() {
+                        let start_idx = next_chunk.fetch_add(CHUNK_SIZE, std::sync::atomic::Ordering::Relaxed);
+                        if start_idx >= sources.len() {
                             break;
                         }
+                        let end_idx = (start_idx + CHUNK_SIZE).min(sources.len());
 
-                        let (source_str, path) = &sources[i];
-                        let mut arena = AstArena::with_decl_capacity(64);
-                        let mut tokens = Tokens::with_capacity(source_str.len() / 3);
+                        for i in start_idx..end_idx {
+                            let (source_str, _path) = &sources[i];
+                            let mut arena = AstArena::with_decl_capacity(64);
+                            let mut tokens = Tokens::with_capacity(source_str.len() / 3);
 
-                        let mut lexer = Lexer::new(source_str);
-                        lexer.lex(&mut tokens);
+                            let mut lexer = Lexer::new(source_str);
+                            lexer.lex(&mut tokens);
 
-                        let mut parser = Parser::new_with_scratch(&tokens, source_str, parser_scratch).with_lazy_bodies(true);
-                        let _decls = parser.parse_program(&mut arena);
-                        parser_scratch = parser.take_scratch();
+                            let mut parser = Parser::new_with_scratch(&tokens, source_str, parser_scratch).with_lazy_bodies(true);
+                            let _decls = parser.parse_program(&mut arena);
+                            parser_scratch = parser.take_scratch();
 
-                        results.push(ParsedFile {
-                            path: path.as_ref().to_path_buf(),
-                            source: (*source_str).to_string(),
-                            tokens,
-                            arena,
-                        });
+                            results.push(ParsedFile {
+                                path: PathBuf::new(),
+                                source: String::new(),
+                                tokens,
+                                arena,
+                            });
+                        }
                     }
                     results
                 });

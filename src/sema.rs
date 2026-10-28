@@ -60,7 +60,7 @@ impl SemType {
 }
 
 pub struct StructField {
-    pub name: String,
+    pub name: std::sync::Arc<str>,
     pub ty: SemType,
     pub offset: usize,
 }
@@ -354,8 +354,14 @@ impl Sema {
         self.fn_map.reserve(n / 2);
         self.field_map.reserve(n);
 
+        let mut func_decls = Vec::with_capacity(n / 2);
+        let mut field_interner: FxHashMap<&str, std::sync::Arc<str>> = FxHashMap::default();
+
         for &decl_id in decl_slice {
             match arena.decls[decl_id.0 as usize] {
+                DeclKind::Function { .. } => {
+                    func_decls.push(decl_id);
+                }
                 DeclKind::Struct { name, fields } => {
                     let sname_str = &src[name.0 as usize..name.0 as usize + name.1 as usize];
                     let field_slice = arena.param_slice(fields);
@@ -374,8 +380,12 @@ impl Sema {
                         if !self.field_map.contains_key(fname_str) {
                             self.field_map.insert(fname_str.to_string(), (offset, size));
                         }
+                        let fname_arc = field_interner
+                            .entry(fname_str)
+                            .or_insert_with(|| std::sync::Arc::from(fname_str))
+                            .clone();
                         sfields.push(StructField {
-                            name: fname_str.to_string(),
+                            name: fname_arc,
                             ty: fty,
                             offset,
                         });
@@ -384,7 +394,7 @@ impl Sema {
                     let sid = self.structs.len() as u32;
                     let sname = sname_str.to_string();
                     self.structs.push(StructDef {
-                        name: sname.clone(),
+                        name: String::new(),
                         fields: sfields,
                         total_size: offset,
                     });
@@ -404,7 +414,7 @@ impl Sema {
                             }
                         }
                         evariants.push(EnumVariantDef {
-                            name: vname.clone(),
+                            name: String::new(),
                             discriminant: i as u32,
                             payload_types,
                         });
@@ -412,7 +422,7 @@ impl Sema {
                     }
                     let eid = self.enums.len() as u32;
                     self.enums.push(EnumDef {
-                        name: ename.clone(),
+                        name: String::new(),
                         variants: evariants,
                         variant_map,
                     });
@@ -546,7 +556,145 @@ impl Sema {
                     });
                     self.sys_map.insert(sys_name, sys_id);
                 }
-                DeclKind::Function { name, params, return_type, from_source, set_params, body: _ } => {
+                DeclKind::Bind { name, proto, mappings } => {
+                    let bname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let pname = src[proto.0 as usize..proto.0 as usize + proto.1 as usize].to_string();
+                    let map_slice = arena.bind_mapping_slice(mappings);
+                    let mut bmappings = Vec::with_capacity(map_slice.len());
+                    for m in map_slice {
+                        let slot_name = src[m.slot.0 as usize..m.slot.0 as usize + m.slot.1 as usize].to_string();
+                        let sys_name = src[m.sys_fn.0 as usize..m.sys_fn.0 as usize + m.sys_fn.1 as usize].to_string();
+                        bmappings.push((slot_name, sys_name));
+                    }
+                    let bid = self.binds.len() as u32;
+                    self.binds.push(BindDef {
+                        name: bname.clone(),
+                        proto_name: pname,
+                        mappings: bmappings,
+                    });
+                    self.bind_map.insert(bname, bid);
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 1B: Function Signatures (Parallel across worker threads when large)
+        let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(func_decls.len()).max(1);
+        if func_decls.len() >= 128 && num_threads > 1 {
+            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+            const CHUNK_SIZE: usize = 64;
+            let sema_ref = &*self;
+            let func_decls_ref = &func_decls;
+
+            struct WorkerOutput {
+                funcs: Vec<(usize, String, FnDef)>,
+                errors: Vec<String>,
+            }
+
+            let mut worker_outputs = Vec::with_capacity(num_threads);
+
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(num_threads);
+                for _ in 0..num_threads {
+                    let handle = s.spawn(|| {
+                        let mut local_funcs = Vec::with_capacity(func_decls_ref.len() / num_threads + 32);
+                        let mut local_errors = Vec::new();
+
+                        loop {
+                            let start_idx = next_chunk.fetch_add(CHUNK_SIZE, std::sync::atomic::Ordering::Relaxed);
+                            if start_idx >= func_decls_ref.len() {
+                                break;
+                            }
+                            let end_idx = (start_idx + CHUNK_SIZE).min(func_decls_ref.len());
+
+                            for idx in start_idx..end_idx {
+                                let decl_id = func_decls_ref[idx];
+                                if let DeclKind::Function { name, params, return_type, from_source, set_params, body: _ } = arena.decls[decl_id.0 as usize] {
+                                    let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                                    let param_slice = arena.param_slice(params);
+                                    let mut fparams = Vec::with_capacity(param_slice.len());
+                                    for p in param_slice {
+                                        let pty = sema_ref.resolve_ast_type(arena, src, p.ty);
+                                        let mode = if p.is_own {
+                                            PassMode::Own
+                                        } else if p.is_mut {
+                                            PassMode::BorrowMut
+                                        } else {
+                                            PassMode::Borrow
+                                        };
+                                        fparams.push((p.name, pty, mode));
+                                    }
+                                    let ret_ty = return_type.map(|t| sema_ref.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
+                                    let from_src = from_source;
+                                    if matches!(ret_ty, SemType::Slice(_)) && from_src.is_none() {
+                                        local_errors.push(format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname));
+                                    }
+
+                                    let set_slice = arena.set_param_slice(set_params);
+                                    let mut fset_params = Vec::with_capacity(set_slice.len());
+                                    let mut set_offset = 0;
+                                    for sp in set_slice {
+                                        let sp_name = src[sp.name.0 as usize..sp.name.0 as usize + sp.name.1 as usize].to_string();
+                                        let sp_ty = sema_ref.resolve_ast_type(arena, src, sp.ty);
+                                        fset_params.push(SetParamDef {
+                                            name: sp_name,
+                                            span: sp.name,
+                                            ty: sp_ty,
+                                            offset: set_offset as u32,
+                                            default_expr: sp.default_val,
+                                        });
+                                        set_offset += 8;
+                                    }
+                                    let total_set_size = ((set_offset + 15) & !15) as u32;
+                                    let set_block_size = total_set_size.max(16);
+
+                                    local_funcs.push((idx, fname, FnDef {
+                                        name: String::new(),
+                                        params: fparams,
+                                        ret_type: ret_ty,
+                                        from_source: from_src,
+                                        set_params: fset_params,
+                                        set_block_size,
+                                    }));
+                                }
+                            }
+                        }
+
+                        WorkerOutput {
+                            funcs: local_funcs,
+                            errors: local_errors,
+                        }
+                    });
+                    handles.push(handle);
+                }
+
+                for handle in handles {
+                    if let Ok(out) = handle.join() {
+                        worker_outputs.push(out);
+                    }
+                }
+            });
+
+            let mut sorted_funcs: Vec<Option<(String, FnDef)>> = Vec::new();
+            sorted_funcs.resize_with(func_decls.len(), || None);
+            for out in worker_outputs {
+                self.errors.extend(out.errors);
+                for (idx, fname, mut fdef) in out.funcs {
+                    fdef.name = fname.clone();
+                    sorted_funcs[idx] = Some((fname, fdef));
+                }
+            }
+
+            for opt in sorted_funcs {
+                if let Some((fname, fdef)) = opt {
+                    let fid = self.functions.len() as u32;
+                    self.functions.push(fdef);
+                    self.fn_map.insert(fname, fid);
+                }
+            }
+        } else {
+            for &decl_id in &func_decls {
+                if let DeclKind::Function { name, params, return_type, from_source, set_params, body: _ } = arena.decls[decl_id.0 as usize] {
                     let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
                     let param_slice = arena.param_slice(params);
                     let mut fparams = Vec::with_capacity(param_slice.len());
@@ -596,25 +744,6 @@ impl Sema {
                     });
                     self.fn_map.insert(fname, fid);
                 }
-                DeclKind::Bind { name, proto, mappings } => {
-                    let bname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    let pname = src[proto.0 as usize..proto.0 as usize + proto.1 as usize].to_string();
-                    let map_slice = arena.bind_mapping_slice(mappings);
-                    let mut bmappings = Vec::with_capacity(map_slice.len());
-                    for m in map_slice {
-                        let slot_name = src[m.slot.0 as usize..m.slot.0 as usize + m.slot.1 as usize].to_string();
-                        let sys_name = src[m.sys_fn.0 as usize..m.sys_fn.0 as usize + m.sys_fn.1 as usize].to_string();
-                        bmappings.push((slot_name, sys_name));
-                    }
-                    let bid = self.binds.len() as u32;
-                    self.binds.push(BindDef {
-                        name: bname.clone(),
-                        proto_name: pname,
-                        mappings: bmappings,
-                    });
-                    self.bind_map.insert(bname, bid);
-                }
-                _ => {}
             }
         }
     }
@@ -836,7 +965,7 @@ impl Sema {
     pub fn find_field(&self, struct_name: Option<&str>, field_name: &str) -> (usize, usize) {
         if let Some(sname) = struct_name {
             if let Some(&sid) = self.struct_map.get(sname) {
-                if let Some(f) = self.structs[sid as usize].fields.iter().find(|f| f.name == field_name) {
+                if let Some(f) = self.structs[sid as usize].fields.iter().find(|f| *f.name == *field_name) {
                     return (f.offset, f.ty.size_bytes(self));
                 }
             }

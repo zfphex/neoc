@@ -109,6 +109,25 @@ impl<'a> Parser<'a> {
         self
     }
 
+    pub fn reset(&mut self, tokens: &'a [Token], src: &'a str) {
+        self.tokens = tokens;
+        self.src = src;
+        self.pos = 0;
+        self.scratch_decls.clear();
+        self.scratch_stmts.clear();
+        self.scratch_exprs.clear();
+        self.scratch_params.clear();
+        self.scratch_set_params.clear();
+        self.scratch_named_args.clear();
+        self.scratch_types.clear();
+        self.scratch_patterns.clear();
+        self.scratch_spans.clear();
+        self.scratch_variants.clear();
+        self.scratch_match_arms.clear();
+        self.scratch_proto_slots.clear();
+        self.scratch_bind_mappings.clear();
+    }
+
     pub fn take_scratch(mut self) -> ParserScratch {
         ParserScratch {
             scratch_decls: std::mem::take(&mut self.scratch_decls),

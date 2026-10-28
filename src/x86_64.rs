@@ -54,12 +54,29 @@ impl Assembler {
 
     #[inline(always)]
     pub fn emit_u8(&mut self, b: u8) {
-        self.code.push(b);
+        let len = self.code.len();
+        if len < self.code.capacity() {
+            unsafe {
+                *self.code.as_mut_ptr().add(len) = b;
+                self.code.set_len(len + 1);
+            }
+        } else {
+            self.code.push(b);
+        }
     }
 
     #[inline(always)]
     pub fn emit_u32(&mut self, val: u32) {
-        self.code.extend_from_slice(&val.to_le_bytes());
+        let len = self.code.len();
+        if len + 4 <= self.code.capacity() {
+            unsafe {
+                let ptr = self.code.as_mut_ptr().add(len) as *mut u32;
+                std::ptr::write_unaligned(ptr, val.to_le());
+                self.code.set_len(len + 4);
+            }
+        } else {
+            self.code.extend_from_slice(&val.to_le_bytes());
+        }
     }
 
     #[inline(always)]

@@ -3,7 +3,7 @@ use crate::aarch64::{AReg, Arm64Assembler, Arm64RegAlloc, ArmCond, ArmVarLoc};
 use crate::ast::*;
 use crate::compiler::CompiledModule;
 use crate::lexer::Lexer;
-use crate::parser::{Parser, ParserScratch};
+use crate::parser::Parser;
 use crate::sema::{Sema, TableAccessMask};
 use crate::token::Tokens;
 use crate::x86_64::Assembler;
@@ -35,7 +35,7 @@ pub struct Arm64Compiler<'a> {
     scope_tasks: Vec<i32>,
     #[allow(dead_code)]
     scratch_tokens: Tokens,
-    scratch_scratch: ParserScratch,
+    lazy_parser: Parser<'a>,
 }
 
 enum ArmSetCallRoot {
@@ -66,17 +66,19 @@ impl<'a> Arm64Compiler<'a> {
             loop_stack: Vec::new(),
             scope_tasks: Vec::new(),
             scratch_tokens: Tokens::with_capacity(256),
-            scratch_scratch: ParserScratch::new(),
+            lazy_parser: Parser::new(&[], src),
         }
     }
 
     pub fn with_tokens(mut self, tokens: &'a Tokens) -> Self {
         self.tokens = Some(tokens.as_slice());
+        self.lazy_parser.reset(tokens.as_slice(), self.src);
         self
     }
 
     pub fn with_token_slice(mut self, tokens: &'a [crate::token::Token]) -> Self {
         self.tokens = Some(tokens);
+        self.lazy_parser.reset(tokens, self.src);
         self
     }
 
@@ -131,12 +133,8 @@ impl<'a> Arm64Compiler<'a> {
             let actual_len = if start < tok_len { count.min(tok_len - start) } else { 0 };
             std::slice::from_raw_parts(tok_ptr.add(start), actual_len)
         };
-        let scratch = std::mem::take(&mut self.scratch_scratch);
-        let mut parser = Parser::new_with_scratch(slice, self.src, scratch);
         let arena = unsafe { &mut *self.arena_mut };
-        let body = parser.parse_block_from_tokens(arena, slice);
-        self.scratch_scratch = parser.take_scratch();
-        body
+        self.lazy_parser.parse_block_from_tokens(arena, slice)
     }
 
     pub fn compile_program(&mut self, decls: List<DeclId>) -> CompiledModule {
@@ -1447,8 +1445,10 @@ impl<'a> Arm64Compiler<'a> {
     }
 
     fn compile_expr(&mut self, expr_id: ExprId) -> AReg {
-        if let Some((root, fid, setters)) = self.try_unravel_set_call(expr_id) {
-            return self.compile_set_call(root, fid, &setters);
+        if matches!(self.arena.exprs[expr_id.0 as usize], ExprKind::MethodCall(..) | ExprKind::Call(..)) {
+            if let Some((root, fid, setters)) = self.try_unravel_set_call(expr_id) {
+                return self.compile_set_call(root, fid, &setters);
+            }
         }
         match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::IntLit(val) => {
@@ -2311,7 +2311,7 @@ impl<'a> Arm64Compiler<'a> {
                         let args = self.arena.named_arg_slice(named_args);
                         for a in args {
                             let aname = &self.src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
-                            if let Some(f) = sdef.fields.iter().find(|field| field.name == aname) {
+                            if let Some(f) = sdef.fields.iter().find(|field| *field.name == *aname) {
                                 let val_reg = self.compile_expr(a.value);
                                 let size = f.ty.size_bytes(&self.sema);
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
