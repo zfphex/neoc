@@ -274,7 +274,7 @@ fn main() -> int:
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let main_offset = module.entry_point.expect("main entry point found");
@@ -307,7 +307,7 @@ fn main() -> int:
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let main_offset = module.entry_point.expect("main entry point found");
@@ -449,7 +449,7 @@ fn main() -> int:
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let main_offset = module.entry_point.expect("main entry point found");
@@ -488,7 +488,7 @@ sys integrate_motion(mut p: Particles, dt: f32):
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let sys_offset = module.sys_offsets[0].expect("sys offset found");
@@ -553,7 +553,7 @@ sys apply_damage(mut e: Enemies, mult: f32):
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let sys_offset = module.sys_offsets[0].expect("sys offset found");
@@ -636,7 +636,7 @@ fn main() -> int:
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let main_offset = module.entry_point.expect("main entry point found");
@@ -709,7 +709,7 @@ fn main() -> int:
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let main_offset = module.entry_point.expect("main entry point found");
@@ -784,7 +784,7 @@ fn main() -> int:
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let main_offset = module.entry_point.expect("main entry point found");
@@ -861,7 +861,7 @@ fn test_reductions(p: Particles) -> int:
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let sys_offset = module.sys_offsets[0].expect("sys offset found");
@@ -956,7 +956,7 @@ fn test_parallel() -> int:
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let test_scope_id = sema.fn_map["test_scope"];
@@ -1190,7 +1190,7 @@ fn main() -> int:
     sema.register_decls(&arena, src, decls);
     assert_eq!(sema.errors.len(), 0);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let entry = module.entry_point.expect("main found");
@@ -1237,7 +1237,7 @@ fn main() -> int:
     sema.register_decls(&arena, src, decls);
     assert_eq!(sema.errors.len(), 0);
 
-    let mut compiler = neolang::compiler::Compiler::new(&arena, src, &sema);
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
 
     let entry = module.entry_point.expect("main found");
@@ -1246,5 +1246,85 @@ fn main() -> int:
             std::mem::transmute((jit.exec_mem as *const u8).add(entry))
         };
         assert_eq!(main_fn(), 25667);
+    }
+}
+
+#[test]
+fn test_lazy_function_and_sys_compilation() {
+    let src = r#"
+table Particles:
+    active: i32
+    pos_x: f32
+    vel_x: f32
+
+sys integrate(mut p: Particles, dt: f32):
+    loop i in p.rows where p.active[i]:
+        p.pos_x[i] += p.vel_x[i] * dt
+
+fn square(x: int) -> int:
+    return x * x
+
+fn add(a: int, b: int) -> int:
+    return a + b
+
+fn main() -> int:
+    s = square(7)
+    return add(s, 3)
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+
+    // Verify all functions and sys bodies were parsed lazily in Pass 1
+    let slice = arena.decl_slice(decls);
+    let mut lazy_count = 0;
+    for &d in slice {
+        match arena.decls[d.0 as usize] {
+            neolang::ast::DeclKind::Function { body, .. } => {
+                assert!(body.is_lazy());
+                lazy_count += 1;
+            }
+            neolang::ast::DeclKind::Sys { body, .. } => {
+                assert!(body.is_lazy());
+                lazy_count += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(lazy_count, 4); // integrate, square, add, main
+
+    // Verify AST statements and expressions in arena are EMPTY during Pass 1
+    assert_eq!(arena.stmts.len(), 0);
+    assert_eq!(arena.exprs.len(), 0);
+
+    let mut sema = Sema::new();
+    sema.register_signatures(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0);
+
+    // Verify sys access mask is initially 0 prior to Pass 1.5
+    assert_eq!(sema.sys_funcs[0].access_mask.read_mask, 0);
+    assert_eq!(sema.sys_funcs[0].access_mask.write_mask, 0);
+
+    // Now compile in Pass 1.5 (streams each body and restores arena checkpoint)
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    // Verify that after compiling all functions, AST statements and expressions were recycled
+    assert_eq!(arena.stmts.len(), 0);
+    assert_eq!(arena.exprs.len(), 0);
+
+    // Verify code generation and JIT execution
+    let entry = module.entry_point.expect("main entry point found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        // 7*7 = 49; 49 + 3 = 52
+        assert_eq!(main_fn(), 52);
     }
 }

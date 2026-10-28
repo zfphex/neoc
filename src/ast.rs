@@ -37,6 +37,11 @@ impl<T> List<T> {
         }
     }
 
+    #[inline(always)]
+    pub fn empty() -> Self {
+        Self::new(0, 0)
+    }
+
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
@@ -182,6 +187,27 @@ pub enum StmtKind {
     Continue,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionBody {
+    Parsed(List<StmtId>),
+    Lazy((u32, u32)),
+}
+
+impl FunctionBody {
+    #[inline(always)]
+    pub fn is_lazy(&self) -> bool {
+        matches!(self, FunctionBody::Lazy(_))
+    }
+
+    #[inline(always)]
+    pub fn as_parsed(&self) -> Option<List<StmtId>> {
+        match self {
+            FunctionBody::Parsed(stmts) => Some(*stmts),
+            FunctionBody::Lazy(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum DeclKind {
     Use((u32, u32)),
@@ -199,7 +225,7 @@ pub enum DeclKind {
         return_type: Option<TypeId>,
         from_source: Option<(u32, u32)>,
         set_params: List<SetParam>,
-        body: List<StmtId>,
+        body: FunctionBody,
     },
     Table {
         name: (u32, u32),
@@ -209,7 +235,7 @@ pub enum DeclKind {
     Sys {
         name: (u32, u32),
         params: List<Param>,
-        body: List<StmtId>,
+        body: FunctionBody,
     },
     View {
         name: (u32, u32),
@@ -274,7 +300,54 @@ fn list_slice<T>(buf: &[T], list: List<T>) -> &[T] {
     &buf[start..start + list.len as usize]
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ArenaCheckpoint {
+    pub exprs: usize,
+    pub stmts: usize,
+    pub types: usize,
+    pub patterns: usize,
+    pub expr_list: usize,
+    pub stmt_list: usize,
+    pub type_list: usize,
+    pub pattern_list: usize,
+    pub span_list: usize,
+    pub named_args: usize,
+    pub match_arms: usize,
+}
+
 impl AstArena {
+    #[inline(always)]
+    pub fn checkpoint(&self) -> ArenaCheckpoint {
+        ArenaCheckpoint {
+            exprs: self.exprs.len(),
+            stmts: self.stmts.len(),
+            types: self.types.len(),
+            patterns: self.patterns.len(),
+            expr_list: self.expr_list.len(),
+            stmt_list: self.stmt_list.len(),
+            type_list: self.type_list.len(),
+            pattern_list: self.pattern_list.len(),
+            span_list: self.span_list.len(),
+            named_args: self.named_args.len(),
+            match_arms: self.match_arms.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn restore(&mut self, cp: &ArenaCheckpoint) {
+        self.exprs.truncate(cp.exprs);
+        self.stmts.truncate(cp.stmts);
+        self.types.truncate(cp.types);
+        self.patterns.truncate(cp.patterns);
+        self.expr_list.truncate(cp.expr_list);
+        self.stmt_list.truncate(cp.stmt_list);
+        self.type_list.truncate(cp.type_list);
+        self.pattern_list.truncate(cp.pattern_list);
+        self.span_list.truncate(cp.span_list);
+        self.named_args.truncate(cp.named_args);
+        self.match_arms.truncate(cp.match_arms);
+    }
+
     pub fn new() -> Self {
         Self {
             exprs: Vec::with_capacity(512),

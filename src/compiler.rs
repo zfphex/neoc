@@ -24,6 +24,7 @@ struct LoopContext {
 #[allow(dead_code)]
 pub struct Compiler<'a> {
     pub arena: &'a AstArena,
+    arena_mut: *mut AstArena,
     pub src: &'a str,
     pub sema: &'a Sema,
     pub asm: Assembler,
@@ -34,6 +35,8 @@ pub struct Compiler<'a> {
     reg_alloc: RegAlloc,
     loop_stack: Vec<LoopContext>,
     scope_tasks: Vec<i32>,
+    scratch_tokens: Tokens,
+    scratch_scratch: ParserScratch,
 }
 
 enum SetCallRoot {
@@ -43,9 +46,11 @@ enum SetCallRoot {
 
 #[allow(dead_code)]
 impl<'a> Compiler<'a> {
-    pub fn new(arena: &'a AstArena, src: &'a str, sema: &'a Sema) -> Self {
+    pub fn new(arena: &'a mut AstArena, src: &'a str, sema: &'a Sema) -> Self {
+        let arena_mut = arena as *mut AstArena;
         Self {
             arena,
+            arena_mut,
             src,
             sema,
             asm: Assembler::new(),
@@ -56,6 +61,8 @@ impl<'a> Compiler<'a> {
             reg_alloc: RegAlloc::new(),
             loop_stack: Vec::new(),
             scope_tasks: Vec::new(),
+            scratch_tokens: Tokens::with_capacity(256),
+            scratch_scratch: ParserScratch::new(),
         }
     }
 
@@ -84,7 +91,7 @@ impl<'a> Compiler<'a> {
             let mut lexer = Lexer::new_with_offset(&content, base_offset);
             lexer.lex(&mut file_tokens);
 
-            let mut parser = Parser::new_with_scratch(&file_tokens, &combined_src, parser_scratch);
+            let mut parser = Parser::new_with_scratch(&file_tokens, &combined_src, parser_scratch).with_lazy_bodies(true);
             let file_decls = parser.parse_program(&mut arena);
             let decl_slice = arena.decl_slice(file_decls);
             parser_scratch = parser.take_scratch();
@@ -128,15 +135,31 @@ impl<'a> Compiler<'a> {
 
         let decl_list = arena.alloc_decl_list(all_decls);
         sema.register_decls(&arena, &combined_src, decl_list);
-        let mut compiler = Compiler::new(&arena, &combined_src, &sema);
+        let mut compiler = Compiler::new(&mut arena, &combined_src, &sema);
         let module = compiler.compile_program(decl_list);
         Ok((module, sema, arena, combined_src))
+    }
+
+    fn parse_lazy_body(&mut self, start_byte: u32, len_bytes: u32) -> List<StmtId> {
+        if len_bytes == 0 {
+            return List::empty();
+        }
+        let body_src = &self.src[start_byte as usize..(start_byte + len_bytes) as usize];
+        let mut lexer = Lexer::new_with_offset(body_src, start_byte);
+        lexer.lex(&mut self.scratch_tokens);
+
+        let scratch = std::mem::take(&mut self.scratch_scratch);
+        let mut parser = Parser::new_with_scratch(&self.scratch_tokens, self.src, scratch);
+        let arena = unsafe { &mut *self.arena_mut };
+        let body = parser.parse_block(arena);
+        self.scratch_scratch = parser.take_scratch();
+        body
     }
 
     pub fn compile_program(&mut self, decls: List<DeclId>) -> CompiledModule {
         #[cfg(target_arch = "aarch64")]
         {
-            let mut arm_compiler = crate::compiler_arm64::Arm64Compiler::new(self.arena, self.src, self.sema);
+            let mut arm_compiler = crate::compiler_arm64::Arm64Compiler::new(unsafe { &mut *self.arena_mut }, self.src, self.sema);
             arm_compiler.compile_program(decls)
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -147,17 +170,43 @@ impl<'a> Compiler<'a> {
                 self.asm.code.reserve(est_code - self.asm.code.capacity());
             }
 
-            for &decl_id in decl_slice {
+            let num_decls = decls.len as usize;
+            let decl_start = decls.start as usize;
+            for i in 0..num_decls {
+                let decl_id = self.arena.decl_list[decl_start + i];
                 match self.arena.decls[decl_id.0 as usize] {
                     DeclKind::Function { name, params, body, .. } => {
                         let fname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
                         let func_id = *self.sema.fn_map.get(fname).unwrap_or(&0);
-                        self.compile_function(func_id, params, body);
+                        match body {
+                            crate::ast::FunctionBody::Parsed(stmts) => {
+                                self.compile_function(func_id, params, stmts);
+                            }
+                            crate::ast::FunctionBody::Lazy((start_byte, len_bytes)) => {
+                                let cp = self.arena.checkpoint();
+                                let body_stmts = self.parse_lazy_body(start_byte, len_bytes);
+                                self.compile_function(func_id, params, body_stmts);
+                                unsafe { (&mut *self.arena_mut).restore(&cp); }
+                            }
+                        }
                     }
                     DeclKind::Sys { name, params, body } => {
                         let sname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
                         let sys_id = *self.sema.sys_map.get(sname).unwrap_or(&0);
-                        self.compile_sys(sys_id, params, body);
+                        match body {
+                            crate::ast::FunctionBody::Parsed(stmts) => {
+                                self.compile_sys(sys_id, params, stmts, None);
+                            }
+                            crate::ast::FunctionBody::Lazy((start_byte, len_bytes)) => {
+                                let cp = self.arena.checkpoint();
+                                let body_stmts = self.parse_lazy_body(start_byte, len_bytes);
+                                let table_param = self.sema.sys_funcs[sys_id as usize].table_param.clone();
+                                let table_id = self.sema.sys_funcs[sys_id as usize].table_id;
+                                let mask = self.sema.compute_sys_mask(self.arena, self.src, table_id, &table_param, body_stmts);
+                                self.compile_sys(sys_id, params, body_stmts, Some(mask));
+                                unsafe { (&mut *self.arena_mut).restore(&cp); }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -254,7 +303,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_sys(&mut self, sys_id: u32, params: List<Param>, body: List<StmtId>) {
+    fn compile_sys(&mut self, sys_id: u32, params: List<Param>, body: List<StmtId>, opt_mask: Option<crate::sema::TableAccessMask>) {
         let offset = self.asm.code.len();
         if (sys_id as usize) >= self.sys_offsets.len() {
             self.sys_offsets.resize(sys_id as usize + 1, None);
@@ -289,7 +338,8 @@ impl<'a> Compiler<'a> {
         self.asm.mov_mem_reg(Reg::Rbp, -8, Reg::Rax);
         self.asm.mov_reg_mem(Reg::Rdx, Reg::Rcx, 32);
 
-        let mask = sys_def.access_mask.read_mask | sys_def.access_mask.write_mask;
+        let mask_def = opt_mask.unwrap_or(sys_def.access_mask);
+        let mask = mask_def.read_mask | mask_def.write_mask;
         let mut used_cols: Vec<u8> = Vec::new();
         for bit in 0..64 {
             if (mask & (1u64 << bit)) != 0 {

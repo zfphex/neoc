@@ -56,6 +56,7 @@ pub struct Parser<'a> {
     tokens: &'a Tokens,
     src: &'a str,
     pos: usize,
+    pub lazy_bodies: bool,
     scratch_decls: Vec<DeclId>,
     scratch_stmts: Vec<StmtId>,
     scratch_exprs: Vec<ExprId>,
@@ -81,6 +82,7 @@ impl<'a> Parser<'a> {
             tokens,
             src,
             pos: 0,
+            lazy_bodies: false,
             scratch_decls: scratch.scratch_decls,
             scratch_stmts: scratch.scratch_stmts,
             scratch_exprs: scratch.scratch_exprs,
@@ -95,6 +97,11 @@ impl<'a> Parser<'a> {
             scratch_proto_slots: scratch.scratch_proto_slots,
             scratch_bind_mappings: scratch.scratch_bind_mappings,
         }
+    }
+
+    pub fn with_lazy_bodies(mut self, lazy: bool) -> Self {
+        self.lazy_bodies = lazy;
+        self
     }
 
     pub fn take_scratch(mut self) -> ParserScratch {
@@ -401,8 +408,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Colon);
         self.skip_newlines();
 
-        let start_stmts = self.scratch_stmts.len();
-        if self.match_kind(TokenKind::Indent) {
+        let body = if self.match_kind(TokenKind::Indent) {
             while !self.is_at_end() && self.peek() != TokenKind::Dedent {
                 self.skip_newlines();
                 if self.peek() == TokenKind::Dedent {
@@ -433,25 +439,33 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            while !self.is_at_end() && self.peek() != TokenKind::Dedent {
-                let prev_pos = self.pos;
-                self.skip_newlines();
-                if self.peek() == TokenKind::Dedent {
-                    break;
+            if self.lazy_bodies {
+                self.skip_indented_rest()
+            } else {
+                let start_stmts = self.scratch_stmts.len();
+                while !self.is_at_end() && self.peek() != TokenKind::Dedent {
+                    let prev_pos = self.pos;
+                    self.skip_newlines();
+                    if self.peek() == TokenKind::Dedent {
+                        break;
+                    }
+                    if let Some(stmt) = self.parse_stmt(arena) {
+                        self.scratch_stmts.push(stmt);
+                    }
+                    self.skip_newlines();
+                    if self.pos == prev_pos {
+                        self.advance();
+                    }
                 }
-                if let Some(stmt) = self.parse_stmt(arena) {
-                    self.scratch_stmts.push(stmt);
-                }
-                self.skip_newlines();
-                if self.pos == prev_pos {
-                    self.advance();
-                }
+                self.match_kind(TokenKind::Dedent);
+                let list = arena.alloc_stmt_slice(&self.scratch_stmts[start_stmts..]);
+                self.scratch_stmts.truncate(start_stmts);
+                FunctionBody::Parsed(list)
             }
-            self.match_kind(TokenKind::Dedent);
-        }
+        } else {
+            FunctionBody::Parsed(List::empty())
+        };
 
-        let body = arena.alloc_stmt_slice(&self.scratch_stmts[start_stmts..]);
-        self.scratch_stmts.truncate(start_stmts);
         let params = arena.alloc_param_slice(&self.scratch_params[start_params..]);
         self.scratch_params.truncate(start_params);
         let set_params = arena.alloc_set_param_slice(&self.scratch_set_params[start_set..]);
@@ -563,7 +577,11 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::RParen);
         self.expect(TokenKind::Colon);
-        let body = self.parse_block(arena);
+        let body = if self.lazy_bodies {
+            self.skip_block()
+        } else {
+            FunctionBody::Parsed(self.parse_block(arena))
+        };
         let params = arena.alloc_param_slice(&self.scratch_params[start_params..]);
         self.scratch_params.truncate(start_params);
         Some(arena.alloc_decl(DeclKind::Sys {
@@ -804,7 +822,63 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_block(&mut self, arena: &mut AstArena) -> List<StmtId> {
+    pub fn skip_block(&mut self) -> FunctionBody {
+        self.skip_newlines();
+        if !self.match_kind(TokenKind::Indent) {
+            return FunctionBody::Parsed(List::empty());
+        }
+        self.skip_indented_rest()
+    }
+
+    pub fn skip_indented_rest(&mut self) -> FunctionBody {
+        self.skip_newlines();
+        if self.peek() == TokenKind::Dedent {
+            self.match_kind(TokenKind::Dedent);
+            return FunctionBody::Parsed(List::empty());
+        }
+
+        let first_tok_start = self.tokens[self.pos].start as usize;
+        let mut line_start = first_tok_start;
+        while line_start > 0 && self.src.as_bytes()[line_start - 1] != b'\n' {
+            line_start -= 1;
+        }
+
+        let mut depth = 1usize;
+        let mut last_tok_end = first_tok_start;
+        while !self.is_at_end() && depth > 0 {
+            let tok = self.tokens[self.pos];
+            match tok.kind {
+                TokenKind::Indent => {
+                    depth += 1;
+                    last_tok_end = (tok.start + tok.len) as usize;
+                    self.advance();
+                }
+                TokenKind::Dedent => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    last_tok_end = (tok.start + tok.len) as usize;
+                    self.advance();
+                }
+                _ => {
+                    last_tok_end = (tok.start + tok.len) as usize;
+                    self.advance();
+                }
+            }
+        }
+        self.match_kind(TokenKind::Dedent);
+
+        let mut end_byte = last_tok_end;
+        if end_byte < self.src.len() && self.src.as_bytes()[end_byte] == b'\n' {
+            end_byte += 1;
+        }
+        let len_bytes = end_byte.saturating_sub(line_start) as u32;
+
+        FunctionBody::Lazy((line_start as u32, len_bytes))
+    }
+
+    pub fn parse_block(&mut self, arena: &mut AstArena) -> List<StmtId> {
         let start = self.scratch_stmts.len();
         self.skip_newlines();
         if self.match_kind(TokenKind::Indent) {

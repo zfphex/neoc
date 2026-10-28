@@ -521,7 +521,10 @@ impl Sema {
                         }
                     }
 
-                    let mask = self.compute_sys_mask(arena, src, table_id, &table_param, body);
+                    let mask = match body {
+                        crate::ast::FunctionBody::Parsed(stmts) => self.compute_sys_mask(arena, src, table_id, &table_param, stmts),
+                        crate::ast::FunctionBody::Lazy(_) => TableAccessMask::default(),
+                    };
                     let sys_id = self.sys_funcs.len() as u32;
                     self.sys_funcs.push(SysDef {
                         name: sys_name.clone(),
@@ -608,9 +611,11 @@ impl Sema {
         let decl_slice = arena.decl_slice(decls);
         for &decl_id in decl_slice {
             if let DeclKind::Function { name, body, .. } = arena.decls[decl_id.0 as usize] {
-                let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                if let Some(&fid) = self.fn_map.get(fname) {
-                    self.validate_function(arena, src, fid, body);
+                if let crate::ast::FunctionBody::Parsed(stmts) = body {
+                    let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    if let Some(&fid) = self.fn_map.get(fname) {
+                        self.validate_function(arena, src, fid, stmts);
+                    }
                 }
             }
         }
@@ -661,7 +666,7 @@ impl Sema {
         Ok(())
     }
 
-    fn compute_sys_mask(
+    pub fn compute_sys_mask(
         &self,
         arena: &AstArena,
         src: &str,

@@ -63,7 +63,7 @@ impl ParallelPipeline {
                         let mut lexer = Lexer::new(&source);
                         lexer.lex(&mut tokens);
 
-                        let mut parser = Parser::new_with_scratch(&tokens, &source, parser_scratch);
+                        let mut parser = Parser::new_with_scratch(&tokens, &source, parser_scratch).with_lazy_bodies(true);
                         let _decls = parser.parse_program(&mut arena);
                         parser_scratch = parser.take_scratch();
 

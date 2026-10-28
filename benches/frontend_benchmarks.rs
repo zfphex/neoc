@@ -35,6 +35,15 @@ fn bench_parser(c: &mut Criterion) {
             let _decls = parser.parse_program(&mut arena);
         });
     });
+
+    c.bench_function("parser_lazy_single_file", |b| {
+        let mut arena = AstArena::new();
+        b.iter(|| {
+            arena.clear();
+            let mut parser = Parser::new(&tokens, &src).with_lazy_bodies(true);
+            let _decls = parser.parse_program(&mut arena);
+        });
+    });
 }
 
 fn bench_sema(c: &mut Criterion) {
@@ -67,7 +76,7 @@ fn bench_codegen(c: &mut Criterion) {
 
     c.bench_function("codegen_single_file", |b| {
         b.iter(|| {
-            let mut compiler = Compiler::new(&arena, &src, &sema);
+            let mut compiler = Compiler::new(&mut arena, &src, &sema);
             let _module = compiler.compile_program(decls);
         });
     });
@@ -87,7 +96,24 @@ fn bench_end_to_end_single_file(c: &mut Criterion) {
             let decls = parser.parse_program(&mut arena);
             let mut sema = Sema::new();
             sema.register_decls(&arena, &src, decls);
-            let mut compiler = Compiler::new(&arena, &src, &sema);
+            let mut compiler = Compiler::new(&mut arena, &src, &sema);
+            let _module = compiler.compile_program(decls);
+        });
+    });
+
+    c.bench_function("end_to_end_lazy_single_file", |b| {
+        let mut tokens = Tokens::new();
+        let mut arena = AstArena::new();
+        b.iter(|| {
+            tokens.clear();
+            arena.clear();
+            let mut lexer = Lexer::new(&src);
+            lexer.lex(&mut tokens);
+            let mut parser = Parser::new(&tokens, &src).with_lazy_bodies(true);
+            let decls = parser.parse_program(&mut arena);
+            let mut sema = Sema::new();
+            sema.register_signatures(&arena, &src, decls);
+            let mut compiler = Compiler::new(&mut arena, &src, &sema);
             let _module = compiler.compile_program(decls);
         });
     });
