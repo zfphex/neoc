@@ -1,7 +1,5 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::thread;
 
 use crate::ast::AstArena;
@@ -35,58 +33,54 @@ impl ParallelPipeline {
         }
 
         let num_threads = self.num_threads.min(paths.len());
-        let next_idx = Arc::new(AtomicUsize::new(0));
-
-        let paths_arc = Arc::new(paths.to_vec());
-        let mut handles = Vec::with_capacity(num_threads);
-
-        for _ in 0..num_threads {
-            let idx_ref = Arc::clone(&next_idx);
-            let paths_ref = Arc::clone(&paths_arc);
-
-            let handle = thread::spawn(move || {
-                let mut results = Vec::new();
-                let mut tokens = Tokens::with_capacity(4096);
-                let mut parser_scratch = crate::parser::ParserScratch::new();
-
-                loop {
-                    let i = idx_ref.fetch_add(1, Ordering::Relaxed);
-                    if i >= paths_ref.len() {
-                        break;
-                    }
-
-                    let path = &paths_ref[i];
-                    if let Ok(source) = fs::read_to_string(path) {
-                        let mut arena = AstArena::new();
-                        tokens.clear();
-
-                        let mut lexer = Lexer::new(&source);
-                        lexer.lex(&mut tokens);
-
-                        let mut parser = Parser::new_with_scratch(&tokens, &source, parser_scratch).with_lazy_bodies(true);
-                        let _decls = parser.parse_program(&mut arena);
-                        parser_scratch = parser.take_scratch();
-
-                        results.push(ParsedFile {
-                            path: path.clone(),
-                            source,
-                            tokens: tokens.clone(),
-                            arena,
-                        });
-                    }
-                }
-                results
-            });
-
-            handles.push(handle);
-        }
-
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let mut all_results = Vec::with_capacity(paths.len());
-        for handle in handles {
-            if let Ok(res) = handle.join() {
-                all_results.extend(res);
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_threads);
+            for _ in 0..num_threads {
+                let handle = s.spawn(|| {
+                    let mut results = Vec::new();
+                    let mut parser_scratch = crate::parser::ParserScratch::new();
+
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= paths.len() {
+                            break;
+                        }
+
+                        let path = &paths[i];
+                        if let Ok(source) = fs::read_to_string(path) {
+                            let mut arena = AstArena::with_decl_capacity(64);
+                            let mut tokens = Tokens::with_capacity(source.len() / 3);
+
+                            let mut lexer = Lexer::new(&source);
+                            lexer.lex(&mut tokens);
+
+                            let mut parser = Parser::new_with_scratch(&tokens, &source, parser_scratch).with_lazy_bodies(true);
+                            let _decls = parser.parse_program(&mut arena);
+                            parser_scratch = parser.take_scratch();
+
+                            results.push(ParsedFile {
+                                path: path.clone(),
+                                source,
+                                tokens,
+                                arena,
+                            });
+                        }
+                    }
+                    results
+                });
+                handles.push(handle);
             }
-        }
+
+            for handle in handles {
+                if let Ok(res) = handle.join() {
+                    all_results.extend(res);
+                }
+            }
+        });
+
         all_results
     }
 }

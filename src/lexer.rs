@@ -53,8 +53,8 @@ impl<'a> Lexer<'a> {
     }
 
     #[inline(always)]
-    fn push_tok(&self, tokens: &mut Tokens, kind: TokenKind, start: usize, len: usize, line: u32) {
-        tokens.push(kind, start as u32 + self.base_offset, len as u32, line);
+    fn push_tok(&self, tokens: &mut Tokens, kind: TokenKind, start: usize, len: usize, _line: u32) {
+        tokens.push(kind, start as u32 + self.base_offset, len as u32);
     }
 
     pub fn lex(&mut self, tokens: &mut Tokens) {
@@ -89,6 +89,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 self.line += 1;
                 self.at_line_start = true;
+                tokens.record_newline(self.pos as u32 + self.base_offset);
                 self.push_tok(tokens, TokenKind::Newline, start, 1, self.line - 1);
                 continue;
             }
@@ -188,6 +189,7 @@ impl<'a> Lexer<'a> {
             } else {
                 if b == b'\n' {
                     self.line += 1;
+                    tokens.record_newline((self.pos + 1) as u32 + self.base_offset);
                 }
                 self.pos += 1;
             }

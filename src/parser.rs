@@ -156,7 +156,7 @@ impl<'a> Parser<'a> {
 
     fn peek(&self) -> TokenKind {
         if self.pos < self.tokens.len() {
-            self.tokens[self.pos].kind
+            self.tokens[self.pos].kind()
         } else {
             TokenKind::Eof
         }
@@ -164,7 +164,7 @@ impl<'a> Parser<'a> {
 
     fn span(&self) -> (u32, u32) {
         if self.pos < self.tokens.len() {
-            (self.tokens[self.pos].start, self.tokens[self.pos].len)
+            self.tokens[self.pos].span()
         } else {
             (0, 0)
         }
@@ -215,7 +215,8 @@ impl<'a> Parser<'a> {
         let start = self.span().0;
         let mut len = self.span().1;
         while !self.is_at_end() && self.peek() != TokenKind::Newline {
-            len = self.tokens[self.pos].start + self.tokens[self.pos].len - start;
+            let t = self.tokens[self.pos];
+            len = t.start() + t.len() - start;
             self.advance();
         }
         Some(arena.alloc_decl(DeclKind::Use((start, len))))
@@ -502,8 +503,9 @@ impl<'a> Parser<'a> {
                     self.advance();
                     self.expect(TokenKind::Eq);
                     if self.peek() == TokenKind::IntLit {
-                        let start = self.tokens[self.pos].start as usize;
-                        let len = self.tokens[self.pos].len as usize;
+                        let t = self.tokens[self.pos];
+                        let start = t.start() as usize;
+                        let len = t.len() as usize;
                         self.advance();
                         let bytes = &self.src.as_bytes()[start..start + len];
                         cap = Some(parse_int_bytes(bytes) as u64);
@@ -851,7 +853,7 @@ impl<'a> Parser<'a> {
         let mut depth = 1usize;
         while !self.is_at_end() && depth > 0 {
             let tok = self.tokens[self.pos];
-            match tok.kind {
+            match tok.kind() {
                 TokenKind::Indent => {
                     depth += 1;
                     self.advance();
@@ -1034,7 +1036,7 @@ impl<'a> Parser<'a> {
             }));
         }
 
-        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1].kind == TokenKind::In {
+        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1].kind() == TokenKind::In {
             let var_span = self.span();
             self.advance();
             self.expect(TokenKind::In);
@@ -1181,8 +1183,9 @@ impl<'a> Parser<'a> {
                 value: val,
             }))
         } else if is_ident && self.peek() == TokenKind::Colon && self.pos == start_pos + 1 {
-            let name_span = self.tokens[start_pos].start;
-            let name_len = self.tokens[start_pos].len;
+            let t = self.tokens[start_pos];
+            let name_span = t.start();
+            let name_len = t.len();
             self.advance();
             let ty = self.parse_type(arena);
             let mut init = None;
@@ -1309,7 +1312,7 @@ impl<'a> Parser<'a> {
 
                     while !self.is_at_end() && self.peek() != TokenKind::RParen {
                         let prev_pos = self.pos;
-                        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1].kind == TokenKind::Colon {
+                        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1].kind() == TokenKind::Colon {
                             is_named = true;
                             let nspan = self.span();
                             self.advance();
@@ -1420,8 +1423,9 @@ impl<'a> Parser<'a> {
     fn parse_prefix(&mut self, arena: &mut AstArena) -> Option<ExprId> {
         match self.peek() {
             TokenKind::IntLit => {
-                let start = self.tokens[self.pos].start as usize;
-                let len = self.tokens[self.pos].len as usize;
+                let t = self.tokens[self.pos];
+                let start = t.start() as usize;
+                let len = t.len() as usize;
                 self.advance();
                 let bytes = &self.src.as_bytes()[start..start + len];
                 let val = parse_int_bytes(bytes);
@@ -1550,6 +1554,6 @@ impl<'a> Parser<'a> {
     }
 
     fn is_at_end(&self) -> bool {
-        self.pos >= self.tokens.len() || self.tokens[self.pos].kind == TokenKind::Eof
+        self.pos >= self.tokens.len() || self.tokens[self.pos].kind() == TokenKind::Eof
     }
 }

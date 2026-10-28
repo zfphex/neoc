@@ -382,6 +382,30 @@ impl AstArena {
         }
     }
 
+    #[inline(always)]
+    pub fn with_decl_capacity(decl_cap: usize) -> Self {
+        Self {
+            exprs: Vec::new(),
+            stmts: Vec::new(),
+            decls: Vec::with_capacity(decl_cap),
+            types: Vec::with_capacity(decl_cap * 2),
+            patterns: Vec::new(),
+            expr_list: Vec::new(),
+            stmt_list: Vec::new(),
+            decl_list: Vec::with_capacity(decl_cap),
+            type_list: Vec::with_capacity(decl_cap * 2),
+            pattern_list: Vec::new(),
+            span_list: Vec::with_capacity(decl_cap * 2),
+            named_args: Vec::new(),
+            params: Vec::with_capacity(decl_cap * 2),
+            set_params: Vec::new(),
+            variants: Vec::with_capacity(decl_cap),
+            match_arms: Vec::new(),
+            proto_slots: Vec::new(),
+            bind_mappings: Vec::new(),
+        }
+    }
+
     pub fn alloc_expr(&mut self, kind: ExprKind) -> ExprId {
         let id = ExprId(self.exprs.len() as u32);
         self.exprs.push(kind);

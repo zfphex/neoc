@@ -75,53 +75,138 @@ pub enum TokenKind {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Token {
-    pub kind: TokenKind,
-    pub start: u32,
-    pub len: u32,
-    pub line: u32,
+impl TokenKind {
+    #[inline(always)]
+    pub fn from_u8(val: u8) -> Self {
+        if val <= TokenKind::Error as u8 {
+            unsafe { std::mem::transmute(val) }
+        } else {
+            TokenKind::Error
+        }
+    }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticLocation<'a> {
+    pub line: usize,
+    pub col: usize,
+    pub line_text: &'a str,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SourceMap {
+    pub line_starts: Vec<u32>,
+}
+
+impl SourceMap {
+    pub fn new() -> Self {
+        Self {
+            line_starts: vec![0],
+        }
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut line_starts = Vec::with_capacity(cap.max(1));
+        line_starts.push(0);
+        Self { line_starts }
+    }
+
+    #[inline(always)]
+    pub fn record_newline(&mut self, byte_offset: u32) {
+        self.line_starts.push(byte_offset);
+    }
+
+    pub fn lookup<'a>(&self, src: &'a str, byte_offset: u32) -> DiagnosticLocation<'a> {
+        let line_idx = self.line_starts.partition_point(|&start| start <= byte_offset).saturating_sub(1);
+        let line_start = self.line_starts.get(line_idx).copied().unwrap_or(0) as usize;
+        let line_end = self.line_starts.get(line_idx + 1).copied().map(|e| e as usize).unwrap_or(src.len());
+
+        let col = (byte_offset as usize).saturating_sub(line_start) + 1;
+        let end_bounded = line_end.min(src.len());
+        let start_bounded = line_start.min(end_bounded);
+        let line_text = src[start_bounded..end_bounded].trim_end_matches(&['\r', '\n'][..]);
+
+        DiagnosticLocation {
+            line: line_idx + 1,
+            col,
+            line_text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Token(pub u64);
 
 impl Token {
     #[inline(always)]
+    pub fn new(kind: TokenKind, start: u32, len: u32) -> Self {
+        Self((kind as u64) | (((len & 0xFF_FFFF) as u64) << 8) | ((start as u64) << 32))
+    }
+
+    #[inline(always)]
+    pub fn kind(&self) -> TokenKind {
+        TokenKind::from_u8((self.0 & 0xFF) as u8)
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> u32 {
+        ((self.0 >> 8) & 0xFF_FFFF) as u32
+    }
+
+    #[inline(always)]
+    pub fn start(&self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    #[inline(always)]
+    pub fn span(&self) -> (u32, u32) {
+        (self.start(), self.len())
+    }
+
+    #[inline(always)]
     pub fn as_str<'a>(&self, src: &'a str) -> &'a str {
-        let start = self.start as usize;
-        &src[start..start + self.len as usize]
+        let start = self.start() as usize;
+        &src[start..start + self.len() as usize]
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Tokens {
     items: Vec<Token>,
+    pub source_map: SourceMap,
 }
 
 impl Tokens {
     pub fn new() -> Self {
         Self {
             items: Vec::with_capacity(1024),
+            source_map: SourceMap::new(),
         }
     }
 
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             items: Vec::with_capacity(cap),
+            source_map: SourceMap::with_capacity(cap / 16),
         }
     }
 
     #[inline(always)]
-    pub fn push(&mut self, kind: TokenKind, start: u32, len: u32, line: u32) {
-        self.items.push(Token {
-            kind,
-            start,
-            len,
-            line,
-        });
+    pub fn push(&mut self, kind: TokenKind, start: u32, len: u32) {
+        self.items.push(Token::new(kind, start, len));
+    }
+
+    #[inline(always)]
+    pub fn record_newline(&mut self, byte_offset: u32) {
+        self.source_map.record_newline(byte_offset);
     }
 
     #[inline(always)]
     pub fn clear(&mut self) {
         self.items.clear();
+        self.source_map.line_starts.clear();
+        self.source_map.line_starts.push(0);
     }
 
     #[inline(always)]
@@ -143,6 +228,11 @@ impl Tokens {
     pub fn as_slice(&self) -> &[Token] {
         &self.items
     }
+
+    #[inline(always)]
+    pub fn lookup_diagnostic<'a>(&self, src: &'a str, byte_offset: u32) -> DiagnosticLocation<'a> {
+        self.source_map.lookup(src, byte_offset)
+    }
 }
 
 impl std::ops::Deref for Tokens {
@@ -160,5 +250,56 @@ impl std::ops::Index<usize> for Tokens {
     #[inline(always)]
     fn index(&self, index: usize) -> &Self::Output {
         &self.items[index]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_token_size_and_packing() {
+        assert_eq!(std::mem::size_of::<Token>(), 8);
+        assert_eq!(std::mem::align_of::<Token>(), 8);
+
+        let tok = Token::new(TokenKind::Struct, 123456, 42);
+        assert_eq!(tok.kind(), TokenKind::Struct);
+        assert_eq!(tok.start(), 123456);
+        assert_eq!(tok.len(), 42);
+        assert_eq!(tok.span(), (123456, 42));
+
+        let tok_max = Token::new(TokenKind::Error, 0x00FF_FFFF, 0x00FF_FFFF);
+        assert_eq!(tok_max.kind(), TokenKind::Error);
+        assert_eq!(tok_max.start(), 0x00FF_FFFF);
+        assert_eq!(tok_max.len(), 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn test_sourcemap_rich_diagnostics() {
+        let src = "fn main():\n    x = 10\n    y = 20\n";
+        let mut map = SourceMap::new();
+        // line 1 starts at 0
+        // line 2 starts at 11 ("    x = 10\n")
+        map.record_newline(11);
+        // line 3 starts at 22 ("    y = 20\n")
+        map.record_newline(22);
+
+        // Position on line 1: "main" at offset 3
+        let loc1 = map.lookup(src, 3);
+        assert_eq!(loc1.line, 1);
+        assert_eq!(loc1.col, 4);
+        assert_eq!(loc1.line_text, "fn main():");
+
+        // Position on line 2: "x" at offset 15
+        let loc2 = map.lookup(src, 15);
+        assert_eq!(loc2.line, 2);
+        assert_eq!(loc2.col, 5); // 15 - 11 + 1 = 5
+        assert_eq!(loc2.line_text, "    x = 10");
+
+        // Position on line 3: "y" at offset 26
+        let loc3 = map.lookup(src, 26);
+        assert_eq!(loc3.line, 3);
+        assert_eq!(loc3.col, 5);
+        assert_eq!(loc3.line_text, "    y = 20");
     }
 }
