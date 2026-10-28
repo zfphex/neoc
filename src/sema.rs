@@ -115,7 +115,9 @@ pub struct SysDef {
     pub name: String,
     pub table_param: String,
     pub table_id: u32,
+    pub body: FunctionBody,
     pub access_mask: TableAccessMask,
+    pub memoized_mask: std::sync::RwLock<Option<TableAccessMask>>,
 }
 
 pub struct ViewDef {
@@ -200,7 +202,6 @@ pub struct Sema {
     pub fn_map: FxHashMap<String, u32>,
     pub field_map: FxHashMap<String, (usize, usize)>,
     pub table_column_map: FxHashMap<String, u8>,
-    pub vars: Vec<VarInfo>,
     pub errors: Vec<String>,
 }
 
@@ -226,7 +227,6 @@ impl Sema {
             fn_map: FxHashMap::default(),
             field_map: FxHashMap::default(),
             table_column_map: FxHashMap::default(),
-            vars: Vec::with_capacity(64),
             errors: Vec::new(),
         };
 
@@ -521,16 +521,21 @@ impl Sema {
                         }
                     }
 
-                    let mask = match body {
-                        crate::ast::FunctionBody::Parsed(stmts) => self.compute_sys_mask(arena, src, table_id, &table_param, stmts),
-                        crate::ast::FunctionBody::Lazy(_) => TableAccessMask::default(),
+                    let (mask, memoized) = match body {
+                        crate::ast::FunctionBody::Parsed(stmts) => {
+                            let m = self.compute_sys_mask(arena, src, table_id, &table_param, stmts);
+                            (m, Some(m))
+                        }
+                        crate::ast::FunctionBody::LazyTokens { .. } => (TableAccessMask::default(), None),
                     };
                     let sys_id = self.sys_funcs.len() as u32;
                     self.sys_funcs.push(SysDef {
                         name: sys_name.clone(),
                         table_param,
                         table_id,
+                        body,
                         access_mask: mask,
+                        memoized_mask: std::sync::RwLock::new(memoized),
                     });
                     self.sys_map.insert(sys_name, sys_id);
                 }
@@ -608,20 +613,78 @@ impl Sema {
     }
 
     pub fn validate_all_functions(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
+        let mut validator = FunctionValidator::new();
         let decl_slice = arena.decl_slice(decls);
         for &decl_id in decl_slice {
             if let DeclKind::Function { name, body, .. } = arena.decls[decl_id.0 as usize] {
                 if let crate::ast::FunctionBody::Parsed(stmts) = body {
                     let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
                     if let Some(&fid) = self.fn_map.get(fname) {
-                        self.validate_function(arena, src, fid, stmts);
+                        validator.validate_function(self, arena, src, fid, stmts);
                     }
                 }
             }
         }
+        self.errors.extend(validator.errors);
+    }
+
+    pub fn validate_function(
+        &mut self,
+        arena: &AstArena,
+        src: &str,
+        fn_id: u32,
+        body: List<StmtId>,
+    ) {
+        let mut validator = FunctionValidator::new();
+        validator.validate_function(self, arena, src, fn_id, body);
+        self.errors.extend(validator.errors);
+    }
+
+    pub fn get_or_compute_sys_mask(
+        &self,
+        sys_id: u32,
+        arena: &AstArena,
+        src: &str,
+        tokens: Option<&[crate::token::Token]>,
+    ) -> TableAccessMask {
+        if let Some(sys) = self.sys_funcs.get(sys_id as usize) {
+            if let Some(m) = *sys.memoized_mask.read().unwrap() {
+                return m;
+            }
+            let mask = match sys.body {
+                crate::ast::FunctionBody::Parsed(stmts) => {
+                    self.compute_sys_mask(arena, src, sys.table_id, &sys.table_param, stmts)
+                }
+                crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
+                    if let Some(toks) = tokens {
+                        let slice = &toks[start_token as usize..(start_token + token_count) as usize];
+                        let mut scratch_arena = AstArena::new();
+                        let mut parser = crate::parser::Parser::new(slice, src);
+                        let stmts = parser.parse_block_from_tokens(&mut scratch_arena, slice);
+                        self.compute_sys_mask(&scratch_arena, src, sys.table_id, &sys.table_param, stmts)
+                    } else {
+                        TableAccessMask::default()
+                    }
+                }
+            };
+            *sys.memoized_mask.write().unwrap() = Some(mask);
+            mask
+        } else {
+            TableAccessMask::default()
+        }
     }
 
     pub fn check_bind(&self, bind_idx: usize) -> Result<(), String> {
+        self.check_bind_with_context(bind_idx, None, None, None)
+    }
+
+    pub fn check_bind_with_context(
+        &self,
+        bind_idx: usize,
+        arena: Option<&AstArena>,
+        src: Option<&str>,
+        tokens: Option<&[crate::token::Token]>,
+    ) -> Result<(), String> {
         let bind = &self.binds[bind_idx];
         let proto_id = *self.proto_map.get(&bind.proto_name).ok_or_else(|| {
             format!("Protocol {} not found for bind {}", bind.proto_name, bind.name)
@@ -653,8 +716,16 @@ impl Sema {
                 }
             }
 
-            let s_read = sys.access_mask.read_mask;
-            let s_write = sys.access_mask.write_mask;
+            let mask = if let (Some(a), Some(s)) = (arena, src) {
+                self.get_or_compute_sys_mask(sys_id, a, s, tokens)
+            } else if let Some(m) = *sys.memoized_mask.read().unwrap() {
+                m
+            } else {
+                sys.access_mask
+            };
+
+            let s_read = mask.read_mask;
+            let s_write = mask.write_mask;
             let violation = (s_read & !proto_read_mask) | (s_write & !proto_write_mask);
             if violation != 0 {
                 return Err(format!(
@@ -836,6 +907,22 @@ impl Sema {
         None
     }
 
+}
+
+#[derive(Default)]
+pub struct FunctionValidator {
+    pub vars: Vec<VarInfo>,
+    pub errors: Vec<String>,
+}
+
+impl FunctionValidator {
+    pub fn new() -> Self {
+        Self {
+            vars: Vec::with_capacity(64),
+            errors: Vec::new(),
+        }
+    }
+
     pub fn check_borrow_move(&mut self, src: &str, var_idx: usize) -> Result<(), String> {
         if var_idx >= self.vars.len() {
             return Ok(());
@@ -957,17 +1044,18 @@ impl Sema {
 
     pub fn validate_function(
         &mut self,
+        sema: &Sema,
         arena: &AstArena,
         src: &str,
         fn_id: u32,
         body: List<StmtId>,
     ) {
-        let from_source_span = self.functions[fn_id as usize].from_source;
+        let from_source_span = sema.functions[fn_id as usize].from_source;
         let from_source = from_source_span.map(|sp| &src[sp.0 as usize..sp.0 as usize + sp.1 as usize]);
         self.vars.clear();
 
         {
-            let fdef = &self.functions[fn_id as usize];
+            let fdef = &sema.functions[fn_id as usize];
             for (pspan, pty, mode) in &fdef.params {
                 self.vars.push(VarInfo {
                     span: *pspan,
@@ -992,12 +1080,13 @@ impl Sema {
         let stmts = arena.stmt_slice(body);
         for (i, &stmt_id) in stmts.iter().enumerate() {
             let is_last = i + 1 == stmts.len();
-            self.check_stmt(arena, src, stmt_id, from_source, is_last);
+            self.check_stmt(sema, arena, src, stmt_id, from_source, is_last);
         }
     }
 
     fn check_stmt(
         &mut self,
+        sema: &Sema,
         arena: &AstArena,
         src: &str,
         stmt_id: StmtId,
@@ -1007,7 +1096,7 @@ impl Sema {
         match arena.stmts[stmt_id.0 as usize] {
             StmtKind::VarDecl { name, init, is_ref, is_mut, .. } => {
                 if let Some(ie) = init {
-                    self.check_expr(arena, src, ie);
+                    self.check_expr(sema, arena, src, ie);
                 }
                 let mode = if is_mut {
                     PassMode::BorrowMut
@@ -1025,7 +1114,7 @@ impl Sema {
                 });
             }
             StmtKind::Assign { target, value, .. } => {
-                self.check_expr(arena, src, value);
+                self.check_expr(sema, arena, src, value);
                 if let ExprKind::Ident(s, l) = arena.exprs[target.0 as usize] {
                     let name = &src[s as usize..s as usize + l as usize];
                     if let Some(idx) = self.find_var(src, name) {
@@ -1058,7 +1147,7 @@ impl Sema {
                 let stmts = arena.stmt_slice(body);
                 for (i, &s) in stmts.iter().enumerate() {
                     let last = is_last && i + 1 == stmts.len();
-                    self.check_stmt(arena, src, s, from_source, last);
+                    self.check_stmt(sema, arena, src, s, from_source, last);
                 }
                 if let Some(idx) = target_idx {
                     if self.vars[idx].borrow_count > 0 {
@@ -1073,21 +1162,21 @@ impl Sema {
                     }
                 }
                 for &s in arena.stmt_slice(body) {
-                    self.check_stmt(arena, src, s, from_source, false);
+                    self.check_stmt(sema, arena, src, s, from_source, false);
                 }
             }
             StmtKind::Loop { where_cond, body, range, .. } | StmtKind::ParallelLoop { where_cond, body, range, .. } => {
-                self.check_expr(arena, src, range);
+                self.check_expr(sema, arena, src, range);
                 if let Some(wc) = where_cond {
-                    self.check_expr(arena, src, wc);
+                    self.check_expr(sema, arena, src, wc);
                 }
                 for &s in arena.stmt_slice(body) {
-                    self.check_stmt(arena, src, s, from_source, false);
+                    self.check_stmt(sema, arena, src, s, from_source, false);
                 }
             }
             StmtKind::Return(opt_expr) => {
                 if let Some(ret_e) = opt_expr {
-                    self.check_expr(arena, src, ret_e);
+                    self.check_expr(sema, arena, src, ret_e);
                     if let Some(source_name) = from_source {
                         if !self.expr_references_ident(arena, src, ret_e, source_name) {
                             self.errors.push(format!(
@@ -1099,7 +1188,7 @@ impl Sema {
                 }
             }
             StmtKind::Expr(e) => {
-                self.check_expr(arena, src, e);
+                self.check_expr(sema, arena, src, e);
                 if is_last {
                     if let Some(source_name) = from_source {
                         if !self.expr_references_ident(arena, src, e, source_name) {
@@ -1115,7 +1204,7 @@ impl Sema {
         }
     }
 
-    fn check_expr(&mut self, arena: &AstArena, src: &str, expr_id: ExprId) {
+    fn check_expr(&mut self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) {
         if (expr_id.0 as usize) >= arena.exprs.len() {
             return;
         }
@@ -1132,22 +1221,22 @@ impl Sema {
                 if let Err(e) = self.check_suspension_safety(src) {
                     self.errors.push(e);
                 }
-                self.check_expr(arena, src, sub);
+                self.check_expr(sema, arena, src, sub);
             }
             ExprKind::Call(callee, args) => {
-                self.check_expr(arena, src, callee);
+                self.check_expr(sema, arena, src, callee);
                 let arg_slice = arena.expr_slice(args);
                 let callee_id = if let ExprKind::Ident(cs, cl) = arena.exprs[callee.0 as usize] {
                     let cname = &src[cs as usize..cs as usize + cl as usize];
-                    self.fn_map.get(cname).copied()
+                    sema.fn_map.get(cname).copied()
                 } else {
                     None
                 };
 
                 for (i, &arg) in arg_slice.iter().enumerate() {
-                    self.check_expr(arena, src, arg);
+                    self.check_expr(sema, arena, src, arg);
                     let mode = callee_id.and_then(|id| {
-                        self.functions.get(id as usize).and_then(|f| f.params.get(i).map(|p| p.2))
+                        sema.functions.get(id as usize).and_then(|f| f.params.get(i).map(|p| p.2))
                     });
                     if let Some(mode) = mode {
                         if let Some(root) = self.get_expr_root_ident(arena, src, arg) {
@@ -1173,59 +1262,59 @@ impl Sema {
                 }
             }
             ExprKind::Binary(_, lhs, rhs) => {
-                self.check_expr(arena, src, lhs);
-                self.check_expr(arena, src, rhs);
+                self.check_expr(sema, arena, src, lhs);
+                self.check_expr(sema, arena, src, rhs);
             }
             ExprKind::Unary(_, sub) => {
-                self.check_expr(arena, src, sub);
+                self.check_expr(sema, arena, src, sub);
             }
             ExprKind::FieldAccess(base, _) => {
-                self.check_expr(arena, src, base);
+                self.check_expr(sema, arena, src, base);
             }
             ExprKind::IndexAccess(base, idx) => {
-                self.check_expr(arena, src, base);
-                self.check_expr(arena, src, idx);
+                self.check_expr(sema, arena, src, base);
+                self.check_expr(sema, arena, src, idx);
             }
             ExprKind::NamedCall(callee, named_args) => {
-                self.check_expr(arena, src, callee);
+                self.check_expr(sema, arena, src, callee);
                 for arg in arena.named_arg_slice(named_args) {
-                    self.check_expr(arena, src, arg.value);
+                    self.check_expr(sema, arena, src, arg.value);
                 }
             }
             ExprKind::MethodCall(base, _, args) => {
-                self.check_expr(arena, src, base);
+                self.check_expr(sema, arena, src, base);
                 for &a in arena.expr_slice(args) {
-                    self.check_expr(arena, src, a);
+                    self.check_expr(sema, arena, src, a);
                 }
             }
             ExprKind::If(cond, then_body, else_body) => {
-                self.check_expr(arena, src, cond);
+                self.check_expr(sema, arena, src, cond);
                 for &s in arena.stmt_slice(then_body) {
-                    self.check_stmt(arena, src, s, None, false);
+                    self.check_stmt(sema, arena, src, s, None, false);
                 }
                 for &s in arena.stmt_slice(else_body) {
-                    self.check_stmt(arena, src, s, None, false);
+                    self.check_stmt(sema, arena, src, s, None, false);
                 }
             }
             ExprKind::IfLet(_, cond, then_body, else_body) => {
-                self.check_expr(arena, src, cond);
+                self.check_expr(sema, arena, src, cond);
                 for &s in arena.stmt_slice(then_body) {
-                    self.check_stmt(arena, src, s, None, false);
+                    self.check_stmt(sema, arena, src, s, None, false);
                 }
                 for &s in arena.stmt_slice(else_body) {
-                    self.check_stmt(arena, src, s, None, false);
+                    self.check_stmt(sema, arena, src, s, None, false);
                 }
             }
             ExprKind::Match(expr, arms) => {
-                self.check_expr(arena, src, expr);
+                self.check_expr(sema, arena, src, expr);
                 for arm in arena.match_arm_slice(arms) {
                     for &s in arena.stmt_slice(arm.body) {
-                        self.check_stmt(arena, src, s, None, false);
+                        self.check_stmt(sema, arena, src, s, None, false);
                     }
                 }
             }
             ExprKind::GenericInst(base, _) | ExprKind::Try(base) => {
-                self.check_expr(arena, src, base);
+                self.check_expr(sema, arena, src, base);
             }
             _ => {}
         }

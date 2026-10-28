@@ -83,6 +83,14 @@ pub struct Token {
     pub line: u32,
 }
 
+impl Token {
+    #[inline(always)]
+    pub fn as_str<'a>(&self, src: &'a str) -> &'a str {
+        let start = self.start as usize;
+        &src[start..start + self.len as usize]
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Tokens {
     items: Vec<Token>,
@@ -132,10 +140,17 @@ impl Tokens {
     }
 
     #[inline(always)]
-    pub fn get_str<'a>(&self, idx: usize, src: &'a str) -> &'a str {
-        let tok = self.items[idx];
-        let start = tok.start as usize;
-        &src[start..start + tok.len as usize]
+    pub fn as_slice(&self) -> &[Token] {
+        &self.items
+    }
+}
+
+impl std::ops::Deref for Tokens {
+    type Target = [Token];
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.items
     }
 }
 

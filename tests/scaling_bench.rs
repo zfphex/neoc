@@ -36,7 +36,7 @@ fn test_measure_scaling_and_bottlenecks() {
         let mut arena = AstArena::new();
         let mut all_decls = Vec::new();
         let mut combined_src = String::new();
-        let mut tokens = Tokens::with_capacity(4096);
+        let mut combined_tokens = Tokens::with_capacity(sources.len() * 4096);
         let mut parser_scratch = ParserScratch::new();
         for src in sources.iter() {
             let base_offset = combined_src.len() as u32;
@@ -44,9 +44,12 @@ fn test_measure_scaling_and_bottlenecks() {
             combined_src.push('\n');
 
             let mut lexer = Lexer::new_with_offset(src, base_offset);
-            lexer.lex(&mut tokens);
+            let start_tok_idx = combined_tokens.len();
+            lexer.lex_append(&mut combined_tokens);
 
-            let mut parser = Parser::new_with_scratch(&tokens, &combined_src, parser_scratch).with_lazy_bodies(true);
+            let mut parser = Parser::new_with_scratch(&combined_tokens, &combined_src, parser_scratch)
+                .with_pos(start_tok_idx)
+                .with_lazy_bodies(true);
             let decls = parser.parse_program(&mut arena);
             all_decls.extend_from_slice(arena.decl_slice(decls));
             parser_scratch = parser.take_scratch();
@@ -68,7 +71,7 @@ fn test_measure_scaling_and_bottlenecks() {
 
         // Measure Codegen with phase breakdown
         let t_codegen_start = Instant::now();
-        let mut compiler = Compiler::new(&mut arena, &combined_src, &sema);
+        let mut compiler = Compiler::new(&mut arena, &combined_src, &sema).with_tokens(&combined_tokens);
         let module = compiler.compile_program(decl_list);
         let t_codegen = t_codegen_start.elapsed();
 

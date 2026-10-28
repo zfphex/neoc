@@ -1328,3 +1328,273 @@ fn main() -> int:
         assert_eq!(main_fn(), 52);
     }
 }
+
+#[test]
+fn test_phase1_inline_validation_in_lazy_bodies() {
+    let src = r#"
+fn consume(own val: int):
+    val
+
+fn test_move_violation():
+    mut x: int = 42
+    consume(x)
+    consume(x)
+
+fn test_borrow_violation():
+    mut y: int = 20
+    with mut y:
+        with mut y:
+            y += 1
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    // Pass 1: Signatures registered, bodies skipped -> 0 errors
+    sema.register_signatures(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0);
+
+    // Pass 1.5: In-line validation executes on demand during codegen
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+
+    // Both functions must fail validation during Pass 1.5
+    assert!(
+        module.errors.iter().any(|e| e.contains("Use of moved value: x")),
+        "Expected move error, got: {:?}", module.errors
+    );
+    assert!(
+        module.errors.iter().any(|e| e.contains("Cannot borrow y as mutable while already borrowed")),
+        "Expected borrow error, got: {:?}", module.errors
+    );
+}
+
+#[test]
+fn test_phase2_zero_relex_tokens_and_l1_cache_recycling() {
+    let src = r#"
+fn add(a: int, b: int) -> int:
+    return a + b
+
+fn mult(x: int, y: int) -> int:
+    return x * y
+
+fn main() -> int:
+    return mult(add(3, 4), 2)
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+
+    // Check that bodies are LazyTokens with valid slices
+    let slice = arena.decl_slice(decls);
+    for &d in slice {
+        if let neolang::ast::DeclKind::Function { body, .. } = arena.decls[d.0 as usize] {
+            let (start_tok, count) = body.lazy_tokens().expect("Body must be LazyTokens");
+            assert!(count > 0);
+            assert!((start_tok + count) as usize <= tokens.len());
+        }
+    }
+
+    // Verify AST statement arena is 0 in Pass 1
+    assert_eq!(arena.stmts.len(), 0);
+    assert_eq!(arena.exprs.len(), 0);
+
+    let mut sema = Sema::new();
+    sema.register_signatures(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Compilation errors: {:?}", module.errors);
+
+    // Verify AST statements and expressions in arena are completely recycled to 0 after Pass 1.5
+    assert_eq!(arena.stmts.len(), 0);
+    assert_eq!(arena.exprs.len(), 0);
+
+    // Execute via JIT to verify correctness: (3 + 4) * 2 = 14
+    let entry = module.entry_point.expect("main entry point found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 14);
+    }
+}
+
+#[test]
+fn test_phase3_jit_mask_memoization_and_concurrency_hazards() {
+    let src = r#"
+table Particles:
+    pos_x: f32
+    vel_x: f32
+
+proto PhysicsProto:
+    step: sys(mut p: Particles, dt: f32) reads(pos_x) writes(pos_x)
+
+sys sys_a(mut p: Particles, dt: f32):
+    loop i in p.rows:
+        p.pos_x[i] += p.vel_x[i] * dt
+
+sys sys_b(mut p: Particles, dt: f32):
+    loop i in p.rows:
+        p.pos_x[i] += 1.0
+
+bind InvalidBind as PhysicsProto:
+    step = sys_a
+
+fn conflict_caller():
+    parallel:
+        sys_a()
+        sys_b()
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_signatures(&arena, src, decls);
+
+    // Verify JIT mask memoization on Sema
+    let sys_a_id = *sema.sys_map.get("sys_a").unwrap();
+    assert!(sema.sys_funcs[sys_a_id as usize].memoized_mask.read().unwrap().is_none());
+
+    // Compute mask on-demand
+    let mask_a = sema.get_or_compute_sys_mask(sys_a_id, &arena, src, Some(&tokens));
+    assert!(mask_a.write_mask != 0);
+    assert!(mask_a.read_mask != 0);
+    // Memoized cache should now be Some
+    assert!(sema.sys_funcs[sys_a_id as usize].memoized_mask.read().unwrap().is_some());
+
+    // Codegen should detect the write-write race hazard in conflict_caller's parallel block
+    // and also protocol bind check in InvalidBind (sys_a reads vel_x which is not declared in PhysicsProto)
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(
+        module.errors.iter().any(|e| e.contains("Concurrency race hazard detected between sys 'sys_a' and 'sys_b' in parallel block")),
+        "Expected race hazard error, got: {:?}", module.errors
+    );
+    assert!(
+        module.errors.iter().any(|e| e.contains("Mask check failed for sys_a in bind InvalidBind")),
+        "Expected protocol bind error, got: {:?}", module.errors
+    );
+}
+
+#[test]
+fn test_phase4_parallel_codegen_equivalence() {
+    let mut src = String::new();
+    for i in 0..20 {
+        src.push_str(&format!("fn func_{}(x: int) -> int:\n    return x + {}\n\n", i, i));
+    }
+    src.push_str("fn main() -> int:\n    mut res: int = 0\n");
+    for i in 0..20 {
+        src.push_str(&format!("    res = func_{}(res)\n", i));
+    }
+    src.push_str("    return res\n");
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(&src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, &src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_signatures(&arena, &src, decls);
+
+    // Compile sequentially
+    let mut seq_compiler = neolang::compiler::Compiler::new(&mut arena, &src, &sema)
+        .with_tokens(&tokens)
+        .with_parallel(false);
+    let seq_module = seq_compiler.compile_program(decls);
+    assert!(seq_module.errors.is_empty(), "Sequential errors: {:?}", seq_module.errors);
+    let seq_entry = seq_module.entry_point.expect("seq main");
+
+    // Compile in parallel
+    let mut par_compiler = neolang::compiler::Compiler::new(&mut arena, &src, &sema)
+        .with_tokens(&tokens)
+        .with_parallel(true);
+    let par_module = par_compiler.compile_program(decls);
+    assert!(par_module.errors.is_empty(), "Parallel errors: {:?}", par_module.errors);
+    let par_entry = par_module.entry_point.expect("par main");
+
+    // Both should yield 0 + 1 + ... + 19 = 190
+    if let Some(jit) = JitEngine::new(&seq_module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(seq_entry))
+        };
+        assert_eq!(main_fn(), 190);
+    }
+    if let Some(jit) = JitEngine::new(&par_module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(par_entry))
+        };
+        assert_eq!(main_fn(), 190);
+    }
+}
+
+#[test]
+fn test_phase5_reachability_dead_code_elimination() {
+    let src = r#"
+fn consume(own val: int):
+    val
+
+fn dead_unused_with_errors():
+    mut x: int = 42
+    consume(x)
+    consume(x)
+
+fn reachable_worker(a: int) -> int:
+    return a * 3
+
+fn main() -> int:
+    return reachable_worker(7)
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_signatures(&arena, src, decls);
+
+    // Case 1: Without reachability, dead_unused_with_errors is parsed & validated, failing compilation
+    let mut comp_no_reach = neolang::compiler::Compiler::new(&mut arena, src, &sema)
+        .with_tokens(&tokens)
+        .with_reachability(false);
+    let mod_no_reach = comp_no_reach.compile_program(decls);
+    assert!(
+        mod_no_reach.errors.iter().any(|e| e.contains("Use of moved value: x")),
+        "Expected error without reachability, got: {:?}", mod_no_reach.errors
+    );
+
+    // Case 2: With reachability enabled, dead_unused_with_errors is completely skipped!
+    let mut comp_reach = neolang::compiler::Compiler::new(&mut arena, src, &sema)
+        .with_tokens(&tokens)
+        .with_reachability(true);
+    let mod_reach = comp_reach.compile_program(decls);
+    assert!(mod_reach.errors.is_empty(), "Expected 0 errors with reachability, got: {:?}", mod_reach.errors);
+
+    let entry = mod_reach.entry_point.expect("main entry point found");
+    if let Some(jit) = JitEngine::new(&mod_reach.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 21);
+    }
+}

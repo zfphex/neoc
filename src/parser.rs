@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::token::{TokenKind, Tokens};
+use crate::token::{Token, TokenKind};
 
 #[inline(always)]
 fn parse_int_bytes(bytes: &[u8]) -> i128 {
@@ -53,7 +53,7 @@ impl ParserScratch {
 }
 
 pub struct Parser<'a> {
-    tokens: &'a Tokens,
+    tokens: &'a [Token],
     src: &'a str,
     pos: usize,
     pub lazy_bodies: bool,
@@ -73,11 +73,11 @@ pub struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    pub fn new(tokens: &'a Tokens, src: &'a str) -> Self {
+    pub fn new(tokens: &'a [Token], src: &'a str) -> Self {
         Self::new_with_scratch(tokens, src, ParserScratch::new())
     }
 
-    pub fn new_with_scratch(tokens: &'a Tokens, src: &'a str, scratch: ParserScratch) -> Self {
+    pub fn new_with_scratch(tokens: &'a [Token], src: &'a str, scratch: ParserScratch) -> Self {
         Self {
             tokens,
             src,
@@ -104,6 +104,11 @@ impl<'a> Parser<'a> {
         self
     }
 
+    pub fn with_pos(mut self, pos: usize) -> Self {
+        self.pos = pos;
+        self
+    }
+
     pub fn take_scratch(mut self) -> ParserScratch {
         ParserScratch {
             scratch_decls: std::mem::take(&mut self.scratch_decls),
@@ -120,6 +125,11 @@ impl<'a> Parser<'a> {
             scratch_proto_slots: std::mem::take(&mut self.scratch_proto_slots),
             scratch_bind_mappings: std::mem::take(&mut self.scratch_bind_mappings),
         }
+    }
+
+    #[inline(always)]
+    pub fn token_str(&self, idx: usize) -> &str {
+        self.tokens[idx].as_str(self.src)
     }
 
     pub fn parse_program(&mut self, arena: &mut AstArena) -> List<DeclId> {
@@ -487,7 +497,7 @@ impl<'a> Parser<'a> {
         let mut cap = None;
         if self.match_kind(TokenKind::LParen) {
             if self.peek() == TokenKind::Ident {
-                let cap_ident = self.tokens.get_str(self.pos, self.src);
+                let cap_ident = self.token_str(self.pos);
                 if cap_ident == "cap" {
                     self.advance();
                     self.expect(TokenKind::Eq);
@@ -837,20 +847,13 @@ impl<'a> Parser<'a> {
             return FunctionBody::Parsed(List::empty());
         }
 
-        let first_tok_start = self.tokens[self.pos].start as usize;
-        let mut line_start = first_tok_start;
-        while line_start > 0 && self.src.as_bytes()[line_start - 1] != b'\n' {
-            line_start -= 1;
-        }
-
+        let start_token = self.pos as u32;
         let mut depth = 1usize;
-        let mut last_tok_end = first_tok_start;
         while !self.is_at_end() && depth > 0 {
             let tok = self.tokens[self.pos];
             match tok.kind {
                 TokenKind::Indent => {
                     depth += 1;
-                    last_tok_end = (tok.start + tok.len) as usize;
                     self.advance();
                 }
                 TokenKind::Dedent => {
@@ -858,24 +861,50 @@ impl<'a> Parser<'a> {
                     if depth == 0 {
                         break;
                     }
-                    last_tok_end = (tok.start + tok.len) as usize;
                     self.advance();
                 }
                 _ => {
-                    last_tok_end = (tok.start + tok.len) as usize;
                     self.advance();
                 }
             }
         }
+        let end_token = self.pos as u32;
         self.match_kind(TokenKind::Dedent);
 
-        let mut end_byte = last_tok_end;
-        if end_byte < self.src.len() && self.src.as_bytes()[end_byte] == b'\n' {
-            end_byte += 1;
+        FunctionBody::LazyTokens {
+            start_token,
+            token_count: end_token.saturating_sub(start_token),
         }
-        let len_bytes = end_byte.saturating_sub(line_start) as u32;
+    }
 
-        FunctionBody::Lazy((line_start as u32, len_bytes))
+    pub fn parse_block_from_tokens(&mut self, arena: &mut AstArena, token_slice: &'a [Token]) -> List<StmtId> {
+        let old_tokens = self.tokens;
+        let old_pos = self.pos;
+        self.tokens = token_slice;
+        self.pos = 0;
+
+        let start = self.scratch_stmts.len();
+        while !self.is_at_end() {
+            let prev_pos = self.pos;
+            self.skip_newlines();
+            if self.is_at_end() || self.peek() == TokenKind::Dedent {
+                break;
+            }
+            if let Some(stmt) = self.parse_stmt(arena) {
+                self.scratch_stmts.push(stmt);
+            }
+            self.skip_newlines();
+            if self.pos == prev_pos {
+                self.advance();
+            }
+        }
+
+        let list = arena.alloc_stmt_slice(&self.scratch_stmts[start..]);
+        self.scratch_stmts.truncate(start);
+
+        self.tokens = old_tokens;
+        self.pos = old_pos;
+        list
     }
 
     pub fn parse_block(&mut self, arena: &mut AstArena) -> List<StmtId> {
@@ -1399,8 +1428,9 @@ impl<'a> Parser<'a> {
                 Some(arena.alloc_expr(ExprKind::IntLit(val)))
             }
             TokenKind::FloatLit => {
-                let text = self.tokens.get_str(self.pos, self.src);
+                let pos = self.pos;
                 self.advance();
+                let text = self.token_str(pos);
                 let val = if text.as_bytes().contains(&b'_') {
                     text.replace('_', "").parse::<f64>().unwrap_or(0.0)
                 } else {

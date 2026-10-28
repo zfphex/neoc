@@ -190,20 +190,31 @@ pub enum StmtKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionBody {
     Parsed(List<StmtId>),
-    Lazy((u32, u32)),
+    LazyTokens {
+        start_token: u32,
+        token_count: u32,
+    },
 }
 
 impl FunctionBody {
     #[inline(always)]
     pub fn is_lazy(&self) -> bool {
-        matches!(self, FunctionBody::Lazy(_))
+        matches!(self, FunctionBody::LazyTokens { .. })
     }
 
     #[inline(always)]
     pub fn as_parsed(&self) -> Option<List<StmtId>> {
         match self {
             FunctionBody::Parsed(stmts) => Some(*stmts),
-            FunctionBody::Lazy(_) => None,
+            FunctionBody::LazyTokens { .. } => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn lazy_tokens(&self) -> Option<(u32, u32)> {
+        match self {
+            FunctionBody::Parsed(_) => None,
+            FunctionBody::LazyTokens { start_token, token_count } => Some((*start_token, *token_count)),
         }
     }
 }

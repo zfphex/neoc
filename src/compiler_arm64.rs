@@ -1,4 +1,4 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use crate::aarch64::{AReg, Arm64Assembler, Arm64RegAlloc, ArmCond, ArmVarLoc};
 use crate::ast::*;
 use crate::compiler::CompiledModule;
@@ -23,10 +23,17 @@ pub struct Arm64Compiler<'a> {
     pub func_offsets: Vec<Option<usize>>,
     pub sys_offsets: Vec<Option<usize>>,
     pub host_symbols: FxHashMap<String, usize>,
+    pub errors: Vec<String>,
+    pub validator: crate::sema::FunctionValidator,
+    pub tokens: Option<&'a [crate::token::Token]>,
+    pub owned_tokens: Option<Tokens>,
+    pub reachability: bool,
+    pub parallel: Option<bool>,
     var_map: FxHashMap<&'a str, ArmVarLoc>,
     reg_alloc: Arm64RegAlloc,
     loop_stack: Vec<LoopContext>,
     scope_tasks: Vec<i32>,
+    #[allow(dead_code)]
     scratch_tokens: Tokens,
     scratch_scratch: ParserScratch,
 }
@@ -48,6 +55,12 @@ impl<'a> Arm64Compiler<'a> {
             func_offsets: Vec::new(),
             sys_offsets: Vec::new(),
             host_symbols: crate::runtime::get_runtime_symbols(),
+            errors: Vec::new(),
+            validator: crate::sema::FunctionValidator::new(),
+            tokens: None,
+            owned_tokens: None,
+            reachability: false,
+            parallel: None,
             var_map: FxHashMap::default(),
             reg_alloc: Arm64RegAlloc::new(),
             loop_stack: Vec::new(),
@@ -57,18 +70,71 @@ impl<'a> Arm64Compiler<'a> {
         }
     }
 
-    fn parse_lazy_body(&mut self, start_byte: u32, len_bytes: u32) -> List<StmtId> {
-        if len_bytes == 0 {
+    pub fn with_tokens(mut self, tokens: &'a Tokens) -> Self {
+        self.tokens = Some(tokens.as_slice());
+        self
+    }
+
+    pub fn with_token_slice(mut self, tokens: &'a [crate::token::Token]) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    pub fn with_reachability(mut self, reachability: bool) -> Self {
+        self.reachability = reachability;
+        self
+    }
+
+    pub fn with_parallel(mut self, parallel: bool) -> Self {
+        self.parallel = Some(parallel);
+        self
+    }
+
+    pub fn ensure_tokens(&mut self) -> &[crate::token::Token] {
+        if self.tokens.is_none() && self.owned_tokens.is_none() {
+            let mut toks = Tokens::with_capacity(1024);
+            let mut lexer = Lexer::new(self.src);
+            lexer.lex(&mut toks);
+            self.owned_tokens = Some(toks);
+        }
+        if let Some(toks) = self.tokens {
+            toks
+        } else {
+            self.owned_tokens.as_ref().unwrap().as_slice()
+        }
+    }
+
+    #[inline(always)]
+    pub fn checkpoint(&self) -> ArenaCheckpoint {
+        self.arena.checkpoint()
+    }
+
+    #[inline(always)]
+    pub fn restore(&mut self, cp: &ArenaCheckpoint) {
+        unsafe { (&mut *self.arena_mut).restore(cp); }
+    }
+
+    fn parse_lazy_tokens(&mut self, start_token: u32, token_count: u32) -> List<StmtId> {
+        if token_count == 0 {
             return List::empty();
         }
-        let body_src = &self.src[start_byte as usize..(start_byte + len_bytes) as usize];
-        let mut lexer = Lexer::new_with_offset(body_src, start_byte);
-        lexer.lex(&mut self.scratch_tokens);
-
+        self.ensure_tokens();
+        let (tok_ptr, tok_len) = if let Some(t) = self.tokens {
+            (t.as_ptr(), t.len())
+        } else {
+            let t = self.owned_tokens.as_ref().unwrap();
+            (t.as_ptr(), t.len())
+        };
+        let start = start_token as usize;
+        let count = token_count as usize;
+        let slice = unsafe {
+            let actual_len = if start < tok_len { count.min(tok_len - start) } else { 0 };
+            std::slice::from_raw_parts(tok_ptr.add(start), actual_len)
+        };
         let scratch = std::mem::take(&mut self.scratch_scratch);
-        let mut parser = Parser::new_with_scratch(&self.scratch_tokens, self.src, scratch);
+        let mut parser = Parser::new_with_scratch(slice, self.src, scratch);
         let arena = unsafe { &mut *self.arena_mut };
-        let body = parser.parse_block(arena);
+        let body = parser.parse_block_from_tokens(arena, slice);
         self.scratch_scratch = parser.take_scratch();
         body
     }
@@ -80,6 +146,27 @@ impl<'a> Arm64Compiler<'a> {
             self.asm.code.reserve(est_code - self.asm.code.capacity());
         }
 
+        // Protocol bind checks (Phase 3)
+        for (i, _) in self.sema.binds.iter().enumerate() {
+            if let Err(e) = self.sema.check_bind_with_context(i, Some(self.arena), Some(self.src), self.tokens) {
+                if !self.errors.contains(&e) {
+                    self.errors.push(e);
+                }
+            }
+        }
+
+        let reachable_set = if self.reachability {
+            Some(self.compute_reachable_functions(decls))
+        } else {
+            None
+        };
+
+        let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let use_parallel = self.parallel.unwrap_or(decl_slice.len() >= 256);
+        if use_parallel && num_threads > 1 {
+            return self.compile_program_parallel(decls, reachable_set.as_ref());
+        }
+
         let num_decls = decls.len as usize;
         let decl_start = decls.start as usize;
         for i in 0..num_decls {
@@ -88,14 +175,29 @@ impl<'a> Arm64Compiler<'a> {
                 DeclKind::Function { name, params, body, .. } => {
                     let fname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
                     let func_id = *self.sema.fn_map.get(fname).unwrap_or(&0);
+                    if let Some(ref r) = reachable_set {
+                        if !r.contains(&func_id) {
+                            continue;
+                        }
+                    }
                     match body {
                         crate::ast::FunctionBody::Parsed(stmts) => {
-                            self.compile_function(func_id, params, stmts);
+                            self.validator.validate_function(self.sema, self.arena, self.src, func_id, stmts);
+                            if !self.validator.errors.is_empty() {
+                                self.errors.extend(self.validator.errors.drain(..));
+                            } else {
+                                self.compile_function(func_id, params, stmts);
+                            }
                         }
-                        crate::ast::FunctionBody::Lazy((start_byte, len_bytes)) => {
+                        crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
                             let cp = self.arena.checkpoint();
-                            let body_stmts = self.parse_lazy_body(start_byte, len_bytes);
-                            self.compile_function(func_id, params, body_stmts);
+                            let body_stmts = self.parse_lazy_tokens(start_token, token_count);
+                            self.validator.validate_function(self.sema, self.arena, self.src, func_id, body_stmts);
+                            if !self.validator.errors.is_empty() {
+                                self.errors.extend(self.validator.errors.drain(..));
+                            } else {
+                                self.compile_function(func_id, params, body_stmts);
+                            }
                             unsafe { (&mut *self.arena_mut).restore(&cp); }
                         }
                     }
@@ -103,16 +205,14 @@ impl<'a> Arm64Compiler<'a> {
                 DeclKind::Sys { name, params, body } => {
                     let sname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
                     let sys_id = *self.sema.sys_map.get(sname).unwrap_or(&0);
+                    let mask = self.sema.get_or_compute_sys_mask(sys_id, self.arena, self.src, self.tokens);
                     match body {
                         crate::ast::FunctionBody::Parsed(stmts) => {
-                            self.compile_sys(sys_id, params, stmts, None);
+                            self.compile_sys(sys_id, params, stmts, Some(mask));
                         }
-                        crate::ast::FunctionBody::Lazy((start_byte, len_bytes)) => {
+                        crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
                             let cp = self.arena.checkpoint();
-                            let body_stmts = self.parse_lazy_body(start_byte, len_bytes);
-                            let table_param = self.sema.sys_funcs[sys_id as usize].table_param.clone();
-                            let table_id = self.sema.sys_funcs[sys_id as usize].table_id;
-                            let mask = self.sema.compute_sys_mask(self.arena, self.src, table_id, &table_param, body_stmts);
+                            let body_stmts = self.parse_lazy_tokens(start_token, token_count);
                             self.compile_sys(sys_id, params, body_stmts, Some(mask));
                             unsafe { (&mut *self.arena_mut).restore(&cp); }
                         }
@@ -124,7 +224,7 @@ impl<'a> Arm64Compiler<'a> {
 
         self.asm.backpatch(&self.func_offsets);
 
-        let entry = self.sema.fn_map.get("main").copied().and_then(|id| self.func_offsets[id as usize]);
+        let entry = self.sema.fn_map.get("main").copied().and_then(|id| self.func_offsets.get(id as usize).copied().flatten());
 
         CompiledModule {
             asm: Assembler {
@@ -134,6 +234,311 @@ impl<'a> Arm64Compiler<'a> {
             func_offsets: std::mem::take(&mut self.func_offsets),
             sys_offsets: std::mem::take(&mut self.sys_offsets),
             entry_point: entry,
+            errors: std::mem::take(&mut self.errors),
+        }
+    }
+
+    fn compile_program_parallel(
+        &mut self,
+        decls: List<DeclId>,
+        reachable: Option<&FxHashSet<u32>>,
+    ) -> CompiledModule {
+        self.ensure_tokens();
+        let tokens: &[crate::token::Token] = if let Some(t) = self.tokens {
+            t
+        } else {
+            self.owned_tokens.as_ref().unwrap().as_slice()
+        };
+
+        let decl_slice = self.arena.decl_slice(decls);
+        let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(decl_slice.len()).max(1);
+
+        let sema = self.sema;
+        let src = self.src;
+        let decl_kinds: Vec<DeclKind> = decl_slice.iter().map(|&did| self.arena.decls[did.0 as usize]).collect();
+        let decl_kinds_ref = &decl_kinds;
+
+        struct ThreadOutput {
+            code: Vec<u8>,
+            relocs: Vec<crate::aarch64::ArmReloc>,
+            func_offsets: Vec<(u32, usize)>,
+            sys_offsets: Vec<(u32, usize)>,
+            errors: Vec<String>,
+        }
+
+        let chunk_size = (decl_kinds.len() + num_threads - 1) / num_threads;
+        let mut thread_outputs: Vec<ThreadOutput> = Vec::with_capacity(num_threads);
+        let arena_ref = self.arena;
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_threads);
+            for t in 0..num_threads {
+                let start_idx = t * chunk_size;
+                let end_idx = (start_idx + chunk_size).min(decl_kinds_ref.len());
+                if start_idx >= end_idx {
+                    continue;
+                }
+
+                let handle = s.spawn(move || {
+                    let mut local_arena = arena_ref.clone();
+                    let mut local_validator = crate::sema::FunctionValidator::new();
+                    let mut local_compiler = Arm64Compiler::new(&mut local_arena, src, sema).with_token_slice(tokens);
+                    let mut func_offsets = Vec::new();
+                    let mut sys_offsets = Vec::new();
+                    let mut errors = Vec::new();
+
+                    for i in start_idx..end_idx {
+                        match decl_kinds_ref[i] {
+                            DeclKind::Function { name, params, body, .. } => {
+                                let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                                let func_id = *sema.fn_map.get(fname).unwrap_or(&0);
+                                if let Some(r) = reachable {
+                                    if !r.contains(&func_id) {
+                                        continue;
+                                    }
+                                }
+
+                                let cp = local_compiler.checkpoint();
+                                let body_stmts = match body {
+                                    crate::ast::FunctionBody::Parsed(stmts) => stmts,
+                                    crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
+                                        local_compiler.parse_lazy_tokens(start_token, token_count)
+                                    }
+                                };
+
+                                local_validator.validate_function(sema, local_compiler.arena, src, func_id, body_stmts);
+                                if !local_validator.errors.is_empty() {
+                                    errors.extend(local_validator.errors.drain(..));
+                                } else {
+                                    let func_off = local_compiler.asm.code.len();
+                                    func_offsets.push((func_id, func_off));
+                                    local_compiler.compile_function(func_id, params, body_stmts);
+                                    if !local_compiler.errors.is_empty() {
+                                        errors.extend(local_compiler.errors.drain(..));
+                                    }
+                                }
+
+                                local_compiler.restore(&cp);
+                            }
+                            DeclKind::Sys { name, params, body } => {
+                                let sname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                                let sys_id = *sema.sys_map.get(sname).unwrap_or(&0);
+                                let mask = sema.get_or_compute_sys_mask(sys_id, local_compiler.arena, src, Some(tokens));
+
+                                let cp = local_compiler.checkpoint();
+                                let body_stmts = match body {
+                                    crate::ast::FunctionBody::Parsed(stmts) => stmts,
+                                    crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
+                                        local_compiler.parse_lazy_tokens(start_token, token_count)
+                                    }
+                                };
+
+                                let sys_off = local_compiler.asm.code.len();
+                                sys_offsets.push((sys_id, sys_off));
+                                local_compiler.compile_sys(sys_id, params, body_stmts, Some(mask));
+                                if !local_compiler.errors.is_empty() {
+                                    errors.extend(local_compiler.errors.drain(..));
+                                }
+
+                                local_compiler.restore(&cp);
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    ThreadOutput {
+                        code: local_compiler.asm.code,
+                        relocs: local_compiler.asm.relocs,
+                        func_offsets,
+                        sys_offsets,
+                        errors,
+                    }
+                });
+                handles.push(handle);
+            }
+
+            for handle in handles {
+                if let Ok(out) = handle.join() {
+                    thread_outputs.push(out);
+                }
+            }
+        });
+
+        let mut total_code = Vec::with_capacity(decl_kinds.len() * 128);
+        let mut total_relocs = Vec::new();
+        let mut func_offsets = Vec::new();
+        let mut sys_offsets = Vec::new();
+        let mut total_errors = std::mem::take(&mut self.errors);
+
+        for out in thread_outputs {
+            let base_offset = total_code.len();
+            for (fid, off) in out.func_offsets {
+                if fid as usize >= func_offsets.len() {
+                    func_offsets.resize(fid as usize + 1, None);
+                }
+                func_offsets[fid as usize] = Some(base_offset + off);
+            }
+            for (sid, off) in out.sys_offsets {
+                if sid as usize >= sys_offsets.len() {
+                    sys_offsets.resize(sid as usize + 1, None);
+                }
+                sys_offsets[sid as usize] = Some(base_offset + off);
+            }
+            total_code.extend_from_slice(&out.code);
+            for mut r in out.relocs {
+                r.patch_offset += base_offset;
+                total_relocs.push(r);
+            }
+            total_errors.extend(out.errors);
+        }
+
+        let mut total_asm = crate::aarch64::Arm64Assembler {
+            code: total_code,
+            relocs: total_relocs,
+        };
+        total_asm.backpatch(&func_offsets);
+
+        let entry = self.sema.fn_map.get("main").copied().and_then(|id| func_offsets.get(id as usize).copied().flatten());
+
+        CompiledModule {
+            asm: Assembler {
+                code: total_asm.code,
+                relocs: Vec::new(),
+            },
+            func_offsets,
+            sys_offsets,
+            entry_point: entry,
+            errors: total_errors,
+        }
+    }
+
+    fn compute_reachable_functions(&mut self, decls: List<DeclId>) -> FxHashSet<u32> {
+        let mut reachable = FxHashSet::default();
+        if let Some(&main_id) = self.sema.fn_map.get("main") {
+            reachable.insert(main_id);
+        } else {
+            for (i, _) in self.sema.functions.iter().enumerate() {
+                reachable.insert(i as u32);
+            }
+            return reachable;
+        }
+
+        let mut queue = std::collections::VecDeque::new();
+        for &id in &reachable {
+            queue.push_back(id);
+        }
+
+        let decl_slice = self.arena.decl_slice(decls);
+        let mut fn_bodies: FxHashMap<u32, FunctionBody> = FxHashMap::default();
+        for &did in decl_slice {
+            if let DeclKind::Function { name, body, .. } = self.arena.decls[did.0 as usize] {
+                let fname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                if let Some(&fid) = self.sema.fn_map.get(fname) {
+                    fn_bodies.insert(fid, body);
+                }
+            }
+        }
+
+        while let Some(fid) = queue.pop_front() {
+            if let Some(&body) = fn_bodies.get(&fid) {
+                let cp = self.arena.checkpoint();
+                let stmts = match body {
+                    FunctionBody::Parsed(s) => s,
+                    FunctionBody::LazyTokens { start_token, token_count } => {
+                        self.parse_lazy_tokens(start_token, token_count)
+                    }
+                };
+                let mut called_funcs = Vec::new();
+                self.collect_calls_in_stmts(stmts, &mut called_funcs);
+                for callee_name in called_funcs {
+                    if let Some(&callee_id) = self.sema.fn_map.get(&callee_name) {
+                        if reachable.insert(callee_id) {
+                            queue.push_back(callee_id);
+                        }
+                    }
+                }
+                unsafe { (&mut *self.arena_mut).restore(&cp); }
+            }
+        }
+        reachable
+    }
+
+    fn collect_calls_in_stmts(&self, stmts: List<StmtId>, called: &mut Vec<String>) {
+        for &s in self.arena.stmt_slice(stmts) {
+            self.collect_calls_in_stmt(s, called);
+        }
+    }
+
+    fn collect_calls_in_stmt(&self, stmt_id: StmtId, called: &mut Vec<String>) {
+        match self.arena.stmts[stmt_id.0 as usize] {
+            StmtKind::VarDecl { init, .. } => {
+                if let Some(ie) = init {
+                    self.collect_calls_in_expr(ie, called);
+                }
+            }
+            StmtKind::Assign { value, .. } => {
+                self.collect_calls_in_expr(value, called);
+            }
+            StmtKind::Return(opt_e) => {
+                if let Some(e) = opt_e {
+                    self.collect_calls_in_expr(e, called);
+                }
+            }
+            StmtKind::Expr(e) => {
+                self.collect_calls_in_expr(e, called);
+            }
+            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::With { body, .. } => {
+                self.collect_calls_in_stmts(body, called);
+            }
+            StmtKind::Loop { where_cond, body, range, .. } | StmtKind::ParallelLoop { where_cond, body, range, .. } => {
+                self.collect_calls_in_expr(range, called);
+                if let Some(wc) = where_cond {
+                    self.collect_calls_in_expr(wc, called);
+                }
+                self.collect_calls_in_stmts(body, called);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_calls_in_expr(&self, expr_id: ExprId, called: &mut Vec<String>) {
+        if (expr_id.0 as usize) >= self.arena.exprs.len() {
+            return;
+        }
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::Call(callee, args) => {
+                if let ExprKind::Ident(cs, cl) = self.arena.exprs[callee.0 as usize] {
+                    called.push(self.src[cs as usize..cs as usize + cl as usize].to_string());
+                } else {
+                    self.collect_calls_in_expr(callee, called);
+                }
+                for &a in self.arena.expr_slice(args) {
+                    self.collect_calls_in_expr(a, called);
+                }
+            }
+            ExprKind::Binary(_, lhs, rhs) => {
+                self.collect_calls_in_expr(lhs, called);
+                self.collect_calls_in_expr(rhs, called);
+            }
+            ExprKind::Unary(_, sub) | ExprKind::Spawn(sub) | ExprKind::FieldAccess(sub, _) | ExprKind::GenericInst(sub, _) | ExprKind::Try(sub) => {
+                self.collect_calls_in_expr(sub, called);
+            }
+            ExprKind::IndexAccess(base, idx) => {
+                self.collect_calls_in_expr(base, called);
+                self.collect_calls_in_expr(idx, called);
+            }
+            ExprKind::MethodCall(base, _, args) => {
+                self.collect_calls_in_expr(base, called);
+                for &a in self.arena.expr_slice(args) {
+                    self.collect_calls_in_expr(a, called);
+                }
+            }
+            ExprKind::If(c, then_b, else_b) | ExprKind::IfLet(_, c, then_b, else_b) => {
+                self.collect_calls_in_expr(c, called);
+                self.collect_calls_in_stmts(then_b, called);
+                self.collect_calls_in_stmts(else_b, called);
+            }
+            _ => {}
         }
     }
 
@@ -769,6 +1174,46 @@ impl<'a> Arm64Compiler<'a> {
                 self.scope_tasks.truncate(prev_tasks);
             }
             StmtKind::Parallel { body } => {
+                let stmts = self.arena.stmt_slice(body);
+                let mut dispatched_sys: Vec<(&str, TableAccessMask)> = Vec::new();
+                for &b in stmts {
+                    let call_expr = match self.arena.stmts[b.0 as usize] {
+                        StmtKind::Expr(e) => Some(e),
+                        _ => None,
+                    };
+                    if let Some(e) = call_expr {
+                        let inner_call = match self.arena.exprs[e.0 as usize] {
+                            ExprKind::Call(callee, _) => Some(callee),
+                            ExprKind::Spawn(sub) => match self.arena.exprs[sub.0 as usize] {
+                                ExprKind::Call(callee, _) => Some(callee),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(callee) = inner_call {
+                            if let ExprKind::Ident(cs, cl) = self.arena.exprs[callee.0 as usize] {
+                                let cname = &self.src[cs as usize..cs as usize + cl as usize];
+                                if let Some(&sys_id) = self.sema.sys_map.get(cname) {
+                                    let mask = self.sema.get_or_compute_sys_mask(sys_id, self.arena, self.src, self.tokens);
+                                    dispatched_sys.push((cname, mask));
+                                }
+                            }
+                        }
+                    }
+                }
+                for i in 0..dispatched_sys.len() {
+                    for j in (i + 1)..dispatched_sys.len() {
+                        let (name_a, mask_a) = dispatched_sys[i];
+                        let (name_b, mask_b) = dispatched_sys[j];
+                        if mask_a.conflicts_with(mask_b) {
+                            self.errors.push(format!(
+                                "Concurrency race hazard detected between sys '{}' and '{}' in parallel block",
+                                name_a, name_b
+                            ));
+                        }
+                    }
+                }
+
                 let prev_tasks = self.scope_tasks.len();
                 let stmts = self.arena.stmt_slice(body);
                 for &b in stmts {
