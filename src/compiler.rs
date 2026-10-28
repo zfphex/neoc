@@ -63,7 +63,7 @@ impl<'a> Compiler<'a> {
             asm: Assembler::new(),
             func_offsets: Vec::new(),
             sys_offsets: Vec::new(),
-            host_symbols: crate::runtime::get_runtime_symbols(),
+            host_symbols: FxHashMap::default(),
             errors: Vec::new(),
             validator: crate::sema::FunctionValidator::new(),
             tokens: None,
@@ -113,6 +113,11 @@ impl<'a> Compiler<'a> {
         } else {
             self.owned_tokens.as_ref().unwrap().as_slice()
         }
+    }
+
+    #[inline(always)]
+    fn get_host_symbol(&self, name: &str) -> Option<usize> {
+        self.host_symbols.get(name).copied().or_else(|| crate::runtime::lookup_runtime_symbol(name))
     }
 
     #[inline(always)]
@@ -196,7 +201,7 @@ impl<'a> Compiler<'a> {
         }
 
         let decl_list = arena.alloc_decl_list(all_decls);
-        sema.register_decls(&arena, &combined_src, decl_list);
+        sema.register_signatures(&arena, &combined_src, decl_list);
         let mut compiler = Compiler::new(&mut arena, &combined_src, &sema).with_tokens(&combined_tokens);
         let module = compiler.compile_program(decl_list);
         if !module.errors.is_empty() {
@@ -1271,7 +1276,7 @@ impl<'a> Compiler<'a> {
                 for &b in self.arena.stmt_slice(body) {
                     self.compile_stmt(b);
                 }
-                let host_join = *self.host_symbols.get("neolang_join_task").unwrap_or(&0);
+                let host_join = self.get_host_symbol("neolang_join_task").unwrap_or(0);
                 for i in prev_tasks..self.scope_tasks.len() {
                     let off = self.scope_tasks[i];
                     self.asm.mov_reg_mem(Reg::Rcx, Reg::Rbp, -off);
@@ -1333,7 +1338,7 @@ impl<'a> Compiler<'a> {
                         _ => self.compile_stmt(b),
                     }
                 }
-                let host_join = *self.host_symbols.get("neolang_join_task").unwrap_or(&0);
+                let host_join = self.get_host_symbol("neolang_join_task").unwrap_or(0);
                 for i in prev_tasks..self.scope_tasks.len() {
                     let off = self.scope_tasks[i];
                     self.asm.mov_reg_mem(Reg::Rcx, Reg::Rbp, -off);
@@ -2125,7 +2130,7 @@ impl<'a> Compiler<'a> {
                         self.asm.emit_u8(0x83);
                         self.asm.emit_u8(0xC4);
                         self.asm.emit_u8(0x20);
-                    } else if let Some(&host_addr) = self.host_symbols.get(fname) {
+                    } else if let Some(host_addr) = self.get_host_symbol(fname) {
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
                         self.asm.emit_u8(0x48);
                         self.asm.emit_u8(0x83);
@@ -2412,7 +2417,7 @@ impl<'a> Compiler<'a> {
                     self.asm.emit_u8(0x83);
                     self.asm.emit_u8(0xC4);
                     self.asm.emit_u8(0x20);
-                } else if let Some(&host_addr) = self.host_symbols.get(mname) {
+                } else if let Some(host_addr) = self.get_host_symbol(mname) {
                     self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
                     self.asm.emit_u8(0x48);
                     self.asm.emit_u8(0x83);
@@ -2474,7 +2479,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_spawn(&mut self, call_expr: ExprId) -> Reg {
-        let host_spawn = *self.host_symbols.get("neolang_spawn_task").unwrap_or(&0);
+        let host_spawn = self.get_host_symbol("neolang_spawn_task").unwrap_or(0);
         if let ExprKind::Call(callee, args) = self.arena.exprs[call_expr.0 as usize] {
             let arg_slice = self.arena.expr_slice(args);
             let mut arg_count = 0;

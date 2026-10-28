@@ -52,6 +52,20 @@ pub extern "C" fn neolang_parallel_dispatch(f1: usize, a1: usize, f2: usize, a2:
     let _ = h2.join();
 }
 
+#[inline(always)]
+pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
+    match name {
+        "print" | "print_i64" => Some(neolang_print_i64 as *const () as usize),
+        "print_f64" => Some(neolang_print_f64 as *const () as usize),
+        "print_str" => Some(neolang_print_str as *const () as usize),
+        "assert_eq" => Some(neolang_assert_eq_i64 as *const () as usize),
+        "neolang_spawn_task" => Some(neolang_spawn_task as *const () as usize),
+        "neolang_join_task" => Some(neolang_join_task as *const () as usize),
+        "neolang_parallel_dispatch" => Some(neolang_parallel_dispatch as *const () as usize),
+        _ => None,
+    }
+}
+
 pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     let mut map = FxHashMap::default();
     map.insert("print".to_string(), neolang_print_i64 as *const () as usize);

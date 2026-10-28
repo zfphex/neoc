@@ -377,13 +377,17 @@ impl Sema {
                             self.errors.push(format!("Struct {} field {} cannot be a slice", sname_str, fname_str));
                         }
                         let size = fty.size_bytes(self);
-                        if !self.field_map.contains_key(fname_str) {
-                            self.field_map.insert(fname_str.to_string(), (offset, size));
-                        }
+                        let mut is_new = false;
                         let fname_arc = field_interner
                             .entry(fname_str)
-                            .or_insert_with(|| std::sync::Arc::from(fname_str))
+                            .or_insert_with(|| {
+                                is_new = true;
+                                std::sync::Arc::from(fname_str)
+                            })
                             .clone();
+                        if is_new {
+                            self.field_map.insert(fname_str.to_string(), (offset, size));
+                        }
                         sfields.push(StructField {
                             name: fname_arc,
                             ty: fty,

@@ -194,7 +194,16 @@ impl Tokens {
 
     #[inline(always)]
     pub fn push(&mut self, kind: TokenKind, start: u32, len: u32) {
-        self.items.push(Token::new(kind, start, len));
+        let l = self.items.len();
+        if l < self.items.capacity() {
+            unsafe {
+                let ptr = self.items.as_mut_ptr().add(l);
+                std::ptr::write(ptr, Token::new(kind, start, len));
+                self.items.set_len(l + 1);
+            }
+        } else {
+            self.items.push(Token::new(kind, start, len));
+        }
     }
 
     #[inline(always)]

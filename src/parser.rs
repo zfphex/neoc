@@ -36,18 +36,18 @@ impl ParserScratch {
     pub fn new() -> Self {
         Self {
             scratch_decls: Vec::with_capacity(64),
-            scratch_stmts: Vec::with_capacity(128),
-            scratch_exprs: Vec::with_capacity(64),
-            scratch_params: Vec::with_capacity(32),
-            scratch_set_params: Vec::with_capacity(16),
-            scratch_named_args: Vec::with_capacity(16),
-            scratch_types: Vec::with_capacity(16),
-            scratch_patterns: Vec::with_capacity(16),
-            scratch_spans: Vec::with_capacity(16),
-            scratch_variants: Vec::with_capacity(32),
-            scratch_match_arms: Vec::with_capacity(16),
-            scratch_proto_slots: Vec::with_capacity(16),
-            scratch_bind_mappings: Vec::with_capacity(16),
+            scratch_stmts: Vec::new(),
+            scratch_exprs: Vec::new(),
+            scratch_params: Vec::new(),
+            scratch_set_params: Vec::new(),
+            scratch_named_args: Vec::new(),
+            scratch_types: Vec::new(),
+            scratch_patterns: Vec::new(),
+            scratch_spans: Vec::new(),
+            scratch_variants: Vec::new(),
+            scratch_match_arms: Vec::new(),
+            scratch_proto_slots: Vec::new(),
+            scratch_bind_mappings: Vec::new(),
         }
     }
 }

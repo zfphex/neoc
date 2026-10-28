@@ -54,7 +54,7 @@ impl<'a> Arm64Compiler<'a> {
             asm: Arm64Assembler::new(),
             func_offsets: Vec::new(),
             sys_offsets: Vec::new(),
-            host_symbols: crate::runtime::get_runtime_symbols(),
+            host_symbols: FxHashMap::default(),
             errors: Vec::new(),
             validator: crate::sema::FunctionValidator::new(),
             tokens: None,
@@ -104,6 +104,11 @@ impl<'a> Arm64Compiler<'a> {
         } else {
             self.owned_tokens.as_ref().unwrap().as_slice()
         }
+    }
+
+    #[inline(always)]
+    fn get_host_symbol(&self, name: &str) -> Option<usize> {
+        self.host_symbols.get(name).copied().or_else(|| crate::runtime::lookup_runtime_symbol(name))
     }
 
     #[inline(always)]
@@ -1165,7 +1170,7 @@ impl<'a> Arm64Compiler<'a> {
                 for &b in self.arena.stmt_slice(body) {
                     self.compile_stmt(b);
                 }
-                let host_join = *self.host_symbols.get("neolang_join_task").unwrap_or(&0);
+                let host_join = self.get_host_symbol("neolang_join_task").unwrap_or(0);
                 for i in prev_tasks..self.scope_tasks.len() {
                     let off = self.scope_tasks[i];
                     self.asm.mov_reg_mem(AReg::X0, AReg::X29, -off);
@@ -1225,7 +1230,7 @@ impl<'a> Arm64Compiler<'a> {
                         _ => self.compile_stmt(b),
                     }
                 }
-                let host_join = *self.host_symbols.get("neolang_join_task").unwrap_or(&0);
+                let host_join = self.get_host_symbol("neolang_join_task").unwrap_or(0);
                 for i in prev_tasks..self.scope_tasks.len() {
                     let off = self.scope_tasks[i];
                     self.asm.mov_reg_mem(AReg::X0, AReg::X29, -off);
@@ -2239,7 +2244,7 @@ impl<'a> Arm64Compiler<'a> {
 
                 if let Some(&fid) = self.sema.fn_map.get(mname) {
                     self.asm.call_rel32(fid);
-                } else if let Some(&host_addr) = self.host_symbols.get(mname) {
+                } else if let Some(host_addr) = self.get_host_symbol(mname) {
                     self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
                     self.asm.call_reg(AReg::X11);
                 }
@@ -2294,7 +2299,7 @@ impl<'a> Arm64Compiler<'a> {
 
                     if let Some(&fid) = self.sema.fn_map.get(fname) {
                         self.asm.call_rel32(fid);
-                    } else if let Some(&host_addr) = self.host_symbols.get(fname) {
+                    } else if let Some(host_addr) = self.get_host_symbol(fname) {
                         self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
                         self.asm.call_reg(AReg::X11);
                     }
@@ -2362,7 +2367,7 @@ impl<'a> Arm64Compiler<'a> {
     }
 
     fn compile_spawn(&mut self, call_expr: ExprId) -> AReg {
-        let host_spawn = *self.host_symbols.get("neolang_spawn_task").unwrap_or(&0);
+        let host_spawn = self.get_host_symbol("neolang_spawn_task").unwrap_or(0);
         if let ExprKind::Call(callee, args) = self.arena.exprs[call_expr.0 as usize] {
             let arg_slice = self.arena.expr_slice(args);
             let mut arg_count = 0;
