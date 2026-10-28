@@ -555,7 +555,7 @@ impl<'a> Arm64Compiler<'a> {
         self.var_map.clear();
         self.loop_stack.clear();
         self.scope_tasks.clear();
-        self.reg_alloc = Arm64RegAlloc::new();
+        self.reg_alloc.reset();
         self.asm.prologue(4096);
 
         let param_slice = self.arena.param_slice(params);

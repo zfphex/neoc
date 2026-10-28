@@ -551,6 +551,12 @@ impl RegAlloc {
         }
     }
 
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.var_locations.clear();
+        self.next_stack_offset = 0;
+    }
+
     pub fn alloc_var(&mut self) -> VarLoc {
         let idx = self.var_locations.len();
         let loc = if idx < GP_REGISTER_POOL.len() {

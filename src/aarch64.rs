@@ -628,6 +628,12 @@ impl Arm64RegAlloc {
         }
     }
 
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.var_locations.clear();
+        self.next_stack_offset = 48;
+    }
+
     pub fn alloc_var(&mut self) -> ArmVarLoc {
         let idx = self.var_locations.len();
         let loc = if idx < ARM64_GP_REGISTER_POOL.len() {

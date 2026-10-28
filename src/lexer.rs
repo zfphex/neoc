@@ -8,6 +8,59 @@ const IS_IDENT_START: u8 = 2;
 const IS_IDENT_BODY: u8 = 4;
 const IS_DIGIT: u8 = 8;
 
+#[allow(dead_code)]
+const CLASS_OTHER: u8 = 0;
+const CLASS_IDENT: u8 = 1;
+const CLASS_DIGIT: u8 = 2;
+const CLASS_NEWLINE: u8 = 3;
+const CLASS_COMMENT: u8 = 4;
+const CLASS_STRING: u8 = 5;
+const CLASS_COLON: u8 = 6;
+const CLASS_LPAREN: u8 = 7;
+const CLASS_RPAREN: u8 = 8;
+const CLASS_COMMA: u8 = 9;
+const CLASS_LBRACE: u8 = 10;
+const CLASS_RBRACE: u8 = 11;
+const CLASS_LBRACKET: u8 = 12;
+const CLASS_RBRACKET: u8 = 13;
+
+const BYTE_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' {
+            table[i] = CLASS_IDENT;
+        } else if b >= b'0' && b <= b'9' {
+            table[i] = CLASS_DIGIT;
+        } else if b == b'\n' {
+            table[i] = CLASS_NEWLINE;
+        } else if b == b'#' {
+            table[i] = CLASS_COMMENT;
+        } else if b == b'"' {
+            table[i] = CLASS_STRING;
+        } else if b == b':' {
+            table[i] = CLASS_COLON;
+        } else if b == b'(' {
+            table[i] = CLASS_LPAREN;
+        } else if b == b')' {
+            table[i] = CLASS_RPAREN;
+        } else if b == b',' {
+            table[i] = CLASS_COMMA;
+        } else if b == b'{' {
+            table[i] = CLASS_LBRACE;
+        } else if b == b'}' {
+            table[i] = CLASS_RBRACE;
+        } else if b == b'[' {
+            table[i] = CLASS_LBRACKET;
+        } else if b == b']' {
+            table[i] = CLASS_RBRACKET;
+        }
+        i += 1;
+    }
+    table
+};
+
 const CHAR_KIND: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut i = 0;
@@ -121,38 +174,53 @@ impl<'a> Lexer<'a> {
 
             let start = self.pos;
             let b = self.bytes[self.pos];
-            let flags = CHAR_KIND[b as usize];
 
-            if b == b'#' {
-                self.skip_comment();
-                continue;
+            match BYTE_CLASS[b as usize] {
+                CLASS_IDENT => self.lex_ident_or_keyword(tokens),
+                CLASS_COLON => {
+                    self.push_tok(tokens, TokenKind::Colon, start, 1, self.line);
+                    self.pos += 1;
+                }
+                CLASS_LPAREN => {
+                    self.push_tok(tokens, TokenKind::LParen, start, 1, self.line);
+                    self.pos += 1;
+                }
+                CLASS_RPAREN => {
+                    self.push_tok(tokens, TokenKind::RParen, start, 1, self.line);
+                    self.pos += 1;
+                }
+                CLASS_COMMA => {
+                    self.push_tok(tokens, TokenKind::Comma, start, 1, self.line);
+                    self.pos += 1;
+                }
+                CLASS_NEWLINE => {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.at_line_start = true;
+                    tokens.record_newline(self.pos as u32 + self.base_offset);
+                    self.push_tok(tokens, TokenKind::Newline, start, 1, self.line - 1);
+                }
+                CLASS_DIGIT => self.lex_number(tokens),
+                CLASS_COMMENT => self.skip_comment(),
+                CLASS_STRING => self.lex_string(tokens),
+                CLASS_LBRACE => {
+                    self.push_tok(tokens, TokenKind::LBrace, start, 1, self.line);
+                    self.pos += 1;
+                }
+                CLASS_RBRACE => {
+                    self.push_tok(tokens, TokenKind::RBrace, start, 1, self.line);
+                    self.pos += 1;
+                }
+                CLASS_LBRACKET => {
+                    self.push_tok(tokens, TokenKind::LBracket, start, 1, self.line);
+                    self.pos += 1;
+                }
+                CLASS_RBRACKET => {
+                    self.push_tok(tokens, TokenKind::RBracket, start, 1, self.line);
+                    self.pos += 1;
+                }
+                _ => self.lex_operator_or_punct(tokens),
             }
-
-            if b == b'\n' {
-                self.pos += 1;
-                self.line += 1;
-                self.at_line_start = true;
-                tokens.record_newline(self.pos as u32 + self.base_offset);
-                self.push_tok(tokens, TokenKind::Newline, start, 1, self.line - 1);
-                continue;
-            }
-
-            if b == b'"' {
-                self.lex_string(tokens);
-                continue;
-            }
-
-            if flags & IS_IDENT_START != 0 {
-                self.lex_ident_or_keyword(tokens);
-                continue;
-            }
-
-            if flags & IS_DIGIT != 0 {
-                self.lex_number(tokens);
-                continue;
-            }
-
-            self.lex_operator_or_punct(tokens);
         }
 
         while self.indent_depth > 1 {
@@ -205,6 +273,16 @@ impl<'a> Lexer<'a> {
         let mut indent_spaces = 0;
         let mut p = self.pos;
 
+        while p + 4 <= self.bytes.len() {
+            let chunk = unsafe { std::ptr::read_unaligned(self.bytes.as_ptr().add(p) as *const u32) };
+            if chunk == 0x20202020 {
+                indent_spaces += 4;
+                p += 4;
+            } else {
+                break;
+            }
+        }
+
         while p < self.bytes.len() && self.bytes[p] == b' ' {
             indent_spaces += 1;
             p += 1;
@@ -250,6 +328,26 @@ impl<'a> Lexer<'a> {
     fn lex_string(&mut self, tokens: &mut Tokens) {
         let start = self.pos;
         self.pos += 1;
+
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let quote = vdupq_n_u8(b'"');
+            let backslash = vdupq_n_u8(b'\\');
+            let newline = vdupq_n_u8(b'\n');
+            while self.pos + 16 <= self.bytes.len() {
+                let chunk = vld1q_u8(self.bytes.as_ptr().add(self.pos));
+                let has_quote = vceqq_u8(chunk, quote);
+                let has_slash = vceqq_u8(chunk, backslash);
+                let has_nl = vceqq_u8(chunk, newline);
+                let combined = vorrq_u8(vorrq_u8(has_quote, has_slash), has_nl);
+                if vmaxvq_u8(combined) == 0 {
+                    self.pos += 16;
+                } else {
+                    break;
+                }
+            }
+        }
+
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {

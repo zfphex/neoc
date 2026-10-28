@@ -652,7 +652,7 @@ impl<'a> Compiler<'a> {
         self.var_map.clear();
         self.loop_stack.clear();
         self.scope_tasks.clear();
-        self.reg_alloc = RegAlloc::new();
+        self.reg_alloc.reset();
         self.asm.prologue(4096);
         self.asm.push_reg(Reg::Rbx);
         self.asm.push_reg(Reg::R12);
