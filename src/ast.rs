@@ -332,16 +332,40 @@ impl AstArena {
         alloc_list(&mut self.expr_list, items)
     }
 
+    pub fn alloc_expr_slice(&mut self, items: &[ExprId]) -> List<ExprId> {
+        let start = self.expr_list.len() as u32;
+        self.expr_list.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
     pub fn alloc_stmt_list(&mut self, items: impl IntoIterator<Item = StmtId>) -> List<StmtId> {
         alloc_list(&mut self.stmt_list, items)
+    }
+
+    pub fn alloc_stmt_slice(&mut self, items: &[StmtId]) -> List<StmtId> {
+        let start = self.stmt_list.len() as u32;
+        self.stmt_list.extend_from_slice(items);
+        List::new(start, items.len() as u32)
     }
 
     pub fn alloc_decl_list(&mut self, items: impl IntoIterator<Item = DeclId>) -> List<DeclId> {
         alloc_list(&mut self.decl_list, items)
     }
 
+    pub fn alloc_decl_slice(&mut self, items: &[DeclId]) -> List<DeclId> {
+        let start = self.decl_list.len() as u32;
+        self.decl_list.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
     pub fn alloc_type_list(&mut self, items: impl IntoIterator<Item = TypeId>) -> List<TypeId> {
         alloc_list(&mut self.type_list, items)
+    }
+
+    pub fn alloc_type_slice(&mut self, items: &[TypeId]) -> List<TypeId> {
+        let start = self.type_list.len() as u32;
+        self.type_list.extend_from_slice(items);
+        List::new(start, items.len() as u32)
     }
 
     pub fn alloc_pattern_list(
@@ -351,11 +375,23 @@ impl AstArena {
         alloc_list(&mut self.pattern_list, items)
     }
 
+    pub fn alloc_pattern_slice(&mut self, items: &[PatternId]) -> List<PatternId> {
+        let start = self.pattern_list.len() as u32;
+        self.pattern_list.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
     pub fn alloc_span_list(
         &mut self,
         items: impl IntoIterator<Item = (u32, u32)>,
     ) -> List<(u32, u32)> {
         alloc_list(&mut self.span_list, items)
+    }
+
+    pub fn alloc_span_slice(&mut self, items: &[(u32, u32)]) -> List<(u32, u32)> {
+        let start = self.span_list.len() as u32;
+        self.span_list.extend_from_slice(items);
+        List::new(start, items.len() as u32)
     }
 
     pub fn alloc_named_args(
@@ -365,12 +401,30 @@ impl AstArena {
         alloc_list(&mut self.named_args, items)
     }
 
+    pub fn alloc_named_arg_slice(&mut self, items: &[NamedArg]) -> List<NamedArg> {
+        let start = self.named_args.len() as u32;
+        self.named_args.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
     pub fn alloc_params(&mut self, items: impl IntoIterator<Item = Param>) -> List<Param> {
         alloc_list(&mut self.params, items)
     }
 
+    pub fn alloc_param_slice(&mut self, items: &[Param]) -> List<Param> {
+        let start = self.params.len() as u32;
+        self.params.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
     pub fn alloc_set_params(&mut self, items: impl IntoIterator<Item = SetParam>) -> List<SetParam> {
         alloc_list(&mut self.set_params, items)
+    }
+
+    pub fn alloc_set_param_slice(&mut self, items: &[SetParam]) -> List<SetParam> {
+        let start = self.set_params.len() as u32;
+        self.set_params.extend_from_slice(items);
+        List::new(start, items.len() as u32)
     }
 
     pub fn alloc_variants(
@@ -380,11 +434,23 @@ impl AstArena {
         alloc_list(&mut self.variants, items)
     }
 
+    pub fn alloc_variant_slice(&mut self, items: &[EnumVariant]) -> List<EnumVariant> {
+        let start = self.variants.len() as u32;
+        self.variants.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
     pub fn alloc_match_arms(
         &mut self,
         items: impl IntoIterator<Item = MatchArm>,
     ) -> List<MatchArm> {
         alloc_list(&mut self.match_arms, items)
+    }
+
+    pub fn alloc_match_arm_slice(&mut self, items: &[MatchArm]) -> List<MatchArm> {
+        let start = self.match_arms.len() as u32;
+        self.match_arms.extend_from_slice(items);
+        List::new(start, items.len() as u32)
     }
 
     pub fn alloc_proto_slots(
@@ -394,11 +460,23 @@ impl AstArena {
         alloc_list(&mut self.proto_slots, items)
     }
 
+    pub fn alloc_proto_slot_slice(&mut self, items: &[ProtoSlot]) -> List<ProtoSlot> {
+        let start = self.proto_slots.len() as u32;
+        self.proto_slots.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
     pub fn alloc_bind_mappings(
         &mut self,
         items: impl IntoIterator<Item = BindMapping>,
     ) -> List<BindMapping> {
         alloc_list(&mut self.bind_mappings, items)
+    }
+
+    pub fn alloc_bind_mapping_slice(&mut self, items: &[BindMapping]) -> List<BindMapping> {
+        let start = self.bind_mappings.len() as u32;
+        self.bind_mappings.extend_from_slice(items);
+        List::new(start, items.len() as u32)
     }
 
     pub fn expr_slice(&self, list: List<ExprId>) -> &[ExprId] {

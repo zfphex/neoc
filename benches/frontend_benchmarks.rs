@@ -1,8 +1,10 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use neolang::ast::{AstArena, ExprKind, StmtKind};
+use neolang::compiler::Compiler;
 use neolang::lexer::Lexer;
 use neolang::parallel::ParallelPipeline;
 use neolang::parser::Parser;
+use neolang::sema::Sema;
 use neolang::token::Tokens;
 use std::fs;
 use std::path::PathBuf;
@@ -31,6 +33,62 @@ fn bench_parser(c: &mut Criterion) {
             arena.clear();
             let mut parser = Parser::new(&tokens, &src);
             let _decls = parser.parse_program(&mut arena);
+        });
+    });
+}
+
+fn bench_sema(c: &mut Criterion) {
+    let src = fs::read_to_string("benchmark_codebase/module_000.neo").unwrap();
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(&src);
+    lexer.lex(&mut tokens);
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, &src);
+    let decls = parser.parse_program(&mut arena);
+
+    c.bench_function("sema_single_file", |b| {
+        b.iter(|| {
+            let mut sema = Sema::new();
+            sema.register_decls(&arena, &src, decls);
+        });
+    });
+}
+
+fn bench_codegen(c: &mut Criterion) {
+    let src = fs::read_to_string("benchmark_codebase/module_000.neo").unwrap();
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(&src);
+    lexer.lex(&mut tokens);
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, &src);
+    let decls = parser.parse_program(&mut arena);
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, &src, decls);
+
+    c.bench_function("codegen_single_file", |b| {
+        b.iter(|| {
+            let mut compiler = Compiler::new(&arena, &src, &sema);
+            let _module = compiler.compile_program(decls);
+        });
+    });
+}
+
+fn bench_end_to_end_single_file(c: &mut Criterion) {
+    let src = fs::read_to_string("benchmark_codebase/module_000.neo").unwrap();
+    c.bench_function("end_to_end_single_file", |b| {
+        let mut tokens = Tokens::new();
+        let mut arena = AstArena::new();
+        b.iter(|| {
+            tokens.clear();
+            arena.clear();
+            let mut lexer = Lexer::new(&src);
+            lexer.lex(&mut tokens);
+            let mut parser = Parser::new(&tokens, &src);
+            let decls = parser.parse_program(&mut arena);
+            let mut sema = Sema::new();
+            sema.register_decls(&arena, &src, decls);
+            let mut compiler = Compiler::new(&arena, &src, &sema);
+            let _module = compiler.compile_program(decls);
         });
     });
 }
@@ -64,5 +122,6 @@ fn bench_parallel_pipeline(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_lexer, bench_parser, bench_ast_arena, bench_parallel_pipeline);
+criterion_group!(benches, bench_lexer, bench_parser, bench_sema, bench_codegen, bench_end_to_end_single_file, bench_ast_arena, bench_parallel_pipeline);
 criterion_main!(benches);
+

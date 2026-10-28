@@ -197,6 +197,8 @@ pub struct Sema {
     pub bind_map: FxHashMap<String, u32>,
     pub functions: Vec<FnDef>,
     pub fn_map: FxHashMap<String, u32>,
+    pub field_map: FxHashMap<String, (usize, usize)>,
+    pub table_column_map: FxHashMap<String, u8>,
     pub vars: Vec<VarInfo>,
     pub errors: Vec<String>,
 }
@@ -221,6 +223,8 @@ impl Sema {
             bind_map: FxHashMap::default(),
             functions: Vec::with_capacity(64),
             fn_map: FxHashMap::default(),
+            field_map: FxHashMap::default(),
+            table_column_map: FxHashMap::default(),
             vars: Vec::with_capacity(64),
             errors: Vec::new(),
         };
@@ -334,6 +338,11 @@ impl Sema {
     }
 
     pub fn register_decls(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
+        self.register_signatures(arena, src, decls);
+        self.validate_all_functions(arena, src, decls);
+    }
+
+    pub fn register_signatures(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
         let decl_slice = arena.decl_slice(decls);
 
         for &decl_id in decl_slice {
@@ -353,6 +362,7 @@ impl Sema {
                             self.errors.push(format!("Struct {} field {} cannot be a slice", sname, fname));
                         }
                         let size = fty.size_bytes(self);
+                        self.field_map.entry(fname.clone()).or_insert((offset, size));
                         sfields.push(StructField {
                             name: fname,
                             ty: fty,
@@ -415,6 +425,7 @@ impl Sema {
                                     break;
                                 }
                                 let col_name = format!("{}.{}", fname, sf.name);
+                                self.table_column_map.entry(col_name.clone()).or_insert(bit_idx);
                                 columns.push(TableColumn {
                                     name: col_name.clone(),
                                     ty: sf.ty,
@@ -428,6 +439,7 @@ impl Sema {
                                 self.errors.push(format!("Table {} exceeds maximum of 64 columns", tname));
                                 break;
                             }
+                            self.table_column_map.entry(fname.clone()).or_insert(bit_idx);
                             columns.push(TableColumn {
                                 name: fname.clone(),
                                 ty: fty,
@@ -581,7 +593,10 @@ impl Sema {
                 _ => {}
             }
         }
+    }
 
+    pub fn validate_all_functions(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
+        let decl_slice = arena.decl_slice(decls);
         for &decl_id in decl_slice {
             if let DeclKind::Function { name, body, .. } = arena.decls[decl_id.0 as usize] {
                 let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
@@ -726,6 +741,20 @@ impl Sema {
         }
     }
 
+    pub fn find_field(&self, struct_name: Option<&str>, field_name: &str) -> (usize, usize) {
+        if let Some(sname) = struct_name {
+            if let Some(&sid) = self.struct_map.get(sname) {
+                if let Some(f) = self.structs[sid as usize].fields.iter().find(|f| f.name == field_name) {
+                    return (f.offset, f.ty.size_bytes(self));
+                }
+            }
+        }
+        if let Some(&(off, sz)) = self.field_map.get(field_name) {
+            return (off, sz);
+        }
+        (0, 8)
+    }
+
     pub fn extract_table_column(
         &self,
         arena: &AstArena,
@@ -746,13 +775,18 @@ impl Sema {
                     if !slice.is_empty() {
                         let first = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                         if first == table_param {
-                            let mut col_parts = Vec::new();
-                            for sp in &slice[1..] {
-                                col_parts.push(&src[sp.0 as usize..sp.0 as usize + sp.1 as usize]);
-                            }
-                            let col_name = col_parts.join(".");
-                            for t in &self.tables {
-                                if let Some(&bit) = t.column_map.get(&col_name) {
+                            if slice.len() == 2 {
+                                let col = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                                if let Some(&bit) = self.table_column_map.get(col) {
+                                    return Some(bit);
+                                }
+                            } else {
+                                let mut col_parts = Vec::new();
+                                for sp in &slice[1..] {
+                                    col_parts.push(&src[sp.0 as usize..sp.0 as usize + sp.1 as usize]);
+                                }
+                                let col_name = col_parts.join(".");
+                                if let Some(&bit) = self.table_column_map.get(&col_name) {
                                     return Some(bit);
                                 }
                             }
@@ -768,10 +802,14 @@ impl Sema {
                 ExprKind::Ident(s, l) => {
                     let ident = &src[s as usize..s as usize + l as usize];
                     if ident == table_param {
-                        path.reverse();
-                        let col_name = path.join(".");
-                        for t in &self.tables {
-                            if let Some(&bit) = t.column_map.get(&col_name) {
+                        if path.len() == 1 {
+                            if let Some(&bit) = self.table_column_map.get(path[0]) {
+                                return Some(bit);
+                            }
+                        } else {
+                            path.reverse();
+                            let col_name = path.join(".");
+                            if let Some(&bit) = self.table_column_map.get(&col_name) {
                                 return Some(bit);
                             }
                         }

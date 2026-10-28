@@ -188,46 +188,11 @@ impl<'a> Arm64Compiler<'a> {
         // Table columns array pointer from X0 (TableHeader.columns at offset 32)
         self.asm.mov_reg_mem(AReg::X1, AReg::X0, 32);
 
+        let mask = sys_def.access_mask.read_mask | sys_def.access_mask.write_mask;
         let mut used_cols: Vec<u8> = Vec::new();
-        let mut stmt_queue = self.arena.stmt_slice(body).to_vec();
-        let mut expr_queue = Vec::new();
-
-        while let Some(sid) = stmt_queue.pop() {
-            match self.arena.stmts[sid.0 as usize] {
-                StmtKind::Assign { target, value, .. } => {
-                    if let Some(c) = self.sema.extract_table_column(self.arena, self.src, &sys_def.table_param, target) {
-                        if !used_cols.contains(&c) {
-                            used_cols.push(c);
-                        }
-                    }
-                    expr_queue.push(value);
-                }
-                StmtKind::Loop { where_cond, body: lbody, .. } => {
-                    if let Some(wc) = where_cond {
-                        expr_queue.push(wc);
-                    }
-                    stmt_queue.extend_from_slice(self.arena.stmt_slice(lbody));
-                }
-                _ => {}
-            }
-        }
-
-        while let Some(eid) = expr_queue.pop() {
-            if let Some(c) = self.sema.extract_table_column(self.arena, self.src, &sys_def.table_param, eid) {
-                if !used_cols.contains(&c) {
-                    used_cols.push(c);
-                }
-            } else {
-                match self.arena.exprs[eid.0 as usize] {
-                    ExprKind::Binary(_, lhs, rhs) => {
-                        expr_queue.push(lhs);
-                        expr_queue.push(rhs);
-                    }
-                    ExprKind::Unary(_, sub) => {
-                        expr_queue.push(sub);
-                    }
-                    _ => {}
-                }
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                used_cols.push(bit as u8);
             }
         }
 
@@ -473,15 +438,7 @@ impl<'a> Arm64Compiler<'a> {
                     if slice.len() == 2 {
                         let bname = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                         let fname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                        let mut offset = 0;
-                        let mut size = 8;
-                        for s in &self.sema.structs {
-                            if let Some(f) = s.fields.iter().find(|field| field.name == fname) {
-                                offset = f.offset;
-                                size = f.ty.size_bytes(&self.sema);
-                                break;
-                            }
-                        }
+                        let (offset, size) = self.sema.find_field(None, fname);
                         let b_reg = if let Some(&loc) = self.var_map.get(bname) {
                             match loc {
                                 ArmVarLoc::Register(r) => r,
@@ -527,15 +484,7 @@ impl<'a> Arm64Compiler<'a> {
                     }
                 } else if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs[target.0 as usize] {
                     let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                    let mut offset = 0;
-                    let mut size = 8;
-                    for s in &self.sema.structs {
-                        if let Some(f) = s.fields.iter().find(|field| field.name == fname) {
-                            offset = f.offset;
-                            size = f.ty.size_bytes(&self.sema);
-                            break;
-                        }
-                    }
+                    let (offset, size) = self.sema.find_field(None, fname);
                     self.asm.push_reg(val_reg);
                     let b_reg = self.compile_expr(base);
                     self.asm.pop_reg(AReg::X10);
@@ -1065,15 +1014,7 @@ impl<'a> Arm64Compiler<'a> {
                                 AReg::X11
                             }
                         };
-                        let mut offset = 0;
-                        let mut size = 8;
-                        for s in &self.sema.structs {
-                            if let Some(f) = s.fields.iter().find(|field| field.name == vname) {
-                                offset = f.offset;
-                                size = f.ty.size_bytes(&self.sema);
-                                break;
-                            }
-                        }
+                        let (offset, size) = self.sema.find_field(None, vname);
                         if size <= 4 {
                             self.asm.mov_reg_mem32(AReg::X0, b_reg, offset as i32);
                         } else {
@@ -1303,12 +1244,19 @@ impl<'a> Arm64Compiler<'a> {
                     let mut bind_var = None;
 
                     match self.arena.patterns[pat.0 as usize] {
-                        PatternKind::Path(_, second) => {
+                        PatternKind::Path(first, second) => {
+                            let ename = &self.src[first.0 as usize..first.0 as usize + first.1 as usize];
                             let vname = &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
-                            for e in &self.sema.enums {
-                                if let Some(&d) = e.variant_map.get(vname) {
+                            if let Some(&eid) = self.sema.enum_map.get(ename) {
+                                if let Some(&d) = self.sema.enums[eid as usize].variant_map.get(vname) {
                                     expected_disc = d;
-                                    break;
+                                }
+                            } else {
+                                for e in &self.sema.enums {
+                                    if let Some(&d) = e.variant_map.get(vname) {
+                                        expected_disc = d;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1390,13 +1338,20 @@ impl<'a> Arm64Compiler<'a> {
 
                 for arm in arm_slice {
                     match self.arena.patterns[arm.pat.0 as usize] {
-                        PatternKind::Path(_, second) => {
+                        PatternKind::Path(first, second) => {
+                            let ename = &self.src[first.0 as usize..first.0 as usize + first.1 as usize];
                             let vname = &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
                             let mut disc = 0u32;
-                            for e in &self.sema.enums {
-                                if let Some(&d) = e.variant_map.get(vname) {
+                            if let Some(&eid) = self.sema.enum_map.get(ename) {
+                                if let Some(&d) = self.sema.enums[eid as usize].variant_map.get(vname) {
                                     disc = d;
-                                    break;
+                                }
+                            } else {
+                                for e in &self.sema.enums {
+                                    if let Some(&d) = e.variant_map.get(vname) {
+                                        disc = d;
+                                        break;
+                                    }
                                 }
                             }
                             self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
@@ -1508,15 +1463,7 @@ impl<'a> Arm64Compiler<'a> {
                     }
                 }
                 let b_reg = self.compile_expr(base);
-                let mut offset = 0;
-                let mut size = 8;
-                for s in &self.sema.structs {
-                    if let Some(f) = s.fields.iter().find(|field| field.name == fname) {
-                        offset = f.offset;
-                        size = f.ty.size_bytes(&self.sema);
-                        break;
-                    }
-                }
+                let (offset, size) = self.sema.find_field(None, fname);
                 if size <= 4 {
                     self.asm.mov_reg_mem32(AReg::X0, b_reg, offset as i32);
                 } else {
