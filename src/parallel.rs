@@ -83,6 +83,61 @@ impl ParallelPipeline {
 
         all_results
     }
+
+    pub fn parse_sources<P: AsRef<std::path::Path> + Clone + Send + Sync>(&self, sources: &[(&str, P)]) -> Vec<ParsedFile> {
+        if sources.is_empty() {
+            return Vec::new();
+        }
+
+        let num_threads = self.num_threads.min(sources.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let mut all_results = Vec::with_capacity(sources.len());
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_threads);
+            for _ in 0..num_threads {
+                let handle = s.spawn(|| {
+                    let mut results = Vec::new();
+                    let mut parser_scratch = crate::parser::ParserScratch::new();
+
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= sources.len() {
+                            break;
+                        }
+
+                        let (source_str, path) = &sources[i];
+                        let mut arena = AstArena::with_decl_capacity(64);
+                        let mut tokens = Tokens::with_capacity(source_str.len() / 3);
+
+                        let mut lexer = Lexer::new(source_str);
+                        lexer.lex(&mut tokens);
+
+                        let mut parser = Parser::new_with_scratch(&tokens, source_str, parser_scratch).with_lazy_bodies(true);
+                        let _decls = parser.parse_program(&mut arena);
+                        parser_scratch = parser.take_scratch();
+
+                        results.push(ParsedFile {
+                            path: path.as_ref().to_path_buf(),
+                            source: (*source_str).to_string(),
+                            tokens,
+                            arena,
+                        });
+                    }
+                    results
+                });
+                handles.push(handle);
+            }
+
+            for handle in handles {
+                if let Ok(res) = handle.join() {
+                    all_results.extend(res);
+                }
+            }
+        });
+
+        all_results
+    }
 }
 
 pub struct ParallelDispatcher {

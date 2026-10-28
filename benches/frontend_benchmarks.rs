@@ -146,6 +146,18 @@ fn bench_parallel_pipeline(c: &mut Criterion) {
             let _results = pipeline.parse_files(&paths);
         });
     });
+
+    let mut in_memory_sources: Vec<(String, PathBuf)> = Vec::with_capacity(500);
+    for p in &paths {
+        in_memory_sources.push((fs::read_to_string(p).unwrap(), p.clone()));
+    }
+    let source_refs: Vec<(&str, &PathBuf)> = in_memory_sources.iter().map(|(s, p)| (s.as_str(), p)).collect();
+
+    c.bench_function("pipeline_500_in_memory", |b| {
+        b.iter(|| {
+            let _results = pipeline.parse_sources(&source_refs);
+        });
+    });
 }
 
 criterion_group!(benches, bench_lexer, bench_parser, bench_sema, bench_codegen, bench_end_to_end_single_file, bench_ast_arena, bench_parallel_pipeline);

@@ -406,6 +406,29 @@ impl AstArena {
         }
     }
 
+    pub fn clone_for_body_worker(&self) -> Self {
+        Self {
+            exprs: Vec::with_capacity(128),
+            stmts: Vec::with_capacity(64),
+            decls: Vec::new(),
+            types: self.types.clone(),
+            patterns: Vec::with_capacity(32),
+            expr_list: Vec::with_capacity(128),
+            stmt_list: Vec::with_capacity(64),
+            decl_list: Vec::new(),
+            type_list: self.type_list.clone(),
+            pattern_list: Vec::with_capacity(32),
+            span_list: self.span_list.clone(),
+            named_args: Vec::with_capacity(16),
+            params: self.params.clone(),
+            set_params: self.set_params.clone(),
+            variants: self.variants.clone(),
+            match_arms: Vec::with_capacity(16),
+            proto_slots: self.proto_slots.clone(),
+            bind_mappings: self.bind_mappings.clone(),
+        }
+    }
+
     pub fn alloc_expr(&mut self, kind: ExprKind) -> ExprId {
         let id = ExprId(self.exprs.len() as u32);
         self.exprs.push(kind);

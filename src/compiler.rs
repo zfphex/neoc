@@ -366,83 +366,86 @@ impl<'a> Compiler<'a> {
             errors: Vec<String>,
         }
 
-        let chunk_size = (decl_kinds.len() + num_threads - 1) / num_threads;
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        const STEAL_CHUNK: usize = 32;
         let mut thread_outputs: Vec<ThreadOutput> = Vec::with_capacity(num_threads);
         let arena_ref = self.arena;
 
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(num_threads);
-            for t in 0..num_threads {
-                let start_idx = t * chunk_size;
-                let end_idx = (start_idx + chunk_size).min(decl_kinds_ref.len());
-                if start_idx >= end_idx {
-                    continue;
-                }
-
-                let handle = s.spawn(move || {
-                    let mut local_arena = arena_ref.clone();
+            for _ in 0..num_threads {
+                let handle = s.spawn(|| {
+                    let mut local_arena = arena_ref.clone_for_body_worker();
                     let mut local_validator = crate::sema::FunctionValidator::new();
                     let mut local_compiler = Compiler::new(&mut local_arena, src, sema).with_token_slice(tokens);
                     let mut func_offsets = Vec::new();
                     let mut sys_offsets = Vec::new();
                     let mut errors = Vec::new();
 
-                    for i in start_idx..end_idx {
-                        match decl_kinds_ref[i] {
-                            DeclKind::Function { name, params, body, .. } => {
-                                let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                                let func_id = *sema.fn_map.get(fname).unwrap_or(&0);
-                                if let Some(r) = reachable {
-                                    if !r.contains(&func_id) {
-                                        continue;
+                    loop {
+                        let start_idx = next_chunk.fetch_add(STEAL_CHUNK, std::sync::atomic::Ordering::Relaxed);
+                        if start_idx >= decl_kinds_ref.len() {
+                            break;
+                        }
+                        let end_idx = (start_idx + STEAL_CHUNK).min(decl_kinds_ref.len());
+
+                        for i in start_idx..end_idx {
+                            match decl_kinds_ref[i] {
+                                DeclKind::Function { name, params, body, .. } => {
+                                    let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                                    let func_id = *sema.fn_map.get(fname).unwrap_or(&0);
+                                    if let Some(r) = reachable {
+                                        if !r.contains(&func_id) {
+                                            continue;
+                                        }
                                     }
+
+                                    let cp = local_compiler.checkpoint();
+                                    let body_stmts = match body {
+                                        crate::ast::FunctionBody::Parsed(stmts) => stmts,
+                                        crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
+                                            local_compiler.parse_lazy_tokens(start_token, token_count)
+                                        }
+                                    };
+
+                                    local_validator.validate_function(sema, local_compiler.arena, src, func_id, body_stmts);
+                                    if !local_validator.errors.is_empty() {
+                                        errors.extend(local_validator.errors.drain(..));
+                                    } else {
+                                        let func_off = local_compiler.asm.code.len();
+                                        func_offsets.push((func_id, func_off));
+                                        local_compiler.compile_function(func_id, params, body_stmts);
+                                        if !local_compiler.errors.is_empty() {
+                                            errors.extend(local_compiler.errors.drain(..));
+                                        }
+                                    }
+
+                                    local_compiler.restore(&cp);
                                 }
+                                DeclKind::Sys { name, params, body } => {
+                                    let sname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                                    let sys_id = *sema.sys_map.get(sname).unwrap_or(&0);
+                                    let mask = sema.get_or_compute_sys_mask(sys_id, local_compiler.arena, src, Some(tokens));
 
-                                let cp = local_compiler.checkpoint();
-                                let body_stmts = match body {
-                                    crate::ast::FunctionBody::Parsed(stmts) => stmts,
-                                    crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
-                                        local_compiler.parse_lazy_tokens(start_token, token_count)
-                                    }
-                                };
+                                    let cp = local_compiler.checkpoint();
+                                    let body_stmts = match body {
+                                        crate::ast::FunctionBody::Parsed(stmts) => stmts,
+                                        crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
+                                            local_compiler.parse_lazy_tokens(start_token, token_count)
+                                        }
+                                    };
 
-                                local_validator.validate_function(sema, local_compiler.arena, src, func_id, body_stmts);
-                                if !local_validator.errors.is_empty() {
-                                    errors.extend(local_validator.errors.drain(..));
-                                } else {
-                                    let func_off = local_compiler.asm.code.len();
-                                    func_offsets.push((func_id, func_off));
-                                    local_compiler.compile_function(func_id, params, body_stmts);
+                                    let sys_off = local_compiler.asm.code.len();
+                                    sys_offsets.push((sys_id, sys_off));
+                                    local_compiler.compile_sys(sys_id, params, body_stmts, Some(mask));
                                     if !local_compiler.errors.is_empty() {
                                         errors.extend(local_compiler.errors.drain(..));
                                     }
+
+                                    local_compiler.restore(&cp);
                                 }
-
-                                local_compiler.restore(&cp);
+                                _ => {}
                             }
-                            DeclKind::Sys { name, params, body } => {
-                                let sname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                                let sys_id = *sema.sys_map.get(sname).unwrap_or(&0);
-                                let mask = sema.get_or_compute_sys_mask(sys_id, local_compiler.arena, src, Some(tokens));
-
-                                let cp = local_compiler.checkpoint();
-                                let body_stmts = match body {
-                                    crate::ast::FunctionBody::Parsed(stmts) => stmts,
-                                    crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
-                                        local_compiler.parse_lazy_tokens(start_token, token_count)
-                                    }
-                                };
-
-                                let sys_off = local_compiler.asm.code.len();
-                                sys_offsets.push((sys_id, sys_off));
-                                local_compiler.compile_sys(sys_id, params, body_stmts, Some(mask));
-                                if !local_compiler.errors.is_empty() {
-                                    errors.extend(local_compiler.errors.drain(..));
-                                }
-
-                                local_compiler.restore(&cp);
-                            }
-                            _ => {}
                         }
                     }
 

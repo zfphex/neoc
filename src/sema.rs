@@ -357,29 +357,32 @@ impl Sema {
         for &decl_id in decl_slice {
             match arena.decls[decl_id.0 as usize] {
                 DeclKind::Struct { name, fields } => {
-                    let sname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let sname_str = &src[name.0 as usize..name.0 as usize + name.1 as usize];
                     let field_slice = arena.param_slice(fields);
                     let mut sfields = Vec::with_capacity(field_slice.len());
                     let mut offset = 0;
                     for p in field_slice {
-                        let fname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                        let fname_str = &src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
                         if p.is_ref || p.is_mut {
-                            self.errors.push(format!("Struct {} field {} cannot be a borrow", sname, fname));
+                            self.errors.push(format!("Struct {} field {} cannot be a borrow", sname_str, fname_str));
                         }
                         let fty = self.resolve_ast_type(arena, src, p.ty);
                         if matches!(fty, SemType::Slice(_)) {
-                            self.errors.push(format!("Struct {} field {} cannot be a slice", sname, fname));
+                            self.errors.push(format!("Struct {} field {} cannot be a slice", sname_str, fname_str));
                         }
                         let size = fty.size_bytes(self);
-                        self.field_map.entry(fname.clone()).or_insert((offset, size));
+                        if !self.field_map.contains_key(fname_str) {
+                            self.field_map.insert(fname_str.to_string(), (offset, size));
+                        }
                         sfields.push(StructField {
-                            name: fname,
+                            name: fname_str.to_string(),
                             ty: fty,
                             offset,
                         });
                         offset += size;
                     }
                     let sid = self.structs.len() as u32;
+                    let sname = sname_str.to_string();
                     self.structs.push(StructDef {
                         name: sname.clone(),
                         fields: sfields,
@@ -434,7 +437,9 @@ impl Sema {
                                     break;
                                 }
                                 let col_name = format!("{}.{}", fname, sf.name);
-                                self.table_column_map.entry(col_name.clone()).or_insert(bit_idx);
+                                if !self.table_column_map.contains_key(&col_name) {
+                                    self.table_column_map.insert(col_name.clone(), bit_idx);
+                                }
                                 columns.push(TableColumn {
                                     name: col_name.clone(),
                                     ty: sf.ty,
@@ -448,7 +453,9 @@ impl Sema {
                                 self.errors.push(format!("Table {} exceeds maximum of 64 columns", tname));
                                 break;
                             }
-                            self.table_column_map.entry(fname.clone()).or_insert(bit_idx);
+                            if !self.table_column_map.contains_key(&fname) {
+                                self.table_column_map.insert(fname.clone(), bit_idx);
+                            }
                             columns.push(TableColumn {
                                 name: fname.clone(),
                                 ty: fty,

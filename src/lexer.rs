@@ -1,5 +1,8 @@
 use crate::token::{TokenKind, Tokens};
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+
 const IS_SPACE: u8 = 1;
 const IS_IDENT_START: u8 = 2;
 const IS_IDENT_BODY: u8 = 4;
@@ -33,6 +36,46 @@ pub struct Lexer<'a> {
     at_line_start: bool,
     base_offset: u32,
 }
+
+const FN_U16: u16 = u16::from_le_bytes(*b"fn");
+const IF_U16: u16 = u16::from_le_bytes(*b"if");
+const IN_U16: u16 = u16::from_le_bytes(*b"in");
+const AS_U16: u16 = u16::from_le_bytes(*b"as");
+
+const USE_U32: u32 = (b'u' as u32) | ((b's' as u32) << 8) | ((b'e' as u32) << 16);
+const MUT_U32: u32 = (b'm' as u32) | ((b'u' as u32) << 8) | ((b't' as u32) << 16);
+const REF_U32: u32 = (b'r' as u32) | ((b'e' as u32) << 8) | ((b'f' as u32) << 16);
+const OWN_U32: u32 = (b'o' as u32) | ((b'w' as u32) << 8) | ((b'n' as u32) << 16);
+const SYS_U32: u32 = (b's' as u32) | ((b'y' as u32) << 8) | ((b's' as u32) << 16);
+const GPU_U32: u32 = (b'g' as u32) | ((b'p' as u32) << 8) | ((b'u' as u32) << 16);
+const SET_U32: u32 = (b's' as u32) | ((b'e' as u32) << 8) | ((b't' as u32) << 16);
+
+const ELSE_U32: u32 = u32::from_le_bytes(*b"else");
+const LOOP_U32: u32 = u32::from_le_bytes(*b"loop");
+const TRUE_U32: u32 = u32::from_le_bytes(*b"true");
+const ENUM_U32: u32 = u32::from_le_bytes(*b"enum");
+const VIEW_U32: u32 = u32::from_le_bytes(*b"view");
+const BIND_U32: u32 = u32::from_le_bytes(*b"bind");
+const WITH_U32: u32 = u32::from_le_bytes(*b"with");
+const FROM_U32: u32 = u32::from_le_bytes(*b"from");
+
+const BREAK_PAIR: (u32, u8) = (u32::from_le_bytes(*b"brea"), b'k');
+const MATCH_PAIR: (u32, u8) = (u32::from_le_bytes(*b"matc"), b'h');
+const FALSE_PAIR: (u32, u8) = (u32::from_le_bytes(*b"fals"), b'e');
+const TABLE_PAIR: (u32, u8) = (u32::from_le_bytes(*b"tabl"), b'e');
+const PROTO_PAIR: (u32, u8) = (u32::from_le_bytes(*b"prot"), b'o');
+const WHERE_PAIR: (u32, u8) = (u32::from_le_bytes(*b"wher"), b'e');
+const SCOPE_PAIR: (u32, u8) = (u32::from_le_bytes(*b"scop"), b'e');
+const SPAWN_PAIR: (u32, u8) = (u32::from_le_bytes(*b"spaw"), b'n');
+const READS_PAIR: (u32, u8) = (u32::from_le_bytes(*b"read"), b's');
+
+const BORROW_PAIR: (u32, u16) = (u32::from_le_bytes(*b"borr"), u16::from_le_bytes(*b"ow"));
+const STRUCT_PAIR: (u32, u16) = (u32::from_le_bytes(*b"stru"), u16::from_le_bytes(*b"ct"));
+const RETURN_PAIR: (u32, u16) = (u32::from_le_bytes(*b"retu"), u16::from_le_bytes(*b"rn"));
+const WRITES_PAIR: (u32, u16) = (u32::from_le_bytes(*b"writ"), u16::from_le_bytes(*b"es"));
+
+const CONTINUE_U64: u64 = u64::from_le_bytes(*b"continue");
+const PARALLEL_U64: u64 = u64::from_le_bytes(*b"parallel");
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
@@ -121,6 +164,17 @@ impl<'a> Lexer<'a> {
 
     #[inline(always)]
     fn skip_whitespace(&mut self) {
+        if self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b' ' {
+                self.pos += 1;
+                if self.pos < self.bytes.len() && self.bytes[self.pos] != b' ' {
+                    return;
+                }
+            } else if (CHAR_KIND[b as usize] & IS_SPACE) == 0 {
+                return;
+            }
+        }
         while self.pos < self.bytes.len() && (CHAR_KIND[self.bytes[self.pos] as usize] & IS_SPACE) != 0 {
             self.pos += 1;
         }
@@ -128,6 +182,19 @@ impl<'a> Lexer<'a> {
 
     #[inline(always)]
     fn skip_comment(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let nl = vdupq_n_u8(b'\n');
+            while self.pos + 16 <= self.bytes.len() {
+                let chunk = vld1q_u8(self.bytes.as_ptr().add(self.pos));
+                let eq_nl = vceqq_u8(chunk, nl);
+                if vmaxvq_u8(eq_nl) == 0 {
+                    self.pos += 16;
+                } else {
+                    break;
+                }
+            }
+        }
         while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
             self.pos += 1;
         }
@@ -137,6 +204,11 @@ impl<'a> Lexer<'a> {
         self.at_line_start = false;
         let mut indent_spaces = 0;
         let mut p = self.pos;
+
+        while p < self.bytes.len() && self.bytes[p] == b' ' {
+            indent_spaces += 1;
+            p += 1;
+        }
 
         while p < self.bytes.len() {
             let b = self.bytes[p];
@@ -236,58 +308,78 @@ impl<'a> Lexer<'a> {
         let word = &self.bytes[start..self.pos];
 
         let kind = match len {
-            2 => match word {
-                b"fn" => TokenKind::Fn,
-                b"if" => TokenKind::If,
-                b"in" => TokenKind::In,
-                b"as" => TokenKind::As,
-                _ => TokenKind::Ident,
-            },
-            3 => match word {
-                b"use" => TokenKind::Use,
-                b"mut" => TokenKind::Mut,
-                b"ref" => TokenKind::Ref,
-                b"own" => TokenKind::Own,
-                b"sys" => TokenKind::Sys,
-                b"gpu" => TokenKind::Gpu,
-                b"set" => TokenKind::Set,
-                _ => TokenKind::Ident,
-            },
-            4 => match word {
-                b"else" => TokenKind::Else,
-                b"loop" => TokenKind::Loop,
-                b"true" => TokenKind::True,
-                b"enum" => TokenKind::Enum,
-                b"view" => TokenKind::View,
-                b"bind" => TokenKind::Bind,
-                b"with" => TokenKind::With,
-                b"from" => TokenKind::From,
-                _ => TokenKind::Ident,
-            },
-            5 => match word {
-                b"break" => TokenKind::Break,
-                b"match" => TokenKind::Match,
-                b"false" => TokenKind::False,
-                b"table" => TokenKind::Table,
-                b"proto" => TokenKind::Proto,
-                b"where" => TokenKind::Where,
-                b"scope" => TokenKind::Scope,
-                b"spawn" => TokenKind::Spawn,
-                b"reads" => TokenKind::Reads,
-                _ => TokenKind::Ident,
-            },
-            6 => match word {
-                b"borrow" => TokenKind::Borrow,
-                b"struct" => TokenKind::Struct,
-                b"return" => TokenKind::Return,
-                b"writes" => TokenKind::Writes,
-                _ => TokenKind::Ident,
-            },
-            8 => match word {
-                b"continue" => TokenKind::Continue,
-                b"parallel" => TokenKind::Parallel,
-                _ => TokenKind::Ident,
-            },
+            2 => {
+                let w = u16::from_le_bytes([word[0], word[1]]);
+                match w {
+                    FN_U16 => TokenKind::Fn,
+                    IF_U16 => TokenKind::If,
+                    IN_U16 => TokenKind::In,
+                    AS_U16 => TokenKind::As,
+                    _ => TokenKind::Ident,
+                }
+            }
+            3 => {
+                let w = (word[0] as u32) | ((word[1] as u32) << 8) | ((word[2] as u32) << 16);
+                match w {
+                    USE_U32 => TokenKind::Use,
+                    MUT_U32 => TokenKind::Mut,
+                    REF_U32 => TokenKind::Ref,
+                    OWN_U32 => TokenKind::Own,
+                    SYS_U32 => TokenKind::Sys,
+                    GPU_U32 => TokenKind::Gpu,
+                    SET_U32 => TokenKind::Set,
+                    _ => TokenKind::Ident,
+                }
+            }
+            4 => {
+                let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                match w {
+                    ELSE_U32 => TokenKind::Else,
+                    LOOP_U32 => TokenKind::Loop,
+                    TRUE_U32 => TokenKind::True,
+                    ENUM_U32 => TokenKind::Enum,
+                    VIEW_U32 => TokenKind::View,
+                    BIND_U32 => TokenKind::Bind,
+                    WITH_U32 => TokenKind::With,
+                    FROM_U32 => TokenKind::From,
+                    _ => TokenKind::Ident,
+                }
+            }
+            5 => {
+                let w4 = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                let b4 = word[4];
+                match (w4, b4) {
+                    BREAK_PAIR => TokenKind::Break,
+                    MATCH_PAIR => TokenKind::Match,
+                    FALSE_PAIR => TokenKind::False,
+                    TABLE_PAIR => TokenKind::Table,
+                    PROTO_PAIR => TokenKind::Proto,
+                    WHERE_PAIR => TokenKind::Where,
+                    SCOPE_PAIR => TokenKind::Scope,
+                    SPAWN_PAIR => TokenKind::Spawn,
+                    READS_PAIR => TokenKind::Reads,
+                    _ => TokenKind::Ident,
+                }
+            }
+            6 => {
+                let w4 = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                let w2 = u16::from_le_bytes([word[4], word[5]]);
+                match (w4, w2) {
+                    BORROW_PAIR => TokenKind::Borrow,
+                    STRUCT_PAIR => TokenKind::Struct,
+                    RETURN_PAIR => TokenKind::Return,
+                    WRITES_PAIR => TokenKind::Writes,
+                    _ => TokenKind::Ident,
+                }
+            }
+            8 => {
+                let w = u64::from_le_bytes([word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7]]);
+                match w {
+                    CONTINUE_U64 => TokenKind::Continue,
+                    PARALLEL_U64 => TokenKind::Parallel,
+                    _ => TokenKind::Ident,
+                }
+            }
             _ => TokenKind::Ident,
         };
 
@@ -297,42 +389,89 @@ impl<'a> Lexer<'a> {
     fn lex_operator_or_punct(&mut self, tokens: &mut Tokens) {
         let start = self.pos;
         let b = self.bytes[self.pos];
-        let next = if self.pos + 1 < self.bytes.len() {
-            Some(self.bytes[self.pos + 1])
-        } else {
-            None
-        };
+        let has_next = self.pos + 1 < self.bytes.len();
 
-        let (kind, len) = match (b, next) {
-            (b'-', Some(b'>')) => (TokenKind::Arrow, 2),
-            (b'=', Some(b'=')) => (TokenKind::EqEq, 2),
-            (b'!', Some(b'=')) => (TokenKind::NotEq, 2),
-            (b'!', _) => (TokenKind::Bang, 1),
-            (b'<', Some(b'=')) => (TokenKind::LtEq, 2),
-            (b'>', Some(b'=')) => (TokenKind::GtEq, 2),
-            (b'+', Some(b'=')) => (TokenKind::PlusEq, 2),
-            (b'-', Some(b'=')) => (TokenKind::MinusEq, 2),
-            (b'*', Some(b'=')) => (TokenKind::StarEq, 2),
-            (b'/', Some(b'=')) => (TokenKind::SlashEq, 2),
-            (b'.', Some(b'.')) => (TokenKind::DotDot, 2),
-            (b'(', _) => (TokenKind::LParen, 1),
-            (b')', _) => (TokenKind::RParen, 1),
-            (b'{', _) => (TokenKind::LBrace, 1),
-            (b'}', _) => (TokenKind::RBrace, 1),
-            (b'[', _) => (TokenKind::LBracket, 1),
-            (b']', _) => (TokenKind::RBracket, 1),
-            (b':', _) => (TokenKind::Colon, 1),
-            (b',', _) => (TokenKind::Comma, 1),
-            (b'.', _) => (TokenKind::Dot, 1),
-            (b'=', _) => (TokenKind::Eq, 1),
-            (b'<', _) => (TokenKind::Lt, 1),
-            (b'>', _) => (TokenKind::Gt, 1),
-            (b'?', _) => (TokenKind::Question, 1),
-            (b'+', _) => (TokenKind::Plus, 1),
-            (b'-', _) => (TokenKind::Minus, 1),
-            (b'*', _) => (TokenKind::Star, 1),
-            (b'/', _) => (TokenKind::Slash, 1),
-            (b'%', _) => (TokenKind::Percent, 1),
+        let (kind, len) = match b {
+            b'(' => (TokenKind::LParen, 1),
+            b')' => (TokenKind::RParen, 1),
+            b'{' => (TokenKind::LBrace, 1),
+            b'}' => (TokenKind::RBrace, 1),
+            b'[' => (TokenKind::LBracket, 1),
+            b']' => (TokenKind::RBracket, 1),
+            b':' => (TokenKind::Colon, 1),
+            b',' => (TokenKind::Comma, 1),
+            b'?' => (TokenKind::Question, 1),
+            b'%' => (TokenKind::Percent, 1),
+            b'-' => {
+                if has_next {
+                    let next = self.bytes[self.pos + 1];
+                    if next == b'>' {
+                        (TokenKind::Arrow, 2)
+                    } else if next == b'=' {
+                        (TokenKind::MinusEq, 2)
+                    } else {
+                        (TokenKind::Minus, 1)
+                    }
+                } else {
+                    (TokenKind::Minus, 1)
+                }
+            }
+            b'=' => {
+                if has_next && self.bytes[self.pos + 1] == b'=' {
+                    (TokenKind::EqEq, 2)
+                } else {
+                    (TokenKind::Eq, 1)
+                }
+            }
+            b'!' => {
+                if has_next && self.bytes[self.pos + 1] == b'=' {
+                    (TokenKind::NotEq, 2)
+                } else {
+                    (TokenKind::Bang, 1)
+                }
+            }
+            b'<' => {
+                if has_next && self.bytes[self.pos + 1] == b'=' {
+                    (TokenKind::LtEq, 2)
+                } else {
+                    (TokenKind::Lt, 1)
+                }
+            }
+            b'>' => {
+                if has_next && self.bytes[self.pos + 1] == b'=' {
+                    (TokenKind::GtEq, 2)
+                } else {
+                    (TokenKind::Gt, 1)
+                }
+            }
+            b'+' => {
+                if has_next && self.bytes[self.pos + 1] == b'=' {
+                    (TokenKind::PlusEq, 2)
+                } else {
+                    (TokenKind::Plus, 1)
+                }
+            }
+            b'*' => {
+                if has_next && self.bytes[self.pos + 1] == b'=' {
+                    (TokenKind::StarEq, 2)
+                } else {
+                    (TokenKind::Star, 1)
+                }
+            }
+            b'/' => {
+                if has_next && self.bytes[self.pos + 1] == b'=' {
+                    (TokenKind::SlashEq, 2)
+                } else {
+                    (TokenKind::Slash, 1)
+                }
+            }
+            b'.' => {
+                if has_next && self.bytes[self.pos + 1] == b'.' {
+                    (TokenKind::DotDot, 2)
+                } else {
+                    (TokenKind::Dot, 1)
+                }
+            }
             _ => (TokenKind::Error, 1),
         };
 
