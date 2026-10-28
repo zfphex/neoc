@@ -15,6 +15,43 @@ fn parse_int_bytes(bytes: &[u8]) -> i128 {
     if neg { -val } else { val }
 }
 
+#[derive(Default)]
+pub struct ParserScratch {
+    pub scratch_decls: Vec<DeclId>,
+    pub scratch_stmts: Vec<StmtId>,
+    pub scratch_exprs: Vec<ExprId>,
+    pub scratch_params: Vec<Param>,
+    pub scratch_set_params: Vec<SetParam>,
+    pub scratch_named_args: Vec<NamedArg>,
+    pub scratch_types: Vec<TypeId>,
+    pub scratch_patterns: Vec<PatternId>,
+    pub scratch_spans: Vec<(u32, u32)>,
+    pub scratch_variants: Vec<EnumVariant>,
+    pub scratch_match_arms: Vec<MatchArm>,
+    pub scratch_proto_slots: Vec<ProtoSlot>,
+    pub scratch_bind_mappings: Vec<BindMapping>,
+}
+
+impl ParserScratch {
+    pub fn new() -> Self {
+        Self {
+            scratch_decls: Vec::with_capacity(64),
+            scratch_stmts: Vec::with_capacity(128),
+            scratch_exprs: Vec::with_capacity(64),
+            scratch_params: Vec::with_capacity(32),
+            scratch_set_params: Vec::with_capacity(16),
+            scratch_named_args: Vec::with_capacity(16),
+            scratch_types: Vec::with_capacity(16),
+            scratch_patterns: Vec::with_capacity(16),
+            scratch_spans: Vec::with_capacity(16),
+            scratch_variants: Vec::with_capacity(32),
+            scratch_match_arms: Vec::with_capacity(16),
+            scratch_proto_slots: Vec::with_capacity(16),
+            scratch_bind_mappings: Vec::with_capacity(16),
+        }
+    }
+}
+
 pub struct Parser<'a> {
     tokens: &'a Tokens,
     src: &'a str,
@@ -36,23 +73,45 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a Tokens, src: &'a str) -> Self {
+        Self::new_with_scratch(tokens, src, ParserScratch::new())
+    }
+
+    pub fn new_with_scratch(tokens: &'a Tokens, src: &'a str, scratch: ParserScratch) -> Self {
         Self {
             tokens,
             src,
             pos: 0,
-            scratch_decls: Vec::with_capacity(64),
-            scratch_stmts: Vec::with_capacity(128),
-            scratch_exprs: Vec::with_capacity(64),
-            scratch_params: Vec::with_capacity(32),
-            scratch_set_params: Vec::with_capacity(16),
-            scratch_named_args: Vec::with_capacity(16),
-            scratch_types: Vec::with_capacity(16),
-            scratch_patterns: Vec::with_capacity(16),
-            scratch_spans: Vec::with_capacity(16),
-            scratch_variants: Vec::with_capacity(32),
-            scratch_match_arms: Vec::with_capacity(16),
-            scratch_proto_slots: Vec::with_capacity(16),
-            scratch_bind_mappings: Vec::with_capacity(16),
+            scratch_decls: scratch.scratch_decls,
+            scratch_stmts: scratch.scratch_stmts,
+            scratch_exprs: scratch.scratch_exprs,
+            scratch_params: scratch.scratch_params,
+            scratch_set_params: scratch.scratch_set_params,
+            scratch_named_args: scratch.scratch_named_args,
+            scratch_types: scratch.scratch_types,
+            scratch_patterns: scratch.scratch_patterns,
+            scratch_spans: scratch.scratch_spans,
+            scratch_variants: scratch.scratch_variants,
+            scratch_match_arms: scratch.scratch_match_arms,
+            scratch_proto_slots: scratch.scratch_proto_slots,
+            scratch_bind_mappings: scratch.scratch_bind_mappings,
+        }
+    }
+
+    pub fn take_scratch(mut self) -> ParserScratch {
+        ParserScratch {
+            scratch_decls: std::mem::take(&mut self.scratch_decls),
+            scratch_stmts: std::mem::take(&mut self.scratch_stmts),
+            scratch_exprs: std::mem::take(&mut self.scratch_exprs),
+            scratch_params: std::mem::take(&mut self.scratch_params),
+            scratch_set_params: std::mem::take(&mut self.scratch_set_params),
+            scratch_named_args: std::mem::take(&mut self.scratch_named_args),
+            scratch_types: std::mem::take(&mut self.scratch_types),
+            scratch_patterns: std::mem::take(&mut self.scratch_patterns),
+            scratch_spans: std::mem::take(&mut self.scratch_spans),
+            scratch_variants: std::mem::take(&mut self.scratch_variants),
+            scratch_match_arms: std::mem::take(&mut self.scratch_match_arms),
+            scratch_proto_slots: std::mem::take(&mut self.scratch_proto_slots),
+            scratch_bind_mappings: std::mem::take(&mut self.scratch_bind_mappings),
         }
     }
 

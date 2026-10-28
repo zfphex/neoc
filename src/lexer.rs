@@ -28,7 +28,8 @@ pub struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
     line: u32,
-    indent_stack: Vec<usize>,
+    indent_stack: [usize; 32],
+    indent_depth: usize,
     at_line_start: bool,
     base_offset: u32,
 }
@@ -39,11 +40,13 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn new_with_offset(src: &'a str, base_offset: u32) -> Self {
+        let indent_stack = [0usize; 32];
         Self {
             bytes: src.as_bytes(),
             pos: 0,
             line: 1,
-            indent_stack: vec![0],
+            indent_stack,
+            indent_depth: 1,
             at_line_start: true,
             base_offset,
         }
@@ -108,8 +111,8 @@ impl<'a> Lexer<'a> {
             self.lex_operator_or_punct(tokens);
         }
 
-        while self.indent_stack.len() > 1 {
-            self.indent_stack.pop();
+        while self.indent_depth > 1 {
+            self.indent_depth -= 1;
             self.push_tok(tokens, TokenKind::Dedent, self.pos, 0, self.line);
         }
         self.push_tok(tokens, TokenKind::Eof, self.pos, 0, self.line);
@@ -156,13 +159,16 @@ impl<'a> Lexer<'a> {
         }
 
         self.pos = p;
-        let current_indent = *self.indent_stack.last().unwrap();
+        let current_indent = self.indent_stack[self.indent_depth - 1];
         if indent_spaces > current_indent {
-            self.indent_stack.push(indent_spaces);
+            if self.indent_depth < self.indent_stack.len() {
+                self.indent_stack[self.indent_depth] = indent_spaces;
+                self.indent_depth += 1;
+            }
             self.push_tok(tokens, TokenKind::Indent, self.pos, 0, self.line);
         } else if indent_spaces < current_indent {
-            while self.indent_stack.len() > 1 && *self.indent_stack.last().unwrap() > indent_spaces {
-                self.indent_stack.pop();
+            while self.indent_depth > 1 && self.indent_stack[self.indent_depth - 1] > indent_spaces {
+                self.indent_depth -= 1;
                 self.push_tok(tokens, TokenKind::Dedent, self.pos, 0, self.line);
             }
         }

@@ -3,7 +3,7 @@ use std::time::Instant;
 use neolang::ast::AstArena;
 use neolang::compiler::Compiler;
 use neolang::lexer::Lexer;
-use neolang::parser::Parser;
+use neolang::parser::{Parser, ParserScratch};
 use neolang::sema::Sema;
 use neolang::token::Tokens;
 
@@ -36,18 +36,20 @@ fn test_measure_scaling_and_bottlenecks() {
         let mut arena = AstArena::new();
         let mut all_decls = Vec::new();
         let mut combined_src = String::new();
+        let mut tokens = Tokens::with_capacity(4096);
+        let mut parser_scratch = ParserScratch::new();
         for src in sources.iter() {
             let base_offset = combined_src.len() as u32;
             combined_src.push_str(src);
             combined_src.push('\n');
 
             let mut lexer = Lexer::new_with_offset(src, base_offset);
-            let mut tokens = Tokens::with_capacity(4096);
             lexer.lex(&mut tokens);
 
-            let mut parser = Parser::new(&tokens, &combined_src);
+            let mut parser = Parser::new_with_scratch(&tokens, &combined_src, parser_scratch);
             let decls = parser.parse_program(&mut arena);
             all_decls.extend_from_slice(arena.decl_slice(decls));
+            parser_scratch = parser.take_scratch();
         }
         let t_parse = t_parse_start.elapsed();
         let decl_list = arena.alloc_decl_list(all_decls);
@@ -94,18 +96,20 @@ fn test_field_access_quadratic_lookup() {
     let mut arena = AstArena::new();
     let mut all_decls = Vec::new();
     let mut combined_src = String::new();
+    let mut tokens = Tokens::with_capacity(4096);
+    let mut parser_scratch = ParserScratch::new();
     for src in sources.iter() {
         let base_offset = combined_src.len() as u32;
         combined_src.push_str(src);
         combined_src.push('\n');
 
         let mut lexer = Lexer::new_with_offset(src, base_offset);
-        let mut tokens = Tokens::with_capacity(4096);
         lexer.lex(&mut tokens);
 
-        let mut parser = Parser::new(&tokens, &combined_src);
+        let mut parser = Parser::new_with_scratch(&tokens, &combined_src, parser_scratch);
         let decls = parser.parse_program(&mut arena);
         all_decls.extend_from_slice(arena.decl_slice(decls));
+        parser_scratch = parser.take_scratch();
     }
     let decl_list = arena.alloc_decl_list(all_decls);
 

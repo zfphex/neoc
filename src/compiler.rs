@@ -2,7 +2,7 @@ use std::path::Path;
 use rustc_hash::{FxHashMap, FxHashSet};
 use crate::ast::*;
 use crate::lexer::Lexer;
-use crate::parser::Parser;
+use crate::parser::{Parser, ParserScratch};
 use crate::sema::Sema;
 use crate::token::Tokens;
 use crate::x86_64::{Assembler, Cond, Reg, RegAlloc, VarLoc};
@@ -30,7 +30,7 @@ pub struct Compiler<'a> {
     pub func_offsets: Vec<Option<usize>>,
     pub sys_offsets: Vec<Option<usize>>,
     pub host_symbols: FxHashMap<String, usize>,
-    var_map: FxHashMap<String, VarLoc>,
+    var_map: FxHashMap<&'a str, VarLoc>,
     reg_alloc: RegAlloc,
     loop_stack: Vec<LoopContext>,
     scope_tasks: Vec<i32>,
@@ -66,6 +66,8 @@ impl<'a> Compiler<'a> {
         let mut visited = FxHashSet::default();
         let mut queue = std::collections::VecDeque::new();
         let mut all_decls = Vec::new();
+        let mut file_tokens = Tokens::with_capacity(4096);
+        let mut parser_scratch = ParserScratch::new();
 
         let root_canon = root_path.canonicalize().map_err(|e| e.to_string())?;
         queue.push_back(root_canon);
@@ -80,12 +82,12 @@ impl<'a> Compiler<'a> {
             combined_src.push('\n');
 
             let mut lexer = Lexer::new_with_offset(&content, base_offset);
-            let mut file_tokens = Tokens::new();
             lexer.lex(&mut file_tokens);
 
-            let mut parser = Parser::new(&file_tokens, &combined_src);
+            let mut parser = Parser::new_with_scratch(&file_tokens, &combined_src, parser_scratch);
             let file_decls = parser.parse_program(&mut arena);
             let decl_slice = arena.decl_slice(file_decls);
+            parser_scratch = parser.take_scratch();
 
             let parent_dir = path.parent().unwrap_or(Path::new("."));
 
@@ -193,7 +195,7 @@ impl<'a> Compiler<'a> {
         let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
 
         for (i, p) in param_slice.iter().enumerate() {
-            let pname = self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+            let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
             let loc = self.reg_alloc.alloc_var();
             self.var_map.insert(pname, loc);
 
@@ -211,16 +213,17 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        let set_params = self.sema.functions[func_id as usize].set_params.clone();
+        let set_params = &self.sema.functions[func_id as usize].set_params;
         if !set_params.is_empty() {
             let cfg_reg = if param_slice.len() < param_regs.len() {
                 param_regs[param_slice.len()]
             } else {
                 Reg::R10
             };
-            for sp in &set_params {
+            for sp in set_params {
                 let loc = self.reg_alloc.alloc_var();
-                self.var_map.insert(sp.name.clone(), loc);
+                let sp_name = &self.src[sp.span.0 as usize..sp.span.0 as usize + sp.span.1 as usize];
+                self.var_map.insert(sp_name, loc);
                 match loc {
                     VarLoc::Register(r) => {
                         self.asm.mov_reg_mem(r, cfg_reg, sp.offset as i32);
@@ -467,7 +470,7 @@ impl<'a> Compiler<'a> {
     fn compile_stmt(&mut self, stmt_id: StmtId) {
         match self.arena.stmts[stmt_id.0 as usize] {
             StmtKind::VarDecl { name, init, .. } => {
-                let vname = self.src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                let vname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
                 let loc = self.reg_alloc.alloc_var();
                 self.var_map.insert(vname, loc);
 
@@ -493,7 +496,7 @@ impl<'a> Compiler<'a> {
                         loc
                     } else {
                         let loc = self.reg_alloc.alloc_var();
-                        self.var_map.insert(vname.to_string(), loc);
+                        self.var_map.insert(vname, loc);
                         loc
                     };
                     match (loc, op) {
@@ -716,7 +719,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 } else {
-                    let vname = self.src[var.0 as usize..var.0 as usize + var.1 as usize].to_string();
+                    let vname = &self.src[var.0 as usize..var.0 as usize + var.1 as usize];
                     let loc = self.reg_alloc.alloc_var();
                     self.var_map.insert(vname, loc);
 
@@ -833,7 +836,7 @@ impl<'a> Compiler<'a> {
                 self.scope_tasks.truncate(prev_tasks);
             }
             StmtKind::ParallelLoop { var, range, body, .. } => {
-                let vname = self.src[var.0 as usize..var.0 as usize + var.1 as usize].to_string();
+                let vname = &self.src[var.0 as usize..var.0 as usize + var.1 as usize];
                 let loc = self.reg_alloc.alloc_var();
                 self.var_map.insert(vname, loc);
 
@@ -1298,7 +1301,7 @@ impl<'a> Compiler<'a> {
 
                     self.asm.mov_reg_mem32(Reg::Rax, Reg::R9, 0);
                     if let PatternKind::Ident(span) = self.arena.patterns[pat.0 as usize] {
-                        let vname = self.src[span.0 as usize..span.0 as usize + span.1 as usize].to_string();
+                        let vname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
                         let loc = self.reg_alloc.alloc_var();
                         self.var_map.insert(vname, loc);
                         match loc {
@@ -1389,7 +1392,7 @@ impl<'a> Compiler<'a> {
                     if let Some(bv) = bind_var {
                         self.asm.mov_reg_mem(Reg::Rax, val_reg, 8);
                         let loc = self.reg_alloc.alloc_var();
-                        self.var_map.insert(bv.to_string(), loc);
+                        self.var_map.insert(bv, loc);
                         match loc {
                             VarLoc::Register(r) => self.asm.mov_reg_reg(r, Reg::Rax),
                             VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::Rax),
@@ -1489,7 +1492,7 @@ impl<'a> Compiler<'a> {
                                     let bv = &self.src[ispan.0 as usize..ispan.0 as usize + ispan.1 as usize];
                                     self.asm.mov_reg_mem(Reg::Rax, Reg::Rdx, 8);
                                     let loc = self.reg_alloc.alloc_var();
-                                    self.var_map.insert(bv.to_string(), loc);
+                                    self.var_map.insert(bv, loc);
                                     match loc {
                                         VarLoc::Register(r) => self.asm.mov_reg_reg(r, Reg::Rax),
                                         VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::Rax),
