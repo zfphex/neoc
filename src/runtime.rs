@@ -62,6 +62,50 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_spawn_task" => Some(neolang_spawn_task as *const () as usize),
         "neolang_join_task" => Some(neolang_join_task as *const () as usize),
         "neolang_parallel_dispatch" => Some(neolang_parallel_dispatch as *const () as usize),
+
+        #[cfg(feature = "window")]
+        "neolang_window_create" => Some(crate::runtime_window::neolang_window_create as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_destroy" => Some(crate::runtime_window::neolang_window_destroy as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_is_open" => Some(crate::runtime_window::neolang_window_is_open as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_close" => Some(crate::runtime_window::neolang_window_close as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_poll_events" => Some(crate::runtime_window::neolang_window_poll_events as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_present" => Some(crate::runtime_window::neolang_window_present as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_wait_for_vsync" => Some(crate::runtime_window::neolang_window_wait_for_vsync as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_width" => Some(crate::runtime_window::neolang_window_width as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_height" => Some(crate::runtime_window::neolang_window_height as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_framebuffer_ptr" => Some(crate::runtime_window::neolang_window_framebuffer_ptr as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_framebuffer_len" => Some(crate::runtime_window::neolang_window_framebuffer_len as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_clear" => Some(crate::runtime_window::neolang_window_clear as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_set_pixel" => Some(crate::runtime_window::neolang_window_set_pixel as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_fill_rect" => Some(crate::runtime_window::neolang_window_fill_rect as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_key_down" => Some(crate::runtime_window::neolang_window_key_down as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_key_pressed" => Some(crate::runtime_window::neolang_window_key_pressed as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_key_released" => Some(crate::runtime_window::neolang_window_key_released as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_mouse_down" => Some(crate::runtime_window::neolang_window_mouse_down as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_mouse_pressed" => Some(crate::runtime_window::neolang_window_mouse_pressed as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_mouse_x" => Some(crate::runtime_window::neolang_window_mouse_x as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_mouse_y" => Some(crate::runtime_window::neolang_window_mouse_y as *const () as usize),
+
         _ => None,
     }
 }
@@ -76,5 +120,31 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("neolang_spawn_task".to_string(), neolang_spawn_task as *const () as usize);
     map.insert("neolang_join_task".to_string(), neolang_join_task as *const () as usize);
     map.insert("neolang_parallel_dispatch".to_string(), neolang_parallel_dispatch as *const () as usize);
+
+    #[cfg(feature = "window")]
+    {
+        map.insert("neolang_window_create".to_string(), crate::runtime_window::neolang_window_create as *const () as usize);
+        map.insert("neolang_window_destroy".to_string(), crate::runtime_window::neolang_window_destroy as *const () as usize);
+        map.insert("neolang_window_is_open".to_string(), crate::runtime_window::neolang_window_is_open as *const () as usize);
+        map.insert("neolang_window_close".to_string(), crate::runtime_window::neolang_window_close as *const () as usize);
+        map.insert("neolang_window_poll_events".to_string(), crate::runtime_window::neolang_window_poll_events as *const () as usize);
+        map.insert("neolang_window_present".to_string(), crate::runtime_window::neolang_window_present as *const () as usize);
+        map.insert("neolang_window_wait_for_vsync".to_string(), crate::runtime_window::neolang_window_wait_for_vsync as *const () as usize);
+        map.insert("neolang_window_width".to_string(), crate::runtime_window::neolang_window_width as *const () as usize);
+        map.insert("neolang_window_height".to_string(), crate::runtime_window::neolang_window_height as *const () as usize);
+        map.insert("neolang_window_framebuffer_ptr".to_string(), crate::runtime_window::neolang_window_framebuffer_ptr as *const () as usize);
+        map.insert("neolang_window_framebuffer_len".to_string(), crate::runtime_window::neolang_window_framebuffer_len as *const () as usize);
+        map.insert("neolang_window_clear".to_string(), crate::runtime_window::neolang_window_clear as *const () as usize);
+        map.insert("neolang_window_set_pixel".to_string(), crate::runtime_window::neolang_window_set_pixel as *const () as usize);
+        map.insert("neolang_window_fill_rect".to_string(), crate::runtime_window::neolang_window_fill_rect as *const () as usize);
+        map.insert("neolang_window_key_down".to_string(), crate::runtime_window::neolang_window_key_down as *const () as usize);
+        map.insert("neolang_window_key_pressed".to_string(), crate::runtime_window::neolang_window_key_pressed as *const () as usize);
+        map.insert("neolang_window_key_released".to_string(), crate::runtime_window::neolang_window_key_released as *const () as usize);
+        map.insert("neolang_window_mouse_down".to_string(), crate::runtime_window::neolang_window_mouse_down as *const () as usize);
+        map.insert("neolang_window_mouse_pressed".to_string(), crate::runtime_window::neolang_window_mouse_pressed as *const () as usize);
+        map.insert("neolang_window_mouse_x".to_string(), crate::runtime_window::neolang_window_mouse_x as *const () as usize);
+        map.insert("neolang_window_mouse_y".to_string(), crate::runtime_window::neolang_window_mouse_y as *const () as usize);
+    }
+
     map
 }

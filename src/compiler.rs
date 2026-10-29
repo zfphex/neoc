@@ -135,6 +135,8 @@ impl<'a> Compiler<'a> {
         let mut sema = Sema::new();
         let mut combined_src = String::new();
         let mut visited = FxHashSet::default();
+        #[cfg(feature = "window")]
+        let mut loaded_virtual_modules: FxHashSet<String> = FxHashSet::default();
         let mut queue = std::collections::VecDeque::new();
         let mut all_decls = Vec::new();
         let mut combined_tokens = Tokens::with_capacity(4096);
@@ -163,38 +165,76 @@ impl<'a> Compiler<'a> {
             let decl_slice = arena.decl_slice(file_decls);
             parser_scratch = parser.take_scratch();
 
+            let use_spans: Vec<(u32, u32)> = decl_slice
+                .iter()
+                .filter_map(|&did| {
+                    all_decls.push(did);
+                    if let DeclKind::Use(span) = arena.decls[did.0 as usize] {
+                        Some(span)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
             let parent_dir = path.parent().unwrap_or(Path::new("."));
 
-            for &did in decl_slice {
-                all_decls.push(did);
-                if let DeclKind::Use(span) = arena.decls[did.0 as usize] {
-                    let use_raw = combined_src[span.0 as usize..span.0 as usize + span.1 as usize].trim();
-                    let clean = use_raw.trim_matches('"').trim_end_matches(".*").trim();
-                    let target = if clean.ends_with(".neo") {
-                        let cand = parent_dir.join(clean);
-                        if cand.exists() {
-                            Some(cand)
-                        } else {
-                            None
-                        }
+            for span in use_spans {
+                let use_raw = combined_src[span.0 as usize..span.0 as usize + span.1 as usize].trim();
+                let clean = use_raw.trim_matches('"').trim_end_matches(".*").trim();
+                let target = if clean.ends_with(".neo") {
+                    let cand = parent_dir.join(clean);
+                    if cand.exists() {
+                        Some(cand)
                     } else {
-                        let rel = clean.replace('.', "/");
-                        let cand1 = parent_dir.join(format!("{}.neo", rel));
-                        let cand2 = parent_dir.join(&rel);
-                        if cand1.exists() {
-                            Some(cand1)
-                        } else if cand2.exists() {
-                            Some(cand2)
-                        } else {
-                            None
+                        None
+                    }
+                } else {
+                    let rel = clean.replace('.', "/");
+                    let cand1 = parent_dir.join(format!("{}.neo", rel));
+                    let cand2 = parent_dir.join(&rel);
+                    if cand1.exists() {
+                        Some(cand1)
+                    } else if cand2.exists() {
+                        Some(cand2)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(tp) = target {
+                    if let Ok(c) = tp.canonicalize() {
+                        if !visited.contains(&c) {
+                            queue.push_back(c);
                         }
-                    };
-                    if let Some(tp) = target {
-                        if let Ok(c) = tp.canonicalize() {
-                            if !visited.contains(&c) {
-                                queue.push_back(c);
+                    }
+                } else if clean == "window" {
+                    #[cfg(feature = "window")]
+                    {
+                        if loaded_virtual_modules.insert("window".to_string()) {
+                            static WINDOW_STD_SRC: &str = include_str!("../std/window.neo");
+                            let v_base_offset = combined_src.len() as u32;
+                            combined_src.push_str(WINDOW_STD_SRC);
+                            combined_src.push('\n');
+
+                            let mut v_lexer = Lexer::new_with_offset(WINDOW_STD_SRC, v_base_offset);
+                            let v_start_tok = combined_tokens.len();
+                            v_lexer.lex_append(&mut combined_tokens);
+
+                            let mut v_parser = Parser::new_with_scratch(&combined_tokens, &combined_src, parser_scratch)
+                                .with_pos(v_start_tok)
+                                .with_lazy_bodies(true);
+                            let v_file_decls = v_parser.parse_program(&mut arena);
+                            let v_decl_slice = arena.decl_slice(v_file_decls);
+                            parser_scratch = v_parser.take_scratch();
+
+                            for &v_did in v_decl_slice {
+                                all_decls.push(v_did);
                             }
                         }
+                    }
+                    #[cfg(not(feature = "window"))]
+                    {
+                        sema.errors.push("Module 'window' requires neolang to be compiled with '--features window'.".to_string());
                     }
                 }
             }
@@ -1574,6 +1614,11 @@ impl<'a> Compiler<'a> {
             }
         }
         match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::StringLit(start, _len) => {
+                let ptr = (self.src.as_ptr() as usize + start as usize) as u64;
+                self.asm.mov_reg_imm64(Reg::Rax, ptr);
+                Reg::Rax
+            }
             ExprKind::IntLit(val) => {
                 self.asm.mov_reg_imm64(Reg::Rax, val as u64);
                 Reg::Rax
@@ -2468,9 +2513,13 @@ impl<'a> Compiler<'a> {
                     Reg::Rax
                 }
             }
+            ExprKind::GenericInst(base, _types) => {
+                self.compile_expr(base)
+            }
             ExprKind::Spawn(call_expr) => {
                 self.compile_spawn(call_expr)
             }
+            #[allow(unreachable_patterns)]
             _ => {
                 self.asm.mov_reg_imm64(Reg::Rax, 0);
                 Reg::Rax

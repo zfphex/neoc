@@ -1,0 +1,23 @@
+use window
+
+fn main() -> int:
+    win = window_create("Neolang Window Demo", 400, 300)
+    print(win)
+
+    win.poll_events()
+    open_status = win.is_open()
+    print(open_status)
+
+    w = win.width()
+    h = win.height()
+    print(w)
+    print(h)
+
+    # Clear to dark background and draw a colored rectangle
+    win.clear(0xFF1E1E2E)
+    win.fill_rect(50, 50, 120, 80, 0xFF89B4FA)
+    win.present()
+
+    win.close()
+    win.destroy()
+    return 0

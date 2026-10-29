@@ -1,0 +1,110 @@
+fn window_create(title: str, width: int, height: int) -> i64:
+    return neolang_window_create(title, width, height)
+
+fn is_open(win: i64) -> bool:
+    return neolang_window_is_open(win) != 0
+
+fn poll_events(win: i64):
+    neolang_window_poll_events(win)
+
+fn present(win: i64):
+    neolang_window_present(win)
+
+fn wait_for_vsync(win: i64):
+    neolang_window_wait_for_vsync(win)
+
+fn width(win: i64) -> int:
+    return neolang_window_width(win)
+
+fn height(win: i64) -> int:
+    return neolang_window_height(win)
+
+fn clear(win: i64, color: int):
+    neolang_window_clear(win, color)
+
+fn set_pixel(win: i64, x: int, y: int, color: int):
+    neolang_window_set_pixel(win, x, y, color)
+
+fn fill_rect(win: i64, x: int, y: int, w: int, h: int, color: int):
+    neolang_window_fill_rect(win, x, y, w, h, color)
+
+fn is_key_down(win: i64, key: int) -> bool:
+    return neolang_window_key_down(win, key) != 0
+
+fn is_key_pressed(win: i64, key: int) -> bool:
+    return neolang_window_key_pressed(win, key) != 0
+
+fn is_key_released(win: i64, key: int) -> bool:
+    return neolang_window_key_released(win, key) != 0
+
+fn is_escape_pressed(win: i64) -> bool:
+    return neolang_window_key_pressed(win, 27) != 0
+
+fn is_space_pressed(win: i64) -> bool:
+    return neolang_window_key_pressed(win, 32) != 0
+
+fn is_mouse_down(win: i64, button: int) -> bool:
+    return neolang_window_mouse_down(win, button) != 0
+
+fn is_mouse_pressed(win: i64, button: int) -> bool:
+    return neolang_window_mouse_pressed(win, button) != 0
+
+fn mouse_x(win: i64) -> int:
+    return neolang_window_mouse_x(win)
+
+fn mouse_y(win: i64) -> int:
+    return neolang_window_mouse_y(win)
+
+fn close(win: i64):
+    neolang_window_close(win)
+
+fn destroy(win: i64):
+    neolang_window_destroy(win)
+
+fn key_backspace() -> int:
+    return 8
+
+fn key_tab() -> int:
+    return 9
+
+fn key_enter() -> int:
+    return 13
+
+fn key_escape() -> int:
+    return 27
+
+fn key_space() -> int:
+    return 32
+
+fn key_left() -> int:
+    return 37
+
+fn key_up() -> int:
+    return 38
+
+fn key_right() -> int:
+    return 39
+
+fn key_down() -> int:
+    return 40
+
+fn key_w() -> int:
+    return 87
+
+fn key_a() -> int:
+    return 65
+
+fn key_s() -> int:
+    return 83
+
+fn key_d() -> int:
+    return 68
+
+fn mouse_left() -> int:
+    return 0
+
+fn mouse_right() -> int:
+    return 1
+
+fn mouse_middle() -> int:
+    return 2

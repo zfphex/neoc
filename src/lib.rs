@@ -12,6 +12,8 @@ pub mod pe;
 pub mod reflection;
 pub mod region;
 pub mod runtime;
+#[cfg(feature = "window")]
+pub mod runtime_window;
 pub mod sema;
 pub mod table;
 pub mod token;

@@ -1456,6 +1456,11 @@ impl<'a> Arm64Compiler<'a> {
             }
         }
         match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::StringLit(start, _len) => {
+                let ptr = (self.src.as_ptr() as usize + start as usize) as u64;
+                self.asm.mov_reg_imm64(AReg::X0, ptr);
+                AReg::X0
+            }
             ExprKind::IntLit(val) => {
                 self.asm.mov_reg_imm64(AReg::X0, val as u64);
                 AReg::X0
@@ -2359,6 +2364,7 @@ impl<'a> Arm64Compiler<'a> {
             ExprKind::Spawn(call_expr) => {
                 self.compile_spawn(call_expr)
             }
+            #[allow(unreachable_patterns)]
             _ => {
                 self.asm.mov_reg_imm64(AReg::X0, 0);
                 AReg::X0

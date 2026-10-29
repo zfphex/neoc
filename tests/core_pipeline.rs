@@ -1598,3 +1598,31 @@ fn main() -> int:
         assert_eq!(main_fn(), 21);
     }
 }
+
+#[test]
+#[cfg(feature = "window")]
+fn test_window_module_compilation() {
+    let tmp_path = std::path::PathBuf::from("target/test_window_import.neo");
+    std::fs::write(&tmp_path, r#"
+use window
+
+fn helper_calc(w: int, h: int) -> int:
+    return w + h
+
+fn main() -> int:
+    esc = key_escape()
+    sp = key_space()
+    return helper_calc(esc, sp)
+"#).unwrap();
+
+    let (module, sema, _arena, _src) = neolang::compiler::Compiler::compile_project_file(&tmp_path).expect("compilation succeeds");
+    assert!(sema.errors.is_empty(), "Expected 0 sema errors: {:?}", sema.errors);
+
+    let entry = module.entry_point.expect("main entry point found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(entry);
+        assert_eq!(result, 59); // 27 + 32
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
+}

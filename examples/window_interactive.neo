@@ -1,0 +1,33 @@
+use window
+
+fn main():
+    win = window_create("Neolang Canvas - Press ESC to Exit", 640, 480)
+
+    loop win.is_open():
+        win.poll_events()
+
+        if win.is_escape_pressed():
+            win.close()
+            break
+
+        # Dark background
+        win.clear(0xFF181825)
+
+        # Center card
+        win.fill_rect(220, 160, 200, 160, 0xFF313244)
+
+        # Interactive cursor indicator
+        mx = win.mouse_x()
+        my = win.mouse_y()
+        if mx >= 0:
+            if win.is_mouse_down(mouse_left()):
+                # Red box when dragging left click
+                win.fill_rect(mx - 8, my - 8, 16, 16, 0xFFF38BA8)
+            else:
+                # Cyan indicator tracking cursor
+                win.fill_rect(mx - 4, my - 4, 8, 8, 0xFF89DCEB)
+
+        win.present()
+        win.wait_for_vsync()
+
+    win.destroy()
