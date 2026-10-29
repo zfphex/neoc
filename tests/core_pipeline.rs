@@ -1600,6 +1600,47 @@ fn main() -> int:
 }
 
 #[test]
+fn test_struct_return_across_functions() {
+    let src = r#"
+struct Point:
+    x: int
+    y: int
+
+fn make_point(a: int, b: int) -> Point:
+    return Point(x: a, y: b)
+
+fn dummy(z: int) -> int:
+    return z * 2
+
+fn main() -> int:
+    p = make_point(15, 25)
+    d = dummy(7)
+    return p.x + p.y + d
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_signatures(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main entry point found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(entry);
+        assert_eq!(result, 54); // 15 + 25 + 14 = 54
+    }
+}
+
+#[test]
 #[cfg(feature = "window")]
 fn test_window_module_compilation() {
     let tmp_path = std::path::PathBuf::from("target/test_window_import.neo");

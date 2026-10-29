@@ -3,7 +3,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::ast::*;
 use crate::lexer::Lexer;
 use crate::parser::{Parser, ParserScratch};
-use crate::sema::{Sema, TableAccessMask};
+use crate::sema::{Sema, SemType, TableAccessMask};
 use crate::token::Tokens;
 use crate::x86_64::{Assembler, Cond, Reg, RegAlloc, VarLoc};
 
@@ -2175,6 +2175,18 @@ impl<'a> Compiler<'a> {
                         self.asm.emit_u8(0x83);
                         self.asm.emit_u8(0xC4);
                         self.asm.emit_u8(0x20);
+                        if let SemType::Struct(sid) = self.sema.functions[fid as usize].ret_type {
+                            let sdef = &self.sema.structs[sid as usize];
+                            let struct_size = (sdef.total_size.max(8) + 15) as u32;
+                            let struct_off = self.reg_alloc.alloc_stack_bytes(struct_size);
+                            self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                            let chunks = (struct_size / 8) as i32;
+                            for c in 0..chunks {
+                                self.asm.mov_reg_mem(Reg::R10, Reg::Rax, c * 8);
+                                self.asm.mov_mem_reg(Reg::Rdx, c * 8, Reg::R10);
+                            }
+                            self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
+                        }
                     } else if let Some(host_addr) = self.get_host_symbol(fname) {
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
                         self.asm.emit_u8(0x48);
@@ -2462,6 +2474,18 @@ impl<'a> Compiler<'a> {
                     self.asm.emit_u8(0x83);
                     self.asm.emit_u8(0xC4);
                     self.asm.emit_u8(0x20);
+                    if let SemType::Struct(sid) = self.sema.functions[fid as usize].ret_type {
+                        let sdef = &self.sema.structs[sid as usize];
+                        let struct_size = (sdef.total_size.max(8) + 15) as u32;
+                        let struct_off = self.reg_alloc.alloc_stack_bytes(struct_size);
+                        self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                        let chunks = (struct_size / 8) as i32;
+                        for c in 0..chunks {
+                            self.asm.mov_reg_mem(Reg::R10, Reg::Rax, c * 8);
+                            self.asm.mov_mem_reg(Reg::Rdx, c * 8, Reg::R10);
+                        }
+                        self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
+                    }
                 } else if let Some(host_addr) = self.get_host_symbol(mname) {
                     self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
                     self.asm.emit_u8(0x48);

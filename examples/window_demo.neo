@@ -2,7 +2,7 @@ use window
 
 fn main() -> int:
     win = window_create("Neolang Window Demo", 400, 300)
-    print(win)
+    print(win.handle)
 
     win.poll_events()
     open_status = win.is_open()
