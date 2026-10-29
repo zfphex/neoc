@@ -1,6 +1,6 @@
 use window
 
-fn main():
+fn main() -> int:
     win = window_create("Neolang Canvas - Press ESC to Exit", 640, 480)
 
     loop win.is_open():
@@ -31,3 +31,4 @@ fn main():
         win.wait_for_vsync()
 
     win.destroy()
+    return 0
