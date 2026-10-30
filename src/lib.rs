@@ -2,6 +2,7 @@ pub mod aarch64;
 pub mod ast;
 pub mod compiler;
 pub mod compiler_arm64;
+pub mod diagnostic;
 pub mod fiber;
 pub mod jit;
 pub mod lexer;

@@ -1,15 +1,37 @@
 use crate::ast::*;
+use crate::diagnostic::{Diagnostic, in_sync_set, SYNC_DECL, SYNC_STMT};
 use crate::token::{Token, TokenKind};
 
 #[inline(always)]
 fn parse_int_bytes(bytes: &[u8]) -> i128 {
     let mut val: i128 = 0;
     let mut neg = false;
-    for &b in bytes {
-        if b == b'-' {
-            neg = true;
-        } else if b >= b'0' && b <= b'9' {
-            val = val * 10 + (b - b'0') as i128;
+    let mut i = 0;
+    if i < bytes.len() && bytes[i] == b'-' {
+        neg = true;
+        i += 1;
+    }
+    if i + 2 <= bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+        i += 2;
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as i128,
+                b'a'..=b'f' => (b - b'a' + 10) as i128,
+                b'A'..=b'F' => (b - b'A' + 10) as i128,
+                b'_' => continue,
+                _ => break,
+            };
+            val = (val << 4) | digit;
+        }
+    } else {
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            if b >= b'0' && b <= b'9' {
+                val = val * 10 + (b - b'0') as i128;
+            }
         }
     }
     if neg { -val } else { val }
@@ -30,6 +52,7 @@ pub struct ParserScratch {
     pub scratch_match_arms: Vec<MatchArm>,
     pub scratch_proto_slots: Vec<ProtoSlot>,
     pub scratch_bind_mappings: Vec<BindMapping>,
+    pub scratch_diagnostics: Vec<Diagnostic>,
 }
 
 impl ParserScratch {
@@ -48,6 +71,7 @@ impl ParserScratch {
             scratch_match_arms: Vec::new(),
             scratch_proto_slots: Vec::new(),
             scratch_bind_mappings: Vec::new(),
+            scratch_diagnostics: Vec::new(),
         }
     }
 }
@@ -57,6 +81,7 @@ pub struct Parser<'a> {
     src: &'a str,
     pos: usize,
     pub lazy_bodies: bool,
+    pub diagnostics: Vec<Diagnostic>,
     scratch_decls: Vec<DeclId>,
     scratch_stmts: Vec<StmtId>,
     scratch_exprs: Vec<ExprId>,
@@ -83,6 +108,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             lazy_bodies: false,
+            diagnostics: scratch.scratch_diagnostics,
             scratch_decls: scratch.scratch_decls,
             scratch_stmts: scratch.scratch_stmts,
             scratch_exprs: scratch.scratch_exprs,
@@ -113,6 +139,7 @@ impl<'a> Parser<'a> {
         self.tokens = tokens;
         self.src = src;
         self.pos = 0;
+        self.diagnostics.clear();
         self.scratch_decls.clear();
         self.scratch_stmts.clear();
         self.scratch_exprs.clear();
@@ -143,6 +170,7 @@ impl<'a> Parser<'a> {
             scratch_match_arms: std::mem::take(&mut self.scratch_match_arms),
             scratch_proto_slots: std::mem::take(&mut self.scratch_proto_slots),
             scratch_bind_mappings: std::mem::take(&mut self.scratch_bind_mappings),
+            scratch_diagnostics: std::mem::take(&mut self.diagnostics),
         }
     }
 
@@ -162,7 +190,12 @@ impl<'a> Parser<'a> {
             if let Some(decl) = self.parse_decl(arena) {
                 self.scratch_decls.push(decl);
             } else {
+                let tok_str = self.token_str(self.pos);
+                self.cold_error(format!("Unexpected token '{}' at file scope", tok_str));
                 self.advance();
+                while !self.is_at_end() && !in_sync_set(SYNC_DECL, self.peek()) {
+                    self.advance();
+                }
             }
             if self.pos == prev_pos {
                 self.advance();
@@ -204,8 +237,41 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    pub fn cold_error(&mut self, msg: impl Into<String>) {
+        let span = self.span();
+        self.diagnostics.push(Diagnostic::error(msg, span));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cold_expect_error(&mut self, expected: TokenKind) {
+        let actual = self.peek();
+        let span = self.span();
+        self.diagnostics.push(Diagnostic::error(
+            format!("Expected {:?}, found {:?}", expected, actual),
+            span,
+        ));
+    }
+
+    #[inline(always)]
     fn expect(&mut self, kind: TokenKind) -> bool {
-        self.match_kind(kind)
+        if self.peek() == kind {
+            self.advance();
+            true
+        } else {
+            self.cold_expect_error(kind);
+            false
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_until(&mut self, mask: u128) {
+        while !self.is_at_end() && !in_sync_set(mask, self.peek()) {
+            self.advance();
+        }
     }
 
     fn skip_newlines(&mut self) {
@@ -420,7 +486,11 @@ impl<'a> Parser<'a> {
 
         let mut return_type = None;
         if self.match_kind(TokenKind::Arrow) {
-            return_type = self.parse_type(arena);
+            let rty = self.parse_type(arena);
+            if rty.is_none() {
+                self.cold_error("Expected return type after '->'");
+            }
+            return_type = rty;
         }
 
         let mut from_source = None;
@@ -435,7 +505,10 @@ impl<'a> Parser<'a> {
         }
 
         self.skip_newlines();
-        self.expect(TokenKind::Colon);
+        if !self.expect(TokenKind::Colon) {
+            self.skip_until(SYNC_DECL | SYNC_STMT);
+            return None;
+        }
         self.skip_newlines();
 
         let body = if self.match_kind(TokenKind::Indent) {
@@ -913,6 +986,11 @@ impl<'a> Parser<'a> {
             }
             if let Some(stmt) = self.parse_stmt(arena) {
                 self.scratch_stmts.push(stmt);
+            } else if !self.is_at_end() && self.peek() != TokenKind::Dedent {
+                let tok_str = self.token_str(self.pos);
+                self.cold_error(format!("Unexpected token '{}' in function body", tok_str));
+                self.advance();
+                self.skip_until(SYNC_STMT);
             }
             self.skip_newlines();
             if self.pos == prev_pos {
@@ -940,6 +1018,11 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(stmt) = self.parse_stmt(arena) {
                     self.scratch_stmts.push(stmt);
+                } else if !self.is_at_end() && self.peek() != TokenKind::Dedent {
+                    let tok_str = self.token_str(self.pos);
+                    self.cold_error(format!("Unexpected token '{}' in block", tok_str));
+                    self.advance();
+                    self.skip_until(SYNC_STMT);
                 }
                 self.skip_newlines();
                 if self.pos == prev_pos {

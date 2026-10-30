@@ -139,10 +139,19 @@ impl<'a> Arm64Compiler<'a> {
             std::slice::from_raw_parts(tok_ptr.add(start), actual_len)
         };
         let arena = unsafe { &mut *self.arena_mut };
-        self.lazy_parser.parse_block_from_tokens(arena, slice)
+        let res = self.lazy_parser.parse_block_from_tokens(arena, slice);
+        if !self.lazy_parser.diagnostics.is_empty() {
+            for diag in self.lazy_parser.diagnostics.drain(..) {
+                self.errors.push(diag.format(self.src, &crate::token::SourceMap::default(), None));
+            }
+        }
+        res
     }
 
     pub fn compile_program(&mut self, decls: List<DeclId>) -> CompiledModule {
+        if !self.sema.errors.is_empty() {
+            self.errors.extend(self.sema.errors.clone());
+        }
         let decl_slice = self.arena.decl_slice(decls);
         let est_code = (decl_slice.len() * 256).max(4096);
         if self.asm.code.capacity() < est_code {
@@ -374,7 +383,8 @@ impl<'a> Arm64Compiler<'a> {
         let mut total_relocs = Vec::new();
         let mut func_offsets = Vec::new();
         let mut sys_offsets = Vec::new();
-        let mut total_errors = std::mem::take(&mut self.errors);
+        let mut total_errors = self.sema.errors.clone();
+        total_errors.extend(std::mem::take(&mut self.errors));
 
         for out in thread_outputs {
             let base_offset = total_code.len();

@@ -370,6 +370,21 @@ impl<'a> Lexer<'a> {
 
     fn lex_number(&mut self, tokens: &mut Tokens) {
         let start = self.pos;
+        if self.bytes[self.pos] == b'0' && self.pos + 1 < self.bytes.len() && (self.bytes[self.pos + 1] == b'x' || self.bytes[self.pos + 1] == b'X') {
+            self.pos += 2;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b.is_ascii_hexdigit() || b == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let len = self.pos - start;
+            self.push_tok(tokens, TokenKind::IntLit, start, len, self.line);
+            return;
+        }
+
         let mut is_float = false;
 
         while self.pos < self.bytes.len() {

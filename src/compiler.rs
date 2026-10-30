@@ -15,6 +15,18 @@ pub struct CompiledModule {
     pub errors: Vec<String>,
 }
 
+impl CompiledModule {
+    pub fn new() -> Self {
+        Self {
+            asm: Assembler::new(),
+            func_offsets: Vec::new(),
+            sys_offsets: Vec::new(),
+            entry_point: None,
+            errors: Vec::new(),
+        }
+    }
+}
+
 #[allow(dead_code)]
 struct LoopContext {
     break_patches: Vec<usize>,
@@ -164,6 +176,11 @@ impl<'a> Compiler<'a> {
             let file_decls = parser.parse_program(&mut arena);
             let decl_slice = arena.decl_slice(file_decls);
             parser_scratch = parser.take_scratch();
+            if !parser_scratch.scratch_diagnostics.is_empty() {
+                for diag in parser_scratch.scratch_diagnostics.drain(..) {
+                    sema.errors.push(diag.format(&combined_src, &combined_tokens.source_map, path.to_str()));
+                }
+            }
 
             let use_spans: Vec<(u32, u32)> = decl_slice
                 .iter()
@@ -242,6 +259,11 @@ impl<'a> Compiler<'a> {
 
         let decl_list = arena.alloc_decl_list(all_decls);
         sema.register_signatures(&arena, &combined_src, decl_list);
+        if !sema.errors.is_empty() {
+            let mut empty_mod = CompiledModule::new();
+            empty_mod.errors = sema.errors.clone();
+            return Ok((empty_mod, sema, arena, combined_src));
+        }
         let mut compiler = Compiler::new(&mut arena, &combined_src, &sema).with_tokens(&combined_tokens);
         let module = compiler.compile_program(decl_list);
         if !module.errors.is_empty() {
@@ -268,7 +290,13 @@ impl<'a> Compiler<'a> {
             std::slice::from_raw_parts(tok_ptr.add(start), actual_len)
         };
         let arena = unsafe { &mut *self.arena_mut };
-        self.lazy_parser.parse_block_from_tokens(arena, slice)
+        let res = self.lazy_parser.parse_block_from_tokens(arena, slice);
+        if !self.lazy_parser.diagnostics.is_empty() {
+            for diag in self.lazy_parser.diagnostics.drain(..) {
+                self.errors.push(diag.format(self.src, &crate::token::SourceMap::default(), None));
+            }
+        }
+        res
     }
 
     pub fn compile_program(&mut self, decls: List<DeclId>) -> CompiledModule {
@@ -286,6 +314,9 @@ impl<'a> Compiler<'a> {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
+            if !self.sema.errors.is_empty() {
+                self.errors.extend(self.sema.errors.clone());
+            }
             let decl_slice = self.arena.decl_slice(decls);
             let est_code = (decl_slice.len() * 256).max(4096);
             if self.asm.code.capacity() < est_code {
