@@ -9,10 +9,53 @@ use neolang::sema::Sema;
 use neolang::token::Tokens;
 
 #[cfg(unix)]
+#[repr(C)]
+#[allow(dead_code)]
+struct Timeval {
+    tv_sec: i64,
+    #[cfg(target_os = "macos")]
+    tv_usec: i32,
+    #[cfg(target_os = "macos")]
+    _pad: i32,
+    #[cfg(not(target_os = "macos"))]
+    tv_usec: i64,
+}
+
+#[cfg(unix)]
+#[repr(C)]
+#[allow(dead_code)]
+struct Rusage {
+    ru_utime: Timeval,
+    ru_stime: Timeval,
+    ru_maxrss: i64,
+    ru_ixrss: i64,
+    ru_idrss: i64,
+    ru_isrss: i64,
+    ru_minflt: i64,
+    ru_majflt: i64,
+    ru_nswap: i64,
+    ru_inblock: i64,
+    ru_oublock: i64,
+    ru_msgsnd: i64,
+    ru_msgrcv: i64,
+    ru_nsignals: i64,
+    ru_nvcsw: i64,
+    ru_nivcsw: i64,
+}
+
+#[cfg(unix)]
+const RUSAGE_SELF: i32 = 0;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+}
+
+#[cfg(unix)]
 fn get_peak_rss_mb() -> f64 {
     unsafe {
-        let mut rusage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut rusage);
+        let mut rusage: Rusage = std::mem::zeroed();
+        getrusage(RUSAGE_SELF, &mut rusage);
         #[cfg(target_os = "macos")]
         {
             rusage.ru_maxrss as f64 / (1024.0 * 1024.0)

@@ -1,5 +1,3 @@
-use std::path::Path;
-use std::time::Instant;
 use neolang::ast::AstArena;
 use neolang::compiler::Compiler;
 use neolang::jit::JitEngine;
@@ -7,12 +5,57 @@ use neolang::lexer::Lexer;
 use neolang::parser::{Parser, ParserScratch};
 use neolang::sema::Sema;
 use neolang::token::Tokens;
+use std::path::Path;
+use std::time::Instant;
+
+#[cfg(unix)]
+#[repr(C)]
+#[allow(dead_code)]
+struct Timeval {
+    tv_sec: i64,
+    #[cfg(target_os = "macos")]
+    tv_usec: i32,
+    #[cfg(target_os = "macos")]
+    _pad: i32,
+    #[cfg(not(target_os = "macos"))]
+    tv_usec: i64,
+}
+
+#[cfg(unix)]
+#[repr(C)]
+#[allow(dead_code)]
+struct Rusage {
+    ru_utime: Timeval,
+    ru_stime: Timeval,
+    ru_maxrss: i64,
+    ru_ixrss: i64,
+    ru_idrss: i64,
+    ru_isrss: i64,
+    ru_minflt: i64,
+    ru_majflt: i64,
+    ru_nswap: i64,
+    ru_inblock: i64,
+    ru_oublock: i64,
+    ru_msgsnd: i64,
+    ru_msgrcv: i64,
+    ru_nsignals: i64,
+    ru_nvcsw: i64,
+    ru_nivcsw: i64,
+}
+
+#[cfg(unix)]
+const RUSAGE_SELF: i32 = 0;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+}
 
 #[cfg(unix)]
 fn get_peak_rss_mb() -> f64 {
     unsafe {
-        let mut rusage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut rusage);
+        let mut rusage: Rusage = std::mem::zeroed();
+        getrusage(RUSAGE_SELF, &mut rusage);
         #[cfg(target_os = "macos")]
         {
             rusage.ru_maxrss as f64 / (1024.0 * 1024.0)
@@ -36,7 +79,10 @@ fn main() {
     let bench_path = Path::new(target_path_str);
 
     if !bench_path.exists() {
-        println!("Benchmark file {} not found. Generating...", bench_path.display());
+        println!(
+            "Benchmark file {} not found. Generating...",
+            bench_path.display()
+        );
         let lines = neolang::bench_generator::generate_2m_benchmark(bench_path)
             .expect("Benchmark generation failed");
         println!("Generated {} lines.", lines);
@@ -45,12 +91,24 @@ fn main() {
     let meta = std::fs::metadata(bench_path).expect("Failed to read metadata");
     let file_size_mb = meta.len() as f64 / (1024.0 * 1024.0);
 
-    println!("\n╔══════════════════════════════════════════════════════════════════════════════════╗");
-    println!("║                    NEOLANG 2M-LINE BENCHMARK RUNNER TELEMETRY                    ║");
-    println!("╠══════════════════════════════════════════════════════════════════════════════════╣");
+    println!(
+        "\n╔══════════════════════════════════════════════════════════════════════════════════╗"
+    );
+    println!(
+        "║                    NEOLANG 2M-LINE BENCHMARK RUNNER TELEMETRY                    ║"
+    );
+    println!(
+        "╠══════════════════════════════════════════════════════════════════════════════════╣"
+    );
     println!("║ Source File: {:<67} ║", bench_path.display());
-    println!("║ File Size:   {:<6.2} MB ({:<12} bytes)                                   ║", file_size_mb, meta.len());
-    println!("╚══════════════════════════════════════════════════════════════════════════════════╝\n");
+    println!(
+        "║ File Size:   {:<6.2} MB ({:<12} bytes)                                   ║",
+        file_size_mb,
+        meta.len()
+    );
+    println!(
+        "╚══════════════════════════════════════════════════════════════════════════════════╝\n"
+    );
 
     let t_start = Instant::now();
 
@@ -91,17 +149,53 @@ fn main() {
     let total_time = t_start.elapsed();
     let peak_rss = get_peak_rss_mb();
 
-    println!("┌─────────────────────────────┬──────────────┬─────────────────────────────────────┐");
-    println!("│ Compiler Phase              │ Duration     │ Throughput / Statistics             │");
-    println!("├─────────────────────────────┼──────────────┼─────────────────────────────────────┤");
-    println!("│ 0. File Read (I/O)          │ {:12.2?} │ {:8.2} MB/s                        │", t_read, file_size_mb / t_read.as_secs_f64());
-    println!("│ 1. SWAR Lexer               │ {:12.2?} │ {:8.2} MB/s | {:6.2} M tokens/sec  │", t_lex, file_size_mb / t_lex.as_secs_f64(), token_count as f64 / (t_lex.as_secs_f64() * 1_000_000.0));
-    println!("│ 2. Lazy AST Parser          │ {:12.2?} │ {:8.2} MB/s | {:6.2} M tokens/sec  │", t_parse, file_size_mb / t_parse.as_secs_f64(), token_count as f64 / (t_parse.as_secs_f64() * 1_000_000.0));
-    println!("│ 3. Sema Pass 1 (Signatures) │ {:12.2?} │ {:6} structs | {:6} functions    │", t_sema1, sema.structs.len(), sema.functions.len());
-    println!("│ 4/5. Codegen & JIT Assembly │ {:12.2?} │ {:8.2} MB machine code              │", t_codegen, module.asm.code.len() as f64 / (1024.0 * 1024.0));
-    println!("├─────────────────────────────┼──────────────┼─────────────────────────────────────┤");
-    println!("│ Total Compilation Time      │ {:12.2?} │ Peak RSS: {:6.2} MB                 │", total_time, peak_rss);
-    println!("└─────────────────────────────┴──────────────┴─────────────────────────────────────┘");
+    println!(
+        "┌─────────────────────────────┬──────────────┬─────────────────────────────────────┐"
+    );
+    println!(
+        "│ Compiler Phase              │ Duration     │ Throughput / Statistics             │"
+    );
+    println!(
+        "├─────────────────────────────┼──────────────┼─────────────────────────────────────┤"
+    );
+    println!(
+        "│ 0. File Read (I/O)          │ {:12.2?} │ {:8.2} MB/s                        │",
+        t_read,
+        file_size_mb / t_read.as_secs_f64()
+    );
+    println!(
+        "│ 1. SWAR Lexer               │ {:12.2?} │ {:8.2} MB/s | {:6.2} M tokens/sec  │",
+        t_lex,
+        file_size_mb / t_lex.as_secs_f64(),
+        token_count as f64 / (t_lex.as_secs_f64() * 1_000_000.0)
+    );
+    println!(
+        "│ 2. Lazy AST Parser          │ {:12.2?} │ {:8.2} MB/s | {:6.2} M tokens/sec  │",
+        t_parse,
+        file_size_mb / t_parse.as_secs_f64(),
+        token_count as f64 / (t_parse.as_secs_f64() * 1_000_000.0)
+    );
+    println!(
+        "│ 3. Sema Pass 1 (Signatures) │ {:12.2?} │ {:6} structs | {:6} functions    │",
+        t_sema1,
+        sema.structs.len(),
+        sema.functions.len()
+    );
+    println!(
+        "│ 4/5. Codegen & JIT Assembly │ {:12.2?} │ {:8.2} MB machine code              │",
+        t_codegen,
+        module.asm.code.len() as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "├─────────────────────────────┼──────────────┼─────────────────────────────────────┤"
+    );
+    println!(
+        "│ Total Compilation Time      │ {:12.2?} │ Peak RSS: {:6.2} MB                 │",
+        total_time, peak_rss
+    );
+    println!(
+        "└─────────────────────────────┴──────────────┴─────────────────────────────────────┘"
+    );
 
     if !module.errors.is_empty() {
         eprintln!("\nEncountered {} compilation errors:", module.errors.len());
