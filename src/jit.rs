@@ -136,6 +136,7 @@ impl JitEngine {
     }
 
     pub fn exec_at_offset(&self, offset: usize) -> i64 {
+        assert!(offset < self.size, "Execution offset {} exceeds JIT memory size {}", offset, self.size);
         unsafe {
             let ptr = (self.exec_mem as *const u8).add(offset);
             let func: extern "C" fn() -> i64 = std::mem::transmute(ptr);

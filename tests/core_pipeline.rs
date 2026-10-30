@@ -1667,3 +1667,88 @@ fn main() -> int:
 
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn test_struct_field_disambiguation() {
+    let src = r#"
+struct Small:
+    x: int
+    y: int
+
+struct Large:
+    pad1: int
+    pad2: int
+    pad3: int
+    x: int
+
+fn make_small(v: int) -> Small:
+    return Small(x: v, y: 100)
+
+fn make_large(v: int) -> Large:
+    return Large(pad1: 1, pad2: 2, pad3: 3, x: v)
+
+fn main() -> int:
+    s = make_small(42)
+    l = make_large(99)
+    return s.x + l.x
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_signatures(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main entry point found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(entry);
+        assert_eq!(result, 141); // 42 + 99 = 141
+    }
+}
+
+#[test]
+fn test_slice_i64_element_scaling() {
+    let src = r#"
+fn get_second(data: [i64]) -> i64:
+    return data[1]
+
+fn main() -> int:
+    return 0
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Errors: {:?}", module.errors);
+
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let nums: [i64; 2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        let slice_repr = [nums.as_ptr() as u64, nums.len() as u64];
+
+        let get_id = sema.fn_map["get_second"];
+        let get_off = module.func_offsets[get_id as usize].unwrap();
+        let get_fn: extern "C" fn(*const u64) -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(get_off))
+        };
+        assert_eq!(get_fn(slice_repr.as_ptr()), 0x5555_6666_7777_8888);
+    }
+}

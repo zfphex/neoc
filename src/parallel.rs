@@ -4,7 +4,7 @@ use std::thread;
 
 use crate::ast::AstArena;
 use crate::lexer::Lexer;
-use crate::parser::Parser;
+use crate::parser::{Parser, ParserScratch};
 use crate::token::Tokens;
 
 pub struct ParsedFile {
@@ -42,7 +42,7 @@ impl ParallelPipeline {
             for _ in 0..num_threads {
                 let handle = s.spawn(|| {
                     let mut results = Vec::with_capacity(paths.len() / num_threads + CHUNK_SIZE);
-                    let mut parser = Parser::new(&[], "").with_lazy_bodies(true);
+                    let mut scratch = ParserScratch::new();
 
                     loop {
                         let start_idx = next_chunk.fetch_add(CHUNK_SIZE, std::sync::atomic::Ordering::Relaxed);
@@ -60,13 +60,9 @@ impl ParallelPipeline {
                                 let mut lexer = Lexer::new(&source);
                                 lexer.lex(&mut tokens);
 
-                                unsafe {
-                                    let tok_slice = std::slice::from_raw_parts(tokens.as_ptr(), tokens.len());
-                                    let src_slice = std::str::from_utf8_unchecked(std::slice::from_raw_parts(source.as_ptr(), source.len()));
-                                    parser.reset(tok_slice, src_slice);
-                                    let _decls = parser.parse_program(&mut arena);
-                                    parser.reset(&[], "");
-                                }
+                                let mut parser = Parser::new_with_scratch(tokens.as_slice(), &source, scratch).with_lazy_bodies(true);
+                                let _decls = parser.parse_program(&mut arena);
+                                scratch = parser.take_scratch();
 
                                 results.push(ParsedFile {
                                     path: path.clone(),
@@ -107,7 +103,7 @@ impl ParallelPipeline {
             for _ in 0..num_threads {
                 let handle = s.spawn(|| {
                     let mut results = Vec::with_capacity(sources.len() / num_threads + CHUNK_SIZE);
-                    let mut parser = Parser::new(&[], "").with_lazy_bodies(true);
+                    let mut scratch = ParserScratch::new();
 
                     loop {
                         let start_idx = next_chunk.fetch_add(CHUNK_SIZE, std::sync::atomic::Ordering::Relaxed);
@@ -124,13 +120,9 @@ impl ParallelPipeline {
                             let mut lexer = Lexer::new(source_str);
                             lexer.lex(&mut tokens);
 
-                            unsafe {
-                                let tok_slice = std::slice::from_raw_parts(tokens.as_ptr(), tokens.len());
-                                let src_slice = std::str::from_utf8_unchecked(std::slice::from_raw_parts(source_str.as_ptr(), source_str.len()));
-                                parser.reset(tok_slice, src_slice);
-                                let _decls = parser.parse_program(&mut arena);
-                                parser.reset(&[], "");
-                            }
+                            let mut parser = Parser::new_with_scratch(tokens.as_slice(), source_str, scratch).with_lazy_bodies(true);
+                            let _decls = parser.parse_program(&mut arena);
+                            scratch = parser.take_scratch();
 
                             results.push(ParsedFile {
                                 path: PathBuf::new(),

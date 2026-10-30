@@ -336,3 +336,53 @@ fn test_error_struct_call_unknown_field() {
     );
 }
 
+#[test]
+fn test_error_double_mutable_borrow_in_call() {
+    let src = r#"
+struct Point:
+    x: int
+    y: int
+
+fn mutate_both(mut a: Point, mut b: Point):
+    a.x += 1
+
+fn main() -> int:
+    p = Point(x: 1, y: 2)
+    mutate_both(p, p)
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for double mutable borrow of same variable");
+    assert!(
+        errors.iter().any(|e| e.contains("Cannot borrow p as mutable while already borrowed")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_error_use_after_move_inside_if() {
+    let src = r#"
+struct Point:
+    x: int
+    y: int
+
+fn consume(own p: Point):
+    pass
+
+fn main() -> int:
+    p = Point(x: 1, y: 2)
+    if true:
+        consume(p)
+        consume(p)
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for double move inside if body");
+    assert!(
+        errors.iter().any(|e| e.contains("Use of moved value: p")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+

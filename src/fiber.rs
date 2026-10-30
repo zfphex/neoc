@@ -17,17 +17,25 @@ pub struct Fiber {
     pub state: FiberState,
 }
 
+#[allow(dead_code)]
+extern "C" fn fiber_exit() {
+    std::process::abort();
+}
+
 impl Fiber {
     pub fn new(id: u32, stack_size: usize, entry: extern "C" fn()) -> Self {
         let size = (stack_size + 4095) & !4095;
         let layout = Layout::from_size_align(size, 16).unwrap();
         let stack_base = unsafe { alloc_zeroed(layout) };
+        assert!(!stack_base.is_null(), "OOM in Fiber stack allocation");
 
         let stack_top = unsafe { stack_base.add(size) };
         let mut sp = stack_top;
 
         #[cfg(target_arch = "x86_64")]
         unsafe {
+            sp = sp.sub(8);
+            *(sp as *mut usize) = fiber_exit as usize;
             sp = sp.sub(8);
             *(sp as *mut usize) = entry as usize;
 
@@ -153,7 +161,6 @@ pub unsafe fn switch_context(from_sp: *mut *mut u8, to_sp: *mut u8) {
                 "pop rbp",
                 from_sp = in(reg) from_sp,
                 to_sp = in(reg) to_sp,
-                options(nostack)
             );
         }
     }
@@ -188,7 +195,6 @@ pub unsafe fn switch_context(from_sp: *mut *mut u8, to_sp: *mut u8) {
                 from_sp = in(reg) from_sp,
                 to_sp = in(reg) to_sp,
                 tmp = out(reg) _,
-                options(nostack)
             );
         }
     }

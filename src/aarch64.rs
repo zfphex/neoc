@@ -40,6 +40,8 @@ pub enum AReg {
 pub enum ArmCond {
     Eq = 0,
     Ne = 1,
+    Hs = 2,
+    Lo = 3,
     Ge = 10,
     Lt = 11,
     Gt = 12,
@@ -286,6 +288,8 @@ impl Arm64Assembler {
             ArmCond::Le => ArmCond::Gt as u32,
             ArmCond::Gt => ArmCond::Le as u32,
             ArmCond::Ge => ArmCond::Lt as u32,
+            ArmCond::Hs => ArmCond::Lo as u32,
+            ArmCond::Lo => ArmCond::Hs as u32,
         };
         self.emit_u32(0x9A9F07E0 | (inv << 12) | rd);
     }
@@ -459,24 +463,39 @@ impl Arm64Assembler {
         self.code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
     }
 
+    pub fn b_cond(&mut self, cond: ArmCond, word_offset: i32) {
+        let imm19 = (word_offset as u32) & 0x7FFFF;
+        let c = cond as u32;
+        self.emit_u32(0x54000000 | (imm19 << 5) | c);
+    }
+
+    pub fn brk(&mut self, imm16: u16) {
+        self.emit_u32(0xD4200000 | ((imm16 as u32) << 5));
+    }
+
     pub fn backpatch(&mut self, symbol_offsets: &[Option<usize>]) {
         for reloc in &self.relocs {
             if let Some(Some(target_off)) = symbol_offsets.get(reloc.symbol_id as usize) {
                 let diff = (*target_off as i64) - (reloc.patch_offset as i64);
                 let current_insn = u32::from_le_bytes(
-                    self.code[reloc.patch_offset..reloc.patch_offset + 4].try_into().unwrap()
+                    self.code[reloc.patch_offset..reloc.patch_offset + 4]
+                        .try_into()
+                        .unwrap(),
                 );
                 if (current_insn & 0x1F000000) == 0x10000000 {
                     // adr Xd, <diff>
                     let rd = current_insn & 0x1F;
                     let imm21 = (diff as u32) & 0x1FFFFF;
-                    let insn = 0x10000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd;
-                    self.code[reloc.patch_offset..reloc.patch_offset + 4].copy_from_slice(&insn.to_le_bytes());
+                    let insn =
+                        0x10000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd;
+                    self.code[reloc.patch_offset..reloc.patch_offset + 4]
+                        .copy_from_slice(&insn.to_le_bytes());
                 } else {
                     // bl <diff>
                     let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
                     let insn = 0x94000000 | imm26;
-                    self.code[reloc.patch_offset..reloc.patch_offset + 4].copy_from_slice(&insn.to_le_bytes());
+                    self.code[reloc.patch_offset..reloc.patch_offset + 4]
+                        .copy_from_slice(&insn.to_le_bytes());
                 }
             }
         }

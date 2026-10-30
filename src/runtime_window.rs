@@ -60,7 +60,7 @@ pub extern "C" fn neolang_window_create(title_ptr: *const u8, width: i32, height
                 ptr = ptr.add(1);
             }
             let mut len = 0;
-            while *ptr.add(len) != 0 && *ptr.add(len) != b'"' && *ptr.add(len) != b'\n' && len < 256 {
+            while len < 256 && *ptr.add(len) != 0 && *ptr.add(len) != b'"' && *ptr.add(len) != b'\n' {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);

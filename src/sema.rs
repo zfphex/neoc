@@ -175,6 +175,7 @@ pub enum VarState {
     Moved,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct VarInfo {
     pub span: (u32, u32),
     pub ty: SemType,
@@ -378,6 +379,13 @@ impl Sema {
                             self.errors.push(format!("Struct {} field {} cannot be a slice", sname_str, fname_str));
                         }
                         let size = fty.size_bytes(self);
+                        let align = match fty {
+                            SemType::I8 | SemType::U8 | SemType::Bool => 1,
+                            SemType::I16 | SemType::U16 => 2,
+                            SemType::I32 | SemType::U32 | SemType::F32 => 4,
+                            _ => 8,
+                        };
+                        offset = (offset + align - 1) & !(align - 1);
                         let mut is_new = false;
                         let fname_arc = field_interner
                             .entry(fname_str)
@@ -2193,10 +2201,67 @@ impl FunctionValidator {
                 }
             }
             StmtKind::Expr(e) => {
-                if !matches!(arena.exprs[e.0 as usize], ExprKind::If(..) | ExprKind::IfLet(..) | ExprKind::Match(..)) {
-                    let _ = self.infer_expr_type(sema, arena, src, e);
+                if (e.0 as usize) < arena.exprs.len() {
+                    match arena.exprs[e.0 as usize] {
+                        ExprKind::If(cond, then_body, else_body) => {
+                            self.check_expr(sema, arena, src, cond);
+                            let var_mark = self.vars.len();
+                            let saved_vars = self.vars.clone();
+                            for &s in arena.stmt_slice(then_body) {
+                                self.check_stmt(sema, arena, src, s, from_source, false);
+                            }
+                            self.vars.truncate(var_mark);
+                            let then_vars = self.vars.clone();
+
+                            self.vars = saved_vars;
+                            if !else_body.is_empty() {
+                                for &s in arena.stmt_slice(else_body) {
+                                    self.check_stmt(sema, arena, src, s, from_source, false);
+                                }
+                                self.vars.truncate(var_mark);
+                            }
+                            for i in 0..self.vars.len() {
+                                if i < then_vars.len() {
+                                    if else_body.is_empty() {
+                                        self.vars[i].state = then_vars[i].state;
+                                    } else if then_vars[i].state == VarState::Moved && self.vars[i].state == VarState::Moved {
+                                        self.vars[i].state = VarState::Moved;
+                                    }
+                                }
+                            }
+                        }
+                        ExprKind::IfLet(pat, expr, then_body, else_body) => {
+                            self.check_expr(sema, arena, src, expr);
+                            let var_mark = self.vars.len();
+                            self.register_pattern_vars(sema, arena, src, pat);
+                            for &s in arena.stmt_slice(then_body) {
+                                self.check_stmt(sema, arena, src, s, from_source, false);
+                            }
+                            self.vars.truncate(var_mark);
+                            if !else_body.is_empty() {
+                                for &s in arena.stmt_slice(else_body) {
+                                    self.check_stmt(sema, arena, src, s, from_source, false);
+                                }
+                                self.vars.truncate(var_mark);
+                            }
+                        }
+                        ExprKind::Match(expr, arms) => {
+                            self.check_expr(sema, arena, src, expr);
+                            for arm in arena.match_arm_slice(arms) {
+                                let var_mark = self.vars.len();
+                                self.register_pattern_vars(sema, arena, src, arm.pat);
+                                for &s in arena.stmt_slice(arm.body) {
+                                    self.check_stmt(sema, arena, src, s, from_source, false);
+                                }
+                                self.vars.truncate(var_mark);
+                            }
+                        }
+                        _ => {
+                            let _ = self.infer_expr_type(sema, arena, src, e);
+                            self.check_expr(sema, arena, src, e);
+                        }
+                    }
                 }
-                self.check_expr(sema, arena, src, e);
                 if is_last {
                     if let Some(source_name) = from_source {
                         if !self.expr_references_ident(arena, src, e, source_name) {
@@ -2241,6 +2306,7 @@ impl FunctionValidator {
                     None
                 };
 
+                let mut temporary_borrows = Vec::new();
                 for (i, &arg) in arg_slice.iter().enumerate() {
                     self.check_expr(sema, arena, src, arg);
                     let mode = callee_id.and_then(|id| {
@@ -2259,13 +2325,28 @@ impl FunctionValidator {
                                         if let Err(e) = self.check_borrow_mut(src, vidx) {
                                             self.errors.push(e);
                                         } else {
-                                            self.vars[vidx].borrow_count -= 1;
+                                            temporary_borrows.push(vidx);
                                         }
                                     }
-                                    PassMode::Borrow => {}
+                                    PassMode::Borrow => {
+                                        if vidx < self.vars.len() {
+                                            if self.vars[vidx].state == VarState::Moved {
+                                                let vname = &src[self.vars[vidx].span.0 as usize..self.vars[vidx].span.0 as usize + self.vars[vidx].span.1 as usize];
+                                                self.errors.push(format!("Use of moved value: {}", vname));
+                                            } else {
+                                                self.vars[vidx].borrow_count += 1;
+                                                temporary_borrows.push(vidx);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+                for vidx in temporary_borrows {
+                    if vidx < self.vars.len() && self.vars[vidx].borrow_count > 0 {
+                        self.vars[vidx].borrow_count -= 1;
                     }
                 }
             }

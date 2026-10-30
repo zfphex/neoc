@@ -239,6 +239,11 @@ impl Assembler {
         self.emit_u32(rel32 as u32);
     }
 
+    pub fn ud2(&mut self) {
+        self.emit_u8(0x0F);
+        self.emit_u8(0x0B);
+    }
+
     pub fn call_rel32(&mut self, symbol_id: u32) {
         self.emit_u8(0xE8);
         let patch_offset = self.code.len();

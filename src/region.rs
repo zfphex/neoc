@@ -23,6 +23,10 @@ impl Region {
     }
 
     pub fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
+        if size == 0 {
+            return std::ptr::NonNull::dangling().as_ptr();
+        }
+        let align = align.max(1);
         let align_mask = align - 1;
         let curr = self.current_ptr as usize;
         let aligned = (curr + align_mask) & !align_mask;
@@ -36,6 +40,7 @@ impl Region {
         let alloc_size = self.chunk_size.max(size + align);
         let layout = Layout::from_size_align(alloc_size, 64).unwrap();
         let new_block = unsafe { alloc(layout) };
+        assert!(!new_block.is_null(), "OOM in Region allocator");
 
         self.blocks.push((new_block, alloc_size));
         self.end_ptr = unsafe { new_block.add(alloc_size) };
@@ -47,7 +52,10 @@ impl Region {
         aligned_addr as *mut u8
     }
 
-    pub fn alloc_slice<T: Copy>(&mut self, items: &[T]) -> &'static mut [T] {
+    pub fn alloc_slice<T: Copy>(&mut self, items: &[T]) -> &mut [T] {
+        if items.is_empty() {
+            return &mut [];
+        }
         let size = std::mem::size_of::<T>() * items.len();
         let align = std::mem::align_of::<T>();
         let ptr = self.alloc(size, align) as *mut T;

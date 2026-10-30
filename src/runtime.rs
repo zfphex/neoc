@@ -10,9 +10,23 @@ pub extern "C" fn neolang_print_f64(val: f64) {
     println!("{}", val);
 }
 
+thread_local! {
+    static RUNTIME_REGION: std::cell::RefCell<crate::region::Region> = std::cell::RefCell::new(crate::region::Region::new());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_alloc(size: usize, align: usize) -> *mut u8 {
+    RUNTIME_REGION.with(|r| r.borrow_mut().alloc(size, align))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn neolang_print_str(ptr: *const u8, len: usize) {
-    let s = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) };
+    if ptr.is_null() || len == 0 {
+        println!();
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let s = String::from_utf8_lossy(slice);
     println!("{}", s);
 }
 
@@ -62,6 +76,7 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_spawn_task" => Some(neolang_spawn_task as *const () as usize),
         "neolang_join_task" => Some(neolang_join_task as *const () as usize),
         "neolang_parallel_dispatch" => Some(neolang_parallel_dispatch as *const () as usize),
+        "neolang_alloc" => Some(neolang_alloc as *const () as usize),
 
         #[cfg(feature = "window")]
         "neolang_window_create" => Some(crate::runtime_window::neolang_window_create as *const () as usize),
@@ -120,6 +135,7 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("neolang_spawn_task".to_string(), neolang_spawn_task as *const () as usize);
     map.insert("neolang_join_task".to_string(), neolang_join_task as *const () as usize);
     map.insert("neolang_parallel_dispatch".to_string(), neolang_parallel_dispatch as *const () as usize);
+    map.insert("neolang_alloc".to_string(), neolang_alloc as *const () as usize);
 
     #[cfg(feature = "window")]
     {

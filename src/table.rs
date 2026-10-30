@@ -58,7 +58,7 @@ impl TableStorage {
         let mut columns = Vec::with_capacity(num_columns as usize);
         for &elem_size in column_elem_sizes {
             let padded_rows = ((capacity + 15) & !15) as usize;
-            let col_bytes = (padded_rows * elem_size + 63) & !63;
+            let col_bytes = ((padded_rows * elem_size + 63) & !63).max(64);
             let layout = Layout::from_size_align(col_bytes, 64).unwrap();
             let col_ptr = unsafe { alloc_zeroed(layout) };
             columns.push(col_ptr);
@@ -111,7 +111,8 @@ impl TableStorage {
         for (c_idx, col_ptr) in self.columns.iter_mut().enumerate() {
             let elem_size = self.column_elem_sizes[c_idx];
             let old_bytes = (((self.capacity + 15) & !15) as usize * elem_size + 63) & !63;
-            let new_bytes = (padded_cap * elem_size + 63) & !63;
+            let old_bytes = old_bytes.max(64);
+            let new_bytes = ((padded_cap * elem_size + 63) & !63).max(64);
 
             let old_layout = Layout::from_size_align(old_bytes, 64).unwrap();
             let new_layout = Layout::from_size_align(new_bytes, 64).unwrap();
@@ -155,7 +156,7 @@ impl TableStorage {
     }
 
     pub fn destroy(&mut self, handle: Handle) -> bool {
-        if handle.slot_idx >= self.slots_capacity {
+        if handle.slot_idx >= self.slots_capacity || self.count == 0 {
             return false;
         }
 
@@ -166,6 +167,10 @@ impl TableStorage {
             }
 
             let victim_dense = slot.dense_idx;
+            if victim_dense >= self.count || *self.dense_to_slot.add(victim_dense as usize) != handle.slot_idx {
+                return false;
+            }
+
             let last_dense = self.count - 1;
 
             if victim_dense != last_dense {
@@ -194,12 +199,12 @@ impl TableStorage {
     }
 
     pub fn get_row(&self, handle: Handle) -> Option<u32> {
-        if handle.slot_idx >= self.slots_capacity {
+        if handle.slot_idx >= self.slots_capacity || self.count == 0 {
             return None;
         }
         unsafe {
             let slot = &*self.slots.add(handle.slot_idx as usize);
-            if slot.generation == handle.generation {
+            if slot.generation == handle.generation && slot.dense_idx < self.count && *self.dense_to_slot.add(slot.dense_idx as usize) == handle.slot_idx {
                 Some(slot.dense_idx)
             } else {
                 None
@@ -238,10 +243,28 @@ impl Drop for TableStorage {
             let padded_rows = ((self.capacity + 15) & !15) as usize;
             for (c_idx, &col_ptr) in self.columns.iter().enumerate() {
                 let elem_size = self.column_elem_sizes[c_idx];
-                let col_bytes = (padded_rows * elem_size + 63) & !63;
+                let col_bytes = ((padded_rows * elem_size + 63) & !63).max(64);
                 let layout = Layout::from_size_align(col_bytes, 64).unwrap();
                 dealloc(col_ptr, layout);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_table_empty_destroy_and_zero_size() {
+        let mut table = TableStorage::new(&[0, 4], 0);
+        assert!(!table.destroy(Handle { slot_idx: 0, generation: 1 }));
+        assert_eq!(table.get_row(Handle { slot_idx: 0, generation: 1 }), None);
+
+        let h1 = table.spawn();
+        assert_eq!(table.get_row(h1), Some(0));
+        assert!(table.destroy(h1));
+        assert_eq!(table.get_row(h1), None);
+        assert!(!table.destroy(h1));
     }
 }
