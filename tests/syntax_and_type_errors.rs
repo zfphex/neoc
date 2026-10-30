@@ -240,3 +240,99 @@ fn test_sema_error_strict_equality_type_mismatch() {
     );
 }
 
+#[test]
+fn test_error_undefined_function_call() {
+    let src = "fn main() -> int:\n    bad_function_call(1, 2)\n    return 0\n";
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for undefined function call");
+    assert!(
+        errors.iter().any(|e| e.contains("Unknown function or type 'bad_function_call'")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_error_field_access_on_non_struct() {
+    let src = "fn main() -> int:\n    x = 42\n    return x.foo\n";
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for accessing field on integer");
+    assert!(
+        errors.iter().any(|e| e.contains("Cannot access field 'foo' on")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_error_indexing_non_indexable() {
+    let src = "fn main() -> int:\n    b = true\n    return b[0]\n";
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for indexing boolean");
+    assert!(
+        errors.iter().any(|e| e.contains("Cannot index expression of type Bool")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_error_undefined_method_call() {
+    let src = "fn main() -> int:\n    x = 42\n    return x.nonexistent_method()\n";
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for calling undefined method");
+    assert!(
+        errors.iter().any(|e| e.contains("Unknown method 'nonexistent_method'")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_error_undefined_variable_in_expression() {
+    let src = "fn main() -> int:\n    return undefined_var + 1\n";
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for undefined variable");
+    assert!(
+        errors.iter().any(|e| e.contains("Cannot find value 'undefined_var'")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_error_non_exhaustive_match_enum() {
+    let src = "enum Color:\n    Red\n    Green\n    Blue\nfn main() -> int:\n    c = Color.Red\n    match c:\n        Color.Red:\n            return 1\n    return 0\n";
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for non-exhaustive match");
+    assert!(
+        errors.iter().any(|e| e.contains("Non-exhaustive match: variant 'Color.Green' not covered") || e.contains("Non-exhaustive match: variant 'Color.Blue' not covered")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_error_field_assignment_type_mismatch() {
+    let src = "struct Point:\n    x: int\n    y: int\nfn main() -> int:\n    p = Point(x: 1, y: 2)\n    p.x = \"string\"\n    return 0\n";
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for assigning string to int field");
+    assert!(
+        errors.iter().any(|e| e.contains("Cannot assign Str to field 'x' of type I32")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_error_struct_call_unknown_field() {
+    let src = "struct Point:\n    x: int\n    y: int\nfn main() -> int:\n    p = Point(x: 1, z: 2)\n    return 0\n";
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for initializing struct with unknown field");
+    assert!(
+        errors.iter().any(|e| e.contains("Struct 'Point' has no field 'z'")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
