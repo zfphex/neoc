@@ -94,9 +94,10 @@ fn test_massive_2m_line_stress_and_telemetry() {
 
     let t_total_start = Instant::now();
 
-    // 1. File Read / Ingestion
+    // 1. File Read / Ingestion (Zero-Copy Mmap)
     let t_read_start = Instant::now();
-    let src = std::fs::read_to_string(bench_path).expect("Read benchmark file to string");
+    let mmap = neolang::mmap::MmapFile::open(bench_path).expect("Mmap benchmark file");
+    let src = unsafe { mmap.as_str_unchecked() };
     let t_read = t_read_start.elapsed();
 
     // 2. Lexing Phase

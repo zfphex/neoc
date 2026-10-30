@@ -112,9 +112,10 @@ fn main() {
 
     let t_start = Instant::now();
 
-    // Ingestion
+    // Ingestion (Zero-Copy Mmap)
     let t_read_start = Instant::now();
-    let src = std::fs::read_to_string(bench_path).expect("Read file");
+    let mmap = neolang::mmap::MmapFile::open(bench_path).expect("Mmap file");
+    let src = unsafe { mmap.as_str_unchecked() };
     let t_read = t_read_start.elapsed();
 
     // Lexing

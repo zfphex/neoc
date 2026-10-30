@@ -8,6 +8,7 @@ pub mod fiber;
 pub mod jit;
 pub mod lexer;
 pub mod macho;
+pub mod mmap;
 pub mod parallel;
 pub mod parser;
 pub mod pe;

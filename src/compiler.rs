@@ -34,6 +34,60 @@ struct LoopContext {
     continue_patches: Vec<usize>,
 }
 
+#[derive(Clone, Debug)]
+pub struct FlatVarMap<K: PartialEq, V> {
+    entries: Vec<(K, V)>,
+}
+
+impl<K: PartialEq, V> FlatVarMap<K, V> {
+    #[inline(always)]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(32),
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline(always)]
+    pub fn insert(&mut self, key: K, val: V) {
+        for (k, v) in self.entries.iter_mut().rev() {
+            if *k == key {
+                *v = val;
+                return;
+            }
+        }
+        self.entries.push((key, val));
+    }
+
+    #[inline(always)]
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + PartialEq,
+    {
+        self.entries.iter().rev().find(|(k, _)| k.borrow() == key).map(|(_, v)| v)
+    }
+
+    #[inline(always)]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + PartialEq,
+    {
+        self.get(key).is_some()
+    }
+}
+
+impl<K: PartialEq, V> Default for FlatVarMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[allow(dead_code)]
 pub struct Compiler<'a> {
     pub arena: &'a AstArena,
@@ -50,8 +104,8 @@ pub struct Compiler<'a> {
     pub owned_tokens: Option<Tokens>,
     pub reachability: bool,
     pub parallel: Option<bool>,
-    var_map: FxHashMap<&'a str, VarLoc>,
-    var_types: FxHashMap<&'a str, SemType>,
+    var_map: FlatVarMap<&'a str, VarLoc>,
+    var_types: FlatVarMap<&'a str, SemType>,
     reg_alloc: RegAlloc,
     loop_stack: Vec<LoopContext>,
     scope_tasks: Vec<i32>,
@@ -83,8 +137,8 @@ impl<'a> Compiler<'a> {
             owned_tokens: None,
             reachability: false,
             parallel: None,
-            var_map: FxHashMap::default(),
-            var_types: FxHashMap::default(),
+            var_map: FlatVarMap::new(),
+            var_types: FlatVarMap::new(),
             reg_alloc: RegAlloc::new(),
             loop_stack: Vec::new(),
             scope_tasks: Vec::new(),
@@ -258,9 +312,13 @@ impl<'a> Compiler<'a> {
             if !visited.insert(path.clone()) {
                 continue;
             }
-            let content = std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            let mmap = crate::mmap::MmapFile::open(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            let content = mmap.as_str().map_err(|e| format!("{}: {}", path.display(), e))?;
+            if combined_src.capacity() == 0 {
+                combined_src.reserve(content.len() + 1);
+            }
             let base_offset = combined_src.len() as u32;
-            combined_src.push_str(&content);
+            combined_src.push_str(content);
             combined_src.push('\n');
 
             let mut lexer = Lexer::new_with_offset(&content, base_offset);

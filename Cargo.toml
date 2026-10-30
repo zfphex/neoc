@@ -26,6 +26,10 @@ path = "benches/generate_massive_bench.rs"
 name = "massive_benchmark_runner"
 path = "benches/massive_benchmark_runner.rs"
 
+[[bin]]
+name = "test_mmap_madvise"
+path = "benches/test_mmap_madvise.rs"
+
 [[bench]]
 name = "frontend_benchmarks"
 harness = false
