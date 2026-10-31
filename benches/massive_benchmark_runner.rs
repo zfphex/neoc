@@ -1,8 +1,7 @@
 use neolang::ast::AstArena;
 use neolang::compiler::Compiler;
-use neolang::jit::JitEngine;
 use neolang::lexer::Lexer;
-use neolang::parser::{Parser, ParserScratch};
+use neolang::parser::Parser;
 use neolang::sema::Sema;
 use std::path::Path;
 use std::time::Instant;
@@ -123,12 +122,10 @@ fn main() {
     let t_lex = t_lex_start.elapsed();
     let token_count = tokens.len();
 
-    // Parsing
+    // Parsing (Parallel Chunked Parser)
     let mut arena = AstArena::new();
-    let parser_scratch = ParserScratch::new();
     let t_parse_start = Instant::now();
-    let mut parser = Parser::new_with_scratch(&tokens, &src, parser_scratch).with_lazy_bodies(true);
-    let decls = parser.parse_program(&mut arena);
+    let (decls, _diags) = Parser::parse_program_parallel(&tokens, &src, &mut arena, 0);
     let t_parse = t_parse_start.elapsed();
     let _decl_count = decls.len as usize;
 
@@ -140,12 +137,15 @@ fn main() {
 
     // Codegen
     let t_codegen_start = Instant::now();
-    let mut compiler = Compiler::new(&mut arena, &src, &sema).with_tokens(&tokens);
-    let module = compiler.compile_program(decls);
+    let mut compiler = Compiler::new(&mut arena, &src, &sema)
+        .with_tokens(&tokens)
+        .with_direct_jit(true);
+    let mut module = compiler.compile_program(decls);
     let t_codegen = t_codegen_start.elapsed();
 
     let total_time = t_start.elapsed();
     let peak_rss = get_peak_rss_mb();
+    let code_size_bytes = module.jit.as_ref().map(|j| j.size).unwrap_or(module.asm.code.len());
 
     println!(
         "┌─────────────────────────────┬──────────────┬─────────────────────────────────────┐"
@@ -182,7 +182,7 @@ fn main() {
     println!(
         "│ 4/5. Codegen & JIT Assembly │ {:12.2?} │ {:8.2} MB machine code              │",
         t_codegen,
-        module.asm.code.len() as f64 / (1024.0 * 1024.0)
+        code_size_bytes as f64 / (1024.0 * 1024.0)
     );
     println!(
         "├─────────────────────────────┼──────────────┼─────────────────────────────────────┤"
@@ -204,7 +204,7 @@ fn main() {
     }
 
     let entry = module.entry_point.expect("main entry point found");
-    let jit = JitEngine::new(&module.asm.code).expect("JIT Engine memory commit");
+    let jit = module.get_or_create_jit().expect("JIT Engine memory commit");
     let t_exec = Instant::now();
     let checksum = jit.exec_at_offset(entry);
     let exec_duration = t_exec.elapsed();

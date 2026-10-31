@@ -188,7 +188,7 @@ impl Tokens {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             items: Vec::with_capacity(cap),
-            source_map: SourceMap::with_capacity(cap / 16),
+            source_map: SourceMap::with_capacity(cap / 6),
         }
     }
 

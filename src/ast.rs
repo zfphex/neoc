@@ -359,6 +359,123 @@ impl AstArena {
         self.match_arms.truncate(cp.match_arms);
     }
 
+    pub fn merge(&mut self, mut local: AstArena) -> (u32, u32) {
+        let base_decls = self.decls.len() as u32;
+        let base_types = self.types.len() as u32;
+        let base_type_list = self.type_list.len() as u32;
+        let base_params = self.params.len() as u32;
+        let base_set_params = self.set_params.len() as u32;
+        let base_variants = self.variants.len() as u32;
+        let base_proto_slots = self.proto_slots.len() as u32;
+        let base_bind_mappings = self.bind_mappings.len() as u32;
+        let base_exprs = self.exprs.len() as u32;
+        let _base_expr_list = self.expr_list.len() as u32;
+        let base_span_list = self.span_list.len() as u32;
+        let _base_stmts = self.stmts.len() as u32;
+        let _base_stmt_list = self.stmt_list.len() as u32;
+
+        for d in &mut local.decls {
+            match d {
+                DeclKind::Use(_) => {}
+                DeclKind::Struct { fields, .. } => {
+                    fields.start += base_params;
+                }
+                DeclKind::Enum { variants, .. } => {
+                    variants.start += base_variants;
+                }
+                DeclKind::Function { params, return_type, set_params, .. } => {
+                    params.start += base_params;
+                    if let Some(rty) = return_type {
+                        rty.0 += base_types;
+                    }
+                    set_params.start += base_set_params;
+                }
+                DeclKind::Table { fields, .. } => {
+                    fields.start += base_params;
+                }
+                DeclKind::Sys { params, .. } => {
+                    params.start += base_params;
+                }
+                DeclKind::View { fields, .. } => {
+                    fields.start += base_params;
+                }
+                DeclKind::Proto { slots, .. } => {
+                    slots.start += base_proto_slots;
+                }
+                DeclKind::Bind { mappings, .. } => {
+                    mappings.start += base_bind_mappings;
+                }
+            }
+        }
+
+        for p in &mut local.params {
+            p.ty.0 += base_types;
+        }
+
+        for sp in &mut local.set_params {
+            sp.ty.0 += base_types;
+            sp.default_val.0 += base_exprs;
+        }
+
+        for v in &mut local.variants {
+            if let Some(pl) = &mut v.payload {
+                pl.start += base_type_list;
+            }
+        }
+
+        for ps in &mut local.proto_slots {
+            ps.params.start += base_params;
+            if let Some(rty) = &mut ps.return_type {
+                rty.0 += base_types;
+            }
+            ps.reads.start += base_span_list;
+            ps.writes.start += base_span_list;
+        }
+
+        for tk in &mut local.types {
+            match tk {
+                TypeKind::Named(_) => {}
+                TypeKind::Generic(_, args) => {
+                    args.start += base_type_list;
+                }
+                TypeKind::Slice(inner) => {
+                    inner.0 += base_types;
+                }
+            }
+        }
+
+        for tid in &mut local.type_list {
+            tid.0 += base_types;
+        }
+
+        for did in &mut local.decl_list {
+            did.0 += base_decls;
+        }
+
+        let local_decls_count = local.decls.len() as u32;
+
+        self.decls.append(&mut local.decls);
+        self.decl_list.append(&mut local.decl_list);
+        self.types.append(&mut local.types);
+        self.type_list.append(&mut local.type_list);
+        self.params.append(&mut local.params);
+        self.set_params.append(&mut local.set_params);
+        self.variants.append(&mut local.variants);
+        self.proto_slots.append(&mut local.proto_slots);
+        self.bind_mappings.append(&mut local.bind_mappings);
+        self.exprs.append(&mut local.exprs);
+        self.expr_list.append(&mut local.expr_list);
+        self.span_list.append(&mut local.span_list);
+        self.stmts.append(&mut local.stmts);
+        self.stmt_list.append(&mut local.stmt_list);
+        self.patterns.append(&mut local.patterns);
+        self.pattern_list.append(&mut local.pattern_list);
+        self.named_args.append(&mut local.named_args);
+        self.match_arms.append(&mut local.match_arms);
+
+        (base_decls, local_decls_count)
+    }
+
     pub fn new() -> Self {
         Self {
             exprs: Vec::with_capacity(512),

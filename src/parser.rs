@@ -81,6 +81,7 @@ pub struct Parser<'a> {
     src: &'a str,
     pos: usize,
     pub lazy_bodies: bool,
+    pub base_token_offset: u32,
     pub diagnostics: Vec<Diagnostic>,
     scratch_decls: Vec<DeclId>,
     scratch_stmts: Vec<StmtId>,
@@ -108,6 +109,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             lazy_bodies: false,
+            base_token_offset: 0,
             diagnostics: scratch.scratch_diagnostics,
             scratch_decls: scratch.scratch_decls,
             scratch_stmts: scratch.scratch_stmts,
@@ -127,6 +129,11 @@ impl<'a> Parser<'a> {
 
     pub fn with_lazy_bodies(mut self, lazy: bool) -> Self {
         self.lazy_bodies = lazy;
+        self
+    }
+
+    pub fn with_base_token_offset(mut self, offset: u32) -> Self {
+        self.base_token_offset = offset;
         self
     }
 
@@ -966,7 +973,7 @@ impl<'a> Parser<'a> {
         self.match_kind(TokenKind::Dedent);
 
         FunctionBody::LazyTokens {
-            start_token,
+            start_token: start_token + self.base_token_offset,
             token_count: end_token.saturating_sub(start_token),
         }
     }
@@ -1658,4 +1665,137 @@ impl<'a> Parser<'a> {
     fn is_at_end(&self) -> bool {
         self.pos >= self.tokens.len() || self.tokens[self.pos].kind() == TokenKind::Eof
     }
+
+    pub fn parse_program_parallel(
+        tokens: &'a [Token],
+        src: &'a str,
+        master_arena: &mut AstArena,
+        mut num_threads: usize,
+    ) -> (List<DeclId>, Vec<Diagnostic>) {
+        if num_threads == 0 {
+            num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+        }
+        let chunks = find_chunk_boundaries(tokens, src, num_threads);
+        if chunks.len() <= 1 {
+            let mut parser = Parser::new(tokens, src).with_lazy_bodies(true);
+            let decls = parser.parse_program(master_arena);
+            return (decls, parser.diagnostics);
+        }
+
+        let results: Vec<(AstArena, Vec<Diagnostic>)> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(chunks.len());
+            for (start, end) in chunks {
+                let chunk_tokens = &tokens[start..end];
+                let base_offset = start as u32;
+                handles.push(s.spawn(move || {
+                    let mut local_arena = AstArena::new();
+                    let mut parser = Parser::new(chunk_tokens, src)
+                        .with_lazy_bodies(true)
+                        .with_base_token_offset(base_offset);
+                    parser.parse_program(&mut local_arena);
+                    (local_arena, parser.diagnostics)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let initial_len = master_arena.decl_list.len() as u32;
+        let mut all_diagnostics = Vec::new();
+        for (local_arena, diags) in results {
+            all_diagnostics.extend(diags);
+            master_arena.merge(local_arena);
+        }
+        let final_len = master_arena.decl_list.len() as u32;
+        let decls = List::new(initial_len, final_len - initial_len);
+        (decls, all_diagnostics)
+    }
+}
+
+#[inline]
+pub fn is_top_level_decl_boundary(tokens: &[Token], src: &str, i: usize) -> bool {
+    if i >= tokens.len() {
+        return false;
+    }
+    let tok = tokens[i];
+    let is_decl_starter = matches!(
+        tok.kind(),
+        TokenKind::Fn
+            | TokenKind::Struct
+            | TokenKind::Enum
+            | TokenKind::Table
+            | TokenKind::Sys
+            | TokenKind::View
+            | TokenKind::Proto
+            | TokenKind::Bind
+            | TokenKind::Use
+    );
+    if !is_decl_starter {
+        return false;
+    }
+    let start = tok.start() as usize;
+    if start == 0 || (start == 3 && src.as_bytes().starts_with(b"\xef\xbb\xbf")) {
+        return true;
+    }
+    let src_bytes = src.as_bytes();
+    if start <= src_bytes.len() && src_bytes[start - 1] == b'\n' {
+        return true;
+    }
+    false
+}
+
+pub fn find_chunk_boundaries(tokens: &[Token], src: &str, num_chunks: usize) -> Vec<(usize, usize)> {
+    if tokens.is_empty() || num_chunks <= 1 {
+        return vec![(0, tokens.len())];
+    }
+
+    let t_len = tokens.len();
+    let mut boundaries = Vec::with_capacity(num_chunks + 1);
+    boundaries.push(0);
+
+    for k in 1..num_chunks {
+        let target = (t_len * k) / num_chunks;
+        let mut found = None;
+
+        // Search forward from target
+        for pos in target..t_len {
+            if is_top_level_decl_boundary(tokens, src, pos) {
+                found = Some(pos);
+                break;
+            }
+        }
+
+        // If not found forward, search backward from target
+        if found.is_none() {
+            let prev_bound = *boundaries.last().unwrap();
+            if target > prev_bound + 1 {
+                for pos in (prev_bound + 1..target).rev() {
+                    if is_top_level_decl_boundary(tokens, src, pos) {
+                        found = Some(pos);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(b) = found {
+            if b > *boundaries.last().unwrap() && b < t_len {
+                boundaries.push(b);
+            }
+        }
+    }
+
+    boundaries.push(t_len);
+
+    let mut chunks = Vec::with_capacity(boundaries.len() - 1);
+    for i in 0..boundaries.len() - 1 {
+        let start = boundaries[i];
+        let end = boundaries[i + 1];
+        if start < end {
+            chunks.push((start, end));
+        }
+    }
+    if chunks.is_empty() {
+        chunks.push((0, t_len));
+    }
+    chunks
 }

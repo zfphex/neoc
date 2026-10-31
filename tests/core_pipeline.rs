@@ -1546,6 +1546,53 @@ fn test_phase4_parallel_codegen_equivalence() {
 }
 
 #[test]
+fn test_stage4_parallel_parsing_equivalence() {
+    let mut src = String::new();
+    for i in 0..50 {
+        src.push_str(&format!("fn add_{}(x: int) -> int:\n    return x + {}\n\n", i, i));
+    }
+    src.push_str("fn main() -> int:\n    mut total: int = 0\n");
+    for i in 0..50 {
+        src.push_str(&format!("    total = add_{}(total)\n", i));
+    }
+    src.push_str("    return total\n");
+
+    let tokens = Lexer::lex_parallel(&src, 0);
+
+    // Sequential parse
+    let mut seq_arena = AstArena::new();
+    let mut seq_parser = Parser::new(&tokens, &src).with_lazy_bodies(true);
+    let seq_decls = seq_parser.parse_program(&mut seq_arena);
+
+    // Parallel parse
+    let mut par_arena = AstArena::new();
+    let (par_decls, par_diags) = Parser::parse_program_parallel(&tokens, &src, &mut par_arena, 4);
+    assert!(par_diags.is_empty(), "Parallel parsing diagnostics: {:?}", par_diags);
+
+    assert_eq!(seq_decls.len, par_decls.len);
+    assert_eq!(seq_arena.decls.len(), par_arena.decls.len());
+
+    let mut sema = Sema::new();
+    sema.register_signatures(&par_arena, &src, par_decls);
+    assert!(sema.errors.is_empty());
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut par_arena, &src, &sema)
+        .with_tokens(&tokens)
+        .with_parallel(true);
+    let module = compiler.compile_program(par_decls);
+    assert!(module.errors.is_empty());
+    let entry = module.entry_point.expect("main");
+
+    // 0 + 1 + ... + 49 = 49 * 50 / 2 = 1225
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 1225);
+    }
+}
+
+#[test]
 fn test_phase5_reachability_dead_code_elimination() {
     let src = r#"
 fn consume(own val: int):

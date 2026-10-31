@@ -64,8 +64,8 @@ pub struct JitEngine {
 }
 
 impl JitEngine {
-    pub fn new(code: &[u8]) -> Option<Self> {
-        if code.is_empty() {
+    pub fn allocate(min_size: usize) -> Option<Self> {
+        if min_size == 0 {
             return None;
         }
 
@@ -76,7 +76,7 @@ impl JitEngine {
         #[cfg(not(any(windows, target_os = "macos")))]
         let page_size = 4096;
 
-        let size = (code.len() + page_size - 1) & !(page_size - 1);
+        let size = (min_size + page_size - 1) & !(page_size - 1);
 
         #[cfg(windows)]
         let exec_mem = unsafe {
@@ -112,20 +112,41 @@ impl JitEngine {
             return None;
         }
 
-        unsafe {
-            #[cfg(target_os = "macos")]
-            pthread_jit_write_protect_np(0);
-
-            std::ptr::copy_nonoverlapping(code.as_ptr(), exec_mem as *mut u8, code.len());
-
-            #[cfg(target_os = "macos")]
-            {
-                pthread_jit_write_protect_np(1);
-                sys_icache_invalidate(exec_mem, code.len());
-            }
-        }
-
         Some(Self { exec_mem, size })
+    }
+
+    #[inline(always)]
+    pub fn write_ptr(&self) -> *mut u8 {
+        self.exec_mem as *mut u8
+    }
+
+    #[inline(always)]
+    pub fn begin_write(&self) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            pthread_jit_write_protect_np(0);
+        }
+    }
+
+    #[inline(always)]
+    pub fn end_write_and_protect(&self, code_len: usize) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(self.exec_mem, code_len);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = code_len;
+    }
+
+    pub fn new(code: &[u8]) -> Option<Self> {
+        let jit = Self::allocate(code.len())?;
+        jit.begin_write();
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), jit.write_ptr(), code.len());
+        }
+        jit.end_write_and_protect(code.len());
+        Some(jit)
     }
 
     pub fn exec_fn(&self) -> i64 {

@@ -83,6 +83,7 @@ pub struct Arm64Compiler<'a> {
     pub owned_tokens: Option<Tokens>,
     pub reachability: bool,
     pub parallel: Option<bool>,
+    pub direct_jit: bool,
     var_map: FlatVarMap<&'a str, ArmVarLoc>,
     var_types: FlatVarMap<&'a str, SemType>,
     reg_alloc: Arm64RegAlloc,
@@ -116,6 +117,7 @@ impl<'a> Arm64Compiler<'a> {
             owned_tokens: None,
             reachability: false,
             parallel: None,
+            direct_jit: false,
             var_map: FlatVarMap::new(),
             var_types: FlatVarMap::new(),
             reg_alloc: Arm64RegAlloc::new(),
@@ -140,6 +142,11 @@ impl<'a> Arm64Compiler<'a> {
 
     pub fn with_reachability(mut self, reachability: bool) -> Self {
         self.reachability = reachability;
+        self
+    }
+
+    pub fn with_direct_jit(mut self, direct: bool) -> Self {
+        self.direct_jit = direct;
         self
     }
 
@@ -403,6 +410,7 @@ impl<'a> Arm64Compiler<'a> {
             sys_offsets: std::mem::take(&mut self.sys_offsets),
             entry_point: entry,
             errors: std::mem::take(&mut self.errors),
+            jit: None,
         }
     }
 
@@ -481,28 +489,14 @@ impl<'a> Arm64Compiler<'a> {
         }
 
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-        const STEAL_CHUNK: usize = 256;
+        const STEAL_CHUNK: usize = 64;
         let mut thread_outputs: Vec<ThreadOutput> = Vec::with_capacity(num_threads);
         let arena_ref = self.arena;
 
-        let total_parse_us = std::sync::atomic::AtomicU64::new(0);
-        let total_validate_us = std::sync::atomic::AtomicU64::new(0);
-        let total_codegen_us = std::sync::atomic::AtomicU64::new(0);
-
-        let next_ref = &next_chunk;
-        let t_threads_start = std::time::Instant::now();
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(num_threads);
             for _ in 0..num_threads {
-                let p_us = &total_parse_us;
-                let v_us = &total_validate_us;
-                let c_us = &total_codegen_us;
-                let next = next_ref;
-                let handle = s.spawn(move || {
-                    let mut parse_time = 0u64;
-                    let mut val_time = 0u64;
-                    let mut codegen_time = 0u64;
-
+                let handle = s.spawn(|| {
                     let mut local_arena = arena_ref.clone_for_body_worker();
                     let mut local_validator = crate::sema::FunctionValidator::new();
                     let mut local_compiler = Arm64Compiler::new(&mut local_arena, src, sema).with_token_slice(tokens);
@@ -514,7 +508,7 @@ impl<'a> Arm64Compiler<'a> {
                     let mut errors = Vec::new();
 
                     loop {
-                        let start_idx = next.fetch_add(STEAL_CHUNK, std::sync::atomic::Ordering::Relaxed);
+                        let start_idx = next_chunk.fetch_add(STEAL_CHUNK, std::sync::atomic::Ordering::Relaxed);
                         if start_idx >= work_items_ref.len() {
                             break;
                         }
@@ -527,30 +521,24 @@ impl<'a> Arm64Compiler<'a> {
                                     let params = *params;
                                     let cp = local_compiler.checkpoint();
                                     
-                                    let t0 = std::time::Instant::now();
                                     let body_stmts = match body {
                                         crate::ast::FunctionBody::Parsed(stmts) => *stmts,
                                         crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
                                             local_compiler.parse_lazy_tokens(*start_token, *token_count)
                                         }
                                     };
-                                    parse_time += t0.elapsed().as_micros() as u64;
 
-                                    let t1 = std::time::Instant::now();
                                     local_validator.validate_function(sema, local_compiler.arena, src, func_id, body_stmts);
-                                    val_time += t1.elapsed().as_micros() as u64;
 
                                     if !local_validator.errors.is_empty() {
                                         errors.extend(local_validator.errors.drain(..));
                                     } else {
-                                        let t2 = std::time::Instant::now();
                                         let func_off = local_compiler.asm.code.len();
                                         func_offsets.push((func_id, func_off));
                                         local_compiler.compile_function(func_id, params, body_stmts);
                                         if !local_compiler.errors.is_empty() {
                                             errors.extend(local_compiler.errors.drain(..));
                                         }
-                                        codegen_time += t2.elapsed().as_micros() as u64;
                                     }
 
                                     local_compiler.restore(&cp);
@@ -581,10 +569,6 @@ impl<'a> Arm64Compiler<'a> {
                         }
                     }
 
-                    p_us.fetch_add(parse_time, std::sync::atomic::Ordering::Relaxed);
-                    v_us.fetch_add(val_time, std::sync::atomic::Ordering::Relaxed);
-                    c_us.fetch_add(codegen_time, std::sync::atomic::Ordering::Relaxed);
-
                     ThreadOutput {
                         code: local_compiler.asm.code,
                         relocs: local_compiler.asm.relocs,
@@ -602,14 +586,8 @@ impl<'a> Arm64Compiler<'a> {
                 }
             }
         });
-        let t_threads_dur = t_threads_start.elapsed();
 
         let total_code_len: usize = thread_outputs.iter().map(|o| o.code.len()).sum();
-        let mut total_code = Vec::with_capacity(total_code_len);
-        unsafe {
-            total_code.set_len(total_code_len);
-        }
-        let total_code_ptr = total_code.as_mut_ptr() as usize;
 
         let mut base_offsets = Vec::with_capacity(thread_outputs.len());
         let mut curr_off = 0;
@@ -638,10 +616,9 @@ impl<'a> Arm64Compiler<'a> {
             total_errors.extend(out.errors.clone());
         }
 
-        let t_merge_start = std::time::Instant::now();
         let func_offsets_ref = &func_offsets;
         std::thread::scope(|s| {
-            for (i, mut out) in thread_outputs.into_iter().enumerate() {
+            for (i, out) in thread_outputs.iter_mut().enumerate() {
                 let base = base_offsets[i];
                 s.spawn(move || {
                     for r in &out.relocs {
@@ -664,15 +641,38 @@ impl<'a> Arm64Compiler<'a> {
                             }
                         }
                     }
-                    let dst = unsafe { (total_code_ptr as *mut u8).add(base) };
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst, out.code.len());
-                    }
                 });
             }
         });
-        let t_merge_dur = t_merge_start.elapsed();
-        let _ = (t_threads_dur, t_merge_dur, total_parse_us, total_validate_us, total_codegen_us);
+
+        let (total_code, jit) = if self.direct_jit {
+            let mut jit_opt = crate::jit::JitEngine::allocate(total_code_len);
+            if let Some(ref mut jit) = jit_opt {
+                jit.begin_write();
+                let dst = jit.write_ptr();
+                for (i, out) in thread_outputs.into_iter().enumerate() {
+                    let base = base_offsets[i];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst.add(base), out.code.len());
+                    }
+                }
+                jit.end_write_and_protect(total_code_len);
+            }
+            (Vec::new(), jit_opt)
+        } else {
+            let mut total_code: Vec<u8> = Vec::with_capacity(total_code_len);
+            unsafe {
+                total_code.set_len(total_code_len);
+            }
+            let dst = total_code.as_mut_ptr();
+            for (i, out) in thread_outputs.into_iter().enumerate() {
+                let base = base_offsets[i];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst.add(base), out.code.len());
+                }
+            }
+            (total_code, None)
+        };
 
         let entry = self.sema.fn_map.get("main").copied().and_then(|id| func_offsets.get(id as usize).copied().flatten());
 
@@ -685,6 +685,7 @@ impl<'a> Arm64Compiler<'a> {
             sys_offsets,
             entry_point: entry,
             errors: total_errors,
+            jit,
         }
     }
 
@@ -820,10 +821,12 @@ impl<'a> Arm64Compiler<'a> {
 
     fn compile_function(&mut self, func_id: u32, params: List<Param>, body: List<StmtId>) {
         let offset = self.asm.code.len();
-        if (func_id as usize) >= self.func_offsets.len() {
-            self.func_offsets.resize(func_id as usize + 1, None);
+        if self.parallel != Some(true) {
+            if (func_id as usize) >= self.func_offsets.len() {
+                self.func_offsets.resize(func_id as usize + 1, None);
+            }
+            self.func_offsets[func_id as usize] = Some(offset);
         }
-        self.func_offsets[func_id as usize] = Some(offset);
 
         self.var_map.clear();
         self.var_types.clear();
@@ -907,10 +910,12 @@ impl<'a> Arm64Compiler<'a> {
 
     fn compile_sys(&mut self, sys_id: u32, params: List<Param>, body: List<StmtId>, opt_mask: Option<TableAccessMask>) {
         let offset = self.asm.code.len();
-        if (sys_id as usize) >= self.sys_offsets.len() {
-            self.sys_offsets.resize(sys_id as usize + 1, None);
+        if self.parallel != Some(true) {
+            if (sys_id as usize) >= self.sys_offsets.len() {
+                self.sys_offsets.resize(sys_id as usize + 1, None);
+            }
+            self.sys_offsets[sys_id as usize] = Some(offset);
         }
-        self.sys_offsets[sys_id as usize] = Some(offset);
 
         self.asm.prologue(512);
 
@@ -1279,8 +1284,20 @@ impl<'a> Arm64Compiler<'a> {
                     }
                 } else if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs[target.0 as usize] {
                     let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                    let sname = self.resolve_expr_struct_name(base);
-                    let (offset, size) = self.sema.find_field(sname, fname);
+                    let (offset, size) = if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
+                        if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                            if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == fname) {
+                                (f.offset, f.ty.size_bytes(self.sema))
+                            } else {
+                                self.sema.find_field(Some(&sdef.name), fname)
+                            }
+                        } else {
+                            self.sema.find_field(None, fname)
+                        }
+                    } else {
+                        let sname = self.resolve_expr_struct_name(base);
+                        self.sema.find_field(sname, fname)
+                    };
                     self.asm.push_reg(val_reg);
                     let b_reg = self.compile_expr(base);
                     self.asm.pop_reg(AReg::X10);
@@ -2319,8 +2336,20 @@ impl<'a> Arm64Compiler<'a> {
                         }
                     }
                 }
-                let sname = self.resolve_expr_struct_name(base);
-                let (offset, size) = self.sema.find_field(sname, fname);
+                let (offset, size) = if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
+                    if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                        if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == fname) {
+                            (f.offset, f.ty.size_bytes(self.sema))
+                        } else {
+                            self.sema.find_field(Some(&sdef.name), fname)
+                        }
+                    } else {
+                        self.sema.find_field(None, fname)
+                    }
+                } else {
+                    let sname = self.resolve_expr_struct_name(base);
+                    self.sema.find_field(sname, fname)
+                };
                 let b_reg = self.compile_expr(base);
                 if size <= 4 {
                     self.asm.mov_reg_mem32(AReg::X0, b_reg, offset as i32);

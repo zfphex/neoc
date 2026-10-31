@@ -13,6 +13,7 @@ pub struct CompiledModule {
     pub sys_offsets: Vec<Option<usize>>,
     pub entry_point: Option<usize>,
     pub errors: Vec<String>,
+    pub jit: Option<crate::jit::JitEngine>,
 }
 
 impl CompiledModule {
@@ -23,7 +24,21 @@ impl CompiledModule {
             sys_offsets: Vec::new(),
             entry_point: None,
             errors: Vec::new(),
+            jit: None,
         }
+    }
+
+    pub fn get_or_create_jit(&mut self) -> Option<&crate::jit::JitEngine> {
+        if self.jit.is_none() && !self.asm.code.is_empty() {
+            self.jit = crate::jit::JitEngine::new(&self.asm.code);
+        }
+        self.jit.as_ref()
+    }
+
+    pub fn exec_entry(&mut self) -> Option<i64> {
+        let entry = self.entry_point?;
+        let jit = self.get_or_create_jit()?;
+        Some(jit.exec_at_offset(entry))
     }
 }
 
@@ -104,6 +119,7 @@ pub struct Compiler<'a> {
     pub owned_tokens: Option<Tokens>,
     pub reachability: bool,
     pub parallel: Option<bool>,
+    pub direct_jit: bool,
     var_map: FlatVarMap<&'a str, VarLoc>,
     var_types: FlatVarMap<&'a str, SemType>,
     reg_alloc: RegAlloc,
@@ -137,6 +153,7 @@ impl<'a> Compiler<'a> {
             owned_tokens: None,
             reachability: false,
             parallel: None,
+            direct_jit: false,
             var_map: FlatVarMap::new(),
             var_types: FlatVarMap::new(),
             reg_alloc: RegAlloc::new(),
@@ -150,6 +167,11 @@ impl<'a> Compiler<'a> {
     pub fn with_tokens(mut self, tokens: &'a Tokens) -> Self {
         self.tokens = Some(tokens.as_slice());
         self.lazy_parser.reset(tokens.as_slice(), self.src);
+        self
+    }
+
+    pub fn with_direct_jit(mut self, direct: bool) -> Self {
+        self.direct_jit = direct;
         self
     }
 
@@ -568,6 +590,7 @@ impl<'a> Compiler<'a> {
                 sys_offsets: std::mem::take(&mut self.sys_offsets),
                 entry_point: entry,
                 errors: std::mem::take(&mut self.errors),
+                jit: None,
             }
         }
     }
@@ -647,7 +670,7 @@ impl<'a> Compiler<'a> {
         }
 
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-        const STEAL_CHUNK: usize = 256;
+        const STEAL_CHUNK: usize = 64;
         let mut thread_outputs: Vec<ThreadOutput> = Vec::with_capacity(num_threads);
         let arena_ref = self.arena;
 
@@ -744,11 +767,6 @@ impl<'a> Compiler<'a> {
         });
 
         let total_code_len: usize = thread_outputs.iter().map(|o| o.code.len()).sum();
-        let mut total_code = Vec::with_capacity(total_code_len);
-        unsafe {
-            total_code.set_len(total_code_len);
-        }
-        let total_code_ptr = total_code.as_mut_ptr() as usize;
 
         let mut base_offsets = Vec::with_capacity(thread_outputs.len());
         let mut curr_off = 0;
@@ -778,7 +796,7 @@ impl<'a> Compiler<'a> {
 
         let func_offsets_ref = &func_offsets;
         std::thread::scope(|s| {
-            for (i, mut out) in thread_outputs.into_iter().enumerate() {
+            for (i, out) in thread_outputs.iter_mut().enumerate() {
                 let base = base_offsets[i];
                 s.spawn(move || {
                     for r in &out.relocs {
@@ -790,13 +808,38 @@ impl<'a> Compiler<'a> {
                             unsafe { insn_ptr.write_unaligned(rel32.to_le()); }
                         }
                     }
-                    let dst = unsafe { (total_code_ptr as *mut u8).add(base) };
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst, out.code.len());
-                    }
                 });
             }
         });
+
+        let (total_code, jit) = if self.direct_jit {
+            let mut jit_opt = crate::jit::JitEngine::allocate(total_code_len);
+            if let Some(ref mut jit) = jit_opt {
+                jit.begin_write();
+                let dst = jit.write_ptr();
+                for (i, out) in thread_outputs.into_iter().enumerate() {
+                    let base = base_offsets[i];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst.add(base), out.code.len());
+                    }
+                }
+                jit.end_write_and_protect(total_code_len);
+            }
+            (Vec::new(), jit_opt)
+        } else {
+            let mut total_code: Vec<u8> = Vec::with_capacity(total_code_len);
+            unsafe {
+                total_code.set_len(total_code_len);
+            }
+            let dst = total_code.as_mut_ptr();
+            for (i, out) in thread_outputs.into_iter().enumerate() {
+                let base = base_offsets[i];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst.add(base), out.code.len());
+                }
+            }
+            (total_code, None)
+        };
 
         let entry = self.sema.fn_map.get("main").copied().and_then(|id| func_offsets.get(id as usize).copied().flatten());
 
@@ -809,6 +852,7 @@ impl<'a> Compiler<'a> {
             sys_offsets,
             entry_point: entry,
             errors: total_errors,
+            jit,
         }
     }
 
@@ -944,10 +988,12 @@ impl<'a> Compiler<'a> {
 
     fn compile_function(&mut self, func_id: u32, params: List<Param>, body: List<StmtId>) {
         let offset = self.asm.code.len();
-        if (func_id as usize) >= self.func_offsets.len() {
-            self.func_offsets.resize(func_id as usize + 1, None);
+        if self.parallel != Some(true) {
+            if (func_id as usize) >= self.func_offsets.len() {
+                self.func_offsets.resize(func_id as usize + 1, None);
+            }
+            self.func_offsets[func_id as usize] = Some(offset);
         }
-        self.func_offsets[func_id as usize] = Some(offset);
 
         self.var_map.clear();
         self.var_types.clear();
@@ -1030,10 +1076,12 @@ impl<'a> Compiler<'a> {
 
     fn compile_sys(&mut self, sys_id: u32, params: List<Param>, body: List<StmtId>, opt_mask: Option<crate::sema::TableAccessMask>) {
         let offset = self.asm.code.len();
-        if (sys_id as usize) >= self.sys_offsets.len() {
-            self.sys_offsets.resize(sys_id as usize + 1, None);
+        if self.parallel != Some(true) {
+            if (sys_id as usize) >= self.sys_offsets.len() {
+                self.sys_offsets.resize(sys_id as usize + 1, None);
+            }
+            self.sys_offsets[sys_id as usize] = Some(offset);
         }
-        self.sys_offsets[sys_id as usize] = Some(offset);
 
         self.asm.prologue(512);
         self.asm.push_reg(Reg::Rbx);
@@ -1410,8 +1458,20 @@ impl<'a> Compiler<'a> {
                     }
                 } else if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs[target.0 as usize] {
                     let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                    let sname = self.resolve_expr_struct_name(base);
-                    let (offset, size) = self.sema.find_field(sname, fname);
+                    let (offset, size) = if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
+                        if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                            if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == fname) {
+                                (f.offset, f.ty.size_bytes(self.sema))
+                            } else {
+                                self.sema.find_field(Some(&sdef.name), fname)
+                            }
+                        } else {
+                            self.sema.find_field(None, fname)
+                        }
+                    } else {
+                        let sname = self.resolve_expr_struct_name(base);
+                        self.sema.find_field(sname, fname)
+                    };
                     self.asm.push_reg(val_reg);
                     let b_reg = self.compile_expr(base);
                     self.asm.pop_reg(Reg::R10);
@@ -2577,8 +2637,20 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                let sname = self.resolve_expr_struct_name(base);
-                let (offset, size) = self.sema.find_field(sname, fname);
+                let (offset, size) = if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
+                    if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                        if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == fname) {
+                            (f.offset, f.ty.size_bytes(self.sema))
+                        } else {
+                            self.sema.find_field(Some(&sdef.name), fname)
+                        }
+                    } else {
+                        self.sema.find_field(None, fname)
+                    }
+                } else {
+                    let sname = self.resolve_expr_struct_name(base);
+                    self.sema.find_field(sname, fname)
+                };
                 let b_reg = self.compile_expr(base);
                 if size <= 4 {
                     self.asm.mov_reg_mem32(Reg::Rax, b_reg, offset as i32);

@@ -257,7 +257,7 @@ impl<'a> Lexer<'a> {
                         madvise(chunk_src.as_ptr() as *mut std::ffi::c_void, chunk_src.len(), MADV_WILLNEED);
                     }
 
-                    let mut tokens = Tokens::with_capacity(chunk_src.len() / 4);
+                    let mut tokens = Tokens::with_capacity(chunk_src.len() * 3 / 8 + 64);
                     let mut lexer = Lexer::new_with_offset(chunk_src, base_offset);
                     lexer.lex_chunk(&mut tokens, is_last);
                     tokens
