@@ -80,6 +80,54 @@ const CHAR_KIND: [u8; 256] = {
     table
 };
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn scan_ident_neon(bytes: *const u8, mut offset: usize, len: usize) -> usize {
+    unsafe {
+        let lower_min = vdup_n_u8(b'a');
+        let lower_max = vdup_n_u8(b'z');
+        let upper_min = vdup_n_u8(b'A');
+        let upper_max = vdup_n_u8(b'Z');
+        let digit_min = vdup_n_u8(b'0');
+        let digit_max = vdup_n_u8(b'9');
+        let underscore = vdup_n_u8(b'_');
+
+        while offset + 8 <= len {
+            let v = vld1_u8(bytes.add(offset));
+            let is_lower = vand_u8(vcge_u8(v, lower_min), vcle_u8(v, lower_max));
+            let is_upper = vand_u8(vcge_u8(v, upper_min), vcle_u8(v, upper_max));
+            let is_digit = vand_u8(vcge_u8(v, digit_min), vcle_u8(v, digit_max));
+            let is_under = vceq_u8(v, underscore);
+            let is_ident = vorr_u8(vorr_u8(is_lower, is_upper), vorr_u8(is_digit, is_under));
+            let not_ident = vmvn_u8(is_ident);
+            let mask = vget_lane_u64(vreinterpret_u64_u8(not_ident), 0);
+            if mask == 0 {
+                offset += 8;
+            } else {
+                let non_ident_idx = (mask.trailing_zeros() / 8) as usize;
+                return offset + non_ident_idx;
+            }
+        }
+        offset
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn scan_ident_swar(bytes: &[u8], mut offset: usize) -> usize {
+    while offset + 8 <= bytes.len() {
+        let b = &bytes[offset..offset + 8];
+        if (CHAR_KIND[b[0] as usize] & CHAR_KIND[b[1] as usize] & CHAR_KIND[b[2] as usize] & CHAR_KIND[b[3] as usize]
+            & CHAR_KIND[b[4] as usize] & CHAR_KIND[b[5] as usize] & CHAR_KIND[b[6] as usize] & CHAR_KIND[b[7] as usize]
+            & IS_IDENT_BODY) != 0 {
+            offset += 8;
+        } else {
+            break;
+        }
+    }
+    offset
+}
+
 pub struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -543,6 +591,18 @@ impl<'a> Lexer<'a> {
     fn lex_ident_or_keyword(&mut self, tokens: &mut Tokens) {
         let start = self.pos;
         let mut p = self.pos;
+
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            if p + 8 <= self.bytes.len() {
+                p = scan_ident_neon(self.bytes.as_ptr(), p, self.bytes.len());
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            p = scan_ident_swar(self.bytes, p);
+        }
+
         while p < self.bytes.len() && (CHAR_KIND[self.bytes[p] as usize] & IS_IDENT_BODY) != 0 {
             p += 1;
         }

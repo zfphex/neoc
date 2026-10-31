@@ -14,9 +14,30 @@ struct LoopContext {
     continue_patches: Vec<usize>,
 }
 
+#[inline(always)]
+fn fast_var_hash(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len <= 4 {
+        let mut val = 0u32;
+        for &b in bytes {
+            val = (val << 8) | (b as u32);
+        }
+        val ^ ((len as u32) << 28)
+    } else if len <= 8 {
+        let n = unsafe { (bytes.as_ptr() as *const u64).read_unaligned() };
+        let mask = if len == 8 { !0u64 } else { (1u64 << (len * 8)) - 1 };
+        let word = n & mask;
+        let h = word.wrapping_mul(0x517cc1b727220a95);
+        ((h ^ (h >> 32)) as u32) ^ ((len as u32) << 28)
+    } else {
+        crate::sema::hash_name(bytes)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FlatVarMap<K: PartialEq, V> {
-    entries: Vec<(K, V)>,
+    entries: Vec<(u32, K, V)>,
 }
 
 impl<K: PartialEq, V> FlatVarMap<K, V> {
@@ -31,33 +52,34 @@ impl<K: PartialEq, V> FlatVarMap<K, V> {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+}
 
+impl<K: PartialEq + std::borrow::Borrow<str>, V> FlatVarMap<K, V> {
     #[inline(always)]
     pub fn insert(&mut self, key: K, val: V) {
-        for (k, v) in self.entries.iter_mut().rev() {
-            if *k == key {
+        let h = fast_var_hash(std::borrow::Borrow::<str>::borrow(&key));
+        for (kh, k, v) in self.entries.iter_mut().rev() {
+            if *kh == h && *k == key {
                 *v = val;
                 return;
             }
         }
-        self.entries.push((key, val));
+        self.entries.push((h, key, val));
     }
 
     #[inline(always)]
-    pub fn get<Q>(&self, key: &Q) -> Option<&V>
-    where
-        K: std::borrow::Borrow<Q>,
-        Q: ?Sized + PartialEq,
-    {
-        self.entries.iter().rev().find(|(k, _)| k.borrow() == key).map(|(_, v)| v)
+    pub fn get(&self, key: &str) -> Option<&V> {
+        let h = fast_var_hash(key);
+        for (kh, k, v) in self.entries.iter().rev() {
+            if *kh == h && std::borrow::Borrow::<str>::borrow(k) == key {
+                return Some(v);
+            }
+        }
+        None
     }
 
     #[inline(always)]
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: std::borrow::Borrow<Q>,
-        Q: ?Sized + PartialEq,
-    {
+    pub fn contains_key(&self, key: &str) -> bool {
         self.get(key).is_some()
     }
 }
@@ -209,7 +231,7 @@ impl<'a> Arm64Compiler<'a> {
                     let fname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
                     if let Some(SemType::Struct(sid)) = self.var_types.get(bname) {
                         let sdef = self.sema.structs.get(*sid as usize)?;
-                        if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == fname) {
+                        if let Some(f) = sdef.get_field(fname) {
                             return Some(f.ty);
                         }
                     }
@@ -232,7 +254,7 @@ impl<'a> Arm64Compiler<'a> {
                 let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                 if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
                     let sdef = self.sema.structs.get(sid as usize)?;
-                    if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == fname) {
+                    if let Some(f) = sdef.get_field(fname) {
                         return Some(f.ty);
                     }
                 }
@@ -1285,15 +1307,7 @@ impl<'a> Arm64Compiler<'a> {
                 } else if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs[target.0 as usize] {
                     let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                     let (offset, size) = if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
-                        if let Some(sdef) = self.sema.structs.get(sid as usize) {
-                            if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == fname) {
-                                (f.offset, f.ty.size_bytes(self.sema))
-                            } else {
-                                self.sema.find_field(Some(&sdef.name), fname)
-                            }
-                        } else {
-                            self.sema.find_field(None, fname)
-                        }
+                        self.sema.find_field_by_id(sid, fname)
                     } else {
                         let sname = self.resolve_expr_struct_name(base);
                         self.sema.find_field(sname, fname)
@@ -2337,15 +2351,7 @@ impl<'a> Arm64Compiler<'a> {
                     }
                 }
                 let (offset, size) = if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
-                    if let Some(sdef) = self.sema.structs.get(sid as usize) {
-                        if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == fname) {
-                            (f.offset, f.ty.size_bytes(self.sema))
-                        } else {
-                            self.sema.find_field(Some(&sdef.name), fname)
-                        }
-                    } else {
-                        self.sema.find_field(None, fname)
-                    }
+                    self.sema.find_field_by_id(sid, fname)
                 } else {
                     let sname = self.resolve_expr_struct_name(base);
                     self.sema.find_field(sname, fname)
@@ -2740,9 +2746,9 @@ impl<'a> Arm64Compiler<'a> {
                         let args = self.arena.named_arg_slice(named_args);
                         for a in args {
                             let aname = &self.src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
-                            if let Some(f) = sdef.fields.iter().find(|field| *field.name == *aname) {
+                            if let Some(f) = sdef.get_field(aname) {
                                 let val_reg = self.compile_expr(a.value);
-                                let size = f.ty.size_bytes(&self.sema);
+                                let size = f.size;
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
                                 if size <= 4 {
                                     self.asm.mov_mem_reg32(AReg::X1, f.offset as i32, val_reg);

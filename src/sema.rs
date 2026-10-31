@@ -60,6 +60,13 @@ impl SemType {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct StructFieldInfo {
+    pub offset: usize,
+    pub size: usize,
+    pub ty: SemType,
+}
+
 pub struct StructField {
     pub name: std::sync::Arc<str>,
     pub ty: SemType,
@@ -69,7 +76,15 @@ pub struct StructField {
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<StructField>,
+    pub field_map: FxHashMap<String, StructFieldInfo>,
     pub total_size: usize,
+}
+
+impl StructDef {
+    #[inline(always)]
+    pub fn get_field(&self, name: &str) -> Option<StructFieldInfo> {
+        self.field_map.get(name).copied()
+    }
 }
 
 pub struct EnumVariantDef {
@@ -431,9 +446,20 @@ impl Sema {
                     }
                     let sid = self.structs.len() as u32;
                     let sname = sname_str.to_string();
+                    let mut sfield_map = FxHashMap::default();
+                    sfield_map.reserve(sfields.len());
+                    for sf in &sfields {
+                        let sz = sf.ty.size_bytes(self);
+                        sfield_map.insert(sf.name.to_string(), StructFieldInfo {
+                            offset: sf.offset,
+                            size: sz,
+                            ty: sf.ty,
+                        });
+                    }
                     self.structs.push(StructDef {
                         name: sname.clone(),
                         fields: sfields,
+                        field_map: sfield_map,
                         total_size: offset,
                     });
                     self.struct_map.insert(sname, sid);
@@ -1014,12 +1040,20 @@ impl Sema {
         }
     }
 
+    #[inline(always)]
+    pub fn find_field_by_id(&self, sid: u32, field_name: &str) -> (usize, usize) {
+        if let Some(sdef) = self.structs.get(sid as usize) {
+            if let Some(f) = sdef.get_field(field_name) {
+                return (f.offset, f.size);
+            }
+        }
+        (0, 8)
+    }
+
     pub fn find_field(&self, struct_name: Option<&str>, field_name: &str) -> (usize, usize) {
         if let Some(sname) = struct_name {
             if let Some(&sid) = self.struct_map.get(sname) {
-                if let Some(f) = self.structs[sid as usize].fields.iter().find(|f| *f.name == *field_name) {
-                    return (f.offset, f.ty.size_bytes(self));
-                }
+                return self.find_field_by_id(sid, field_name);
             }
         }
         if let Some(&(off, sz)) = self.field_map.get(field_name) {
@@ -1463,7 +1497,7 @@ impl FunctionValidator {
                         match var_ty {
                             SemType::Struct(sid) => {
                                 let sdef = &sema.structs[sid as usize];
-                                if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == name1) {
+                                if let Some(f) = sdef.get_field(name1) {
                                     f.ty
                                 } else {
                                     self.errors.push(format!("Struct '{}' has no field '{}'", sdef.name, name1));
@@ -1599,7 +1633,7 @@ impl FunctionValidator {
                             for a in arena.named_arg_slice(named_args) {
                                 let val_ty = self.infer_expr_type(sema, arena, src, a.value);
                                 let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
-                                if let Some(f) = sdef.fields.iter().find(|field| field.name.as_ref() == aname) {
+                                if let Some(f) = sdef.get_field(aname) {
                                     if !self.types_compatible(sema, val_ty, f.ty) {
                                         self.errors.push(format!("Field '{}' of struct '{}' expects {:?}, found {:?}", aname, sdef.name, f.ty, val_ty));
                                     }
@@ -1693,7 +1727,7 @@ impl FunctionValidator {
                 match base_ty {
                     SemType::Struct(sid) => {
                         let sdef = &sema.structs[sid as usize];
-                        if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == fname) {
+                        if let Some(f) = sdef.get_field(fname) {
                             f.ty
                         } else {
                             self.errors.push(format!("Struct '{}' has no field '{}'", sdef.name, fname));
