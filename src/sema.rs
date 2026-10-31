@@ -158,6 +158,23 @@ pub struct BindDef {
     pub mappings: Vec<(String, String)>,
 }
 
+impl BindDef {
+    pub fn resolve_exit_for_method(&self, method_name: Option<&str>) -> Option<&str> {
+        if let Some(m) = method_name {
+            if let Some((_, f)) = self.mappings.iter().find(|(slot, _)| slot == m) {
+                return Some(f.as_str());
+            }
+        }
+        if let Some((_, f)) = self.mappings.iter().find(|(slot, _)| slot == "exit" || slot == "pop" || slot == "restore" || slot == "unlock") {
+            return Some(f.as_str());
+        }
+        if self.mappings.len() == 1 {
+            return Some(self.mappings[0].1.as_str());
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SetParamDef {
     pub name: String,
@@ -308,6 +325,22 @@ impl Sema {
         sema.enums.push(EnumDef { name: "Result".to_string(), variants: res_variants, variant_map: res_map });
         sema.enum_map.insert("Result".to_string(), res_id);
 
+        // Built-in prelude protocols
+        let scope_slots = vec![
+            ProtoSlotDef {
+                name: "exit".to_string(),
+                read_cols: Vec::new(),
+                write_cols: Vec::new(),
+            },
+        ];
+        let scope_id = sema.protos.len() as u32;
+        sema.protos.push(ProtoDef {
+            name: "Scope".to_string(),
+            slots: scope_slots,
+        });
+        sema.proto_map.insert("Scope".to_string(), scope_id);
+        sema.proto_map.insert("scope".to_string(), scope_id);
+
         sema
     }
 
@@ -339,6 +372,29 @@ impl Sema {
                     None
                 }
             }
+        }
+    }
+
+    pub fn find_scope_binding(&self, type_name: &str) -> Option<&BindDef> {
+        self.binds.iter().find(|b| {
+            (b.name == type_name || b.name == format!("&mut {}", type_name))
+                && b.proto_name.eq_ignore_ascii_case("scope")
+        })
+    }
+
+    pub fn type_name_of(&self, ty: SemType) -> Option<&str> {
+        match ty {
+            SemType::Struct(sid) => self.structs.get(sid as usize).map(|s| s.name.as_str()),
+            SemType::Enum(eid) => self.enums.get(eid as usize).map(|e| e.name.as_str()),
+            SemType::Table(tid) => self.tables.get(tid as usize).map(|t| t.name.as_str()),
+            SemType::View(vid) => self.views.get(vid as usize).map(|v| v.name.as_str()),
+            SemType::I32 => Some("int"),
+            SemType::I64 => Some("i64"),
+            SemType::F32 => Some("f32"),
+            SemType::F64 => Some("f64"),
+            SemType::Bool => Some("bool"),
+            SemType::Str => Some("str"),
+            _ => None,
         }
     }
 
@@ -581,12 +637,19 @@ impl Sema {
                             write_cols: wcols,
                         });
                     }
-                    let pid = self.protos.len() as u32;
-                    self.protos.push(ProtoDef {
-                        name: pname.clone(),
-                        slots: pslots,
-                    });
-                    self.proto_map.insert(pname, pid);
+                    if let Some(&existing_id) = self.proto_map.get(&pname) {
+                        self.protos[existing_id as usize] = ProtoDef {
+                            name: pname.clone(),
+                            slots: pslots,
+                        };
+                    } else {
+                        let pid = self.protos.len() as u32;
+                        self.protos.push(ProtoDef {
+                            name: pname.clone(),
+                            slots: pslots,
+                        });
+                        self.proto_map.insert(pname, pid);
+                    }
                 }
                 DeclKind::Sys { name, params, body } => {
                     let sys_name = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
@@ -898,6 +961,15 @@ impl Sema {
         tokens: Option<&[crate::token::Token]>,
     ) -> Result<(), String> {
         let bind = &self.binds[bind_idx];
+        if bind.proto_name.eq_ignore_ascii_case("scope") {
+            for (_, fn_name) in &bind.mappings {
+                if !self.fn_map.contains_key(fn_name) {
+                    return Err(format!("Function {} not found for Scope binding {}", fn_name, bind.name));
+                }
+            }
+            return Ok(());
+        }
+
         let proto_id = *self.proto_map.get(&bind.proto_name).ok_or_else(|| {
             format!("Protocol {} not found for bind {}", bind.proto_name, bind.name)
         })?;
@@ -1242,6 +1314,56 @@ impl FunctionValidator {
                 ExprKind::IndexAccess(base, _) => curr = base,
                 _ => return None,
             }
+        }
+    }
+
+    fn get_scope_root_ident<'a>(&self, arena: &AstArena, src: &'a str, expr_id: ExprId) -> Option<&'a str> {
+        let mut curr = expr_id;
+        loop {
+            if (curr.0 as usize) >= arena.exprs.len() {
+                return None;
+            }
+            match arena.exprs[curr.0 as usize] {
+                ExprKind::Ident(s, l) => return Some(&src[s as usize..s as usize + l as usize]),
+                ExprKind::FieldAccess(base, _) => curr = base,
+                ExprKind::IndexAccess(base, _) => curr = base,
+                ExprKind::MethodCall(base, _, _) => curr = base,
+                _ => return None,
+            }
+        }
+    }
+
+    fn extract_scope_info<'a>(&self, arena: &AstArena, src: &'a str, expr_id: ExprId) -> (Option<ExprId>, Option<&'a str>) {
+        if (expr_id.0 as usize) >= arena.exprs.len() {
+            return (None, None);
+        }
+        match arena.exprs[expr_id.0 as usize] {
+            ExprKind::MethodCall(base, mspan, _) => {
+                let mname = &src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize];
+                let mut curr_base = base;
+                let mut enter_method = mname;
+                while (curr_base.0 as usize) < arena.exprs.len() {
+                    match arena.exprs[curr_base.0 as usize] {
+                        ExprKind::MethodCall(inner_base, inner_span, _) => {
+                            enter_method = &src[inner_span.0 as usize..inner_span.0 as usize + inner_span.1 as usize];
+                            curr_base = inner_base;
+                        }
+                        _ => break,
+                    }
+                }
+                (Some(curr_base), Some(enter_method))
+            }
+            ExprKind::Call(callee, _) => {
+                if (callee.0 as usize) < arena.exprs.len() {
+                    if let ExprKind::Ident(s, l) = arena.exprs[callee.0 as usize] {
+                        let fname = &src[s as usize..s as usize + l as usize];
+                        return (None, Some(fname));
+                    }
+                }
+                (None, None)
+            }
+            ExprKind::Ident(..) => (Some(expr_id), None),
+            _ => (None, None),
         }
     }
 
@@ -2177,11 +2299,16 @@ impl FunctionValidator {
                 }
             }
             StmtKind::With { is_mut, target, body } => {
-                let _ = self.infer_expr_type(sema, arena, src, target);
-                let root_opt = self.get_expr_root_ident(arena, src, target);
-                let mut target_idx = None;
-                if let Some(root) = root_opt {
-                    if let Some(idx) = self.find_var(src, root) {
+                let is_bare_ident = matches!(arena.exprs[target.0 as usize], ExprKind::Ident(..));
+                let root_opt = self.get_scope_root_ident(arena, src, target);
+                let var_idx = root_opt.and_then(|r| self.find_var(src, r));
+                let var_ty = var_idx.map(|idx| self.vars[idx].ty);
+                let var_type_name = var_ty.and_then(|ty| sema.type_name_of(ty));
+                let var_scope_bind = var_type_name.and_then(|tn| sema.find_scope_binding(tn));
+
+                if is_bare_ident && var_scope_bind.is_none() {
+                    let mut target_idx = None;
+                    if let Some(idx) = var_idx {
                         if is_mut {
                             if let Err(e) = self.check_borrow_mut(src, idx) {
                                 self.errors.push(e);
@@ -2198,15 +2325,85 @@ impl FunctionValidator {
                             }
                         }
                     }
-                }
-                let stmts = arena.stmt_slice(body);
-                for (i, &s) in stmts.iter().enumerate() {
-                    let last = is_last && i + 1 == stmts.len();
-                    self.check_stmt(sema, arena, src, s, from_source, last);
-                }
-                if let Some(idx) = target_idx {
-                    if self.vars[idx].borrow_count > 0 {
-                        self.vars[idx].borrow_count -= 1;
+                    let stmts = arena.stmt_slice(body);
+                    for (i, &s) in stmts.iter().enumerate() {
+                        let last = is_last && i + 1 == stmts.len();
+                        self.check_stmt(sema, arena, src, s, from_source, last);
+                    }
+                    if let Some(idx) = target_idx {
+                        if self.vars[idx].borrow_count > 0 {
+                            self.vars[idx].borrow_count -= 1;
+                        }
+                    }
+                } else {
+                    let (receiver_expr, enter_fname) = self.extract_scope_info(arena, src, target);
+                    let recv_ty = receiver_expr.map(|r| self.infer_expr_type(sema, arena, src, r));
+                    let recv_type_name = recv_ty.and_then(|ty| sema.type_name_of(ty));
+                    let target_ty = self.infer_expr_type(sema, arena, src, target);
+                    let target_type_name = sema.type_name_of(target_ty);
+
+                    let (type_name_to_check, scope_bind) = if let Some(tname) = recv_type_name {
+                        if let Some(bind) = sema.find_scope_binding(tname) {
+                            (Some(tname), Some(bind))
+                        } else {
+                            (Some(tname), target_type_name.and_then(|tn| sema.find_scope_binding(tn)))
+                        }
+                    } else if let Some(tname) = target_type_name {
+                        (Some(tname), sema.find_scope_binding(tname))
+                    } else {
+                        (None, None)
+                    };
+
+                    if let Some(bind) = scope_bind {
+                        let exit_fn_opt = bind.resolve_exit_for_method(enter_fname);
+                        if let Some(exit_fn) = exit_fn_opt {
+                            if let Some(&exit_fid) = sema.fn_map.get(exit_fn) {
+                                let fdef = &sema.functions[exit_fid as usize];
+                                if fdef.params.is_empty() && receiver_expr.is_some() {
+                                    self.errors.push(format!("Scope exit function '{}' expects at least 1 parameter for receiver", exit_fn));
+                                }
+                            } else {
+                                self.errors.push(format!(
+                                    "Scope exit function '{}' specified in binding '{} as Scope' not found",
+                                    exit_fn, bind.name
+                                ));
+                            }
+                        } else {
+                            self.errors.push(format!(
+                                "Binding '{} as Scope' does not map an exit function for method '{}'",
+                                bind.name, enter_fname.unwrap_or("exit")
+                            ));
+                        }
+                    } else {
+                        let type_display = type_name_to_check
+                            .or(target_type_name)
+                            .or(recv_type_name)
+                            .unwrap_or("unknown");
+                        self.errors.push(format!(
+                            "Type '{}' does not implement protocol 'Scope'. Bind it using 'bind {} as Scope: exit = ...'",
+                            type_display, type_display
+                        ));
+                    }
+
+                    let mut target_idx = None;
+                    if let Some(root) = root_opt {
+                        if let Some(idx) = self.find_var(src, root) {
+                            if let Err(e) = self.check_borrow_mut(src, idx) {
+                                self.errors.push(e);
+                            } else {
+                                target_idx = Some(idx);
+                            }
+                        }
+                    }
+                    let stmts = arena.stmt_slice(body);
+                    for (i, &s) in stmts.iter().enumerate() {
+                        let last = is_last && i + 1 == stmts.len();
+                        self.check_stmt(sema, arena, src, s, from_source, last);
+                    }
+                    if let Some(idx) = target_idx {
+                        if self.vars[idx].borrow_count > 0 {
+                            self.vars[idx].borrow_count -= 1;
+                        }
                     }
                 }
             }

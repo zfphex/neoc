@@ -774,8 +774,12 @@ impl<'a> Parser<'a> {
                             let is_own = self.match_kind(TokenKind::Own);
                             let pname = self.span();
                             if self.expect(TokenKind::Ident) {
-                                self.expect(TokenKind::Colon);
-                                if let Some(ty) = self.parse_type(arena) {
+                                let ty = if self.match_kind(TokenKind::Colon) {
+                                    self.parse_type(arena)
+                                } else {
+                                    Some(arena.alloc_type(TypeKind::Named(pname)))
+                                };
+                                if let Some(ty) = ty {
                                     self.scratch_params.push(Param {
                                         is_ref,
                                         is_mut,

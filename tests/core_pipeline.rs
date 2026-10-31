@@ -1799,3 +1799,405 @@ fn main() -> int:
         assert_eq!(get_fn(slice_repr.as_ptr()), 0x5555_6666_7777_8888);
     }
 }
+
+#[test]
+fn test_scoped_container_protocol_basic() {
+    let src = r#"
+# No 'proto Scope:' declaration needed - provided by built-in prelude!
+struct UiState:
+    depth: int
+    active_row: int
+
+bind UiState as Scope:
+    exit = pop
+
+fn row(mut ui: UiState, id: int) -> int:
+    ui.depth += 1
+    ui.active_row = id
+    return id
+
+fn pop(mut ui: UiState):
+    ui.depth -= 1
+    ui.active_row = 0
+
+fn main() -> int:
+    mut ui = UiState(depth: 0, active_row: 0)
+    with ui.row(42):
+        if ui.depth != 1:
+            return 1
+        if ui.active_row != 42:
+            return 1
+    # After scope exit, pop(ui) must have been called
+    if ui.depth != 0:
+        return 2
+    if ui.active_row != 0:
+        return 2
+    return 100
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 100);
+    }
+}
+
+#[test]
+fn test_scoped_container_protocol_paired_end() {
+    let src = r#"
+proto Scope:
+    panel: fn(mut self)
+
+struct UiPanelContext:
+    depth: int
+    status: int
+
+bind UiPanelContext as Scope:
+    panel = end_panel
+
+fn panel(mut ui: UiPanelContext, id: int) -> int:
+    ui.depth += 1
+    ui.status = id
+    return id
+
+fn end_panel(mut ui: UiPanelContext):
+    ui.depth -= 1
+    ui.status = 999
+
+fn main() -> int:
+    mut ui = UiPanelContext(depth: 0, status: 0)
+    with ui.panel(55):
+        if ui.depth != 1:
+            return 1
+        if ui.status != 55:
+            return 1
+    # After scope exit, end_panel must have been called
+    if ui.depth != 0:
+        return 2
+    if ui.status != 999:
+        return 2
+    return 200
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 200);
+    }
+}
+
+#[test]
+fn test_scoped_container_protocol_fluent_set_builder() {
+    let src = r#"
+proto Scope:
+    exit: fn(mut self)
+
+struct UiFluent:
+    depth: int
+    row_id: int
+    gap_val: int
+
+bind UiFluent as Scope:
+    exit = pop
+
+fn row(mut ui: UiFluent, id: int) -> int:
+    set gap: int = 4
+    ui.depth += 1
+    ui.row_id = id
+    ui.gap_val = gap
+    return id
+
+fn pop(mut ui: UiFluent):
+    ui.depth -= 1
+
+fn main() -> int:
+    mut ui = UiFluent(depth: 0, row_id: 0, gap_val: 0)
+    with ui.row(10).gap(16):
+        if ui.depth != 1:
+            return 1
+        if ui.row_id != 10:
+            return 1
+        if ui.gap_val != 16:
+            return 1
+    if ui.depth != 0:
+        return 2
+    return 300
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 300);
+    }
+}
+
+#[test]
+fn test_scoped_container_protocol_nested_lifo() {
+    let src = r#"
+proto Scope:
+    panel: fn(mut self)
+    row: fn(mut self)
+
+struct UiNested:
+    depth: int
+    order: int
+
+bind UiNested as Scope:
+    panel = end_panel
+    row = end_row
+
+fn panel(mut ui: UiNested) -> int:
+    ui.depth += 1
+    ui.order += 1000
+    return 1
+
+fn end_panel(mut ui: UiNested):
+    ui.depth -= 1
+    ui.order += 4
+
+fn row(mut ui: UiNested) -> int:
+    ui.depth += 1
+    ui.order += 200
+    return 2
+
+fn end_row(mut ui: UiNested):
+    ui.depth -= 1
+    ui.order += 30
+
+fn main() -> int:
+    mut ui = UiNested(depth: 0, order: 0)
+    with ui.panel():
+        with ui.row():
+            ui.depth = 2
+    # Sequence of order:
+    # 1000 (panel enter) -> 200 (row enter) -> 30 (row exit) -> 4 (panel exit)
+    # Total order = 1234
+    if ui.depth != 0:
+        return 1
+    if ui.order != 1234:
+        return ui.order
+    return 400
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 400);
+    }
+}
+
+#[test]
+fn test_scoped_container_protocol_early_return() {
+    let src = r#"
+proto Scope:
+    exit: fn(mut self)
+
+struct EarlyContext:
+    depth: int
+
+bind EarlyContext as Scope:
+    exit = pop
+
+fn row(mut ctx: EarlyContext) -> int:
+    ctx.depth += 1
+    return 1
+
+fn pop(mut ctx: EarlyContext):
+    ctx.depth -= 1
+
+fn helper(mut ctx: EarlyContext) -> int:
+    with ctx.row():
+        if ctx.depth == 1:
+            return 77
+    return 0
+
+fn main() -> int:
+    mut ctx = EarlyContext(depth: 0)
+    res = helper(ctx)
+    if res != 77:
+        return 1
+    # Even on early return, pop(ctx) must have executed!
+    if ctx.depth != 0:
+        return 2
+    return 500
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 500);
+    }
+}
+
+#[test]
+fn test_scoped_container_protocol_token_watermark() {
+    let src = r#"
+proto Scope:
+    exit: fn(mut self)
+
+struct ArenaContext:
+    watermark: int
+
+bind ArenaContext as Scope:
+    exit = restore
+
+fn checkpoint(mut a: ArenaContext) -> int:
+    prev = a.watermark
+    a.watermark += 100
+    return prev
+
+fn restore(mut a: ArenaContext, prev: int):
+    a.watermark = prev
+
+fn main() -> int:
+    mut a = ArenaContext(watermark: 50)
+    with a.checkpoint():
+        if a.watermark != 150:
+            return 1
+    # restore(a, prev) must have restored watermark to 50
+    if a.watermark != 50:
+        return 2
+    return 600
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 600);
+    }
+}
+
+#[test]
+fn test_scoped_container_without_bind_fails() {
+    let src = r#"
+struct UnboundType:
+    val: int
+
+fn action(mut u: UnboundType) -> int:
+    return 1
+
+fn main() -> int:
+    mut u = UnboundType(val: 0)
+    with u.action():
+        pass
+    return 0
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert!(!sema.errors.is_empty(), "Expected error for unbound type in with block");
+    assert!(
+        sema.errors[0].contains("does not implement protocol 'Scope'"),
+        "Unexpected error: {:?}",
+        sema.errors
+    );
+}

@@ -12,6 +12,14 @@ struct LoopContext {
     break_patches: Vec<usize>,
     continue_target: Option<usize>,
     continue_patches: Vec<usize>,
+    scope_cleanup_depth: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArmScopeExitCleanup {
+    pub exit_fid: u32,
+    pub receiver_expr: ExprId,
+    pub token_stack_offset: Option<i32>,
 }
 
 #[inline(always)]
@@ -111,6 +119,7 @@ pub struct Arm64Compiler<'a> {
     var_states: FlatVarMap<&'a str, (crate::sema::VarState, u32)>,
     reg_alloc: Arm64RegAlloc,
     loop_stack: Vec<LoopContext>,
+    scope_cleanups: Vec<ArmScopeExitCleanup>,
     scope_tasks: Vec<i32>,
     #[allow(dead_code)]
     scratch_tokens: Tokens,
@@ -146,6 +155,7 @@ impl<'a> Arm64Compiler<'a> {
             var_states: FlatVarMap::new(),
             reg_alloc: Arm64RegAlloc::new(),
             loop_stack: Vec::new(),
+            scope_cleanups: Vec::new(),
             scope_tasks: Vec::new(),
             scratch_tokens: Tokens::with_capacity(256),
             lazy_parser: Parser::new(&[], src),
@@ -803,7 +813,15 @@ impl<'a> Arm64Compiler<'a> {
             StmtKind::Expr(e) => {
                 self.collect_calls_in_expr(e, called);
             }
-            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::With { body, .. } => {
+            StmtKind::Scope { body } | StmtKind::Parallel { body } => {
+                self.collect_calls_in_stmts(body, called);
+            }
+            StmtKind::With { target, body, .. } => {
+                self.collect_calls_in_expr(target, called);
+                let (recv_expr, enter_fname) = self.extract_scope_info(target);
+                if let Some(exit_fid) = self.resolve_scope_exit(recv_expr, enter_fname) {
+                    called.push(self.sema.functions[exit_fid as usize].name.clone());
+                }
                 self.collect_calls_in_stmts(body, called);
             }
             StmtKind::Loop { where_cond, body, range, .. } | StmtKind::ParallelLoop { where_cond, body, range, .. } => {
@@ -871,6 +889,7 @@ impl<'a> Arm64Compiler<'a> {
         self.var_types.clear();
         self.var_states.clear();
         self.loop_stack.clear();
+        self.scope_cleanups.clear();
         self.scope_tasks.clear();
         self.reg_alloc.reset();
         self.asm.prologue(4096);
@@ -1405,6 +1424,13 @@ impl<'a> Arm64Compiler<'a> {
                 } else {
                     self.asm.mov_reg_imm64(AReg::X0, 0);
                 }
+                if !self.scope_cleanups.is_empty() {
+                    self.asm.push_reg(AReg::X0);
+                    for cleanup in self.scope_cleanups.clone().iter().rev() {
+                        self.emit_scope_exit(cleanup);
+                    }
+                    self.asm.pop_reg(AReg::X0);
+                }
                 self.emit_epilogue();
             }
             StmtKind::Expr(expr_id) => {
@@ -1414,6 +1440,13 @@ impl<'a> Arm64Compiler<'a> {
                 }
             }
             StmtKind::Break => {
+                if let Some(ctx) = self.loop_stack.last() {
+                    if self.scope_cleanups.len() > ctx.scope_cleanup_depth {
+                        for cleanup in self.scope_cleanups[ctx.scope_cleanup_depth..].to_vec().iter().rev() {
+                            self.emit_scope_exit(cleanup);
+                        }
+                    }
+                }
                 let patch = self.asm.code.len();
                 self.asm.jmp_rel32(0);
                 if let Some(ctx) = self.loop_stack.last_mut() {
@@ -1421,6 +1454,13 @@ impl<'a> Arm64Compiler<'a> {
                 }
             }
             StmtKind::Continue => {
+                if let Some(ctx) = self.loop_stack.last() {
+                    if self.scope_cleanups.len() > ctx.scope_cleanup_depth {
+                        for cleanup in self.scope_cleanups[ctx.scope_cleanup_depth..].to_vec().iter().rev() {
+                            self.emit_scope_exit(cleanup);
+                        }
+                    }
+                }
                 if let Some(ctx) = self.loop_stack.last_mut() {
                     if let Some(target) = ctx.continue_target {
                         let rel = (target as i64 - self.asm.code.len() as i64) as i32;
@@ -1439,6 +1479,7 @@ impl<'a> Arm64Compiler<'a> {
                         break_patches: Vec::new(),
                         continue_target: Some(loop_start),
                         continue_patches: Vec::new(),
+                        scope_cleanup_depth: self.scope_cleanups.len(),
                     });
 
                     for &b in self.arena.stmt_slice(body) {
@@ -1464,6 +1505,7 @@ impl<'a> Arm64Compiler<'a> {
                         break_patches: vec![exit_jcc],
                         continue_target: Some(loop_start),
                         continue_patches: Vec::new(),
+                        scope_cleanup_depth: self.scope_cleanups.len(),
                     });
 
                     for &b in self.arena.stmt_slice(body) {
@@ -1522,6 +1564,7 @@ impl<'a> Arm64Compiler<'a> {
                             break_patches: vec![jge_offset],
                             continue_target: None,
                             continue_patches: Vec::new(),
+                            scope_cleanup_depth: self.scope_cleanups.len(),
                         });
 
                         for &b in self.arena.stmt_slice(body) {
@@ -1679,6 +1722,7 @@ impl<'a> Arm64Compiler<'a> {
                         break_patches: vec![jge_offset],
                         continue_target: None,
                         continue_patches: Vec::new(),
+                        scope_cleanup_depth: self.scope_cleanups.len(),
                     });
 
                     for &b in self.arena.stmt_slice(body) {
@@ -1711,29 +1755,154 @@ impl<'a> Arm64Compiler<'a> {
                 }
             }
             StmtKind::With { is_mut, target, body } => {
-                let target_name = if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
-                    Some(&self.src[s as usize..s as usize + l as usize])
+                let is_bare_ident = matches!(self.arena.exprs[target.0 as usize], ExprKind::Ident(..));
+                let target_name = if is_bare_ident {
+                    if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
+                        Some(&self.src[s as usize..s as usize + l as usize])
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                if let Some(tname) = target_name {
+                let is_borrow_block = if let Some(tname) = target_name {
+                    let var_ty = self.var_types.get(tname).copied();
+                    let type_name = var_ty.and_then(|ty| self.sema.type_name_of(ty));
+                    let has_scope = type_name.and_then(|tn| self.sema.find_scope_binding(tn)).is_some();
+                    !has_scope
+                } else {
+                    false
+                };
+
+                if is_borrow_block {
+                    let tname = target_name.unwrap();
                     if let Some(&(st, bc)) = self.var_states.get(tname) {
                         if is_mut && bc > 0 {
                             self.errors.push(format!("Active mutable borrow of {} already exists", tname));
                         }
                         self.var_states.insert(tname, (st, bc + 1));
                     }
-                }
-                for &b in self.arena.stmt_slice(body) {
-                    self.compile_stmt(b);
-                }
-                if let Some(tname) = target_name {
-                    if let Some(&(st, bc)) = self.var_states.get(tname) {
-                        self.var_states.insert(tname, (st, bc.saturating_sub(1)));
+                    for &b in self.arena.stmt_slice(body) {
+                        self.compile_stmt(b);
+                    }
+                    if let Some(tname) = target_name {
+                        if let Some(&(st, bc)) = self.var_states.get(tname) {
+                            self.var_states.insert(tname, (st, bc.saturating_sub(1)));
+                        }
+                    }
+                } else {
+                    // Scoped Container Protocol
+                    let (receiver_expr, enter_fname) = self.extract_scope_info(target);
+                    let enter_res = self.compile_expr(target);
+
+                    let cleanup = if let Some(exit_fid) = self.resolve_scope_exit(receiver_expr, enter_fname) {
+                        let recv_expr = receiver_expr.unwrap_or(target);
+                        let mut token_stack_offset = None;
+                        if self.sema.functions[exit_fid as usize].params.len() >= 2 {
+                            let off = self.reg_alloc.alloc_stack_bytes(8);
+                            self.asm.mov_mem_reg(AReg::X29, -off, enter_res);
+                            token_stack_offset = Some(off);
+                        }
+                        Some(ArmScopeExitCleanup {
+                            exit_fid,
+                            receiver_expr: recv_expr,
+                            token_stack_offset,
+                        })
+                    } else {
+                        None
+                    };
+
+                    if let Some(ref c) = cleanup {
+                        self.scope_cleanups.push(c.clone());
+                    }
+
+                    for &b in self.arena.stmt_slice(body) {
+                        self.compile_stmt(b);
+                    }
+
+                    if let Some(c) = cleanup {
+                        self.scope_cleanups.pop();
+                        self.emit_scope_exit(&c);
                     }
                 }
             }
         }
+    }
+
+    fn extract_scope_info(&self, expr_id: ExprId) -> (Option<ExprId>, Option<&'a str>) {
+        if matches!(self.arena.exprs[expr_id.0 as usize], ExprKind::MethodCall(..) | ExprKind::Call(..)) {
+            if let Some((root, fid, _)) = self.try_unravel_set_call(expr_id) {
+                let fname = self.sema.functions[fid as usize].name.as_str();
+                match root {
+                    ArmSetCallRoot::Method(base, _) => return (Some(base), Some(fname)),
+                    ArmSetCallRoot::Direct(_) => return (None, Some(fname)),
+                }
+            }
+        }
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::MethodCall(base, mspan, _) => {
+                let mname = &self.src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize];
+                (Some(base), Some(mname))
+            }
+            ExprKind::Call(callee, _) => {
+                if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
+                    let fname = &self.src[s as usize..s as usize + l as usize];
+                    (None, Some(fname))
+                } else {
+                    (None, None)
+                }
+            }
+            ExprKind::Ident(..) => (Some(expr_id), None),
+            _ => (None, None),
+        }
+    }
+
+    fn resolve_scope_exit(&self, receiver_expr: Option<ExprId>, enter_fname: Option<&str>) -> Option<u32> {
+        if let Some(rexpr) = receiver_expr {
+            if let Some(ty) = self.infer_expr_sem_type(rexpr) {
+                if let Some(tname) = self.sema.type_name_of(ty) {
+                    if let Some(bind) = self.sema.find_scope_binding(tname) {
+                        if let Some(exit_fn) = bind.resolve_exit_for_method(enter_fname) {
+                            if let Some(&fid) = self.sema.fn_map.get(exit_fn) {
+                                return Some(fid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(fname) = enter_fname {
+            for bind in &self.sema.binds {
+                if bind.proto_name.eq_ignore_ascii_case("scope") {
+                    if let Some(exit_fn) = bind.resolve_exit_for_method(Some(fname)) {
+                        if let Some(&fid) = self.sema.fn_map.get(exit_fn) {
+                            return Some(fid);
+                        }
+                    }
+                }
+            }
+        }
+        for bind in &self.sema.binds {
+            if bind.proto_name.eq_ignore_ascii_case("scope") {
+                if let Some(exit_fn) = bind.resolve_exit_for_method(None) {
+                    if let Some(&fid) = self.sema.fn_map.get(exit_fn) {
+                        return Some(fid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn emit_scope_exit(&mut self, cleanup: &ArmScopeExitCleanup) {
+        let r = self.compile_expr(cleanup.receiver_expr);
+        if r != AReg::X0 {
+            self.asm.mov_reg_reg(AReg::X0, r);
+        }
+        if let Some(off) = cleanup.token_stack_offset {
+            self.asm.mov_reg_mem(AReg::X1, AReg::X29, -off);
+        }
+        self.asm.call_rel32(cleanup.exit_fid);
     }
 
     fn try_unravel_set_call(&self, expr_id: ExprId) -> Option<(ArmSetCallRoot, u32, Vec<(&'a str, ExprId)>)> {

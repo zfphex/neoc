@@ -1,0 +1,95 @@
+# Indentation-Scoped Containers & General Scope Protocol
+
+struct UiNodes:
+    depth: int
+    active_container: int
+    gap_val: int
+
+# 1. UI Container with fluent set builder
+fn panel(mut ui: UiNodes, panel_id: int) -> int:
+    set width: int = 320
+    set pad: int = 12
+    ui.depth += 1
+    ui.active_container = panel_id
+    return panel_id
+
+fn row(mut ui: UiNodes, row_id: int) -> int:
+    set gap: int = 0
+    ui.depth += 1
+    ui.active_container = row_id
+    ui.gap_val = gap
+    return row_id
+
+# General exit protocol for UiNodes
+fn pop(mut ui: UiNodes):
+    ui.depth -= 1
+    ui.active_container = 0
+    ui.gap_val = 0
+
+bind UiNodes as Scope:
+    exit = pop
+
+# 2. Linear Arena Allocator with Watermark Restoration
+struct Arena:
+    watermark: int
+
+fn checkpoint(mut a: Arena) -> int:
+    prev = a.watermark
+    a.watermark += 1024 # simulated allocation
+    return prev
+
+fn restore(mut a: Arena, prev: int):
+    # Restores watermark on scope exit
+    a.watermark = prev
+
+bind Arena as Scope:
+    exit = restore
+
+# 3. Resource Mutex Guard
+struct Mutex:
+    locked: int
+
+fn lock(mut m: Mutex) -> int:
+    m.locked = 1
+    return 1
+
+fn unlock(mut m: Mutex):
+    m.locked = 0
+
+bind Mutex as Scope:
+    exit = unlock
+
+fn main() -> int:
+    # --- Case A: Nested UI Layout Hierarchy ---
+    mut ui = UiNodes(depth: 0, active_container: 0, gap_val: 0)
+
+    with ui.panel(100).width(400).pad(16):
+        print(ui.active_container) # 100
+        print(ui.depth)            # 1
+
+        with ui.row(200).gap(8):
+            print(ui.active_container) # 200
+            print(ui.depth)            # 2
+            print(ui.gap_val)          # 8
+
+        # After inner with: row pop() was automatically invoked
+        print(ui.depth)            # 1
+
+    # After outer with: panel pop() was automatically invoked
+    print(ui.depth)                # 0
+
+    # --- Case B: Arena Scope with Watermark Restoration ---
+    mut arena = Arena(watermark: 64)
+    with arena.checkpoint():
+        print(arena.watermark)     # 1088 (allocated)
+
+    print(arena.watermark)         # 64 (restored)
+
+    # --- Case C: Mutex Lock / Unlock Scope ---
+    mut mtx = Mutex(locked: 0)
+    with mtx.lock():
+        print(mtx.locked)          # 1
+
+    print(mtx.locked)              # 0 (unlocked)
+
+    return 42
