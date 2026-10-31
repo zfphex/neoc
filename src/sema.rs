@@ -175,13 +175,38 @@ pub enum VarState {
     Moved,
 }
 
+#[inline(always)]
+pub fn hash_name(s: &[u8]) -> u32 {
+    use std::hash::Hasher;
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write(s);
+    hasher.finish() as u32
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VarInfo {
     pub span: (u32, u32),
+    pub name_hash: u32,
     pub ty: SemType,
     pub mode: PassMode,
     pub state: VarState,
     pub borrow_count: u32,
+}
+
+impl VarInfo {
+    #[inline(always)]
+    pub fn new(src: &str, span: (u32, u32), ty: SemType, mode: PassMode) -> Self {
+        let name_bytes = &src.as_bytes()[span.0 as usize..(span.0 + span.1) as usize];
+        let name_hash = hash_name(name_bytes);
+        Self {
+            span,
+            name_hash,
+            ty,
+            mode,
+            state: VarState::Init,
+            borrow_count: 0,
+        }
+    }
 }
 
 pub struct Sema {
@@ -1164,9 +1189,12 @@ impl FunctionValidator {
 
     #[inline(always)]
     pub fn find_var(&self, src: &str, name: &str) -> Option<usize> {
+        let nbytes = name.as_bytes();
+        let nhash = hash_name(nbytes);
         let nlen = name.len() as u32;
+        let sbytes = src.as_bytes();
         self.vars.iter().rposition(|v| {
-            v.span.1 == nlen && &src[v.span.0 as usize..v.span.0 as usize + nlen as usize] == name
+            v.name_hash == nhash && v.span.1 == nlen && &sbytes[v.span.0 as usize..(v.span.0 + nlen) as usize] == nbytes
         })
     }
 
@@ -1322,13 +1350,7 @@ impl FunctionValidator {
                             }
                         }
                         let mode = if is_mut { PassMode::BorrowMut } else if is_ref { PassMode::Borrow } else { PassMode::Own };
-                        self.vars.push(VarInfo {
-                            span: name,
-                            ty: actual_ty,
-                            mode,
-                            state: VarState::Init,
-                            borrow_count: 0,
-                        });
+                        self.vars.push(VarInfo::new(src, name, actual_ty, mode));
                     }
                     _ => {}
                 }
@@ -1349,15 +1371,18 @@ impl FunctionValidator {
             ExprKind::Ident(s, l) => {
                 let name = &src[s as usize..s as usize + l as usize];
                 if let Some(idx) = self.find_var(src, name) {
+                    if self.vars[idx].state == VarState::Moved {
+                        self.errors.push(format!("Use of moved value: {}", name));
+                    }
                     self.vars[idx].ty
-                } else if let Some(&eid) = sema.enum_map.get(name) {
-                    SemType::Enum(eid)
-                } else if let Some(&sid) = sema.struct_map.get(name) {
-                    SemType::Struct(sid)
-                } else if let Some(&tid) = sema.table_map.get(name) {
-                    SemType::Table(tid)
                 } else if let Some(&fid) = sema.fn_map.get(name) {
                     sema.functions[fid as usize].ret_type
+                } else if let Some(&sid) = sema.struct_map.get(name) {
+                    SemType::Struct(sid)
+                } else if let Some(&eid) = sema.enum_map.get(name) {
+                    SemType::Enum(eid)
+                } else if let Some(&tid) = sema.table_map.get(name) {
+                    SemType::Table(tid)
                 } else if is_runtime_builtin(name) {
                     runtime_builtin_return_type(name)
                 } else {
@@ -1504,12 +1529,53 @@ impl FunctionValidator {
                             if arg_slice.len() != fdef.params.len() {
                                 self.errors.push(format!("Function '{}' expects {} arguments, found {}", cname, fdef.params.len(), arg_slice.len()));
                             }
+                            let mut temporary_borrows = [0usize; 8];
+                            let mut temp_borrow_count = 0;
                             for (i, &arg) in arg_slice.iter().enumerate() {
                                 let arg_ty = self.infer_expr_type(sema, arena, src, arg);
                                 if let Some(param) = fdef.params.get(i) {
                                     if !self.types_compatible(sema, arg_ty, param.1) {
                                         self.errors.push(format!("Argument {} to function '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, param.1));
                                     }
+                                    let mode = param.2;
+                                    if let Some(root) = self.get_expr_root_ident(arena, src, arg) {
+                                        if let Some(vidx) = self.find_var(src, root) {
+                                            match mode {
+                                                PassMode::Own => {
+                                                    if let Err(e) = self.check_borrow_move(src, vidx) {
+                                                        self.errors.push(e);
+                                                    }
+                                                }
+                                                PassMode::BorrowMut => {
+                                                    if let Err(e) = self.check_borrow_mut(src, vidx) {
+                                                        self.errors.push(e);
+                                                    } else if temp_borrow_count < 8 {
+                                                        temporary_borrows[temp_borrow_count] = vidx;
+                                                        temp_borrow_count += 1;
+                                                    }
+                                                }
+                                                PassMode::Borrow => {
+                                                    if vidx < self.vars.len() {
+                                                        if self.vars[vidx].state == VarState::Moved {
+                                                            let vname = &src[self.vars[vidx].span.0 as usize..self.vars[vidx].span.0 as usize + self.vars[vidx].span.1 as usize];
+                                                            self.errors.push(format!("Use of moved value: {}", vname));
+                                                        } else {
+                                                            self.vars[vidx].borrow_count += 1;
+                                                            if temp_borrow_count < 8 {
+                                                                temporary_borrows[temp_borrow_count] = vidx;
+                                                                temp_borrow_count += 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for &vidx in &temporary_borrows[..temp_borrow_count] {
+                                if vidx < self.vars.len() && self.vars[vidx].borrow_count > 0 {
+                                    self.vars[vidx].borrow_count -= 1;
                                 }
                             }
                         }
@@ -1761,6 +1827,9 @@ impl FunctionValidator {
             }
             ExprKind::GenericInst(base, _) => self.infer_expr_type(sema, arena, src, base),
             ExprKind::Spawn(sub) => {
+                if let Err(e) = self.check_suspension_safety(src) {
+                    self.errors.push(e);
+                }
                 let _ = self.infer_expr_type(sema, arena, src, sub);
                 SemType::I64
             }
@@ -1773,22 +1842,10 @@ impl FunctionValidator {
         }
         match arena.patterns[pat_id.0 as usize] {
             PatternKind::Ident(span) => {
-                self.vars.push(VarInfo {
-                    span,
-                    ty: SemType::I32,
-                    mode: PassMode::Own,
-                    state: VarState::Init,
-                    borrow_count: 0,
-                });
+                self.vars.push(VarInfo::new(src, span, SemType::I32, PassMode::Own));
             }
             PatternKind::Path(_, span) => {
-                self.vars.push(VarInfo {
-                    span,
-                    ty: SemType::I32,
-                    mode: PassMode::Own,
-                    state: VarState::Init,
-                    borrow_count: 0,
-                });
+                self.vars.push(VarInfo::new(src, span, SemType::I32, PassMode::Own));
             }
             PatternKind::TupleOrCall(_, sub_pats) => {
                 for &sub in arena.pattern_slice(sub_pats) {
@@ -1797,13 +1854,7 @@ impl FunctionValidator {
             }
             PatternKind::Typed(span, ty_id) => {
                 let ty = sema.resolve_ast_type(arena, src, ty_id);
-                self.vars.push(VarInfo {
-                    span,
-                    ty,
-                    mode: PassMode::Own,
-                    state: VarState::Init,
-                    borrow_count: 0,
-                });
+                self.vars.push(VarInfo::new(src, span, ty, PassMode::Own));
             }
         }
     }
@@ -1992,23 +2043,11 @@ impl FunctionValidator {
         {
             let fdef = &sema.functions[fn_id as usize];
             for (pspan, pty, mode) in &fdef.params {
-                self.vars.push(VarInfo {
-                    span: *pspan,
-                    ty: *pty,
-                    mode: *mode,
-                    state: VarState::Init,
-                    borrow_count: 0,
-                });
+                self.vars.push(VarInfo::new(src, *pspan, *pty, *mode));
             }
 
             for sp in &fdef.set_params {
-                self.vars.push(VarInfo {
-                    span: sp.span,
-                    ty: sp.ty,
-                    mode: PassMode::Borrow,
-                    state: VarState::Init,
-                    borrow_count: 0,
-                });
+                self.vars.push(VarInfo::new(src, sp.span, sp.ty, PassMode::Borrow));
             }
         }
 
@@ -2050,7 +2089,6 @@ impl FunctionValidator {
                     if declared_ty == SemType::Void {
                         actual_ty = init_ty;
                     }
-                    self.check_expr(sema, arena, src, ie);
                 }
                 let mode = if is_mut {
                     PassMode::BorrowMut
@@ -2059,17 +2097,10 @@ impl FunctionValidator {
                 } else {
                     PassMode::Own
                 };
-                self.vars.push(VarInfo {
-                    span: name,
-                    ty: actual_ty,
-                    mode,
-                    state: VarState::Init,
-                    borrow_count: 0,
-                });
+                self.vars.push(VarInfo::new(src, name, actual_ty, mode));
             }
             StmtKind::Assign { target, op, value } => {
                 let val_ty = self.infer_expr_type(sema, arena, src, value);
-                self.check_expr(sema, arena, src, value);
                 if let ExprKind::Ident(s, l) = arena.exprs[target.0 as usize] {
                     let name = &src[s as usize..s as usize + l as usize];
                     if let Some(idx) = self.find_var(src, name) {
@@ -2081,16 +2112,9 @@ impl FunctionValidator {
                         }
                         self.vars[idx].state = VarState::Init;
                     } else {
-                        self.vars.push(VarInfo {
-                            span: (s, l),
-                            ty: val_ty,
-                            mode: PassMode::Own,
-                            state: VarState::Init,
-                            borrow_count: 0,
-                        });
+                        self.vars.push(VarInfo::new(src, (s, l), val_ty, PassMode::Own));
                     }
-                } else if let ExprKind::FieldAccess(base, field_span) = arena.exprs[target.0 as usize] {
-                    self.check_expr(sema, arena, src, base);
+                } else if let ExprKind::FieldAccess(_base, field_span) = arena.exprs[target.0 as usize] {
                     let target_ty = self.infer_expr_type(sema, arena, src, target);
                     if target_ty != SemType::Void && target_ty != SemType::Error && val_ty != SemType::Error && val_ty != SemType::Void {
                         if !self.types_compatible(sema, val_ty, target_ty) {
@@ -2166,21 +2190,13 @@ impl FunctionValidator {
             }
             StmtKind::Loop { var, where_cond, body, range, .. } | StmtKind::ParallelLoop { var, where_cond, body, range, .. } => {
                 let _ = self.infer_expr_type(sema, arena, src, range);
-                self.check_expr(sema, arena, src, range);
                 let var_mark = self.vars.len();
-                self.vars.push(VarInfo {
-                    span: var,
-                    ty: SemType::I32,
-                    mode: PassMode::Own,
-                    state: VarState::Init,
-                    borrow_count: 0,
-                });
+                self.vars.push(VarInfo::new(src, var, SemType::I32, PassMode::Own));
                 if let Some(wc) = where_cond {
                     let cond_ty = self.infer_expr_type(sema, arena, src, wc);
                     if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
                         self.errors.push("Loop where condition must be a bool".to_string());
                     }
-                    self.check_expr(sema, arena, src, wc);
                 }
                 for &s in arena.stmt_slice(body) {
                     self.check_stmt(sema, arena, src, s, from_source, false);
@@ -2189,7 +2205,7 @@ impl FunctionValidator {
             }
             StmtKind::Return(opt_expr) => {
                 if let Some(ret_e) = opt_expr {
-                    self.check_expr(sema, arena, src, ret_e);
+                    let _ = self.infer_expr_type(sema, arena, src, ret_e);
                     if let Some(source_name) = from_source {
                         if !self.expr_references_ident(arena, src, ret_e, source_name) {
                             self.errors.push(format!(
@@ -2204,34 +2220,61 @@ impl FunctionValidator {
                 if (e.0 as usize) < arena.exprs.len() {
                     match arena.exprs[e.0 as usize] {
                         ExprKind::If(cond, then_body, else_body) => {
-                            self.check_expr(sema, arena, src, cond);
+                            let cond_ty = self.infer_expr_type(sema, arena, src, cond);
+                            if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
+                                self.errors.push("If condition must be a bool".to_string());
+                            }
                             let var_mark = self.vars.len();
-                            let saved_vars = self.vars.clone();
+                            let mut saved_states = [VarState::Init; 64];
+                            let use_stack = var_mark <= 64;
+                            let saved_vec = if !use_stack { self.vars.clone() } else { Vec::new() };
+                            if use_stack {
+                                for i in 0..var_mark {
+                                    saved_states[i] = self.vars[i].state;
+                                }
+                            }
                             for &s in arena.stmt_slice(then_body) {
                                 self.check_stmt(sema, arena, src, s, from_source, false);
                             }
                             self.vars.truncate(var_mark);
-                            let then_vars = self.vars.clone();
-
-                            self.vars = saved_vars;
+                            let mut then_states = [VarState::Init; 64];
+                            let then_vec = if !use_stack { self.vars.clone() } else { Vec::new() };
+                            if use_stack {
+                                for i in 0..var_mark {
+                                    then_states[i] = self.vars[i].state;
+                                    self.vars[i].state = saved_states[i];
+                                }
+                            } else {
+                                self.vars = saved_vec.clone();
+                            }
                             if !else_body.is_empty() {
                                 for &s in arena.stmt_slice(else_body) {
                                     self.check_stmt(sema, arena, src, s, from_source, false);
                                 }
                                 self.vars.truncate(var_mark);
                             }
-                            for i in 0..self.vars.len() {
-                                if i < then_vars.len() {
+                            if use_stack {
+                                for i in 0..var_mark {
                                     if else_body.is_empty() {
-                                        self.vars[i].state = then_vars[i].state;
-                                    } else if then_vars[i].state == VarState::Moved && self.vars[i].state == VarState::Moved {
+                                        self.vars[i].state = then_states[i];
+                                    } else if then_states[i] == VarState::Moved && self.vars[i].state == VarState::Moved {
                                         self.vars[i].state = VarState::Moved;
+                                    }
+                                }
+                            } else {
+                                for i in 0..self.vars.len() {
+                                    if i < then_vec.len() {
+                                        if else_body.is_empty() {
+                                            self.vars[i].state = then_vec[i].state;
+                                        } else if then_vec[i].state == VarState::Moved && self.vars[i].state == VarState::Moved {
+                                            self.vars[i].state = VarState::Moved;
+                                        }
                                     }
                                 }
                             }
                         }
                         ExprKind::IfLet(pat, expr, then_body, else_body) => {
-                            self.check_expr(sema, arena, src, expr);
+                            let _ = self.infer_expr_type(sema, arena, src, expr);
                             let var_mark = self.vars.len();
                             self.register_pattern_vars(sema, arena, src, pat);
                             for &s in arena.stmt_slice(then_body) {
@@ -2246,7 +2289,7 @@ impl FunctionValidator {
                             }
                         }
                         ExprKind::Match(expr, arms) => {
-                            self.check_expr(sema, arena, src, expr);
+                            let _ = self.infer_expr_type(sema, arena, src, expr);
                             for arm in arena.match_arm_slice(arms) {
                                 let var_mark = self.vars.len();
                                 self.register_pattern_vars(sema, arena, src, arm.pat);
@@ -2258,7 +2301,6 @@ impl FunctionValidator {
                         }
                         _ => {
                             let _ = self.infer_expr_type(sema, arena, src, e);
-                            self.check_expr(sema, arena, src, e);
                         }
                     }
                 }
@@ -2277,118 +2319,4 @@ impl FunctionValidator {
         }
     }
 
-    fn check_expr(&mut self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) {
-        if (expr_id.0 as usize) >= arena.exprs.len() {
-            return;
-        }
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::Ident(s, l) => {
-                let name = &src[s as usize..s as usize + l as usize];
-                if let Some(idx) = self.find_var(src, name) {
-                    if self.vars[idx].state == VarState::Moved {
-                        self.errors.push(format!("Use of moved value: {}", name));
-                    }
-                }
-            }
-            ExprKind::Spawn(sub) => {
-                if let Err(e) = self.check_suspension_safety(src) {
-                    self.errors.push(e);
-                }
-                self.check_expr(sema, arena, src, sub);
-            }
-            ExprKind::Call(callee, args) => {
-                self.check_expr(sema, arena, src, callee);
-                let arg_slice = arena.expr_slice(args);
-                let callee_id = if let ExprKind::Ident(cs, cl) = arena.exprs[callee.0 as usize] {
-                    let cname = &src[cs as usize..cs as usize + cl as usize];
-                    sema.fn_map.get(cname).copied()
-                } else {
-                    None
-                };
-
-                let mut temporary_borrows = Vec::new();
-                for (i, &arg) in arg_slice.iter().enumerate() {
-                    self.check_expr(sema, arena, src, arg);
-                    let mode = callee_id.and_then(|id| {
-                        sema.functions.get(id as usize).and_then(|f| f.params.get(i).map(|p| p.2))
-                    });
-                    if let Some(mode) = mode {
-                        if let Some(root) = self.get_expr_root_ident(arena, src, arg) {
-                            if let Some(vidx) = self.find_var(src, root) {
-                                match mode {
-                                    PassMode::Own => {
-                                        if let Err(e) = self.check_borrow_move(src, vidx) {
-                                            self.errors.push(e);
-                                        }
-                                    }
-                                    PassMode::BorrowMut => {
-                                        if let Err(e) = self.check_borrow_mut(src, vidx) {
-                                            self.errors.push(e);
-                                        } else {
-                                            temporary_borrows.push(vidx);
-                                        }
-                                    }
-                                    PassMode::Borrow => {
-                                        if vidx < self.vars.len() {
-                                            if self.vars[vidx].state == VarState::Moved {
-                                                let vname = &src[self.vars[vidx].span.0 as usize..self.vars[vidx].span.0 as usize + self.vars[vidx].span.1 as usize];
-                                                self.errors.push(format!("Use of moved value: {}", vname));
-                                            } else {
-                                                self.vars[vidx].borrow_count += 1;
-                                                temporary_borrows.push(vidx);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                for vidx in temporary_borrows {
-                    if vidx < self.vars.len() && self.vars[vidx].borrow_count > 0 {
-                        self.vars[vidx].borrow_count -= 1;
-                    }
-                }
-            }
-            ExprKind::Binary(_, lhs, rhs) => {
-                self.check_expr(sema, arena, src, lhs);
-                self.check_expr(sema, arena, src, rhs);
-            }
-            ExprKind::Unary(_, sub) => {
-                self.check_expr(sema, arena, src, sub);
-            }
-            ExprKind::FieldAccess(base, _) => {
-                self.check_expr(sema, arena, src, base);
-            }
-            ExprKind::IndexAccess(base, idx) => {
-                self.check_expr(sema, arena, src, base);
-                self.check_expr(sema, arena, src, idx);
-            }
-            ExprKind::NamedCall(callee, named_args) => {
-                self.check_expr(sema, arena, src, callee);
-                for arg in arena.named_arg_slice(named_args) {
-                    self.check_expr(sema, arena, src, arg.value);
-                }
-            }
-            ExprKind::MethodCall(base, _, args) => {
-                self.check_expr(sema, arena, src, base);
-                for &a in arena.expr_slice(args) {
-                    self.check_expr(sema, arena, src, a);
-                }
-            }
-            ExprKind::If(cond, _, _) => {
-                self.check_expr(sema, arena, src, cond);
-            }
-            ExprKind::IfLet(_, cond, _, _) => {
-                self.check_expr(sema, arena, src, cond);
-            }
-            ExprKind::Match(expr, _) => {
-                self.check_expr(sema, arena, src, expr);
-            }
-            ExprKind::GenericInst(base, _) | ExprKind::Try(base) => {
-                self.check_expr(sema, arena, src, base);
-            }
-            _ => {}
-        }
-    }
 }

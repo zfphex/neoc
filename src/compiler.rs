@@ -589,8 +589,54 @@ impl<'a> Compiler<'a> {
 
         let sema = self.sema;
         let src = self.src;
-        let decl_kinds: Vec<DeclKind> = decl_slice.iter().map(|&did| self.arena.decls[did.0 as usize]).collect();
-        let decl_kinds_ref = &decl_kinds;
+
+        enum CodegenWorkItem {
+            Function {
+                func_id: u32,
+                params: List<crate::ast::Param>,
+                body: crate::ast::FunctionBody,
+            },
+            Sys {
+                sys_id: u32,
+                params: List<crate::ast::Param>,
+                body: crate::ast::FunctionBody,
+                mask: crate::sema::TableAccessMask,
+            },
+            Skip,
+        }
+
+        let mut work_items = Vec::with_capacity(decl_slice.len());
+        for &did in decl_slice {
+            match self.arena.decls[did.0 as usize] {
+                DeclKind::Function { name, params, body, .. } => {
+                    let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    if let Some(&func_id) = sema.fn_map.get(fname) {
+                        if let Some(r) = reachable {
+                            if !r.contains(&func_id) {
+                                work_items.push(CodegenWorkItem::Skip);
+                                continue;
+                            }
+                        }
+                        work_items.push(CodegenWorkItem::Function { func_id, params, body });
+                    } else {
+                        work_items.push(CodegenWorkItem::Skip);
+                    }
+                }
+                DeclKind::Sys { name, params, body } => {
+                    let sname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    if let Some(&sys_id) = sema.sys_map.get(sname) {
+                        let mask = sema.get_or_compute_sys_mask(sys_id, self.arena, src, Some(tokens));
+                        work_items.push(CodegenWorkItem::Sys { sys_id, params, body, mask });
+                    } else {
+                        work_items.push(CodegenWorkItem::Skip);
+                    }
+                }
+                _ => {
+                    work_items.push(CodegenWorkItem::Skip);
+                }
+            }
+        }
+        let work_items_ref = &work_items;
 
         struct ThreadOutput {
             code: Vec<u8>,
@@ -601,7 +647,7 @@ impl<'a> Compiler<'a> {
         }
 
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-        const STEAL_CHUNK: usize = 32;
+        const STEAL_CHUNK: usize = 256;
         let mut thread_outputs: Vec<ThreadOutput> = Vec::with_capacity(num_threads);
         let arena_ref = self.arena;
 
@@ -612,33 +658,30 @@ impl<'a> Compiler<'a> {
                     let mut local_arena = arena_ref.clone_for_body_worker();
                     let mut local_validator = crate::sema::FunctionValidator::new();
                     let mut local_compiler = Compiler::new(&mut local_arena, src, sema).with_token_slice(tokens);
-                    let mut func_offsets = Vec::new();
-                    let mut sys_offsets = Vec::new();
+                    let est_per_thread = work_items_ref.len() / num_threads + 64;
+                    local_compiler.asm.code.reserve(est_per_thread * 140);
+                    local_compiler.asm.relocs.reserve(est_per_thread * 4);
+                    let mut func_offsets = Vec::with_capacity(est_per_thread);
+                    let mut sys_offsets = Vec::with_capacity(est_per_thread / 8 + 4);
                     let mut errors = Vec::new();
 
                     loop {
                         let start_idx = next_chunk.fetch_add(STEAL_CHUNK, std::sync::atomic::Ordering::Relaxed);
-                        if start_idx >= decl_kinds_ref.len() {
+                        if start_idx >= work_items_ref.len() {
                             break;
                         }
-                        let end_idx = (start_idx + STEAL_CHUNK).min(decl_kinds_ref.len());
+                        let end_idx = (start_idx + STEAL_CHUNK).min(work_items_ref.len());
 
                         for i in start_idx..end_idx {
-                            match decl_kinds_ref[i] {
-                                DeclKind::Function { name, params, body, .. } => {
-                                    let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                                    let func_id = *sema.fn_map.get(fname).unwrap_or(&0);
-                                    if let Some(r) = reachable {
-                                        if !r.contains(&func_id) {
-                                            continue;
-                                        }
-                                    }
-
+                            match &work_items_ref[i] {
+                                CodegenWorkItem::Function { func_id, params, body } => {
+                                    let func_id = *func_id;
+                                    let params = *params;
                                     let cp = local_compiler.checkpoint();
                                     let body_stmts = match body {
-                                        crate::ast::FunctionBody::Parsed(stmts) => stmts,
+                                        crate::ast::FunctionBody::Parsed(stmts) => *stmts,
                                         crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
-                                            local_compiler.parse_lazy_tokens(start_token, token_count)
+                                            local_compiler.parse_lazy_tokens(*start_token, *token_count)
                                         }
                                     };
 
@@ -656,16 +699,15 @@ impl<'a> Compiler<'a> {
 
                                     local_compiler.restore(&cp);
                                 }
-                                DeclKind::Sys { name, params, body } => {
-                                    let sname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                                    let sys_id = *sema.sys_map.get(sname).unwrap_or(&0);
-                                    let mask = sema.get_or_compute_sys_mask(sys_id, local_compiler.arena, src, Some(tokens));
-
+                                CodegenWorkItem::Sys { sys_id, params, body, mask } => {
+                                    let sys_id = *sys_id;
+                                    let params = *params;
+                                    let mask = *mask;
                                     let cp = local_compiler.checkpoint();
                                     let body_stmts = match body {
-                                        crate::ast::FunctionBody::Parsed(stmts) => stmts,
+                                        crate::ast::FunctionBody::Parsed(stmts) => *stmts,
                                         crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
-                                            local_compiler.parse_lazy_tokens(start_token, token_count)
+                                            local_compiler.parse_lazy_tokens(*start_token, *token_count)
                                         }
                                     };
 
@@ -678,7 +720,7 @@ impl<'a> Compiler<'a> {
 
                                     local_compiler.restore(&cp);
                                 }
-                                _ => {}
+                                CodegenWorkItem::Skip => {}
                             }
                         }
                     }
@@ -701,44 +743,68 @@ impl<'a> Compiler<'a> {
             }
         });
 
-        let mut total_code = Vec::with_capacity(decl_kinds.len() * 128);
-        let mut total_relocs = Vec::new();
-        let mut func_offsets = Vec::new();
-        let mut sys_offsets = Vec::new();
-        let mut total_errors = std::mem::take(&mut self.errors);
+        let total_code_len: usize = thread_outputs.iter().map(|o| o.code.len()).sum();
+        let mut total_code = Vec::with_capacity(total_code_len);
+        unsafe {
+            total_code.set_len(total_code_len);
+        }
+        let total_code_ptr = total_code.as_mut_ptr() as usize;
 
-        for out in thread_outputs {
-            let base_offset = total_code.len();
-            for (fid, off) in out.func_offsets {
-                if fid as usize >= func_offsets.len() {
-                    func_offsets.resize(fid as usize + 1, None);
-                }
-                func_offsets[fid as usize] = Some(base_offset + off);
-            }
-            for (sid, off) in out.sys_offsets {
-                if sid as usize >= sys_offsets.len() {
-                    sys_offsets.resize(sid as usize + 1, None);
-                }
-                sys_offsets[sid as usize] = Some(base_offset + off);
-            }
-            total_code.extend_from_slice(&out.code);
-            for mut r in out.relocs {
-                r.patch_offset += base_offset;
-                total_relocs.push(r);
-            }
-            total_errors.extend(out.errors);
+        let mut base_offsets = Vec::with_capacity(thread_outputs.len());
+        let mut curr_off = 0;
+        for out in &thread_outputs {
+            base_offsets.push(curr_off);
+            curr_off += out.code.len();
         }
 
-        let mut total_asm = Assembler {
-            code: total_code,
-            relocs: total_relocs,
-        };
-        total_asm.backpatch(&func_offsets);
+        let mut func_offsets = vec![None; self.sema.functions.len()];
+        let mut sys_offsets = vec![None; self.sema.sys_funcs.len()];
+        let mut total_errors = std::mem::take(&mut self.errors);
+
+        for (i, out) in thread_outputs.iter().enumerate() {
+            let base_offset = base_offsets[i];
+            for &(fid, off) in &out.func_offsets {
+                if (fid as usize) < func_offsets.len() {
+                    func_offsets[fid as usize] = Some(base_offset + off);
+                }
+            }
+            for &(sid, off) in &out.sys_offsets {
+                if (sid as usize) < sys_offsets.len() {
+                    sys_offsets[sid as usize] = Some(base_offset + off);
+                }
+            }
+            total_errors.extend(out.errors.clone());
+        }
+
+        let func_offsets_ref = &func_offsets;
+        std::thread::scope(|s| {
+            for (i, mut out) in thread_outputs.into_iter().enumerate() {
+                let base = base_offsets[i];
+                s.spawn(move || {
+                    for r in &out.relocs {
+                        if let Some(&Some(target_off)) = func_offsets_ref.get(r.symbol_id as usize) {
+                            let patch_off = r.patch_offset;
+                            let next_ip = base + patch_off + 4;
+                            let rel32 = (target_off as i64 - next_ip as i64) as i32;
+                            let insn_ptr = unsafe { out.code.as_mut_ptr().add(patch_off) as *mut i32 };
+                            unsafe { insn_ptr.write_unaligned(rel32.to_le()); }
+                        }
+                    }
+                    let dst = unsafe { (total_code_ptr as *mut u8).add(base) };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst, out.code.len());
+                    }
+                });
+            }
+        });
 
         let entry = self.sema.fn_map.get("main").copied().and_then(|id| func_offsets.get(id as usize).copied().flatten());
 
         CompiledModule {
-            asm: total_asm,
+            asm: Assembler {
+                code: total_code,
+                relocs: Vec::new(),
+            },
             func_offsets,
             sys_offsets,
             entry_point: entry,
@@ -905,7 +971,9 @@ impl<'a> Compiler<'a> {
             self.var_map.insert(pname, loc);
             if let Some(fdef) = self.sema.functions.get(func_id as usize) {
                 if let Some(param_def) = fdef.params.get(i) {
-                    self.var_types.insert(pname, param_def.1);
+                    if matches!(param_def.1, SemType::Struct(_) | SemType::Slice(_)) {
+                        self.var_types.insert(pname, param_def.1);
+                    }
                 }
             }
 
@@ -1184,14 +1252,37 @@ impl<'a> Compiler<'a> {
                 let vname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
                 let loc = self.reg_alloc.alloc_var();
                 self.var_map.insert(vname, loc);
-                let var_ty = if let Some(type_id) = ty {
-                    self.sema.resolve_ast_type(self.arena, self.src, type_id)
+                if let Some(type_id) = ty {
+                    match self.arena.types[type_id.0 as usize] {
+                        TypeKind::Named(span) => {
+                            let tname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
+                            match tname {
+                                "i32" | "int" | "i64" | "u32" | "u64" | "u8" | "i8" | "i16" | "u16" | "bool" | "f32" | "f64" | "void" | "str" => {}
+                                _ => {
+                                    let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
+                                    if matches!(resolved, SemType::Struct(_) | SemType::Slice(_)) {
+                                        self.var_types.insert(vname, resolved);
+                                    }
+                                }
+                            }
+                        }
+                        TypeKind::Slice(_) | TypeKind::Generic(_, _) => {
+                            let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
+                            self.var_types.insert(vname, resolved);
+                        }
+                    }
                 } else if let Some(init_expr) = init {
-                    self.infer_expr_sem_type(init_expr).unwrap_or(SemType::I32)
-                } else {
-                    SemType::I32
-                };
-                self.var_types.insert(vname, var_ty);
+                    match self.arena.exprs[init_expr.0 as usize] {
+                        ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::StringLit(_, _) => {}
+                        _ => {
+                            if let Some(inferred) = self.infer_expr_sem_type(init_expr) {
+                                if matches!(inferred, SemType::Struct(_) | SemType::Slice(_)) {
+                                    self.var_types.insert(vname, inferred);
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if let Some(init_expr) = init {
                     let res_reg = self.compile_expr(init_expr);
@@ -1212,8 +1303,16 @@ impl<'a> Compiler<'a> {
                 if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
                     let vname = &self.src[s as usize..s as usize + l as usize];
                     if !self.var_types.contains_key(vname) {
-                        let val_ty = self.infer_expr_sem_type(value).unwrap_or(SemType::I32);
-                        self.var_types.insert(vname, val_ty);
+                        match self.arena.exprs[value.0 as usize] {
+                            ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::StringLit(_, _) => {}
+                            _ => {
+                                if let Some(val_ty) = self.infer_expr_sem_type(value) {
+                                    if matches!(val_ty, SemType::Struct(_) | SemType::Slice(_)) {
+                                        self.var_types.insert(vname, val_ty);
+                                    }
+                                }
+                            }
+                        }
                     }
                     let loc = if let Some(&loc) = self.var_map.get(vname) {
                         loc
