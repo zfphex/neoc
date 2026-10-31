@@ -171,9 +171,14 @@ impl<'a> Compiler<'a> {
 
     pub fn ensure_tokens(&mut self) -> &[crate::token::Token] {
         if self.tokens.is_none() && self.owned_tokens.is_none() {
-            let mut toks = Tokens::with_capacity(1024);
-            let mut lexer = Lexer::new(self.src);
-            lexer.lex(&mut toks);
+            let toks = if self.src.len() >= 64 * 1024 {
+                Lexer::lex_parallel(self.src, 0)
+            } else {
+                let mut toks = Tokens::with_capacity(1024);
+                let mut lexer = Lexer::new(self.src);
+                lexer.lex(&mut toks);
+                toks
+            };
             self.owned_tokens = Some(toks);
         }
         if let Some(toks) = self.tokens {

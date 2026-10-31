@@ -242,6 +242,64 @@ impl Tokens {
     pub fn lookup_diagnostic<'a>(&self, src: &'a str, byte_offset: u32) -> DiagnosticLocation<'a> {
         self.source_map.lookup(src, byte_offset)
     }
+
+    pub fn merge(mut chunks: Vec<Tokens>) -> Self {
+        if chunks.is_empty() {
+            return Self::new();
+        }
+        if chunks.len() == 1 {
+            return chunks.remove(0);
+        }
+
+        let total_tokens: usize = chunks.iter().map(|c| c.len()).sum();
+        let total_lines: usize = chunks.iter().map(|c| c.source_map.line_starts.len()).sum();
+
+        let mut items: Vec<Token> = Vec::with_capacity(total_tokens);
+        if chunks.len() >= 4 && total_tokens > 100_000 {
+            unsafe {
+                items.set_len(total_tokens);
+            }
+            let mut token_offsets = Vec::with_capacity(chunks.len() + 1);
+            let mut curr = 0;
+            token_offsets.push(0);
+            for c in &chunks {
+                curr += c.len();
+                token_offsets.push(curr);
+            }
+
+            let items_ptr = items.as_mut_ptr() as usize;
+            std::thread::scope(|s| {
+                for (i, c) in chunks.iter().enumerate() {
+                    let slice = c.as_slice();
+                    let dst_off = token_offsets[i];
+                    s.spawn(move || {
+                        unsafe {
+                            let dst = (items_ptr as *mut Token).add(dst_off);
+                            std::ptr::copy_nonoverlapping(slice.as_ptr(), dst, slice.len());
+                        }
+                    });
+                }
+            });
+        } else {
+            for chunk in &chunks {
+                items.extend_from_slice(chunk.as_slice());
+            }
+        }
+
+        let mut line_starts = Vec::with_capacity(total_lines);
+        for (i, chunk) in chunks.iter().enumerate() {
+            if i == 0 {
+                line_starts.extend_from_slice(&chunk.source_map.line_starts);
+            } else if chunk.source_map.line_starts.len() > 1 {
+                line_starts.extend_from_slice(&chunk.source_map.line_starts[1..]);
+            }
+        }
+
+        Tokens {
+            items,
+            source_map: SourceMap { line_starts },
+        }
+    }
 }
 
 impl std::ops::Deref for Tokens {

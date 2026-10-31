@@ -4,7 +4,6 @@ use neolang::jit::JitEngine;
 use neolang::lexer::Lexer;
 use neolang::parser::{Parser, ParserScratch};
 use neolang::sema::Sema;
-use neolang::token::Tokens;
 use std::path::Path;
 use std::time::Instant;
 
@@ -118,11 +117,9 @@ fn main() {
     let src = unsafe { mmap.as_str_unchecked() };
     let t_read = t_read_start.elapsed();
 
-    // Lexing
-    let mut tokens = Tokens::with_capacity(src.len() / 4);
+    // Lexing (Parallel Chunked SWAR Lexer)
     let t_lex_start = Instant::now();
-    let mut lexer = Lexer::new(&src);
-    lexer.lex(&mut tokens);
+    let tokens = Lexer::lex_parallel(&src, 0);
     let t_lex = t_lex_start.elapsed();
     let token_count = tokens.len();
 

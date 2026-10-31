@@ -53,23 +53,27 @@ impl ParallelPipeline {
 
                         for i in start_idx..end_idx {
                             let path = &paths[i];
-                            if let Ok(source) = fs::read_to_string(path) {
-                                let mut arena = AstArena::with_decl_capacity(64);
-                                let mut tokens = Tokens::with_capacity(source.len() / 3);
+                            if let Ok(mut f) = fs::File::open(path) {
+                                let mut buf = Vec::with_capacity(14 * 1024);
+                                if std::io::Read::read_to_end(&mut f, &mut buf).is_ok() {
+                                    let source = unsafe { String::from_utf8_unchecked(buf) };
+                                    let mut arena = AstArena::with_decl_capacity(64);
+                                    let mut tokens = Tokens::with_capacity(source.len() / 3);
 
-                                let mut lexer = Lexer::new(&source);
-                                lexer.lex(&mut tokens);
+                                    let mut lexer = Lexer::new(&source);
+                                    lexer.lex(&mut tokens);
 
-                                let mut parser = Parser::new_with_scratch(tokens.as_slice(), &source, scratch).with_lazy_bodies(true);
-                                let _decls = parser.parse_program(&mut arena);
-                                scratch = parser.take_scratch();
+                                    let mut parser = Parser::new_with_scratch(tokens.as_slice(), &source, scratch).with_lazy_bodies(true);
+                                    let _decls = parser.parse_program(&mut arena);
+                                    scratch = parser.take_scratch();
 
-                                results.push(ParsedFile {
-                                    path: path.clone(),
-                                    source,
-                                    tokens,
-                                    arena,
-                                });
+                                    results.push(ParsedFile {
+                                        path: path.clone(),
+                                        source,
+                                        tokens,
+                                        arena,
+                                    });
+                                }
                             }
                         }
                     }
@@ -95,7 +99,7 @@ impl ParallelPipeline {
 
         let num_threads = self.num_threads.min(sources.len());
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-        const CHUNK_SIZE: usize = 8;
+        const CHUNK_SIZE: usize = 16;
         let mut all_results = Vec::with_capacity(sources.len());
 
         std::thread::scope(|s| {
@@ -216,4 +220,3 @@ impl ParallelDispatcher {
         }
     }
 }
-

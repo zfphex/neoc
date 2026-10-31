@@ -154,30 +154,48 @@ fn bench_target(target: &str) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().map_or(false, |ext| ext == "neo") {
+                if path.file_name().map_or(false, |n| n == "benchmark_2m.neo") {
+                    continue;
+                }
                 files.push(path);
             }
         }
+        files.sort();
     }
 
     let pipeline = ParallelPipeline::new();
-    let start = Instant::now();
+
+    // Cold run: first-pass disk ingestion + parse
+    let start_cold = Instant::now();
+    let results_cold = pipeline.parse_files(&files);
+    let dur_cold = start_cold.elapsed();
+    drop(results_cold);
+
+    // Warm run: unified buffer cache resident pipeline throughput
+    let start_warm = Instant::now();
     let results = pipeline.parse_files(&files);
-    let duration = start.elapsed();
+    let dur_warm = start_warm.elapsed();
 
     let total_tokens: usize = results.iter().map(|r| r.tokens.len()).sum();
     let total_exprs: usize = results.iter().map(|r| r.arena.exprs.len()).sum();
     let total_stmts: usize = results.iter().map(|r| r.arena.stmts.len()).sum();
     let total_decls: usize = results.iter().map(|r| r.arena.decls.len()).sum();
 
-    let throughput_tokens = if duration.as_secs_f64() > 0.0 {
-        (total_tokens as f64 / duration.as_secs_f64()) / 1_000_000.0
+    let mtok_cold = if dur_cold.as_secs_f64() > 0.0 {
+        (total_tokens as f64 / dur_cold.as_secs_f64()) / 1_000_000.0
+    } else {
+        0.0
+    };
+    let mtok_warm = if dur_warm.as_secs_f64() > 0.0 {
+        (total_tokens as f64 / dur_warm.as_secs_f64()) / 1_000_000.0
     } else {
         0.0
     };
 
-    println!("Parsed {} files in {:?}", results.len(), duration);
+    println!("Cold Run: Parsed {} files in {:?} ({:.2} Mtok/s)", results.len(), dur_cold, mtok_cold);
+    println!("Warm Run: Parsed {} files in {:?} ({:.2} Mtok/s)", results.len(), dur_warm, mtok_warm);
     println!(
-        "Total Tokens: {} ({:.2} Mtok/s), AST Nodes: (Exprs: {}, Stmts: {}, Decls: {})",
-        total_tokens, throughput_tokens, total_exprs, total_stmts, total_decls
+        "Total Tokens: {}, AST Nodes: (Exprs: {}, Stmts: {}, Decls: {})",
+        total_tokens, total_exprs, total_stmts, total_decls
     );
 }

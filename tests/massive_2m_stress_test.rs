@@ -6,7 +6,6 @@ use neolang::jit::JitEngine;
 use neolang::lexer::Lexer;
 use neolang::parser::{Parser, ParserScratch};
 use neolang::sema::Sema;
-use neolang::token::Tokens;
 
 #[cfg(unix)]
 #[repr(C)]
@@ -100,11 +99,9 @@ fn test_massive_2m_line_stress_and_telemetry() {
     let src = unsafe { mmap.as_str_unchecked() };
     let t_read = t_read_start.elapsed();
 
-    // 2. Lexing Phase
-    let mut tokens = Tokens::with_capacity(src.len() / 4);
+    // 2. Lexing Phase (Parallel Chunked SWAR Lexer)
     let t_lex_start = Instant::now();
-    let mut lexer = Lexer::new(&src);
-    lexer.lex(&mut tokens);
+    let tokens = Lexer::lex_parallel(&src, 0);
     let t_lex = t_lex_start.elapsed();
     let token_count = tokens.len();
     let lex_mbps = file_size_mb / t_lex.as_secs_f64();

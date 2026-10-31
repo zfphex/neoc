@@ -112,23 +112,48 @@ const BIND_U32: u32 = u32::from_le_bytes(*b"bind");
 const WITH_U32: u32 = u32::from_le_bytes(*b"with");
 const FROM_U32: u32 = u32::from_le_bytes(*b"from");
 
-const BREAK_PAIR: (u32, u8) = (u32::from_le_bytes(*b"brea"), b'k');
-const MATCH_PAIR: (u32, u8) = (u32::from_le_bytes(*b"matc"), b'h');
-const FALSE_PAIR: (u32, u8) = (u32::from_le_bytes(*b"fals"), b'e');
-const TABLE_PAIR: (u32, u8) = (u32::from_le_bytes(*b"tabl"), b'e');
-const PROTO_PAIR: (u32, u8) = (u32::from_le_bytes(*b"prot"), b'o');
-const WHERE_PAIR: (u32, u8) = (u32::from_le_bytes(*b"wher"), b'e');
-const SCOPE_PAIR: (u32, u8) = (u32::from_le_bytes(*b"scop"), b'e');
-const SPAWN_PAIR: (u32, u8) = (u32::from_le_bytes(*b"spaw"), b'n');
-const READS_PAIR: (u32, u8) = (u32::from_le_bytes(*b"read"), b's');
+const BREAK_U64: u64 = (u32::from_le_bytes(*b"brea") as u64) | ((b'k' as u64) << 32);
+const MATCH_U64: u64 = (u32::from_le_bytes(*b"matc") as u64) | ((b'h' as u64) << 32);
+const FALSE_U64: u64 = (u32::from_le_bytes(*b"fals") as u64) | ((b'e' as u64) << 32);
+const TABLE_U64: u64 = (u32::from_le_bytes(*b"tabl") as u64) | ((b'e' as u64) << 32);
+const PROTO_U64: u64 = (u32::from_le_bytes(*b"prot") as u64) | ((b'o' as u64) << 32);
+const WHERE_U64: u64 = (u32::from_le_bytes(*b"wher") as u64) | ((b'e' as u64) << 32);
+const SCOPE_U64: u64 = (u32::from_le_bytes(*b"scop") as u64) | ((b'e' as u64) << 32);
+const SPAWN_U64: u64 = (u32::from_le_bytes(*b"spaw") as u64) | ((b'n' as u64) << 32);
+const READS_U64: u64 = (u32::from_le_bytes(*b"read") as u64) | ((b's' as u64) << 32);
 
-const BORROW_PAIR: (u32, u16) = (u32::from_le_bytes(*b"borr"), u16::from_le_bytes(*b"ow"));
-const STRUCT_PAIR: (u32, u16) = (u32::from_le_bytes(*b"stru"), u16::from_le_bytes(*b"ct"));
-const RETURN_PAIR: (u32, u16) = (u32::from_le_bytes(*b"retu"), u16::from_le_bytes(*b"rn"));
-const WRITES_PAIR: (u32, u16) = (u32::from_le_bytes(*b"writ"), u16::from_le_bytes(*b"es"));
+const BORROW_U64: u64 = (u32::from_le_bytes(*b"borr") as u64) | ((u16::from_le_bytes(*b"ow") as u64) << 32);
+const STRUCT_U64: u64 = (u32::from_le_bytes(*b"stru") as u64) | ((u16::from_le_bytes(*b"ct") as u64) << 32);
+const RETURN_U64: u64 = (u32::from_le_bytes(*b"retu") as u64) | ((u16::from_le_bytes(*b"rn") as u64) << 32);
+const WRITES_U64: u64 = (u32::from_le_bytes(*b"writ") as u64) | ((u16::from_le_bytes(*b"es") as u64) << 32);
 
 const CONTINUE_U64: u64 = u64::from_le_bytes(*b"continue");
 const PARALLEL_U64: u64 = u64::from_le_bytes(*b"parallel");
+
+const TOP_LEVEL_KEYWORDS: [&[u8]; 9] = [
+    b"fn",
+    b"struct",
+    b"enum",
+    b"table",
+    b"sys",
+    b"view",
+    b"proto",
+    b"bind",
+    b"use",
+];
+
+#[inline(always)]
+fn is_top_level_declaration_start(bytes: &[u8]) -> bool {
+    for kw in TOP_LEVEL_KEYWORDS.iter() {
+        if bytes.starts_with(kw) {
+            let next_byte = bytes.get(kw.len()).copied();
+            if next_byte == Some(b' ') || next_byte == Some(b'\t') {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
@@ -148,6 +173,106 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    pub fn find_chunk_boundaries(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
+        if bytes.len() < 64 * 1024 || num_chunks <= 1 {
+            return vec![(0, bytes.len())];
+        }
+
+        let target_chunk_size = bytes.len() / num_chunks;
+        let mut boundaries = Vec::with_capacity(num_chunks + 1);
+        boundaries.push(0);
+
+        for i in 1..num_chunks {
+            let target = i * target_chunk_size;
+            let prev = *boundaries.last().unwrap();
+            if target <= prev {
+                continue;
+            }
+
+            let mut pos = target;
+            let mut found = None;
+
+            while pos < bytes.len() {
+                if pos > 0 && bytes[pos - 1] == b'\n' {
+                    if is_top_level_declaration_start(&bytes[pos..]) {
+                        found = Some(pos);
+                        break;
+                    }
+                }
+                pos += 1;
+            }
+
+            if let Some(boundary) = found {
+                if boundary > prev && boundary < bytes.len() {
+                    boundaries.push(boundary);
+                }
+            }
+        }
+
+        boundaries.push(bytes.len());
+        boundaries.dedup();
+
+        let mut ranges = Vec::with_capacity(boundaries.len() - 1);
+        for i in 0..boundaries.len() - 1 {
+            ranges.push((boundaries[i], boundaries[i + 1]));
+        }
+        ranges
+    }
+
+    pub fn lex_parallel(src: &str, mut num_threads: usize) -> Tokens {
+        if num_threads == 0 {
+            num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+        }
+
+        let bytes = src.as_bytes();
+        let ranges = Self::find_chunk_boundaries(bytes, num_threads);
+
+        if ranges.len() <= 1 {
+            let mut tokens = Tokens::with_capacity(src.len() / 4);
+            let mut lexer = Lexer::new(src);
+            lexer.lex(&mut tokens);
+            return tokens;
+        }
+
+        let num_ranges = ranges.len();
+        let mut chunk_tokens: Vec<Option<Tokens>> = (0..num_ranges).map(|_| None).collect();
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_ranges);
+
+            for (i, &(start, end)) in ranges.iter().enumerate() {
+                let is_last = i == num_ranges - 1;
+                let chunk_src = &src[start..end];
+                let base_offset = start as u32;
+
+                handles.push(s.spawn(move || {
+                    #[cfg(unix)]
+                    unsafe {
+                        unsafe extern "C" {
+                            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+                        }
+                        const MADV_WILLNEED: i32 = 3;
+                        madvise(chunk_src.as_ptr() as *mut std::ffi::c_void, chunk_src.len(), MADV_WILLNEED);
+                    }
+
+                    let mut tokens = Tokens::with_capacity(chunk_src.len() / 4);
+                    let mut lexer = Lexer::new_with_offset(chunk_src, base_offset);
+                    lexer.lex_chunk(&mut tokens, is_last);
+                    tokens
+                }));
+            }
+
+            for (i, handle) in handles.into_iter().enumerate() {
+                chunk_tokens[i] = Some(handle.join().expect("Worker thread panicked in lex_parallel"));
+            }
+        });
+
+        let chunks: Vec<Tokens> = chunk_tokens.into_iter().map(|c| c.unwrap()).collect();
+        Tokens::merge(chunks)
+    }
+
     #[inline(always)]
     fn push_tok(&self, tokens: &mut Tokens, kind: TokenKind, start: usize, len: usize, _line: u32) {
         tokens.push(kind, start as u32 + self.base_offset, len as u32);
@@ -159,6 +284,10 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn lex_append(&mut self, tokens: &mut Tokens) {
+        self.lex_chunk(tokens, true);
+    }
+
+    pub fn lex_chunk(&mut self, tokens: &mut Tokens, is_last_chunk: bool) {
         while self.pos < self.bytes.len() {
             if self.at_line_start {
                 self.handle_indentation(tokens);
@@ -227,7 +356,9 @@ impl<'a> Lexer<'a> {
             self.indent_depth -= 1;
             self.push_tok(tokens, TokenKind::Dedent, self.pos, 0, self.line);
         }
-        self.push_tok(tokens, TokenKind::Eof, self.pos, 0, self.line);
+        if is_last_chunk {
+            self.push_tok(tokens, TokenKind::Eof, self.pos, 0, self.line);
+        }
     }
 
     #[inline(always)]
@@ -460,28 +591,29 @@ impl<'a> Lexer<'a> {
             }
             5 => {
                 let w4 = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                let b4 = word[4];
-                match (w4, b4) {
-                    BREAK_PAIR => TokenKind::Break,
-                    MATCH_PAIR => TokenKind::Match,
-                    FALSE_PAIR => TokenKind::False,
-                    TABLE_PAIR => TokenKind::Table,
-                    PROTO_PAIR => TokenKind::Proto,
-                    WHERE_PAIR => TokenKind::Where,
-                    SCOPE_PAIR => TokenKind::Scope,
-                    SPAWN_PAIR => TokenKind::Spawn,
-                    READS_PAIR => TokenKind::Reads,
+                let w = (w4 as u64) | ((word[4] as u64) << 32);
+                match w {
+                    BREAK_U64 => TokenKind::Break,
+                    MATCH_U64 => TokenKind::Match,
+                    FALSE_U64 => TokenKind::False,
+                    TABLE_U64 => TokenKind::Table,
+                    PROTO_U64 => TokenKind::Proto,
+                    WHERE_U64 => TokenKind::Where,
+                    SCOPE_U64 => TokenKind::Scope,
+                    SPAWN_U64 => TokenKind::Spawn,
+                    READS_U64 => TokenKind::Reads,
                     _ => TokenKind::Ident,
                 }
             }
             6 => {
                 let w4 = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
                 let w2 = u16::from_le_bytes([word[4], word[5]]);
-                match (w4, w2) {
-                    BORROW_PAIR => TokenKind::Borrow,
-                    STRUCT_PAIR => TokenKind::Struct,
-                    RETURN_PAIR => TokenKind::Return,
-                    WRITES_PAIR => TokenKind::Writes,
+                let w = (w4 as u64) | ((w2 as u64) << 32);
+                match w {
+                    BORROW_U64 => TokenKind::Borrow,
+                    STRUCT_U64 => TokenKind::Struct,
+                    RETURN_U64 => TokenKind::Return,
+                    WRITES_U64 => TokenKind::Writes,
                     _ => TokenKind::Ident,
                 }
             }
@@ -665,5 +797,38 @@ mod tests {
                 assert_ne!(tok.kind(), TokenKind::Ident, "Keyword '{}' was misclassified as an Ident", tok.as_str(src));
             }
         }
+    }
+
+    #[test]
+    fn test_parallel_chunked_lexer_equivalence() {
+        // Generate a synthetic program with 2000 functions (> 100 KB) to trigger chunking
+        let mut src = String::new();
+        for i in 0..2000 {
+            src.push_str(&format!(
+                "fn func_{}(a: int, b: int) -> int:\n    let x = a + {}\n    let y = b * {}\n    return x + y\n\n",
+                i, i, i
+            ));
+        }
+
+        let mut single_tokens = Tokens::new();
+        let mut lexer = Lexer::new(&src);
+        lexer.lex(&mut single_tokens);
+
+        let parallel_tokens = Lexer::lex_parallel(&src, 4);
+
+        assert_eq!(single_tokens.len(), parallel_tokens.len(), "Token count must match exactly");
+        for i in 0..single_tokens.len() {
+            let t1 = single_tokens[i];
+            let t2 = parallel_tokens[i];
+            assert_eq!(t1.kind(), t2.kind(), "Token {} kind mismatch", i);
+            assert_eq!(t1.start(), t2.start(), "Token {} start offset mismatch", i);
+            assert_eq!(t1.len(), t2.len(), "Token {} length mismatch", i);
+        }
+
+        assert_eq!(
+            single_tokens.source_map.line_starts,
+            parallel_tokens.source_map.line_starts,
+            "SourceMap line_starts must match exactly"
+        );
     }
 }

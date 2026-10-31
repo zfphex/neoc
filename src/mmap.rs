@@ -14,7 +14,11 @@ const MAP_SHARED: i32 = 0x0001;
 #[cfg(unix)]
 const MAP_FAILED: *mut c_void = !0 as *mut c_void;
 #[cfg(unix)]
+#[allow(dead_code)]
 const MADV_SEQUENTIAL: i32 = 2;
+#[cfg(unix)]
+#[allow(dead_code)]
+const MADV_WILLNEED: i32 = 3;
 
 #[cfg(unix)]
 unsafe extern "C" {
