@@ -513,7 +513,7 @@ impl<'a> Arm64Compiler<'a> {
         }
 
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-        const STEAL_CHUNK: usize = 64;
+        const STEAL_CHUNK: usize = 128;
         let mut thread_outputs: Vec<ThreadOutput> = Vec::with_capacity(num_threads);
         let arena_ref = self.arena;
 
@@ -634,45 +634,43 @@ impl<'a> Arm64Compiler<'a> {
         }
 
         let func_offsets_ref = &func_offsets;
-        std::thread::scope(|s| {
-            for (i, out) in thread_outputs.iter_mut().enumerate() {
-                let base = base_offsets[i];
-                s.spawn(move || {
-                    for r in &out.relocs {
-                        if let Some(&Some(target_off)) = func_offsets_ref.get(r.symbol_id as usize) {
-                            let patch_off = r.patch_offset;
-                            let diff = (target_off as i64) - ((base + patch_off) as i64);
-                            let insn_ptr = unsafe { out.code.as_mut_ptr().add(patch_off) as *mut u32 };
-                            let current_insn = unsafe { insn_ptr.read_unaligned().to_le() };
-                            if (current_insn & 0x1F000000) == 0x10000000 {
-                                // adr Xd, <diff>
-                                let rd = current_insn & 0x1F;
-                                let imm21 = (diff as u32) & 0x1FFFFF;
-                                let insn = 0x10000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd;
-                                unsafe { insn_ptr.write_unaligned(insn.to_le()); }
-                            } else {
-                                // bl <diff>
-                                let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
-                                let insn = 0x94000000 | imm26;
-                                unsafe { insn_ptr.write_unaligned(insn.to_le()); }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
         let (total_code, jit) = if self.direct_jit {
             let mut jit_opt = crate::jit::JitEngine::allocate(total_code_len);
             if let Some(ref mut jit) = jit_opt {
                 jit.begin_write();
-                let dst = jit.write_ptr();
-                for (i, out) in thread_outputs.into_iter().enumerate() {
-                    let base = base_offsets[i];
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst.add(base), out.code.len());
+                let dst_ptr = jit.write_ptr() as usize;
+                std::thread::scope(|s| {
+                    for (i, out) in thread_outputs.iter().enumerate() {
+                        let base = base_offsets[i];
+                        s.spawn(move || {
+                            unsafe {
+                                let dst = (dst_ptr as *mut u8).add(base);
+                                std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst, out.code.len());
+
+                                for r in &out.relocs {
+                                    if let Some(&Some(target_off)) = func_offsets_ref.get(r.symbol_id as usize) {
+                                        let patch_off = r.patch_offset;
+                                        let diff = (target_off as i64) - ((base + patch_off) as i64);
+                                        let insn_ptr = dst.add(patch_off) as *mut u32;
+                                        let current_insn = insn_ptr.read_unaligned().to_le();
+                                        if (current_insn & 0x1F000000) == 0x10000000 {
+                                            // adr Xd, <diff>
+                                            let rd = current_insn & 0x1F;
+                                            let imm21 = (diff as u32) & 0x1FFFFF;
+                                            let insn = 0x10000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd;
+                                            insn_ptr.write_unaligned(insn.to_le());
+                                        } else {
+                                            // bl <diff>
+                                            let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
+                                            let insn = 0x94000000 | imm26;
+                                            insn_ptr.write_unaligned(insn.to_le());
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     }
-                }
+                });
                 jit.end_write_and_protect(total_code_len);
             }
             (Vec::new(), jit_opt)
@@ -681,13 +679,37 @@ impl<'a> Arm64Compiler<'a> {
             unsafe {
                 total_code.set_len(total_code_len);
             }
-            let dst = total_code.as_mut_ptr();
-            for (i, out) in thread_outputs.into_iter().enumerate() {
-                let base = base_offsets[i];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst.add(base), out.code.len());
+            let dst_ptr = total_code.as_mut_ptr() as usize;
+            std::thread::scope(|s| {
+                for (i, out) in thread_outputs.iter().enumerate() {
+                    let base = base_offsets[i];
+                    s.spawn(move || {
+                        unsafe {
+                            let dst = (dst_ptr as *mut u8).add(base);
+                            std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst, out.code.len());
+
+                            for r in &out.relocs {
+                                if let Some(&Some(target_off)) = func_offsets_ref.get(r.symbol_id as usize) {
+                                    let patch_off = r.patch_offset;
+                                    let diff = (target_off as i64) - ((base + patch_off) as i64);
+                                    let insn_ptr = dst.add(patch_off) as *mut u32;
+                                    let current_insn = insn_ptr.read_unaligned().to_le();
+                                    if (current_insn & 0x1F000000) == 0x10000000 {
+                                        let rd = current_insn & 0x1F;
+                                        let imm21 = (diff as u32) & 0x1FFFFF;
+                                        let insn = 0x10000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd;
+                                        insn_ptr.write_unaligned(insn.to_le());
+                                    } else {
+                                        let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
+                                        let insn = 0x94000000 | imm26;
+                                        insn_ptr.write_unaligned(insn.to_le());
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
-            }
+            });
             (total_code, None)
         };
 
@@ -1217,7 +1239,9 @@ impl<'a> Arm64Compiler<'a> {
                     };
                     match (loc, op) {
                         (ArmVarLoc::Register(r), None) => {
-                            self.asm.mov_reg_reg(r, val_reg);
+                            if r != val_reg {
+                                self.asm.mov_reg_reg(r, val_reg);
+                            }
                         }
                         (ArmVarLoc::Register(r), Some(BinaryOp::Add)) => {
                             self.asm.add_reg_reg(r, val_reg);
@@ -1839,6 +1863,43 @@ impl<'a> Arm64Compiler<'a> {
         AReg::X0
     }
 
+    #[inline(always)]
+    fn try_eval_leaf_expr(&mut self, expr_id: ExprId, dst_reg: AReg) -> Option<AReg> {
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::IntLit(val) => {
+                self.asm.mov_reg_imm64(dst_reg, val as u64);
+                Some(dst_reg)
+            }
+            ExprKind::FloatLit(f) => {
+                self.asm.mov_reg_imm64(dst_reg, (f as f64).to_bits());
+                Some(dst_reg)
+            }
+            ExprKind::BoolLit(b) => {
+                self.asm.mov_reg_imm64(dst_reg, if b { 1 } else { 0 });
+                Some(dst_reg)
+            }
+            ExprKind::Ident(s, l) => {
+                let vname = &self.src[s as usize..s as usize + l as usize];
+                if let Some(&(crate::sema::VarState::Moved, _)) = self.var_states.get(vname) {
+                    self.errors.push(format!("Use of moved value: {}", vname));
+                }
+                if let Some(&loc) = self.var_map.get(vname) {
+                    match loc {
+                        ArmVarLoc::Register(r) => Some(r),
+                        ArmVarLoc::Stack(off) => {
+                            self.asm.mov_reg_mem(dst_reg, AReg::X29, -off);
+                            Some(dst_reg)
+                        }
+                    }
+                } else {
+                    self.asm.mov_reg_imm64(dst_reg, 0);
+                    Some(dst_reg)
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn compile_expr(&mut self, expr_id: ExprId) -> AReg {
         if matches!(self.arena.exprs[expr_id.0 as usize], ExprKind::MethodCall(..) | ExprKind::Call(..)) {
             if let Some((root, fid, setters)) = self.try_unravel_set_call(expr_id) {
@@ -1944,57 +2005,75 @@ impl<'a> Arm64Compiler<'a> {
                 }
             }
             ExprKind::Binary(op, lhs, rhs) => {
-                let l_reg = self.compile_expr(lhs);
-                self.asm.push_reg(l_reg);
-                let r_reg = self.compile_expr(rhs);
-                self.asm.pop_reg(AReg::X10);
+                let (l_op_reg, r_op_reg) = if let Some(r_leaf) = self.try_eval_leaf_expr(rhs, AReg::X11) {
+                    let l_reg = self.compile_expr(lhs);
+                    let r_final = if r_leaf == l_reg && r_leaf == AReg::X11 {
+                        self.try_eval_leaf_expr(rhs, AReg::X12).unwrap()
+                    } else {
+                        r_leaf
+                    };
+                    (l_reg, r_final)
+                } else if let Some(l_leaf) = self.try_eval_leaf_expr(lhs, AReg::X10) {
+                    let r_reg = self.compile_expr(rhs);
+                    let l_final = if l_leaf == r_reg && l_leaf == AReg::X10 {
+                        self.try_eval_leaf_expr(lhs, AReg::X12).unwrap()
+                    } else {
+                        l_leaf
+                    };
+                    (l_final, r_reg)
+                } else {
+                    let l_reg = self.compile_expr(lhs);
+                    self.asm.push_reg(l_reg);
+                    let r_reg = self.compile_expr(rhs);
+                    self.asm.pop_reg(AReg::X10);
+                    (AReg::X10, r_reg)
+                };
 
                 match op {
                     BinaryOp::Add => {
-                        self.asm.add_reg_reg_3(AReg::X0, AReg::X10, r_reg);
+                        self.asm.add_reg_reg_3(AReg::X0, l_op_reg, r_op_reg);
                     }
                     BinaryOp::Sub => {
-                        self.asm.sub_reg_reg_3(AReg::X0, AReg::X10, r_reg);
+                        self.asm.sub_reg_reg_3(AReg::X0, l_op_reg, r_op_reg);
                     }
                     BinaryOp::Mul => {
-                        self.asm.imul_reg_reg(AReg::X10, r_reg);
-                        self.asm.mov_reg_reg(AReg::X0, AReg::X10);
+                        self.asm.mul_reg_reg_3(AReg::X0, l_op_reg, r_op_reg);
                     }
                     BinaryOp::Div => {
-                        self.asm.sdiv_reg_reg(AReg::X0, AReg::X10, r_reg);
+                        self.asm.sdiv_reg_reg(AReg::X0, l_op_reg, r_op_reg);
                     }
                     BinaryOp::Mod => {
-                        // X9 = X10 / r_reg
-                        self.asm.sdiv_reg_reg(AReg::X9, AReg::X10, r_reg);
-                        // X0 = X10 - (X9 * r_reg)
-                        self.asm.msub_reg_reg(AReg::X0, AReg::X9, r_reg, AReg::X10);
+                        // X9 = l_op_reg / r_op_reg
+                        self.asm.sdiv_reg_reg(AReg::X9, l_op_reg, r_op_reg);
+                        // X0 = l_op_reg - (X9 * r_op_reg)
+                        self.asm.msub_reg_reg(AReg::X0, AReg::X9, r_op_reg, l_op_reg);
                     }
                     BinaryOp::Eq => {
-                        self.asm.cmp_reg_reg(AReg::X10, r_reg);
+                        self.asm.cmp_reg_reg(l_op_reg, r_op_reg);
                         self.asm.cset_reg(AReg::X0, ArmCond::Eq);
                     }
                     BinaryOp::NotEq => {
-                        self.asm.cmp_reg_reg(AReg::X10, r_reg);
+                        self.asm.cmp_reg_reg(l_op_reg, r_op_reg);
                         self.asm.cset_reg(AReg::X0, ArmCond::Ne);
                     }
                     BinaryOp::Lt => {
-                        self.asm.cmp_reg_reg(AReg::X10, r_reg);
+                        self.asm.cmp_reg_reg(l_op_reg, r_op_reg);
                         self.asm.cset_reg(AReg::X0, ArmCond::Lt);
                     }
                     BinaryOp::LtEq => {
-                        self.asm.cmp_reg_reg(AReg::X10, r_reg);
+                        self.asm.cmp_reg_reg(l_op_reg, r_op_reg);
                         self.asm.cset_reg(AReg::X0, ArmCond::Le);
                     }
                     BinaryOp::Gt => {
-                        self.asm.cmp_reg_reg(AReg::X10, r_reg);
+                        self.asm.cmp_reg_reg(l_op_reg, r_op_reg);
                         self.asm.cset_reg(AReg::X0, ArmCond::Gt);
                     }
                     BinaryOp::GtEq => {
-                        self.asm.cmp_reg_reg(AReg::X10, r_reg);
+                        self.asm.cmp_reg_reg(l_op_reg, r_op_reg);
                         self.asm.cset_reg(AReg::X0, ArmCond::Ge);
                     }
                     _ => {
-                        self.asm.mov_reg_reg(AReg::X0, AReg::X10);
+                        self.asm.mov_reg_reg(AReg::X0, l_op_reg);
                     }
                 }
                 AReg::X0

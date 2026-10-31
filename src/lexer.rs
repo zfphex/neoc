@@ -321,6 +321,107 @@ impl<'a> Lexer<'a> {
         Tokens::merge(chunks)
     }
 
+    pub fn lex_and_parse_parallel(
+        src: &str,
+        master_arena: &mut crate::ast::AstArena,
+        mut num_threads: usize,
+    ) -> (Tokens, crate::ast::List<crate::ast::DeclId>, Vec<crate::diagnostic::Diagnostic>) {
+        if num_threads == 0 {
+            num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+        }
+
+        let bytes = src.as_bytes();
+        let ranges = Self::find_chunk_boundaries(bytes, num_threads);
+
+        if ranges.len() <= 1 {
+            let mut tokens = Tokens::with_capacity(src.len() / 4);
+            let mut lexer = Lexer::new(src);
+            lexer.lex(&mut tokens);
+            let (decls, diags) = {
+                let slice = unsafe { std::slice::from_raw_parts(tokens.as_slice().as_ptr(), tokens.len()) };
+                let mut parser = crate::parser::Parser::new(slice, src).with_lazy_bodies(true);
+                let decls = parser.parse_program(master_arena);
+                (decls, parser.diagnostics)
+            };
+            return (tokens, decls, diags);
+        }
+
+        let num_ranges = ranges.len();
+        struct WorkerResult {
+            tokens: Tokens,
+            arena: crate::ast::AstArena,
+            diagnostics: Vec<crate::diagnostic::Diagnostic>,
+        }
+        let mut worker_results: Vec<Option<WorkerResult>> = (0..num_ranges).map(|_| None).collect();
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_ranges);
+
+            for (i, &(start, end)) in ranges.iter().enumerate() {
+                let is_last = i == num_ranges - 1;
+                let chunk_src = &src[start..end];
+                let base_offset = start as u32;
+
+                handles.push(s.spawn(move || {
+                    #[cfg(unix)]
+                    unsafe {
+                        unsafe extern "C" {
+                            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+                        }
+                        const MADV_WILLNEED: i32 = 3;
+                        madvise(chunk_src.as_ptr() as *mut std::ffi::c_void, chunk_src.len(), MADV_WILLNEED);
+                    }
+
+                    let mut tokens = Tokens::with_capacity(chunk_src.len() * 3 / 8 + 64);
+                    let mut lexer = Lexer::new_with_offset(chunk_src, base_offset);
+                    lexer.lex_chunk(&mut tokens, is_last);
+
+                    let mut local_arena = crate::ast::AstArena::new();
+                    let diags = {
+                        let slice = unsafe { std::slice::from_raw_parts(tokens.as_slice().as_ptr(), tokens.len()) };
+                        let mut parser = crate::parser::Parser::new(slice, src).with_lazy_bodies(true);
+                        parser.parse_program(&mut local_arena);
+                        parser.diagnostics
+                    };
+
+                    WorkerResult {
+                        tokens,
+                        arena: local_arena,
+                        diagnostics: diags,
+                    }
+                }));
+            }
+
+            for (i, handle) in handles.into_iter().enumerate() {
+                worker_results[i] = Some(handle.join().expect("Worker thread panicked in lex_and_parse_parallel"));
+            }
+        });
+
+        let mut chunks = Vec::with_capacity(num_ranges);
+        let mut local_arenas = Vec::with_capacity(num_ranges);
+        let mut all_diagnostics = Vec::new();
+
+        for res in worker_results.into_iter().map(|r| r.unwrap()) {
+            chunks.push(res.tokens);
+            local_arenas.push(res.arena);
+            all_diagnostics.extend(res.diagnostics);
+        }
+
+        let (merged_tokens, token_offsets) = Tokens::merge_with_offsets(chunks);
+
+        let initial_len = master_arena.decl_list.len() as u32;
+        for (i, local_arena) in local_arenas.into_iter().enumerate() {
+            let base_tok = token_offsets[i] as u32;
+            master_arena.merge_with_token_offset(local_arena, base_tok);
+        }
+        let final_len = master_arena.decl_list.len() as u32;
+        let decls = crate::ast::List::new(initial_len, final_len - initial_len);
+
+        (merged_tokens, decls, all_diagnostics)
+    }
+
     #[inline(always)]
     fn push_tok(&self, tokens: &mut Tokens, kind: TokenKind, start: usize, len: usize, _line: u32) {
         tokens.push(kind, start as u32 + self.base_offset, len as u32);

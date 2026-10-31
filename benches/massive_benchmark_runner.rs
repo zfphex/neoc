@@ -1,7 +1,6 @@
 use neolang::ast::AstArena;
 use neolang::compiler::Compiler;
 use neolang::lexer::Lexer;
-use neolang::parser::Parser;
 use neolang::sema::Sema;
 use std::path::Path;
 use std::time::Instant;
@@ -116,17 +115,12 @@ fn main() {
     let src = unsafe { mmap.as_str_unchecked() };
     let t_read = t_read_start.elapsed();
 
-    // Lexing (Parallel Chunked SWAR Lexer)
-    let t_lex_start = Instant::now();
-    let tokens = Lexer::lex_parallel(&src, 0);
-    let t_lex = t_lex_start.elapsed();
-    let token_count = tokens.len();
-
-    // Parsing (Parallel Chunked Parser)
+    // Fused Parallel Lexing & Lazy AST Parsing
     let mut arena = AstArena::new();
-    let t_parse_start = Instant::now();
-    let (decls, _diags) = Parser::parse_program_parallel(&tokens, &src, &mut arena, 0);
-    let t_parse = t_parse_start.elapsed();
+    let t_frontend_start = Instant::now();
+    let (tokens, decls, _diags) = Lexer::lex_and_parse_parallel(&src, &mut arena, 0);
+    let t_frontend = t_frontend_start.elapsed();
+    let token_count = tokens.len();
     let _decl_count = decls.len as usize;
 
     // Sema 1
@@ -162,16 +156,10 @@ fn main() {
         file_size_mb / t_read.as_secs_f64()
     );
     println!(
-        "│ 1. SWAR Lexer               │ {:12.2?} │ {:8.2} MB/s | {:6.2} M tokens/sec  │",
-        t_lex,
-        file_size_mb / t_lex.as_secs_f64(),
-        token_count as f64 / (t_lex.as_secs_f64() * 1_000_000.0)
-    );
-    println!(
-        "│ 2. Lazy AST Parser          │ {:12.2?} │ {:8.2} MB/s | {:6.2} M tokens/sec  │",
-        t_parse,
-        file_size_mb / t_parse.as_secs_f64(),
-        token_count as f64 / (t_parse.as_secs_f64() * 1_000_000.0)
+        "│ 1+2. Fused Lex + AST Parse  │ {:12.2?} │ {:8.2} MB/s | {:6.2} M tokens/sec  │",
+        t_frontend,
+        file_size_mb / t_frontend.as_secs_f64(),
+        token_count as f64 / (t_frontend.as_secs_f64() * 1_000_000.0)
     );
     println!(
         "│ 3. Sema Pass 1 (Signatures) │ {:12.2?} │ {:6} structs | {:6} functions    │",

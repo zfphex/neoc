@@ -646,12 +646,12 @@ impl Sema {
         let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(func_decls.len()).max(1);
         if func_decls.len() >= 128 && num_threads > 1 {
             let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-            const CHUNK_SIZE: usize = 64;
+            const CHUNK_SIZE: usize = 256;
             let sema_ref = &*self;
             let func_decls_ref = &func_decls;
 
             struct WorkerOutput {
-                funcs: Vec<(usize, String, FnDef)>,
+                funcs: Vec<(usize, FnDef)>,
                 errors: Vec<String>,
             }
 
@@ -719,8 +719,8 @@ impl Sema {
                                     let total_set_size = ((set_offset + 15) & !15) as u32;
                                     let set_block_size = total_set_size.max(16);
 
-                                    local_funcs.push((idx, fname, FnDef {
-                                        name: String::new(),
+                                    local_funcs.push((idx, FnDef {
+                                        name: fname,
                                         params: fparams,
                                         ret_type: ret_ty,
                                         from_source: from_src,
@@ -746,21 +746,19 @@ impl Sema {
                 }
             });
 
-            let mut sorted_funcs: Vec<Option<(String, FnDef)>> = Vec::new();
-            sorted_funcs.resize_with(func_decls.len(), || None);
+            let mut sorted_funcs: Vec<Option<FnDef>> = (0..func_decls.len()).map(|_| None).collect();
             for out in worker_outputs {
                 self.errors.extend(out.errors);
-                for (idx, fname, mut fdef) in out.funcs {
-                    fdef.name = fname.clone();
-                    sorted_funcs[idx] = Some((fname, fdef));
+                for (idx, fdef) in out.funcs {
+                    sorted_funcs[idx] = Some(fdef);
                 }
             }
 
             for opt in sorted_funcs {
-                if let Some((fname, fdef)) = opt {
+                if let Some(fdef) = opt {
                     let fid = self.functions.len() as u32;
+                    self.fn_map.insert(fdef.name.clone(), fid);
                     self.functions.push(fdef);
-                    self.fn_map.insert(fname, fid);
                 }
             }
         } else {

@@ -359,7 +359,11 @@ impl AstArena {
         self.match_arms.truncate(cp.match_arms);
     }
 
-    pub fn merge(&mut self, mut local: AstArena) -> (u32, u32) {
+    pub fn merge(&mut self, local: AstArena) -> (u32, u32) {
+        self.merge_with_token_offset(local, 0)
+    }
+
+    pub fn merge_with_token_offset(&mut self, mut local: AstArena, base_token_offset: u32) -> (u32, u32) {
         let base_decls = self.decls.len() as u32;
         let base_types = self.types.len() as u32;
         let base_type_list = self.type_list.len() as u32;
@@ -383,18 +387,28 @@ impl AstArena {
                 DeclKind::Enum { variants, .. } => {
                     variants.start += base_variants;
                 }
-                DeclKind::Function { params, return_type, set_params, .. } => {
+                DeclKind::Function { params, return_type, set_params, body, .. } => {
                     params.start += base_params;
                     if let Some(rty) = return_type {
                         rty.0 += base_types;
                     }
                     set_params.start += base_set_params;
+                    if base_token_offset > 0 {
+                        if let FunctionBody::LazyTokens { start_token, .. } = body {
+                            *start_token += base_token_offset;
+                        }
+                    }
                 }
                 DeclKind::Table { fields, .. } => {
                     fields.start += base_params;
                 }
-                DeclKind::Sys { params, .. } => {
+                DeclKind::Sys { params, body, .. } => {
                     params.start += base_params;
+                    if base_token_offset > 0 {
+                        if let FunctionBody::LazyTokens { start_token, .. } = body {
+                            *start_token += base_token_offset;
+                        }
+                    }
                 }
                 DeclKind::View { fields, .. } => {
                     fields.start += base_params;

@@ -113,7 +113,16 @@ impl SourceMap {
 
     #[inline(always)]
     pub fn record_newline(&mut self, byte_offset: u32) {
-        self.line_starts.push(byte_offset);
+        let l = self.line_starts.len();
+        if l < self.line_starts.capacity() {
+            unsafe {
+                let ptr = self.line_starts.as_mut_ptr().add(l);
+                std::ptr::write(ptr, byte_offset);
+                self.line_starts.set_len(l + 1);
+            }
+        } else {
+            self.line_starts.push(byte_offset);
+        }
     }
 
     pub fn lookup<'a>(&self, src: &'a str, byte_offset: u32) -> DiagnosticLocation<'a> {
@@ -243,39 +252,74 @@ impl Tokens {
         self.source_map.lookup(src, byte_offset)
     }
 
-    pub fn merge(mut chunks: Vec<Tokens>) -> Self {
+    pub fn merge(chunks: Vec<Tokens>) -> Self {
+        Self::merge_with_offsets(chunks).0
+    }
+
+    pub fn merge_with_offsets(mut chunks: Vec<Tokens>) -> (Self, Vec<usize>) {
         if chunks.is_empty() {
-            return Self::new();
+            return (Self::new(), vec![0]);
         }
         if chunks.len() == 1 {
-            return chunks.remove(0);
+            let len = chunks[0].len();
+            return (chunks.remove(0), vec![0, len]);
         }
 
         let total_tokens: usize = chunks.iter().map(|c| c.len()).sum();
-        let total_lines: usize = chunks.iter().map(|c| c.source_map.line_starts.len()).sum();
+        let mut total_lines = 0;
+        let mut line_offsets = Vec::with_capacity(chunks.len() + 1);
+        line_offsets.push(0);
+        for (i, c) in chunks.iter().enumerate() {
+            let cnt = if i == 0 {
+                c.source_map.line_starts.len()
+            } else {
+                c.source_map.line_starts.len().saturating_sub(1)
+            };
+            total_lines += cnt;
+            line_offsets.push(total_lines);
+        }
+
+        let mut token_offsets = Vec::with_capacity(chunks.len() + 1);
+        let mut curr = 0;
+        token_offsets.push(0);
+        for c in &chunks {
+            curr += c.len();
+            token_offsets.push(curr);
+        }
 
         let mut items: Vec<Token> = Vec::with_capacity(total_tokens);
+        let mut line_starts: Vec<u32> = Vec::with_capacity(total_lines);
+
         if chunks.len() >= 4 && total_tokens > 100_000 {
             unsafe {
                 items.set_len(total_tokens);
-            }
-            let mut token_offsets = Vec::with_capacity(chunks.len() + 1);
-            let mut curr = 0;
-            token_offsets.push(0);
-            for c in &chunks {
-                curr += c.len();
-                token_offsets.push(curr);
+                line_starts.set_len(total_lines);
             }
 
             let items_ptr = items.as_mut_ptr() as usize;
+            let lines_ptr = line_starts.as_mut_ptr() as usize;
+
             std::thread::scope(|s| {
                 for (i, c) in chunks.iter().enumerate() {
                     let slice = c.as_slice();
                     let dst_off = token_offsets[i];
+                    let line_off = line_offsets[i];
                     s.spawn(move || {
                         unsafe {
                             let dst = (items_ptr as *mut Token).add(dst_off);
                             std::ptr::copy_nonoverlapping(slice.as_ptr(), dst, slice.len());
+
+                            let (src_lines, src_line_count) = if i == 0 {
+                                (c.source_map.line_starts.as_ptr(), c.source_map.line_starts.len())
+                            } else if c.source_map.line_starts.len() > 1 {
+                                (c.source_map.line_starts.as_ptr().add(1), c.source_map.line_starts.len() - 1)
+                            } else {
+                                (std::ptr::null(), 0)
+                            };
+                            if src_line_count > 0 {
+                                let dst_l = (lines_ptr as *mut u32).add(line_off);
+                                std::ptr::copy_nonoverlapping(src_lines, dst_l, src_line_count);
+                            }
                         }
                     });
                 }
@@ -284,21 +328,22 @@ impl Tokens {
             for chunk in &chunks {
                 items.extend_from_slice(chunk.as_slice());
             }
-        }
-
-        let mut line_starts = Vec::with_capacity(total_lines);
-        for (i, chunk) in chunks.iter().enumerate() {
-            if i == 0 {
-                line_starts.extend_from_slice(&chunk.source_map.line_starts);
-            } else if chunk.source_map.line_starts.len() > 1 {
-                line_starts.extend_from_slice(&chunk.source_map.line_starts[1..]);
+            for (i, chunk) in chunks.iter().enumerate() {
+                if i == 0 {
+                    line_starts.extend_from_slice(&chunk.source_map.line_starts);
+                } else if chunk.source_map.line_starts.len() > 1 {
+                    line_starts.extend_from_slice(&chunk.source_map.line_starts[1..]);
+                }
             }
         }
 
-        Tokens {
-            items,
-            source_map: SourceMap { line_starts },
-        }
+        (
+            Tokens {
+                items,
+                source_map: SourceMap { line_starts },
+            },
+            token_offsets,
+        )
     }
 }
 

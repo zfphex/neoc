@@ -230,10 +230,15 @@ impl Arm64Assembler {
     }
 
     pub fn imul_reg_reg(&mut self, dst: AReg, src: AReg) {
+        self.mul_reg_reg_3(dst, dst, src);
+    }
+
+    pub fn mul_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
         let rd = Self::reg_num(dst);
-        let rm = Self::reg_num(src);
-        // mul Xd, Xd, Xm -> madd Xd, Xd, Xm, XZR
-        self.emit_u32(0x9B007C00 | (rm << 16) | (rd << 5) | rd);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // mul Xd, Xn, Xm -> madd Xd, Xn, Xm, XZR
+        self.emit_u32(0x9B007C00 | (rm << 16) | (rn << 5) | rd);
     }
 
     pub fn sdiv_reg_reg(&mut self, dst: AReg, a: AReg, b: AReg) {
