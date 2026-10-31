@@ -144,6 +144,7 @@ pub struct Compiler<'a> {
     pub direct_jit: bool,
     var_map: FlatVarMap<&'a str, VarLoc>,
     var_types: FlatVarMap<&'a str, SemType>,
+    var_states: FlatVarMap<&'a str, (crate::sema::VarState, u32)>,
     reg_alloc: RegAlloc,
     loop_stack: Vec<LoopContext>,
     scope_tasks: Vec<i32>,
@@ -178,6 +179,7 @@ impl<'a> Compiler<'a> {
             direct_jit: false,
             var_map: FlatVarMap::new(),
             var_types: FlatVarMap::new(),
+            var_states: FlatVarMap::new(),
             reg_alloc: RegAlloc::new(),
             loop_stack: Vec::new(),
             scope_tasks: Vec::new(),
@@ -701,7 +703,6 @@ impl<'a> Compiler<'a> {
             for _ in 0..num_threads {
                 let handle = s.spawn(|| {
                     let mut local_arena = arena_ref.clone_for_body_worker();
-                    let mut local_validator = crate::sema::FunctionValidator::new();
                     let mut local_compiler = Compiler::new(&mut local_arena, src, sema).with_token_slice(tokens);
                     let est_per_thread = work_items_ref.len() / num_threads + 64;
                     local_compiler.asm.code.reserve(est_per_thread * 140);
@@ -730,16 +731,11 @@ impl<'a> Compiler<'a> {
                                         }
                                     };
 
-                                    local_validator.validate_function(sema, local_compiler.arena, src, func_id, body_stmts);
-                                    if !local_validator.errors.is_empty() {
-                                        errors.extend(local_validator.errors.drain(..));
-                                    } else {
-                                        let func_off = local_compiler.asm.code.len();
-                                        func_offsets.push((func_id, func_off));
-                                        local_compiler.compile_function(func_id, params, body_stmts);
-                                        if !local_compiler.errors.is_empty() {
-                                            errors.extend(local_compiler.errors.drain(..));
-                                        }
+                                    let func_off = local_compiler.asm.code.len();
+                                    func_offsets.push((func_id, func_off));
+                                    local_compiler.compile_function(func_id, params, body_stmts);
+                                    if !local_compiler.errors.is_empty() {
+                                        errors.extend(local_compiler.errors.drain(..));
                                     }
 
                                     local_compiler.restore(&cp);
@@ -1019,6 +1015,7 @@ impl<'a> Compiler<'a> {
 
         self.var_map.clear();
         self.var_types.clear();
+        self.var_states.clear();
         self.loop_stack.clear();
         self.scope_tasks.clear();
         self.reg_alloc.reset();
@@ -1037,6 +1034,7 @@ impl<'a> Compiler<'a> {
             let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
             let loc = self.reg_alloc.alloc_var();
             self.var_map.insert(pname, loc);
+            self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
             if let Some(fdef) = self.sema.functions.get(func_id as usize) {
                 if let Some(param_def) = fdef.params.get(i) {
                     if matches!(param_def.1, SemType::Struct(_) | SemType::Slice(_)) {
@@ -1322,6 +1320,7 @@ impl<'a> Compiler<'a> {
                 let vname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
                 let loc = self.reg_alloc.alloc_var();
                 self.var_map.insert(vname, loc);
+                self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
                 if let Some(type_id) = ty {
                     match self.arena.types[type_id.0 as usize] {
                         TypeKind::Named(span) => {
@@ -1726,6 +1725,12 @@ impl<'a> Compiler<'a> {
                 self.scope_tasks.truncate(prev_tasks);
             }
             StmtKind::Parallel { body } => {
+                for (_, k, (_, bc)) in &self.var_states.entries {
+                    if *bc > 0 {
+                        self.errors.push(format!("Active borrow of {} cannot cross suspension point", k));
+                        break;
+                    }
+                }
                 let stmts = self.arena.stmt_slice(body);
                 let mut dispatched_sys: Vec<(&str, TableAccessMask)> = Vec::new();
                 for &b in stmts {
@@ -1791,6 +1796,7 @@ impl<'a> Compiler<'a> {
                 let vname = &self.src[var.0 as usize..var.0 as usize + var.1 as usize];
                 let loc = self.reg_alloc.alloc_var();
                 self.var_map.insert(vname, loc);
+                self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
 
                 if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) = self.arena.exprs[range.0 as usize] {
                     let start_reg = self.compile_expr(start_expr);
@@ -1865,9 +1871,27 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            StmtKind::With { body, .. } => {
+            StmtKind::With { is_mut, target, body } => {
+                let target_name = if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
+                    Some(&self.src[s as usize..s as usize + l as usize])
+                } else {
+                    None
+                };
+                if let Some(tname) = target_name {
+                    if let Some(&(st, bc)) = self.var_states.get(tname) {
+                        if is_mut && bc > 0 {
+                            self.errors.push(format!("Active mutable borrow of {} already exists", tname));
+                        }
+                        self.var_states.insert(tname, (st, bc + 1));
+                    }
+                }
                 for &b in self.arena.stmt_slice(body) {
                     self.compile_stmt(b);
+                }
+                if let Some(tname) = target_name {
+                    if let Some(&(st, bc)) = self.var_states.get(tname) {
+                        self.var_states.insert(tname, (st, bc.saturating_sub(1)));
+                    }
                 }
             }
         }
@@ -2032,6 +2056,9 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Ident(s, l) => {
                 let vname = &self.src[s as usize..s as usize + l as usize];
+                if let Some(&(crate::sema::VarState::Moved, _)) = self.var_states.get(vname) {
+                    self.errors.push(format!("Use of moved value: {}", vname));
+                }
                 if let Some(&loc) = self.var_map.get(vname) {
                     match loc {
                         VarLoc::Register(r) => r,
@@ -2569,6 +2596,25 @@ impl<'a> Compiler<'a> {
                     }
 
                     if let Some(&fid) = self.sema.fn_map.get(fname) {
+                        let fdef = &self.sema.functions[fid as usize];
+                        for (i, &arg) in args.iter().enumerate() {
+                            if let Some(param) = fdef.params.get(i) {
+                                if param.2 == crate::sema::PassMode::Own {
+                                    if let ExprKind::Ident(aspan, alen) = self.arena.exprs[arg.0 as usize] {
+                                        let aname = &self.src[aspan as usize..aspan as usize + alen as usize];
+                                        if let Some(&(st, bc)) = self.var_states.get(aname) {
+                                            if st == crate::sema::VarState::Moved {
+                                                self.errors.push(format!("Use of moved value: {}", aname));
+                                            } else if bc > 0 {
+                                                self.errors.push(format!("Cannot move out of borrowed variable '{}'", aname));
+                                            } else {
+                                                self.var_states.insert(aname, (crate::sema::VarState::Moved, 0));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         self.asm.emit_u8(0x48);
                         self.asm.emit_u8(0x83);
                         self.asm.emit_u8(0xEC);
