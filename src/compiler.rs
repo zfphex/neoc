@@ -265,6 +265,9 @@ impl<'a> Compiler<'a> {
                 if let Some(&eid) = self.sema.enum_map.get(name) {
                     return Some(SemType::Enum(eid));
                 }
+                if let Some(&tid) = self.sema.table_map.get(name) {
+                    return Some(SemType::Table(tid));
+                }
                 None
             }
             ExprKind::Path(spans) => {
@@ -315,6 +318,9 @@ impl<'a> Compiler<'a> {
                     if let Some(&sid) = self.sema.struct_map.get(name) {
                         return Some(SemType::Struct(sid));
                     }
+                    if let Some(&tid) = self.sema.table_map.get(name) {
+                        return Some(SemType::Table(tid));
+                    }
                     if let Some(&fid) = self.sema.fn_map.get(name) {
                         return Some(self.sema.functions[fid as usize].ret_type);
                     }
@@ -326,6 +332,9 @@ impl<'a> Compiler<'a> {
                     let name = &self.src[*s as usize..*s as usize + *l as usize];
                     if let Some(&sid) = self.sema.struct_map.get(name) {
                         return Some(SemType::Struct(sid));
+                    }
+                    if let Some(&tid) = self.sema.table_map.get(name) {
+                        return Some(SemType::Table(tid));
                     }
                     if let Some(&fid) = self.sema.fn_map.get(name) {
                         return Some(self.sema.functions[fid as usize].ret_type);
@@ -351,7 +360,13 @@ impl<'a> Compiler<'a> {
                     }
                     return Some(SemType::Slice(crate::sema::TYPE_I32));
                 }
-                if mname == "len" {
+                if mname == "spawn" {
+                    return Some(SemType::I64);
+                }
+                if mname == "destroy" {
+                    return Some(SemType::Bool);
+                }
+                if mname == "len" || mname == "count" || mname == "rows" || mname == "capacity" {
                     return Some(SemType::I32);
                 }
                 if let Some(&fid) = self.sema.fn_map.get(mname) {
@@ -361,6 +376,11 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::FieldAccess(base, field_span) => {
                 let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                if let Some(SemType::Table(_)) = self.infer_expr_sem_type(base) {
+                    if fname == "count" || fname == "rows" || fname == "capacity" {
+                        return Some(SemType::I32);
+                    }
+                }
                 if let Some(SemType::Slice(_)) = self.infer_expr_sem_type(base) {
                     if fname == "len" {
                         return Some(SemType::I32);
@@ -683,6 +703,7 @@ impl<'a> Compiler<'a> {
             }
 
             self.asm.backpatch(&self.func_offsets);
+            self.asm.backpatch_sys(&self.sys_offsets);
 
             let entry = self.sema.fn_map.get("main").copied().and_then(|id| self.func_offsets.get(id as usize).copied().flatten());
 
@@ -766,6 +787,7 @@ impl<'a> Compiler<'a> {
         struct ThreadOutput {
             code: Vec<u8>,
             relocs: Vec<crate::x86_64::Reloc>,
+            sys_relocs: Vec<crate::x86_64::Reloc>,
             func_offsets: Vec<(u32, usize)>,
             sys_offsets: Vec<(u32, usize)>,
             errors: Vec<String>,
@@ -847,6 +869,7 @@ impl<'a> Compiler<'a> {
                     ThreadOutput {
                         code: local_compiler.asm.code,
                         relocs: local_compiler.asm.relocs,
+                        sys_relocs: local_compiler.asm.sys_relocs,
                         func_offsets,
                         sys_offsets,
                         errors,
@@ -891,12 +914,22 @@ impl<'a> Compiler<'a> {
         }
 
         let func_offsets_ref = &func_offsets;
+        let sys_offsets_ref = &sys_offsets;
         std::thread::scope(|s| {
             for (i, out) in thread_outputs.iter_mut().enumerate() {
                 let base = base_offsets[i];
                 s.spawn(move || {
                     for r in &out.relocs {
                         if let Some(&Some(target_off)) = func_offsets_ref.get(r.symbol_id as usize) {
+                            let patch_off = r.patch_offset;
+                            let next_ip = base + patch_off + 4;
+                            let rel32 = (target_off as i64 - next_ip as i64) as i32;
+                            let insn_ptr = unsafe { out.code.as_mut_ptr().add(patch_off) as *mut i32 };
+                            unsafe { insn_ptr.write_unaligned(rel32.to_le()); }
+                        }
+                    }
+                    for r in &out.sys_relocs {
+                        if let Some(&Some(target_off)) = sys_offsets_ref.get(r.symbol_id as usize) {
                             let patch_off = r.patch_offset;
                             let next_ip = base + patch_off + 4;
                             let rel32 = (target_off as i64 - next_ip as i64) as i32;
@@ -943,6 +976,7 @@ impl<'a> Compiler<'a> {
             asm: Assembler {
                 code: total_code,
                 relocs: Vec::new(),
+                sys_relocs: Vec::new(),
             },
             func_offsets,
             sys_offsets,
@@ -1124,7 +1158,7 @@ impl<'a> Compiler<'a> {
             self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
             if let Some(fdef) = self.sema.functions.get(func_id as usize) {
                 if let Some(param_def) = fdef.params.get(i) {
-                    if matches!(param_def.1, SemType::Struct(_) | SemType::Slice(_)) {
+                    if matches!(param_def.1, SemType::Struct(_) | SemType::Slice(_) | SemType::Table(_)) {
                         self.var_types.insert(pname, param_def.1);
                     }
                 }
@@ -1416,7 +1450,7 @@ impl<'a> Compiler<'a> {
                                 "i32" | "int" | "i64" | "u32" | "u64" | "u8" | "i8" | "i16" | "u16" | "bool" | "f32" | "f64" | "void" | "str" => {}
                                 _ => {
                                     let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
-                                    if matches!(resolved, SemType::Struct(_) | SemType::Slice(_)) {
+                                    if matches!(resolved, SemType::Struct(_) | SemType::Slice(_) | SemType::Table(_)) {
                                         self.var_types.insert(vname, resolved);
                                     }
                                 }
@@ -1432,7 +1466,7 @@ impl<'a> Compiler<'a> {
                         ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::StringLit(_, _) => {}
                         _ => {
                             if let Some(inferred) = self.infer_expr_sem_type(init_expr) {
-                                if matches!(inferred, SemType::Struct(_) | SemType::Slice(_)) {
+                                if matches!(inferred, SemType::Struct(_) | SemType::Slice(_) | SemType::Table(_)) {
                                     self.var_types.insert(vname, inferred);
                                 }
                             }
@@ -1463,7 +1497,7 @@ impl<'a> Compiler<'a> {
                             ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::StringLit(_, _) => {}
                             _ => {
                                 if let Some(val_ty) = self.infer_expr_sem_type(value) {
-                                    if matches!(val_ty, SemType::Struct(_) | SemType::Slice(_)) {
+                                    if matches!(val_ty, SemType::Struct(_) | SemType::Slice(_) | SemType::Table(_)) {
                                         self.var_types.insert(vname, val_ty);
                                     }
                                 }
@@ -2371,6 +2405,15 @@ impl<'a> Compiler<'a> {
                                 Reg::R11
                             }
                         };
+                        if let Some(SemType::Table(_)) = self.var_types.get(ename) {
+                            if vname == "count" || vname == "rows" {
+                                self.asm.mov_reg_mem32(Reg::Rax, b_reg, 0);
+                                return Reg::Rax;
+                            } else if vname == "capacity" {
+                                self.asm.mov_reg_mem32(Reg::Rax, b_reg, 4);
+                                return Reg::Rax;
+                            }
+                        }
                         if let Some(SemType::Slice(_)) = self.var_types.get(ename) {
                             if vname == "ptr" {
                                 self.asm.mov_reg_mem(Reg::Rax, b_reg, 0);
@@ -2821,6 +2864,37 @@ impl<'a> Compiler<'a> {
                 if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
                     let fname = &self.src[s as usize..s as usize + l as usize];
 
+                    if let Some(&tid) = self.sema.table_map.get(fname) {
+                        let tdef = &self.sema.tables[tid as usize];
+                        let actual_args = self.arena.expr_slice(args);
+                        if !actual_args.is_empty() {
+                            let r = self.compile_expr(actual_args[0]);
+                            if r != Reg::Rcx {
+                                self.asm.mov_reg_reg(Reg::Rcx, r);
+                            }
+                        } else {
+                            self.asm.mov_reg_imm64(Reg::Rcx, tdef.cap.unwrap_or(64) as u64);
+                        }
+
+                        let col_sizes: Vec<u64> = tdef.columns.iter().map(|c| c.ty.size_bytes(&self.sema) as u64).collect();
+                        let num_cols = col_sizes.len() as u64;
+                        let col_bytes = (num_cols as u32) * 8;
+                        let stack_off = self.reg_alloc.alloc_stack_bytes(col_bytes.max(8));
+                        self.asm.lea_reg_mem(Reg::R8, Reg::Rbp, -stack_off);
+                        for (i, &sz) in col_sizes.iter().enumerate() {
+                            self.asm.mov_reg_imm64(Reg::R10, sz);
+                            self.asm.mov_mem_reg(Reg::R8, (i as i32) * 8, Reg::R10);
+                        }
+                        self.asm.mov_reg_imm64(Reg::Rdx, num_cols);
+
+                        let host_addr = self.get_host_symbol("neolang_table_create").expect("neolang_table_create found");
+                        self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.call_reg(Reg::R11);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        return Reg::Rax;
+                    }
+
                     if let Some(&sid) = self.sema.struct_map.get(fname) {
                         let sdef = &self.sema.structs[sid as usize];
                         let struct_size = (sdef.total_size.max(8) + 7) as u32;
@@ -2951,6 +3025,16 @@ impl<'a> Compiler<'a> {
                             }
                             self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
                         }
+                    } else if let Some(&sys_id) = self.sema.sys_map.get(fname) {
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xEC);
+                        self.asm.emit_u8(0x20);
+                        self.asm.call_rel32_sys(sys_id);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xC4);
+                        self.asm.emit_u8(0x20);
                     } else if let Some(host_addr) = self.get_host_symbol(fname) {
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
                         self.asm.emit_u8(0x48);
@@ -3024,6 +3108,45 @@ impl<'a> Compiler<'a> {
             ExprKind::NamedCall(callee, named_args) => {
                 if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
                     let fname = &self.src[s as usize..s as usize + l as usize];
+
+                    if let Some(&tid) = self.sema.table_map.get(fname) {
+                        let tdef = &self.sema.tables[tid as usize];
+                        let args = self.arena.named_arg_slice(named_args);
+                        let mut cap_val = None;
+                        for a in args {
+                            let aname = &self.src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
+                            if aname == "cap" || aname == "capacity" {
+                                let r = self.compile_expr(a.value);
+                                if r != Reg::Rcx {
+                                    self.asm.mov_reg_reg(Reg::Rcx, r);
+                                }
+                                cap_val = Some(());
+                                break;
+                            }
+                        }
+                        if cap_val.is_none() {
+                            self.asm.mov_reg_imm64(Reg::Rcx, tdef.cap.unwrap_or(64) as u64);
+                        }
+
+                        let col_sizes: Vec<u64> = tdef.columns.iter().map(|c| c.ty.size_bytes(&self.sema) as u64).collect();
+                        let num_cols = col_sizes.len() as u64;
+                        let col_bytes = (num_cols as u32) * 8;
+                        let stack_off = self.reg_alloc.alloc_stack_bytes(col_bytes.max(8));
+                        self.asm.lea_reg_mem(Reg::R8, Reg::Rbp, -stack_off);
+                        for (i, &sz) in col_sizes.iter().enumerate() {
+                            self.asm.mov_reg_imm64(Reg::R10, sz);
+                            self.asm.mov_mem_reg(Reg::R8, (i as i32) * 8, Reg::R10);
+                        }
+                        self.asm.mov_reg_imm64(Reg::Rdx, num_cols);
+
+                        let host_addr = self.get_host_symbol("neolang_table_create").expect("neolang_table_create found");
+                        self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.call_reg(Reg::R11);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        return Reg::Rax;
+                    }
+
                     if let Some(&sid) = self.sema.struct_map.get(fname) {
                         let sdef = &self.sema.structs[sid as usize];
                         let struct_size = (sdef.total_size.max(8) + 7) as u32;
@@ -3058,6 +3181,16 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_reg_imm64(Reg::Rax, disc as u64);
                             return Reg::Rax;
                         }
+                    }
+                }
+                if let Some(SemType::Table(_)) = self.infer_expr_sem_type(base) {
+                    let b_reg = self.compile_expr(base);
+                    if fname == "count" || fname == "rows" {
+                        self.asm.mov_reg_mem32(Reg::Rax, b_reg, 0);
+                        return Reg::Rax;
+                    } else if fname == "capacity" {
+                        self.asm.mov_reg_mem32(Reg::Rax, b_reg, 4);
+                        return Reg::Rax;
                     }
                 }
                 if let Some(SemType::Slice(_)) = self.infer_expr_sem_type(base) {
@@ -3185,6 +3318,51 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
                     self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
                     return Reg::Rax;
+                }
+
+                if let Some(SemType::Table(_)) = self.infer_expr_sem_type(base) {
+                    if mname == "len" || mname == "count" || mname == "rows" {
+                        let b_reg = self.compile_expr(base);
+                        self.asm.mov_reg_mem32(Reg::Rax, b_reg, 0);
+                        return Reg::Rax;
+                    }
+                    if mname == "capacity" {
+                        let b_reg = self.compile_expr(base);
+                        self.asm.mov_reg_mem32(Reg::Rax, b_reg, 4);
+                        return Reg::Rax;
+                    }
+                    if mname == "spawn" {
+                        let b_reg = self.compile_expr(base);
+                        if b_reg != Reg::Rcx {
+                            self.asm.mov_reg_reg(Reg::Rcx, b_reg);
+                        }
+                        let host_addr = self.get_host_symbol("neolang_table_spawn").unwrap();
+                        self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.call_reg(Reg::R11);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        return Reg::Rax;
+                    }
+                    if mname == "destroy" {
+                        let actual_args = self.arena.expr_slice(args);
+                        let b_reg = self.compile_expr(base);
+                        self.asm.push_reg(b_reg);
+                        let h_reg = if !actual_args.is_empty() {
+                            self.compile_expr(actual_args[0])
+                        } else {
+                            Reg::Rdx
+                        };
+                        if h_reg != Reg::Rdx {
+                            self.asm.mov_reg_reg(Reg::Rdx, h_reg);
+                        }
+                        self.asm.pop_reg(Reg::Rcx);
+                        let host_addr = self.get_host_symbol("neolang_table_destroy").unwrap();
+                        self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.call_reg(Reg::R11);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        return Reg::Rax;
+                    }
                 }
 
                 if mname == "len" {

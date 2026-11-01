@@ -131,6 +131,7 @@ pub struct SysDef {
     pub name: String,
     pub table_param: String,
     pub table_id: u32,
+    pub params: Vec<(String, SemType)>,
     pub body: FunctionBody,
     pub access_mask: TableAccessMask,
     pub memoized_mask: std::sync::RwLock<Option<TableAccessMask>>,
@@ -662,13 +663,17 @@ impl Sema {
                     let param_slice = arena.param_slice(params);
                     let mut table_param = String::new();
                     let mut table_id = 0;
-                    if !param_slice.is_empty() {
-                        let p = param_slice[0];
-                        table_param = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
-                        let ty = self.resolve_ast_type(arena, src, p.ty);
-                        if let SemType::Table(tid) = ty {
-                            table_id = tid;
+                    let mut sparams = Vec::with_capacity(param_slice.len());
+                    for (i, p) in param_slice.iter().enumerate() {
+                        let pname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                        let pty = self.resolve_ast_type(arena, src, p.ty);
+                        if i == 0 {
+                            table_param = pname.clone();
+                            if let SemType::Table(tid) = pty {
+                                table_id = tid;
+                            }
                         }
+                        sparams.push((pname, pty));
                     }
 
                     let (mask, memoized) = match body {
@@ -683,6 +688,7 @@ impl Sema {
                         name: sys_name.clone(),
                         table_param,
                         table_id,
+                        params: sparams,
                         body,
                         access_mask: mask,
                         memoized_mask: std::sync::RwLock::new(memoized),
@@ -1243,9 +1249,11 @@ fn runtime_builtin_return_type(name: &str) -> SemType {
             | "neolang_window_fill_rect" => SemType::Void,
             _ => SemType::I64,
         }
-    } else if name == "neolang_region_restore" {
+    } else if name == "neolang_region_restore" || name == "neolang_table_free" {
         SemType::Void
-    } else if name == "neolang_spawn_task" || name == "neolang_region_checkpoint" {
+    } else if name == "neolang_table_destroy" {
+        SemType::Bool
+    } else if name == "neolang_spawn_task" || name == "neolang_region_checkpoint" || name == "neolang_table_create" || name == "neolang_table_spawn" {
         SemType::I64
     } else if name == "neolang_alloc" || name == "neolang_alloc_bytes" || name == "alloc_bytes" {
         SemType::Slice(TYPE_U8)
@@ -1684,12 +1692,16 @@ impl FunctionValidator {
                                 }
                             }
                             SemType::Table(tid) => {
-                                let tdef = &sema.tables[tid as usize];
-                                if let Some(col) = tdef.columns.iter().find(|c| c.name == name1) {
-                                    col.ty
+                                if name1 == "rows" || name1 == "count" || name1 == "capacity" {
+                                    SemType::I32
                                 } else {
-                                    self.errors.push(format!("Table '{}' has no column '{}'", tdef.name, name1));
-                                    SemType::Error
+                                    let tdef = &sema.tables[tid as usize];
+                                    if let Some(col) = tdef.columns.iter().find(|c| c.name == name1) {
+                                        col.ty
+                                    } else {
+                                        self.errors.push(format!("Table '{}' has no column '{}'", tdef.name, name1));
+                                        SemType::Error
+                                    }
                                 }
                             }
                             SemType::Slice(_) => {
@@ -1834,7 +1846,49 @@ impl FunctionValidator {
                         return SemType::Struct(sid);
                     } else if let Some(&eid) = sema.enum_map.get(cname) {
                         return SemType::Enum(eid);
-                    } else if let Some(&_sys_id) = sema.sys_map.get(cname) {
+                    } else if let Some(&tid) = sema.table_map.get(cname) {
+                        let _tdef = &sema.tables[tid as usize];
+                        if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
+                            let arg_slice = arena.expr_slice(args);
+                            if arg_slice.len() > 1 {
+                                self.errors.push(format!("Table '{}' constructor expects 0 or 1 argument (cap), found {}", cname, arg_slice.len()));
+                            } else if arg_slice.len() == 1 {
+                                let arg_ty = self.infer_expr_type(sema, arena, src, arg_slice[0]);
+                                if !matches!(arg_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
+                                    self.errors.push(format!("Table '{}' capacity argument must be an integer, found {:?}", cname, arg_ty));
+                                }
+                            }
+                        } else if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
+                            let named_slice = arena.named_arg_slice(named_args);
+                            for a in named_slice {
+                                let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
+                                if aname == "cap" || aname == "capacity" {
+                                    let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                                    if !matches!(val_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
+                                        self.errors.push(format!("Table '{}' capacity argument must be an integer, found {:?}", cname, val_ty));
+                                    }
+                                } else {
+                                    self.errors.push(format!("Table '{}' constructor does not accept field '{}'", cname, aname));
+                                }
+                            }
+                        }
+                        return SemType::Table(tid);
+                    } else if let Some(&sys_id) = sema.sys_map.get(cname) {
+                        let sys_def = &sema.sys_funcs[sys_id as usize];
+                        if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
+                            let arg_slice = arena.expr_slice(args);
+                            if !arg_slice.is_empty() && arg_slice.len() == sys_def.params.len() {
+                                for (i, &arg) in arg_slice.iter().enumerate() {
+                                    let arg_ty = self.infer_expr_type(sema, arena, src, arg);
+                                    let expected_ty = sys_def.params[i].1;
+                                    if !self.types_compatible(sema, arg_ty, expected_ty) {
+                                        self.errors.push(format!("Argument {} to sys '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, expected_ty));
+                                    }
+                                }
+                            } else if !arg_slice.is_empty() {
+                                self.errors.push(format!("Sys '{}' expects {} arguments, found {}", cname, sys_def.params.len(), arg_slice.len()));
+                            }
+                        }
                         return SemType::Void;
                     } else if is_runtime_builtin(cname) {
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
@@ -1886,6 +1940,8 @@ impl FunctionValidator {
                             return SemType::Struct(sid);
                         } else if let Some(&eid) = sema.enum_map.get(cname) {
                             return SemType::Enum(eid);
+                        } else if let Some(&tid) = sema.table_map.get(cname) {
+                            return SemType::Table(tid);
                         }
                     }
                     self.errors.push("Unknown function in path call".to_string());
@@ -1995,6 +2051,19 @@ impl FunctionValidator {
                     return SemType::Enum(eid);
                 }
                 let mname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                let base_ty = self.infer_expr_type(sema, arena, src, base);
+                if matches!(base_ty, SemType::Table(_)) {
+                    if mname == "spawn" {
+                        return SemType::I64;
+                    } else if mname == "destroy" {
+                        for &a in arena.expr_slice(args) {
+                            self.infer_expr_type(sema, arena, src, a);
+                        }
+                        return SemType::Bool;
+                    } else if mname == "len" || mname == "count" || mname == "rows" || mname == "capacity" {
+                        return SemType::I32;
+                    }
+                }
                 if mname == "len" || mname == "sum" || mname == "min" || mname == "max" || mname == "any" || mname == "all" {
                     return SemType::I32;
                 }

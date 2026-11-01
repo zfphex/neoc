@@ -15,6 +15,7 @@ pub struct Slot {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct TableHeader {
     pub count: u32,
     pub capacity: u32,
@@ -24,16 +25,28 @@ pub struct TableHeader {
     pub columns: *mut *mut u8,
 }
 
+#[repr(C)]
 pub struct TableStorage {
-    pub count: u32,
-    pub capacity: u32,
-    pub free_head: u32,
+    pub header: TableHeader,
     pub num_columns: u32,
     pub column_elem_sizes: Vec<usize>,
-    pub slots: *mut Slot,
     pub slots_capacity: u32,
-    pub dense_to_slot: *mut u32,
     pub columns: Vec<*mut u8>,
+}
+
+impl std::ops::Deref for TableStorage {
+    type Target = TableHeader;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.header
+    }
+}
+
+impl std::ops::DerefMut for TableStorage {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.header
+    }
 }
 
 impl TableStorage {
@@ -64,21 +77,26 @@ impl TableStorage {
             columns.push(col_ptr);
         }
 
-        Self {
+        let header = TableHeader {
             count: 0,
             capacity,
             free_head: 0,
+            slots,
+            dense_to_slot,
+            columns: columns.as_mut_ptr(),
+        };
+
+        Self {
+            header,
             num_columns,
             column_elem_sizes: column_elem_sizes.to_vec(),
-            slots,
             slots_capacity: capacity,
-            dense_to_slot,
             columns,
         }
     }
 
     pub fn reserve(&mut self, new_cap: u32) {
-        if new_cap <= self.capacity {
+        if new_cap <= self.header.capacity {
             return;
         }
         let padded_cap = ((new_cap + 15) & !15) as usize;
@@ -88,29 +106,29 @@ impl TableStorage {
         let new_slots = unsafe { alloc_zeroed(new_slots_layout) as *mut Slot };
 
         unsafe {
-            std::ptr::copy_nonoverlapping(self.slots, new_slots, self.slots_capacity as usize);
+            std::ptr::copy_nonoverlapping(self.header.slots, new_slots, self.slots_capacity as usize);
             for i in self.slots_capacity as usize..padded_cap {
-                let next = if i + 1 < padded_cap { (i + 1) as u32 } else { self.free_head };
+                let next = if i + 1 < padded_cap { (i + 1) as u32 } else { self.header.free_head };
                 (*new_slots.add(i)).dense_idx = next;
                 (*new_slots.add(i)).generation = 1;
             }
-            dealloc(self.slots as *mut u8, old_slots_layout);
+            dealloc(self.header.slots as *mut u8, old_slots_layout);
         }
-        self.free_head = self.slots_capacity;
-        self.slots = new_slots;
+        self.header.free_head = self.slots_capacity;
+        self.header.slots = new_slots;
 
-        let old_dense_layout = Layout::array::<u32>(self.capacity as usize).unwrap();
+        let old_dense_layout = Layout::array::<u32>(self.header.capacity as usize).unwrap();
         let new_dense_layout = Layout::array::<u32>(padded_cap).unwrap();
         let new_dense = unsafe { alloc_zeroed(new_dense_layout) as *mut u32 };
         unsafe {
-            std::ptr::copy_nonoverlapping(self.dense_to_slot, new_dense, self.count as usize);
-            dealloc(self.dense_to_slot as *mut u8, old_dense_layout);
+            std::ptr::copy_nonoverlapping(self.header.dense_to_slot, new_dense, self.header.count as usize);
+            dealloc(self.header.dense_to_slot as *mut u8, old_dense_layout);
         }
-        self.dense_to_slot = new_dense;
+        self.header.dense_to_slot = new_dense;
 
         for (c_idx, col_ptr) in self.columns.iter_mut().enumerate() {
             let elem_size = self.column_elem_sizes[c_idx];
-            let old_bytes = (((self.capacity + 15) & !15) as usize * elem_size + 63) & !63;
+            let old_bytes = (((self.header.capacity + 15) & !15) as usize * elem_size + 63) & !63;
             let old_bytes = old_bytes.max(64);
             let new_bytes = ((padded_cap * elem_size + 63) & !63).max(64);
 
@@ -119,34 +137,35 @@ impl TableStorage {
 
             let new_col = unsafe { alloc_zeroed(new_layout) };
             unsafe {
-                std::ptr::copy_nonoverlapping(*col_ptr, new_col, self.count as usize * elem_size);
+                std::ptr::copy_nonoverlapping(*col_ptr, new_col, self.header.count as usize * elem_size);
                 dealloc(*col_ptr, old_layout);
             }
             *col_ptr = new_col;
         }
 
-        self.capacity = padded_cap as u32;
+        self.header.capacity = padded_cap as u32;
         self.slots_capacity = padded_cap as u32;
+        self.header.columns = self.columns.as_mut_ptr();
     }
 
     pub fn spawn(&mut self) -> Handle {
-        if self.count >= self.capacity {
-            self.reserve(self.capacity * 2);
+        if self.header.count >= self.header.capacity {
+            self.reserve(self.header.capacity * 2);
         }
 
-        let slot_idx = self.free_head;
+        let slot_idx = self.header.free_head;
         assert!(slot_idx != u32::MAX, "Table slots exhausted");
 
-        let dense_idx = self.count;
-        self.count += 1;
+        let dense_idx = self.header.count;
+        self.header.count += 1;
 
         unsafe {
-            let slot = &mut *self.slots.add(slot_idx as usize);
-            self.free_head = slot.dense_idx;
+            let slot = &mut *self.header.slots.add(slot_idx as usize);
+            self.header.free_head = slot.dense_idx;
             slot.dense_idx = dense_idx;
             let generation = slot.generation;
 
-            *self.dense_to_slot.add(dense_idx as usize) = slot_idx;
+            *self.header.dense_to_slot.add(dense_idx as usize) = slot_idx;
 
             Handle {
                 slot_idx,
@@ -156,22 +175,22 @@ impl TableStorage {
     }
 
     pub fn destroy(&mut self, handle: Handle) -> bool {
-        if handle.slot_idx >= self.slots_capacity || self.count == 0 {
+        if handle.slot_idx >= self.slots_capacity || self.header.count == 0 {
             return false;
         }
 
         unsafe {
-            let slot = &mut *self.slots.add(handle.slot_idx as usize);
+            let slot = &mut *self.header.slots.add(handle.slot_idx as usize);
             if slot.generation != handle.generation {
                 return false;
             }
 
             let victim_dense = slot.dense_idx;
-            if victim_dense >= self.count || *self.dense_to_slot.add(victim_dense as usize) != handle.slot_idx {
+            if victim_dense >= self.header.count || *self.header.dense_to_slot.add(victim_dense as usize) != handle.slot_idx {
                 return false;
             }
 
-            let last_dense = self.count - 1;
+            let last_dense = self.header.count - 1;
 
             if victim_dense != last_dense {
                 for (c_idx, &col_ptr) in self.columns.iter().enumerate() {
@@ -181,30 +200,30 @@ impl TableStorage {
                     std::ptr::copy_nonoverlapping(src, dst, elem_size);
                 }
 
-                let moved_slot_idx = *self.dense_to_slot.add(last_dense as usize);
-                *self.dense_to_slot.add(victim_dense as usize) = moved_slot_idx;
-                (*self.slots.add(moved_slot_idx as usize)).dense_idx = victim_dense;
+                let moved_slot_idx = *self.header.dense_to_slot.add(last_dense as usize);
+                *self.header.dense_to_slot.add(victim_dense as usize) = moved_slot_idx;
+                (*self.header.slots.add(moved_slot_idx as usize)).dense_idx = victim_dense;
             }
 
-            self.count -= 1;
+            self.header.count -= 1;
             slot.generation = slot.generation.wrapping_add(1);
             if slot.generation == 0 {
                 slot.generation = 1;
             }
-            slot.dense_idx = self.free_head;
-            self.free_head = handle.slot_idx;
+            slot.dense_idx = self.header.free_head;
+            self.header.free_head = handle.slot_idx;
 
             true
         }
     }
 
     pub fn get_row(&self, handle: Handle) -> Option<u32> {
-        if handle.slot_idx >= self.slots_capacity || self.count == 0 {
+        if handle.slot_idx >= self.slots_capacity || self.header.count == 0 {
             return None;
         }
         unsafe {
-            let slot = &*self.slots.add(handle.slot_idx as usize);
-            if slot.generation == handle.generation && slot.dense_idx < self.count && *self.dense_to_slot.add(slot.dense_idx as usize) == handle.slot_idx {
+            let slot = &*self.header.slots.add(handle.slot_idx as usize);
+            if slot.generation == handle.generation && slot.dense_idx < self.header.count && *self.header.dense_to_slot.add(slot.dense_idx as usize) == handle.slot_idx {
                 Some(slot.dense_idx)
             } else {
                 None
@@ -217,30 +236,27 @@ impl TableStorage {
     }
 
     pub fn as_header(&mut self) -> TableHeader {
-        TableHeader {
-            count: self.count,
-            capacity: self.capacity,
-            free_head: self.free_head,
-            slots: self.slots,
-            dense_to_slot: self.dense_to_slot,
-            columns: self.columns.as_mut_ptr(),
-        }
+        self.header
+    }
+
+    pub fn as_header_mut_ptr(&mut self) -> *mut TableHeader {
+        &mut self.header as *mut TableHeader
     }
 }
 
 impl Drop for TableStorage {
     fn drop(&mut self) {
-        if self.capacity == 0 {
+        if self.header.capacity == 0 {
             return;
         }
         unsafe {
             let slots_layout = Layout::array::<Slot>(self.slots_capacity as usize).unwrap();
-            dealloc(self.slots as *mut u8, slots_layout);
+            dealloc(self.header.slots as *mut u8, slots_layout);
 
-            let dense_layout = Layout::array::<u32>(self.capacity as usize).unwrap();
-            dealloc(self.dense_to_slot as *mut u8, dense_layout);
+            let dense_layout = Layout::array::<u32>(self.header.capacity as usize).unwrap();
+            dealloc(self.header.dense_to_slot as *mut u8, dense_layout);
 
-            let padded_rows = ((self.capacity + 15) & !15) as usize;
+            let padded_rows = ((self.header.capacity + 15) & !15) as usize;
             for (c_idx, &col_ptr) in self.columns.iter().enumerate() {
                 let elem_size = self.column_elem_sizes[c_idx];
                 let col_bytes = ((padded_rows * elem_size + 63) & !63).max(64);

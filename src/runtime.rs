@@ -94,6 +94,58 @@ pub extern "C" fn neolang_join_task(handle_ptr: usize) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn neolang_table_create(
+    initial_cap: u64,
+    num_cols: u64,
+    col_sizes: *const u64,
+) -> *mut crate::table::TableHeader {
+    let cap = if initial_cap == 0 { 64 } else { initial_cap as u32 };
+    let slice = if num_cols > 0 && !col_sizes.is_null() {
+        unsafe { std::slice::from_raw_parts(col_sizes, num_cols as usize) }
+    } else {
+        &[]
+    };
+    let elem_sizes: Vec<usize> = slice.iter().map(|&s| s as usize).collect();
+    let storage = Box::new(crate::table::TableStorage::new(&elem_sizes, cap));
+    let raw = Box::into_raw(storage);
+    unsafe { &mut (*raw).header as *mut crate::table::TableHeader }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_table_spawn(header: *mut crate::table::TableHeader) -> u64 {
+    if header.is_null() {
+        return 0;
+    }
+    unsafe {
+        let storage = &mut *(header as *mut crate::table::TableStorage);
+        let h = storage.spawn();
+        ((h.generation as u64) << 32) | (h.slot_idx as u64)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_table_destroy(header: *mut crate::table::TableHeader, handle: u64) -> bool {
+    if header.is_null() {
+        return false;
+    }
+    let slot_idx = handle as u32;
+    let generation = (handle >> 32) as u32;
+    unsafe {
+        let storage = &mut *(header as *mut crate::table::TableStorage);
+        storage.destroy(crate::table::Handle { slot_idx, generation })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_table_free(header: *mut crate::table::TableHeader) {
+    if !header.is_null() {
+        unsafe {
+            let _ = Box::from_raw(header as *mut crate::table::TableStorage);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn neolang_parallel_dispatch(f1: usize, a1: usize, f2: usize, a2: usize) {
     let h1 = std::thread::spawn(move || {
         let f: extern "C" fn(usize) = unsafe { std::mem::transmute(f1) };
@@ -122,6 +174,10 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_alloc_slice" | "alloc_slice" => Some(neolang_alloc_slice as *const () as usize),
         "neolang_region_checkpoint" => Some(neolang_region_checkpoint as *const () as usize),
         "neolang_region_restore" => Some(neolang_region_restore as *const () as usize),
+        "neolang_table_create" => Some(neolang_table_create as *const () as usize),
+        "neolang_table_spawn" => Some(neolang_table_spawn as *const () as usize),
+        "neolang_table_destroy" => Some(neolang_table_destroy as *const () as usize),
+        "neolang_table_free" => Some(neolang_table_free as *const () as usize),
 
         #[cfg(feature = "window")]
         "neolang_window_create" => Some(crate::runtime_window::neolang_window_create as *const () as usize),
@@ -187,6 +243,10 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("alloc_slice".to_string(), neolang_alloc_slice as *const () as usize);
     map.insert("neolang_region_checkpoint".to_string(), neolang_region_checkpoint as *const () as usize);
     map.insert("neolang_region_restore".to_string(), neolang_region_restore as *const () as usize);
+    map.insert("neolang_table_create".to_string(), neolang_table_create as *const () as usize);
+    map.insert("neolang_table_spawn".to_string(), neolang_table_spawn as *const () as usize);
+    map.insert("neolang_table_destroy".to_string(), neolang_table_destroy as *const () as usize);
+    map.insert("neolang_table_free".to_string(), neolang_table_free as *const () as usize);
 
     #[cfg(feature = "window")]
     {

@@ -273,6 +273,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
+    fn expect_member_name(&mut self) -> bool {
+        let k = self.peek();
+        if k == TokenKind::Ident || (k as u8) <= (TokenKind::Set as u8) {
+            self.advance();
+            true
+        } else {
+            self.cold_expect_error(TokenKind::Ident);
+            false
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn skip_until(&mut self, mask: u128) {
@@ -1425,7 +1437,7 @@ impl<'a> Parser<'a> {
 
                     while !self.is_at_end() && self.peek() != TokenKind::RParen {
                         let prev_pos = self.pos;
-                        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1].kind() == TokenKind::Colon {
+                        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && (self.tokens[self.pos + 1].kind() == TokenKind::Colon || self.tokens[self.pos + 1].kind() == TokenKind::Eq) {
                             is_named = true;
                             let nspan = self.span();
                             self.advance();
@@ -1463,7 +1475,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Dot => {
                     self.advance();
                     let name_span = self.span();
-                    if self.expect(TokenKind::Ident) {
+                    if self.expect_member_name() {
                         if self.peek() == TokenKind::LParen {
                             self.advance();
                             let start_args = self.scratch_exprs.len();
@@ -1577,7 +1589,7 @@ impl<'a> Parser<'a> {
                     while self.peek() == TokenKind::Dot {
                         self.advance();
                         let ispan = self.span();
-                        if self.expect(TokenKind::Ident) {
+                        if self.expect_member_name() {
                             self.scratch_spans.push(ispan);
                         } else {
                             break;

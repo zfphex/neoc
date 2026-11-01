@@ -1,16 +1,3 @@
-struct Slot:
-    dense_idx: i32
-    generation: i32
-
-struct TableMock:
-    count: i32
-    capacity: i32
-    free_head: i32
-    pad: i32
-    slots: i64
-    dense_to_slot: i64
-    columns: i64
-
 table Enemies(cap = 16):
     health: f32
     armor: f32
@@ -22,12 +9,11 @@ fn check_handle(enemies: Enemies, h: int) -> int:
         return 0
 
 fn main() -> int:
-    slot = Slot(dense_idx: 0, generation: 1)
-    tbl = TableMock(count: 1, capacity: 16, free_head: 0, pad: 0, slots: slot, dense_to_slot: 0, columns: 0)
-    valid_handle: int = 4294967296
-    invalid_handle: int = 8589934592
-    r1 = check_handle(tbl, valid_handle)
-    r2 = check_handle(tbl, invalid_handle)
+    enemies = Enemies()
+    h1 = enemies.spawn()
+    r1 = check_handle(enemies, h1)
+    enemies.destroy(h1)
+    r2 = check_handle(enemies, h1)
     print(r1)
     print(r2)
     r1 + r2

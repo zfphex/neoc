@@ -57,6 +57,7 @@ pub struct ArmReloc {
 pub struct Arm64Assembler {
     pub code: Vec<u8>,
     pub relocs: Vec<ArmReloc>,
+    pub sys_relocs: Vec<ArmReloc>,
 }
 
 impl Default for Arm64Assembler {
@@ -74,6 +75,7 @@ impl Arm64Assembler {
         Self {
             code: Vec::with_capacity(code_cap),
             relocs: Vec::with_capacity(reloc_cap),
+            sys_relocs: Vec::with_capacity(reloc_cap),
         }
     }
 
@@ -468,6 +470,16 @@ impl Arm64Assembler {
         });
     }
 
+    pub fn call_rel32_sys(&mut self, sys_id: u32) {
+        let patch_offset = self.code.len();
+        // bl 0 (to be backpatched)
+        self.emit_u32(0x94000000);
+        self.sys_relocs.push(ArmReloc {
+            symbol_id: sys_id,
+            patch_offset,
+        });
+    }
+
     pub fn adr_reg_rel21(&mut self, reg: AReg, symbol_id: u32) {
         let rd = Self::reg_num(reg);
         let patch_offset = self.code.len();
@@ -534,6 +546,18 @@ impl Arm64Assembler {
                     self.code[reloc.patch_offset..reloc.patch_offset + 4]
                         .copy_from_slice(&insn.to_le_bytes());
                 }
+            }
+        }
+    }
+
+    pub fn backpatch_sys(&mut self, sys_offsets: &[Option<usize>]) {
+        for reloc in &self.sys_relocs {
+            if let Some(Some(target_off)) = sys_offsets.get(reloc.symbol_id as usize) {
+                let diff = (*target_off as i64) - (reloc.patch_offset as i64);
+                let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
+                let insn = 0x94000000 | imm26;
+                self.code[reloc.patch_offset..reloc.patch_offset + 4]
+                    .copy_from_slice(&insn.to_le_bytes());
             }
         }
     }

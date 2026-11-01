@@ -2383,3 +2383,237 @@ fn main() -> int:
         assert_eq!(main_fn(), 1, "Watermark rollback did not restore allocation pointer");
     }
 }
+
+#[test]
+fn test_first_class_table_construction_default_cap() {
+    let src = r#"
+table Node(cap = 16384):
+    value: i32
+    weight: f32
+
+fn main() -> int:
+    nodes = Node()
+    if nodes.count == 0 && nodes.capacity == 16384:
+        return 1
+    return 0
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 1);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 1);
+        }
+    }
+}
+
+#[test]
+fn test_first_class_table_construction_explicit_cap() {
+    let src = r#"
+table Units(cap = 64):
+    hp: f32
+    team: i32
+
+fn main() -> int:
+    u1 = Units(128)
+    u2 = Units(cap = 256)
+    return u1.capacity + u2.capacity
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 384);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 384);
+        }
+    }
+}
+
+#[test]
+fn test_table_spawn_and_handle_verification() {
+    let src = r#"
+table Enemies(cap = 32):
+    health: f32
+    armor: f32
+
+fn check_handle(enemies: Enemies, h: int) -> int:
+    if enemy in enemies[h]:
+        return 100
+    else:
+        return 0
+
+fn main() -> int:
+    enemies = Enemies()
+    h1 = enemies.spawn()
+    h2 = enemies.spawn()
+    r1 = check_handle(enemies, h1)
+    enemies.destroy(h1)
+    r2 = check_handle(enemies, h1)
+    r3 = check_handle(enemies, h2)
+    return r1 + r2 + r3 + enemies.len()
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 201);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 201);
+        }
+    }
+}
+
+#[test]
+fn test_direct_sys_invocation_from_neolang() {
+    let src = r#"
+table Particles(cap = 64):
+    x: f32
+    y: f32
+
+sys step_sim(mut p: Particles, dt: f32):
+    loop i in p.rows:
+        p.x[i] += dt
+
+fn main() -> int:
+    pts = Particles(cap = 64)
+    pts.spawn()
+    pts.spawn()
+    step_sim(pts, 1.0)
+    return pts.count
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 2);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 2);
+        }
+    }
+}

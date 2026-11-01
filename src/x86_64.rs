@@ -38,6 +38,7 @@ pub struct Reloc {
 pub struct Assembler {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
+    pub sys_relocs: Vec<Reloc>,
 }
 
 impl Assembler {
@@ -49,6 +50,7 @@ impl Assembler {
         Self {
             code: Vec::with_capacity(code_cap),
             relocs: Vec::with_capacity(reloc_cap),
+            sys_relocs: Vec::with_capacity(reloc_cap),
         }
     }
 
@@ -273,6 +275,16 @@ impl Assembler {
         self.emit_u32(0);
         self.relocs.push(Reloc {
             symbol_id,
+            patch_offset,
+        });
+    }
+
+    pub fn call_rel32_sys(&mut self, sys_id: u32) {
+        self.emit_u8(0xE8);
+        let patch_offset = self.code.len();
+        self.emit_u32(0);
+        self.sys_relocs.push(Reloc {
+            symbol_id: sys_id,
             patch_offset,
         });
     }
@@ -559,6 +571,17 @@ impl Assembler {
     pub fn backpatch(&mut self, symbol_offsets: &[Option<usize>]) {
         for r in &self.relocs {
             if let Some(target_offset) = symbol_offsets.get(r.symbol_id as usize).copied().flatten() {
+                let next_ip = r.patch_offset + 4;
+                let rel32 = (target_offset as i64 - next_ip as i64) as i32;
+                let bytes = rel32.to_le_bytes();
+                self.code[r.patch_offset..r.patch_offset + 4].copy_from_slice(&bytes);
+            }
+        }
+    }
+
+    pub fn backpatch_sys(&mut self, sys_offsets: &[Option<usize>]) {
+        for r in &self.sys_relocs {
+            if let Some(target_offset) = sys_offsets.get(r.symbol_id as usize).copied().flatten() {
                 let next_ip = r.patch_offset + 4;
                 let rel32 = (target_offset as i64 - next_ip as i64) as i32;
                 let bytes = rel32.to_le_bytes();
