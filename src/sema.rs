@@ -1226,7 +1226,7 @@ fn runtime_builtin_return_type(name: &str) -> SemType {
             | "neolang_window_fill_rect" => SemType::Void,
             _ => SemType::I64,
         }
-    } else if name == "neolang_spawn_task" {
+    } else if name == "neolang_spawn_task" || name == "neolang_alloc" {
         SemType::I64
     } else {
         SemType::Void
