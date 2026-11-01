@@ -37,6 +37,9 @@ pub extern "C" fn neolang_assert_eq_i64(a: i64, b: i64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn neolang_spawn_task(fn_ptr: usize, arg0: usize, arg1: usize) -> usize {
+    if fn_ptr == 0 {
+        return 0;
+    }
     let handle = std::thread::spawn(move || {
         let f: extern "C" fn(usize, usize) = unsafe { std::mem::transmute(fn_ptr) };
         f(arg0, arg1);

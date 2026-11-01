@@ -3,6 +3,7 @@ name = "neolang"
 version = "0.1.0"
 edition = "2024"
 autobenches = false
+default-run = "neolang"
 
 [profile.release]
 debug = true
@@ -12,7 +13,7 @@ rustc-hash = "2.1.3"
 minwin = { path = "../minwin", optional = true }
 
 [features]
-default = []
+default = ["window"]
 window = ["dep:minwin"]
 
 [dev-dependencies]

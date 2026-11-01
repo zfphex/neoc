@@ -35,9 +35,9 @@ impl Fiber {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             sp = sp.sub(8);
-            *(sp as *mut usize) = fiber_exit as usize;
+            *(sp as *mut usize) = fiber_exit as *const () as usize;
             sp = sp.sub(8);
-            *(sp as *mut usize) = entry as usize;
+            *(sp as *mut usize) = entry as *const () as usize;
 
             sp = sp.sub(8);
             *(sp as *mut usize) = 0;
@@ -61,7 +61,7 @@ impl Fiber {
                 *slots.add(i) = 0;
             }
             // Slot 9 is x30 (Link Register / return address)
-            *slots.add(9) = entry as usize;
+            *slots.add(9) = entry as *const () as usize;
         }
 
         Self {

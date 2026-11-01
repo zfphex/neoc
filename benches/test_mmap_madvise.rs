@@ -1,17 +1,29 @@
+#[cfg(unix)]
 use std::ffi::c_void;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(unix)]
 const PROT_READ: i32 = 0x01;
+#[cfg(unix)]
 const MAP_PRIVATE: i32 = 0x0002;
+#[cfg(unix)]
 const MAP_SHARED: i32 = 0x0001;
+#[cfg(unix)]
 const MAP_FAILED: *mut c_void = !0 as *mut c_void;
 
+#[cfg(unix)]
 const MADV_SEQUENTIAL: i32 = 2;
+#[cfg(unix)]
 const MADV_WILLNEED: i32 = 3;
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn mmap(
         addr: *mut c_void,
@@ -27,11 +39,13 @@ unsafe extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
 }
 
+#[cfg(unix)]
 pub struct MmapSlice {
     ptr: *mut c_void,
     len: usize,
 }
 
+#[cfg(unix)]
 impl MmapSlice {
     pub fn new(file: &File, flags: i32, advice: Option<i32>) -> Result<Self, String> {
         let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -75,6 +89,7 @@ impl MmapSlice {
     }
 }
 
+#[cfg(unix)]
 impl Drop for MmapSlice {
     fn drop(&mut self) {
         if self.ptr != MAP_FAILED && self.len > 0 {
@@ -85,6 +100,7 @@ impl Drop for MmapSlice {
     }
 }
 
+#[cfg(unix)]
 #[inline(never)]
 fn touch_pages(bytes: &[u8]) -> u64 {
     let mut sum = 0u64;
@@ -97,6 +113,7 @@ fn touch_pages(bytes: &[u8]) -> u64 {
     std::hint::black_box(sum)
 }
 
+#[cfg(unix)]
 #[inline(never)]
 fn scan_full_buffer(bytes: &[u8]) -> u64 {
     let mut sum = 0u64;
@@ -106,6 +123,7 @@ fn scan_full_buffer(bytes: &[u8]) -> u64 {
     std::hint::black_box(sum)
 }
 
+#[cfg(unix)]
 fn main() {
     let path = Path::new("benchmark_codebase/benchmark_2m.neo");
     if !path.exists() {
@@ -122,7 +140,6 @@ fn main() {
 
     let iters = 10;
 
-    // 1. fs::read_to_string
     let mut t_read_to_string = Vec::new();
     let mut t_read_and_scan = Vec::new();
     for _ in 0..iters {
@@ -136,7 +153,6 @@ fn main() {
         t_read_and_scan.push(t1.elapsed());
     }
 
-    // 2. mmap (MAP_SHARED) - no madvise
     let mut t_mmap_shared = Vec::new();
     let mut t_mmap_shared_touch = Vec::new();
     let mut t_mmap_shared_scan = Vec::new();
@@ -156,7 +172,6 @@ fn main() {
         t_mmap_shared_scan.push(t2.elapsed());
     }
 
-    // 3. mmap (MAP_SHARED) + madvise(MADV_WILLNEED)
     let mut t_mmap_willneed = Vec::new();
     let mut t_mmap_willneed_touch = Vec::new();
     let mut t_mmap_willneed_scan = Vec::new();
@@ -176,7 +191,6 @@ fn main() {
         t_mmap_willneed_scan.push(t2.elapsed());
     }
 
-    // 4. mmap (MAP_SHARED) + madvise(MADV_SEQUENTIAL)
     let mut t_mmap_seq = Vec::new();
     let mut t_mmap_seq_touch = Vec::new();
     let mut t_mmap_seq_scan = Vec::new();
@@ -196,7 +210,6 @@ fn main() {
         t_mmap_seq_scan.push(t2.elapsed());
     }
 
-    // 5. mmap (MAP_PRIVATE) + madvise(MADV_WILLNEED)
     let mut t_mmap_priv_willneed = Vec::new();
     let mut t_mmap_priv_scan = Vec::new();
     for _ in 0..iters {
@@ -255,4 +268,9 @@ fn main() {
         min(&t_utf8_valid), avg(&t_utf8_valid));
     println!("C. from_utf8_unchecked (Direct pointer cast, zero scan):  min: {:6.4} ms (avg {:6.4} ms)",
         min(&t_utf8_unchecked), avg(&t_utf8_unchecked));
+}
+
+#[cfg(not(unix))]
+fn main() {
+    println!("I/O benchmark requires unix mmap");
 }
