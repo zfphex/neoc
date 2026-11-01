@@ -2201,3 +2201,185 @@ fn main() -> int:
         sema.errors
     );
 }
+
+#[test]
+fn test_alloc_bytes_returns_bounded_slice() {
+    let src = r#"
+struct Arena:
+    id: int
+
+fn main() -> int:
+    arena = Arena(id: 1)
+    raw_buf: [u8] = arena.alloc_bytes(1024)
+    raw_buf[0] = 42
+    raw_buf[1] = 58
+    sub: [u8] = raw_buf[0..2]
+    return raw_buf.len() + sub[0] + sub[1]
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        // raw_buf.len() is 1024, sub[0] is 42, sub[1] is 58 -> 1024 + 42 + 58 = 1124
+        assert_eq!(main_fn(), 1124);
+    }
+}
+
+#[test]
+fn test_alloc_slice_typed_elements() {
+    let src = r#"
+struct Arena:
+    id: int
+
+struct Node:
+    id: int
+    val: int
+
+fn main() -> int:
+    arena = Arena(id: 1)
+    nodes: [Node] = arena.alloc_slice(Node, 16384)
+    nodes[0] = Node(id: 7, val: 42)
+    nodes[1] = Node(id: 8, val: 100)
+    return nodes.len() + nodes[0].val + nodes[1].id
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        // nodes.len() is 16384, nodes[0].val is 42, nodes[1].id is 8 -> 16384 + 42 + 8 = 16434
+        assert_eq!(main_fn(), 16434);
+    }
+}
+
+#[test]
+fn test_alloc_provenance_tracking() {
+    let src = r#"
+struct Arena:
+    id: int
+
+fn valid_alloc_provenance(arena: Arena) -> [u8] from arena:
+    return arena.alloc_bytes(1024)
+
+fn invalid_alloc_provenance_missing_from(arena: Arena) -> [u8]:
+    return arena.alloc_bytes(1024)
+
+fn invalid_alloc_provenance_mismatched_from(arena: Arena, other: Arena) -> [u8] from arena:
+    return other.alloc_bytes(1024)
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    assert!(sema.errors.iter().any(|e| e.contains("returning a slice must declare its source parameter via 'from <param>'")));
+    assert!(sema.errors.iter().any(|e| e.contains("Return expression does not derive from source parameter: arena")));
+}
+
+#[test]
+fn test_alloc_alu_operations_rejected() {
+    let src = r#"
+struct Arena:
+    id: int
+
+fn test_alu(arena: Arena):
+    raw_buf: [u8] = arena.alloc_bytes(1024)
+    x = raw_buf * 3
+    y = raw_buf / 2
+    z = raw_buf + 1
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    assert!(sema.errors.iter().any(|e| e.contains("Binary operation Mul is not allowed on slice type")));
+    assert!(sema.errors.iter().any(|e| e.contains("Binary operation Div is not allowed on slice type")));
+    assert!(sema.errors.iter().any(|e| e.contains("Binary operation Add is not allowed on slice type")));
+}
+
+#[test]
+fn test_region_watermark_checkpoint_restore() {
+    let src = r#"
+struct Arena:
+    id: int
+
+fn main() -> int:
+    arena = Arena(id: 1)
+    cp = neolang_region_checkpoint()
+    buf1: [u8] = arena.alloc_bytes(512)
+    neolang_region_restore(cp)
+    buf2: [u8] = arena.alloc_bytes(512)
+    if buf1.ptr == buf2.ptr:
+        return 1
+    return 0
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 1, "Watermark rollback did not restore allocation pointer");
+    }
+}

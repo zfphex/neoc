@@ -379,6 +379,22 @@ impl Arm64Assembler {
         }
     }
 
+    pub fn mov_reg_mem8(&mut self, dst: AReg, base: AReg, offset: i32) {
+        let rt = Self::reg_num(dst);
+        let rn = Self::reg_num(base);
+        if offset >= 0 && offset < 4096 {
+            // ldrb Wt, [Xn, #pimm]
+            self.emit_u32(0x39400000 | ((offset as u32) << 10) | (rn << 5) | rt);
+        } else if offset >= -256 && offset <= 255 {
+            // ldurb Wt, [Xn, #simm9]
+            let simm = (offset as u32) & 0x1FF;
+            self.emit_u32(0x38400000 | (simm << 12) | (rn << 5) | rt);
+        } else {
+            self.lea_reg_mem(AReg::X9, base, offset);
+            self.emit_u32(0x39400000 | (9 << 5) | rt);
+        }
+    }
+
     pub fn mov_mem_reg(&mut self, base: AReg, offset: i32, src: AReg) {
         let rt = Self::reg_num(src);
         let rn = Self::reg_num(base);
@@ -410,6 +426,22 @@ impl Arm64Assembler {
         } else {
             self.lea_reg_mem(AReg::X9, base, offset);
             self.emit_u32(0xB9000000 | (9 << 5) | rt);
+        }
+    }
+
+    pub fn mov_mem_reg8(&mut self, base: AReg, offset: i32, src: AReg) {
+        let rt = Self::reg_num(src);
+        let rn = Self::reg_num(base);
+        if offset >= 0 && offset < 4096 {
+            // strb Wt, [Xn, #pimm]
+            self.emit_u32(0x39000000 | ((offset as u32) << 10) | (rn << 5) | rt);
+        } else if offset >= -256 && offset <= 255 {
+            // sturb Wt, [Xn, #simm9]
+            let simm = (offset as u32) & 0x1FF;
+            self.emit_u32(0x38000000 | (simm << 12) | (rn << 5) | rt);
+        } else {
+            self.lea_reg_mem(AReg::X9, base, offset);
+            self.emit_u32(0x39000000 | (9 << 5) | rt);
         }
     }
 

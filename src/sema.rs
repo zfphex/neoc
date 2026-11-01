@@ -519,6 +519,9 @@ impl Sema {
                         total_size: offset,
                     });
                     self.struct_map.insert(sname, sid);
+                    if !self.types.contains(&SemType::Struct(sid)) {
+                        self.types.push(SemType::Struct(sid));
+                    }
                 }
                 DeclKind::Enum { name, variants } => {
                     let ename = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
@@ -547,6 +550,9 @@ impl Sema {
                         variant_map,
                     });
                     self.enum_map.insert(ename, eid);
+                    if !self.types.contains(&SemType::Enum(eid)) {
+                        self.types.push(SemType::Enum(eid));
+                    }
                 }
                 DeclKind::Table { name, cap, fields } => {
                     let tname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
@@ -1210,7 +1216,18 @@ pub enum FlowStatus {
 }
 
 fn is_runtime_builtin(name: &str) -> bool {
-    name.starts_with("neolang_") || matches!(name, "print" | "print_i64" | "print_f64" | "print_str" | "println" | "assert_eq")
+    name.starts_with("neolang_")
+        || matches!(
+            name,
+            "print"
+                | "print_i64"
+                | "print_f64"
+                | "print_str"
+                | "println"
+                | "assert_eq"
+                | "alloc_bytes"
+                | "alloc_slice"
+        )
 }
 
 fn runtime_builtin_return_type(name: &str) -> SemType {
@@ -1226,8 +1243,14 @@ fn runtime_builtin_return_type(name: &str) -> SemType {
             | "neolang_window_fill_rect" => SemType::Void,
             _ => SemType::I64,
         }
-    } else if name == "neolang_spawn_task" || name == "neolang_alloc" {
+    } else if name == "neolang_region_restore" {
+        SemType::Void
+    } else if name == "neolang_spawn_task" || name == "neolang_region_checkpoint" {
         SemType::I64
+    } else if name == "neolang_alloc" || name == "neolang_alloc_bytes" || name == "alloc_bytes" {
+        SemType::Slice(TYPE_U8)
+    } else if name == "neolang_alloc_slice" || name == "alloc_slice" {
+        SemType::Slice(TYPE_I32)
     } else {
         SemType::Void
     }
@@ -1415,6 +1438,24 @@ impl FunctionValidator {
                         }
                     }
                 }
+                ExprKind::MethodCall(base, _, args) => {
+                    if top < stack.len() {
+                        stack[top] = base;
+                        top += 1;
+                    }
+                    for &a in arena.expr_slice(args) {
+                        if top < stack.len() {
+                            stack[top] = a;
+                            top += 1;
+                        }
+                    }
+                }
+                ExprKind::GenericInst(base, _) => {
+                    if top < stack.len() {
+                        stack[top] = base;
+                        top += 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1447,7 +1488,9 @@ impl FunctionValidator {
         if actual == expected || actual == SemType::Error || expected == SemType::Error || actual == SemType::Void || expected == SemType::Void {
             return true;
         }
-        if (actual == SemType::I32 && expected == SemType::I64) || (actual == SemType::I64 && expected == SemType::I32) {
+        let is_actual_int = matches!(actual, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16);
+        let is_expected_int = matches!(expected, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16);
+        if is_actual_int && is_expected_int {
             return true;
         }
         if matches!(actual, SemType::Struct(_)) && expected == SemType::I64 {
@@ -1550,6 +1593,10 @@ impl FunctionValidator {
                 if l_ty == SemType::Error || r_ty == SemType::Error {
                     return SemType::Error;
                 }
+                if (matches!(l_ty, SemType::Slice(_)) || matches!(r_ty, SemType::Slice(_))) && !matches!(op, BinaryOp::Range) {
+                    self.errors.push(format!("Binary operation {:?} is not allowed on slice type", op));
+                    return SemType::Error;
+                }
                 if !self.types_compatible(sema, l_ty, r_ty) && !self.types_compatible(sema, r_ty, l_ty) {
                     self.errors.push(format!("Mismatched operand types for '{:?}': expected {:?}, found {:?}", op, l_ty, r_ty));
                     return SemType::Error;
@@ -1558,7 +1605,19 @@ impl FunctionValidator {
                     BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
                         SemType::Bool
                     }
-                    _ => l_ty,
+                    _ => {
+                        let is_l_int = matches!(l_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16);
+                        let is_r_int = matches!(r_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16);
+                        if is_l_int && is_r_int {
+                            if l_ty == SemType::I64 || r_ty == SemType::I64 || l_ty == SemType::U64 || r_ty == SemType::U64 {
+                                SemType::I64
+                            } else {
+                                SemType::I32
+                            }
+                        } else {
+                            l_ty
+                        }
+                    }
                 }
             }
             ExprKind::Unary(op, sub) => {
@@ -1630,6 +1689,16 @@ impl FunctionValidator {
                                     col.ty
                                 } else {
                                     self.errors.push(format!("Table '{}' has no column '{}'", tdef.name, name1));
+                                    SemType::Error
+                                }
+                            }
+                            SemType::Slice(_) => {
+                                if name1 == "ptr" {
+                                    SemType::I64
+                                } else if name1 == "len" {
+                                    SemType::I32
+                                } else {
+                                    self.errors.push(format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
                                     SemType::Error
                                 }
                             }
@@ -1769,7 +1838,23 @@ impl FunctionValidator {
                         return SemType::Void;
                     } else if is_runtime_builtin(cname) {
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                            for &arg in arena.expr_slice(args) {
+                            let arg_slice = arena.expr_slice(args);
+                            if cname == "alloc_slice" || cname == "neolang_alloc_slice" {
+                                if arg_slice.len() >= 2 {
+                                    let type_expr = arg_slice[0];
+                                    let count_expr = arg_slice[1];
+                                    self.infer_expr_type(sema, arena, src, count_expr);
+                                    if let ExprKind::Ident(s, l) = arena.exprs[type_expr.0 as usize] {
+                                        let tname = &src[s as usize..s as usize + l as usize];
+                                        if let Some(elem_ty) = sema.resolve_type_name(tname) {
+                                            let tid = sema.type_id_of(elem_ty);
+                                            return SemType::Slice(tid);
+                                        }
+                                    }
+                                }
+                                return SemType::Slice(TYPE_I32);
+                            }
+                            for &arg in arg_slice {
                                 self.infer_expr_type(sema, arena, src, arg);
                             }
                         }
@@ -1778,6 +1863,19 @@ impl FunctionValidator {
                         self.errors.push(format!("Unknown function or type '{}'", cname));
                         return SemType::Error;
                     }
+                } else if let ExprKind::GenericInst(g_base, g_types) = arena.exprs[callee.0 as usize] {
+                    if let ExprKind::Ident(s, l) = arena.exprs[g_base.0 as usize] {
+                        let cname = &src[s as usize..s as usize + l as usize];
+                        if cname == "alloc_slice" || cname == "neolang_alloc_slice" {
+                            let g_slice = arena.type_slice(g_types);
+                            if !g_slice.is_empty() {
+                                let elem_ty = sema.resolve_ast_type(arena, src, g_slice[0]);
+                                let tid = sema.type_id_of(elem_ty);
+                                return SemType::Slice(tid);
+                            }
+                        }
+                    }
+                    return self.infer_expr_type(sema, arena, src, g_base);
                 } else if let ExprKind::Path(spans) = arena.exprs[callee.0 as usize] {
                     let slice = arena.span_slice(spans);
                     if let Some(last) = slice.last() {
@@ -1892,13 +1990,47 @@ impl FunctionValidator {
                     }
                 }
             }
-            ExprKind::MethodCall(base, field_span, _) => {
+            ExprKind::MethodCall(base, field_span, args) => {
                 if let Some(eid) = self.get_enum_id(sema, arena, src, base) {
                     return SemType::Enum(eid);
                 }
                 let mname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                 if mname == "len" || mname == "sum" || mname == "min" || mname == "max" || mname == "any" || mname == "all" {
                     return SemType::I32;
+                }
+                if mname == "alloc_bytes" {
+                    let _ = self.infer_expr_type(sema, arena, src, base);
+                    let actual_args = arena.expr_slice(args);
+                    if !actual_args.is_empty() {
+                        self.infer_expr_type(sema, arena, src, actual_args[0]);
+                    }
+                    return SemType::Slice(TYPE_U8);
+                }
+                if mname == "alloc_slice" {
+                    let _ = self.infer_expr_type(sema, arena, src, base);
+                    let actual_args = arena.expr_slice(args);
+                    if actual_args.len() >= 2 {
+                        let type_expr = actual_args[0];
+                        let count_expr = actual_args[1];
+                        self.infer_expr_type(sema, arena, src, count_expr);
+                        if let ExprKind::Ident(s, l) = arena.exprs[type_expr.0 as usize] {
+                            let tname = &src[s as usize..s as usize + l as usize];
+                            if let Some(elem_ty) = sema.resolve_type_name(tname) {
+                                let tid = sema.type_id_of(elem_ty);
+                                return SemType::Slice(tid);
+                            }
+                        }
+                    } else if !actual_args.is_empty() {
+                        self.infer_expr_type(sema, arena, src, actual_args[0]);
+                    }
+                    return SemType::Slice(TYPE_I32);
+                }
+                if is_runtime_builtin(mname) {
+                    let _ = self.infer_expr_type(sema, arena, src, base);
+                    for &a in arena.expr_slice(args) {
+                        self.infer_expr_type(sema, arena, src, a);
+                    }
+                    return runtime_builtin_return_type(mname);
                 }
                 if let Some(&fid) = sema.fn_map.get(mname) {
                     return sema.functions[fid as usize].ret_type;

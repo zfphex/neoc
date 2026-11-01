@@ -65,6 +65,37 @@ impl Region {
         }
     }
 
+    pub fn checkpoint(&self) -> usize {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        let block_idx = (self.blocks.len() - 1) as u64;
+        let block_start = self.blocks.last().unwrap().0 as usize;
+        let curr = self.current_ptr as usize;
+        let offset = if curr >= block_start { (curr - block_start) as u64 } else { 0 };
+        (((block_idx + 1) << 32) | (offset & 0xFFFF_FFFF)) as usize
+    }
+
+    pub fn restore_watermark(&mut self, mark: usize) {
+        if mark == 0 {
+            self.reset();
+            return;
+        }
+        let mark = mark as u64;
+        let block_idx = ((mark >> 32) as usize).saturating_sub(1);
+        let offset = (mark & 0xFFFF_FFFF) as usize;
+        if block_idx < self.blocks.len() {
+            for &(ptr, size) in &self.blocks[block_idx + 1..] {
+                let layout = Layout::from_size_align(size, 64).unwrap();
+                unsafe { dealloc(ptr, layout) };
+            }
+            self.blocks.truncate(block_idx + 1);
+            let (ptr, size) = self.blocks[block_idx];
+            self.end_ptr = unsafe { ptr.add(size) };
+            self.current_ptr = unsafe { ptr.add(offset.min(size)) };
+        }
+    }
+
     pub fn reset(&mut self) {
         if self.blocks.is_empty() {
             return;

@@ -10,13 +10,51 @@ pub extern "C" fn neolang_print_f64(val: f64) {
     println!("{}", val);
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SliceRepr {
+    pub ptr: *mut u8,
+    pub len: usize,
+}
+
 thread_local! {
     static RUNTIME_REGION: std::cell::RefCell<crate::region::Region> = std::cell::RefCell::new(crate::region::Region::new());
+    static RUNTIME_SLICE: std::cell::Cell<SliceRepr> = std::cell::Cell::new(SliceRepr { ptr: std::ptr::null_mut(), len: 0 });
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn neolang_alloc(size: usize, align: usize) -> *mut u8 {
-    RUNTIME_REGION.with(|r| r.borrow_mut().alloc(size, align))
+pub extern "C" fn neolang_alloc_slice(count: usize, elem_size: usize, align: usize) -> *const SliceRepr {
+    let total_bytes = count.saturating_mul(elem_size.max(1));
+    let align = align.max(1);
+    let ptr = RUNTIME_REGION.with(|r| r.borrow_mut().alloc(total_bytes, align));
+    if !ptr.is_null() && total_bytes > 0 {
+        unsafe { std::ptr::write_bytes(ptr, 0, total_bytes); }
+    }
+    RUNTIME_SLICE.with(|s| {
+        s.set(SliceRepr { ptr, len: count });
+        s.as_ptr()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_alloc_bytes(size: usize) -> *const SliceRepr {
+    neolang_alloc_slice(size, 1, 1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_alloc(size: usize, align: usize) -> *const SliceRepr {
+    let align = if align == 0 { 8 } else { align };
+    neolang_alloc_slice(size, 1, align)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_region_checkpoint() -> usize {
+    RUNTIME_REGION.with(|r| r.borrow().checkpoint())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_region_restore(mark: usize) {
+    RUNTIME_REGION.with(|r| r.borrow_mut().restore_watermark(mark));
 }
 
 #[unsafe(no_mangle)]
@@ -80,6 +118,10 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_join_task" => Some(neolang_join_task as *const () as usize),
         "neolang_parallel_dispatch" => Some(neolang_parallel_dispatch as *const () as usize),
         "neolang_alloc" => Some(neolang_alloc as *const () as usize),
+        "neolang_alloc_bytes" | "alloc_bytes" => Some(neolang_alloc_bytes as *const () as usize),
+        "neolang_alloc_slice" | "alloc_slice" => Some(neolang_alloc_slice as *const () as usize),
+        "neolang_region_checkpoint" => Some(neolang_region_checkpoint as *const () as usize),
+        "neolang_region_restore" => Some(neolang_region_restore as *const () as usize),
 
         #[cfg(feature = "window")]
         "neolang_window_create" => Some(crate::runtime_window::neolang_window_create as *const () as usize),
@@ -139,6 +181,12 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("neolang_join_task".to_string(), neolang_join_task as *const () as usize);
     map.insert("neolang_parallel_dispatch".to_string(), neolang_parallel_dispatch as *const () as usize);
     map.insert("neolang_alloc".to_string(), neolang_alloc as *const () as usize);
+    map.insert("neolang_alloc_bytes".to_string(), neolang_alloc_bytes as *const () as usize);
+    map.insert("alloc_bytes".to_string(), neolang_alloc_bytes as *const () as usize);
+    map.insert("neolang_alloc_slice".to_string(), neolang_alloc_slice as *const () as usize);
+    map.insert("alloc_slice".to_string(), neolang_alloc_slice as *const () as usize);
+    map.insert("neolang_region_checkpoint".to_string(), neolang_region_checkpoint as *const () as usize);
+    map.insert("neolang_region_restore".to_string(), neolang_region_restore as *const () as usize);
 
     #[cfg(feature = "window")]
     {

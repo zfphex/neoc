@@ -283,10 +283,45 @@ impl<'a> Compiler<'a> {
                             return Some(f.ty);
                         }
                     }
+                    if let Some(SemType::Slice(_)) = self.var_types.get(bname) {
+                        if fname == "ptr" {
+                            return Some(SemType::I64);
+                        } else if fname == "len" {
+                            return Some(SemType::I32);
+                        }
+                    }
                 }
                 None
             }
-            ExprKind::Call(callee, _) | ExprKind::NamedCall(callee, _) => {
+            ExprKind::Call(callee, args) => {
+                if let ExprKind::Ident(s, l) = self.arena.exprs.get(callee.0 as usize)? {
+                    let name = &self.src[*s as usize..*s as usize + *l as usize];
+                    if name == "alloc_bytes" || name == "neolang_alloc_bytes" || name == "neolang_alloc" {
+                        return Some(SemType::Slice(crate::sema::TYPE_U8));
+                    }
+                    if name == "alloc_slice" || name == "neolang_alloc_slice" {
+                        let actual_args = self.arena.expr_slice(args);
+                        if actual_args.len() >= 2 {
+                            if let ExprKind::Ident(ts, tl) = self.arena.exprs[actual_args[0].0 as usize] {
+                                let tname = &self.src[ts as usize..ts as usize + tl as usize];
+                                if let Some(elem_ty) = self.sema.resolve_type_name(tname) {
+                                    let tid = self.sema.type_id_of(elem_ty);
+                                    return Some(SemType::Slice(tid));
+                                }
+                            }
+                        }
+                        return Some(SemType::Slice(crate::sema::TYPE_I32));
+                    }
+                    if let Some(&sid) = self.sema.struct_map.get(name) {
+                        return Some(SemType::Struct(sid));
+                    }
+                    if let Some(&fid) = self.sema.fn_map.get(name) {
+                        return Some(self.sema.functions[fid as usize].ret_type);
+                    }
+                }
+                None
+            }
+            ExprKind::NamedCall(callee, _) => {
                 if let ExprKind::Ident(s, l) = self.arena.exprs.get(callee.0 as usize)? {
                     let name = &self.src[*s as usize..*s as usize + *l as usize];
                     if let Some(&sid) = self.sema.struct_map.get(name) {
@@ -298,8 +333,41 @@ impl<'a> Compiler<'a> {
                 }
                 None
             }
+            ExprKind::MethodCall(_base, field_span, args) => {
+                let mname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                if mname == "alloc_bytes" {
+                    return Some(SemType::Slice(crate::sema::TYPE_U8));
+                }
+                if mname == "alloc_slice" {
+                    let actual_args = self.arena.expr_slice(args);
+                    if actual_args.len() >= 2 {
+                        if let ExprKind::Ident(ts, tl) = self.arena.exprs[actual_args[0].0 as usize] {
+                            let tname = &self.src[ts as usize..ts as usize + tl as usize];
+                            if let Some(elem_ty) = self.sema.resolve_type_name(tname) {
+                                let tid = self.sema.type_id_of(elem_ty);
+                                return Some(SemType::Slice(tid));
+                            }
+                        }
+                    }
+                    return Some(SemType::Slice(crate::sema::TYPE_I32));
+                }
+                if mname == "len" {
+                    return Some(SemType::I32);
+                }
+                if let Some(&fid) = self.sema.fn_map.get(mname) {
+                    return Some(self.sema.functions[fid as usize].ret_type);
+                }
+                None
+            }
             ExprKind::FieldAccess(base, field_span) => {
                 let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                if let Some(SemType::Slice(_)) = self.infer_expr_sem_type(base) {
+                    if fname == "len" {
+                        return Some(SemType::I32);
+                    } else if fname == "ptr" {
+                        return Some(SemType::I64);
+                    }
+                }
                 if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
                     let sdef = self.sema.structs.get(sid as usize)?;
                     if let Some(f) = sdef.get_field(fname) {
@@ -1556,7 +1624,20 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_reg_imm64(Reg::R11, elem_size as u64);
                     self.asm.imul_reg_reg(Reg::Rcx, Reg::R11);
                     self.asm.add_reg_reg(Reg::R8, Reg::Rcx);
-                    if elem_size <= 4 {
+                    let is_struct_elem = if let Some(SemType::Slice(elem_id)) = self.infer_expr_sem_type(base) {
+                        matches!(self.sema.types.get(elem_id as usize), Some(SemType::Struct(_)))
+                    } else {
+                        false
+                    };
+                    if is_struct_elem {
+                        let chunks = ((elem_size + 7) / 8) as i32;
+                        for c in 0..chunks {
+                            self.asm.mov_reg_mem(Reg::R11, Reg::R10, c * 8);
+                            self.asm.mov_mem_reg(Reg::R8, c * 8, Reg::R11);
+                        }
+                    } else if elem_size == 1 {
+                        self.asm.mov_mem_reg8(Reg::R8, 0, Reg::R10);
+                    } else if elem_size <= 4 {
                         self.asm.mov_mem_reg32(Reg::R8, 0, Reg::R10);
                     } else {
                         self.asm.mov_mem_reg(Reg::R8, 0, Reg::R10);
@@ -2290,6 +2371,15 @@ impl<'a> Compiler<'a> {
                                 Reg::R11
                             }
                         };
+                        if let Some(SemType::Slice(_)) = self.var_types.get(ename) {
+                            if vname == "ptr" {
+                                self.asm.mov_reg_mem(Reg::Rax, b_reg, 0);
+                                return Reg::Rax;
+                            } else if vname == "len" {
+                                self.asm.mov_reg_mem(Reg::Rax, b_reg, 8);
+                                return Reg::Rax;
+                            }
+                        }
                         let sname = if let Some(SemType::Struct(sid)) = self.var_types.get(ename) {
                             self.sema.structs.get(*sid as usize).map(|s| s.name.as_str())
                         } else {
@@ -2772,6 +2862,47 @@ impl<'a> Compiler<'a> {
                         }
                     }
 
+                    if fname == "alloc_slice" || fname == "neolang_alloc_slice" {
+                        let (elem_size, align) = if args.len() >= 2 {
+                            let type_expr = args[0];
+                            if let ExprKind::Ident(ts, tl) = self.arena.exprs[type_expr.0 as usize] {
+                                let tname = &self.src[ts as usize..ts as usize + tl as usize];
+                                if let Some(elem_ty) = self.sema.resolve_type_name(tname) {
+                                    (elem_ty.size_bytes(self.sema), match elem_ty {
+                                        SemType::I8 | SemType::U8 | SemType::Bool => 1,
+                                        SemType::I16 | SemType::U16 => 2,
+                                        SemType::I32 | SemType::U32 | SemType::F32 => 4,
+                                        _ => 8,
+                                    })
+                                } else { (4, 4) }
+                            } else { (4, 4) }
+                        } else { (4, 4) };
+
+                        let count_expr = if args.len() >= 2 { args[1] } else { args[0] };
+                        let count_reg = self.compile_expr(count_expr);
+                        if count_reg != Reg::Rcx {
+                            self.asm.mov_reg_reg(Reg::Rcx, count_reg);
+                        }
+                        self.asm.mov_reg_imm64(Reg::Rdx, elem_size as u64);
+                        self.asm.mov_reg_imm64(Reg::R8, align as u64);
+
+                        let host_addr = self.get_host_symbol("neolang_alloc_slice").unwrap();
+                        self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.call_reg(Reg::R11);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+
+                        let copy_size = 16u32;
+                        let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                        self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                        self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 0);
+                        self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
+                        self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 8);
+                        self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
+                        self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
+                        return Reg::Rax;
+                    }
+
                     if let Some(&fid) = self.sema.fn_map.get(fname) {
                         let fdef = &self.sema.functions[fid as usize];
                         for (i, &arg) in args.iter().enumerate() {
@@ -2831,6 +2962,61 @@ impl<'a> Compiler<'a> {
                         self.asm.emit_u8(0x83);
                         self.asm.emit_u8(0xC4);
                         self.asm.emit_u8(0x20);
+
+                        if fname == "alloc_bytes" || fname == "neolang_alloc_bytes" || fname == "neolang_alloc" {
+                            let copy_size = 16u32;
+                            let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                            self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                            self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 0);
+                            self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
+                            self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 8);
+                            self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
+                            self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
+                        }
+                    }
+                } else if let ExprKind::GenericInst(inst_base, inst_types) = self.arena.exprs[callee.0 as usize] {
+                    if let ExprKind::Ident(s, l) = self.arena.exprs[inst_base.0 as usize] {
+                        let fname = &self.src[s as usize..s as usize + l as usize];
+                        if fname == "alloc_slice" || fname == "neolang_alloc_slice" {
+                            let g_slice = self.arena.type_slice(inst_types);
+                            let (elem_size, align) = if !g_slice.is_empty() {
+                                let elem_ty = self.sema.resolve_ast_type(self.arena, self.src, g_slice[0]);
+                                (elem_ty.size_bytes(self.sema), match elem_ty {
+                                    SemType::I8 | SemType::U8 | SemType::Bool => 1,
+                                    SemType::I16 | SemType::U16 => 2,
+                                    SemType::I32 | SemType::U32 | SemType::F32 => 4,
+                                    _ => 8,
+                                })
+                            } else { (4, 4) };
+
+                            let arg_slice = self.arena.expr_slice(args);
+                            if !arg_slice.is_empty() {
+                                let count_reg = self.compile_expr(arg_slice[0]);
+                                if count_reg != Reg::Rcx {
+                                    self.asm.mov_reg_reg(Reg::Rcx, count_reg);
+                                }
+                            } else {
+                                self.asm.mov_reg_imm64(Reg::Rcx, 0);
+                            }
+                            self.asm.mov_reg_imm64(Reg::Rdx, elem_size as u64);
+                            self.asm.mov_reg_imm64(Reg::R8, align as u64);
+
+                            let host_addr = self.get_host_symbol("neolang_alloc_slice").unwrap();
+                            self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                            self.asm.call_reg(Reg::R11);
+                            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+
+                            let copy_size = 16u32;
+                            let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                            self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                            self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 0);
+                            self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
+                            self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 8);
+                            self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
+                            self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
+                            return Reg::Rax;
+                        }
                     }
                 }
                 Reg::Rax
@@ -2872,6 +3058,16 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_reg_imm64(Reg::Rax, disc as u64);
                             return Reg::Rax;
                         }
+                    }
+                }
+                if let Some(SemType::Slice(_)) = self.infer_expr_sem_type(base) {
+                    let b_reg = self.compile_expr(base);
+                    if fname == "ptr" {
+                        self.asm.mov_reg_mem(Reg::Rax, b_reg, 0);
+                        return Reg::Rax;
+                    } else if fname == "len" {
+                        self.asm.mov_reg_mem(Reg::Rax, b_reg, 8);
+                        return Reg::Rax;
                     }
                 }
                 let (offset, size) = if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
@@ -2923,6 +3119,72 @@ impl<'a> Compiler<'a> {
                             return Reg::Rax;
                         }
                     }
+                }
+
+                if mname == "alloc_bytes" {
+                    let actual_args = self.arena.expr_slice(args);
+                    let count_expr = if !actual_args.is_empty() { actual_args[0] } else { base };
+                    let count_reg = self.compile_expr(count_expr);
+                    if count_reg != Reg::Rcx {
+                        self.asm.mov_reg_reg(Reg::Rcx, count_reg);
+                    }
+                    let host_addr = self.get_host_symbol("neolang_alloc_bytes").unwrap();
+                    self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.call_reg(Reg::R11);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+
+                    let copy_size = 16u32;
+                    let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                    self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                    self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 0);
+                    self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
+                    self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 8);
+                    self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
+                    self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
+                    return Reg::Rax;
+                }
+
+                if mname == "alloc_slice" {
+                    let actual_args = self.arena.expr_slice(args);
+                    let (elem_size, align) = if actual_args.len() >= 2 {
+                        let type_expr = actual_args[0];
+                        if let ExprKind::Ident(ts, tl) = self.arena.exprs[type_expr.0 as usize] {
+                            let tname = &self.src[ts as usize..ts as usize + tl as usize];
+                            if let Some(elem_ty) = self.sema.resolve_type_name(tname) {
+                                (elem_ty.size_bytes(self.sema), match elem_ty {
+                                    SemType::I8 | SemType::U8 | SemType::Bool => 1,
+                                    SemType::I16 | SemType::U16 => 2,
+                                    SemType::I32 | SemType::U32 | SemType::F32 => 4,
+                                    _ => 8,
+                                })
+                            } else { (4, 4) }
+                        } else { (4, 4) }
+                    } else { (4, 4) };
+
+                    let count_expr = if actual_args.len() >= 2 { actual_args[1] } else if !actual_args.is_empty() { actual_args[0] } else { base };
+                    let count_reg = self.compile_expr(count_expr);
+                    if count_reg != Reg::Rcx {
+                        self.asm.mov_reg_reg(Reg::Rcx, count_reg);
+                    }
+                    self.asm.mov_reg_imm64(Reg::Rdx, elem_size as u64);
+                    self.asm.mov_reg_imm64(Reg::R8, align as u64);
+
+                    let host_addr = self.get_host_symbol("neolang_alloc_slice").unwrap();
+                    self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.call_reg(Reg::R11);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+
+                    let copy_size = 16u32;
+                    let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                    self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                    self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 0);
+                    self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
+                    self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 8);
+                    self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
+                    self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
+                    return Reg::Rax;
                 }
 
                 if mname == "len" {
@@ -3142,6 +3404,17 @@ impl<'a> Compiler<'a> {
                     self.asm.emit_u8(0x83);
                     self.asm.emit_u8(0xC4);
                     self.asm.emit_u8(0x20);
+
+                    if mname == "alloc_bytes" || mname == "neolang_alloc_bytes" || mname == "neolang_alloc" {
+                        let copy_size = 16u32;
+                        let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                        self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                        self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 0);
+                        self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
+                        self.asm.mov_reg_mem(Reg::R10, Reg::Rax, 8);
+                        self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
+                        self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
+                    }
                 }
                 Reg::Rax
             }
@@ -3185,7 +3458,18 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_reg_imm64(Reg::R11, elem_size as u64);
                     self.asm.imul_reg_reg(Reg::R10, Reg::R11);
                     self.asm.add_reg_reg(Reg::R8, Reg::R10);
-                    if elem_size <= 4 {
+                    let is_struct_elem = if let Some(SemType::Slice(elem_id)) = self.infer_expr_sem_type(base) {
+                        matches!(self.sema.types.get(elem_id as usize), Some(SemType::Struct(_)))
+                    } else {
+                        false
+                    };
+                    if is_struct_elem {
+                        self.asm.mov_reg_reg(Reg::Rax, Reg::R8);
+                        return Reg::Rax;
+                    }
+                    if elem_size == 1 {
+                        self.asm.mov_reg_mem8(Reg::Rax, Reg::R8, 0);
+                    } else if elem_size <= 4 {
                         self.asm.mov_reg_mem32(Reg::Rax, Reg::R8, 0);
                     } else {
                         self.asm.mov_reg_mem(Reg::Rax, Reg::R8, 0);
