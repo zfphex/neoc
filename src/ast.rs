@@ -61,6 +61,8 @@ pub enum BinaryOp {
     LtEq,
     GtEq,
     Range,
+    LogicalAnd,
+    LogicalOr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +119,7 @@ pub struct NamedArg {
 #[derive(Debug, Clone, Copy)]
 pub struct MatchArm {
     pub pat: PatternId,
+    pub guard: Option<ExprId>,
     pub body: List<StmtId>,
 }
 
@@ -272,10 +275,16 @@ pub enum TypeKind {
 
 #[derive(Debug, Clone, Copy)]
 pub enum PatternKind {
+    Wildcard,
+    LitInt(i128),
+    LitString(u32, u32),
+    LitBool(bool),
+    Range(i128, i128),
     Ident((u32, u32)),
     Path((u32, u32), (u32, u32)),
     TupleOrCall((u32, u32), List<PatternId>),
     Typed((u32, u32), TypeId),
+    Or(List<PatternId>),
 }
 
 #[derive(Debug, Clone, Default)]

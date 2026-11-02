@@ -1611,6 +1611,13 @@ impl FunctionValidator {
                     self.errors.push(format!("Binary operation {:?} is not allowed on slice type", op));
                     return SemType::Error;
                 }
+                if matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr) {
+                    if l_ty != SemType::Bool || r_ty != SemType::Bool {
+                        self.errors.push(format!("Logical operator '{:?}' requires Bool operands, found {:?} and {:?}", op, l_ty, r_ty));
+                        return SemType::Error;
+                    }
+                    return SemType::Bool;
+                }
                 if !self.types_compatible(sema, l_ty, r_ty) && !self.types_compatible(sema, r_ty, l_ty) {
                     self.errors.push(format!("Mismatched operand types for '{:?}': expected {:?}, found {:?}", op, l_ty, r_ty));
                     return SemType::Error;
@@ -2168,7 +2175,7 @@ impl FunctionValidator {
                 }
             }
             ExprKind::Match(expr, arms) => {
-                let _ = self.infer_expr_type(sema, arena, src, expr);
+                let expr_ty = self.infer_expr_type(sema, arena, src, expr);
                 let arm_slice = arena.match_arm_slice(arms);
                 if arm_slice.is_empty() {
                     self.errors.push("Match expression must have at least one arm".to_string());
@@ -2178,6 +2185,13 @@ impl FunctionValidator {
                 for arm in arm_slice {
                     let var_mark = self.vars.len();
                     self.register_pattern_vars(sema, arena, src, arm.pat);
+                    self.check_pattern_type(sema, arena, src, arm.pat, expr_ty);
+                    if let Some(guard) = arm.guard {
+                        let guard_ty = self.infer_expr_type(sema, arena, src, guard);
+                        if guard_ty != SemType::Bool && guard_ty != SemType::Error {
+                            self.errors.push(format!("Match guard expression must have type Bool, found {:?}", guard_ty));
+                        }
+                    }
                     let arm_ty = self.infer_block_type(sema, arena, src, arm.body);
                     self.vars.truncate(var_mark);
                     if let Some(exp) = expected_ty {
@@ -2201,13 +2215,69 @@ impl FunctionValidator {
         }
     }
 
+    fn check_pattern_type(&mut self, sema: &Sema, arena: &AstArena, src: &str, pat_id: PatternId, expr_ty: SemType) {
+        if (pat_id.0 as usize) >= arena.patterns.len() || expr_ty == SemType::Error {
+            return;
+        }
+        match arena.patterns[pat_id.0 as usize] {
+            PatternKind::Wildcard => {}
+            PatternKind::LitInt(_) | PatternKind::Range(_, _) => {
+                let is_int = matches!(expr_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64);
+                if !is_int {
+                    self.errors.push(format!("Integer pattern cannot match expression of type {:?}", expr_ty));
+                }
+            }
+            PatternKind::LitString(_, _) => {
+                if expr_ty != SemType::Str {
+                    self.errors.push(format!("String pattern cannot match expression of type {:?}", expr_ty));
+                }
+            }
+            PatternKind::LitBool(_) => {
+                if expr_ty != SemType::Bool {
+                    self.errors.push(format!("Boolean pattern cannot match expression of type {:?}", expr_ty));
+                }
+            }
+            PatternKind::Ident(span) => {
+                let pname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+                if pname == "_" {
+                    return;
+                }
+                if let SemType::Enum(eid) = expr_ty {
+                    let edef = &sema.enums[eid as usize];
+                    if !edef.variant_map.contains_key(pname) {
+                        // Catch-all variable
+                    }
+                }
+            }
+            PatternKind::Path(_, _) | PatternKind::TupleOrCall(_, _) => {
+                if !matches!(expr_ty, SemType::Enum(_)) {
+                    self.errors.push(format!("Enum pattern cannot match expression of type {:?}", expr_ty));
+                }
+            }
+            PatternKind::Typed(_, _) => {}
+            PatternKind::Or(sub_pats) => {
+                for &sub in arena.pattern_slice(sub_pats) {
+                    self.check_pattern_type(sema, arena, src, sub, expr_ty);
+                }
+            }
+        }
+    }
+
     fn register_pattern_vars(&mut self, sema: &Sema, arena: &AstArena, src: &str, pat_id: PatternId) {
         if (pat_id.0 as usize) >= arena.patterns.len() {
             return;
         }
         match arena.patterns[pat_id.0 as usize] {
+            PatternKind::Wildcard
+            | PatternKind::LitInt(_)
+            | PatternKind::LitString(_, _)
+            | PatternKind::LitBool(_)
+            | PatternKind::Range(_, _) => {}
             PatternKind::Ident(span) => {
-                self.vars.push(VarInfo::new(src, span, SemType::I32, PassMode::Own));
+                let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+                if name != "_" {
+                    self.vars.push(VarInfo::new(src, span, SemType::I32, PassMode::Own));
+                }
             }
             PatternKind::Path(_, span) => {
                 self.vars.push(VarInfo::new(src, span, SemType::I32, PassMode::Own));
@@ -2220,6 +2290,12 @@ impl FunctionValidator {
             PatternKind::Typed(span, ty_id) => {
                 let ty = sema.resolve_ast_type(arena, src, ty_id);
                 self.vars.push(VarInfo::new(src, span, ty, PassMode::Own));
+            }
+            PatternKind::Or(sub_pats) => {
+                let subs = arena.pattern_slice(sub_pats);
+                if !subs.is_empty() {
+                    self.register_pattern_vars(sema, arena, src, subs[0]);
+                }
             }
         }
     }
@@ -2334,11 +2410,19 @@ impl FunctionValidator {
                                 let mut has_catchall = false;
                                 let mut matched_variants = FxHashSet::default();
                                 for arm in arm_slice {
+                                    if arm.guard.is_some() {
+                                        continue;
+                                    }
                                     if (arm.pat.0 as usize) < arena.patterns.len() {
                                         match arena.patterns[arm.pat.0 as usize] {
+                                            PatternKind::Wildcard => {
+                                                has_catchall = true;
+                                            }
                                             PatternKind::Ident(span) => {
                                                 let pname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                                                if edef.variant_map.contains_key(pname) {
+                                                if pname == "_" {
+                                                    has_catchall = true;
+                                                } else if edef.variant_map.contains_key(pname) {
                                                     matched_variants.insert(pname);
                                                 } else {
                                                     has_catchall = true;
@@ -2355,6 +2439,31 @@ impl FunctionValidator {
                                             PatternKind::Typed(_, _) => {
                                                 has_catchall = true;
                                             }
+                                            PatternKind::Or(sub_pats) => {
+                                                for &sub in arena.pattern_slice(sub_pats) {
+                                                    if (sub.0 as usize) < arena.patterns.len() {
+                                                        match arena.patterns[sub.0 as usize] {
+                                                            PatternKind::Wildcard => has_catchall = true,
+                                                            PatternKind::Ident(span) => {
+                                                                let pname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+                                                                if pname == "_" {
+                                                                    has_catchall = true;
+                                                                } else if edef.variant_map.contains_key(pname) {
+                                                                    matched_variants.insert(pname);
+                                                                } else {
+                                                                    has_catchall = true;
+                                                                }
+                                                            }
+                                                            PatternKind::Path(_, vspan) | PatternKind::TupleOrCall(vspan, _) => {
+                                                                let vname = &src[vspan.0 as usize..vspan.0 as usize + vspan.1 as usize];
+                                                                matched_variants.insert(vname);
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            PatternKind::LitInt(_) | PatternKind::LitString(_, _) | PatternKind::LitBool(_) | PatternKind::Range(_, _) => {}
                                         }
                                     }
                                 }
@@ -2733,6 +2842,12 @@ impl FunctionValidator {
                             for arm in arena.match_arm_slice(arms) {
                                 let var_mark = self.vars.len();
                                 self.register_pattern_vars(sema, arena, src, arm.pat);
+                                if let Some(guard) = arm.guard {
+                                    let guard_ty = self.infer_expr_type(sema, arena, src, guard);
+                                    if guard_ty != SemType::Bool && guard_ty != SemType::Error {
+                                        self.errors.push(format!("Match guard expression must have type Bool, found {:?}", guard_ty));
+                                    }
+                                }
                                 for &s in arena.stmt_slice(arm.body) {
                                     self.check_stmt(sema, arena, src, s, from_source, false);
                                 }

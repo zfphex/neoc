@@ -264,6 +264,16 @@ impl Assembler {
         self.emit_u32(rel32 as u32);
     }
 
+    pub fn patch_jcc(&mut self, offset: usize, target: usize) {
+        let rel = (target as i64 - (offset as i64 + 6)) as i32;
+        self.code[offset + 2..offset + 6].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    pub fn patch_jmp(&mut self, offset: usize, target: usize) {
+        let rel = (target as i64 - (offset as i64 + 5)) as i32;
+        self.code[offset + 1..offset + 5].copy_from_slice(&rel.to_le_bytes());
+    }
+
     pub fn ud2(&mut self) {
         self.emit_u8(0x0F);
         self.emit_u8(0x0B);

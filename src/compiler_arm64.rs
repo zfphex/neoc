@@ -22,6 +22,12 @@ pub struct ArmScopeExitCleanup {
     pub token_stack_offset: Option<i32>,
 }
 
+#[derive(Clone, Copy)]
+enum ArmJump {
+    Cond(usize, ArmCond),
+    Uncond(usize),
+}
+
 #[inline(always)]
 fn fast_var_hash(s: &str) -> u32 {
     let bytes = s.as_bytes();
@@ -379,6 +385,7 @@ impl<'a> Arm64Compiler<'a> {
             ExprKind::BoolLit(_) => Some(SemType::Bool),
             ExprKind::Binary(op, lhs, rhs) => {
                 match op {
+                    BinaryOp::LogicalAnd | BinaryOp::LogicalOr => Some(SemType::Bool),
                     BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
                         Some(SemType::Bool)
                     }
@@ -2260,56 +2267,6 @@ impl<'a> Arm64Compiler<'a> {
     }
 
     #[inline(always)]
-    fn try_eval_leaf_expr(&mut self, expr_id: ExprId, dst_reg: AReg, expected_ty: Option<SemType>) -> Option<AReg> {
-        match self.arena.exprs[expr_id.0 as usize] {
-            ExprKind::IntLit(val) => {
-                self.asm.mov_reg_imm64(dst_reg, val as u64);
-                Some(dst_reg)
-            }
-            ExprKind::FloatLit(f) => {
-                let bits = if expected_ty == Some(SemType::F64) {
-                    (f as f64).to_bits()
-                } else {
-                    (f as f32).to_bits() as u64
-                };
-                self.asm.mov_reg_imm64(dst_reg, bits);
-                Some(dst_reg)
-            }
-            ExprKind::BoolLit(b) => {
-                self.asm.mov_reg_imm64(dst_reg, if b { 1 } else { 0 });
-                Some(dst_reg)
-            }
-            ExprKind::Ident(s, l) => {
-                if let Some(exp) = expected_ty {
-                    let act = self.infer_expr_sem_type(expr_id);
-                    if (act == Some(SemType::F32) && exp == SemType::F64)
-                        || (act == Some(SemType::F64) && exp == SemType::F32)
-                    {
-                        return None;
-                    }
-                }
-                let vname = &self.src[s as usize..s as usize + l as usize];
-                if let Some(&(crate::sema::VarState::Moved, _)) = self.var_states.get(vname) {
-                    self.errors.push(format!("Use of moved value: {}", vname));
-                }
-                if let Some(&loc) = self.var_map.get(vname) {
-                    match loc {
-                        ArmVarLoc::Register(r) => Some(r),
-                        ArmVarLoc::Stack(off) => {
-                            self.asm.mov_reg_mem(dst_reg, AReg::X29, -off);
-                            Some(dst_reg)
-                        }
-                    }
-                } else {
-                    self.asm.mov_reg_imm64(dst_reg, 0);
-                    Some(dst_reg)
-                }
-            }
-            _ => None,
-        }
-    }
-
-    #[inline(always)]
     fn compile_expr(&mut self, expr_id: ExprId) -> AReg {
         self.compile_expr_with_type(expr_id, None)
     }
@@ -2440,6 +2397,54 @@ impl<'a> Arm64Compiler<'a> {
                     AReg::X0
                 }
             }
+            ExprKind::Binary(BinaryOp::LogicalAnd, lhs, rhs) => {
+                let l_reg = self.compile_expr_with_type(lhs, Some(SemType::Bool));
+                self.asm.test_reg_reg(l_reg, l_reg);
+                let false_jcc = self.asm.code.len();
+                self.asm.jcc_rel32(ArmCond::Eq, 0);
+
+                let r_reg = self.compile_expr_with_type(rhs, Some(SemType::Bool));
+                self.asm.test_reg_reg(r_reg, r_reg);
+                let false_jcc2 = self.asm.code.len();
+                self.asm.jcc_rel32(ArmCond::Eq, 0);
+
+                self.asm.mov_reg_imm64(AReg::X0, 1);
+                let end_jmp = self.asm.code.len();
+                self.asm.jmp_rel32(0);
+
+                let false_target = self.asm.code.len();
+                self.asm.patch_b_cond(false_jcc, false_target, ArmCond::Eq);
+                self.asm.patch_b_cond(false_jcc2, false_target, ArmCond::Eq);
+                self.asm.mov_reg_imm64(AReg::X0, 0);
+
+                let end_target = self.asm.code.len();
+                self.asm.patch_b(end_jmp, end_target);
+                return AReg::X0;
+            }
+            ExprKind::Binary(BinaryOp::LogicalOr, lhs, rhs) => {
+                let l_reg = self.compile_expr_with_type(lhs, Some(SemType::Bool));
+                self.asm.test_reg_reg(l_reg, l_reg);
+                let true_jcc = self.asm.code.len();
+                self.asm.jcc_rel32(ArmCond::Ne, 0);
+
+                let r_reg = self.compile_expr_with_type(rhs, Some(SemType::Bool));
+                self.asm.test_reg_reg(r_reg, r_reg);
+                let true_jcc2 = self.asm.code.len();
+                self.asm.jcc_rel32(ArmCond::Ne, 0);
+
+                self.asm.mov_reg_imm64(AReg::X0, 0);
+                let end_jmp = self.asm.code.len();
+                self.asm.jmp_rel32(0);
+
+                let true_target = self.asm.code.len();
+                self.asm.patch_b_cond(true_jcc, true_target, ArmCond::Ne);
+                self.asm.patch_b_cond(true_jcc2, true_target, ArmCond::Ne);
+                self.asm.mov_reg_imm64(AReg::X0, 1);
+
+                let end_target = self.asm.code.len();
+                self.asm.patch_b(end_jmp, end_target);
+                return AReg::X0;
+            }
             ExprKind::Binary(op, lhs, rhs) => {
                 let l_sem_ty = self.infer_expr_sem_type(lhs);
                 let r_sem_ty = self.infer_expr_sem_type(rhs);
@@ -2462,29 +2467,11 @@ impl<'a> Arm64Compiler<'a> {
                     expected_ty
                 };
 
-                let (l_op_reg, r_op_reg) = if let Some(r_leaf) = self.try_eval_leaf_expr(rhs, AReg::X11, operand_ty) {
-                    let l_reg = self.compile_expr_with_type(lhs, operand_ty);
-                    let r_final = if r_leaf == l_reg && r_leaf == AReg::X11 {
-                        self.try_eval_leaf_expr(rhs, AReg::X12, operand_ty).unwrap()
-                    } else {
-                        r_leaf
-                    };
-                    (l_reg, r_final)
-                } else if let Some(l_leaf) = self.try_eval_leaf_expr(lhs, AReg::X10, operand_ty) {
-                    let r_reg = self.compile_expr_with_type(rhs, operand_ty);
-                    let l_final = if l_leaf == r_reg && l_leaf == AReg::X10 {
-                        self.try_eval_leaf_expr(lhs, AReg::X12, operand_ty).unwrap()
-                    } else {
-                        l_leaf
-                    };
-                    (l_final, r_reg)
-                } else {
-                    let l_reg = self.compile_expr_with_type(lhs, operand_ty);
-                    self.asm.push_reg(l_reg);
-                    let r_reg = self.compile_expr_with_type(rhs, operand_ty);
-                    self.asm.pop_reg(AReg::X10);
-                    (AReg::X10, r_reg)
-                };
+                let l_reg = self.compile_expr_with_type(lhs, operand_ty);
+                self.asm.push_reg(l_reg);
+                let r_reg = self.compile_expr_with_type(rhs, operand_ty);
+                self.asm.pop_reg(AReg::X10);
+                let (l_op_reg, r_op_reg) = (AReg::X10, r_reg);
 
                 if is_f64 {
                     self.asm.fmov_d_x(0, l_op_reg);
@@ -2915,7 +2902,39 @@ impl<'a> Arm64Compiler<'a> {
                 let mut end_patches = Vec::new();
 
                 for arm in arm_slice {
+                    let mut arm_skips: Vec<ArmJump> = Vec::new();
+
                     match self.arena.patterns[arm.pat.0 as usize] {
+                        PatternKind::Wildcard => {}
+                        PatternKind::LitInt(v) => {
+                            self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                            self.asm.mov_reg_imm64(AReg::X11, v as u64);
+                            self.asm.cmp_reg_reg(AReg::X10, AReg::X11);
+                            let skip = self.asm.code.len();
+                            self.asm.jcc_rel32(ArmCond::Ne, 0);
+                            arm_skips.push(ArmJump::Cond(skip, ArmCond::Ne));
+                        }
+                        PatternKind::LitBool(b) => {
+                            self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                            self.asm.cmp_reg_imm32(AReg::X10, if b { 1 } else { 0 });
+                            let skip = self.asm.code.len();
+                            self.asm.jcc_rel32(ArmCond::Ne, 0);
+                            arm_skips.push(ArmJump::Cond(skip, ArmCond::Ne));
+                        }
+                        PatternKind::Range(start, end) => {
+                            self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                            self.asm.mov_reg_imm64(AReg::X11, start as u64);
+                            self.asm.cmp_reg_reg(AReg::X10, AReg::X11);
+                            let skip1 = self.asm.code.len();
+                            self.asm.jcc_rel32(ArmCond::Lt, 0);
+                            arm_skips.push(ArmJump::Cond(skip1, ArmCond::Lt));
+
+                            self.asm.mov_reg_imm64(AReg::X11, end as u64);
+                            self.asm.cmp_reg_reg(AReg::X10, AReg::X11);
+                            let skip2 = self.asm.code.len();
+                            self.asm.jcc_rel32(ArmCond::Gt, 0);
+                            arm_skips.push(ArmJump::Cond(skip2, ArmCond::Gt));
+                        }
                         PatternKind::Path(first, second) => {
                             let ename = &self.src[first.0 as usize..first.0 as usize + first.1 as usize];
                             let vname = &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
@@ -2937,16 +2956,7 @@ impl<'a> Arm64Compiler<'a> {
                             self.asm.cmp_reg_imm32(AReg::X11, disc as i32);
                             let jne_off = self.asm.code.len();
                             self.asm.jcc_rel32(ArmCond::Ne, 0);
-
-                            for &s in self.arena.stmt_slice(arm.body) {
-                                self.compile_stmt(s);
-                            }
-                            let end_jmp = self.asm.code.len();
-                            self.asm.jmp_rel32(0);
-                            end_patches.push(end_jmp);
-
-                            let next_arm = self.asm.code.len();
-                            self.asm.patch_b_cond(jne_off, next_arm, ArmCond::Ne);
+                            arm_skips.push(ArmJump::Cond(jne_off, ArmCond::Ne));
                         }
                         PatternKind::TupleOrCall(vname_span, sub_pats) => {
                             let vname = &self.src[vname_span.0 as usize..vname_span.0 as usize + vname_span.1 as usize];
@@ -2962,63 +2972,178 @@ impl<'a> Arm64Compiler<'a> {
                             self.asm.cmp_reg_imm32(AReg::X11, disc as i32);
                             let jne_off = self.asm.code.len();
                             self.asm.jcc_rel32(ArmCond::Ne, 0);
+                            arm_skips.push(ArmJump::Cond(jne_off, ArmCond::Ne));
 
                             let subs = self.arena.pattern_slice(sub_pats);
-                            if !subs.is_empty() {
-                                if let PatternKind::Ident(ispan) = self.arena.patterns[subs[0].0 as usize] {
+                            for (i, &sub) in subs.iter().enumerate() {
+                                if let PatternKind::Ident(ispan) = self.arena.patterns[sub.0 as usize] {
                                     let iname = &self.src[ispan.0 as usize..ispan.0 as usize + ispan.1 as usize];
-                                    self.asm.mov_reg_mem(AReg::X0, AReg::X10, 8);
+                                    if iname != "_" {
+                                        self.asm.mov_reg_mem(AReg::X0, AReg::X10, 8 + i as i32 * 8);
+                                        let loc = self.reg_alloc.alloc_var();
+                                        self.var_map.insert(iname, loc);
+                                        match loc {
+                                            ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, AReg::X0),
+                                            ArmVarLoc::Stack(off) => self.asm.mov_mem_reg(AReg::X29, -off, AReg::X0),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PatternKind::Ident(span) => {
+                            let vname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
+                            if vname == "_" {
+                                // Wildcard
+                            } else {
+                                let mut disc = None;
+                                for e in &self.sema.enums {
+                                    if let Some(&d) = e.variant_map.get(vname) {
+                                        disc = Some(d);
+                                        break;
+                                    }
+                                }
+                                if let Some(d) = disc {
+                                    self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                                    self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                    self.asm.cmp_reg_imm32(AReg::X11, d as i32);
+                                    let jne_off = self.asm.code.len();
+                                    self.asm.jcc_rel32(ArmCond::Ne, 0);
+                                    arm_skips.push(ArmJump::Cond(jne_off, ArmCond::Ne));
+                                } else {
+                                    self.asm.mov_reg_mem(AReg::X0, AReg::X29, -temp_off);
                                     let loc = self.reg_alloc.alloc_var();
-                                    self.var_map.insert(iname, loc);
+                                    self.var_map.insert(vname, loc);
                                     match loc {
                                         ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, AReg::X0),
                                         ArmVarLoc::Stack(off) => self.asm.mov_mem_reg(AReg::X29, -off, AReg::X0),
                                     }
                                 }
                             }
-
-                            for &s in self.arena.stmt_slice(arm.body) {
-                                self.compile_stmt(s);
-                            }
-                            let end_jmp = self.asm.code.len();
-                            self.asm.jmp_rel32(0);
-                            end_patches.push(end_jmp);
-
-                            let next_arm = self.asm.code.len();
-                            self.asm.patch_b_cond(jne_off, next_arm, ArmCond::Ne);
                         }
-                        PatternKind::Ident(span) => {
-                            let vname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
-                            let mut disc = None;
-                            for e in &self.sema.enums {
-                                if let Some(&d) = e.variant_map.get(vname) {
-                                    disc = Some(d);
-                                    break;
+                        PatternKind::Or(sub_pats) => {
+                            let mut body_jumps = Vec::new();
+                            let subs = self.arena.pattern_slice(sub_pats);
+                            for &sub in subs {
+                                match self.arena.patterns[sub.0 as usize] {
+                                    PatternKind::LitInt(v) => {
+                                        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                                        self.asm.mov_reg_imm64(AReg::X11, v as u64);
+                                        self.asm.cmp_reg_reg(AReg::X10, AReg::X11);
+                                        let j = self.asm.code.len();
+                                        self.asm.jcc_rel32(ArmCond::Eq, 0);
+                                        body_jumps.push(ArmJump::Cond(j, ArmCond::Eq));
+                                    }
+                                    PatternKind::LitBool(b) => {
+                                        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                                        self.asm.cmp_reg_imm32(AReg::X10, if b { 1 } else { 0 });
+                                        let j = self.asm.code.len();
+                                        self.asm.jcc_rel32(ArmCond::Eq, 0);
+                                        body_jumps.push(ArmJump::Cond(j, ArmCond::Eq));
+                                    }
+                                    PatternKind::Range(start, end) => {
+                                        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                                        self.asm.mov_reg_imm64(AReg::X11, start as u64);
+                                        self.asm.cmp_reg_reg(AReg::X10, AReg::X11);
+                                        let skip_sub = self.asm.code.len();
+                                        self.asm.jcc_rel32(ArmCond::Lt, 0);
+
+                                        self.asm.mov_reg_imm64(AReg::X11, end as u64);
+                                        self.asm.cmp_reg_reg(AReg::X10, AReg::X11);
+                                        let j = self.asm.code.len();
+                                        self.asm.jcc_rel32(ArmCond::Le, 0);
+                                        body_jumps.push(ArmJump::Cond(j, ArmCond::Le));
+
+                                        let next_sub = self.asm.code.len();
+                                        self.asm.patch_b_cond(skip_sub, next_sub, ArmCond::Lt);
+                                    }
+                                    PatternKind::Wildcard => {
+                                        let j = self.asm.code.len();
+                                        self.asm.jmp_rel32(0);
+                                        body_jumps.push(ArmJump::Uncond(j));
+                                    }
+                                    PatternKind::Path(first, second) => {
+                                        let ename = &self.src[first.0 as usize..first.0 as usize + first.1 as usize];
+                                        let vname = &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
+                                        let mut disc = 0u32;
+                                        if let Some(&eid) = self.sema.enum_map.get(ename) {
+                                            if let Some(&d) = self.sema.enums[eid as usize].variant_map.get(vname) {
+                                                disc = d;
+                                            }
+                                        } else {
+                                            for e in &self.sema.enums {
+                                                if let Some(&d) = e.variant_map.get(vname) {
+                                                    disc = d;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                                        self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                        self.asm.cmp_reg_imm32(AReg::X11, disc as i32);
+                                        let j = self.asm.code.len();
+                                        self.asm.jcc_rel32(ArmCond::Eq, 0);
+                                        body_jumps.push(ArmJump::Cond(j, ArmCond::Eq));
+                                    }
+                                    PatternKind::Ident(span) => {
+                                        let vname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
+                                        if vname == "_" {
+                                            let j = self.asm.code.len();
+                                            self.asm.jmp_rel32(0);
+                                            body_jumps.push(ArmJump::Uncond(j));
+                                        } else {
+                                            for e in &self.sema.enums {
+                                                if let Some(&d) = e.variant_map.get(vname) {
+                                                    self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                                                    self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                                    self.asm.cmp_reg_imm32(AReg::X11, d as i32);
+                                                    let j = self.asm.code.len();
+                                                    self.asm.jcc_rel32(ArmCond::Eq, 0);
+                                                    body_jumps.push(ArmJump::Cond(j, ArmCond::Eq));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            if let Some(d) = disc {
-                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
-                                self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
-                                self.asm.cmp_reg_imm32(AReg::X11, d as i32);
-                                let jne_off = self.asm.code.len();
-                                self.asm.jcc_rel32(ArmCond::Ne, 0);
+                            let none_matched = self.asm.code.len();
+                            self.asm.jmp_rel32(0);
+                            arm_skips.push(ArmJump::Uncond(none_matched));
 
-                                for &s in self.arena.stmt_slice(arm.body) {
-                                    self.compile_stmt(s);
-                                }
-                                let end_jmp = self.asm.code.len();
-                                self.asm.jmp_rel32(0);
-                                end_patches.push(end_jmp);
-
-                                let next_arm = self.asm.code.len();
-                                self.asm.patch_b_cond(jne_off, next_arm, ArmCond::Ne);
-                            } else {
-                                for &s in self.arena.stmt_slice(arm.body) {
-                                    self.compile_stmt(s);
+                            let body_start = self.asm.code.len();
+                            for j in body_jumps {
+                                match j {
+                                    ArmJump::Cond(off, cond) => self.asm.patch_b_cond(off, body_start, cond),
+                                    ArmJump::Uncond(off) => self.asm.patch_b(off, body_start),
                                 }
                             }
                         }
                         _ => {}
+                    }
+
+                    if let Some(guard) = arm.guard {
+                        let g_reg = self.compile_expr(guard);
+                        self.asm.test_reg_reg(g_reg, g_reg);
+                        let g_skip = self.asm.code.len();
+                        self.asm.jcc_rel32(ArmCond::Eq, 0);
+                        arm_skips.push(ArmJump::Cond(g_skip, ArmCond::Eq));
+                    }
+
+                    for &s in self.arena.stmt_slice(arm.body) {
+                        self.compile_stmt(s);
+                    }
+
+                    let end_jmp = self.asm.code.len();
+                    self.asm.jmp_rel32(0);
+                    end_patches.push(end_jmp);
+
+                    let next_arm = self.asm.code.len();
+                    for skip in arm_skips {
+                        match skip {
+                            ArmJump::Cond(off, cond) => self.asm.patch_b_cond(off, next_arm, cond),
+                            ArmJump::Uncond(off) => self.asm.patch_b(off, next_arm),
+                        }
                     }
                 }
 

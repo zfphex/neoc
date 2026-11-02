@@ -1,0 +1,77 @@
+enum Shape:
+    Point
+    Circle(int)
+
+# Returns numeric code for classification:
+# 0 -> zero, 1 -> small (1|2|3), 2 -> medium (4..10), 3 -> huge (>100), 4 -> other
+fn classify_number(n: int) -> int:
+    match n:
+        0:
+            return 0
+        1 | 2 | 3:
+            return 1
+        4..10:
+            return 2
+        x if x > 100:
+            return 3
+        _:
+            return 4
+
+fn describe_shape(s: Shape) -> int:
+    match s:
+        Shape.Point:
+            return 0
+        Shape.Circle(r) if r > 10:
+            return 100 + r
+        Shape.Circle(r):
+            return r
+
+fn check_eligibility(age: int, score: int, has_pass: bool) -> int:
+    if age >= 18 && score >= 80 || has_pass:
+        return 1
+    else if age >= 16 && (score >= 90 || has_pass):
+        return 2
+    else if !has_pass:
+        return 3
+    else:
+        return 0
+
+fn main() -> int:
+    # 1. Match patterns: literals, or-patterns, ranges, guards, and wildcard
+    c0 = classify_number(0)
+    c2 = classify_number(2)
+    c7 = classify_number(7)
+    c120 = classify_number(120)
+    c50 = classify_number(50)
+
+    print(c0)
+    print(c2)
+    print(c7)
+    print(c120)
+    print(c50)
+
+    # 2. Enum pattern matching with payloads and guards
+    p = Shape.Point
+    c_big = Shape.Circle(25)
+    c_small = Shape.Circle(5)
+
+    r_p = describe_shape(p)
+    r_big = describe_shape(c_big)
+    r_small = describe_shape(c_small)
+
+    print(r_p)
+    print(r_big)
+    print(r_small)
+
+    # 3. Flat 'else if' chaining with logical operators (&&, ||, !)
+    e1 = check_eligibility(20, 85, false)
+    e2 = check_eligibility(16, 95, false)
+    e3 = check_eligibility(15, 50, false)
+    e4 = check_eligibility(15, 50, true)
+
+    print(e1)
+    print(e2)
+    print(e3)
+    print(e4)
+
+    return r_p + r_big + r_small + e1 + e2 + e3 + e4

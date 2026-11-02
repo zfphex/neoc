@@ -713,6 +713,13 @@ impl<'a> Lexer<'a> {
         let word = &self.bytes[start..self.pos];
 
         let kind = match len {
+            1 => {
+                if word[0] == b'_' {
+                    TokenKind::Underscore
+                } else {
+                    TokenKind::Ident
+                }
+            }
             2 => {
                 let w = u16::from_le_bytes([word[0], word[1]]);
                 match w {
@@ -878,6 +885,20 @@ impl<'a> Lexer<'a> {
                     (TokenKind::Dot, 1)
                 }
             }
+            b'&' => {
+                if has_next && self.bytes[self.pos + 1] == b'&' {
+                    (TokenKind::AmpAmp, 2)
+                } else {
+                    (TokenKind::Error, 1)
+                }
+            }
+            b'|' => {
+                if has_next && self.bytes[self.pos + 1] == b'|' {
+                    (TokenKind::PipePipe, 2)
+                } else {
+                    (TokenKind::Pipe, 1)
+                }
+            }
             _ => (TokenKind::Error, 1),
         };
 
@@ -958,6 +979,23 @@ mod tests {
                 assert_ne!(tok.kind(), TokenKind::Ident, "Keyword '{}' was misclassified as an Ident", tok.as_str(src));
             }
         }
+    }
+
+    #[test]
+    fn test_logical_and_pattern_operators() {
+        let src = "&& || | _";
+        let mut tokens = Tokens::new();
+        let mut lexer = Lexer::new(src);
+        lexer.lex(&mut tokens);
+
+        let kinds: Vec<TokenKind> = tokens.as_slice().iter().map(|t| t.kind()).collect();
+        assert_eq!(kinds, vec![
+            TokenKind::AmpAmp,
+            TokenKind::PipePipe,
+            TokenKind::Pipe,
+            TokenKind::Underscore,
+            TokenKind::Eof,
+        ]);
     }
 
     #[test]

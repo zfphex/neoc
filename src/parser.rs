@@ -1126,8 +1126,14 @@ impl<'a> Parser<'a> {
                 let mut else_branch = List::EMPTY;
                 self.skip_newlines();
                 if self.match_kind(TokenKind::Else) {
-                    self.expect(TokenKind::Colon);
-                    else_branch = self.parse_block(arena);
+                    if self.peek() == TokenKind::If {
+                        if let Some(chained_if) = self.parse_if(arena) {
+                            else_branch = arena.alloc_stmt_slice(&[chained_if]);
+                        }
+                    } else {
+                        self.expect(TokenKind::Colon);
+                        else_branch = self.parse_block(arena);
+                    }
                 }
                 let if_expr = arena.alloc_expr(ExprKind::IfLet(pat, expr, then_branch, else_branch));
                 return Some(arena.alloc_stmt(StmtKind::Expr(if_expr)));
@@ -1141,8 +1147,14 @@ impl<'a> Parser<'a> {
         let mut else_branch = List::EMPTY;
         self.skip_newlines();
         if self.match_kind(TokenKind::Else) {
-            self.expect(TokenKind::Colon);
-            else_branch = self.parse_block(arena);
+            if self.peek() == TokenKind::If {
+                if let Some(chained_if) = self.parse_if(arena) {
+                    else_branch = arena.alloc_stmt_slice(&[chained_if]);
+                }
+            } else {
+                self.expect(TokenKind::Colon);
+                else_branch = self.parse_block(arena);
+            }
         }
 
         let if_expr = arena.alloc_expr(ExprKind::If(cond, then_branch, else_branch));
@@ -1255,9 +1267,14 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 if let Some(pat) = self.parse_pattern(arena) {
+                    let guard = if self.match_kind(TokenKind::If) {
+                        self.parse_expr(arena, 0)
+                    } else {
+                        None
+                    };
                     self.expect(TokenKind::Colon);
                     let body = self.parse_block(arena);
-                    self.scratch_match_arms.push(MatchArm { pat, body });
+                    self.scratch_match_arms.push(MatchArm { pat, guard, body });
                 } else {
                     self.advance();
                 }
@@ -1329,62 +1346,141 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_pattern(&mut self, arena: &mut AstArena) -> Option<PatternId> {
-        let first_span = self.span();
-        if self.expect(TokenKind::Ident) {
-            if self.match_kind(TokenKind::Dot) {
-                let second_span = self.span();
-                if self.expect(TokenKind::Ident) {
-                    if self.match_kind(TokenKind::LParen) {
-                        let start_pats = self.scratch_patterns.len();
-                        while !self.is_at_end() && self.peek() != TokenKind::RParen {
-                            let prev_pos = self.pos;
-                            if let Some(p) = self.parse_pattern(arena) {
-                                self.scratch_patterns.push(p);
-                            }
-                            if !self.match_kind(TokenKind::Comma) {
-                                break;
-                            }
-                            if self.pos == prev_pos {
-                                self.advance();
-                            }
-                        }
-                        self.expect(TokenKind::RParen);
-                        let sub_pats = arena.alloc_pattern_slice(&self.scratch_patterns[start_pats..]);
-                        self.scratch_patterns.truncate(start_pats);
-                        return Some(arena.alloc_pattern(PatternKind::TupleOrCall(
-                            second_span,
-                            sub_pats,
-                        )));
-                    }
-                    return Some(arena.alloc_pattern(PatternKind::Path(first_span, second_span)));
-                }
-            } else if self.match_kind(TokenKind::LParen) {
-                let start_pats = self.scratch_patterns.len();
-                while !self.is_at_end() && self.peek() != TokenKind::RParen {
-                    let prev_pos = self.pos;
-                    if let Some(p) = self.parse_pattern(arena) {
-                        self.scratch_patterns.push(p);
-                    }
-                    if !self.match_kind(TokenKind::Comma) {
-                        break;
-                    }
-                    if self.pos == prev_pos {
-                        self.advance();
-                    }
-                }
-                self.expect(TokenKind::RParen);
-                let sub_pats = arena.alloc_pattern_slice(&self.scratch_patterns[start_pats..]);
-                self.scratch_patterns.truncate(start_pats);
-                return Some(arena.alloc_pattern(PatternKind::TupleOrCall(
-                    first_span,
-                    sub_pats,
-                )));
-            }
-            Some(arena.alloc_pattern(PatternKind::Ident(first_span)))
+    fn parse_pattern_int_val(&mut self) -> Option<i128> {
+        let is_neg = self.match_kind(TokenKind::Minus);
+        if self.peek() == TokenKind::IntLit {
+            let t = self.tokens[self.pos];
+            let start = t.start() as usize;
+            let len = t.len() as usize;
+            self.advance();
+            let bytes = &self.src.as_bytes()[start..start + len];
+            let val = parse_int_bytes(bytes);
+            Some(if is_neg { -val } else { val })
         } else {
             None
         }
+    }
+
+    fn parse_atomic_pattern(&mut self, arena: &mut AstArena) -> Option<PatternId> {
+        match self.peek() {
+            TokenKind::Underscore => {
+                self.advance();
+                Some(arena.alloc_pattern(PatternKind::Wildcard))
+            }
+            TokenKind::True => {
+                self.advance();
+                Some(arena.alloc_pattern(PatternKind::LitBool(true)))
+            }
+            TokenKind::False => {
+                self.advance();
+                Some(arena.alloc_pattern(PatternKind::LitBool(false)))
+            }
+            TokenKind::StringLit => {
+                let span = self.span();
+                self.advance();
+                Some(arena.alloc_pattern(PatternKind::LitString(span.0, span.1)))
+            }
+            TokenKind::IntLit => {
+                let start_val = self.parse_pattern_int_val()?;
+                if self.match_kind(TokenKind::DotDot) {
+                    let end_val = self.parse_pattern_int_val()?;
+                    Some(arena.alloc_pattern(PatternKind::Range(start_val, end_val)))
+                } else {
+                    Some(arena.alloc_pattern(PatternKind::LitInt(start_val)))
+                }
+            }
+            TokenKind::Minus => {
+                if self.pos + 1 < self.tokens.len() && self.tokens[self.pos + 1].kind() == TokenKind::IntLit {
+                    let start_val = self.parse_pattern_int_val()?;
+                    if self.match_kind(TokenKind::DotDot) {
+                        let end_val = self.parse_pattern_int_val()?;
+                        Some(arena.alloc_pattern(PatternKind::Range(start_val, end_val)))
+                    } else {
+                        Some(arena.alloc_pattern(PatternKind::LitInt(start_val)))
+                    }
+                } else {
+                    None
+                }
+            }
+            TokenKind::Ident => {
+                let first_span = self.span();
+                if &self.src[first_span.0 as usize..first_span.0 as usize + first_span.1 as usize] == "_" {
+                    self.advance();
+                    return Some(arena.alloc_pattern(PatternKind::Wildcard));
+                }
+                self.advance();
+                if self.match_kind(TokenKind::Dot) {
+                    let second_span = self.span();
+                    if self.expect(TokenKind::Ident) {
+                        if self.match_kind(TokenKind::LParen) {
+                            let start_pats = self.scratch_patterns.len();
+                            while !self.is_at_end() && self.peek() != TokenKind::RParen {
+                                let prev_pos = self.pos;
+                                if let Some(p) = self.parse_pattern(arena) {
+                                    self.scratch_patterns.push(p);
+                                }
+                                if !self.match_kind(TokenKind::Comma) {
+                                    break;
+                                }
+                                if self.pos == prev_pos {
+                                    self.advance();
+                                }
+                            }
+                            self.expect(TokenKind::RParen);
+                            let sub_pats = arena.alloc_pattern_slice(&self.scratch_patterns[start_pats..]);
+                            self.scratch_patterns.truncate(start_pats);
+                            return Some(arena.alloc_pattern(PatternKind::TupleOrCall(
+                                second_span,
+                                sub_pats,
+                            )));
+                        }
+                        return Some(arena.alloc_pattern(PatternKind::Path(first_span, second_span)));
+                    }
+                } else if self.match_kind(TokenKind::LParen) {
+                    let start_pats = self.scratch_patterns.len();
+                    while !self.is_at_end() && self.peek() != TokenKind::RParen {
+                        let prev_pos = self.pos;
+                        if let Some(p) = self.parse_pattern(arena) {
+                            self.scratch_patterns.push(p);
+                        }
+                        if !self.match_kind(TokenKind::Comma) {
+                            break;
+                        }
+                        if self.pos == prev_pos {
+                            self.advance();
+                        }
+                    }
+                    self.expect(TokenKind::RParen);
+                    let sub_pats = arena.alloc_pattern_slice(&self.scratch_patterns[start_pats..]);
+                    self.scratch_patterns.truncate(start_pats);
+                    return Some(arena.alloc_pattern(PatternKind::TupleOrCall(
+                        first_span,
+                        sub_pats,
+                    )));
+                }
+                Some(arena.alloc_pattern(PatternKind::Ident(first_span)))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_pattern(&mut self, arena: &mut AstArena) -> Option<PatternId> {
+        let mut first = self.parse_atomic_pattern(arena)?;
+        if self.peek() == TokenKind::Pipe {
+            let start_pats = self.scratch_patterns.len();
+            self.scratch_patterns.push(first);
+            while self.match_kind(TokenKind::Pipe) {
+                if let Some(next_pat) = self.parse_atomic_pattern(arena) {
+                    self.scratch_patterns.push(next_pat);
+                } else {
+                    break;
+                }
+            }
+            let or_slice = arena.alloc_pattern_slice(&self.scratch_patterns[start_pats..]);
+            self.scratch_patterns.truncate(start_pats);
+            first = arena.alloc_pattern(PatternKind::Or(or_slice));
+        }
+        Some(first)
     }
 
     pub fn parse_expr(&mut self, arena: &mut AstArena, min_prec: u8) -> Option<ExprId> {
@@ -1408,7 +1504,9 @@ impl<'a> Parser<'a> {
                 | TokenKind::Gt
                 | TokenKind::LtEq
                 | TokenKind::GtEq
-                | TokenKind::DotDot => {
+                | TokenKind::DotDot
+                | TokenKind::AmpAmp
+                | TokenKind::PipePipe => {
                     let op_kind = self.peek();
                     self.advance();
                     let right = self.parse_expr(arena, prec + 1)?;
@@ -1425,6 +1523,8 @@ impl<'a> Parser<'a> {
                         TokenKind::LtEq => BinaryOp::LtEq,
                         TokenKind::GtEq => BinaryOp::GtEq,
                         TokenKind::DotDot => BinaryOp::Range,
+                        TokenKind::AmpAmp => BinaryOp::LogicalAnd,
+                        TokenKind::PipePipe => BinaryOp::LogicalOr,
                         _ => unreachable!(),
                     };
                     left = arena.alloc_expr(ExprKind::Binary(op, left, right));
@@ -1633,27 +1733,27 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Minus => {
                 self.advance();
-                let sub = self.parse_expr(arena, 7)?;
+                let sub = self.parse_expr(arena, 9)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Neg, sub)))
             }
             TokenKind::Ref | TokenKind::Borrow => {
                 self.advance();
-                let sub = self.parse_expr(arena, 7)?;
+                let sub = self.parse_expr(arena, 9)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Ref, sub)))
             }
             TokenKind::Mut => {
                 self.advance();
-                let sub = self.parse_expr(arena, 7)?;
+                let sub = self.parse_expr(arena, 9)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Mut, sub)))
             }
             TokenKind::Spawn => {
                 self.advance();
-                let sub = self.parse_expr(arena, 6)?;
+                let sub = self.parse_expr(arena, 8)?;
                 Some(arena.alloc_expr(ExprKind::Spawn(sub)))
             }
             TokenKind::Bang => {
                 self.advance();
-                let sub = self.parse_expr(arena, 7)?;
+                let sub = self.parse_expr(arena, 9)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Not, sub)))
             }
             TokenKind::LParen => {
@@ -1668,12 +1768,14 @@ impl<'a> Parser<'a> {
 
     fn peek_precedence(&self) -> u8 {
         match self.peek() {
-            TokenKind::DotDot => 1,
-            TokenKind::EqEq | TokenKind::NotEq | TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq | TokenKind::GtEq => 2,
-            TokenKind::Plus | TokenKind::Minus => 3,
-            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 4,
-            TokenKind::Question => 5,
-            TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket => 6,
+            TokenKind::PipePipe => 1,
+            TokenKind::AmpAmp => 2,
+            TokenKind::DotDot => 3,
+            TokenKind::EqEq | TokenKind::NotEq | TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq | TokenKind::GtEq => 4,
+            TokenKind::Plus | TokenKind::Minus => 5,
+            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 6,
+            TokenKind::Question => 7,
+            TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket => 8,
             _ => 0,
         }
     }
