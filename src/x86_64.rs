@@ -552,6 +552,237 @@ impl Assembler {
         self.emit_u8((mask & 0x0F) << 4);
     }
 
+    pub fn xor_reg_reg(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if s >= 8 { 4 } else { 0 }) | (if d >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x31);
+        self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
+    }
+
+    // --- Scalar Floating-Point Instructions ---
+
+    pub fn movd_xmm_reg(&mut self, xmm: u8, reg: Reg) {
+        self.emit_u8(0x66);
+        let r = reg as u8;
+        let rex = (if xmm >= 8 { 4 } else { 0 }) | (if r >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x6E);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | (r & 7));
+    }
+
+    pub fn movd_reg_xmm(&mut self, reg: Reg, xmm: u8) {
+        self.emit_u8(0x66);
+        let r = reg as u8;
+        let rex = (if xmm >= 8 { 4 } else { 0 }) | (if r >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x7E);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | (r & 7));
+    }
+
+    pub fn movq_xmm_reg(&mut self, xmm: u8, reg: Reg) {
+        self.emit_u8(0x66);
+        let r = reg as u8;
+        let rex = 0x48 | (if xmm >= 8 { 4 } else { 0 }) | (if r >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x6E);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | (r & 7));
+    }
+
+    pub fn movq_reg_xmm(&mut self, reg: Reg, xmm: u8) {
+        self.emit_u8(0x66);
+        let r = reg as u8;
+        let rex = 0x48 | (if xmm >= 8 { 4 } else { 0 }) | (if r >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x7E);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | (r & 7));
+    }
+
+    pub fn addss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x58);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn subss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5C);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn mulss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x59);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn divss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5E);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn ucomiss(&mut self, dst: u8, src: u8) {
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2E);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn addsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x58);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn subsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5C);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn mulsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x59);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn divsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5E);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn ucomisd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0x66);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2E);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn cvtss2sd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5A);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn cvtsd2ss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5A);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn xorps(&mut self, dst: u8, src: u8) {
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x57);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn xorpd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0x66);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x57);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn setcc_al_float_lt(&mut self) {
+        self.emit_u8(0x0F);
+        self.emit_u8(0x92); // setb (CF=1)
+        self.emit_u8(0xC0);
+    }
+
+    pub fn setcc_al_float_le(&mut self) {
+        self.emit_u8(0x0F);
+        self.emit_u8(0x96); // setbe (CF=1 or ZF=1)
+        self.emit_u8(0xC0);
+    }
+
+    pub fn setcc_al_float_gt(&mut self) {
+        self.emit_u8(0x0F);
+        self.emit_u8(0x97); // seta (CF=0 and ZF=0)
+        self.emit_u8(0xC0);
+    }
+
+    pub fn setcc_al_float_ge(&mut self) {
+        self.emit_u8(0x0F);
+        self.emit_u8(0x93); // setae (CF=0)
+        self.emit_u8(0xC0);
+    }
+
     fn emit_modrm_disp(&mut self, reg: u8, base: u8, offset: i32) {
         if offset >= -128 && offset <= 127 {
             self.emit_u8(0x40 | (reg << 3) | base);
@@ -645,5 +876,44 @@ impl RegAlloc {
 
     pub fn total_stack_bytes(&self) -> u32 {
         self.next_stack_offset as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_x86_64_scalar_float_encodings() {
+        let mut asm = Assembler::new();
+        asm.movd_xmm_reg(0, Reg::Rax);
+        asm.movd_reg_xmm(Reg::Rax, 0);
+        asm.movq_xmm_reg(0, Reg::Rax);
+        asm.movq_reg_xmm(Reg::Rax, 0);
+        asm.addss(0, 1);
+        asm.subss(0, 1);
+        asm.mulss(0, 1);
+        asm.divss(0, 1);
+        asm.ucomiss(0, 1);
+        asm.addsd(0, 1);
+        asm.subsd(0, 1);
+        asm.mulsd(0, 1);
+        asm.divsd(0, 1);
+        asm.ucomisd(0, 1);
+
+        assert_eq!(&asm.code[0..4], &[0x66, 0x0F, 0x6E, 0xC0]); // movd %eax, %xmm0
+        assert_eq!(&asm.code[4..8], &[0x66, 0x0F, 0x7E, 0xC0]); // movd %xmm0, %eax
+        assert_eq!(&asm.code[8..13], &[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq %rax, %xmm0
+        assert_eq!(&asm.code[13..18], &[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq %xmm0, %rax
+        assert_eq!(&asm.code[18..22], &[0xF3, 0x0F, 0x58, 0xC1]); // addss %xmm1, %xmm0
+        assert_eq!(&asm.code[22..26], &[0xF3, 0x0F, 0x5C, 0xC1]); // subss %xmm1, %xmm0
+        assert_eq!(&asm.code[26..30], &[0xF3, 0x0F, 0x59, 0xC1]); // mulss %xmm1, %xmm0
+        assert_eq!(&asm.code[30..34], &[0xF3, 0x0F, 0x5E, 0xC1]); // divss %xmm1, %xmm0
+        assert_eq!(&asm.code[34..37], &[0x0F, 0x2E, 0xC1]); // ucomiss %xmm1, %xmm0
+        assert_eq!(&asm.code[37..41], &[0xF2, 0x0F, 0x58, 0xC1]); // addsd %xmm1, %xmm0
+        assert_eq!(&asm.code[41..45], &[0xF2, 0x0F, 0x5C, 0xC1]); // subsd %xmm1, %xmm0
+        assert_eq!(&asm.code[45..49], &[0xF2, 0x0F, 0x59, 0xC1]); // mulsd %xmm1, %xmm0
+        assert_eq!(&asm.code[49..53], &[0xF2, 0x0F, 0x5E, 0xC1]); // divsd %xmm1, %xmm0
+        assert_eq!(&asm.code[53..57], &[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd %xmm1, %xmm0
     }
 }

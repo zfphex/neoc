@@ -42,6 +42,10 @@ pub enum ArmCond {
     Ne = 1,
     Hs = 2,
     Lo = 3,
+    Mi = 4,
+    Pl = 5,
+    Hi = 8,
+    Ls = 9,
     Ge = 10,
     Lt = 11,
     Gt = 12,
@@ -288,16 +292,7 @@ impl Arm64Assembler {
     pub fn cset_reg(&mut self, dst: AReg, cond: ArmCond) {
         let rd = Self::reg_num(dst);
         // cset Xd, cond -> csinc Xd, XZR, XZR, invert(cond)
-        let inv = match cond {
-            ArmCond::Eq => ArmCond::Ne as u32,
-            ArmCond::Ne => ArmCond::Eq as u32,
-            ArmCond::Lt => ArmCond::Ge as u32,
-            ArmCond::Le => ArmCond::Gt as u32,
-            ArmCond::Gt => ArmCond::Le as u32,
-            ArmCond::Ge => ArmCond::Lt as u32,
-            ArmCond::Hs => ArmCond::Lo as u32,
-            ArmCond::Lo => ArmCond::Hs as u32,
-        };
+        let inv = (cond as u32) ^ 1;
         self.emit_u32(0x9A9F07E0 | (inv << 12) | rd);
     }
 
@@ -562,6 +557,142 @@ impl Arm64Assembler {
         }
     }
 
+    // --- Scalar Floating-Point Instructions ---
+
+    pub fn fmov_s_w(&mut self, dst_fp: u8, src_gp: AReg) {
+        // fmov Sd, Wn
+        let vd = (dst_fp & 31) as u32;
+        let wn = Self::reg_num(src_gp);
+        self.emit_u32(0x1E270000 | (wn << 5) | vd);
+    }
+
+    pub fn fmov_w_s(&mut self, dst_gp: AReg, src_fp: u8) {
+        // fmov Wd, Sn
+        let wn = Self::reg_num(dst_gp);
+        let vd = (src_fp & 31) as u32;
+        self.emit_u32(0x1E260000 | (vd << 5) | wn);
+    }
+
+    pub fn fmov_d_x(&mut self, dst_fp: u8, src_gp: AReg) {
+        // fmov Dd, Xn
+        let vd = (dst_fp & 31) as u32;
+        let xn = Self::reg_num(src_gp);
+        self.emit_u32(0x9E670000 | (xn << 5) | vd);
+    }
+
+    pub fn fmov_x_d(&mut self, dst_gp: AReg, src_fp: u8) {
+        // fmov Xd, Dn
+        let xn = Self::reg_num(dst_gp);
+        let vd = (src_fp & 31) as u32;
+        self.emit_u32(0x9E660000 | (vd << 5) | xn);
+    }
+
+    pub fn fadd_s(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fadd Sd, Sn, Sm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E202800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fsub_s(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fsub Sd, Sn, Sm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E203800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fmul_s(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fmul Sd, Sn, Sm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E200800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fdiv_s(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fdiv Sd, Sn, Sm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E201800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fneg_s(&mut self, dst: u8, src: u8) {
+        // fneg Sd, Sn
+        let vd = (dst & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x1E214000 | (vn << 5) | vd);
+    }
+
+    pub fn fcmp_s(&mut self, src1: u8, src2: u8) {
+        // fcmp Sn, Sm
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E202000 | (vm << 16) | (vn << 5));
+    }
+
+    pub fn fadd_d(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fadd Dd, Dn, Dm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E602800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fsub_d(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fsub Dd, Dn, Dm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E603800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fmul_d(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fmul Dd, Dn, Dm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E600800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fdiv_d(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fdiv Dd, Dn, Dm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E601800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fneg_d(&mut self, dst: u8, src: u8) {
+        // fneg Dd, Dn
+        let vd = (dst & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x1E614000 | (vn << 5) | vd);
+    }
+
+    pub fn fcmp_d(&mut self, src1: u8, src2: u8) {
+        // fcmp Dn, Dm
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E602000 | (vm << 16) | (vn << 5));
+    }
+
+    pub fn fcvt_d_s(&mut self, dst_d: u8, src_s: u8) {
+        // fcvt Dd, Sn
+        let vd = (dst_d & 31) as u32;
+        let vn = (src_s & 31) as u32;
+        self.emit_u32(0x1E22C000 | (vn << 5) | vd);
+    }
+
+    pub fn fcvt_s_d(&mut self, dst_s: u8, src_d: u8) {
+        // fcvt Sd, Dn
+        let vd = (dst_s & 31) as u32;
+        let vn = (src_d & 31) as u32;
+        self.emit_u32(0x1E624000 | (vn << 5) | vd);
+    }
+
     // --- NEON Vector Instructions (128-bit) ---
 
     pub fn neon_fadd(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -770,6 +901,53 @@ mod tests {
             let jit = crate::jit::JitEngine::new(&asm.code).expect("JIT engine allocation");
             let result = jit.exec_fn();
             assert_eq!(result, 42);
+        }
+    }
+
+    #[test]
+    fn test_arm64_scalar_float_instructions_and_jit() {
+        let mut asm = Arm64Assembler::new();
+        // Compute (1.5f32 + 2.5f32) * 2.0f32 = 8.0f32
+        asm.prologue(0);
+        asm.mov_reg_imm64(AReg::X0, (1.5f32).to_bits() as u64);
+        asm.mov_reg_imm64(AReg::X1, (2.5f32).to_bits() as u64);
+        asm.fmov_s_w(0, AReg::X0);
+        asm.fmov_s_w(1, AReg::X1);
+        asm.fadd_s(0, 0, 1); // s0 = 4.0
+        asm.mov_reg_imm64(AReg::X2, (2.0f32).to_bits() as u64);
+        asm.fmov_s_w(2, AReg::X2);
+        asm.fmul_s(0, 0, 2); // s0 = 8.0
+        asm.fmov_w_s(AReg::X0, 0);
+        asm.epilogue(0);
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let jit = crate::jit::JitEngine::new(&asm.code).expect("JIT engine allocation");
+            let result = jit.exec_fn();
+            let f = f32::from_bits(result as u32);
+            assert_eq!(f, 8.0);
+        }
+
+        // Test f64 operations: (10.5f64 - 2.5f64) / 4.0f64 = 2.0f64
+        let mut asm64 = Arm64Assembler::new();
+        asm64.prologue(0);
+        asm64.mov_reg_imm64(AReg::X0, (10.5f64).to_bits());
+        asm64.mov_reg_imm64(AReg::X1, (2.5f64).to_bits());
+        asm64.fmov_d_x(0, AReg::X0);
+        asm64.fmov_d_x(1, AReg::X1);
+        asm64.fsub_d(0, 0, 1); // d0 = 8.0
+        asm64.mov_reg_imm64(AReg::X2, (4.0f64).to_bits());
+        asm64.fmov_d_x(2, AReg::X2);
+        asm64.fdiv_d(0, 0, 2); // d0 = 2.0
+        asm64.fmov_x_d(AReg::X0, 0);
+        asm64.epilogue(0);
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let jit = crate::jit::JitEngine::new(&asm64.code).expect("JIT engine allocation");
+            let result = jit.exec_fn();
+            let f = f64::from_bits(result as u64);
+            assert_eq!(f, 2.0);
         }
     }
 }

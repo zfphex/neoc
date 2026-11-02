@@ -1228,6 +1228,7 @@ fn is_runtime_builtin(name: &str) -> bool {
             "print"
                 | "print_i64"
                 | "print_f64"
+                | "print_f32"
                 | "print_str"
                 | "println"
                 | "assert_eq"
@@ -1501,6 +1502,11 @@ impl FunctionValidator {
         if is_actual_int && is_expected_int {
             return true;
         }
+        let is_actual_float = matches!(actual, SemType::F32 | SemType::F64);
+        let is_expected_float = matches!(expected, SemType::F32 | SemType::F64);
+        if is_actual_float && is_expected_float {
+            return true;
+        }
         if matches!(actual, SemType::Struct(_)) && expected == SemType::I64 {
             return true;
         }
@@ -1622,6 +1628,10 @@ impl FunctionValidator {
                             } else {
                                 SemType::I32
                             }
+                        } else if l_ty == SemType::F64 || r_ty == SemType::F64 {
+                            SemType::F64
+                        } else if l_ty == SemType::F32 || r_ty == SemType::F32 {
+                            SemType::F32
                         } else {
                             l_ty
                         }
@@ -2438,7 +2448,7 @@ impl FunctionValidator {
                 let mut actual_ty = declared_ty;
                 if let Some(ie) = init {
                     let init_ty = self.infer_expr_type(sema, arena, src, ie);
-                    if declared_ty != SemType::Void && init_ty != declared_ty && init_ty != SemType::Error && declared_ty != SemType::Error && init_ty != SemType::Void {
+                    if declared_ty != SemType::Void && !self.types_compatible(sema, init_ty, declared_ty) && init_ty != SemType::Error && declared_ty != SemType::Error && init_ty != SemType::Void {
                         self.errors.push(format!("Type mismatch in variable declaration: declared {:?}, initializer has {:?}", declared_ty, init_ty));
                     }
                     if declared_ty == SemType::Void {
@@ -2461,7 +2471,7 @@ impl FunctionValidator {
                     if let Some(idx) = self.find_var(src, name) {
                         let target_ty = self.vars[idx].ty;
                         if target_ty != SemType::Void && val_ty != target_ty && val_ty != SemType::Error && target_ty != SemType::Error && val_ty != SemType::Void {
-                            if !(op.is_some() && target_ty == SemType::I32 && val_ty == SemType::Bool) {
+                            if !(op.is_some() && target_ty == SemType::I32 && val_ty == SemType::Bool) && !self.types_compatible(sema, val_ty, target_ty) {
                                 self.errors.push(format!("Cannot assign {:?} to variable '{}' of type {:?}", val_ty, name, target_ty));
                             }
                         }

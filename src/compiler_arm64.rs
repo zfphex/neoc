@@ -124,6 +124,7 @@ pub struct Arm64Compiler<'a> {
     #[allow(dead_code)]
     scratch_tokens: Tokens,
     lazy_parser: Parser<'a>,
+    pub current_func_id: Option<u32>,
 }
 
 enum ArmSetCallRoot {
@@ -159,6 +160,7 @@ impl<'a> Arm64Compiler<'a> {
             scope_tasks: Vec::new(),
             scratch_tokens: Tokens::with_capacity(256),
             lazy_parser: Parser::new(&[], src),
+            current_func_id: None,
         }
     }
 
@@ -375,6 +377,32 @@ impl<'a> Arm64Compiler<'a> {
             ExprKind::FloatLit(_) => Some(SemType::F32),
             ExprKind::StringLit(_, _) => Some(SemType::Str),
             ExprKind::BoolLit(_) => Some(SemType::Bool),
+            ExprKind::Binary(op, lhs, rhs) => {
+                match op {
+                    BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
+                        Some(SemType::Bool)
+                    }
+                    _ => {
+                        let l_ty = self.infer_expr_sem_type(lhs);
+                        let r_ty = self.infer_expr_sem_type(rhs);
+                        if l_ty == Some(SemType::F64) || r_ty == Some(SemType::F64) {
+                            Some(SemType::F64)
+                        } else if l_ty == Some(SemType::F32) || r_ty == Some(SemType::F32) {
+                            Some(SemType::F32)
+                        } else if l_ty == Some(SemType::I64) || r_ty == Some(SemType::I64) {
+                            Some(SemType::I64)
+                        } else {
+                            l_ty.or(r_ty).or(Some(SemType::I32))
+                        }
+                    }
+                }
+            }
+            ExprKind::Unary(op, sub) => {
+                match op {
+                    UnaryOp::Not => Some(SemType::Bool),
+                    _ => self.infer_expr_sem_type(sub),
+                }
+            }
             _ => None,
         }
     }
@@ -993,6 +1021,7 @@ impl<'a> Arm64Compiler<'a> {
     }
 
     fn compile_function(&mut self, func_id: u32, params: List<Param>, body: List<StmtId>) {
+        self.current_func_id = Some(func_id);
         let offset = self.asm.code.len();
         if self.parallel != Some(true) {
             if (func_id as usize) >= self.func_offsets.len() {
@@ -1023,9 +1052,7 @@ impl<'a> Arm64Compiler<'a> {
             self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
             if let Some(fdef) = self.sema.functions.get(func_id as usize) {
                 if let Some(param_def) = fdef.params.get(i) {
-                    if matches!(param_def.1, SemType::Struct(_) | SemType::Slice(_) | SemType::Table(_)) {
-                        self.var_types.insert(pname, param_def.1);
-                    }
+                    self.var_types.insert(pname, param_def.1);
                 }
             }
 
@@ -1303,40 +1330,20 @@ impl<'a> Arm64Compiler<'a> {
                 let loc = self.reg_alloc.alloc_var();
                 self.var_map.insert(vname, loc);
                 self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
+                let mut expected_ty = None;
                 if let Some(type_id) = ty {
-                    match self.arena.types[type_id.0 as usize] {
-                        TypeKind::Named(span) => {
-                            let tname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
-                            match tname {
-                                "i32" | "int" | "i64" | "u32" | "u64" | "u8" | "i8" | "i16" | "u16" | "bool" | "f32" | "f64" | "void" | "str" => {}
-                                _ => {
-                                    let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
-                                    if matches!(resolved, SemType::Struct(_) | SemType::Slice(_) | SemType::Table(_)) {
-                                        self.var_types.insert(vname, resolved);
-                                    }
-                                }
-                            }
-                        }
-                        TypeKind::Slice(_) | TypeKind::Generic(_, _) => {
-                            let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
-                            self.var_types.insert(vname, resolved);
-                        }
-                    }
+                    let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
+                    self.var_types.insert(vname, resolved);
+                    expected_ty = Some(resolved);
                 } else if let Some(init_expr) = init {
-                    match self.arena.exprs[init_expr.0 as usize] {
-                        ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::StringLit(_, _) => {}
-                        _ => {
-                            if let Some(inferred) = self.infer_expr_sem_type(init_expr) {
-                                if matches!(inferred, SemType::Struct(_) | SemType::Slice(_) | SemType::Table(_)) {
-                                    self.var_types.insert(vname, inferred);
-                                }
-                            }
-                        }
+                    if let Some(inferred) = self.infer_expr_sem_type(init_expr) {
+                        self.var_types.insert(vname, inferred);
+                        expected_ty = Some(inferred);
                     }
                 }
 
                 if let Some(init_expr) = init {
-                    let res_reg = self.compile_expr(init_expr);
+                    let res_reg = self.compile_expr_with_type(init_expr, expected_ty);
                     match loc {
                         ArmVarLoc::Register(r) => {
                             if r != res_reg {
@@ -1350,19 +1357,13 @@ impl<'a> Arm64Compiler<'a> {
                 }
             }
             StmtKind::Assign { target, op, value } => {
-                let val_reg = self.compile_expr(value);
+                let target_ty = self.infer_expr_sem_type(target);
+                let val_reg = self.compile_expr_with_type(value, target_ty);
                 if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
                     let vname = &self.src[s as usize..s as usize + l as usize];
                     if !self.var_types.contains_key(vname) {
-                        match self.arena.exprs[value.0 as usize] {
-                            ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::StringLit(_, _) => {}
-                            _ => {
-                                if let Some(val_ty) = self.infer_expr_sem_type(value) {
-                                    if matches!(val_ty, SemType::Struct(_) | SemType::Slice(_) | SemType::Table(_)) {
-                                        self.var_types.insert(vname, val_ty);
-                                    }
-                                }
-                            }
+                        if let Some(val_ty) = target_ty.or_else(|| self.infer_expr_sem_type(value)) {
+                            self.var_types.insert(vname, val_ty);
                         }
                     }
                     let loc = if let Some(&loc) = self.var_map.get(vname) {
@@ -1372,40 +1373,86 @@ impl<'a> Arm64Compiler<'a> {
                         self.var_map.insert(vname, loc);
                         loc
                     };
+                    let vty = self.var_types.get(vname).copied().or(target_ty);
+                    let is_f64 = vty == Some(SemType::F64);
+                    let is_f32 = vty == Some(SemType::F32);
                     match (loc, op) {
                         (ArmVarLoc::Register(r), None) => {
                             if r != val_reg {
                                 self.asm.mov_reg_reg(r, val_reg);
                             }
                         }
-                        (ArmVarLoc::Register(r), Some(BinaryOp::Add)) => {
-                            self.asm.add_reg_reg(r, val_reg);
-                        }
-                        (ArmVarLoc::Register(r), Some(BinaryOp::Sub)) => {
-                            self.asm.sub_reg_reg(r, val_reg);
-                        }
-                        (ArmVarLoc::Register(r), Some(BinaryOp::Mul)) => {
-                            self.asm.imul_reg_reg(r, val_reg);
+                        (ArmVarLoc::Register(r), Some(bop)) => {
+                            if is_f64 {
+                                self.asm.fmov_d_x(0, r);
+                                self.asm.fmov_d_x(1, val_reg);
+                                match bop {
+                                    BinaryOp::Add => self.asm.fadd_d(0, 0, 1),
+                                    BinaryOp::Sub => self.asm.fsub_d(0, 0, 1),
+                                    BinaryOp::Mul => self.asm.fmul_d(0, 0, 1),
+                                    BinaryOp::Div => self.asm.fdiv_d(0, 0, 1),
+                                    _ => {}
+                                }
+                                self.asm.fmov_x_d(r, 0);
+                            } else if is_f32 {
+                                self.asm.fmov_s_w(0, r);
+                                self.asm.fmov_s_w(1, val_reg);
+                                match bop {
+                                    BinaryOp::Add => self.asm.fadd_s(0, 0, 1),
+                                    BinaryOp::Sub => self.asm.fsub_s(0, 0, 1),
+                                    BinaryOp::Mul => self.asm.fmul_s(0, 0, 1),
+                                    BinaryOp::Div => self.asm.fdiv_s(0, 0, 1),
+                                    _ => {}
+                                }
+                                self.asm.fmov_w_s(r, 0);
+                            } else {
+                                match bop {
+                                    BinaryOp::Add => self.asm.add_reg_reg(r, val_reg),
+                                    BinaryOp::Sub => self.asm.sub_reg_reg(r, val_reg),
+                                    BinaryOp::Mul => self.asm.imul_reg_reg(r, val_reg),
+                                    BinaryOp::Div => self.asm.sdiv_reg_reg(r, r, val_reg),
+                                    _ => {}
+                                }
+                            }
                         }
                         (ArmVarLoc::Stack(off), None) => {
                             self.asm.mov_mem_reg(AReg::X29, -off, val_reg);
                         }
-                        (ArmVarLoc::Stack(off), Some(BinaryOp::Add)) => {
+                        (ArmVarLoc::Stack(off), Some(bop)) => {
                             self.asm.mov_reg_mem(AReg::X10, AReg::X29, -off);
-                            self.asm.add_reg_reg(AReg::X10, val_reg);
+                            if is_f64 {
+                                self.asm.fmov_d_x(0, AReg::X10);
+                                self.asm.fmov_d_x(1, val_reg);
+                                match bop {
+                                    BinaryOp::Add => self.asm.fadd_d(0, 0, 1),
+                                    BinaryOp::Sub => self.asm.fsub_d(0, 0, 1),
+                                    BinaryOp::Mul => self.asm.fmul_d(0, 0, 1),
+                                    BinaryOp::Div => self.asm.fdiv_d(0, 0, 1),
+                                    _ => {}
+                                }
+                                self.asm.fmov_x_d(AReg::X10, 0);
+                            } else if is_f32 {
+                                self.asm.fmov_s_w(0, AReg::X10);
+                                self.asm.fmov_s_w(1, val_reg);
+                                match bop {
+                                    BinaryOp::Add => self.asm.fadd_s(0, 0, 1),
+                                    BinaryOp::Sub => self.asm.fsub_s(0, 0, 1),
+                                    BinaryOp::Mul => self.asm.fmul_s(0, 0, 1),
+                                    BinaryOp::Div => self.asm.fdiv_s(0, 0, 1),
+                                    _ => {}
+                                }
+                                self.asm.fmov_w_s(AReg::X10, 0);
+                            } else {
+                                match bop {
+                                    BinaryOp::Add => self.asm.add_reg_reg(AReg::X10, val_reg),
+                                    BinaryOp::Sub => self.asm.sub_reg_reg(AReg::X10, val_reg),
+                                    BinaryOp::Mul => self.asm.imul_reg_reg(AReg::X10, val_reg),
+                                    BinaryOp::Div => self.asm.sdiv_reg_reg(AReg::X10, AReg::X10, val_reg),
+                                    _ => {}
+                                }
+                            }
                             self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
                         }
-                        (ArmVarLoc::Stack(off), Some(BinaryOp::Sub)) => {
-                            self.asm.mov_reg_mem(AReg::X10, AReg::X29, -off);
-                            self.asm.sub_reg_reg(AReg::X10, val_reg);
-                            self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
-                        }
-                        (ArmVarLoc::Stack(off), Some(BinaryOp::Mul)) => {
-                            self.asm.mov_reg_mem(AReg::X10, AReg::X29, -off);
-                            self.asm.imul_reg_reg(AReg::X10, val_reg);
-                            self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
-                        }
-                        _ => {}
                     }
                 } else if let ExprKind::Path(spans) = self.arena.exprs[target.0 as usize] {
                     let slice = self.arena.span_slice(spans);
@@ -1429,30 +1476,55 @@ impl<'a> Arm64Compiler<'a> {
                         } else {
                             AReg::X11
                         };
+                        let is_f64 = target_ty == Some(SemType::F64);
+                        let is_f32 = target_ty == Some(SemType::F32);
                         match op {
-                            Some(BinaryOp::Add) => {
+                            Some(bop) => {
                                 if size <= 4 {
                                     self.asm.mov_reg_mem32(AReg::X10, b_reg, offset as i32);
-                                    self.asm.add_reg_reg(AReg::X10, val_reg);
-                                    self.asm.mov_mem_reg32(b_reg, offset as i32, AReg::X10);
                                 } else {
                                     self.asm.mov_reg_mem(AReg::X10, b_reg, offset as i32);
-                                    self.asm.add_reg_reg(AReg::X10, val_reg);
-                                    self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X10);
                                 }
-                            }
-                            Some(BinaryOp::Sub) => {
-                                if size <= 4 {
-                                    self.asm.mov_reg_mem32(AReg::X10, b_reg, offset as i32);
-                                    self.asm.sub_reg_reg(AReg::X10, val_reg);
+                                if is_f64 {
+                                    self.asm.fmov_d_x(0, AReg::X10);
+                                    self.asm.fmov_d_x(1, val_reg);
+                                    match bop {
+                                        BinaryOp::Add => self.asm.fadd_d(0, 0, 1),
+                                        BinaryOp::Sub => self.asm.fsub_d(0, 0, 1),
+                                        BinaryOp::Mul => self.asm.fmul_d(0, 0, 1),
+                                        BinaryOp::Div => self.asm.fdiv_d(0, 0, 1),
+                                        _ => {}
+                                    }
+                                    self.asm.fmov_x_d(AReg::X10, 0);
+                                    self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X10);
+                                } else if is_f32 {
+                                    self.asm.fmov_s_w(0, AReg::X10);
+                                    self.asm.fmov_s_w(1, val_reg);
+                                    match bop {
+                                        BinaryOp::Add => self.asm.fadd_s(0, 0, 1),
+                                        BinaryOp::Sub => self.asm.fsub_s(0, 0, 1),
+                                        BinaryOp::Mul => self.asm.fmul_s(0, 0, 1),
+                                        BinaryOp::Div => self.asm.fdiv_s(0, 0, 1),
+                                        _ => {}
+                                    }
+                                    self.asm.fmov_w_s(AReg::X10, 0);
                                     self.asm.mov_mem_reg32(b_reg, offset as i32, AReg::X10);
                                 } else {
-                                    self.asm.mov_reg_mem(AReg::X10, b_reg, offset as i32);
-                                    self.asm.sub_reg_reg(AReg::X10, val_reg);
-                                    self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X10);
+                                    match bop {
+                                        BinaryOp::Add => self.asm.add_reg_reg(AReg::X10, val_reg),
+                                        BinaryOp::Sub => self.asm.sub_reg_reg(AReg::X10, val_reg),
+                                        BinaryOp::Mul => self.asm.imul_reg_reg(AReg::X10, val_reg),
+                                        BinaryOp::Div => self.asm.sdiv_reg_reg(AReg::X10, AReg::X10, val_reg),
+                                        _ => {}
+                                    }
+                                    if size <= 4 {
+                                        self.asm.mov_mem_reg32(b_reg, offset as i32, AReg::X10);
+                                    } else {
+                                        self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X10);
+                                    }
                                 }
                             }
-                            _ => {
+                            None => {
                                 if size <= 4 {
                                     self.asm.mov_mem_reg32(b_reg, offset as i32, val_reg);
                                 } else {
@@ -1472,30 +1544,55 @@ impl<'a> Arm64Compiler<'a> {
                     self.asm.push_reg(val_reg);
                     let b_reg = self.compile_expr(base);
                     self.asm.pop_reg(AReg::X10);
+                    let is_f64 = target_ty == Some(SemType::F64);
+                    let is_f32 = target_ty == Some(SemType::F32);
                     match op {
-                        Some(BinaryOp::Add) => {
+                        Some(bop) => {
                             if size <= 4 {
                                 self.asm.mov_reg_mem32(AReg::X11, b_reg, offset as i32);
-                                self.asm.add_reg_reg(AReg::X11, AReg::X10);
-                                self.asm.mov_mem_reg32(b_reg, offset as i32, AReg::X11);
                             } else {
                                 self.asm.mov_reg_mem(AReg::X11, b_reg, offset as i32);
-                                self.asm.add_reg_reg(AReg::X11, AReg::X10);
-                                self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X11);
                             }
-                        }
-                        Some(BinaryOp::Sub) => {
-                            if size <= 4 {
-                                self.asm.mov_reg_mem32(AReg::X11, b_reg, offset as i32);
-                                self.asm.sub_reg_reg(AReg::X11, AReg::X10);
+                            if is_f64 {
+                                self.asm.fmov_d_x(0, AReg::X11);
+                                self.asm.fmov_d_x(1, AReg::X10);
+                                match bop {
+                                    BinaryOp::Add => self.asm.fadd_d(0, 0, 1),
+                                    BinaryOp::Sub => self.asm.fsub_d(0, 0, 1),
+                                    BinaryOp::Mul => self.asm.fmul_d(0, 0, 1),
+                                    BinaryOp::Div => self.asm.fdiv_d(0, 0, 1),
+                                    _ => {}
+                                }
+                                self.asm.fmov_x_d(AReg::X11, 0);
+                                self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X11);
+                            } else if is_f32 {
+                                self.asm.fmov_s_w(0, AReg::X11);
+                                self.asm.fmov_s_w(1, AReg::X10);
+                                match bop {
+                                    BinaryOp::Add => self.asm.fadd_s(0, 0, 1),
+                                    BinaryOp::Sub => self.asm.fsub_s(0, 0, 1),
+                                    BinaryOp::Mul => self.asm.fmul_s(0, 0, 1),
+                                    BinaryOp::Div => self.asm.fdiv_s(0, 0, 1),
+                                    _ => {}
+                                }
+                                self.asm.fmov_w_s(AReg::X11, 0);
                                 self.asm.mov_mem_reg32(b_reg, offset as i32, AReg::X11);
                             } else {
-                                self.asm.mov_reg_mem(AReg::X11, b_reg, offset as i32);
-                                self.asm.sub_reg_reg(AReg::X11, AReg::X10);
-                                self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X11);
+                                match bop {
+                                    BinaryOp::Add => self.asm.add_reg_reg(AReg::X11, AReg::X10),
+                                    BinaryOp::Sub => self.asm.sub_reg_reg(AReg::X11, AReg::X10),
+                                    BinaryOp::Mul => self.asm.imul_reg_reg(AReg::X11, AReg::X10),
+                                    BinaryOp::Div => self.asm.sdiv_reg_reg(AReg::X11, AReg::X11, AReg::X10),
+                                    _ => {}
+                                }
+                                if size <= 4 {
+                                    self.asm.mov_mem_reg32(b_reg, offset as i32, AReg::X11);
+                                } else {
+                                    self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X11);
+                                }
                             }
                         }
-                        _ => {
+                        None => {
                             if size <= 4 {
                                 self.asm.mov_mem_reg32(b_reg, offset as i32, AReg::X10);
                             } else {
@@ -1546,7 +1643,8 @@ impl<'a> Arm64Compiler<'a> {
             }
             StmtKind::Return(expr_opt) => {
                 if let Some(e) = expr_opt {
-                    let res_reg = self.compile_expr(e);
+                    let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
+                    let res_reg = self.compile_expr_with_type(e, ret_ty);
                     if res_reg != AReg::X0 {
                         self.asm.mov_reg_reg(AReg::X0, res_reg);
                     }
@@ -2162,14 +2260,19 @@ impl<'a> Arm64Compiler<'a> {
     }
 
     #[inline(always)]
-    fn try_eval_leaf_expr(&mut self, expr_id: ExprId, dst_reg: AReg) -> Option<AReg> {
+    fn try_eval_leaf_expr(&mut self, expr_id: ExprId, dst_reg: AReg, expected_ty: Option<SemType>) -> Option<AReg> {
         match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::IntLit(val) => {
                 self.asm.mov_reg_imm64(dst_reg, val as u64);
                 Some(dst_reg)
             }
             ExprKind::FloatLit(f) => {
-                self.asm.mov_reg_imm64(dst_reg, (f as f64).to_bits());
+                let bits = if expected_ty == Some(SemType::F64) {
+                    (f as f64).to_bits()
+                } else {
+                    (f as f32).to_bits() as u64
+                };
+                self.asm.mov_reg_imm64(dst_reg, bits);
                 Some(dst_reg)
             }
             ExprKind::BoolLit(b) => {
@@ -2177,6 +2280,14 @@ impl<'a> Arm64Compiler<'a> {
                 Some(dst_reg)
             }
             ExprKind::Ident(s, l) => {
+                if let Some(exp) = expected_ty {
+                    let act = self.infer_expr_sem_type(expr_id);
+                    if (act == Some(SemType::F32) && exp == SemType::F64)
+                        || (act == Some(SemType::F64) && exp == SemType::F32)
+                    {
+                        return None;
+                    }
+                }
                 let vname = &self.src[s as usize..s as usize + l as usize];
                 if let Some(&(crate::sema::VarState::Moved, _)) = self.var_states.get(vname) {
                     self.errors.push(format!("Use of moved value: {}", vname));
@@ -2198,13 +2309,18 @@ impl<'a> Arm64Compiler<'a> {
         }
     }
 
+    #[inline(always)]
     fn compile_expr(&mut self, expr_id: ExprId) -> AReg {
+        self.compile_expr_with_type(expr_id, None)
+    }
+
+    fn compile_expr_with_type(&mut self, expr_id: ExprId, expected_ty: Option<SemType>) -> AReg {
         if matches!(self.arena.exprs[expr_id.0 as usize], ExprKind::MethodCall(..) | ExprKind::Call(..)) {
             if let Some((root, fid, setters)) = self.try_unravel_set_call(expr_id) {
                 return self.compile_set_call(root, fid, &setters);
             }
         }
-        match self.arena.exprs[expr_id.0 as usize] {
+        let res_reg = match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::StringLit(start, _len) => {
                 let ptr = (self.src.as_ptr() as usize + start as usize) as u64;
                 self.asm.mov_reg_imm64(AReg::X0, ptr);
@@ -2215,7 +2331,11 @@ impl<'a> Arm64Compiler<'a> {
                 AReg::X0
             }
             ExprKind::FloatLit(f) => {
-                let bits = (f as f64).to_bits();
+                let bits = if expected_ty == Some(SemType::F64) {
+                    (f as f64).to_bits()
+                } else {
+                    (f as f32).to_bits() as u64
+                };
                 self.asm.mov_reg_imm64(AReg::X0, bits);
                 AReg::X0
             }
@@ -2321,29 +2441,152 @@ impl<'a> Arm64Compiler<'a> {
                 }
             }
             ExprKind::Binary(op, lhs, rhs) => {
-                let (l_op_reg, r_op_reg) = if let Some(r_leaf) = self.try_eval_leaf_expr(rhs, AReg::X11) {
-                    let l_reg = self.compile_expr(lhs);
+                let l_sem_ty = self.infer_expr_sem_type(lhs);
+                let r_sem_ty = self.infer_expr_sem_type(rhs);
+                let is_f64 = expected_ty == Some(SemType::F64)
+                    || l_sem_ty == Some(SemType::F64)
+                    || r_sem_ty == Some(SemType::F64);
+                let is_f32 = !is_f64 && (
+                    expected_ty == Some(SemType::F32)
+                    || l_sem_ty == Some(SemType::F32)
+                    || r_sem_ty == Some(SemType::F32)
+                    || matches!(self.arena.exprs[lhs.0 as usize], ExprKind::FloatLit(_))
+                    || matches!(self.arena.exprs[rhs.0 as usize], ExprKind::FloatLit(_))
+                );
+
+                let operand_ty = if is_f64 {
+                    Some(SemType::F64)
+                } else if is_f32 {
+                    Some(SemType::F32)
+                } else {
+                    expected_ty
+                };
+
+                let (l_op_reg, r_op_reg) = if let Some(r_leaf) = self.try_eval_leaf_expr(rhs, AReg::X11, operand_ty) {
+                    let l_reg = self.compile_expr_with_type(lhs, operand_ty);
                     let r_final = if r_leaf == l_reg && r_leaf == AReg::X11 {
-                        self.try_eval_leaf_expr(rhs, AReg::X12).unwrap()
+                        self.try_eval_leaf_expr(rhs, AReg::X12, operand_ty).unwrap()
                     } else {
                         r_leaf
                     };
                     (l_reg, r_final)
-                } else if let Some(l_leaf) = self.try_eval_leaf_expr(lhs, AReg::X10) {
-                    let r_reg = self.compile_expr(rhs);
+                } else if let Some(l_leaf) = self.try_eval_leaf_expr(lhs, AReg::X10, operand_ty) {
+                    let r_reg = self.compile_expr_with_type(rhs, operand_ty);
                     let l_final = if l_leaf == r_reg && l_leaf == AReg::X10 {
-                        self.try_eval_leaf_expr(lhs, AReg::X12).unwrap()
+                        self.try_eval_leaf_expr(lhs, AReg::X12, operand_ty).unwrap()
                     } else {
                         l_leaf
                     };
                     (l_final, r_reg)
                 } else {
-                    let l_reg = self.compile_expr(lhs);
+                    let l_reg = self.compile_expr_with_type(lhs, operand_ty);
                     self.asm.push_reg(l_reg);
-                    let r_reg = self.compile_expr(rhs);
+                    let r_reg = self.compile_expr_with_type(rhs, operand_ty);
                     self.asm.pop_reg(AReg::X10);
                     (AReg::X10, r_reg)
                 };
+
+                if is_f64 {
+                    self.asm.fmov_d_x(0, l_op_reg);
+                    self.asm.fmov_d_x(1, r_op_reg);
+                    match op {
+                        BinaryOp::Add => {
+                            self.asm.fadd_d(0, 0, 1);
+                            self.asm.fmov_x_d(AReg::X0, 0);
+                        }
+                        BinaryOp::Sub => {
+                            self.asm.fsub_d(0, 0, 1);
+                            self.asm.fmov_x_d(AReg::X0, 0);
+                        }
+                        BinaryOp::Mul => {
+                            self.asm.fmul_d(0, 0, 1);
+                            self.asm.fmov_x_d(AReg::X0, 0);
+                        }
+                        BinaryOp::Div => {
+                            self.asm.fdiv_d(0, 0, 1);
+                            self.asm.fmov_x_d(AReg::X0, 0);
+                        }
+                        BinaryOp::Eq => {
+                            self.asm.fcmp_d(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Eq);
+                        }
+                        BinaryOp::NotEq => {
+                            self.asm.fcmp_d(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Ne);
+                        }
+                        BinaryOp::Lt => {
+                            self.asm.fcmp_d(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Mi);
+                        }
+                        BinaryOp::LtEq => {
+                            self.asm.fcmp_d(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Ls);
+                        }
+                        BinaryOp::Gt => {
+                            self.asm.fcmp_d(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Gt);
+                        }
+                        BinaryOp::GtEq => {
+                            self.asm.fcmp_d(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Ge);
+                        }
+                        _ => {
+                            self.asm.mov_reg_reg(AReg::X0, l_op_reg);
+                        }
+                    }
+                    return AReg::X0;
+                }
+
+                if is_f32 {
+                    self.asm.fmov_s_w(0, l_op_reg);
+                    self.asm.fmov_s_w(1, r_op_reg);
+                    match op {
+                        BinaryOp::Add => {
+                            self.asm.fadd_s(0, 0, 1);
+                            self.asm.fmov_w_s(AReg::X0, 0);
+                        }
+                        BinaryOp::Sub => {
+                            self.asm.fsub_s(0, 0, 1);
+                            self.asm.fmov_w_s(AReg::X0, 0);
+                        }
+                        BinaryOp::Mul => {
+                            self.asm.fmul_s(0, 0, 1);
+                            self.asm.fmov_w_s(AReg::X0, 0);
+                        }
+                        BinaryOp::Div => {
+                            self.asm.fdiv_s(0, 0, 1);
+                            self.asm.fmov_w_s(AReg::X0, 0);
+                        }
+                        BinaryOp::Eq => {
+                            self.asm.fcmp_s(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Eq);
+                        }
+                        BinaryOp::NotEq => {
+                            self.asm.fcmp_s(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Ne);
+                        }
+                        BinaryOp::Lt => {
+                            self.asm.fcmp_s(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Mi);
+                        }
+                        BinaryOp::LtEq => {
+                            self.asm.fcmp_s(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Ls);
+                        }
+                        BinaryOp::Gt => {
+                            self.asm.fcmp_s(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Gt);
+                        }
+                        BinaryOp::GtEq => {
+                            self.asm.fcmp_s(0, 1);
+                            self.asm.cset_reg(AReg::X0, ArmCond::Ge);
+                        }
+                        _ => {
+                            self.asm.mov_reg_reg(AReg::X0, l_op_reg);
+                        }
+                    }
+                    return AReg::X0;
+                }
 
                 match op {
                     BinaryOp::Add => {
@@ -2395,11 +2638,37 @@ impl<'a> Arm64Compiler<'a> {
                 AReg::X0
             }
             ExprKind::Unary(op, sub) => {
-                let r = self.compile_expr(sub);
+                let sub_sem = self.infer_expr_sem_type(sub);
+                let is_f64 = expected_ty == Some(SemType::F64) || sub_sem == Some(SemType::F64);
+                let is_f32 = !is_f64 && (
+                    expected_ty == Some(SemType::F32)
+                    || sub_sem == Some(SemType::F32)
+                    || matches!(self.arena.exprs[sub.0 as usize], ExprKind::FloatLit(_))
+                );
+                let sub_ty = if is_f64 {
+                    Some(SemType::F64)
+                } else if is_f32 {
+                    Some(SemType::F32)
+                } else {
+                    expected_ty
+                };
+                let r = self.compile_expr_with_type(sub, sub_ty);
                 match op {
                     UnaryOp::Neg => {
-                        self.asm.neg_reg(r);
-                        r
+                        if is_f64 {
+                            self.asm.fmov_d_x(0, r);
+                            self.asm.fneg_d(0, 0);
+                            self.asm.fmov_x_d(AReg::X0, 0);
+                            AReg::X0
+                        } else if is_f32 {
+                            self.asm.fmov_s_w(0, r);
+                            self.asm.fneg_s(0, 0);
+                            self.asm.fmov_w_s(AReg::X0, 0);
+                            AReg::X0
+                        } else {
+                            self.asm.neg_reg(r);
+                            r
+                        }
                     }
                     UnaryOp::Not => {
                         self.asm.cmp_reg_imm32(r, 0);
@@ -3269,7 +3538,7 @@ impl<'a> Arm64Compiler<'a> {
                             if i < sdef.fields.len() {
                                 let f = &sdef.fields[i];
                                 let size = f.ty.size_bytes(&self.sema);
-                                let val_reg = self.compile_expr(arg);
+                                let val_reg = self.compile_expr_with_type(arg, Some(f.ty));
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
                                 if size <= 4 {
                                     self.asm.mov_mem_reg32(AReg::X1, f.offset as i32, val_reg);
@@ -3285,13 +3554,24 @@ impl<'a> Arm64Compiler<'a> {
                     let arg_slice = self.arena.expr_list.as_slice();
                     let actual_args = &arg_slice[args.start as usize..args.start as usize + args.len as usize];
 
+                    let param_types: Vec<Option<SemType>> = if let Some(&fid) = self.sema.fn_map.get(fname) {
+                        self.sema.functions[fid as usize].params.iter().map(|p| Some(p.1)).collect()
+                    } else if fname == "print_f64" {
+                        vec![Some(SemType::F64)]
+                    } else if fname == "print_f32" {
+                        vec![Some(SemType::F32)]
+                    } else {
+                        Vec::new()
+                    };
+
                     let param_regs = [
                         AReg::X0, AReg::X1, AReg::X2, AReg::X3,
                         AReg::X4, AReg::X5, AReg::X6, AReg::X7,
                     ];
                     let mut arg_count = 0;
-                    for &arg in actual_args {
-                        let r = self.compile_expr(arg);
+                    for (i, &arg) in actual_args.iter().enumerate() {
+                        let pty = param_types.get(i).copied().flatten();
+                        let r = self.compile_expr_with_type(arg, pty);
                         self.asm.push_reg(r);
                         arg_count += 1;
                     }
@@ -3386,6 +3666,11 @@ impl<'a> Arm64Compiler<'a> {
                         self.asm.call_rel32_sys(sys_id);
                         return AReg::X0;
                     } else if let Some(host_addr) = self.get_host_symbol(fname) {
+                        if fname == "print_f64" {
+                            self.asm.fmov_d_x(0, AReg::X0);
+                        } else if fname == "print_f32" {
+                            self.asm.fmov_s_w(0, AReg::X0);
+                        }
                         self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
                         self.asm.call_reg(AReg::X11);
 
@@ -3493,7 +3778,7 @@ impl<'a> Arm64Compiler<'a> {
                         for a in args {
                             let aname = &self.src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
                             if let Some(f) = sdef.get_field(aname) {
-                                let val_reg = self.compile_expr(a.value);
+                                let val_reg = self.compile_expr_with_type(a.value, Some(f.ty));
                                 let size = f.size;
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
                                 if size <= 4 {
@@ -3540,7 +3825,27 @@ impl<'a> Arm64Compiler<'a> {
                 self.asm.mov_reg_imm64(AReg::X0, 0);
                 AReg::X0
             }
+        };
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::Ident(..) | ExprKind::Path(..) | ExprKind::FieldAccess(..) | ExprKind::IndexAccess(..) | ExprKind::Call(..) | ExprKind::MethodCall(..) => {
+                if let Some(exp) = expected_ty {
+                    let act = self.infer_expr_sem_type(expr_id);
+                    if act == Some(SemType::F32) && exp == SemType::F64 {
+                        self.asm.fmov_s_w(0, res_reg);
+                        self.asm.fcvt_d_s(0, 0);
+                        self.asm.fmov_x_d(AReg::X0, 0);
+                        return AReg::X0;
+                    } else if act == Some(SemType::F64) && exp == SemType::F32 {
+                        self.asm.fmov_d_x(0, res_reg);
+                        self.asm.fcvt_s_d(0, 0);
+                        self.asm.fmov_w_s(AReg::X0, 0);
+                        return AReg::X0;
+                    }
+                }
+            }
+            _ => {}
         }
+        res_reg
     }
 
     fn compile_spawn(&mut self, call_expr: ExprId) -> AReg {

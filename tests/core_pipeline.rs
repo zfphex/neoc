@@ -2617,3 +2617,193 @@ fn main() -> int:
         }
     }
 }
+
+#[test]
+fn test_scalar_float_operations_in_ordinary_functions() {
+    let src = r#"
+fn add_f32(a: f32, b: f32) -> f32:
+    return a + b
+
+fn sub_f32(a: f32, b: f32) -> f32:
+    return a - b
+
+fn mul_f32(a: f32, b: f32) -> f32:
+    return a * b
+
+fn div_f32(a: f32, b: f32) -> f32:
+    return a / b
+
+fn neg_f32(a: f32) -> f32:
+    return -a
+
+fn add_f64(a: f64, b: f64) -> f64:
+    return a + b
+
+fn sub_f64(a: f64, b: f64) -> f64:
+    return a - b
+
+fn mul_f64(a: f64, b: f64) -> f64:
+    return a * b
+
+fn div_f64(a: f64, b: f64) -> f64:
+    return a / b
+
+fn neg_f64(a: f64) -> f64:
+    return -a
+
+fn test_f32_ops() -> int:
+    mut score: int = 0
+    a: f32 = 12.5
+    b: f32 = 2.5
+
+    sum = add_f32(a, b)
+    if sum == 15.0:
+        score += 1
+
+    diff = sub_f32(a, b)
+    if diff == 10.0:
+        score += 2
+
+    prod = mul_f32(a, b)
+    if prod == 31.25:
+        score += 4
+
+    quot = div_f32(a, b)
+    if quot == 5.0:
+        score += 8
+
+    neg = neg_f32(a)
+    if neg == -12.5:
+        score += 16
+
+    if a > b:
+        score += 32
+    if a >= 12.5:
+        score += 64
+    if b < a:
+        score += 128
+    if b <= 2.5:
+        score += 256
+    if a != b:
+        score += 512
+
+    mut c: f32 = 10.0
+    c += 5.0
+    c -= 3.0
+    c *= 2.0
+    c /= 4.0
+    if c == 6.0:
+        score += 1024
+
+    return score
+
+fn test_f64_ops() -> int:
+    mut score: int = 0
+    a: f64 = 100.5
+    b: f64 = 20.1
+
+    sum = add_f64(a, b)
+    if sum > 120.5:
+        score += 1
+
+    diff = sub_f64(a, b)
+    if diff > 80.3:
+        score += 2
+
+    prod = mul_f64(a, b)
+    if prod > 2000.0:
+        score += 4
+
+    quot = div_f64(a, b)
+    if quot == 5.0:
+        score += 8
+
+    neg = neg_f64(a)
+    if neg == -100.5:
+        score += 16
+
+    mut d: f64 = 50.0
+    d += 10.0
+    d -= 20.0
+    d *= 2.0
+    d /= 8.0
+    if d == 10.0:
+        score += 32
+
+    if a > b:
+        score += 64
+    if a >= 100.5:
+        score += 128
+    if b < a:
+        score += 256
+    if b <= 20.1:
+        score += 512
+    if a != b:
+        score += 1024
+
+    mixed_sum: f64 = a + 0.5
+    if mixed_sum == 101.0:
+        score += 2048
+
+    mixed_sub: f64 = a - 0.5
+    if mixed_sub == 100.0:
+        score += 4096
+
+    return score
+
+fn main() -> int:
+    print_f32(3.14)
+    print_f64(2.718281828)
+    s1 = test_f32_ops()
+    s2 = test_f64_ops()
+    return s1 + s2
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    // Verify x86_64 compilation
+    {
+        let mut x86_compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let x86_module = x86_compiler.compile_program(decls);
+        assert!(x86_module.errors.is_empty(), "x86_64 errors: {:?}", x86_module.errors);
+        assert!(!x86_module.asm.code.is_empty());
+    }
+
+    // Verify ARM64 compilation & JIT execution on aarch64
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 10238);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let module = compiler.compile_program(decls);
+        assert!(module.errors.is_empty(), "x86_64 errors: {:?}", module.errors);
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 10238);
+        }
+    }
+}

@@ -10,6 +10,11 @@ pub extern "C" fn neolang_print_f64(val: f64) {
     println!("{}", val);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_f32(val: f32) {
+    println!("{}", val);
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SliceRepr {
@@ -164,6 +169,7 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
     match name {
         "print" | "print_i64" => Some(neolang_print_i64 as *const () as usize),
         "print_f64" => Some(neolang_print_f64 as *const () as usize),
+        "print_f32" => Some(neolang_print_f32 as *const () as usize),
         "print_str" => Some(neolang_print_str as *const () as usize),
         "assert_eq" => Some(neolang_assert_eq_i64 as *const () as usize),
         "neolang_spawn_task" => Some(neolang_spawn_task as *const () as usize),
@@ -231,6 +237,7 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("print".to_string(), neolang_print_i64 as *const () as usize);
     map.insert("print_i64".to_string(), neolang_print_i64 as *const () as usize);
     map.insert("print_f64".to_string(), neolang_print_f64 as *const () as usize);
+    map.insert("print_f32".to_string(), neolang_print_f32 as *const () as usize);
     map.insert("print_str".to_string(), neolang_print_str as *const () as usize);
     map.insert("assert_eq".to_string(), neolang_assert_eq_i64 as *const () as usize);
     map.insert("neolang_spawn_task".to_string(), neolang_spawn_task as *const () as usize);
