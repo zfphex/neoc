@@ -1036,7 +1036,7 @@ struct InvalidBorrow:
 struct InvalidMut:
     mut y: int
 
-struct InvalidSlice:
+struct ValidSlice:
     items: [int]
 "#;
     let mut tokens = Tokens::new();
@@ -1052,7 +1052,7 @@ struct InvalidSlice:
 
     assert!(sema.errors.iter().any(|e| e.contains("Struct InvalidBorrow field x cannot be a borrow")));
     assert!(sema.errors.iter().any(|e| e.contains("Struct InvalidMut field y cannot be a borrow")));
-    assert!(sema.errors.iter().any(|e| e.contains("Struct InvalidSlice field items cannot be a slice")));
+    assert!(!sema.errors.iter().any(|e| e.contains("ValidSlice")));
 }
 
 #[test]
@@ -2804,6 +2804,216 @@ fn main() -> int:
                 std::mem::transmute((jit.exec_mem as *const u8).add(entry))
             };
             assert_eq!(main_fn(), 10238);
+        }
+    }
+}
+
+#[test]
+fn test_table_column_fn_indexing() {
+    let src = r#"
+table Nodes(cap = 16):
+    rect_x: f32
+    rect_y: f32
+
+fn populate_and_read(nodes: Nodes) -> int:
+    nodes.rect_x[0] = 100.0
+    nodes.rect_x[1] = 200.0
+    nodes.rect_y[0] = 50.0
+    nodes.rect_y[1] = 75.0
+    val_x0 = nodes.rect_x[0]
+    val_x1 = nodes.rect_x[1]
+    val_y1 = nodes.rect_y[1]
+    mut score: int = 0
+    if val_x0 == 100.0:
+        score += 100
+    if val_x1 == 200.0:
+        score += 200
+    if val_y1 == 75.0:
+        score += 75
+    return score
+
+fn main() -> int:
+    nodes = Nodes(cap = 16)
+    return populate_and_read(nodes)
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 375);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 375);
+        }
+    }
+}
+
+#[test]
+fn test_table_storage_lexical_arena_recycle() {
+    let src = r#"
+table Nodes(cap = 64):
+    rect_x: f32
+    rect_y: f32
+
+fn frame() -> int:
+    nodes = Nodes(cap = 64)
+    nodes.rect_x[0] = 42.0
+    nodes.rect_y[0] = 84.0
+    x = nodes.rect_x[0]
+    y = nodes.rect_y[0]
+    mut score: int = 0
+    if x == 42.0:
+        score += 42
+    if y == 84.0:
+        score += 84
+    return score
+
+fn main() -> int:
+    cp = neolang_region_checkpoint()
+    r1 = frame()
+    neolang_region_restore(cp)
+    r2 = frame()
+    neolang_region_restore(cp)
+    return r1 + r2
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 252);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 252);
+        }
+    }
+}
+
+#[test]
+fn test_struct_with_slice_fields_and_soa_wrapping() {
+    let src = r#"
+table Nodes(cap = 16):
+    rect_x: f32
+    rect_y: f32
+
+struct NodeSoA:
+    x: [f32]
+    y: [f32]
+
+fn wrap_soa(nodes: Nodes) -> NodeSoA from nodes:
+    return NodeSoA(x: nodes.rect_x, y: nodes.rect_y)
+
+fn main() -> int:
+    nodes = Nodes(cap = 16)
+    soa = wrap_soa(nodes)
+    soa.x[0] = 55.0
+    soa.y[0] = 45.0
+    from_tbl_x = nodes.rect_x[0]
+    from_soa_y = soa.y[0]
+    mut score: int = 0
+    if from_tbl_x == 55.0:
+        score += 55
+    if from_soa_y == 45.0:
+        score += 45
+    return score
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 100);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 100);
         }
     }
 }

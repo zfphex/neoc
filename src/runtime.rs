@@ -23,7 +23,7 @@ pub struct SliceRepr {
 }
 
 thread_local! {
-    static RUNTIME_REGION: std::cell::RefCell<crate::region::Region> = std::cell::RefCell::new(crate::region::Region::new());
+    pub(crate) static RUNTIME_REGION: std::cell::RefCell<crate::region::Region> = std::cell::RefCell::new(crate::region::Region::new());
     static RUNTIME_SLICE: std::cell::Cell<SliceRepr> = std::cell::Cell::new(SliceRepr { ptr: std::ptr::null_mut(), len: 0 });
 }
 
@@ -111,9 +111,10 @@ pub extern "C" fn neolang_table_create(
         &[]
     };
     let elem_sizes: Vec<usize> = slice.iter().map(|&s| s as usize).collect();
-    let storage = Box::new(crate::table::TableStorage::new(&elem_sizes, cap));
-    let raw = Box::into_raw(storage);
-    unsafe { &mut (*raw).header as *mut crate::table::TableHeader }
+    RUNTIME_REGION.with(|r| {
+        let mut region = r.borrow_mut();
+        crate::table::TableStorage::new_in_region(&mut region, &elem_sizes, cap)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -145,7 +146,10 @@ pub extern "C" fn neolang_table_destroy(header: *mut crate::table::TableHeader, 
 pub extern "C" fn neolang_table_free(header: *mut crate::table::TableHeader) {
     if !header.is_null() {
         unsafe {
-            let _ = Box::from_raw(header as *mut crate::table::TableStorage);
+            let storage = &mut *(header as *mut crate::table::TableStorage);
+            if !storage.is_region {
+                let _ = Box::from_raw(storage);
+            }
         }
     }
 }

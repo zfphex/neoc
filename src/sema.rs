@@ -472,9 +472,6 @@ impl Sema {
                             self.errors.push(format!("Struct {} field {} cannot be a borrow", sname_str, fname_str));
                         }
                         let fty = self.resolve_ast_type(arena, src, p.ty);
-                        if matches!(fty, SemType::Slice(_)) {
-                            self.errors.push(format!("Struct {} field {} cannot be a slice", sname_str, fname_str));
-                        }
                         let size = fty.size_bytes(self);
                         let align = match fty {
                             SemType::I8 | SemType::U8 | SemType::Bool => 1,
@@ -772,7 +769,18 @@ impl Sema {
                                         local_errors.push(format!("Function {} has unknown return type", fname));
                                     }
                                     let from_src = from_source;
-                                    if matches!(ret_ty, SemType::Slice(_)) && from_src.is_none() {
+                                    let has_slice_return = match ret_ty {
+                                        SemType::Slice(_) => true,
+                                        SemType::Struct(sid) => {
+                                            if (sid as usize) < sema_ref.structs.len() {
+                                                sema_ref.structs[sid as usize].fields.iter().any(|f| matches!(f.ty, SemType::Slice(_)))
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        _ => false,
+                                    };
+                                    if has_slice_return && from_src.is_none() {
                                         local_errors.push(format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname));
                                     }
 
@@ -862,7 +870,18 @@ impl Sema {
                         self.errors.push(format!("Function {} has unknown return type", fname));
                     }
                     let from_src = from_source;
-                    if matches!(ret_ty, SemType::Slice(_)) && from_src.is_none() {
+                    let has_slice_return = match ret_ty {
+                        SemType::Slice(_) => true,
+                        SemType::Struct(sid) => {
+                            if (sid as usize) < self.structs.len() {
+                                self.structs[sid as usize].fields.iter().any(|f| matches!(f.ty, SemType::Slice(_)))
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if has_slice_return && from_src.is_none() {
                         self.errors.push(format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname));
                     }
 
@@ -1415,6 +1434,13 @@ impl FunctionValidator {
                         return true;
                     }
                 }
+                ExprKind::Path(path) => {
+                    for &(s, l) in arena.span_slice(path) {
+                        if &src[s as usize..s as usize + l as usize] == target {
+                            return true;
+                        }
+                    }
+                }
                 ExprKind::FieldAccess(base, _) | ExprKind::Unary(_, base) => {
                     if top < stack.len() {
                         stack[top] = base;
@@ -1443,6 +1469,18 @@ impl FunctionValidator {
                     for &a in arena.expr_slice(args) {
                         if top < stack.len() {
                             stack[top] = a;
+                            top += 1;
+                        }
+                    }
+                }
+                ExprKind::NamedCall(callee, args) => {
+                    if top < stack.len() {
+                        stack[top] = callee;
+                        top += 1;
+                    }
+                    for na in arena.named_arg_slice(args) {
+                        if top < stack.len() {
+                            stack[top] = na.value;
                             top += 1;
                         }
                     }
@@ -1714,7 +1752,8 @@ impl FunctionValidator {
                                 } else {
                                     let tdef = &sema.tables[tid as usize];
                                     if let Some(col) = tdef.columns.iter().find(|c| c.name == name1) {
-                                        col.ty
+                                        let elem_id = sema.type_id_of(col.ty);
+                                        SemType::Slice(elem_id)
                                     } else {
                                         self.errors.push(format!("Table '{}' has no column '{}'", tdef.name, name1));
                                         SemType::Error
@@ -1748,14 +1787,16 @@ impl FunctionValidator {
                     let name0 = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                     if let Some(idx) = self.find_var(src, name0) {
                         let var_ty = self.vars[idx].ty;
-                        if matches!(var_ty, SemType::Table(_)) {
+                        if let SemType::Table(tid) = var_ty {
                             let mut col_parts = Vec::new();
                             for sp in &slice[1..] {
                                 col_parts.push(&src[sp.0 as usize..sp.0 as usize + sp.1 as usize]);
                             }
                             let col_name = col_parts.join(".");
-                            if sema.table_column_map.contains_key(&col_name) {
-                                return SemType::I32;
+                            let tdef = &sema.tables[tid as usize];
+                            if let Some(col) = tdef.columns.iter().find(|c| c.name == col_name) {
+                                let elem_id = sema.type_id_of(col.ty);
+                                return SemType::Slice(elem_id);
                             }
                         }
                     }
@@ -2031,7 +2072,8 @@ impl FunctionValidator {
                         }
                         let tdef = &sema.tables[tid as usize];
                         if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
-                            col.ty
+                            let elem_id = sema.type_id_of(col.ty);
+                            return SemType::Slice(elem_id);
                         } else {
                             self.errors.push(format!("Table '{}' has no column '{}'", tdef.name, fname));
                             SemType::Error

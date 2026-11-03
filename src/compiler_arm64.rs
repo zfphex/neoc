@@ -265,6 +265,17 @@ impl<'a> Arm64Compiler<'a> {
                             return Some(SemType::I32);
                         }
                     }
+                    if let Some(SemType::Table(tid)) = self.var_types.get(bname) {
+                        if fname == "count" || fname == "rows" || fname == "capacity" {
+                            return Some(SemType::I32);
+                        }
+                        if let Some(tdef) = self.sema.tables.get(*tid as usize) {
+                            if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
+                                let elem_id = self.sema.type_id_of(col.ty);
+                                return Some(SemType::Slice(elem_id));
+                            }
+                        }
+                    }
                 }
                 None
             }
@@ -348,9 +359,15 @@ impl<'a> Arm64Compiler<'a> {
             }
             ExprKind::FieldAccess(base, field_span) => {
                 let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                if let Some(SemType::Table(_)) = self.infer_expr_sem_type(base) {
+                if let Some(SemType::Table(tid)) = self.infer_expr_sem_type(base) {
                     if fname == "count" || fname == "rows" || fname == "capacity" {
                         return Some(SemType::I32);
+                    }
+                    if let Some(tdef) = self.sema.tables.get(tid as usize) {
+                        if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
+                            let elem_id = self.sema.type_id_of(col.ty);
+                            return Some(SemType::Slice(elem_id));
+                        }
                     }
                 }
                 if let Some(SemType::Slice(_)) = self.infer_expr_sem_type(base) {
@@ -1600,7 +1617,12 @@ impl<'a> Arm64Compiler<'a> {
                             }
                         }
                         None => {
-                            if size <= 4 {
+                            if size == 16 {
+                                self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X11);
+                                self.asm.mov_reg_mem(AReg::X11, AReg::X10, 8);
+                                self.asm.mov_mem_reg(b_reg, (offset + 8) as i32, AReg::X11);
+                            } else if size <= 4 {
                                 self.asm.mov_mem_reg32(b_reg, offset as i32, AReg::X10);
                             } else {
                                 self.asm.mov_mem_reg(b_reg, offset as i32, AReg::X10);
@@ -2359,13 +2381,27 @@ impl<'a> Arm64Compiler<'a> {
                                 AReg::X11
                             }
                         };
-                        if let Some(SemType::Table(_)) = self.var_types.get(ename) {
+                        if let Some(SemType::Table(tid)) = self.var_types.get(ename) {
                             if vname == "count" || vname == "rows" {
                                 self.asm.mov_reg_mem32(AReg::X0, b_reg, 0);
                                 return AReg::X0;
                             } else if vname == "capacity" {
                                 self.asm.mov_reg_mem32(AReg::X0, b_reg, 4);
                                 return AReg::X0;
+                            }
+                            if let Some(tdef) = self.sema.tables.get(*tid as usize) {
+                                if let Some(col) = tdef.columns.iter().find(|c| c.name == vname) {
+                                    let col_bit = col.bit_idx;
+                                    self.asm.mov_reg_mem(AReg::X10, b_reg, 32);
+                                    self.asm.mov_reg_mem(AReg::X10, AReg::X10, (col_bit as i32) * 8);
+                                    self.asm.mov_reg_mem32(AReg::X11, b_reg, 4);
+                                    let off = self.reg_alloc.alloc_stack_bytes(16);
+                                    self.asm.lea_reg_mem(AReg::X1, AReg::X29, -off);
+                                    self.asm.mov_mem_reg(AReg::X1, 0, AReg::X10);
+                                    self.asm.mov_mem_reg(AReg::X1, 8, AReg::X11);
+                                    self.asm.mov_reg_reg(AReg::X0, AReg::X1);
+                                    return AReg::X0;
+                                }
                             }
                         }
                         if let Some(SemType::Slice(_)) = self.var_types.get(ename) {
@@ -2383,7 +2419,9 @@ impl<'a> Arm64Compiler<'a> {
                             self.sema.struct_map.get(ename).and_then(|&sid| self.sema.structs.get(sid as usize).map(|s| s.name.as_str()))
                         };
                         let (offset, size) = self.sema.find_field(sname, vname);
-                        if size <= 4 {
+                        if size == 16 {
+                            self.asm.lea_reg_mem(AReg::X0, b_reg, offset as i32);
+                        } else if size <= 4 {
                             self.asm.mov_reg_mem32(AReg::X0, b_reg, offset as i32);
                         } else {
                             self.asm.mov_reg_mem(AReg::X0, b_reg, offset as i32);
@@ -3165,7 +3203,7 @@ impl<'a> Arm64Compiler<'a> {
                         }
                     }
                 }
-                if let Some(SemType::Table(_)) = self.infer_expr_sem_type(base) {
+                if let Some(SemType::Table(tid)) = self.infer_expr_sem_type(base) {
                     let b_reg = self.compile_expr(base);
                     if fname == "count" || fname == "rows" {
                         self.asm.mov_reg_mem32(AReg::X0, b_reg, 0);
@@ -3173,6 +3211,20 @@ impl<'a> Arm64Compiler<'a> {
                     } else if fname == "capacity" {
                         self.asm.mov_reg_mem32(AReg::X0, b_reg, 4);
                         return AReg::X0;
+                    }
+                    if let Some(tdef) = self.sema.tables.get(tid as usize) {
+                        if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
+                            let col_bit = col.bit_idx;
+                            self.asm.mov_reg_mem(AReg::X10, b_reg, 32);
+                            self.asm.mov_reg_mem(AReg::X10, AReg::X10, (col_bit as i32) * 8);
+                            self.asm.mov_reg_mem32(AReg::X11, b_reg, 4);
+                            let off = self.reg_alloc.alloc_stack_bytes(16);
+                            self.asm.lea_reg_mem(AReg::X1, AReg::X29, -off);
+                            self.asm.mov_mem_reg(AReg::X1, 0, AReg::X10);
+                            self.asm.mov_mem_reg(AReg::X1, 8, AReg::X11);
+                            self.asm.mov_reg_reg(AReg::X0, AReg::X1);
+                            return AReg::X0;
+                        }
                     }
                 }
                 if let Some(SemType::Slice(_)) = self.infer_expr_sem_type(base) {
@@ -3192,7 +3244,9 @@ impl<'a> Arm64Compiler<'a> {
                     self.sema.find_field(sname, fname)
                 };
                 let b_reg = self.compile_expr(base);
-                if size <= 4 {
+                if size == 16 {
+                    self.asm.lea_reg_mem(AReg::X0, b_reg, offset as i32);
+                } else if size <= 4 {
                     self.asm.mov_reg_mem32(AReg::X0, b_reg, offset as i32);
                 } else {
                     self.asm.mov_reg_mem(AReg::X0, b_reg, offset as i32);
@@ -3665,7 +3719,12 @@ impl<'a> Arm64Compiler<'a> {
                                 let size = f.ty.size_bytes(&self.sema);
                                 let val_reg = self.compile_expr_with_type(arg, Some(f.ty));
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
-                                if size <= 4 {
+                                if size == 16 {
+                                    self.asm.mov_reg_mem(AReg::X10, val_reg, 0);
+                                    self.asm.mov_mem_reg(AReg::X1, f.offset as i32, AReg::X10);
+                                    self.asm.mov_reg_mem(AReg::X10, val_reg, 8);
+                                    self.asm.mov_mem_reg(AReg::X1, (f.offset + 8) as i32, AReg::X10);
+                                } else if size <= 4 {
                                     self.asm.mov_mem_reg32(AReg::X1, f.offset as i32, val_reg);
                                 } else {
                                     self.asm.mov_mem_reg(AReg::X1, f.offset as i32, val_reg);
@@ -3906,7 +3965,12 @@ impl<'a> Arm64Compiler<'a> {
                                 let val_reg = self.compile_expr_with_type(a.value, Some(f.ty));
                                 let size = f.size;
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
-                                if size <= 4 {
+                                if size == 16 {
+                                    self.asm.mov_reg_mem(AReg::X10, val_reg, 0);
+                                    self.asm.mov_mem_reg(AReg::X1, f.offset as i32, AReg::X10);
+                                    self.asm.mov_reg_mem(AReg::X10, val_reg, 8);
+                                    self.asm.mov_mem_reg(AReg::X1, (f.offset + 8) as i32, AReg::X10);
+                                } else if size <= 4 {
                                     self.asm.mov_mem_reg32(AReg::X1, f.offset as i32, val_reg);
                                 } else {
                                     self.asm.mov_mem_reg(AReg::X1, f.offset as i32, val_reg);

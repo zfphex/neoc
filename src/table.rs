@@ -29,9 +29,11 @@ pub struct TableHeader {
 pub struct TableStorage {
     pub header: TableHeader,
     pub num_columns: u32,
-    pub column_elem_sizes: Vec<usize>,
     pub slots_capacity: u32,
+    pub is_region: bool,
+    pub col_sizes_ptr: *mut usize,
     pub columns: Vec<*mut u8>,
+    pub column_elem_sizes: Vec<usize>,
 }
 
 impl std::ops::Deref for TableStorage {
@@ -86,12 +88,89 @@ impl TableStorage {
             columns: columns.as_mut_ptr(),
         };
 
-        Self {
+        let mut storage = Self {
             header,
             num_columns,
-            column_elem_sizes: column_elem_sizes.to_vec(),
             slots_capacity: capacity,
+            is_region: false,
+            col_sizes_ptr: std::ptr::null_mut(),
             columns,
+            column_elem_sizes: column_elem_sizes.to_vec(),
+        };
+        storage.col_sizes_ptr = storage.column_elem_sizes.as_mut_ptr();
+        storage
+    }
+
+    pub fn new_in_region(
+        region: &mut crate::region::Region,
+        column_elem_sizes: &[usize],
+        initial_cap: u32,
+    ) -> *mut TableHeader {
+        let capacity = if initial_cap == 0 { 64 } else { (initial_cap + 15) & !15 };
+        let num_columns = column_elem_sizes.len() as u32;
+
+        let slots_bytes = (capacity as usize) * std::mem::size_of::<Slot>();
+        let slots = region.alloc(slots_bytes, std::mem::align_of::<Slot>()) as *mut Slot;
+        unsafe {
+            std::ptr::write_bytes(slots as *mut u8, 0, slots_bytes);
+            for i in 0..capacity {
+                let next = if i + 1 < capacity { i + 1 } else { u32::MAX };
+                (*slots.add(i as usize)).dense_idx = next;
+                (*slots.add(i as usize)).generation = 1;
+            }
+        }
+
+        let dense_bytes = (capacity as usize) * std::mem::size_of::<u32>();
+        let dense_to_slot = region.alloc(dense_bytes, std::mem::align_of::<u32>()) as *mut u32;
+        unsafe {
+            std::ptr::write_bytes(dense_to_slot as *mut u8, 0, dense_bytes);
+        }
+
+        let cols_array_bytes = (num_columns as usize) * std::mem::size_of::<*mut u8>();
+        let columns_ptr = region.alloc(cols_array_bytes.max(8), 8) as *mut *mut u8;
+
+        let sizes_array_bytes = (num_columns as usize) * std::mem::size_of::<usize>();
+        let elem_sizes_ptr = region.alloc(sizes_array_bytes.max(8), 8) as *mut usize;
+
+        unsafe {
+            for (i, &elem_size) in column_elem_sizes.iter().enumerate() {
+                *elem_sizes_ptr.add(i) = elem_size;
+                let padded_rows = ((capacity + 15) & !15) as usize;
+                let col_bytes = ((padded_rows * elem_size + 63) & !63).max(64);
+                let col_ptr = region.alloc(col_bytes, 64);
+                std::ptr::write_bytes(col_ptr, 0, col_bytes);
+                *columns_ptr.add(i) = col_ptr;
+            }
+        }
+
+        let header = TableHeader {
+            count: 0,
+            capacity,
+            free_head: 0,
+            slots,
+            dense_to_slot,
+            columns: columns_ptr,
+        };
+
+        let storage_ptr = region.alloc(
+            std::mem::size_of::<TableStorage>(),
+            std::mem::align_of::<TableStorage>(),
+        ) as *mut TableStorage;
+
+        unsafe {
+            std::ptr::write(
+                storage_ptr,
+                TableStorage {
+                    header,
+                    num_columns,
+                    slots_capacity: capacity,
+                    is_region: true,
+                    col_sizes_ptr: elem_sizes_ptr,
+                    columns: Vec::new(),
+                    column_elem_sizes: Vec::new(),
+                },
+            );
+            &mut (*storage_ptr).header as *mut TableHeader
         }
     }
 
@@ -100,6 +179,47 @@ impl TableStorage {
             return;
         }
         let padded_cap = ((new_cap + 15) & !15) as usize;
+
+        if self.is_region {
+            crate::runtime::RUNTIME_REGION.with(|r| {
+                let mut reg = r.borrow_mut();
+                let new_slots_bytes = padded_cap * std::mem::size_of::<Slot>();
+                let new_slots = reg.alloc(new_slots_bytes, std::mem::align_of::<Slot>()) as *mut Slot;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.header.slots, new_slots, self.slots_capacity as usize);
+                    for i in self.slots_capacity as usize..padded_cap {
+                        let next = if i + 1 < padded_cap { (i + 1) as u32 } else { self.header.free_head };
+                        (*new_slots.add(i)).dense_idx = next;
+                        (*new_slots.add(i)).generation = 1;
+                    }
+                }
+                self.header.free_head = self.slots_capacity;
+                self.header.slots = new_slots;
+
+                let new_dense_bytes = padded_cap * std::mem::size_of::<u32>();
+                let new_dense = reg.alloc(new_dense_bytes, std::mem::align_of::<u32>()) as *mut u32;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.header.dense_to_slot, new_dense, self.header.count as usize);
+                }
+                self.header.dense_to_slot = new_dense;
+
+                for c_idx in 0..self.num_columns as usize {
+                    let elem_size = unsafe { *self.col_sizes_ptr.add(c_idx) };
+                    let new_bytes = ((padded_cap * elem_size + 63) & !63).max(64);
+                    let new_col = reg.alloc(new_bytes, 64);
+                    unsafe {
+                        std::ptr::write_bytes(new_col, 0, new_bytes);
+                        let old_col = *self.header.columns.add(c_idx);
+                        std::ptr::copy_nonoverlapping(old_col, new_col, self.header.count as usize * elem_size);
+                        *self.header.columns.add(c_idx) = new_col;
+                    }
+                }
+
+                self.header.capacity = padded_cap as u32;
+                self.slots_capacity = padded_cap as u32;
+            });
+            return;
+        }
 
         let old_slots_layout = Layout::array::<Slot>(self.slots_capacity as usize).unwrap();
         let new_slots_layout = Layout::array::<Slot>(padded_cap).unwrap();
@@ -146,6 +266,7 @@ impl TableStorage {
         self.header.capacity = padded_cap as u32;
         self.slots_capacity = padded_cap as u32;
         self.header.columns = self.columns.as_mut_ptr();
+        self.col_sizes_ptr = self.column_elem_sizes.as_mut_ptr();
     }
 
     pub fn spawn(&mut self) -> Handle {
@@ -193,8 +314,9 @@ impl TableStorage {
             let last_dense = self.header.count - 1;
 
             if victim_dense != last_dense {
-                for (c_idx, &col_ptr) in self.columns.iter().enumerate() {
-                    let elem_size = self.column_elem_sizes[c_idx];
+                for c_idx in 0..self.num_columns as usize {
+                    let elem_size = *self.col_sizes_ptr.add(c_idx);
+                    let col_ptr = *self.header.columns.add(c_idx);
                     let src = col_ptr.add(last_dense as usize * elem_size);
                     let dst = col_ptr.add(victim_dense as usize * elem_size);
                     std::ptr::copy_nonoverlapping(src, dst, elem_size);
@@ -232,7 +354,7 @@ impl TableStorage {
     }
 
     pub fn column_ptr(&self, col_idx: usize) -> *mut u8 {
-        self.columns[col_idx]
+        unsafe { *self.header.columns.add(col_idx) }
     }
 
     pub fn as_header(&mut self) -> TableHeader {
@@ -246,7 +368,7 @@ impl TableStorage {
 
 impl Drop for TableStorage {
     fn drop(&mut self) {
-        if self.header.capacity == 0 {
+        if self.is_region || self.header.capacity == 0 {
             return;
         }
         unsafe {
