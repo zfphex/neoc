@@ -386,3 +386,120 @@ fn main() -> int:
     );
 }
 
+#[test]
+fn test_syntax_error_lazy_function_body_diagnostic_rendering() {
+    let src = "struct Rect:\n    x: f32\n\nfn rect_contains(r: Rect, px: f32) -> bool:\n    return px >= r.x & px < 10.0\n";
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+    assert!(parser.diagnostics.is_empty(), "Header parsing should succeed for lazy bodies");
+
+    let mut sema = Sema::new();
+    sema.register_signatures(&arena, src, decls);
+
+    let mut compiler = Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(!module.errors.is_empty(), "Expected syntax error in lazy body parsing");
+
+    let err = &module.errors[0];
+    assert!(err.contains("error"), "Expected 'error' in diagnostic");
+    assert!(err.contains("Unexpected token '&' in function body"));
+    assert!(err.contains("5:22"), "Expected line 5 column 22 location pointer");
+    assert!(err.contains("\x1b[1;31m"), "Expected ANSI bold red escape code");
+    assert!(err.contains("\x1b[1;34m"), "Expected ANSI bold blue/cyan escape code");
+    // Ensure the snippet is ONLY line 5, not the entire source file
+    assert!(!err.contains("struct Rect"), "Diagnostic snippet must not dump the whole file");
+    assert!(err.contains("return px >= r.x & px < 10.0"), "Diagnostic snippet must show line 5");
+}
+
+#[test]
+fn test_no_duplicate_error_on_missing_struct_field_in_return() {
+    let src = "struct Rect:\n    x: f32\nfn rect_contains(r: Rect) -> bool:\n    return r.xa > 0.0\n";
+    let errors = collect_all_errors(src);
+    let count = errors.iter().filter(|e| e.contains("Struct 'Rect' has no field 'xa'")).count();
+    assert_eq!(count, 1, "Expected 'Struct Rect has no field xa' to appear exactly once, got: {:?}", errors);
+}
+
+#[test]
+fn test_semantic_missing_field_shows_source_location_and_snippet() {
+    let src = "struct Rect:\n    x: f32\n\nfn rect_contains(r: Rect) -> bool:\n    return r.xa > 0.0\n";
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new().with_file_name("demo.neo").with_source_map(tokens.source_map.clone());
+    sema.register_signatures(&arena, src, decls);
+
+    let mut compiler = Compiler::new(&mut arena, src, &sema)
+        .with_tokens(&tokens)
+        .with_source_map(&tokens.source_map)
+        .with_file_name("demo.neo");
+    let module = compiler.compile_program(decls);
+
+    let err = module.errors.iter().find(|e| e.contains("Struct 'Rect' has no field 'xa'")).expect("Missing field error");
+    assert!(err.contains("demo.neo:5:14"), "Expected demo.neo:5:14 location, got:\n{}", err);
+    assert!(err.contains("return r.xa > 0.0"), "Expected line 5 snippet, got:\n{}", err);
+    assert!(err.contains("^~"), "Expected caret pointer under xa, got:\n{}", err);
+    assert!(err.contains("\x1b[1;31m"), "Expected ANSI color escapes, got:\n{}", err);
+}
+
+#[test]
+fn test_semantic_undefined_variable_shows_source_location_and_snippet() {
+    let src = "fn test_func() -> i32:\n    let a = 10\n    return foo_bar + a\n";
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new().with_file_name("test.neo").with_source_map(tokens.source_map.clone());
+    sema.register_signatures(&arena, src, decls);
+
+    let mut compiler = Compiler::new(&mut arena, src, &sema)
+        .with_tokens(&tokens)
+        .with_source_map(&tokens.source_map)
+        .with_file_name("test.neo");
+    let module = compiler.compile_program(decls);
+
+    let err = module.errors.iter().find(|e| e.contains("Cannot find value 'foo_bar' in this scope")).expect("Undefined var error");
+    assert!(err.contains("test.neo:3:12"), "Expected test.neo:3:12 location, got:\n{}", err);
+    assert!(err.contains("return foo_bar + a"), "Expected line 3 snippet, got:\n{}", err);
+    assert!(err.contains("^~~~~~~"), "Expected caret pointer under foo_bar, got:\n{}", err);
+}
+
+#[test]
+fn test_semantic_binary_type_mismatch_shows_source_location_and_snippet() {
+    let src = "fn test_func() -> i32:\n    let a = 10\n    let b = \"hello\"\n    return a + b\n";
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src).with_lazy_bodies(true);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new().with_file_name("binary.neo").with_source_map(tokens.source_map.clone());
+    sema.register_signatures(&arena, src, decls);
+
+    let mut compiler = Compiler::new(&mut arena, src, &sema)
+        .with_tokens(&tokens)
+        .with_source_map(&tokens.source_map)
+        .with_file_name("binary.neo");
+    let module = compiler.compile_program(decls);
+
+    let err = module.errors.iter().find(|e| e.contains("Mismatched operand types for 'Add'")).expect("Mismatched operands error");
+    assert!(err.contains("binary.neo:4:12"), "Expected binary.neo:4:12 location, got:\n{}", err);
+    assert!(err.contains("return a + b"), "Expected line 4 snippet, got:\n{}", err);
+    assert!(err.contains("^~~~~"), "Expected caret pointer under a + b, got:\n{}", err);
+}
+

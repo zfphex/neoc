@@ -58,9 +58,7 @@ struct Rect:
     h: f32
 
 fn rect_contains(r: Rect, px: f32, py: f32) -> bool:
-    if px >= r.x && px < (r.x + r.w) && py >= r.y && py < (r.y + r.h):
-        return true
-    return false
+    return px >= r.x && px < (r.x + r.w) && py >= r.y && py < (r.y + r.h)
 
 struct State:
     clicked: bool

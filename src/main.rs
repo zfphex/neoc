@@ -86,7 +86,11 @@ fn build_file(input_path: &Path, output_path: &Path) {
 
     if !sema.errors.is_empty() {
         for err in &sema.errors {
-            eprintln!("Error: {}", err);
+            if err.starts_with("\x1b[") || err.starts_with("error:") || err.starts_with("warning:") {
+                eprintln!("{}", err);
+            } else {
+                eprintln!("\x1b[1;31merror\x1b[0m\x1b[1m: {}\x1b[0m", err);
+            }
         }
         return;
     }
@@ -129,7 +133,11 @@ fn run_file(input_path: &Path) {
 
     if !sema.errors.is_empty() {
         for err in &sema.errors {
-            eprintln!("Error: {}", err);
+            if err.starts_with("\x1b[") || err.starts_with("error:") || err.starts_with("warning:") {
+                eprintln!("{}", err);
+            } else {
+                eprintln!("\x1b[1;31merror\x1b[0m\x1b[1m: {}\x1b[0m", err);
+            }
         }
         return;
     }

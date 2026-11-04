@@ -236,6 +236,7 @@ pub struct SetParamDef {
 
 pub struct FnDef {
     pub name: String,
+    pub name_span: (u32, u32),
     pub params: Vec<((u32, u32), SemType, PassMode)>,
     pub ret_type: SemType,
     pub from_source: Option<(u32, u32)>,
@@ -312,6 +313,8 @@ pub struct Sema {
     pub field_map: FxHashMap<String, (usize, usize)>,
     pub table_column_map: FxHashMap<String, u8>,
     pub errors: Vec<String>,
+    pub file_name: Option<String>,
+    pub source_map: Option<crate::token::SourceMap>,
 }
 
 impl Sema {
@@ -337,6 +340,8 @@ impl Sema {
             field_map: FxHashMap::default(),
             table_column_map: FxHashMap::default(),
             errors: Vec::new(),
+            file_name: None,
+            source_map: None,
         };
 
         sema.types.push(SemType::Void);
@@ -392,6 +397,33 @@ impl Sema {
         sema.proto_map.insert("scope".to_string(), scope_id);
 
         sema
+    }
+
+    pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
+        self.file_name = Some(file_name.into());
+        self
+    }
+
+    pub fn with_source_map(mut self, source_map: crate::token::SourceMap) -> Self {
+        self.source_map = Some(source_map);
+        self
+    }
+
+    pub fn push_error_at(&mut self, src: &str, span: (u32, u32), msg: impl Into<String>) {
+        let msg = msg.into();
+        if span.1 == 0 {
+            if !self.errors.contains(&msg) {
+                self.errors.push(msg);
+            }
+            return;
+        }
+        let diag = crate::diagnostic::Diagnostic::error(&msg, span);
+        let default_sm = crate::token::SourceMap::new();
+        let sm = self.source_map.as_ref().unwrap_or(&default_sm);
+        let formatted = diag.format(src, sm, self.file_name.as_deref());
+        if !self.errors.contains(&formatted) {
+            self.errors.push(formatted);
+        }
     }
 
     pub fn resolve_type_name(&self, name: &str) -> Option<SemType> {
@@ -518,7 +550,7 @@ impl Sema {
                     for p in field_slice {
                         let fname_str = &src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
                         if p.is_ref || p.is_mut {
-                            self.errors.push(format!("Struct {} field {} cannot be a borrow", sname_str, fname_str));
+                            self.push_error_at(src, p.name, format!("Struct {} field {} cannot be a borrow", sname_str, fname_str));
                         }
                         let fty = self.resolve_ast_type(arena, src, p.ty);
                         let size = fty.size_bytes(self);
@@ -616,7 +648,7 @@ impl Sema {
                             let sdef = &self.structs[sid as usize];
                             for sf in &sdef.fields {
                                 if bit_idx >= 64 {
-                                    self.errors.push(format!("Table {} exceeds maximum of 64 columns", tname));
+                                    self.push_error_at(src, name, format!("Table {} exceeds maximum of 64 columns", tname));
                                     break;
                                 }
                                 let col_name = format!("{}.{}", fname, sf.name);
@@ -633,7 +665,7 @@ impl Sema {
                             }
                         } else {
                             if bit_idx >= 64 {
-                                self.errors.push(format!("Table {} exceeds maximum of 64 columns", tname));
+                                self.push_error_at(src, name, format!("Table {} exceeds maximum of 64 columns", tname));
                                 break;
                             }
                             if !self.table_column_map.contains_key(&fname) {
@@ -809,13 +841,19 @@ impl Sema {
                                         };
                                         if pty == SemType::Error {
                                             let pname = &src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
-                                            local_errors.push(format!("Function {} parameter {} has unknown type", fname, pname));
+                                            let diag = crate::diagnostic::Diagnostic::error(format!("Function {} parameter {} has unknown type", fname, pname), p.name);
+                                            let default_sm = crate::token::SourceMap::new();
+                                            let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
+                                            local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
                                         }
                                         fparams.push((p.name, pty, mode));
                                     }
                                     let ret_ty = return_type.map(|t| sema_ref.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
                                     if ret_ty == SemType::Error {
-                                        local_errors.push(format!("Function {} has unknown return type", fname));
+                                        let diag = crate::diagnostic::Diagnostic::error(format!("Function {} has unknown return type", fname), name);
+                                        let default_sm = crate::token::SourceMap::new();
+                                        let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
+                                        local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
                                     }
                                     let from_src = from_source;
                                     let has_slice_return = match ret_ty {
@@ -830,7 +868,10 @@ impl Sema {
                                         _ => false,
                                     };
                                     if has_slice_return && from_src.is_none() {
-                                        local_errors.push(format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname));
+                                        let diag = crate::diagnostic::Diagnostic::error(format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname), name);
+                                        let default_sm = crate::token::SourceMap::new();
+                                        let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
+                                        local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
                                     }
 
                                     let set_slice = arena.set_param_slice(set_params);
@@ -853,6 +894,7 @@ impl Sema {
 
                                     local_funcs.push((idx, FnDef {
                                         name: fname,
+                                        name_span: name,
                                         params: fparams,
                                         ret_type: ret_ty,
                                         from_source: from_src,
@@ -910,13 +952,13 @@ impl Sema {
                         };
                         if pty == SemType::Error {
                             let pname = &src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
-                            self.errors.push(format!("Function {} parameter {} has unknown type", fname, pname));
+                            self.push_error_at(src, p.name, format!("Function {} parameter {} has unknown type", fname, pname));
                         }
                         fparams.push((p.name, pty, mode));
                     }
                     let ret_ty = return_type.map(|t| self.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
                     if ret_ty == SemType::Error {
-                        self.errors.push(format!("Function {} has unknown return type", fname));
+                        self.push_error_at(src, name, format!("Function {} has unknown return type", fname));
                     }
                     let from_src = from_source;
                     let has_slice_return = match ret_ty {
@@ -931,7 +973,7 @@ impl Sema {
                         _ => false,
                     };
                     if has_slice_return && from_src.is_none() {
-                        self.errors.push(format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname));
+                        self.push_error_at(src, name, format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname));
                     }
 
                     let set_slice = arena.set_param_slice(set_params);
@@ -955,6 +997,7 @@ impl Sema {
                     let fid = self.functions.len() as u32;
                     self.functions.push(FnDef {
                         name: fname.clone(),
+                        name_span: name,
                         params: fparams,
                         ret_type: ret_ty,
                         from_source: from_src,
@@ -969,6 +1012,8 @@ impl Sema {
 
     pub fn validate_all_functions(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
         let mut validator = FunctionValidator::new();
+        validator.file_name = self.file_name.clone();
+        validator.source_map = self.source_map.clone();
         let decl_slice = arena.decl_slice(decls);
         for &decl_id in decl_slice {
             if let DeclKind::Function { name, body, .. } = arena.decls[decl_id.0 as usize] {
@@ -991,6 +1036,8 @@ impl Sema {
         body: List<StmtId>,
     ) {
         let mut validator = FunctionValidator::new();
+        validator.file_name = self.file_name.clone();
+        validator.source_map = self.source_map.clone();
         validator.validate_function(self, arena, src, fn_id, body);
         self.errors.extend(validator.errors);
     }
@@ -1333,10 +1380,12 @@ fn runtime_builtin_return_type(name: &str) -> SemType {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct FunctionValidator {
     pub vars: Vec<VarInfo>,
     pub errors: Vec<String>,
+    pub file_name: Option<String>,
+    pub source_map: Option<crate::token::SourceMap>,
 }
 
 impl FunctionValidator {
@@ -1344,6 +1393,234 @@ impl FunctionValidator {
         Self {
             vars: Vec::with_capacity(64),
             errors: Vec::new(),
+            file_name: None,
+            source_map: None,
+        }
+    }
+
+    pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
+        self.file_name = Some(file_name.into());
+        self
+    }
+
+    pub fn with_source_map(mut self, source_map: crate::token::SourceMap) -> Self {
+        self.source_map = Some(source_map);
+        self
+    }
+
+    pub fn push_error_at(&mut self, src: &str, span: (u32, u32), msg: impl Into<String>) {
+        let msg = msg.into();
+        if span.1 == 0 {
+            if !self.errors.contains(&msg) {
+                self.errors.push(msg);
+            }
+            return;
+        }
+        let diag = crate::diagnostic::Diagnostic::error(&msg, span);
+        let default_sm = crate::token::SourceMap::new();
+        let sm = self.source_map.as_ref().unwrap_or(&default_sm);
+        let formatted = diag.format(src, sm, self.file_name.as_deref());
+        if !self.errors.contains(&formatted) {
+            self.errors.push(formatted);
+        }
+    }
+
+    pub fn expr_span(&self, arena: &AstArena, expr_id: ExprId) -> (u32, u32) {
+        if (expr_id.0 as usize) >= arena.exprs.len() {
+            return (0, 0);
+        }
+        match arena.exprs[expr_id.0 as usize] {
+            ExprKind::Ident(s, l) => (s, l),
+            ExprKind::StringLit(s, l) => (s, l),
+            ExprKind::FieldAccess(base, field_span) => {
+                let base_span = self.expr_span(arena, base);
+                if base_span.1 > 0 {
+                    let start = base_span.0;
+                    let end = field_span.0 + field_span.1;
+                    (start, end.saturating_sub(start).max(1))
+                } else {
+                    field_span
+                }
+            }
+            ExprKind::MethodCall(base, method_span, _) => {
+                let base_span = self.expr_span(arena, base);
+                if base_span.1 > 0 {
+                    let start = base_span.0;
+                    let end = method_span.0 + method_span.1;
+                    (start, end.saturating_sub(start).max(1))
+                } else {
+                    method_span
+                }
+            }
+            ExprKind::Binary(_, lhs, rhs) => {
+                let l_span = self.expr_span(arena, lhs);
+                let r_span = self.expr_span(arena, rhs);
+                if l_span.1 > 0 && r_span.1 > 0 {
+                    let start = l_span.0.min(r_span.0);
+                    let end = (l_span.0 + l_span.1).max(r_span.0 + r_span.1);
+                    (start, end.saturating_sub(start).max(1))
+                } else if l_span.1 > 0 {
+                    l_span
+                } else if r_span.1 > 0 {
+                    r_span
+                } else {
+                    (0, 0)
+                }
+            }
+            ExprKind::Unary(_, sub) => self.expr_span(arena, sub),
+            ExprKind::Call(callee, args) => {
+                let c_span = self.expr_span(arena, callee);
+                let arg_slice = arena.expr_slice(args);
+                if let Some(&last) = arg_slice.last() {
+                    let last_span = self.expr_span(arena, last);
+                    if c_span.1 > 0 && last_span.1 > 0 {
+                        let start = c_span.0;
+                        let end = last_span.0 + last_span.1;
+                        (start, end.saturating_sub(start).max(1))
+                    } else if c_span.1 > 0 {
+                        c_span
+                    } else {
+                        last_span
+                    }
+                } else {
+                    c_span
+                }
+            }
+            ExprKind::NamedCall(callee, args) => {
+                let c_span = self.expr_span(arena, callee);
+                let arg_slice = arena.named_arg_slice(args);
+                if let Some(last) = arg_slice.last() {
+                    let last_span = self.expr_span(arena, last.value);
+                    if c_span.1 > 0 && last_span.1 > 0 {
+                        let start = c_span.0;
+                        let end = last_span.0 + last_span.1;
+                        (start, end.saturating_sub(start).max(1))
+                    } else if c_span.1 > 0 {
+                        c_span
+                    } else {
+                        last_span
+                    }
+                } else {
+                    c_span
+                }
+            }
+            ExprKind::IndexAccess(base, idx) => {
+                let b_span = self.expr_span(arena, base);
+                let i_span = self.expr_span(arena, idx);
+                if b_span.1 > 0 && i_span.1 > 0 {
+                    let start = b_span.0;
+                    let end = i_span.0 + i_span.1;
+                    (start, end.saturating_sub(start).max(1))
+                } else if b_span.1 > 0 {
+                    b_span
+                } else {
+                    i_span
+                }
+            }
+            ExprKind::Path(spans) => {
+                let slice = arena.span_slice(spans);
+                if let (Some(first), Some(last)) = (slice.first(), slice.last()) {
+                    let start = first.0;
+                    let end = last.0 + last.1;
+                    (start, end.saturating_sub(start).max(1))
+                } else {
+                    (0, 0)
+                }
+            }
+            ExprKind::Cast(sub, _) => self.expr_span(arena, sub),
+            ExprKind::Try(sub) => self.expr_span(arena, sub),
+            ExprKind::GenericInst(base, _) => self.expr_span(arena, base),
+            ExprKind::Spawn(sub) => self.expr_span(arena, sub),
+            ExprKind::If(cond, _, _) => self.expr_span(arena, cond),
+            ExprKind::IfLet(_, expr, _, _) => self.expr_span(arena, expr),
+            ExprKind::Match(expr, _) => self.expr_span(arena, expr),
+            ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) => (0, 0),
+        }
+    }
+
+    pub fn pattern_span(&self, arena: &AstArena, pat_id: PatternId) -> (u32, u32) {
+        if (pat_id.0 as usize) >= arena.patterns.len() {
+            return (0, 0);
+        }
+        match arena.patterns[pat_id.0 as usize] {
+            PatternKind::Wildcard => (0, 0),
+            PatternKind::LitInt(_) | PatternKind::LitBool(_) | PatternKind::Range(_, _) => (0, 0),
+            PatternKind::LitString(s, l) => (s, l),
+            PatternKind::Ident(span) => span,
+            PatternKind::Path(s1, s2) => {
+                let start = s1.0;
+                let end = s2.0 + s2.1;
+                (start, end.saturating_sub(start).max(1))
+            }
+            PatternKind::TupleOrCall(span, _) => span,
+            PatternKind::Typed(span, _) => span,
+            PatternKind::Or(sub_pats) => {
+                let slice = arena.pattern_slice(sub_pats);
+                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
+                    let s1 = self.pattern_span(arena, first);
+                    let s2 = self.pattern_span(arena, last);
+                    if s1.1 > 0 && s2.1 > 0 {
+                        let start = s1.0.min(s2.0);
+                        let end = (s1.0 + s1.1).max(s2.0 + s2.1);
+                        (start, end.saturating_sub(start).max(1))
+                    } else if s1.1 > 0 {
+                        s1
+                    } else {
+                        s2
+                    }
+                } else {
+                    (0, 0)
+                }
+            }
+        }
+    }
+
+    pub fn stmt_span(&self, arena: &AstArena, stmt_id: StmtId) -> (u32, u32) {
+        if (stmt_id.0 as usize) >= arena.stmts.len() {
+            return (0, 0);
+        }
+        match arena.stmts[stmt_id.0 as usize] {
+            StmtKind::VarDecl { name, init, .. } => {
+                if let Some(ie) = init {
+                    let ispan = self.expr_span(arena, ie);
+                    if ispan.1 > 0 {
+                        let end = ispan.0 + ispan.1;
+                        (name.0, end.saturating_sub(name.0).max(name.1))
+                    } else {
+                        name
+                    }
+                } else {
+                    name
+                }
+            }
+            StmtKind::Assign { target, value, .. } => {
+                let tspan = self.expr_span(arena, target);
+                let vspan = self.expr_span(arena, value);
+                if tspan.1 > 0 && vspan.1 > 0 {
+                    let start = tspan.0;
+                    let end = vspan.0 + vspan.1;
+                    (start, end.saturating_sub(start).max(1))
+                } else if tspan.1 > 0 {
+                    tspan
+                } else {
+                    vspan
+                }
+            }
+            StmtKind::Expr(e) => self.expr_span(arena, e),
+            StmtKind::Return(Some(e)) => self.expr_span(arena, e),
+            StmtKind::Return(None) => (0, 0),
+            StmtKind::Loop { var, range, .. } | StmtKind::ParallelLoop { var, range, .. } => {
+                let rspan = self.expr_span(arena, range);
+                if rspan.1 > 0 {
+                    let start = var.0;
+                    let end = rspan.0 + rspan.1;
+                    (start, end.saturating_sub(start).max(var.1))
+                } else {
+                    var
+                }
+            }
+            StmtKind::With { target, .. } => self.expr_span(arena, target),
+            _ => (0, 0),
         }
     }
 
@@ -1670,7 +1947,7 @@ impl FunctionValidator {
                 let name = &src[s as usize..s as usize + l as usize];
                 if let Some(idx) = self.find_var(src, name) {
                     if self.vars[idx].state == VarState::Moved {
-                        self.errors.push(format!("Use of moved value: {}", name));
+                        self.push_error_at(src, (s, l), format!("Use of moved value: {}", name));
                     }
                     self.vars[idx].ty
                 } else if let Some(&fid) = sema.fn_map.get(name) {
@@ -1684,7 +1961,7 @@ impl FunctionValidator {
                 } else if is_runtime_builtin(name) {
                     runtime_builtin_return_type(name)
                 } else {
-                    self.errors.push(format!("Cannot find value '{}' in this scope", name));
+                    self.push_error_at(src, (s, l), format!("Cannot find value '{}' in this scope", name));
                     SemType::Error
                 }
             }
@@ -1694,19 +1971,20 @@ impl FunctionValidator {
                 if l_ty == SemType::Error || r_ty == SemType::Error {
                     return SemType::Error;
                 }
+                let span = self.expr_span(arena, expr_id);
                 if (matches!(l_ty, SemType::Slice(_)) || matches!(r_ty, SemType::Slice(_))) && !matches!(op, BinaryOp::Range) {
-                    self.errors.push(format!("Binary operation {:?} is not allowed on slice type", op));
+                    self.push_error_at(src, span, format!("Binary operation {:?} is not allowed on slice type", op));
                     return SemType::Error;
                 }
                 if matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr) {
                     if l_ty != SemType::Bool || r_ty != SemType::Bool {
-                        self.errors.push(format!("Logical operator '{:?}' requires Bool operands, found {:?} and {:?}", op, l_ty, r_ty));
+                        self.push_error_at(src, span, format!("Logical operator '{:?}' requires Bool operands, found {:?} and {:?}", op, l_ty, r_ty));
                         return SemType::Error;
                     }
                     return SemType::Bool;
                 }
                 if !self.types_compatible(sema, l_ty, r_ty) && !self.types_compatible(sema, r_ty, l_ty) {
-                    self.errors.push(format!("Mismatched operand types for '{:?}': expected {:?}, found {:?}", op, l_ty, r_ty));
+                    self.push_error_at(src, span, format!("Mismatched operand types for '{:?}': expected {:?}, found {:?}", op, l_ty, r_ty));
                     return SemType::Error;
                 }
                 match op {
@@ -1737,10 +2015,11 @@ impl FunctionValidator {
                 if sub_ty == SemType::Error {
                     return SemType::Error;
                 }
+                let span = self.expr_span(arena, expr_id);
                 match op {
                     UnaryOp::Not => {
                         if sub_ty != SemType::Bool && !matches!(sub_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
-                            self.errors.push(format!("Cannot apply 'not' to type {:?}", sub_ty));
+                            self.push_error_at(src, span, format!("Cannot apply 'not' to type {:?}", sub_ty));
                             SemType::Error
                         } else {
                             sub_ty
@@ -1748,7 +2027,7 @@ impl FunctionValidator {
                     }
                     UnaryOp::Neg => {
                         if !matches!(sub_ty, SemType::I32 | SemType::I64 | SemType::F32 | SemType::F64) {
-                            self.errors.push(format!("Cannot negate non-numeric type {:?}", sub_ty));
+                            self.push_error_at(src, span, format!("Cannot negate non-numeric type {:?}", sub_ty));
                             SemType::Error
                         } else {
                             sub_ty
@@ -1769,7 +2048,7 @@ impl FunctionValidator {
                     } else if let Some(&sid) = sema.struct_map.get(name) {
                         SemType::Struct(sid)
                     } else {
-                        self.errors.push(format!("Cannot find symbol '{}' in this scope", name));
+                        self.push_error_at(src, *first, format!("Cannot find symbol '{}' in this scope", name));
                         SemType::Error
                     }
                 } else if slice.len() == 2 {
@@ -1780,7 +2059,7 @@ impl FunctionValidator {
                         if edef.variant_map.contains_key(name1) {
                             SemType::Enum(eid)
                         } else {
-                            self.errors.push(format!("Enum '{}' has no variant '{}'", name0, name1));
+                            self.push_error_at(src, slice[1], format!("Enum '{}' has no variant '{}'", name0, name1));
                             SemType::Error
                         }
                     } else if let Some(idx) = self.find_var(src, name0) {
@@ -1791,7 +2070,7 @@ impl FunctionValidator {
                                 if let Some(f) = sdef.get_field(name1) {
                                     f.ty
                                 } else {
-                                    self.errors.push(format!("Struct '{}' has no field '{}'", sdef.name, name1));
+                                    self.push_error_at(src, slice[1], format!("Struct '{}' has no field '{}'", sdef.name, name1));
                                     SemType::Error
                                 }
                             }
@@ -1804,7 +2083,7 @@ impl FunctionValidator {
                                         let elem_id = sema.type_id_of(col.ty);
                                         SemType::Slice(elem_id)
                                     } else {
-                                        self.errors.push(format!("Table '{}' has no column '{}'", tdef.name, name1));
+                                        self.push_error_at(src, slice[1], format!("Table '{}' has no column '{}'", tdef.name, name1));
                                         SemType::Error
                                     }
                                 }
@@ -1815,7 +2094,7 @@ impl FunctionValidator {
                                 } else if name1 == "len" {
                                     SemType::I32
                                 } else {
-                                    self.errors.push(format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
+                                    self.push_error_at(src, slice[1], format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
                                     SemType::Error
                                 }
                             }
@@ -1823,13 +2102,13 @@ impl FunctionValidator {
                                 if let Some(&(_offset, size)) = sema.field_map.get(name1) {
                                     if size == 8 { SemType::I64 } else { SemType::I32 }
                                 } else {
-                                    self.errors.push(format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
+                                    self.push_error_at(src, slice[1], format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
                                     SemType::Error
                                 }
                             }
                         }
                     } else {
-                        self.errors.push(format!("Unknown identifier '{}' in path '{}.{}'", name0, name0, name1));
+                        self.push_error_at(src, slice[0], format!("Unknown identifier '{}' in path '{}.{}'", name0, name0, name1));
                         SemType::Error
                     }
                 } else {
@@ -1849,7 +2128,7 @@ impl FunctionValidator {
                             }
                         }
                     }
-                    self.errors.push(format!("Unrecognized path expression with {} components", slice.len()));
+                    self.push_error_at(src, self.expr_span(arena, expr_id), format!("Unrecognized path expression with {} components", slice.len()));
                     SemType::Error
                 }
             }
@@ -1869,7 +2148,7 @@ impl FunctionValidator {
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
                             let arg_slice = arena.expr_slice(args);
                             if arg_slice.len() != fdef.params.len() {
-                                self.errors.push(format!("Function '{}' expects {} arguments, found {}", cname, fdef.params.len(), arg_slice.len()));
+                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Function '{}' expects {} arguments, found {}", cname, fdef.params.len(), arg_slice.len()));
                             }
                             let mut temporary_borrows = [0usize; 8];
                             let mut temp_borrow_count = 0;
@@ -1877,7 +2156,7 @@ impl FunctionValidator {
                                 let arg_ty = self.infer_expr_type(sema, arena, src, arg);
                                 if let Some(param) = fdef.params.get(i) {
                                     if !self.types_compatible(sema, arg_ty, param.1) {
-                                        self.errors.push(format!("Argument {} to function '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, param.1));
+                                        self.push_error_at(src, self.expr_span(arena, arg), format!("Argument {} to function '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, param.1));
                                     }
                                     let mode = param.2;
                                     if let Some(root) = self.get_expr_root_ident(arena, src, arg) {
@@ -1885,12 +2164,12 @@ impl FunctionValidator {
                                             match mode {
                                                 PassMode::Own => {
                                                     if let Err(e) = self.check_borrow_move(src, vidx) {
-                                                        self.errors.push(e);
+                                                        self.push_error_at(src, self.expr_span(arena, arg), e);
                                                     }
                                                 }
                                                 PassMode::BorrowMut => {
                                                     if let Err(e) = self.check_borrow_mut(src, vidx) {
-                                                        self.errors.push(e);
+                                                        self.push_error_at(src, self.expr_span(arena, arg), e);
                                                     } else if temp_borrow_count < 8 {
                                                         temporary_borrows[temp_borrow_count] = vidx;
                                                         temp_borrow_count += 1;
@@ -1900,7 +2179,7 @@ impl FunctionValidator {
                                                     if vidx < self.vars.len() {
                                                         if self.vars[vidx].state == VarState::Moved {
                                                             let vname = &src[self.vars[vidx].span.0 as usize..self.vars[vidx].span.0 as usize + self.vars[vidx].span.1 as usize];
-                                                            self.errors.push(format!("Use of moved value: {}", vname));
+                                                            self.push_error_at(src, self.expr_span(arena, arg), format!("Use of moved value: {}", vname));
                                                         } else {
                                                             self.vars[vidx].borrow_count += 1;
                                                             if temp_borrow_count < 8 {
@@ -1927,13 +2206,13 @@ impl FunctionValidator {
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
                             let arg_slice = arena.expr_slice(args);
                             if arg_slice.len() != sdef.fields.len() {
-                                self.errors.push(format!("Struct '{}' expects {} fields, found {}", cname, sdef.fields.len(), arg_slice.len()));
+                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Struct '{}' expects {} fields, found {}", cname, sdef.fields.len(), arg_slice.len()));
                             }
                             for (i, &arg) in arg_slice.iter().enumerate() {
                                 let arg_ty = self.infer_expr_type(sema, arena, src, arg);
                                 if let Some(f) = sdef.fields.get(i) {
                                     if !self.types_compatible(sema, arg_ty, f.ty) {
-                                        self.errors.push(format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, arg_ty));
+                                        self.push_error_at(src, self.expr_span(arena, arg), format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, arg_ty));
                                     }
                                 }
                             }
@@ -1943,10 +2222,10 @@ impl FunctionValidator {
                                 let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
                                 if let Some(f) = sdef.get_field(aname) {
                                     if !self.types_compatible(sema, val_ty, f.ty) {
-                                        self.errors.push(format!("Field '{}' of struct '{}' expects {:?}, found {:?}", aname, sdef.name, f.ty, val_ty));
+                                        self.push_error_at(src, a.name, format!("Field '{}' of struct '{}' expects {:?}, found {:?}", aname, sdef.name, f.ty, val_ty));
                                     }
                                 } else {
-                                    self.errors.push(format!("Struct '{}' has no field '{}'", sdef.name, aname));
+                                    self.push_error_at(src, a.name, format!("Struct '{}' has no field '{}'", sdef.name, aname));
                                 }
                             }
                         }
@@ -1958,11 +2237,11 @@ impl FunctionValidator {
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
                             let arg_slice = arena.expr_slice(args);
                             if arg_slice.len() > 1 {
-                                self.errors.push(format!("Table '{}' constructor expects 0 or 1 argument (cap), found {}", cname, arg_slice.len()));
+                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Table '{}' constructor expects 0 or 1 argument (cap), found {}", cname, arg_slice.len()));
                             } else if arg_slice.len() == 1 {
                                 let arg_ty = self.infer_expr_type(sema, arena, src, arg_slice[0]);
                                 if !matches!(arg_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
-                                    self.errors.push(format!("Table '{}' capacity argument must be an integer, found {:?}", cname, arg_ty));
+                                    self.push_error_at(src, self.expr_span(arena, arg_slice[0]), format!("Table '{}' capacity argument must be an integer, found {:?}", cname, arg_ty));
                                 }
                             }
                         } else if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
@@ -1972,10 +2251,10 @@ impl FunctionValidator {
                                 if aname == "cap" || aname == "capacity" {
                                     let val_ty = self.infer_expr_type(sema, arena, src, a.value);
                                     if !matches!(val_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
-                                        self.errors.push(format!("Table '{}' capacity argument must be an integer, found {:?}", cname, val_ty));
+                                        self.push_error_at(src, a.name, format!("Table '{}' capacity argument must be an integer, found {:?}", cname, val_ty));
                                     }
                                 } else {
-                                    self.errors.push(format!("Table '{}' constructor does not accept field '{}'", cname, aname));
+                                    self.push_error_at(src, a.name, format!("Table '{}' constructor does not accept field '{}'", cname, aname));
                                 }
                             }
                         }
@@ -1989,11 +2268,11 @@ impl FunctionValidator {
                                     let arg_ty = self.infer_expr_type(sema, arena, src, arg);
                                     let expected_ty = sys_def.params[i].1;
                                     if !self.types_compatible(sema, arg_ty, expected_ty) {
-                                        self.errors.push(format!("Argument {} to sys '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, expected_ty));
+                                        self.push_error_at(src, self.expr_span(arena, arg), format!("Argument {} to sys '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, expected_ty));
                                     }
                                 }
                             } else if !arg_slice.is_empty() {
-                                self.errors.push(format!("Sys '{}' expects {} arguments, found {}", cname, sys_def.params.len(), arg_slice.len()));
+                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Sys '{}' expects {} arguments, found {}", cname, sys_def.params.len(), arg_slice.len()));
                             }
                         }
                         return SemType::Void;
@@ -2021,7 +2300,7 @@ impl FunctionValidator {
                         }
                         return runtime_builtin_return_type(cname);
                     } else {
-                        self.errors.push(format!("Unknown function or type '{}'", cname));
+                        self.push_error_at(src, (cs, cl), format!("Unknown function or type '{}'", cname));
                         return SemType::Error;
                     }
                 } else if let ExprKind::GenericInst(g_base, g_types) = arena.exprs[callee.0 as usize] {
@@ -2051,10 +2330,10 @@ impl FunctionValidator {
                             return SemType::Table(tid);
                         }
                     }
-                    self.errors.push("Unknown function in path call".to_string());
+                    self.push_error_at(src, self.expr_span(arena, callee), "Unknown function in path call".to_string());
                     return SemType::Error;
                 } else {
-                    self.errors.push("Expression is not callable".to_string());
+                    self.push_error_at(src, self.expr_span(arena, callee), "Expression is not callable".to_string());
                     return SemType::Error;
                 }
             }
@@ -2089,12 +2368,12 @@ impl FunctionValidator {
                                 return SemType::Struct(sid);
                             }
                         }
-                        self.errors.push(format!("Cannot index into struct '{}'", sema.structs[sid as usize].name));
+                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot index into struct '{}'", sema.structs[sid as usize].name));
                         SemType::Error
                     }
                     SemType::Error => SemType::Error,
                     other => {
-                        self.errors.push(format!("Cannot index expression of type {:?}", other));
+                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot index expression of type {:?}", other));
                         SemType::Error
                     }
                 }
@@ -2111,7 +2390,7 @@ impl FunctionValidator {
                         if let Some(f) = sdef.get_field(fname) {
                             f.ty
                         } else {
-                            self.errors.push(format!("Struct '{}' has no field '{}'", sdef.name, fname));
+                            self.push_error_at(src, field_span, format!("Struct '{}' has no field '{}'", sdef.name, fname));
                             SemType::Error
                         }
                     }
@@ -2124,7 +2403,7 @@ impl FunctionValidator {
                             let elem_id = sema.type_id_of(col.ty);
                             return SemType::Slice(elem_id);
                         } else {
-                            self.errors.push(format!("Table '{}' has no column '{}'", tdef.name, fname));
+                            self.push_error_at(src, field_span, format!("Table '{}' has no column '{}'", tdef.name, fname));
                             SemType::Error
                         }
                     }
@@ -2134,7 +2413,7 @@ impl FunctionValidator {
                         } else if fname == "ptr" {
                             SemType::I64
                         } else {
-                            self.errors.push(format!("Slice has no field '{}'", fname));
+                            self.push_error_at(src, field_span, format!("Slice has no field '{}'", fname));
                             SemType::Error
                         }
                     }
@@ -2143,13 +2422,13 @@ impl FunctionValidator {
                         if edef.variant_map.contains_key(fname) {
                             SemType::Enum(eid)
                         } else {
-                            self.errors.push(format!("Enum '{}' has no variant '{}'", edef.name, fname));
+                            self.push_error_at(src, field_span, format!("Enum '{}' has no variant '{}'", edef.name, fname));
                             SemType::Error
                         }
                     }
                     SemType::Error => SemType::Error,
                     other => {
-                        self.errors.push(format!("Cannot access field '{}' on type {:?}", fname, other));
+                        self.push_error_at(src, field_span, format!("Cannot access field '{}' on type {:?}", fname, other));
                         SemType::Error
                     }
                 }
@@ -2252,7 +2531,7 @@ impl FunctionValidator {
                     }
                 }
                 let base_ty = self.infer_expr_type(sema, arena, src, base);
-                self.errors.push(format!("Unknown method '{}' on type {:?}", mname, base_ty));
+                self.push_error_at(src, field_span, format!("Unknown method '{}' on type {:?}", mname, base_ty));
                 SemType::Error
             }
             ExprKind::Try(base) => {
@@ -2266,13 +2545,13 @@ impl FunctionValidator {
             ExprKind::If(cond, then_body, else_body) => {
                 let cond_ty = self.infer_expr_type(sema, arena, src, cond);
                 if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
-                    self.errors.push("If condition must be a bool".to_string());
+                    self.push_error_at(src, self.expr_span(arena, cond), "If condition must be a bool".to_string());
                 }
                 let then_ty = self.infer_block_type(sema, arena, src, then_body);
                 if !else_body.is_empty() {
                     let else_ty = self.infer_block_type(sema, arena, src, else_body);
                     if !self.types_compatible(sema, then_ty, else_ty) {
-                        self.errors.push(format!("If-else branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
+                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("If-else branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
                         SemType::Error
                     } else {
                         then_ty
@@ -2290,7 +2569,7 @@ impl FunctionValidator {
                 if !else_body.is_empty() {
                     let else_ty = self.infer_block_type(sema, arena, src, else_body);
                     if !self.types_compatible(sema, then_ty, else_ty) {
-                        self.errors.push(format!("If-let branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
+                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("If-let branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
                         SemType::Error
                     } else {
                         then_ty
@@ -2303,7 +2582,7 @@ impl FunctionValidator {
                 let expr_ty = self.infer_expr_type(sema, arena, src, expr);
                 let arm_slice = arena.match_arm_slice(arms);
                 if arm_slice.is_empty() {
-                    self.errors.push("Match expression must have at least one arm".to_string());
+                    self.push_error_at(src, self.expr_span(arena, expr_id), "Match expression must have at least one arm".to_string());
                     return SemType::Error;
                 }
                 let mut expected_ty = None;
@@ -2314,14 +2593,14 @@ impl FunctionValidator {
                     if let Some(guard) = arm.guard {
                         let guard_ty = self.infer_expr_type(sema, arena, src, guard);
                         if guard_ty != SemType::Bool && guard_ty != SemType::Error {
-                            self.errors.push(format!("Match guard expression must have type Bool, found {:?}", guard_ty));
+                            self.push_error_at(src, self.expr_span(arena, guard), format!("Match guard expression must have type Bool, found {:?}", guard_ty));
                         }
                     }
                     let arm_ty = self.infer_block_type(sema, arena, src, arm.body);
                     self.vars.truncate(var_mark);
                     if let Some(exp) = expected_ty {
                         if !self.types_compatible(sema, arm_ty, exp) {
-                            self.errors.push(format!("Match arm type mismatch: expected {:?}, found {:?}", exp, arm_ty));
+                            self.push_error_at(src, self.expr_span(arena, expr_id), format!("Match arm type mismatch: expected {:?}, found {:?}", exp, arm_ty));
                         }
                     } else {
                         expected_ty = Some(arm_ty);
@@ -2332,7 +2611,7 @@ impl FunctionValidator {
             ExprKind::GenericInst(base, _) => self.infer_expr_type(sema, arena, src, base),
             ExprKind::Spawn(sub) => {
                 if let Err(e) = self.check_suspension_safety(src) {
-                    self.errors.push(e);
+                    self.push_error_at(src, self.expr_span(arena, sub), e);
                 }
                 let _ = self.infer_expr_type(sema, arena, src, sub);
                 SemType::I64
@@ -2344,7 +2623,7 @@ impl FunctionValidator {
                     return SemType::Error;
                 }
                 if !from_ty.can_cast_to(to_ty) {
-                    self.errors.push(format!("Cannot cast type {:?} to {:?}", from_ty, to_ty));
+                    self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot cast type {:?} to {:?}", from_ty, to_ty));
                     return SemType::Error;
                 }
                 to_ty
@@ -2356,22 +2635,23 @@ impl FunctionValidator {
         if (pat_id.0 as usize) >= arena.patterns.len() || expr_ty == SemType::Error {
             return;
         }
+        let pspan = self.pattern_span(arena, pat_id);
         match arena.patterns[pat_id.0 as usize] {
             PatternKind::Wildcard => {}
             PatternKind::LitInt(_) | PatternKind::Range(_, _) => {
                 let is_int = matches!(expr_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64);
                 if !is_int {
-                    self.errors.push(format!("Integer pattern cannot match expression of type {:?}", expr_ty));
+                    self.push_error_at(src, pspan, format!("Integer pattern cannot match expression of type {:?}", expr_ty));
                 }
             }
             PatternKind::LitString(_, _) => {
                 if expr_ty != SemType::Str {
-                    self.errors.push(format!("String pattern cannot match expression of type {:?}", expr_ty));
+                    self.push_error_at(src, pspan, format!("String pattern cannot match expression of type {:?}", expr_ty));
                 }
             }
             PatternKind::LitBool(_) => {
                 if expr_ty != SemType::Bool {
-                    self.errors.push(format!("Boolean pattern cannot match expression of type {:?}", expr_ty));
+                    self.push_error_at(src, pspan, format!("Boolean pattern cannot match expression of type {:?}", expr_ty));
                 }
             }
             PatternKind::Ident(span) => {
@@ -2388,7 +2668,7 @@ impl FunctionValidator {
             }
             PatternKind::Path(_, _) | PatternKind::TupleOrCall(_, _) => {
                 if !matches!(expr_ty, SemType::Enum(_)) {
-                    self.errors.push(format!("Enum pattern cannot match expression of type {:?}", expr_ty));
+                    self.push_error_at(src, pspan, format!("Enum pattern cannot match expression of type {:?}", expr_ty));
                 }
             }
             PatternKind::Typed(_, _) => {}
@@ -2475,27 +2755,24 @@ impl FunctionValidator {
         match arena.stmts[stmt_id.0 as usize] {
             StmtKind::Return(Some(ret_e)) => {
                 let ret_ty_actual = self.infer_expr_type(sema, arena, src, ret_e);
+                let rspan = self.expr_span(arena, ret_e);
                 if ret_type == SemType::Void {
-                    self.errors.push(format!("Function '{}' has void return type but returns a value", fname));
+                    self.push_error_at(src, rspan, format!("Function '{}' has void return type but returns a value", fname));
                 } else if !self.types_compatible(sema, ret_ty_actual, ret_type) {
-                    self.errors.push(format!("Function '{}' returns mismatched type: expected {:?}, found {:?}", fname, ret_type, ret_ty_actual));
+                    self.push_error_at(src, rspan, format!("Function '{}' returns mismatched type: expected {:?}, found {:?}", fname, ret_type, ret_ty_actual));
                 }
                 FlowStatus::Returns
             }
             StmtKind::Return(None) => {
                 if ret_type != SemType::Void {
-                    self.errors.push(format!("Function '{}' declared to return {:?} requires a return expression", fname, ret_type));
+                    self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Function '{}' declared to return {:?} requires a return expression", fname, ret_type));
                 }
                 FlowStatus::Returns
             }
             StmtKind::Expr(e) => {
                 if (e.0 as usize) < arena.exprs.len() {
                     match arena.exprs[e.0 as usize] {
-                        ExprKind::If(cond, then_body, else_body) => {
-                            let cond_ty = self.infer_expr_type(sema, arena, src, cond);
-                            if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
-                                self.errors.push("If condition must be a bool".to_string());
-                            }
+                        ExprKind::If(_cond, then_body, else_body) => {
                             let then_status = self.check_stmts_flow(sema, arena, src, then_body, ret_type, from_source, fname);
                             if !else_body.is_empty() {
                                 let else_status = self.check_stmts_flow(sema, arena, src, else_body, ret_type, from_source, fname);
@@ -2510,8 +2787,7 @@ impl FunctionValidator {
                                 FlowStatus::Fallthrough
                             }
                         }
-                        ExprKind::IfLet(pat, expr, then_body, else_body) => {
-                            let _ = self.infer_expr_type(sema, arena, src, expr);
+                        ExprKind::IfLet(pat, _expr, then_body, else_body) => {
                             let var_mark = self.vars.len();
                             self.register_pattern_vars(sema, arena, src, pat);
                             let then_status = self.check_stmts_flow(sema, arena, src, then_body, ret_type, from_source, fname);
@@ -2607,7 +2883,7 @@ impl FunctionValidator {
                                 if !has_catchall {
                                     for v in &edef.variants {
                                         if !matched_variants.contains(v.name.as_str()) {
-                                            self.errors.push(format!("Non-exhaustive match: variant '{}.{}' not covered", edef.name, v.name));
+                                            self.push_error_at(src, self.expr_span(arena, expr), format!("Non-exhaustive match: variant '{}.{}' not covered", edef.name, v.name));
                                         }
                                     }
                                 }
@@ -2622,7 +2898,7 @@ impl FunctionValidator {
                             if is_last && ret_type != SemType::Void {
                                 let expr_ty = self.infer_expr_type(sema, arena, src, e);
                                 if !self.types_compatible(sema, expr_ty, ret_type) {
-                                    self.errors.push(format!("Function '{}' returns mismatched type: expected {:?}, found {:?}", fname, ret_type, expr_ty));
+                                    self.push_error_at(src, self.expr_span(arena, e), format!("Function '{}' returns mismatched type: expected {:?}, found {:?}", fname, ret_type, expr_ty));
                                 }
                                 FlowStatus::Returns
                             } else {
@@ -2665,14 +2941,20 @@ impl FunctionValidator {
         let fdef = &sema.functions[fn_id as usize];
         let ret_type = fdef.ret_type;
         let fname = fdef.name.as_ref();
+        let name_span = fdef.name_span;
 
         let flow_status = self.check_stmts_flow(sema, arena, src, body, ret_type, from_source, fname);
         if ret_type != SemType::Void && flow_status != FlowStatus::Returns && flow_status != FlowStatus::Diverges {
-            self.errors.push(format!(
-                "Function '{}' declared to return '{:?}' does not return a value on all code paths",
-                fname, ret_type
-            ));
+            self.push_error_at(
+                src,
+                name_span,
+                format!(
+                    "Function '{}' declared to return '{:?}' does not return a value on all code paths",
+                    fname, ret_type
+                ),
+            );
         }
+        self.errors.dedup();
     }
 
     fn check_stmt(
@@ -2689,13 +2971,13 @@ impl FunctionValidator {
                 let declared_ty = ty.map(|t| sema.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
                 if declared_ty == SemType::Error {
                     let vname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                    self.errors.push(format!("Variable '{}' has unknown declared type", vname));
+                    self.push_error_at(src, name, format!("Variable '{}' has unknown declared type", vname));
                 }
                 let mut actual_ty = declared_ty;
                 if let Some(ie) = init {
                     let init_ty = self.infer_expr_type(sema, arena, src, ie);
                     if declared_ty != SemType::Void && !self.types_compatible(sema, init_ty, declared_ty) && init_ty != SemType::Error && declared_ty != SemType::Error && init_ty != SemType::Void {
-                        self.errors.push(format!("Type mismatch in variable declaration: declared {:?}, initializer has {:?}", declared_ty, init_ty));
+                        self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Type mismatch in variable declaration: declared {:?}, initializer has {:?}", declared_ty, init_ty));
                     }
                     if declared_ty == SemType::Void {
                         actual_ty = init_ty;
@@ -2718,7 +3000,7 @@ impl FunctionValidator {
                         let target_ty = self.vars[idx].ty;
                         if target_ty != SemType::Void && val_ty != target_ty && val_ty != SemType::Error && target_ty != SemType::Error && val_ty != SemType::Void {
                             if !(op.is_some() && target_ty == SemType::I32 && val_ty == SemType::Bool) && !self.types_compatible(sema, val_ty, target_ty) {
-                                self.errors.push(format!("Cannot assign {:?} to variable '{}' of type {:?}", val_ty, name, target_ty));
+                                self.push_error_at(src, (s, l), format!("Cannot assign {:?} to variable '{}' of type {:?}", val_ty, name, target_ty));
                             }
                         }
                         self.vars[idx].state = VarState::Init;
@@ -2730,7 +3012,7 @@ impl FunctionValidator {
                     if target_ty != SemType::Void && target_ty != SemType::Error && val_ty != SemType::Error && val_ty != SemType::Void {
                         if !self.types_compatible(sema, val_ty, target_ty) {
                             let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                            self.errors.push(format!("Cannot assign {:?} to field '{}' of type {:?}", val_ty, fname, target_ty));
+                            self.push_error_at(src, field_span, format!("Cannot assign {:?} to field '{}' of type {:?}", val_ty, fname, target_ty));
                         }
                     }
                 } else if let ExprKind::Path(spans) = arena.exprs[target.0 as usize] {
@@ -2740,9 +3022,9 @@ impl FunctionValidator {
                             let slice = arena.span_slice(spans);
                             if slice.len() == 2 {
                                 let fname = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                                self.errors.push(format!("Cannot assign {:?} to field '{}' of type {:?}", val_ty, fname, target_ty));
+                                self.push_error_at(src, slice[1], format!("Cannot assign {:?} to field '{}' of type {:?}", val_ty, fname, target_ty));
                             } else {
-                                self.errors.push(format!("Cannot assign {:?} to path of type {:?}", val_ty, target_ty));
+                                self.push_error_at(src, self.expr_span(arena, target), format!("Cannot assign {:?} to path of type {:?}", val_ty, target_ty));
                             }
                         }
                     }
@@ -2750,7 +3032,7 @@ impl FunctionValidator {
                     let elem_ty = self.infer_expr_type(sema, arena, src, target);
                     if elem_ty != SemType::Void && elem_ty != SemType::Error && val_ty != SemType::Error && val_ty != SemType::Void {
                         if !self.types_compatible(sema, val_ty, elem_ty) {
-                            self.errors.push(format!("Cannot assign {:?} to indexed element of type {:?}", val_ty, elem_ty));
+                            self.push_error_at(src, self.expr_span(arena, target), format!("Cannot assign {:?} to indexed element of type {:?}", val_ty, elem_ty));
                         }
                     }
                 }
@@ -2768,14 +3050,14 @@ impl FunctionValidator {
                     if let Some(idx) = var_idx {
                         if is_mut {
                             if let Err(e) = self.check_borrow_mut(src, idx) {
-                                self.errors.push(e);
+                                self.push_error_at(src, self.expr_span(arena, target), e);
                             } else {
                                 target_idx = Some(idx);
                             }
                         } else {
                             if self.vars[idx].state == VarState::Moved {
                                 let vname = &src[self.vars[idx].span.0 as usize..self.vars[idx].span.0 as usize + self.vars[idx].span.1 as usize];
-                                self.errors.push(format!("Use of moved value: {}", vname));
+                                self.push_error_at(src, self.expr_span(arena, target), format!("Use of moved value: {}", vname));
                             } else {
                                 self.vars[idx].borrow_count += 1;
                                 target_idx = Some(idx);
@@ -2817,16 +3099,16 @@ impl FunctionValidator {
                             if let Some(&exit_fid) = sema.fn_map.get(exit_fn) {
                                 let fdef = &sema.functions[exit_fid as usize];
                                 if fdef.params.is_empty() && receiver_expr.is_some() {
-                                    self.errors.push(format!("Scope exit function '{}' expects at least 1 parameter for receiver", exit_fn));
+                                    self.push_error_at(src, self.expr_span(arena, target), format!("Scope exit function '{}' expects at least 1 parameter for receiver", exit_fn));
                                 }
                             } else {
-                                self.errors.push(format!(
+                                self.push_error_at(src, self.expr_span(arena, target), format!(
                                     "Scope exit function '{}' specified in binding '{} as Scope' not found",
                                     exit_fn, bind.name
                                 ));
                             }
                         } else {
-                            self.errors.push(format!(
+                            self.push_error_at(src, self.expr_span(arena, target), format!(
                                 "Binding '{} as Scope' does not map an exit function for method '{}'",
                                 bind.name, enter_fname.unwrap_or("exit")
                             ));
@@ -2836,7 +3118,7 @@ impl FunctionValidator {
                             .or(target_type_name)
                             .or(recv_type_name)
                             .unwrap_or("unknown");
-                        self.errors.push(format!(
+                        self.push_error_at(src, self.expr_span(arena, target), format!(
                             "Type '{}' does not implement protocol 'Scope'. Bind it using 'bind {} as Scope: exit = ...'",
                             type_display, type_display
                         ));
@@ -2846,7 +3128,7 @@ impl FunctionValidator {
                     if let Some(root) = root_opt {
                         if let Some(idx) = self.find_var(src, root) {
                             if let Err(e) = self.check_borrow_mut(src, idx) {
-                                self.errors.push(e);
+                                self.push_error_at(src, self.expr_span(arena, target), e);
                             } else {
                                 target_idx = Some(idx);
                             }
@@ -2867,7 +3149,7 @@ impl FunctionValidator {
             StmtKind::Scope { body } | StmtKind::Parallel { body } => {
                 if matches!(arena.stmts[stmt_id.0 as usize], StmtKind::Parallel { .. }) {
                     if let Err(e) = self.check_suspension_safety(src) {
-                        self.errors.push(e);
+                        self.push_error_at(src, (0, 0), e);
                     }
                 }
                 for &s in arena.stmt_slice(body) {
@@ -2881,7 +3163,7 @@ impl FunctionValidator {
                 if let Some(wc) = where_cond {
                     let cond_ty = self.infer_expr_type(sema, arena, src, wc);
                     if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
-                        self.errors.push("Loop where condition must be a bool".to_string());
+                        self.push_error_at(src, self.expr_span(arena, wc), "Loop where condition must be a bool".to_string());
                     }
                 }
                 for &s in arena.stmt_slice(body) {
@@ -2891,10 +3173,9 @@ impl FunctionValidator {
             }
             StmtKind::Return(opt_expr) => {
                 if let Some(ret_e) = opt_expr {
-                    let _ = self.infer_expr_type(sema, arena, src, ret_e);
                     if let Some(source_name) = from_source {
                         if !self.expr_references_ident(arena, src, ret_e, source_name) {
-                            self.errors.push(format!(
+                            self.push_error_at(src, self.expr_span(arena, ret_e), format!(
                                 "Return expression does not derive from source parameter: {}",
                                 source_name
                             ));
@@ -2908,7 +3189,7 @@ impl FunctionValidator {
                         ExprKind::If(cond, then_body, else_body) => {
                             let cond_ty = self.infer_expr_type(sema, arena, src, cond);
                             if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
-                                self.errors.push("If condition must be a bool".to_string());
+                                self.push_error_at(src, self.expr_span(arena, cond), "If condition must be a bool".to_string());
                             }
                             let var_mark = self.vars.len();
                             let mut saved_states = [VarState::Init; 64];
@@ -2982,7 +3263,7 @@ impl FunctionValidator {
                                 if let Some(guard) = arm.guard {
                                     let guard_ty = self.infer_expr_type(sema, arena, src, guard);
                                     if guard_ty != SemType::Bool && guard_ty != SemType::Error {
-                                        self.errors.push(format!("Match guard expression must have type Bool, found {:?}", guard_ty));
+                                        self.push_error_at(src, self.expr_span(arena, guard), format!("Match guard expression must have type Bool, found {:?}", guard_ty));
                                     }
                                 }
                                 for &s in arena.stmt_slice(arm.body) {
@@ -2999,7 +3280,7 @@ impl FunctionValidator {
                 if is_last {
                     if let Some(source_name) = from_source {
                         if !self.expr_references_ident(arena, src, e, source_name) {
-                            self.errors.push(format!(
+                            self.push_error_at(src, self.expr_span(arena, e), format!(
                                 "Return expression does not derive from source parameter: {}",
                                 source_name
                             ));

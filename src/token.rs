@@ -97,22 +97,51 @@ pub struct DiagnosticLocation<'a> {
     pub line_text: &'a str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub name: String,
+    pub base_offset: u32,
+    pub end_offset: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SourceMap {
     pub line_starts: Vec<u32>,
+    pub files: Vec<SourceFile>,
 }
 
 impl SourceMap {
     pub fn new() -> Self {
         Self {
             line_starts: vec![0],
+            files: Vec::new(),
         }
     }
 
     pub fn with_capacity(cap: usize) -> Self {
         let mut line_starts = Vec::with_capacity(cap.max(1));
         line_starts.push(0);
-        Self { line_starts }
+        Self {
+            line_starts,
+            files: Vec::new(),
+        }
+    }
+
+    pub fn add_file(&mut self, name: impl Into<String>, base_offset: u32, end_offset: u32) {
+        self.files.push(SourceFile {
+            name: name.into(),
+            base_offset,
+            end_offset,
+        });
+    }
+
+    pub fn lookup_file(&self, byte_offset: u32) -> Option<&str> {
+        for file in &self.files {
+            if byte_offset >= file.base_offset && byte_offset <= file.end_offset {
+                return Some(&file.name);
+            }
+        }
+        self.files.last().map(|f| f.name.as_str())
     }
 
     #[inline(always)]
@@ -130,14 +159,43 @@ impl SourceMap {
     }
 
     pub fn lookup<'a>(&self, src: &'a str, byte_offset: u32) -> DiagnosticLocation<'a> {
-        let line_idx = self.line_starts.partition_point(|&start| start <= byte_offset).saturating_sub(1);
+        let byte_offset_bounded = (byte_offset as usize).min(src.len());
+
+        let line_idx = if !self.line_starts.is_empty() {
+            self.line_starts.partition_point(|&start| start <= byte_offset).saturating_sub(1)
+        } else {
+            0
+        };
         let line_start = self.line_starts.get(line_idx).copied().unwrap_or(0) as usize;
         let line_end = self.line_starts.get(line_idx + 1).copied().map(|e| e as usize).unwrap_or(src.len());
 
-        let col = (byte_offset as usize).saturating_sub(line_start) + 1;
         let end_bounded = line_end.min(src.len());
         let start_bounded = line_start.min(end_bounded);
-        let line_text = src[start_bounded..end_bounded].trim_end_matches(&['\r', '\n'][..]);
+        let raw_line = &src[start_bounded..end_bounded];
+
+        // Safety fallback: if line_starts was unpopulated, empty, or produced a multi-line slice,
+        // compute the exact line bounds and line count directly from `src`.
+        if raw_line.contains('\n') || (self.line_starts.len() <= 1 && byte_offset_bounded > 0) {
+            let true_start = src[..byte_offset_bounded]
+                .rfind('\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let true_end = src[byte_offset_bounded..]
+                .find('\n')
+                .map(|i| byte_offset_bounded + i)
+                .unwrap_or(src.len());
+            let line = src[..true_start].chars().filter(|&c| c == '\n').count() + 1;
+            let col = byte_offset_bounded.saturating_sub(true_start) + 1;
+            let line_text = src[true_start..true_end].trim_end_matches(&['\r', '\n'][..]);
+            return DiagnosticLocation {
+                line,
+                col,
+                line_text,
+            };
+        }
+
+        let col = byte_offset_bounded.saturating_sub(start_bounded) + 1;
+        let line_text = raw_line.trim_end_matches(&['\r', '\n'][..]);
 
         DiagnosticLocation {
             line: line_idx + 1,
@@ -344,7 +402,10 @@ impl Tokens {
         (
             Tokens {
                 items,
-                source_map: SourceMap { line_starts },
+                source_map: SourceMap {
+                    line_starts,
+                    files: Vec::new(),
+                },
             },
             token_offsets,
         )

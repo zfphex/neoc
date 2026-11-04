@@ -5,7 +5,7 @@ use crate::compiler::CompiledModule;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 use crate::sema::{Sema, SemType, TableAccessMask};
-use crate::token::Tokens;
+use crate::token::{SourceMap, Tokens};
 use crate::x86_64::Assembler;
 
 struct LoopContext {
@@ -117,6 +117,8 @@ pub struct Arm64Compiler<'a> {
     pub validator: crate::sema::FunctionValidator,
     pub tokens: Option<&'a [crate::token::Token]>,
     pub owned_tokens: Option<Tokens>,
+    pub source_map: Option<&'a SourceMap>,
+    pub file_name: Option<String>,
     pub reachability: bool,
     pub parallel: Option<bool>,
     pub direct_jit: bool,
@@ -154,6 +156,8 @@ impl<'a> Arm64Compiler<'a> {
             validator: crate::sema::FunctionValidator::new(),
             tokens: None,
             owned_tokens: None,
+            source_map: None,
+            file_name: None,
             reachability: false,
             parallel: None,
             direct_jit: false,
@@ -172,7 +176,21 @@ impl<'a> Arm64Compiler<'a> {
 
     pub fn with_tokens(mut self, tokens: &'a Tokens) -> Self {
         self.tokens = Some(tokens.as_slice());
+        self.source_map = Some(&tokens.source_map);
         self.lazy_parser.reset(tokens.as_slice(), self.src);
+        self
+    }
+
+    pub fn with_source_map(mut self, source_map: &'a SourceMap) -> Self {
+        self.validator.source_map = Some(source_map.clone());
+        self.source_map = Some(source_map);
+        self
+    }
+
+    pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
+        let f = file_name.into();
+        self.validator.file_name = Some(f.clone());
+        self.file_name = Some(f);
         self
     }
 
@@ -486,8 +504,11 @@ impl<'a> Arm64Compiler<'a> {
         let arena = unsafe { &mut *self.arena_mut };
         let res = self.lazy_parser.parse_block_from_tokens(arena, slice);
         if !self.lazy_parser.diagnostics.is_empty() {
+            let default_sm = crate::token::SourceMap::new();
+            let sm = self.source_map.unwrap_or(&default_sm);
+            let fname = self.file_name.as_deref();
             for diag in self.lazy_parser.diagnostics.drain(..) {
-                self.errors.push(diag.format(self.src, &crate::token::SourceMap::default(), None));
+                self.errors.push(diag.format(self.src, sm, fname));
             }
         }
         res
@@ -541,7 +562,11 @@ impl<'a> Arm64Compiler<'a> {
                         crate::ast::FunctionBody::Parsed(stmts) => {
                             self.validator.validate_function(self.sema, self.arena, self.src, func_id, stmts);
                             if !self.validator.errors.is_empty() {
-                                self.errors.extend(self.validator.errors.drain(..));
+                                for err in self.validator.errors.drain(..) {
+                                    if !self.errors.contains(&err) {
+                                        self.errors.push(err);
+                                    }
+                                }
                             } else {
                                 self.compile_function(func_id, params, stmts);
                             }
@@ -551,7 +576,11 @@ impl<'a> Arm64Compiler<'a> {
                             let body_stmts = self.parse_lazy_tokens(start_token, token_count);
                             self.validator.validate_function(self.sema, self.arena, self.src, func_id, body_stmts);
                             if !self.validator.errors.is_empty() {
-                                self.errors.extend(self.validator.errors.drain(..));
+                                for err in self.validator.errors.drain(..) {
+                                    if !self.errors.contains(&err) {
+                                        self.errors.push(err);
+                                    }
+                                }
                             } else {
                                 self.compile_function(func_id, params, body_stmts);
                             }

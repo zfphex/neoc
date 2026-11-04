@@ -4,7 +4,7 @@ use crate::ast::*;
 use crate::lexer::Lexer;
 use crate::parser::{Parser, ParserScratch};
 use crate::sema::{Sema, SemType, TableAccessMask};
-use crate::token::Tokens;
+use crate::token::{SourceMap, Tokens};
 use crate::x86_64::{Assembler, Cond, Reg, RegAlloc, VarLoc};
 
 pub struct CompiledModule {
@@ -147,6 +147,8 @@ pub struct Compiler<'a> {
     pub validator: crate::sema::FunctionValidator,
     pub tokens: Option<&'a [crate::token::Token]>,
     pub owned_tokens: Option<Tokens>,
+    pub source_map: Option<&'a SourceMap>,
+    pub file_name: Option<String>,
     pub reachability: bool,
     pub parallel: Option<bool>,
     pub direct_jit: bool,
@@ -184,6 +186,8 @@ impl<'a> Compiler<'a> {
             validator: crate::sema::FunctionValidator::new(),
             tokens: None,
             owned_tokens: None,
+            source_map: None,
+            file_name: None,
             reachability: false,
             parallel: None,
             direct_jit: false,
@@ -202,7 +206,21 @@ impl<'a> Compiler<'a> {
 
     pub fn with_tokens(mut self, tokens: &'a Tokens) -> Self {
         self.tokens = Some(tokens.as_slice());
+        self.source_map = Some(&tokens.source_map);
         self.lazy_parser.reset(tokens.as_slice(), self.src);
+        self
+    }
+
+    pub fn with_source_map(mut self, source_map: &'a SourceMap) -> Self {
+        self.validator.source_map = Some(source_map.clone());
+        self.source_map = Some(source_map);
+        self
+    }
+
+    pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
+        let f = file_name.into();
+        self.validator.file_name = Some(f.clone());
+        self.file_name = Some(f);
         self
     }
 
@@ -522,7 +540,10 @@ impl<'a> Compiler<'a> {
             }
             let base_offset = combined_src.len() as u32;
             combined_src.push_str(content);
+            let end_offset = combined_src.len() as u32;
             combined_src.push('\n');
+
+            combined_tokens.source_map.add_file(path.display().to_string(), base_offset, end_offset);
 
             let mut lexer = Lexer::new_with_offset(&content, base_offset);
             let start_tok_idx = combined_tokens.len();
@@ -589,7 +610,9 @@ impl<'a> Compiler<'a> {
                             static WINDOW_STD_SRC: &str = include_str!("../std/window.neo");
                             let v_base_offset = combined_src.len() as u32;
                             combined_src.push_str(WINDOW_STD_SRC);
+                            let v_end_offset = combined_src.len() as u32;
                             combined_src.push('\n');
+                            combined_tokens.source_map.add_file("window.neo".to_string(), v_base_offset, v_end_offset);
 
                             let mut v_lexer = Lexer::new_with_offset(WINDOW_STD_SRC, v_base_offset);
                             let v_start_tok = combined_tokens.len();
@@ -616,16 +639,25 @@ impl<'a> Compiler<'a> {
         }
 
         let decl_list = arena.alloc_decl_list(all_decls);
+        sema.file_name = Some(root_path.display().to_string());
+        sema.source_map = Some(combined_tokens.source_map.clone());
         sema.register_signatures(&arena, &combined_src, decl_list);
         if !sema.errors.is_empty() {
             let mut empty_mod = CompiledModule::new();
             empty_mod.errors = sema.errors.clone();
             return Ok((empty_mod, sema, arena, combined_src));
         }
-        let mut compiler = Compiler::new(&mut arena, &combined_src, &sema).with_tokens(&combined_tokens);
+        let mut compiler = Compiler::new(&mut arena, &combined_src, &sema)
+            .with_tokens(&combined_tokens)
+            .with_source_map(&combined_tokens.source_map)
+            .with_file_name(root_path.display().to_string());
         let module = compiler.compile_program(decl_list);
         if !module.errors.is_empty() {
-            sema.errors.extend(module.errors.clone());
+            for err in &module.errors {
+                if !sema.errors.contains(err) {
+                    sema.errors.push(err.clone());
+                }
+            }
         }
         Ok((module, sema, arena, combined_src))
     }
@@ -650,8 +682,11 @@ impl<'a> Compiler<'a> {
         let arena = unsafe { &mut *self.arena_mut };
         let res = self.lazy_parser.parse_block_from_tokens(arena, slice);
         if !self.lazy_parser.diagnostics.is_empty() {
+            let default_sm = crate::token::SourceMap::new();
+            let sm = self.source_map.unwrap_or(&default_sm);
+            let fname = self.file_name.as_deref();
             for diag in self.lazy_parser.diagnostics.drain(..) {
-                self.errors.push(diag.format(self.src, &crate::token::SourceMap::default(), None));
+                self.errors.push(diag.format(self.src, sm, fname));
             }
         }
         res
@@ -664,11 +699,17 @@ impl<'a> Compiler<'a> {
             if let Some(toks) = self.tokens {
                 arm_compiler = arm_compiler.with_token_slice(toks);
             }
+            if let Some(sm) = self.source_map {
+                arm_compiler = arm_compiler.with_source_map(sm);
+            }
+            if let Some(ref f) = self.file_name {
+                arm_compiler = arm_compiler.with_file_name(f.clone());
+            }
             arm_compiler.reachability = self.reachability;
             arm_compiler.parallel = self.parallel;
             let module = arm_compiler.compile_program(decls);
             self.errors = module.errors.clone();
-            module
+            return module;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -718,7 +759,11 @@ impl<'a> Compiler<'a> {
                             crate::ast::FunctionBody::Parsed(stmts) => {
                                 self.validator.validate_function(self.sema, self.arena, self.src, func_id, stmts);
                                 if !self.validator.errors.is_empty() {
-                                    self.errors.extend(self.validator.errors.drain(..));
+                                    for err in self.validator.errors.drain(..) {
+                                        if !self.errors.contains(&err) {
+                                            self.errors.push(err);
+                                        }
+                                    }
                                 } else {
                                     self.compile_function(func_id, params, stmts);
                                 }
@@ -728,7 +773,11 @@ impl<'a> Compiler<'a> {
                                 let body_stmts = self.parse_lazy_tokens(start_token, token_count);
                                 self.validator.validate_function(self.sema, self.arena, self.src, func_id, body_stmts);
                                 if !self.validator.errors.is_empty() {
-                                    self.errors.extend(self.validator.errors.drain(..));
+                                    for err in self.validator.errors.drain(..) {
+                                        if !self.errors.contains(&err) {
+                                            self.errors.push(err);
+                                        }
+                                    }
                                 } else {
                                     self.compile_function(func_id, params, body_stmts);
                                 }
