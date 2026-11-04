@@ -2163,6 +2163,40 @@ impl FunctionValidator {
                 if let Some(&fid) = sema.fn_map.get(mname) {
                     return sema.functions[fid as usize].ret_type;
                 }
+                let mut curr = base;
+                let mut target_fid = None;
+                loop {
+                    match arena.exprs[curr.0 as usize] {
+                        ExprKind::MethodCall(inner_base, inner_mspan, _) => {
+                            let inner_mname = &src[inner_mspan.0 as usize..inner_mspan.0 as usize + inner_mspan.1 as usize];
+                            if let Some(&fid) = sema.fn_map.get(inner_mname) {
+                                let f = &sema.functions[fid as usize];
+                                if f.set_params.iter().any(|sp| sp.name == mname) {
+                                    target_fid = Some(fid);
+                                    break;
+                                }
+                            }
+                            curr = inner_base;
+                        }
+                        ExprKind::Call(callee, _) => {
+                            if let ExprKind::Ident(cs, cl) = arena.exprs[callee.0 as usize] {
+                                let cname = &src[cs as usize..cs as usize + cl as usize];
+                                if let Some(&fid) = sema.fn_map.get(cname) {
+                                    let f = &sema.functions[fid as usize];
+                                    if f.set_params.iter().any(|sp| sp.name == mname) {
+                                        target_fid = Some(fid);
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some(fid) = target_fid {
+                    return sema.functions[fid as usize].ret_type;
+                }
                 for f in &sema.functions {
                     if f.set_params.iter().any(|sp| sp.name == mname) {
                         return f.ret_type;
