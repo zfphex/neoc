@@ -36,6 +36,7 @@ pub enum SemType {
     Enum(u32),
     Table(u32),
     View(u32),
+    Flags(u32),
     Error,
 }
 
@@ -56,6 +57,10 @@ impl SemType {
             SemType::Enum(_) => 16,
             SemType::Table(_) => 8,
             SemType::View(_) => 8,
+            SemType::Flags(fid) => {
+                let f = &sema.flags[fid as usize];
+                f.underlying_ty.size_bytes(sema)
+            }
         }
     }
 
@@ -71,6 +76,7 @@ impl SemType {
                 | SemType::U16
                 | SemType::U32
                 | SemType::U64
+                | SemType::Flags(_)
         )
     }
 
@@ -146,6 +152,20 @@ pub struct EnumDef {
     pub name: String,
     pub variants: Vec<EnumVariantDef>,
     pub variant_map: FxHashMap<String, u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlagVariantDef {
+    pub name: String,
+    pub value: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlagDef {
+    pub name: String,
+    pub underlying_ty: SemType,
+    pub variants: Vec<FlagVariantDef>,
+    pub variant_map: FxHashMap<String, u64>,
 }
 
 pub struct TableColumn {
@@ -298,6 +318,8 @@ pub struct Sema {
     pub struct_map: FxHashMap<String, u32>,
     pub enums: Vec<EnumDef>,
     pub enum_map: FxHashMap<String, u32>,
+    pub flags: Vec<FlagDef>,
+    pub flag_map: FxHashMap<String, u32>,
     pub tables: Vec<TableDef>,
     pub table_map: FxHashMap<String, u32>,
     pub sys_funcs: Vec<SysDef>,
@@ -325,6 +347,8 @@ impl Sema {
             struct_map: FxHashMap::default(),
             enums: Vec::with_capacity(32),
             enum_map: FxHashMap::default(),
+            flags: Vec::with_capacity(32),
+            flag_map: FxHashMap::default(),
             tables: Vec::with_capacity(32),
             table_map: FxHashMap::default(),
             sys_funcs: Vec::with_capacity(32),
@@ -450,6 +474,8 @@ impl Sema {
                     Some(SemType::Table(id))
                 } else if let Some(&id) = self.view_map.get(name) {
                     Some(SemType::View(id))
+                } else if let Some(&id) = self.flag_map.get(name) {
+                    Some(SemType::Flags(id))
                 } else {
                     None
                 }
@@ -468,6 +494,7 @@ impl Sema {
         match ty {
             SemType::Struct(sid) => self.structs.get(sid as usize).map(|s| s.name.as_str()),
             SemType::Enum(eid) => self.enums.get(eid as usize).map(|e| e.name.as_str()),
+            SemType::Flags(fid) => self.flags.get(fid as usize).map(|f| f.name.as_str()),
             SemType::Table(tid) => self.tables.get(tid as usize).map(|t| t.name.as_str()),
             SemType::View(vid) => self.views.get(vid as usize).map(|v| v.name.as_str()),
             SemType::I32 => Some("int"),
@@ -631,6 +658,41 @@ impl Sema {
                     self.enum_map.insert(ename, eid);
                     if !self.types.contains(&SemType::Enum(eid)) {
                         self.types.push(SemType::Enum(eid));
+                    }
+                }
+                DeclKind::Flags { name, underlying_type, variants } => {
+                    let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let uty = if let Some(uty_id) = underlying_type {
+                        self.resolve_ast_type(arena, src, uty_id)
+                    } else {
+                        SemType::I32
+                    };
+                    let var_slice = arena.flag_variant_slice(variants);
+                    let mut fvariants = Vec::with_capacity(var_slice.len());
+                    let mut variant_map = FxHashMap::default();
+                    for (i, v) in var_slice.iter().enumerate() {
+                        let vname = src[v.name.0 as usize..v.name.0 as usize + v.name.1 as usize].to_string();
+                        let val = if let Some(expr_id) = v.value {
+                            self.eval_flag_const_expr(arena, src, expr_id, &variant_map).unwrap_or(1u64 << (i as u64))
+                        } else {
+                            1u64 << (i as u64)
+                        };
+                        fvariants.push(FlagVariantDef {
+                            name: vname.clone(),
+                            value: val,
+                        });
+                        variant_map.insert(vname, val);
+                    }
+                    let fid = self.flags.len() as u32;
+                    self.flags.push(FlagDef {
+                        name: fname.clone(),
+                        underlying_ty: uty,
+                        variants: fvariants,
+                        variant_map,
+                    });
+                    self.flag_map.insert(fname, fid);
+                    if !self.types.contains(&SemType::Flags(fid)) {
+                        self.types.push(SemType::Flags(fid));
                     }
                 }
                 DeclKind::Table { name, cap, fields } => {
@@ -1007,6 +1069,61 @@ impl Sema {
                     self.fn_map.insert(fname, fid);
                 }
             }
+        }
+    }
+
+    fn eval_flag_const_expr(&self, arena: &AstArena, src: &str, expr_id: ExprId, current_variants: &FxHashMap<String, u64>) -> Option<u64> {
+        match arena.exprs[expr_id.0 as usize] {
+            ExprKind::IntLit(v) => Some(v as u64),
+            ExprKind::Ident(s, l) => {
+                let name = &src[s as usize..s as usize + l as usize];
+                current_variants.get(name).copied()
+            }
+            ExprKind::FieldAccess(base, field_span) => {
+                let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                if let ExprKind::Ident(s, l) = arena.exprs[base.0 as usize] {
+                    let bname = &src[s as usize..s as usize + l as usize];
+                    if let Some(&fid) = self.flag_map.get(bname) {
+                        return self.flags[fid as usize].variant_map.get(fname).copied();
+                    }
+                }
+                current_variants.get(fname).copied()
+            }
+            ExprKind::Path(spans) => {
+                let slice = arena.span_slice(spans);
+                if slice.len() == 2 {
+                    let bname = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                    let fname = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                    if let Some(&fid) = self.flag_map.get(bname) {
+                        return self.flags[fid as usize].variant_map.get(fname).copied();
+                    }
+                    return current_variants.get(fname).copied();
+                } else if slice.len() == 1 {
+                    let name = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                    return current_variants.get(name).copied();
+                }
+                None
+            }
+            ExprKind::Binary(op, lhs, rhs) => {
+                let l = self.eval_flag_const_expr(arena, src, lhs, current_variants)?;
+                let r = self.eval_flag_const_expr(arena, src, rhs, current_variants)?;
+                match op {
+                    BinaryOp::Add => Some(l.wrapping_add(r)),
+                    BinaryOp::Sub => Some(l.wrapping_sub(r)),
+                    BinaryOp::Mul => Some(l.wrapping_mul(r)),
+                    BinaryOp::BitOr => Some(l | r),
+                    BinaryOp::BitAnd => Some(l & r),
+                    BinaryOp::BitXor => Some(l ^ r),
+                    BinaryOp::Shl => Some(l.wrapping_shl(r as u32)),
+                    BinaryOp::Shr => Some(l.wrapping_shr(r as u32)),
+                    _ => None,
+                }
+            }
+            ExprKind::Unary(UnaryOp::BitNot, sub) => {
+                let v = self.eval_flag_const_expr(arena, src, sub, current_variants)?;
+                Some(!v)
+            }
+            _ => None,
         }
     }
 
@@ -1857,12 +1974,34 @@ impl FunctionValidator {
         }
     }
 
+    fn get_flags_id(&self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) -> Option<u32> {
+        if (expr_id.0 as usize) >= arena.exprs.len() {
+            return None;
+        }
+        match arena.exprs[expr_id.0 as usize] {
+            ExprKind::Ident(s, l) => {
+                let name = &src[s as usize..s as usize + l as usize];
+                sema.flag_map.get(name).copied()
+            }
+            ExprKind::Path(spans) => {
+                let slice = arena.span_slice(spans);
+                if let Some(first) = slice.first() {
+                    let name = &src[first.0 as usize..first.0 as usize + first.1 as usize];
+                    sema.flag_map.get(name).copied()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn types_compatible(&self, sema: &Sema, actual: SemType, expected: SemType) -> bool {
         if actual == expected || actual == SemType::Error || expected == SemType::Error || actual == SemType::Void || expected == SemType::Void {
             return true;
         }
-        let is_actual_int = matches!(actual, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16);
-        let is_expected_int = matches!(expected, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16);
+        let is_actual_int = matches!(actual, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
+        let is_expected_int = matches!(expected, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
         if is_actual_int && is_expected_int {
             return true;
         }
@@ -1983,6 +2122,23 @@ impl FunctionValidator {
                     }
                     return SemType::Bool;
                 }
+                if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr) {
+                    let is_l_int = matches!(l_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
+                    let is_r_int = matches!(r_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
+                    if !is_l_int || !is_r_int {
+                        self.push_error_at(src, span, format!("Bitwise operator '{:?}' requires integer or flag operands, found {:?} and {:?}", op, l_ty, r_ty));
+                        return SemType::Error;
+                    }
+                    if let SemType::Flags(fid) = l_ty {
+                        return SemType::Flags(fid);
+                    } else if let SemType::Flags(fid) = r_ty {
+                        return SemType::Flags(fid);
+                    } else if l_ty == SemType::I64 || r_ty == SemType::I64 || l_ty == SemType::U64 || r_ty == SemType::U64 {
+                        return SemType::I64;
+                    } else {
+                        return SemType::I32;
+                    }
+                }
                 if !self.types_compatible(sema, l_ty, r_ty) && !self.types_compatible(sema, r_ty, l_ty) {
                     self.push_error_at(src, span, format!("Mismatched operand types for '{:?}': expected {:?}, found {:?}", op, l_ty, r_ty));
                     return SemType::Error;
@@ -1992,8 +2148,8 @@ impl FunctionValidator {
                         SemType::Bool
                     }
                     _ => {
-                        let is_l_int = matches!(l_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16);
-                        let is_r_int = matches!(r_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16);
+                        let is_l_int = matches!(l_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
+                        let is_r_int = matches!(r_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
                         if is_l_int && is_r_int {
                             if l_ty == SemType::I64 || r_ty == SemType::I64 || l_ty == SemType::U64 || r_ty == SemType::U64 {
                                 SemType::I64
@@ -2033,6 +2189,15 @@ impl FunctionValidator {
                             sub_ty
                         }
                     }
+                    UnaryOp::BitNot => {
+                        let is_sub_int = matches!(sub_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
+                        if !is_sub_int {
+                            self.push_error_at(src, span, format!("Cannot apply '~' to non-integer type {:?}", sub_ty));
+                            SemType::Error
+                        } else {
+                            sub_ty
+                        }
+                    }
                     UnaryOp::Ref | UnaryOp::Mut => sub_ty,
                 }
             }
@@ -2045,6 +2210,8 @@ impl FunctionValidator {
                         self.vars[idx].ty
                     } else if let Some(&eid) = sema.enum_map.get(name) {
                         SemType::Enum(eid)
+                    } else if let Some(&fid) = sema.flag_map.get(name) {
+                        SemType::Flags(fid)
                     } else if let Some(&sid) = sema.struct_map.get(name) {
                         SemType::Struct(sid)
                     } else {
@@ -2060,6 +2227,14 @@ impl FunctionValidator {
                             SemType::Enum(eid)
                         } else {
                             self.push_error_at(src, slice[1], format!("Enum '{}' has no variant '{}'", name0, name1));
+                            SemType::Error
+                        }
+                    } else if let Some(&fid) = sema.flag_map.get(name0) {
+                        let fdef = &sema.flags[fid as usize];
+                        if fdef.variant_map.contains_key(name1) {
+                            SemType::Flags(fid)
+                        } else {
+                            self.push_error_at(src, slice[1], format!("Flags '{}' has no variant '{}'", name0, name1));
                             SemType::Error
                         }
                     } else if let Some(idx) = self.find_var(src, name0) {
@@ -2382,6 +2557,16 @@ impl FunctionValidator {
                 if let Some(eid) = self.get_enum_id(sema, arena, src, base) {
                     return SemType::Enum(eid);
                 }
+                if let Some(fid) = self.get_flags_id(sema, arena, src, base) {
+                    let fdef = &sema.flags[fid as usize];
+                    let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                    if fdef.variant_map.contains_key(fname) {
+                        return SemType::Flags(fid);
+                    } else {
+                        self.push_error_at(src, field_span, format!("Flags '{}' has no variant '{}'", fdef.name, fname));
+                        return SemType::Error;
+                    }
+                }
                 let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                 let base_ty = self.infer_expr_type(sema, arena, src, base);
                 match base_ty {
@@ -2423,6 +2608,15 @@ impl FunctionValidator {
                             SemType::Enum(eid)
                         } else {
                             self.push_error_at(src, field_span, format!("Enum '{}' has no variant '{}'", edef.name, fname));
+                            SemType::Error
+                        }
+                    }
+                    SemType::Flags(fid) => {
+                        let fdef = &sema.flags[fid as usize];
+                        if fdef.variant_map.contains_key(fname) {
+                            SemType::Flags(fid)
+                        } else {
+                            self.push_error_at(src, field_span, format!("Flags '{}' has no variant '{}'", fdef.name, fname));
                             SemType::Error
                         }
                     }

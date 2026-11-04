@@ -169,6 +169,7 @@ const WHERE_U64: u64 = (u32::from_le_bytes(*b"wher") as u64) | ((b'e' as u64) <<
 const SCOPE_U64: u64 = (u32::from_le_bytes(*b"scop") as u64) | ((b'e' as u64) << 32);
 const SPAWN_U64: u64 = (u32::from_le_bytes(*b"spaw") as u64) | ((b'n' as u64) << 32);
 const READS_U64: u64 = (u32::from_le_bytes(*b"read") as u64) | ((b's' as u64) << 32);
+const FLAGS_U64: u64 = (u32::from_le_bytes(*b"flag") as u64) | ((b's' as u64) << 32);
 
 const BORROW_U64: u64 = (u32::from_le_bytes(*b"borr") as u64) | ((u16::from_le_bytes(*b"ow") as u64) << 32);
 const STRUCT_U64: u64 = (u32::from_le_bytes(*b"stru") as u64) | ((u16::from_le_bytes(*b"ct") as u64) << 32);
@@ -178,10 +179,11 @@ const WRITES_U64: u64 = (u32::from_le_bytes(*b"writ") as u64) | ((u16::from_le_b
 const CONTINUE_U64: u64 = u64::from_le_bytes(*b"continue");
 const PARALLEL_U64: u64 = u64::from_le_bytes(*b"parallel");
 
-const TOP_LEVEL_KEYWORDS: [&[u8]; 9] = [
+const TOP_LEVEL_KEYWORDS: [&[u8]; 10] = [
     b"fn",
     b"struct",
     b"enum",
+    b"flags",
     b"table",
     b"sys",
     b"view",
@@ -770,6 +772,7 @@ impl<'a> Lexer<'a> {
                     SCOPE_U64 => TokenKind::Scope,
                     SPAWN_U64 => TokenKind::Spawn,
                     READS_U64 => TokenKind::Reads,
+                    FLAGS_U64 => TokenKind::Flags,
                     _ => TokenKind::Ident,
                 }
             }
@@ -846,6 +849,8 @@ impl<'a> Lexer<'a> {
             b'<' => {
                 if has_next && self.bytes[self.pos + 1] == b'=' {
                     (TokenKind::LtEq, 2)
+                } else if has_next && self.bytes[self.pos + 1] == b'<' {
+                    (TokenKind::LtLt, 2)
                 } else {
                     (TokenKind::Lt, 1)
                 }
@@ -853,6 +858,8 @@ impl<'a> Lexer<'a> {
             b'>' => {
                 if has_next && self.bytes[self.pos + 1] == b'=' {
                     (TokenKind::GtEq, 2)
+                } else if has_next && self.bytes[self.pos + 1] == b'>' {
+                    (TokenKind::GtGt, 2)
                 } else {
                     (TokenKind::Gt, 1)
                 }
@@ -889,7 +896,7 @@ impl<'a> Lexer<'a> {
                 if has_next && self.bytes[self.pos + 1] == b'&' {
                     (TokenKind::AmpAmp, 2)
                 } else {
-                    (TokenKind::Error, 1)
+                    (TokenKind::Amp, 1)
                 }
             }
             b'|' => {
@@ -899,6 +906,8 @@ impl<'a> Lexer<'a> {
                     (TokenKind::Pipe, 1)
                 }
             }
+            b'^' => (TokenKind::Caret, 1),
+            b'~' => (TokenKind::Tilde, 1),
             _ => (TokenKind::Error, 1),
         };
 
@@ -969,7 +978,7 @@ mod tests {
 
     #[test]
     fn test_keyword_swar_recognition() {
-        let src = "fn if in as use mut ref own sys gpu set else loop true enum view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel";
+        let src = "fn if in as use mut ref own sys gpu set else loop true enum flags view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel";
         let mut tokens = Tokens::new();
         let mut lexer = Lexer::new(src);
         lexer.lex(&mut tokens);
@@ -983,7 +992,7 @@ mod tests {
 
     #[test]
     fn test_logical_and_pattern_operators() {
-        let src = "&& || | _";
+        let src = "&& || | & ^ ~ << >> _";
         let mut tokens = Tokens::new();
         let mut lexer = Lexer::new(src);
         lexer.lex(&mut tokens);
@@ -993,6 +1002,11 @@ mod tests {
             TokenKind::AmpAmp,
             TokenKind::PipePipe,
             TokenKind::Pipe,
+            TokenKind::Amp,
+            TokenKind::Caret,
+            TokenKind::Tilde,
+            TokenKind::LtLt,
+            TokenKind::GtGt,
             TokenKind::Underscore,
             TokenKind::Eof,
         ]);

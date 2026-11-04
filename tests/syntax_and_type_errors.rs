@@ -388,7 +388,7 @@ fn main() -> int:
 
 #[test]
 fn test_syntax_error_lazy_function_body_diagnostic_rendering() {
-    let src = "struct Rect:\n    x: f32\n\nfn rect_contains(r: Rect, px: f32) -> bool:\n    return px >= r.x & px < 10.0\n";
+    let src = "struct Rect:\n    x: f32\n\nfn rect_contains(r: Rect, px: f32) -> bool:\n    return px >= r.x @ px < 10.0\n";
     let mut tokens = Tokens::new();
     let mut lexer = Lexer::new(src);
     lexer.lex(&mut tokens);
@@ -407,13 +407,13 @@ fn test_syntax_error_lazy_function_body_diagnostic_rendering() {
 
     let err = &module.errors[0];
     assert!(err.contains("error"), "Expected 'error' in diagnostic");
-    assert!(err.contains("Unexpected token '&' in function body"));
+    assert!(err.contains("Unexpected token '@' in function body"));
     assert!(err.contains("5:22"), "Expected line 5 column 22 location pointer");
     assert!(err.contains("\x1b[1;31m"), "Expected ANSI bold red escape code");
     assert!(err.contains("\x1b[1;34m"), "Expected ANSI bold blue/cyan escape code");
     // Ensure the snippet is ONLY line 5, not the entire source file
     assert!(!err.contains("struct Rect"), "Diagnostic snippet must not dump the whole file");
-    assert!(err.contains("return px >= r.x & px < 10.0"), "Diagnostic snippet must show line 5");
+    assert!(err.contains("return px >= r.x @ px < 10.0"), "Diagnostic snippet must show line 5");
 }
 
 #[test]

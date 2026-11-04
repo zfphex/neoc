@@ -255,6 +255,9 @@ impl<'a> Arm64Compiler<'a> {
                 if let Some(&eid) = self.sema.enum_map.get(name) {
                     return Some(SemType::Enum(eid));
                 }
+                if let Some(&fid) = self.sema.flag_map.get(name) {
+                    return Some(SemType::Flags(fid));
+                }
                 if let Some(&tid) = self.sema.table_map.get(name) {
                     return Some(SemType::Table(tid));
                 }
@@ -270,6 +273,12 @@ impl<'a> Arm64Compiler<'a> {
                 } else if slice.len() == 2 {
                     let bname = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                     let fname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                    if let Some(&fid) = self.sema.flag_map.get(bname) {
+                        return Some(SemType::Flags(fid));
+                    }
+                    if let Some(&eid) = self.sema.enum_map.get(bname) {
+                        return Some(SemType::Enum(eid));
+                    }
                     if let Some(SemType::Struct(sid)) = self.var_types.get(bname) {
                         let sdef = self.sema.structs.get(*sid as usize)?;
                         if let Some(f) = sdef.get_field(fname) {
@@ -377,6 +386,15 @@ impl<'a> Arm64Compiler<'a> {
             }
             ExprKind::FieldAccess(base, field_span) => {
                 let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                if let ExprKind::Ident(s, l) = self.arena.exprs[base.0 as usize] {
+                    let bname = &self.src[s as usize..s as usize + l as usize];
+                    if let Some(&fid) = self.sema.flag_map.get(bname) {
+                        return Some(SemType::Flags(fid));
+                    }
+                    if let Some(&eid) = self.sema.enum_map.get(bname) {
+                        return Some(SemType::Enum(eid));
+                    }
+                }
                 if let Some(SemType::Table(tid)) = self.infer_expr_sem_type(base) {
                     if fname == "count" || fname == "rows" || fname == "capacity" {
                         return Some(SemType::I32);
@@ -472,6 +490,59 @@ impl<'a> Arm64Compiler<'a> {
             }
         }
         4
+    }
+
+    pub fn eval_const_expr_u64(&self, expr_id: ExprId) -> Option<u64> {
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::IntLit(v) => Some(v as u64),
+            ExprKind::FieldAccess(base, field_span) => {
+                if let ExprKind::Ident(s, l) = self.arena.exprs[base.0 as usize] {
+                    let bname = &self.src[s as usize..s as usize + l as usize];
+                    let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                    if let Some(&fid) = self.sema.flag_map.get(bname) {
+                        return self.sema.flags[fid as usize].variant_map.get(fname).copied();
+                    }
+                    if let Some(&eid) = self.sema.enum_map.get(bname) {
+                        return self.sema.enums[eid as usize].variant_map.get(fname).map(|d| *d as u64);
+                    }
+                }
+                None
+            }
+            ExprKind::Path(spans) => {
+                let slice = self.arena.span_slice(spans);
+                if slice.len() == 2 {
+                    let bname = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                    let fname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                    if let Some(&fid) = self.sema.flag_map.get(bname) {
+                        return self.sema.flags[fid as usize].variant_map.get(fname).copied();
+                    }
+                    if let Some(&eid) = self.sema.enum_map.get(bname) {
+                        return self.sema.enums[eid as usize].variant_map.get(fname).map(|d| *d as u64);
+                    }
+                }
+                None
+            }
+            ExprKind::Binary(op, lhs, rhs) => {
+                let l = self.eval_const_expr_u64(lhs)?;
+                let r = self.eval_const_expr_u64(rhs)?;
+                match op {
+                    BinaryOp::Add => Some(l.wrapping_add(r)),
+                    BinaryOp::Sub => Some(l.wrapping_sub(r)),
+                    BinaryOp::Mul => Some(l.wrapping_mul(r)),
+                    BinaryOp::BitOr => Some(l | r),
+                    BinaryOp::BitAnd => Some(l & r),
+                    BinaryOp::BitXor => Some(l ^ r),
+                    BinaryOp::Shl => Some(l.wrapping_shl(r as u32)),
+                    BinaryOp::Shr => Some(l.wrapping_shr(r as u32)),
+                    _ => None,
+                }
+            }
+            ExprKind::Unary(UnaryOp::BitNot, sub) => {
+                let v = self.eval_const_expr_u64(sub)?;
+                Some(!v)
+            }
+            _ => None,
+        }
     }
 
     #[inline(always)]
@@ -2398,6 +2469,13 @@ impl<'a> Arm64Compiler<'a> {
                 } else if slice.len() == 2 {
                     let ename = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                     let vname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                    if let Some(&fid) = self.sema.flag_map.get(ename) {
+                        let fdef = &self.sema.flags[fid as usize];
+                        if let Some(&val) = fdef.variant_map.get(vname) {
+                            self.asm.mov_reg_imm64(AReg::X0, val);
+                            return AReg::X0;
+                        }
+                    }
                     if let Some(&eid) = self.sema.enum_map.get(ename) {
                         let edef = &self.sema.enums[eid as usize];
                         if let Some(&disc) = edef.variant_map.get(vname) {
@@ -2521,6 +2599,10 @@ impl<'a> Arm64Compiler<'a> {
                 return AReg::X0;
             }
             ExprKind::Binary(op, lhs, rhs) => {
+                if let Some(c) = self.eval_const_expr_u64(expr_id) {
+                    self.asm.mov_reg_imm64(AReg::X0, c);
+                    return AReg::X0;
+                }
                 let l_sem_ty = self.infer_expr_sem_type(lhs);
                 let r_sem_ty = self.infer_expr_sem_type(rhs);
                 let is_f64 = expected_ty == Some(SemType::F64)
@@ -2693,6 +2775,21 @@ impl<'a> Arm64Compiler<'a> {
                         self.asm.cmp_reg_reg(l_op_reg, r_op_reg);
                         self.asm.cset_reg(AReg::X0, ArmCond::Ge);
                     }
+                    BinaryOp::BitOr => {
+                        self.asm.orr_reg_reg_3(AReg::X0, l_op_reg, r_op_reg);
+                    }
+                    BinaryOp::BitAnd => {
+                        self.asm.and_reg_reg_3(AReg::X0, l_op_reg, r_op_reg);
+                    }
+                    BinaryOp::BitXor => {
+                        self.asm.eor_reg_reg_3(AReg::X0, l_op_reg, r_op_reg);
+                    }
+                    BinaryOp::Shl => {
+                        self.asm.lslv_reg_reg_3(AReg::X0, l_op_reg, r_op_reg);
+                    }
+                    BinaryOp::Shr => {
+                        self.asm.lsrv_reg_reg_3(AReg::X0, l_op_reg, r_op_reg);
+                    }
                     _ => {
                         self.asm.mov_reg_reg(AReg::X0, l_op_reg);
                     }
@@ -2736,6 +2833,10 @@ impl<'a> Arm64Compiler<'a> {
                         self.asm.cmp_reg_imm32(r, 0);
                         self.asm.cset_reg(AReg::X0, ArmCond::Eq);
                         AReg::X0
+                    }
+                    UnaryOp::BitNot => {
+                        self.asm.mvn_reg_reg(r, r);
+                        r
                     }
                     UnaryOp::Ref | UnaryOp::Mut => r,
                 }
@@ -3232,6 +3333,13 @@ impl<'a> Arm64Compiler<'a> {
                 let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                 if let ExprKind::Ident(s, l) = self.arena.exprs[base.0 as usize] {
                     let bname = &self.src[s as usize..s as usize + l as usize];
+                    if let Some(&fid) = self.sema.flag_map.get(bname) {
+                        let fdef = &self.sema.flags[fid as usize];
+                        if let Some(&val) = fdef.variant_map.get(fname) {
+                            self.asm.mov_reg_imm64(AReg::X0, val);
+                            return AReg::X0;
+                        }
+                    }
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         let edef = &self.sema.enums[eid as usize];
                         if let Some(&disc) = edef.variant_map.get(fname) {

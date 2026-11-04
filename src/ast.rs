@@ -63,6 +63,11 @@ pub enum BinaryOp {
     Range,
     LogicalAnd,
     LogicalOr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +76,7 @@ pub enum UnaryOp {
     Not,
     Ref,
     Mut,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,6 +114,12 @@ pub struct BindMapping {
 pub struct EnumVariant {
     pub name: (u32, u32),
     pub payload: Option<List<TypeId>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FlagVariant {
+    pub name: (u32, u32),
+    pub value: Option<ExprId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -234,6 +246,11 @@ pub enum DeclKind {
         name: (u32, u32),
         variants: List<EnumVariant>,
     },
+    Flags {
+        name: (u32, u32),
+        underlying_type: Option<TypeId>,
+        variants: List<FlagVariant>,
+    },
     Function {
         name: (u32, u32),
         params: List<Param>,
@@ -305,6 +322,7 @@ pub struct AstArena {
     pub params: Vec<Param>,
     pub set_params: Vec<SetParam>,
     pub variants: Vec<EnumVariant>,
+    pub flag_variants: Vec<FlagVariant>,
     pub match_arms: Vec<MatchArm>,
     pub proto_slots: Vec<ProtoSlot>,
     pub bind_mappings: Vec<BindMapping>,
@@ -380,6 +398,7 @@ impl AstArena {
         let base_params = self.params.len() as u32;
         let base_set_params = self.set_params.len() as u32;
         let base_variants = self.variants.len() as u32;
+        let base_flag_variants = self.flag_variants.len() as u32;
         let base_proto_slots = self.proto_slots.len() as u32;
         let base_bind_mappings = self.bind_mappings.len() as u32;
         let base_exprs = self.exprs.len() as u32;
@@ -396,6 +415,12 @@ impl AstArena {
                 }
                 DeclKind::Enum { variants, .. } => {
                     variants.start += base_variants;
+                }
+                DeclKind::Flags { variants, underlying_type, .. } => {
+                    variants.start += base_flag_variants;
+                    if let Some(uty) = underlying_type {
+                        uty.0 += base_types;
+                    }
                 }
                 DeclKind::Function { params, return_type, set_params, body, .. } => {
                     params.start += base_params;
@@ -447,6 +472,12 @@ impl AstArena {
             }
         }
 
+        for fv in &mut local.flag_variants {
+            if let Some(v) = &mut fv.value {
+                v.0 += base_exprs;
+            }
+        }
+
         for ps in &mut local.proto_slots {
             ps.params.start += base_params;
             if let Some(rty) = &mut ps.return_type {
@@ -485,6 +516,7 @@ impl AstArena {
         self.params.append(&mut local.params);
         self.set_params.append(&mut local.set_params);
         self.variants.append(&mut local.variants);
+        self.flag_variants.append(&mut local.flag_variants);
         self.proto_slots.append(&mut local.proto_slots);
         self.bind_mappings.append(&mut local.bind_mappings);
         self.exprs.append(&mut local.exprs);
@@ -517,6 +549,7 @@ impl AstArena {
             params: Vec::with_capacity(64),
             set_params: Vec::with_capacity(32),
             variants: Vec::with_capacity(64),
+            flag_variants: Vec::with_capacity(32),
             match_arms: Vec::with_capacity(64),
             proto_slots: Vec::with_capacity(32),
             bind_mappings: Vec::with_capacity(32),
@@ -541,6 +574,7 @@ impl AstArena {
             params: Vec::with_capacity(decl_cap * 2),
             set_params: Vec::new(),
             variants: Vec::with_capacity(decl_cap),
+            flag_variants: Vec::with_capacity(decl_cap),
             match_arms: Vec::new(),
             proto_slots: Vec::new(),
             bind_mappings: Vec::new(),
@@ -564,6 +598,7 @@ impl AstArena {
             params: self.params.clone(),
             set_params: self.set_params.clone(),
             variants: self.variants.clone(),
+            flag_variants: self.flag_variants.clone(),
             match_arms: self.match_arms.clone(),
             proto_slots: self.proto_slots.clone(),
             bind_mappings: self.bind_mappings.clone(),
@@ -712,6 +747,12 @@ impl AstArena {
         List::new(start, items.len() as u32)
     }
 
+    pub fn alloc_flag_variant_slice(&mut self, items: &[FlagVariant]) -> List<FlagVariant> {
+        let start = self.flag_variants.len() as u32;
+        self.flag_variants.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
     pub fn alloc_match_arms(
         &mut self,
         items: impl IntoIterator<Item = MatchArm>,
@@ -791,6 +832,10 @@ impl AstArena {
         list_slice(&self.variants, list)
     }
 
+    pub fn flag_variant_slice(&self, list: List<FlagVariant>) -> &[FlagVariant] {
+        list_slice(&self.flag_variants, list)
+    }
+
     pub fn match_arm_slice(&self, list: List<MatchArm>) -> &[MatchArm] {
         list_slice(&self.match_arms, list)
     }
@@ -819,6 +864,7 @@ impl AstArena {
         self.params.clear();
         self.set_params.clear();
         self.variants.clear();
+        self.flag_variants.clear();
         self.match_arms.clear();
         self.proto_slots.clear();
         self.bind_mappings.clear();

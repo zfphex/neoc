@@ -28,24 +28,16 @@ table Node(cap = 16384):
     corner_radius: f32
 
 # Flags
-fn flag_container() -> int:
-    return 1
-
-fn flag_clickable() -> int:
-    return 2
-
-fn flag_scrollable() -> int:
-    return 4
-
-fn flag_clip_children() -> int:
-    return 8
+flags NodeFlags: u16:
+    Container
+    Clickable
+    Scrollable
+    ClipChildren
 
 # Flow directions
-fn flow_down() -> int:
-    return 0
-
-fn flow_right() -> int:
-    return 1
+flags FlowDirection: u8:
+    Down = 0
+    Right = 1
 
 # ------------------------------------------------------------------------------
 # 2. Geometry & State Primitives
@@ -126,7 +118,7 @@ fn emit_node(mut ui: Ui, flags: int, w: f32, h: f32, pad: f32, gap: f32, color: 
     mut rx: f32 = ui.frame_cursor_x
     mut ry: f32 = ui.frame_cursor_y
 
-    if ui.frame_flow == flow_down():
+    if ui.frame_flow == FlowDirection.Down:
         rx = ui.frame_x + ui.frame_pad
         ry = ui.frame_cursor_y
         ui.frame_cursor_y += h + ui.frame_gap
@@ -155,11 +147,11 @@ fn panel(mut ui: Ui) -> int:
     set gap: f32 = 8.0
     set color: int = 2370362 # 0x24273A
 
-    idx = emit_node(ui, flag_container(), width, height, pad, gap, color, 8.0)
+    idx = emit_node(ui, NodeFlags.Container, width, height, pad, gap, color, 8.0)
     ui.depth += 1
     ui.active_container = idx
 
-    ui.frame_flow = flow_down()
+    ui.frame_flow = FlowDirection.Down
     ui.frame_x = x
     ui.frame_y = y
     ui.frame_w = width
@@ -175,10 +167,10 @@ fn row(mut ui: Ui) -> int:
     set pad: f32 = 4.0
     set gap: f32 = 8.0
 
-    idx = emit_node(ui, flag_container(), 0.0, 0.0, pad, gap, 0, 0.0)
+    idx = emit_node(ui, NodeFlags.Container, 0.0, 0.0, pad, gap, 0, 0.0)
     ui.depth += 1
     ui.active_container = idx
-    ui.frame_flow = flow_right()
+    ui.frame_flow = FlowDirection.Right
     return idx
 
 # ------------------------------------------------------------------------------
@@ -191,7 +183,7 @@ fn button(mut ui: Ui, label: str) -> State:
     set color: int = 3553871        # 0x363A4F
     set hover_color: int = 5988472  # 0x5B6078
 
-    idx = emit_node(ui, flag_clickable(), width, height, 0.0, 0.0, color, 6.0)
+    idx = emit_node(ui, NodeFlags.Clickable, width, height, 0.0, 0.0, color, 6.0)
     tbl = ui.nodes
 
     bounds = Rect(x: tbl.rect_x[idx], y: tbl.rect_y[idx], w: tbl.rect_w[idx], h: tbl.rect_h[idx])
@@ -211,7 +203,7 @@ fn slider(mut ui: Ui, value: f32) -> f32:
     set height: f32 = 24.0
     set color: int = 2171170 # Dark track
 
-    idx = emit_node(ui, flag_clickable(), width, height, 0.0, 0.0, color, 4.0)
+    idx = emit_node(ui, NodeFlags.Clickable, width, height, 0.0, 0.0, color, 4.0)
     tbl = ui.nodes
 
     bounds = Rect(x: tbl.rect_x[idx], y: tbl.rect_y[idx], w: tbl.rect_w[idx], h: tbl.rect_h[idx])

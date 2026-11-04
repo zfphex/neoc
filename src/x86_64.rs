@@ -571,6 +571,40 @@ impl Assembler {
         self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
     }
 
+    pub fn or_reg_reg(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if s >= 8 { 4 } else { 0 }) | (if d >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x09);
+        self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
+    }
+
+    pub fn and_reg_reg(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if s >= 8 { 4 } else { 0 }) | (if d >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x21);
+        self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
+    }
+
+    pub fn shl_reg_cl(&mut self, reg: Reg) {
+        let r = reg as u8;
+        let rex = 0x48 | (if r >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0xD3);
+        self.emit_u8(0xE0 | (r & 7));
+    }
+
+    pub fn shr_reg_cl(&mut self, reg: Reg) {
+        let r = reg as u8;
+        let rex = 0x48 | (if r >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0xD3);
+        self.emit_u8(0xE8 | (r & 7));
+    }
+
     // --- Scalar Floating-Point Instructions ---
 
     pub fn movd_xmm_reg(&mut self, xmm: u8, reg: Reg) {

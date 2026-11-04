@@ -49,6 +49,7 @@ pub struct ParserScratch {
     pub scratch_patterns: Vec<PatternId>,
     pub scratch_spans: Vec<(u32, u32)>,
     pub scratch_variants: Vec<EnumVariant>,
+    pub scratch_flag_variants: Vec<FlagVariant>,
     pub scratch_match_arms: Vec<MatchArm>,
     pub scratch_proto_slots: Vec<ProtoSlot>,
     pub scratch_bind_mappings: Vec<BindMapping>,
@@ -68,6 +69,7 @@ impl ParserScratch {
             scratch_patterns: Vec::new(),
             scratch_spans: Vec::new(),
             scratch_variants: Vec::new(),
+            scratch_flag_variants: Vec::new(),
             scratch_match_arms: Vec::new(),
             scratch_proto_slots: Vec::new(),
             scratch_bind_mappings: Vec::new(),
@@ -93,6 +95,7 @@ pub struct Parser<'a> {
     scratch_patterns: Vec<PatternId>,
     scratch_spans: Vec<(u32, u32)>,
     scratch_variants: Vec<EnumVariant>,
+    scratch_flag_variants: Vec<FlagVariant>,
     scratch_match_arms: Vec<MatchArm>,
     scratch_proto_slots: Vec<ProtoSlot>,
     scratch_bind_mappings: Vec<BindMapping>,
@@ -121,6 +124,7 @@ impl<'a> Parser<'a> {
             scratch_patterns: scratch.scratch_patterns,
             scratch_spans: scratch.scratch_spans,
             scratch_variants: scratch.scratch_variants,
+            scratch_flag_variants: scratch.scratch_flag_variants,
             scratch_match_arms: scratch.scratch_match_arms,
             scratch_proto_slots: scratch.scratch_proto_slots,
             scratch_bind_mappings: scratch.scratch_bind_mappings,
@@ -157,6 +161,7 @@ impl<'a> Parser<'a> {
         self.scratch_patterns.clear();
         self.scratch_spans.clear();
         self.scratch_variants.clear();
+        self.scratch_flag_variants.clear();
         self.scratch_match_arms.clear();
         self.scratch_proto_slots.clear();
         self.scratch_bind_mappings.clear();
@@ -174,6 +179,7 @@ impl<'a> Parser<'a> {
             scratch_patterns: std::mem::take(&mut self.scratch_patterns),
             scratch_spans: std::mem::take(&mut self.scratch_spans),
             scratch_variants: std::mem::take(&mut self.scratch_variants),
+            scratch_flag_variants: std::mem::take(&mut self.scratch_flag_variants),
             scratch_match_arms: std::mem::take(&mut self.scratch_match_arms),
             scratch_proto_slots: std::mem::take(&mut self.scratch_proto_slots),
             scratch_bind_mappings: std::mem::take(&mut self.scratch_bind_mappings),
@@ -276,7 +282,7 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     fn expect_member_name(&mut self) -> bool {
         let k = self.peek();
-        if k == TokenKind::Ident || (k as u8) <= (TokenKind::Set as u8) {
+        if k == TokenKind::Ident || (k as u8) <= (TokenKind::Flags as u8) {
             self.advance();
             true
         } else {
@@ -304,6 +310,7 @@ impl<'a> Parser<'a> {
             TokenKind::Use => self.parse_use(arena),
             TokenKind::Struct => self.parse_struct(arena),
             TokenKind::Enum => self.parse_enum(arena),
+            TokenKind::Flags => self.parse_flags(arena),
             TokenKind::Fn => self.parse_fn(arena),
             TokenKind::Table => self.parse_table(arena),
             TokenKind::Sys => self.parse_sys(arena),
@@ -346,7 +353,7 @@ impl<'a> Parser<'a> {
                 let is_mut = self.match_kind(TokenKind::Mut);
                 let is_own = self.match_kind(TokenKind::Own);
                 let fname_span = self.span();
-                if self.expect(TokenKind::Ident) {
+                if self.expect_member_name() {
                     self.expect(TokenKind::Colon);
                     let ty = self.parse_type(arena)?;
                     self.scratch_params.push(Param {
@@ -434,6 +441,58 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_flags(&mut self, arena: &mut AstArena) -> Option<DeclId> {
+        self.advance();
+        let name_span = self.span();
+        self.expect(TokenKind::Ident);
+        self.expect(TokenKind::Colon);
+        let mut underlying_type = None;
+        if self.peek() != TokenKind::Newline && self.peek() != TokenKind::Indent {
+            if let Some(t) = self.parse_type(arena) {
+                underlying_type = Some(t);
+                self.expect(TokenKind::Colon);
+            }
+        }
+        self.skip_newlines();
+
+        let start_variants = self.scratch_flag_variants.len();
+        if self.match_kind(TokenKind::Indent) {
+            while !self.is_at_end() && self.peek() != TokenKind::Dedent {
+                let prev_pos = self.pos;
+                self.skip_newlines();
+                if self.peek() == TokenKind::Dedent {
+                    break;
+                }
+
+                let vname = self.span();
+                if self.expect(TokenKind::Ident) {
+                    let mut value = None;
+                    if self.match_kind(TokenKind::Eq) {
+                        value = self.parse_expr(arena, 0);
+                    }
+                    self.scratch_flag_variants.push(FlagVariant {
+                        name: vname,
+                        value,
+                    });
+                } else {
+                    self.advance();
+                }
+                self.skip_newlines();
+                if self.pos == prev_pos {
+                    self.advance();
+                }
+            }
+            self.match_kind(TokenKind::Dedent);
+        }
+        let variants = arena.alloc_flag_variant_slice(&self.scratch_flag_variants[start_variants..]);
+        self.scratch_flag_variants.truncate(start_variants);
+        Some(arena.alloc_decl(DeclKind::Flags {
+            name: name_span,
+            underlying_type,
+            variants,
+        }))
+    }
+
     fn parse_set_block_items(&mut self, arena: &mut AstArena) {
         self.expect(TokenKind::Colon);
         self.skip_newlines();
@@ -482,7 +541,7 @@ impl<'a> Parser<'a> {
             let is_mut = self.match_kind(TokenKind::Mut);
             let is_own = self.match_kind(TokenKind::Own);
             let pname = self.span();
-            if self.expect(TokenKind::Ident) {
+            if self.expect_member_name() {
                 self.expect(TokenKind::Colon);
                 if let Some(ty) = self.parse_type(arena) {
                     self.scratch_params.push(Param {
@@ -637,7 +696,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 let fname_span = self.span();
-                if self.expect(TokenKind::Ident) {
+                if self.expect_member_name() {
                     self.expect(TokenKind::Colon);
                     let ty = self.parse_type(arena)?;
                     self.scratch_params.push(Param {
@@ -679,7 +738,7 @@ impl<'a> Parser<'a> {
             let is_mut = self.match_kind(TokenKind::Mut);
             let is_own = self.match_kind(TokenKind::Own);
             let pname = self.span();
-            if self.expect(TokenKind::Ident) {
+            if self.expect_member_name() {
                 self.expect(TokenKind::Colon);
                 if let Some(ty) = self.parse_type(arena) {
                     self.scratch_params.push(Param {
@@ -730,7 +789,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 let fname_span = self.span();
-                if self.expect(TokenKind::Ident) {
+                if self.expect_member_name() {
                     self.expect(TokenKind::Colon);
                     let ty = self.parse_type(arena)?;
                     self.scratch_params.push(Param {
@@ -1086,7 +1145,7 @@ impl<'a> Parser<'a> {
         let is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
         let _is_own = self.match_kind(TokenKind::Own);
         let name_span = self.span();
-        if !self.expect(TokenKind::Ident) {
+        if !self.expect_member_name() {
             return None;
         }
 
@@ -1506,7 +1565,12 @@ impl<'a> Parser<'a> {
                 | TokenKind::GtEq
                 | TokenKind::DotDot
                 | TokenKind::AmpAmp
-                | TokenKind::PipePipe => {
+                | TokenKind::PipePipe
+                | TokenKind::Amp
+                | TokenKind::Caret
+                | TokenKind::Pipe
+                | TokenKind::LtLt
+                | TokenKind::GtGt => {
                     let op_kind = self.peek();
                     self.advance();
                     let right = self.parse_expr(arena, prec + 1)?;
@@ -1525,6 +1589,11 @@ impl<'a> Parser<'a> {
                         TokenKind::DotDot => BinaryOp::Range,
                         TokenKind::AmpAmp => BinaryOp::LogicalAnd,
                         TokenKind::PipePipe => BinaryOp::LogicalOr,
+                        TokenKind::Amp => BinaryOp::BitAnd,
+                        TokenKind::Caret => BinaryOp::BitXor,
+                        TokenKind::Pipe => BinaryOp::BitOr,
+                        TokenKind::LtLt => BinaryOp::Shl,
+                        TokenKind::GtGt => BinaryOp::Shr,
                         _ => unreachable!(),
                     };
                     left = arena.alloc_expr(ExprKind::Binary(op, left, right));
@@ -1537,7 +1606,7 @@ impl<'a> Parser<'a> {
 
                     while !self.is_at_end() && self.peek() != TokenKind::RParen {
                         let prev_pos = self.pos;
-                        if self.peek() == TokenKind::Ident && self.pos + 1 < self.tokens.len() && (self.tokens[self.pos + 1].kind() == TokenKind::Colon || self.tokens[self.pos + 1].kind() == TokenKind::Eq) {
+                        if (self.peek() == TokenKind::Ident || (self.peek() as u8) <= (TokenKind::Flags as u8)) && self.pos + 1 < self.tokens.len() && (self.tokens[self.pos + 1].kind() == TokenKind::Colon || self.tokens[self.pos + 1].kind() == TokenKind::Eq) {
                             is_named = true;
                             let nspan = self.span();
                             self.advance();
@@ -1685,7 +1754,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Some(arena.alloc_expr(ExprKind::BoolLit(false)))
             }
-            TokenKind::Ident => {
+            TokenKind::Ident | TokenKind::Flags => {
                 let span = self.span();
                 self.advance();
                 if self.peek() == TokenKind::Dot {
@@ -1738,28 +1807,33 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Minus => {
                 self.advance();
-                let sub = self.parse_expr(arena, 9)?;
+                let sub = self.parse_expr(arena, 13)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Neg, sub)))
             }
             TokenKind::Ref | TokenKind::Borrow => {
                 self.advance();
-                let sub = self.parse_expr(arena, 9)?;
+                let sub = self.parse_expr(arena, 13)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Ref, sub)))
             }
             TokenKind::Mut => {
                 self.advance();
-                let sub = self.parse_expr(arena, 9)?;
+                let sub = self.parse_expr(arena, 13)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Mut, sub)))
             }
             TokenKind::Spawn => {
                 self.advance();
-                let sub = self.parse_expr(arena, 8)?;
+                let sub = self.parse_expr(arena, 12)?;
                 Some(arena.alloc_expr(ExprKind::Spawn(sub)))
             }
             TokenKind::Bang => {
                 self.advance();
-                let sub = self.parse_expr(arena, 9)?;
+                let sub = self.parse_expr(arena, 13)?;
                 Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::Not, sub)))
+            }
+            TokenKind::Tilde => {
+                self.advance();
+                let sub = self.parse_expr(arena, 13)?;
+                Some(arena.alloc_expr(ExprKind::Unary(UnaryOp::BitNot, sub)))
             }
             TokenKind::LParen => {
                 self.advance();
@@ -1775,13 +1849,17 @@ impl<'a> Parser<'a> {
         match self.peek() {
             TokenKind::PipePipe => 1,
             TokenKind::AmpAmp => 2,
-            TokenKind::DotDot => 3,
-            TokenKind::EqEq | TokenKind::NotEq | TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq | TokenKind::GtEq => 4,
-            TokenKind::Plus | TokenKind::Minus => 5,
-            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 6,
-            TokenKind::As => 7,
-            TokenKind::Question => 8,
-            TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket => 9,
+            TokenKind::Pipe => 3,
+            TokenKind::Caret => 4,
+            TokenKind::Amp => 5,
+            TokenKind::EqEq | TokenKind::NotEq | TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq | TokenKind::GtEq => 6,
+            TokenKind::DotDot => 7,
+            TokenKind::LtLt | TokenKind::GtGt => 8,
+            TokenKind::Plus | TokenKind::Minus => 9,
+            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 10,
+            TokenKind::As => 11,
+            TokenKind::Question => 12,
+            TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket => 13,
             _ => 0,
         }
     }

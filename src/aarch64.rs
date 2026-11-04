@@ -264,6 +264,65 @@ impl Arm64Assembler {
         self.emit_u32(0x9B008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd);
     }
 
+    pub fn and_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // and Xd, Xn, Xm
+        self.emit_u32(0x8A000000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn and_reg_reg(&mut self, dst: AReg, src: AReg) {
+        self.and_reg_reg_3(dst, dst, src);
+    }
+
+    pub fn orr_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // orr Xd, Xn, Xm
+        self.emit_u32(0xAA000000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn orr_reg_reg(&mut self, dst: AReg, src: AReg) {
+        self.orr_reg_reg_3(dst, dst, src);
+    }
+
+    pub fn eor_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // eor Xd, Xn, Xm
+        self.emit_u32(0xCA000000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn eor_reg_reg(&mut self, dst: AReg, src: AReg) {
+        self.eor_reg_reg_3(dst, dst, src);
+    }
+
+    pub fn mvn_reg_reg(&mut self, dst: AReg, src: AReg) {
+        let rd = Self::reg_num(dst);
+        let rm = Self::reg_num(src);
+        // mvn Xd, Xm -> orn Xd, XZR, Xm
+        self.emit_u32(0xAA2003E0 | (rm << 16) | rd);
+    }
+
+    pub fn lslv_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // lslv Xd, Xn, Xm
+        self.emit_u32(0x9AC02000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn lsrv_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // lsrv Xd, Xn, Xm
+        self.emit_u32(0x9AC02400 | (rm << 16) | (rn << 5) | rd);
+    }
+
     pub fn cmp_reg_reg(&mut self, a: AReg, b: AReg) {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
