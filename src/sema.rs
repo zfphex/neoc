@@ -58,6 +58,55 @@ impl SemType {
             SemType::View(_) => 8,
         }
     }
+
+    #[inline(always)]
+    pub fn is_integer(self) -> bool {
+        matches!(
+            self,
+            SemType::I8
+                | SemType::I16
+                | SemType::I32
+                | SemType::I64
+                | SemType::U8
+                | SemType::U16
+                | SemType::U32
+                | SemType::U64
+        )
+    }
+
+    #[inline(always)]
+    pub fn is_signed_int(self) -> bool {
+        matches!(self, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64)
+    }
+
+    #[inline(always)]
+    pub fn is_unsigned_int(self) -> bool {
+        matches!(self, SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64)
+    }
+
+    #[inline(always)]
+    pub fn is_float(self) -> bool {
+        matches!(self, SemType::F32 | SemType::F64)
+    }
+
+    #[inline(always)]
+    pub fn is_numeric(self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
+    #[inline(always)]
+    pub fn can_cast_to(self, target: SemType) -> bool {
+        if self == target {
+            return true;
+        }
+        if self.is_numeric() && target.is_numeric() {
+            return true;
+        }
+        if self == SemType::Bool && target.is_integer() {
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1127,7 +1176,7 @@ impl Sema {
                 self.walk_expr_for_mask(arena, src, table, table_param, lhs, mask);
                 self.walk_expr_for_mask(arena, src, table, table_param, rhs, mask);
             }
-            ExprKind::Unary(_, sub) => {
+            ExprKind::Unary(_, sub) | ExprKind::Cast(sub, _) => {
                 self.walk_expr_for_mask(arena, src, table, table_param, sub, mask);
             }
             ExprKind::IndexAccess(base, idx) => {
@@ -1441,7 +1490,7 @@ impl FunctionValidator {
                         }
                     }
                 }
-                ExprKind::FieldAccess(base, _) | ExprKind::Unary(_, base) => {
+                ExprKind::FieldAccess(base, _) | ExprKind::Unary(_, base) | ExprKind::Cast(base, _) => {
                     if top < stack.len() {
                         stack[top] = base;
                         top += 1;
@@ -2287,6 +2336,18 @@ impl FunctionValidator {
                 }
                 let _ = self.infer_expr_type(sema, arena, src, sub);
                 SemType::I64
+            }
+            ExprKind::Cast(sub, target_type_id) => {
+                let from_ty = self.infer_expr_type(sema, arena, src, sub);
+                let to_ty = sema.resolve_ast_type(arena, src, target_type_id);
+                if from_ty == SemType::Error || to_ty == SemType::Error {
+                    return SemType::Error;
+                }
+                if !from_ty.can_cast_to(to_ty) {
+                    self.errors.push(format!("Cannot cast type {:?} to {:?}", from_ty, to_ty));
+                    return SemType::Error;
+                }
+                to_ty
             }
         }
     }

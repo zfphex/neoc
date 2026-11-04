@@ -457,6 +457,14 @@ impl<'a> Compiler<'a> {
                     _ => self.infer_expr_sem_type(sub),
                 }
             }
+            ExprKind::Cast(_sub, target_ty) => {
+                let to_ty = self.sema.resolve_ast_type(self.arena, self.src, target_ty);
+                if to_ty != SemType::Error {
+                    Some(to_ty)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -4185,6 +4193,12 @@ impl<'a> Compiler<'a> {
             ExprKind::Spawn(call_expr) => {
                 self.compile_spawn(call_expr)
             }
+            ExprKind::Cast(sub, target_ty) => {
+                let to_ty = self.sema.resolve_ast_type(self.arena, self.src, target_ty);
+                let from_ty = self.infer_expr_sem_type(sub).unwrap_or(SemType::I32);
+                let r = self.compile_expr_with_type(sub, Some(from_ty));
+                return self.compile_cast_ops(r, from_ty, to_ty);
+            }
             #[allow(unreachable_patterns)]
             _ => {
                 self.asm.mov_reg_imm64(Reg::Rax, 0);
@@ -4211,6 +4225,141 @@ impl<'a> Compiler<'a> {
             _ => {}
         }
         res_reg
+    }
+
+    fn compile_cast_ops(&mut self, reg: Reg, from: SemType, to: SemType) -> Reg {
+        if from == to || to == SemType::Error {
+            return reg;
+        }
+
+        if from == SemType::Bool && to.is_integer() {
+            return reg;
+        }
+
+        if from.is_integer() && to.is_integer() {
+            match to {
+                SemType::U8 => {
+                    self.asm.and_reg_imm32(reg, 0xFF);
+                }
+                SemType::I8 => {
+                    self.asm.movsx_8(reg, reg);
+                }
+                SemType::U16 => {
+                    self.asm.and_reg_imm32(reg, 0xFFFF);
+                }
+                SemType::I16 => {
+                    self.asm.movsx_16(reg, reg);
+                }
+                SemType::U32 => {
+                    self.asm.mov_reg32_reg32(reg, reg);
+                }
+                SemType::I32 => {
+                    match from {
+                        SemType::I8 => self.asm.movsx_8(reg, reg),
+                        SemType::I16 => self.asm.movsx_16(reg, reg),
+                        SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
+                        SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
+                        SemType::U32 | SemType::I64 | SemType::U64 => self.asm.movsxd(reg, reg),
+                        _ => {}
+                    }
+                }
+                SemType::I64 => {
+                    match from {
+                        SemType::I8 => self.asm.movsx_8(reg, reg),
+                        SemType::I16 => self.asm.movsx_16(reg, reg),
+                        SemType::I32 => self.asm.movsxd(reg, reg),
+                        SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
+                        SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
+                        SemType::U32 => self.asm.mov_reg32_reg32(reg, reg),
+                        _ => {}
+                    }
+                }
+                SemType::U64 => {
+                    match from {
+                        SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
+                        SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
+                        SemType::U32 => self.asm.mov_reg32_reg32(reg, reg),
+                        SemType::I8 => self.asm.movsx_8(reg, reg),
+                        SemType::I16 => self.asm.movsx_16(reg, reg),
+                        SemType::I32 => self.asm.movsxd(reg, reg),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return reg;
+        }
+
+        if from == SemType::F32 && to == SemType::F64 {
+            self.asm.movd_xmm_reg(0, reg);
+            self.asm.cvtss2sd(0, 0);
+            self.asm.movq_reg_xmm(Reg::Rax, 0);
+            return Reg::Rax;
+        }
+
+        if from == SemType::F64 && to == SemType::F32 {
+            self.asm.movq_xmm_reg(0, reg);
+            self.asm.cvtsd2ss(0, 0);
+            self.asm.movd_reg_xmm(Reg::Rax, 0);
+            return Reg::Rax;
+        }
+
+        if from.is_integer() && to.is_float() {
+            match from {
+                SemType::I8 => self.asm.movsx_8(reg, reg),
+                SemType::I16 => self.asm.movsx_16(reg, reg),
+                SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
+                SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
+                SemType::U32 => self.asm.mov_reg32_reg32(reg, reg),
+                _ => {}
+            }
+            if to == SemType::F32 {
+                if from == SemType::I64 || from == SemType::U64 || from == SemType::U32 {
+                    self.asm.cvtsi2ss_64(0, reg);
+                } else {
+                    self.asm.cvtsi2ss(0, reg);
+                }
+                self.asm.movd_reg_xmm(Reg::Rax, 0);
+            } else {
+                if from == SemType::I64 || from == SemType::U64 || from == SemType::U32 {
+                    self.asm.cvtsi2sd_64(0, reg);
+                } else {
+                    self.asm.cvtsi2sd(0, reg);
+                }
+                self.asm.movq_reg_xmm(Reg::Rax, 0);
+            }
+            return Reg::Rax;
+        }
+
+        if from.is_float() && to.is_integer() {
+            if from == SemType::F32 {
+                self.asm.movd_xmm_reg(0, reg);
+                if to == SemType::I64 || to == SemType::U64 {
+                    self.asm.cvttss2si_64(Reg::Rax, 0);
+                } else {
+                    self.asm.cvttss2si(Reg::Rax, 0);
+                }
+            } else {
+                self.asm.movq_xmm_reg(0, reg);
+                if to == SemType::I64 || to == SemType::U64 {
+                    self.asm.cvttsd2si_64(Reg::Rax, 0);
+                } else {
+                    self.asm.cvttsd2si(Reg::Rax, 0);
+                }
+            }
+            match to {
+                SemType::U8 => self.asm.and_reg_imm32(Reg::Rax, 0xFF),
+                SemType::I8 => self.asm.movsx_8(Reg::Rax, Reg::Rax),
+                SemType::U16 => self.asm.and_reg_imm32(Reg::Rax, 0xFFFF),
+                SemType::I16 => self.asm.movsx_16(Reg::Rax, Reg::Rax),
+                SemType::I32 => self.asm.movsxd(Reg::Rax, Reg::Rax),
+                SemType::U32 => self.asm.mov_reg32_reg32(Reg::Rax, Reg::Rax),
+                _ => {}
+            }
+            return Reg::Rax;
+        }
+
+        reg
     }
 
     fn compile_spawn(&mut self, call_expr: ExprId) -> Reg {

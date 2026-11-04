@@ -144,6 +144,7 @@ pub enum ExprKind {
     Match(ExprId, List<MatchArm>),
     GenericInst(ExprId, List<TypeId>),
     Spawn(ExprId),
+    Cast(ExprId, TypeId),
 }
 
 #[derive(Debug, Clone, Copy)]

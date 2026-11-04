@@ -1632,6 +1632,11 @@ impl<'a> Parser<'a> {
                     self.advance();
                     left = arena.alloc_expr(ExprKind::Try(left));
                 }
+                TokenKind::As => {
+                    self.advance();
+                    let target_ty = self.parse_type(arena)?;
+                    left = arena.alloc_expr(ExprKind::Cast(left, target_ty));
+                }
                 _ => break,
             }
         }
@@ -1774,8 +1779,9 @@ impl<'a> Parser<'a> {
             TokenKind::EqEq | TokenKind::NotEq | TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq | TokenKind::GtEq => 4,
             TokenKind::Plus | TokenKind::Minus => 5,
             TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 6,
-            TokenKind::Question => 7,
-            TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket => 8,
+            TokenKind::As => 7,
+            TokenKind::Question => 8,
+            TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket => 9,
             _ => 0,
         }
     }

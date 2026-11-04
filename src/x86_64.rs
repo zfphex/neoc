@@ -748,6 +748,134 @@ impl Assembler {
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
     }
 
+    pub fn cvtsi2ss(&mut self, dst_xmm: u8, src_reg: Reg) {
+        self.emit_u8(0xF3);
+        let r = src_reg as u8;
+        let rex = (if dst_xmm >= 8 { 4 } else { 0 }) | (if r >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_u8(0xC0 | ((dst_xmm & 7) << 3) | (r & 7));
+    }
+
+    pub fn cvtsi2ss_64(&mut self, dst_xmm: u8, src_reg: Reg) {
+        self.emit_u8(0xF3);
+        let r = src_reg as u8;
+        let rex = 0x48 | (if dst_xmm >= 8 { 4 } else { 0 }) | (if r >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_u8(0xC0 | ((dst_xmm & 7) << 3) | (r & 7));
+    }
+
+    pub fn cvtsi2sd(&mut self, dst_xmm: u8, src_reg: Reg) {
+        self.emit_u8(0xF2);
+        let r = src_reg as u8;
+        let rex = (if dst_xmm >= 8 { 4 } else { 0 }) | (if r >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_u8(0xC0 | ((dst_xmm & 7) << 3) | (r & 7));
+    }
+
+    pub fn cvtsi2sd_64(&mut self, dst_xmm: u8, src_reg: Reg) {
+        self.emit_u8(0xF2);
+        let r = src_reg as u8;
+        let rex = 0x48 | (if dst_xmm >= 8 { 4 } else { 0 }) | (if r >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_u8(0xC0 | ((dst_xmm & 7) << 3) | (r & 7));
+    }
+
+    pub fn cvttss2si(&mut self, dst_reg: Reg, src_xmm: u8) {
+        self.emit_u8(0xF3);
+        let r = dst_reg as u8;
+        let rex = (if r >= 8 { 4 } else { 0 }) | (if src_xmm >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(0xC0 | ((r & 7) << 3) | (src_xmm & 7));
+    }
+
+    pub fn cvttss2si_64(&mut self, dst_reg: Reg, src_xmm: u8) {
+        self.emit_u8(0xF3);
+        let r = dst_reg as u8;
+        let rex = 0x48 | (if r >= 8 { 4 } else { 0 }) | (if src_xmm >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(0xC0 | ((r & 7) << 3) | (src_xmm & 7));
+    }
+
+    pub fn cvttsd2si(&mut self, dst_reg: Reg, src_xmm: u8) {
+        self.emit_u8(0xF2);
+        let r = dst_reg as u8;
+        let rex = (if r >= 8 { 4 } else { 0 }) | (if src_xmm >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(0xC0 | ((r & 7) << 3) | (src_xmm & 7));
+    }
+
+    pub fn cvttsd2si_64(&mut self, dst_reg: Reg, src_xmm: u8) {
+        self.emit_u8(0xF2);
+        let r = dst_reg as u8;
+        let rex = 0x48 | (if r >= 8 { 4 } else { 0 }) | (if src_xmm >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(0xC0 | ((r & 7) << 3) | (src_xmm & 7));
+    }
+
+    pub fn movsxd(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if d >= 8 { 4 } else { 0 }) | (if s >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x63);
+        self.emit_u8(0xC0 | ((d & 7) << 3) | (s & 7));
+    }
+
+    pub fn movsx_8(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if d >= 8 { 4 } else { 0 }) | (if s >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBE);
+        self.emit_u8(0xC0 | ((d & 7) << 3) | (s & 7));
+    }
+
+    pub fn movsx_16(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = 0x48 | (if d >= 8 { 4 } else { 0 }) | (if s >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBF);
+        self.emit_u8(0xC0 | ((d & 7) << 3) | (s & 7));
+    }
+
+    pub fn mov_reg32_reg32(&mut self, dst: Reg, src: Reg) {
+        let d = dst as u8;
+        let s = src as u8;
+        let rex = (if s >= 8 { 4 } else { 0 }) | (if d >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x89);
+        self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
+    }
+
     pub fn xorps(&mut self, dst: u8, src: u8) {
         let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
         if rex != 0 {
@@ -925,5 +1053,35 @@ mod tests {
         assert_eq!(&asm.code[45..49], &[0xF2, 0x0F, 0x59, 0xC1]); // mulsd %xmm1, %xmm0
         assert_eq!(&asm.code[49..53], &[0xF2, 0x0F, 0x5E, 0xC1]); // divsd %xmm1, %xmm0
         assert_eq!(&asm.code[53..57], &[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd %xmm1, %xmm0
+    }
+
+    #[test]
+    fn test_x86_64_conversion_encodings() {
+        let mut asm = Assembler::new();
+        asm.cvtsi2ss(0, Reg::Rax);
+        asm.cvtsi2ss_64(0, Reg::Rax);
+        asm.cvtsi2sd(0, Reg::Rax);
+        asm.cvtsi2sd_64(0, Reg::Rax);
+        asm.cvttss2si(Reg::Rax, 0);
+        asm.cvttss2si_64(Reg::Rax, 0);
+        asm.cvttsd2si(Reg::Rax, 0);
+        asm.cvttsd2si_64(Reg::Rax, 0);
+        asm.movsxd(Reg::Rax, Reg::Rcx);
+        asm.movsx_8(Reg::Rax, Reg::Rcx);
+        asm.movsx_16(Reg::Rax, Reg::Rcx);
+        asm.mov_reg32_reg32(Reg::Rax, Reg::Rcx);
+
+        assert_eq!(&asm.code[0..4], &[0xF3, 0x0F, 0x2A, 0xC0]); // cvtsi2ss %eax, %xmm0
+        assert_eq!(&asm.code[4..9], &[0xF3, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2ss %rax, %xmm0
+        assert_eq!(&asm.code[9..13], &[0xF2, 0x0F, 0x2A, 0xC0]); // cvtsi2sd %eax, %xmm0
+        assert_eq!(&asm.code[13..18], &[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd %rax, %xmm0
+        assert_eq!(&asm.code[18..22], &[0xF3, 0x0F, 0x2C, 0xC0]); // cvttss2si %xmm0, %eax
+        assert_eq!(&asm.code[22..27], &[0xF3, 0x48, 0x0F, 0x2C, 0xC0]); // cvttss2si %xmm0, %rax
+        assert_eq!(&asm.code[27..31], &[0xF2, 0x0F, 0x2C, 0xC0]); // cvttsd2si %xmm0, %eax
+        assert_eq!(&asm.code[31..36], &[0xF2, 0x48, 0x0F, 0x2C, 0xC0]); // cvttsd2si %xmm0, %rax
+        assert_eq!(&asm.code[36..39], &[0x48, 0x63, 0xC1]); // movsxd %ecx, %rax
+        assert_eq!(&asm.code[39..43], &[0x48, 0x0F, 0xBE, 0xC1]); // movsbq %cl, %rax
+        assert_eq!(&asm.code[43..47], &[0x48, 0x0F, 0xBF, 0xC1]); // movswq %cx, %rax
+        assert_eq!(&asm.code[47..49], &[0x89, 0xC8]); // mov %ecx, %eax
     }
 }
