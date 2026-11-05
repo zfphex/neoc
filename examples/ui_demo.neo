@@ -1,0 +1,124 @@
+# ==============================================================================
+# NeoUI Interactive & Test Demo
+# Demonstrates multi-file library consumption via `use neoui`
+# ==============================================================================
+
+use window
+use neoui
+
+# ------------------------------------------------------------------------------
+# Headless Tests & Verification Routine
+# ------------------------------------------------------------------------------
+
+fn run_headless_tests() -> bool:
+    quads = Quad(cap = 1024)
+    frames: [Frame] = alloc_slice(Frame, 16)
+    mut ui = ui_create(quads, frames, 50.0, 50.0, false, false)
+
+    with ui.panel().x(10.0).y(20.0).width(200.0).height(300.0):
+        # 1. First button
+        b1 = ui.button("Button 1").width(100.0).height(30.0)
+
+        # 2. Row of two buttons
+        with ui.row().pad(2.0).gap(4.0):
+            r1 = ui.button("R1").width(40.0).height(20.0)
+            r2 = ui.button("R2").width(40.0).height(20.0)
+
+    # Assertions
+    tbl = ui.quads
+    if tbl.count < 4:
+        return false
+
+    # Check panel geometry
+    if tbl.rect_x[0] != 10.0 || tbl.rect_y[0] != 20.0:
+        return false
+
+    # Check button 1 offset
+    if tbl.rect_x[1] != 22.0 || tbl.rect_y[1] != 32.0:
+        return false
+
+    return true
+
+# ------------------------------------------------------------------------------
+# Interactive Application Entry
+# ------------------------------------------------------------------------------
+
+fn main() -> int:
+    # 1. Run headless validation first
+    if !run_headless_tests():
+        print("NeoUI headless verification failed!")
+        return 1
+
+    win = window_create("NeoUI - Modular Immediate Mode UI Demo", 640, 480)
+
+    mut slider_val: f32 = 0.4
+    mut is_dark: bool = true
+    mut counter: int = 0
+
+    loop win.is_open():
+        win.poll_events()
+
+        if win.is_escape_pressed():
+            win.close()
+            break
+
+        # Dark window background
+        win.clear(0x11111B)
+
+        # 1. Lexical arena checkpoint
+        mark = neolang_region_checkpoint()
+
+        # 2. Pre-allocate table and layout stack in frame arena
+        quads = Quad(cap = 16384)
+        frames: [Frame] = alloc_slice(Frame, 32)
+
+        # 3. Create frame context from window input
+        mx = win.mouse_x() as f32
+        my = win.mouse_y() as f32
+        m_down = win.is_mouse_down(mouse_left())
+        m_pressed = win.is_mouse_pressed(mouse_left())
+
+        mut ui = ui_create(quads, frames, mx, my, m_down, m_pressed)
+
+        # 4. Immediate Mode UI Declaration
+        with ui.panel().x(40.0).y(40.0).width(360.0).height(380.0):
+            # Counter Button
+            if ui.button("Click Me").width(140.0).height(36.0).clicked:
+                counter += 1
+
+            ui.gap(8.0)
+
+            # Reset Button
+            if ui.button("Reset Counter").width(140.0).height(36.0).clicked:
+                counter = 0
+
+            ui.gap(12.0)
+
+            # Nested Row with two compact actions
+            with ui.row().pad(4.0).gap(8.0):
+                if ui.button("+10").width(60.0).height(28.0).clicked:
+                    counter += 10
+                if ui.button("-10").width(60.0).height(28.0).clicked:
+                    counter -= 10
+
+            ui.gap(16.0)
+
+            # Interactive Slider
+            slider_val = ui.slider(slider_val).width(280.0)
+
+            ui.gap(16.0)
+
+            # Interactive Checkbox
+            is_dark = ui.checkbox("Toggle", is_dark)
+
+        # 5. Flat array render pass (software clipped)
+        render_frame(win, quads)
+
+        win.present()
+        win.wait_for_vsync()
+
+        # 6. Restore arena watermark: zero-cost frame cleanup
+        neolang_region_restore(mark)
+
+    win.destroy()
+    return counter

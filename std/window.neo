@@ -17,6 +17,9 @@ fn present(win: Window):
 fn wait_for_vsync(win: Window):
     neolang_window_wait_for_vsync(win.handle)
 
+fn scale_factor(win: Window) -> int:
+    return neolang_window_scale_factor(win.handle)
+
 fn width(win: Window) -> int:
     return neolang_window_width(win.handle)
 

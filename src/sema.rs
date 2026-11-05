@@ -1524,6 +1524,7 @@ fn is_runtime_builtin(name: &str) -> bool {
 fn runtime_builtin_return_type(name: &str) -> SemType {
     if name.starts_with("neolang_window_") {
         match name {
+            "neolang_window_scale_factor" => SemType::I64,
             "neolang_window_destroy"
             | "neolang_window_close"
             | "neolang_window_poll_events"

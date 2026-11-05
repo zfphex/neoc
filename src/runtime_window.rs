@@ -127,6 +127,15 @@ pub extern "C" fn neolang_window_wait_for_vsync(handle: usize) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn neolang_window_scale_factor(handle: usize) -> i64 {
+    if handle == 0 {
+        return 1;
+    }
+    let win = unsafe { get_win(handle) };
+    win.scale_factor().round() as i64
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn neolang_window_width(handle: usize) -> i64 {
     if handle == 0 {
         return 0;
@@ -177,7 +186,7 @@ pub extern "C" fn neolang_window_set_pixel(handle: usize, x: i32, y: i32, color:
         return;
     }
     let win = unsafe { get_win(handle) };
-    let (w, h) = win.size();
+    let (w, h) = win.scaled_size();
     let ux = x as usize;
     let uy = y as usize;
     if ux < w && uy < h {
@@ -202,7 +211,7 @@ pub extern "C" fn neolang_window_fill_rect(
         return;
     }
     let win = unsafe { get_win(handle) };
-    let (w, h) = win.size();
+    let (w, h) = win.scaled_size();
     let x0 = rx.max(0) as usize;
     let y0 = ry.max(0) as usize;
     let x1 = ((rx + rw) as usize).min(w);

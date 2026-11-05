@@ -1,0 +1,428 @@
+# ==============================================================================
+# NeoUI: Immediate Mode UI Library for NeoLang
+# Software-rendered, single-pass layout, zero ID system, flat Quad table.
+# ==============================================================================
+
+use window
+
+# ------------------------------------------------------------------------------
+# 1. Flow Direction & Core Data Structures
+# ------------------------------------------------------------------------------
+
+flags FlowDirection: u8:
+    Down = 0
+    Right = 1
+
+struct Rect:
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+
+fn rect_contains(r: Rect, px: f32, py: f32) -> bool:
+    return px >= r.x && px < (r.x + r.w) && py >= r.y && py < (r.y + r.h)
+
+struct State:
+    clicked: bool
+    pressed: bool
+    released: bool
+    hovered: bool
+    bounds: Rect
+
+struct Frame:
+    quad_idx: int
+    flow: int
+    x: f32
+    y: f32
+    cursor_x: f32
+    cursor_y: f32
+    pad: f32
+    gap: f32
+    max_child_w: f32
+    max_child_h: f32
+    clip: Rect
+
+# ------------------------------------------------------------------------------
+# 2. Quad Table Schema (Direct flat draw commands in lexical arena)
+# ------------------------------------------------------------------------------
+
+table Quad(cap = 16384):
+    rect_x: f32 = 0.0
+    rect_y: f32 = 0.0
+    rect_w: f32 = 0.0
+    rect_h: f32 = 0.0
+    color: u32 = 0
+    corner_radius: f32 = 0.0
+
+    # Software clipping box
+    clip_x: f32 = 0.0
+    clip_y: f32 = 0.0
+    clip_w: f32 = 0.0
+    clip_h: f32 = 0.0
+
+    # SIMD system channels
+    alpha: f32 = 1.0
+    hover_dist: f32 = 9999.0
+
+# ------------------------------------------------------------------------------
+# 3. Ui Context & Protocol Scoping
+# ------------------------------------------------------------------------------
+
+struct Ui:
+    quads: Quad
+    frames: [Frame]
+    depth: int
+    mouse_x: f32
+    mouse_y: f32
+    mouse_down: bool
+    mouse_pressed: bool
+
+fn ui_create(quads: Quad, frames: [Frame], mx: f32, my: f32, m_down: bool, m_pressed: bool) -> Ui from frames:
+    return Ui(
+        quads: quads,
+        frames: frames,
+        depth: 0,
+        mouse_x: mx,
+        mouse_y: my,
+        mouse_down: m_down,
+        mouse_pressed: m_pressed
+    )
+
+fn pop(mut ui: Ui):
+    if ui.depth > 0:
+        cur_d = ui.depth - 1
+        q_idx = ui.frames[cur_d].quad_idx
+
+        if q_idx >= 0:
+            tbl = ui.quads
+            f_pad = ui.frames[cur_d].pad
+            f_gap = ui.frames[cur_d].gap
+            pad2 = f_pad * 2.0
+
+            mut fitted_w = ui.frames[cur_d].max_child_w
+            mut fitted_h = ui.frames[cur_d].max_child_h
+
+            if ui.frames[cur_d].flow == FlowDirection.Down:
+                if fitted_h > f_gap:
+                    fitted_h -= f_gap
+            else:
+                if fitted_w > f_gap:
+                    fitted_w -= f_gap
+
+            # Auto-fit if dimension was not explicit
+            if tbl.rect_w[q_idx] == 0.0:
+                tbl.rect_w[q_idx] = fitted_w + pad2
+            if tbl.rect_h[q_idx] == 0.0:
+                tbl.rect_h[q_idx] = fitted_h + pad2
+
+            final_w = tbl.rect_w[q_idx]
+            final_h = tbl.rect_h[q_idx]
+
+            ui.depth -= 1
+
+            if ui.depth > 0:
+                p_depth = ui.depth - 1
+                if ui.frames[p_depth].flow == FlowDirection.Down:
+                    step_y = final_h + ui.frames[p_depth].gap
+                    ui.frames[p_depth].cursor_y += step_y
+                    if final_w > ui.frames[p_depth].max_child_w:
+                        ui.frames[p_depth].max_child_w = final_w
+                    ui.frames[p_depth].max_child_h += step_y
+                else:
+                    step_x = final_w + ui.frames[p_depth].gap
+                    ui.frames[p_depth].cursor_x += step_x
+                    ui.frames[p_depth].max_child_w += step_x
+                    if final_h > ui.frames[p_depth].max_child_h:
+                        ui.frames[p_depth].max_child_h = final_h
+        else:
+            ui.depth -= 1
+
+bind Ui as Scope:
+    exit = pop
+
+# ------------------------------------------------------------------------------
+# 4. Immediate Mode Quad Emission
+# ------------------------------------------------------------------------------
+
+fn emit_quad(mut ui: Ui, w: f32, h: f32, color: int, corner_radius: f32) -> int:
+    mut rx: f32 = 0.0
+    mut ry: f32 = 0.0
+    mut clip = Rect(x: 0.0, y: 0.0, w: 10000.0, h: 10000.0)
+
+    if ui.depth > 0:
+        cur_depth = ui.depth - 1
+        clip = ui.frames[cur_depth].clip
+
+        if ui.frames[cur_depth].flow == FlowDirection.Down:
+            rx = ui.frames[cur_depth].x + ui.frames[cur_depth].pad
+            ry = ui.frames[cur_depth].cursor_y
+            ui.frames[cur_depth].cursor_y += h + ui.frames[cur_depth].gap
+            if w > ui.frames[cur_depth].max_child_w:
+                ui.frames[cur_depth].max_child_w = w
+            ui.frames[cur_depth].max_child_h += h + ui.frames[cur_depth].gap
+        else:
+            rx = ui.frames[cur_depth].cursor_x
+            ry = ui.frames[cur_depth].y + ui.frames[cur_depth].pad
+            ui.frames[cur_depth].cursor_x += w + ui.frames[cur_depth].gap
+            ui.frames[cur_depth].max_child_w += w + ui.frames[cur_depth].gap
+            if h > ui.frames[cur_depth].max_child_h:
+                ui.frames[cur_depth].max_child_h = h
+
+    return ui.quads.push(Quad.Row(
+        rect_x: rx,
+        rect_y: ry,
+        rect_w: w,
+        rect_h: h,
+        color: color as u32,
+        corner_radius: corner_radius,
+        clip_x: clip.x,
+        clip_y: clip.y,
+        clip_w: clip.w,
+        clip_h: clip.h,
+        ..default
+    ))
+
+fn push_frame(mut ui: Ui, quad_idx: int, flow: int, x: f32, y: f32, pad: f32, gap: f32, clip: Rect):
+    ui.frames[ui.depth] = Frame(
+        quad_idx: quad_idx,
+        flow: flow,
+        x: x,
+        y: y,
+        cursor_x: x + pad,
+        cursor_y: y + pad,
+        pad: pad,
+        gap: gap,
+        max_child_w: 0.0,
+        max_child_h: 0.0,
+        clip: clip
+    )
+    ui.depth += 1
+
+# ------------------------------------------------------------------------------
+# 5. Scoped Containers (Panel & Row)
+# ------------------------------------------------------------------------------
+
+fn panel(mut ui: Ui) -> int:
+    set x: f32 = 0.0
+    set y: f32 = 0.0
+    set width: f32 = 320.0
+    set height: f32 = 400.0
+    set pad: f32 = 12.0
+    set gap: f32 = 8.0
+    set color: int = 0x24273A
+
+    idx = ui.quads.push(Quad.Row(
+        rect_x: x,
+        rect_y: y,
+        rect_w: width,
+        rect_h: height,
+        color: color as u32,
+        corner_radius: 8.0,
+        clip_x: x,
+        clip_y: y,
+        clip_w: width,
+        clip_h: height,
+        ..default
+    ))
+    ui.push_frame(idx, FlowDirection.Down, x, y, pad, gap, Rect(x: x, y: y, w: width, h: height))
+    return idx
+
+fn row(mut ui: Ui) -> int:
+    set pad: f32 = 4.0
+    set gap: f32 = 8.0
+
+    cur_d = ui.depth - 1
+    rx = ui.frames[cur_d].x + ui.frames[cur_d].pad
+    ry = ui.frames[cur_d].cursor_y
+    clip = ui.frames[cur_d].clip
+
+    idx = ui.quads.push(Quad.Row(
+        rect_x: rx,
+        rect_y: ry,
+        rect_w: 0.0,
+        rect_h: 0.0,
+        color: 0 as u32,
+        corner_radius: 0.0,
+        clip_x: clip.x,
+        clip_y: clip.y,
+        clip_w: clip.w,
+        clip_h: clip.h,
+        ..default
+    ))
+    ui.push_frame(idx, FlowDirection.Right, rx, ry, pad, gap, clip)
+    return idx
+
+# Fluent setters for panel / row container builders
+fn x(mut ui: Ui, val: f32) -> Ui from ui:
+    cur_d = ui.depth - 1
+    q_idx = ui.frames[cur_d].quad_idx
+    tbl = ui.quads
+    tbl.rect_x[q_idx] = val
+    tbl.clip_x[q_idx] = val
+    ui.frames[cur_d].x = val
+    ui.frames[cur_d].cursor_x = val + ui.frames[cur_d].pad
+    ui.frames[cur_d].clip.x = val
+    return ui
+
+fn y(mut ui: Ui, val: f32) -> Ui from ui:
+    cur_d = ui.depth - 1
+    q_idx = ui.frames[cur_d].quad_idx
+    tbl = ui.quads
+    tbl.rect_y[q_idx] = val
+    tbl.clip_y[q_idx] = val
+    ui.frames[cur_d].y = val
+    ui.frames[cur_d].cursor_y = val + ui.frames[cur_d].pad
+    ui.frames[cur_d].clip.y = val
+    return ui
+
+# ------------------------------------------------------------------------------
+# 6. Immediate Mode Widgets (Buttons, Sliders, Checkboxes, Spacing)
+# ------------------------------------------------------------------------------
+
+fn button(mut ui: Ui, label: str) -> State:
+    set width: f32 = 120.0
+    set height: f32 = 32.0
+    set color: int = 0x363A4F
+
+    idx = emit_quad(ui, width, height, color, 6.0)
+    tbl = ui.quads
+
+    bounds = Rect(x: tbl.rect_x[idx], y: tbl.rect_y[idx], w: tbl.rect_w[idx], h: tbl.rect_h[idx])
+    hovered = rect_contains(bounds, ui.mouse_x, ui.mouse_y)
+    pressed = hovered && ui.mouse_down
+    clicked = hovered && ui.mouse_pressed
+
+    if pressed:
+        tbl.color[idx] = 0x5B6078
+    else if hovered:
+        tbl.color[idx] = 0x494D64
+
+    return State(
+        clicked: clicked,
+        pressed: pressed,
+        released: false,
+        hovered: hovered,
+        bounds: bounds
+    )
+
+fn slider(mut ui: Ui, value: f32) -> f32:
+    set width: f32 = 200.0
+    set height: f32 = 18.0
+    set track_color: int = 0x1E2030
+    set handle_color: int = 0x8AADF4
+
+    track_idx = emit_quad(ui, width, height, track_color, 4.0)
+    tbl = ui.quads
+
+    tx = tbl.rect_x[track_idx]
+    ty = tbl.rect_y[track_idx]
+    tw = tbl.rect_w[track_idx]
+    th = tbl.rect_h[track_idx]
+
+    bounds = Rect(x: tx, y: ty, w: tw, h: th)
+    hovered = rect_contains(bounds, ui.mouse_x, ui.mouse_y)
+
+    mut current_val = value
+    if hovered && ui.mouse_down:
+        rel_x = ui.mouse_x - tx
+        mut clamped = rel_x / tw
+        if clamped < 0.0:
+            clamped = 0.0
+        if clamped > 1.0:
+            clamped = 1.0
+        current_val = clamped
+
+    # Draw handle inside track
+    handle_w: f32 = 14.0
+    handle_x = tx + (current_val * (tw - handle_w))
+    cur_clip = ui.frames[ui.depth - 1].clip
+
+    ui.quads.push(Quad.Row(
+        rect_x: handle_x,
+        rect_y: ty,
+        rect_w: handle_w,
+        rect_h: th,
+        color: handle_color as u32,
+        corner_radius: 3.0,
+        clip_x: cur_clip.x,
+        clip_y: cur_clip.y,
+        clip_w: cur_clip.w,
+        clip_h: cur_clip.h,
+        ..default
+    ))
+
+    return current_val
+
+fn checkbox(mut ui: Ui, label: str, checked: bool) -> bool:
+    set size: f32 = 20.0
+    set color: int = 0x313244
+    set check_color: int = 0xA6E3A1
+
+    idx = emit_quad(ui, size, size, color, 4.0)
+    tbl = ui.quads
+
+    bounds = Rect(x: tbl.rect_x[idx], y: tbl.rect_y[idx], w: tbl.rect_w[idx], h: tbl.rect_h[idx])
+    hovered = rect_contains(bounds, ui.mouse_x, ui.mouse_y)
+    clicked = hovered && ui.mouse_pressed
+
+    mut is_checked = checked
+    if clicked:
+        is_checked = !checked
+
+    if is_checked:
+        tbl.color[idx] = check_color as u32
+
+    return is_checked
+
+fn gap(mut ui: Ui, size: f32):
+    if ui.depth > 0:
+        d = ui.depth - 1
+        if ui.frames[d].flow == FlowDirection.Down:
+            ui.frames[d].cursor_y += size
+            ui.frames[d].max_child_h += size
+        else:
+            ui.frames[d].cursor_x += size
+            ui.frames[d].max_child_w += size
+
+# ------------------------------------------------------------------------------
+# 7. Software Rasterizer & Clipping
+# ------------------------------------------------------------------------------
+
+fn math_max_f32(a: f32, b: f32) -> f32:
+    if a > b:
+        return a
+    return b
+
+fn math_min_f32(a: f32, b: f32) -> f32:
+    if a < b:
+        return a
+    return b
+
+fn render_frame(win: Window, quads: Quad):
+    scale = win.scale_factor() as f32
+
+    loop i in 0..quads.count:
+        col = quads.color[i] as int
+        if col != 0:
+            rx = quads.rect_x[i]
+            ry = quads.rect_y[i]
+            rw = quads.rect_w[i]
+            rh = quads.rect_h[i]
+
+            cx = quads.clip_x[i]
+            cy = quads.clip_y[i]
+            cw = quads.clip_w[i]
+            ch = quads.clip_h[i]
+
+            # Software visible rect clipping (intersection of shape & clip)
+            vx0 = math_max_f32(rx, cx)
+            vy0 = math_max_f32(ry, cy)
+            vx1 = math_min_f32(rx + rw, cx + cw)
+            vy1 = math_min_f32(ry + rh, cy + ch)
+
+            if vx1 > vx0 && vy1 > vy0:
+                sx = (vx0 * scale) as int
+                sy = (vy0 * scale) as int
+                sw = ((vx1 - vx0) * scale) as int
+                sh = ((vy1 - vy0) * scale) as int
+                win.fill_rect(sx, sy, sw, sh, col)

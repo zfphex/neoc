@@ -3112,3 +3112,247 @@ fn main() -> int:
         }
     }
 }
+
+#[test]
+fn test_ui_container_nesting_fitted_sizing_and_systems() {
+    let src = r#"
+table Node(cap = 16384):
+    parent: u16 = 0
+    flags: u16 = 0
+    pref_w: f32 = 0.0
+    pref_h: f32 = 0.0
+    pad: f32 = 0.0
+    gap: f32 = 0.0
+    rect_x: f32 = 0.0
+    rect_y: f32 = 0.0
+    rect_w: f32 = 0.0
+    rect_h: f32 = 0.0
+    alpha: f32 = 1.0
+
+flags FlowDirection: u8:
+    Down = 0
+    Right = 1
+
+struct Frame:
+    node_idx: int
+    flow: int
+    x: f32
+    y: f32
+    cursor_x: f32
+    cursor_y: f32
+    pad: f32
+    gap: f32
+    max_child_w: f32
+    max_child_h: f32
+
+struct Ui:
+    nodes: Node
+    frames: [Frame]
+    depth: int
+
+fn pop(mut ui: Ui):
+    if ui.depth > 0:
+        finished_depth = ui.depth - 1
+        fn_idx = ui.frames[finished_depth].node_idx
+        tbl = ui.nodes
+
+        mut fitted_w: f32 = ui.frames[finished_depth].max_child_w
+        mut fitted_h: f32 = ui.frames[finished_depth].max_child_h
+
+        if ui.frames[finished_depth].flow == FlowDirection.Down:
+            if fitted_h > ui.frames[finished_depth].gap:
+                fitted_h -= ui.frames[finished_depth].gap
+        else:
+            if fitted_w > ui.frames[finished_depth].gap:
+                fitted_w -= ui.frames[finished_depth].gap
+
+        pad2 = ui.frames[finished_depth].pad * 2.0
+        if tbl.pref_w[fn_idx] == 0.0:
+            tbl.rect_w[fn_idx] = fitted_w + pad2
+        if tbl.pref_h[fn_idx] == 0.0:
+            tbl.rect_h[fn_idx] = fitted_h + pad2
+
+        final_w = tbl.rect_w[fn_idx]
+        final_h = tbl.rect_h[fn_idx]
+
+        ui.depth -= 1
+
+        if ui.depth > 0:
+            p_depth = ui.depth - 1
+            if ui.frames[p_depth].flow == FlowDirection.Down:
+                step_y = final_h + ui.frames[p_depth].gap
+                ui.frames[p_depth].cursor_y += step_y
+                if final_w > ui.frames[p_depth].max_child_w:
+                    ui.frames[p_depth].max_child_w = final_w
+                ui.frames[p_depth].max_child_h += step_y
+            else:
+                step_x = final_w + ui.frames[p_depth].gap
+                ui.frames[p_depth].cursor_x += step_x
+                ui.frames[p_depth].max_child_w += step_x
+                if final_h > ui.frames[p_depth].max_child_h:
+                    ui.frames[p_depth].max_child_h = final_h
+
+bind Ui as Scope:
+    exit = pop
+
+fn emit_node(mut ui: Ui, w: f32, h: f32) -> int:
+    mut rx: f32 = 0.0
+    mut ry: f32 = 0.0
+    mut p_idx: int = 0
+
+    if ui.depth > 0:
+        cur_depth = ui.depth - 1
+        p_idx = ui.frames[cur_depth].node_idx
+
+        if ui.frames[cur_depth].flow == FlowDirection.Down:
+            rx = ui.frames[cur_depth].x + ui.frames[cur_depth].pad
+            ry = ui.frames[cur_depth].cursor_y
+            ui.frames[cur_depth].cursor_y += h + ui.frames[cur_depth].gap
+            if w > ui.frames[cur_depth].max_child_w:
+                ui.frames[cur_depth].max_child_w = w
+            ui.frames[cur_depth].max_child_h += h + ui.frames[cur_depth].gap
+        else:
+            rx = ui.frames[cur_depth].cursor_x
+            ry = ui.frames[cur_depth].y + ui.frames[cur_depth].pad
+            ui.frames[cur_depth].cursor_x += w + ui.frames[cur_depth].gap
+            ui.frames[cur_depth].max_child_w += w + ui.frames[cur_depth].gap
+            if h > ui.frames[cur_depth].max_child_h:
+                ui.frames[cur_depth].max_child_h = h
+
+    return ui.nodes.push(Node.Row(
+        parent: p_idx as u16,
+        pref_w: w,
+        pref_h: h,
+        rect_x: rx,
+        rect_y: ry,
+        rect_w: w,
+        rect_h: h,
+        ..default
+    ))
+
+fn push_frame(mut ui: Ui, node_idx: int, flow: int, x: f32, y: f32, pad: f32, gap: f32):
+    d = ui.depth
+    ui.frames[d] = Frame(
+        node_idx: node_idx,
+        flow: flow,
+        x: x,
+        y: y,
+        cursor_x: x + pad,
+        cursor_y: y + pad,
+        pad: pad,
+        gap: gap,
+        max_child_w: 0.0,
+        max_child_h: 0.0
+    )
+    ui.depth += 1
+
+fn panel(mut ui: Ui) -> int:
+    set x: f32 = 20.0
+    set y: f32 = 20.0
+    set width: f32 = 300.0
+    set height: f32 = 400.0
+    set pad: f32 = 12.0
+    set gap: f32 = 8.0
+
+    idx = ui.nodes.push(Node.Row(
+        parent: 0 as u16,
+        pref_w: width,
+        pref_h: height,
+        pad: pad,
+        gap: gap,
+        rect_x: x,
+        rect_y: y,
+        rect_w: width,
+        rect_h: height,
+        ..default
+    ))
+    ui.push_frame(idx, FlowDirection.Down, x, y, pad, gap)
+    return idx
+
+fn row(mut ui: Ui) -> int:
+    set pad: f32 = 4.0
+    set gap: f32 = 10.0
+
+    cur_d = ui.depth - 1
+    rx = ui.frames[cur_d].x + ui.frames[cur_d].pad
+    ry = ui.frames[cur_d].cursor_y
+    p_idx = ui.frames[cur_d].node_idx
+
+    idx = ui.nodes.push(Node.Row(
+        parent: p_idx as u16,
+        pref_w: 0.0,
+        pref_h: 0.0,
+        pad: pad,
+        gap: gap,
+        rect_x: rx,
+        rect_y: ry,
+        rect_w: 0.0,
+        rect_h: 0.0,
+        ..default
+    ))
+    ui.push_frame(idx, FlowDirection.Right, rx, ry, pad, gap)
+    return idx
+
+fn button(mut ui: Ui, label: str) -> int:
+    set width: f32 = 120.0
+    set height: f32 = 32.0
+    return emit_node(ui, width, height)
+
+sys sys_cull(mut n: Node, screen_w: f32):
+    loop i in n.rows:
+        n.alpha[i] = screen_w - n.rect_x[i]
+
+fn main() -> int:
+    nodes = Node(cap = 16384)
+    frames: [Frame] = alloc_slice(Frame, 32)
+    mut ui = Ui(nodes: nodes, frames: frames, depth: 0)
+
+    with ui.panel():
+        ui.button("Top Button").width(100.0).height(30.0)
+        with ui.row():
+            ui.button("B1").width(80.0).height(25.0)
+            ui.button("B2").width(90.0).height(25.0)
+        ui.button("Bottom Button").width(100.0).height(30.0)
+
+    sys_cull(nodes, 800.0)
+
+    tbl = ui.nodes
+    mut score: int = 0
+    if tbl.rect_w[2] == 188.0 && tbl.rect_h[2] == 33.0:
+        score += 1
+    if tbl.rect_y[5] == 111.0:
+        score += 2
+    if tbl.alpha[1] == 768.0:
+        score += 4
+    return score
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM Module errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 7);
+        }
+    }
+}
