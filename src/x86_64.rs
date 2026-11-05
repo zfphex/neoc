@@ -357,6 +357,20 @@ impl Assembler {
         });
     }
 
+    pub fn lea_reg_rip_rel32_sys(&mut self, reg: Reg, sys_id: u32) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 4 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0x8D);
+        self.emit_u8(((r & 7) << 3) | 5);
+        let patch_offset = self.code.len();
+        self.emit_u32(0);
+        self.sys_relocs.push(Reloc {
+            symbol_id: sys_id,
+            patch_offset,
+        });
+    }
+
     pub fn call_reg(&mut self, reg: Reg) {
         let r = reg as u8;
         if r >= 8 {

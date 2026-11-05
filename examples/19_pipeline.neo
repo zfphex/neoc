@@ -1,0 +1,46 @@
+# 19_pipeline.neo - Concurrency via Pipelines & Hazard Auto-Batching
+# Demonstrates declaring a 'pipeline' where the compiler analyzes column access masks
+# of each system call, batches non-conflicting systems concurrently, and inserts
+# synchronization barriers before systems that access conflicting columns.
+
+struct Vec2:
+    x: f32
+    y: f32
+
+table Particles(cap = 1024):
+    pos: Vec2
+    vel: Vec2
+    health: f32
+
+# update_physics writes columns [pos.x, pos.y] (mask = 0b000011)
+sys update_physics(mut p: Particles, dt: f32):
+    loop i in 0..10:
+        p.pos.x[i] += p.vel.x[i] * dt
+        p.pos.y[i] += p.vel.y[i] * dt
+
+# decay_health writes column [health] (mask = 0b010000)
+# Column overlap with update_physics is 0!
+sys decay_health(mut p: Particles, rate: f32):
+    loop i in 0..10:
+        p.health[i] += rate
+
+# render_particles reads columns [pos.x, pos.y, health]
+# Overlap with Batch 1 != 0 -> Compiler automatically inserts a sync barrier!
+sys render_particles(mut p: Particles):
+    loop i in 0..10:
+        p.pos.x[i] += p.health[i]
+
+# The pipeline batches update_physics and decay_health into Batch 1 (dispatched concurrently),
+# waits for Batch 1 to complete at a barrier, then dispatches render_particles in Batch 2.
+pipeline simulate_frame(p: Particles, dt: f32):
+    update_physics(p, dt)
+    decay_health(p, 0.5)
+    render_particles(p)
+
+fn main() -> int:
+    # Compile and execute the hazard-batched pipeline
+    p = Particles(cap = 64)
+    simulate_frame(p, 0.016)
+
+    print(1)
+    return 0

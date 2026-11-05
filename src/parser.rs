@@ -323,6 +323,7 @@ impl<'a> Parser<'a> {
             TokenKind::View => self.parse_view(arena),
             TokenKind::Proto => self.parse_proto(arena),
             TokenKind::Bind => self.parse_bind(arena),
+            TokenKind::Pipeline => self.parse_pipeline(arena),
             _ => None,
         }
     }
@@ -781,6 +782,54 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_pipeline(&mut self, arena: &mut AstArena) -> Option<DeclId> {
+        self.advance();
+        let name_span = self.span();
+        self.expect(TokenKind::Ident);
+        self.expect(TokenKind::LParen);
+
+        let start_params = self.scratch_params.len();
+        while !self.is_at_end() && self.peek() != TokenKind::RParen {
+            let prev_pos = self.pos;
+            let is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
+            let is_mut = self.match_kind(TokenKind::Mut);
+            let is_own = self.match_kind(TokenKind::Own);
+            let pname = self.span();
+            if self.expect_member_name() {
+                self.expect(TokenKind::Colon);
+                if let Some(ty) = self.parse_type(arena) {
+                    self.scratch_params.push(Param {
+                        is_ref,
+                        is_mut,
+                        is_own,
+                        name: pname,
+                        ty,
+                    });
+                }
+            }
+            if !self.match_kind(TokenKind::Comma) {
+                break;
+            }
+            if self.pos == prev_pos {
+                self.advance();
+            }
+        }
+        self.expect(TokenKind::RParen);
+        self.expect(TokenKind::Colon);
+        let body = if self.lazy_bodies {
+            self.skip_block()
+        } else {
+            FunctionBody::Parsed(self.parse_block(arena))
+        };
+        let params = arena.alloc_param_slice(&self.scratch_params[start_params..]);
+        self.scratch_params.truncate(start_params);
+        Some(arena.alloc_decl(DeclKind::Pipeline {
+            name: name_span,
+            params,
+            body,
+        }))
+    }
+
     fn parse_view(&mut self, arena: &mut AstArena) -> Option<DeclId> {
         self.advance();
         let name_span = self.span();
@@ -1140,7 +1189,7 @@ impl<'a> Parser<'a> {
             TokenKind::Match => self.parse_match_stmt(arena),
             TokenKind::Return => self.parse_return(arena),
             TokenKind::Scope => self.parse_scope(arena),
-            TokenKind::Parallel | TokenKind::Gpu => self.parse_parallel(arena),
+            TokenKind::Parallel | TokenKind::Par | TokenKind::Gpu => self.parse_parallel(arena),
             TokenKind::With => self.parse_with(arena),
             TokenKind::Break => {
                 self.advance();
@@ -1285,8 +1334,10 @@ impl<'a> Parser<'a> {
 
     fn parse_parallel(&mut self, arena: &mut AstArena) -> Option<StmtId> {
         let is_gpu = self.match_kind(TokenKind::Gpu);
-        self.expect(TokenKind::Parallel);
-        if self.peek() == TokenKind::Loop {
+        if !self.match_kind(TokenKind::Parallel) {
+            self.expect(TokenKind::Par);
+        }
+        if self.peek() == TokenKind::Loop || self.peek() == TokenKind::For {
             self.advance();
             let var_span = self.span();
             self.expect(TokenKind::Ident);
@@ -1997,6 +2048,7 @@ pub fn is_top_level_decl_boundary(tokens: &[Token], src: &str, i: usize) -> bool
             | TokenKind::Proto
             | TokenKind::Bind
             | TokenKind::Use
+            | TokenKind::Pipeline
     );
     if !is_decl_starter {
         return false;

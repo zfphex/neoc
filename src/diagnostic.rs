@@ -232,6 +232,7 @@ pub const SYNC_DECL: u128 = make_token_mask(&[
     TokenKind::Proto,
     TokenKind::Bind,
     TokenKind::Use,
+    TokenKind::Pipeline,
     TokenKind::Eof,
 ]);
 
@@ -246,6 +247,7 @@ pub const SYNC_STMT: u128 = make_token_mask(&[
     TokenKind::Own,
     TokenKind::Scope,
     TokenKind::Parallel,
+    TokenKind::Par,
     TokenKind::Gpu,
     TokenKind::With,
     TokenKind::Break,

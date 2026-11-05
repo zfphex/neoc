@@ -920,6 +920,13 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
+                    DeclKind::Pipeline { name, params, body: _ } => {
+                        let pname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                        if let Some(&pipe_id) = self.sema.pipeline_map.get(pname) {
+                            let batches = self.sema.pipelines[pipe_id as usize].batches.clone();
+                            self.compile_pipeline(pipe_id, params, &batches);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -970,6 +977,11 @@ impl<'a> Compiler<'a> {
                 body: crate::ast::FunctionBody,
                 mask: crate::sema::TableAccessMask,
             },
+            Pipeline {
+                pipe_id: u32,
+                params: List<crate::ast::Param>,
+                batches: Vec<crate::sema::PipelineBatch>,
+            },
             Skip,
         }
 
@@ -995,6 +1007,15 @@ impl<'a> Compiler<'a> {
                     if let Some(&sys_id) = sema.sys_map.get(sname) {
                         let mask = sema.get_or_compute_sys_mask(sys_id, self.arena, src, Some(tokens));
                         work_items.push(CodegenWorkItem::Sys { sys_id, params, body, mask });
+                    } else {
+                        work_items.push(CodegenWorkItem::Skip);
+                    }
+                }
+                DeclKind::Pipeline { name, params, body: _ } => {
+                    let pname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    if let Some(&pipe_id) = sema.pipeline_map.get(pname) {
+                        let batches = sema.pipelines[pipe_id as usize].batches.clone();
+                        work_items.push(CodegenWorkItem::Pipeline { pipe_id, params, batches });
                     } else {
                         work_items.push(CodegenWorkItem::Skip);
                     }
@@ -1082,6 +1103,18 @@ impl<'a> Compiler<'a> {
                                     }
 
                                     local_compiler.restore(&cp);
+                                }
+                                CodegenWorkItem::Pipeline { pipe_id, params, batches } => {
+                                    let pipe_id = *pipe_id;
+                                    let params = *params;
+                                    let pdef = &sema.pipelines[pipe_id as usize];
+                                    let func_id = *sema.fn_map.get(&pdef.name).unwrap();
+                                    let func_off = local_compiler.asm.code.len();
+                                    func_offsets.push((func_id, func_off));
+                                    local_compiler.compile_pipeline(pipe_id, params, batches);
+                                    if !local_compiler.errors.is_empty() {
+                                        errors.extend(local_compiler.errors.drain(..));
+                                    }
                                 }
                                 CodegenWorkItem::Skip => {}
                             }
@@ -1524,7 +1557,7 @@ impl<'a> Compiler<'a> {
         self.asm.jcc_rel32(Cond::GtEq, 0);
 
         for &sid in self.arena.stmt_slice(body) {
-            if let StmtKind::Loop { where_cond, body: lbody, .. } = self.arena.stmts[sid.0 as usize] {
+            if let StmtKind::Loop { where_cond, body: lbody, .. } | StmtKind::ParallelLoop { where_cond, body: lbody, .. } = self.arena.stmts[sid.0 as usize] {
                 let mask_ymm = if let Some(wc) = where_cond {
                     let mut y_idx = 2;
                     let m = self.compile_sys_expr(wc, &sys_def.table_param, &col_reg_map, &scalar_ymm, &mut y_idx);
@@ -2293,75 +2326,91 @@ impl<'a> Compiler<'a> {
             }
             StmtKind::ParallelLoop { var, range, body, .. } => {
                 let vname = &self.src[var.0 as usize..var.0 as usize + var.1 as usize];
-                let loc = self.reg_alloc.alloc_var();
-                self.var_map.insert(vname, loc);
-                self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
 
                 if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) = self.arena.exprs[range.0 as usize] {
-                    let start_reg = self.compile_expr(start_expr);
-                    match loc {
-                        VarLoc::Register(r) => self.asm.mov_reg_reg(r, start_reg),
-                        VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, start_reg),
+                    for (_, _k, v) in self.var_map.entries.iter_mut() {
+                        if let VarLoc::Register(r) = *v {
+                            let off = self.reg_alloc.alloc_stack_bytes(16);
+                            self.asm.mov_mem_reg(Reg::Rbp, -off, r);
+                            *v = VarLoc::Stack(off);
+                        }
                     }
 
-                    let end_reg = self.compile_expr(end_expr);
-                    let end_loc = self.reg_alloc.alloc_var();
-                    match end_loc {
-                        VarLoc::Register(r) => self.asm.mov_reg_reg(r, end_reg),
-                        VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, end_reg),
+                    let host_par_for = self.get_host_symbol("neolang_par_for").unwrap_or(0);
+
+                    let s_reg = self.compile_expr(start_expr);
+                    self.asm.push_reg(s_reg);
+
+                    let e_reg = self.compile_expr(end_expr);
+                    if e_reg != Reg::Rdx {
+                        self.asm.mov_reg_reg(Reg::Rdx, e_reg);
                     }
+                    self.asm.pop_reg(Reg::Rcx);
+
+                    self.asm.mov_reg_reg(Reg::R8, Reg::Rbp);
+
+                    self.asm.emit_u8(0x4C); self.asm.emit_u8(0x8D); self.asm.emit_u8(0x0D);
+                    let lea_patch = self.asm.code.len();
+                    self.asm.emit_u32(0);
+
+                    self.asm.mov_reg_imm64(Reg::R11, host_par_for as u64);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.call_reg(Reg::R11);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+
+                    let jmp_after = self.asm.code.len();
+                    self.asm.jmp_rel32(0);
+
+                    let worker_entry = self.asm.code.len();
+                    let next_ip = lea_patch + 4;
+                    let rel32 = (worker_entry as i64 - next_ip as i64) as i32;
+                    self.asm.code[lea_patch..lea_patch + 4].copy_from_slice(&rel32.to_le_bytes());
+
+                    self.asm.push_reg(Reg::Rbp);
+                    self.asm.mov_reg_reg(Reg::Rbp, Reg::R8);
+                    self.asm.push_reg(Reg::R12);
+                    self.asm.push_reg(Reg::R13);
+                    self.asm.push_reg(Reg::R14);
+                    self.asm.push_reg(Reg::R15);
+
+                    self.asm.mov_reg_reg(Reg::R12, Reg::Rcx);
+                    self.asm.mov_reg_reg(Reg::R13, Reg::Rdx);
 
                     let loop_start = self.asm.code.len();
-                    match (loc, end_loc) {
-                        (VarLoc::Register(r), VarLoc::Register(er)) => self.asm.cmp_reg_reg(r, er),
-                        (VarLoc::Register(r), VarLoc::Stack(eoff)) => {
-                            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -eoff);
-                            self.asm.cmp_reg_reg(r, Reg::R10);
-                        }
-                        (VarLoc::Stack(off), VarLoc::Register(er)) => {
-                            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -off);
-                            self.asm.cmp_reg_reg(Reg::R10, er);
-                        }
-                        (VarLoc::Stack(off), VarLoc::Stack(eoff)) => {
-                            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -off);
-                            self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -eoff);
-                            self.asm.cmp_reg_reg(Reg::R10, Reg::R11);
-                        }
-                    }
-
-                    let jge_offset = self.asm.code.len();
+                    self.asm.cmp_reg_reg(Reg::R12, Reg::R13);
+                    let exit_jge = self.asm.code.len();
                     self.asm.jcc_rel32(Cond::GtEq, 0);
 
                     self.loop_stack.push(LoopContext {
-                        break_patches: vec![jge_offset],
+                        break_patches: vec![exit_jge],
                         continue_target: None,
                         continue_patches: Vec::new(),
                         scope_cleanup_depth: self.scope_cleanups.len(),
                     });
 
+                    let prev_loc = self.var_map.get(vname).copied();
+                    self.var_map.insert(vname, VarLoc::Register(Reg::R12));
+
                     for &b in self.arena.stmt_slice(body) {
                         self.compile_stmt(b);
                     }
 
-                    let cont_target = self.asm.code.len();
-                    self.asm.mov_reg_imm64(Reg::R11, 1);
-                    match loc {
-                        VarLoc::Register(r) => self.asm.add_reg_reg(r, Reg::R11),
-                        VarLoc::Stack(off) => {
-                            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -off);
-                            self.asm.add_reg_reg(Reg::R10, Reg::R11);
-                            self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R10);
-                        }
+                    if let Some(ploc) = prev_loc {
+                        self.var_map.insert(vname, ploc);
                     }
 
-                    let back_rel = loop_start as i64 - (self.asm.code.len() as i64 + 5);
-                    self.asm.jmp_rel32(back_rel as i32);
+                    let cont_target = self.asm.code.len();
+                    self.asm.mov_reg_imm64(Reg::R11, 1);
+                    self.asm.add_reg_reg(Reg::R12, Reg::R11);
 
-                    let loop_end = self.asm.code.len();
+                    let back_diff = (loop_start as i64) - (self.asm.code.len() as i64 + 5);
+                    self.asm.jmp_rel32(back_diff as i32);
+
+                    let worker_loop_end = self.asm.code.len();
                     if let Some(ctx) = self.loop_stack.pop() {
                         for p in ctx.break_patches {
-                            let rel = (loop_end as i64 - (p as i64 + if p == jge_offset { 6 } else { 5 })) as i32;
-                            let off = if p == jge_offset { p + 2 } else { p + 1 };
+                            let rel = (worker_loop_end as i64 - (p as i64 + if p == exit_jge { 6 } else { 5 })) as i32;
+                            let off = if p == exit_jge { p + 2 } else { p + 1 };
                             self.asm.code[off..off + 4].copy_from_slice(&rel.to_le_bytes());
                         }
                         for p in ctx.continue_patches {
@@ -2369,6 +2418,17 @@ impl<'a> Compiler<'a> {
                             self.asm.code[p + 1..p + 5].copy_from_slice(&rel.to_le_bytes());
                         }
                     }
+
+                    self.asm.pop_reg(Reg::R15);
+                    self.asm.pop_reg(Reg::R14);
+                    self.asm.pop_reg(Reg::R13);
+                    self.asm.pop_reg(Reg::R12);
+                    self.asm.pop_reg(Reg::Rbp);
+                    self.asm.emit_u8(0xC3); // ret
+
+                    let after_worker = self.asm.code.len();
+                    let rel = (after_worker as i64 - (jmp_after as i64 + 5)) as i32;
+                    self.asm.code[jmp_after + 1..jmp_after + 5].copy_from_slice(&rel.to_le_bytes());
                 }
             }
             StmtKind::With { is_mut, target, body } => {
@@ -4293,6 +4353,26 @@ impl<'a> Compiler<'a> {
                         self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
                         return Reg::Rax;
                     }
+                    if mname == "append_all" || mname == "splice" {
+                        let actual_args = self.arena.expr_slice(args);
+                        let b_reg = self.compile_expr(base);
+                        self.asm.push_reg(b_reg);
+                        let other_reg = if !actual_args.is_empty() {
+                            self.compile_expr(actual_args[0])
+                        } else {
+                            Reg::Rdx
+                        };
+                        if other_reg != Reg::Rdx {
+                            self.asm.mov_reg_reg(Reg::Rdx, other_reg);
+                        }
+                        self.asm.pop_reg(Reg::Rcx);
+                        let host_addr = self.get_host_symbol("neolang_table_append_all").unwrap();
+                        self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.call_reg(Reg::R11);
+                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        return Reg::Rax;
+                    }
                 }
 
                 if mname == "len" {
@@ -4787,7 +4867,7 @@ impl<'a> Compiler<'a> {
                 self.asm.push_reg(r);
                 arg_count += 1;
             }
-            let param_regs = [Reg::Rdx, Reg::R8];
+            let param_regs = [Reg::Rdx, Reg::R8, Reg::R9];
             for i in (0..arg_count).rev() {
                 if i < param_regs.len() {
                     self.asm.pop_reg(param_regs[i]);
@@ -4795,11 +4875,8 @@ impl<'a> Compiler<'a> {
                     self.asm.pop_reg(Reg::R10);
                 }
             }
-            if arg_count == 0 {
-                self.asm.mov_reg_imm64(Reg::Rdx, 0);
-                self.asm.mov_reg_imm64(Reg::R8, 0);
-            } else if arg_count == 1 {
-                self.asm.mov_reg_imm64(Reg::R8, 0);
+            for i in arg_count..param_regs.len() {
+                self.asm.mov_reg_imm64(param_regs[i], 0);
             }
 
             let fname = match self.arena.exprs[callee.0 as usize] {
@@ -4813,6 +4890,8 @@ impl<'a> Compiler<'a> {
             if let Some(name) = fname {
                 if let Some(&fid) = self.sema.fn_map.get(name) {
                     self.asm.lea_reg_rip_rel32(Reg::Rcx, fid);
+                } else if let Some(&sid) = self.sema.sys_map.get(name) {
+                    self.asm.lea_reg_rip_rel32_sys(Reg::Rcx, sid);
                 } else {
                     self.asm.mov_reg_imm64(Reg::Rcx, 0);
                 }
@@ -4830,5 +4909,93 @@ impl<'a> Compiler<'a> {
             self.scope_tasks.push(off);
         }
         Reg::Rax
+    }
+
+    fn compile_pipeline(&mut self, pipe_id: u32, params: List<Param>, batches: &[crate::sema::PipelineBatch]) {
+        let pipe_def = &self.sema.pipelines[pipe_id as usize];
+        let func_id = *self.sema.fn_map.get(&pipe_def.name).expect("Pipeline registered in fn_map");
+        self.current_func_id = Some(func_id);
+
+        let offset = self.asm.code.len();
+        if self.parallel != Some(true) {
+            if (func_id as usize) >= self.func_offsets.len() {
+                self.func_offsets.resize(func_id as usize + 1, None);
+            }
+            self.func_offsets[func_id as usize] = Some(offset);
+        }
+
+        self.var_map.clear();
+        self.var_types.clear();
+        self.var_states.clear();
+        self.loop_stack.clear();
+        self.scope_cleanups.clear();
+        self.scope_tasks.clear();
+        self.reg_alloc.reset();
+        self.asm.prologue(16384);
+
+        let param_slice = self.arena.param_slice(params);
+        let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
+
+        for (i, p) in param_slice.iter().enumerate() {
+            let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
+            let loc = self.reg_alloc.alloc_var();
+            self.var_map.insert(pname, loc);
+            self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
+            if let Some(param_def) = pipe_def.params.get(i) {
+                self.var_types.insert(pname, param_def.1);
+            }
+
+            if i < param_regs.len() {
+                match loc {
+                    VarLoc::Register(r) => {
+                        if r != param_regs[i] {
+                            self.asm.mov_reg_reg(r, param_regs[i]);
+                        }
+                    }
+                    VarLoc::Stack(off) => {
+                        self.asm.mov_mem_reg(Reg::Rbp, -off, param_regs[i]);
+                    }
+                }
+            } else {
+                let caller_arg_off = 48 + ((i - param_regs.len()) as i32 * 8);
+                self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, caller_arg_off);
+                match loc {
+                    VarLoc::Register(r) => {
+                        self.asm.mov_reg_reg(r, Reg::R10);
+                    }
+                    VarLoc::Stack(off) => {
+                        self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R10);
+                    }
+                }
+            }
+        }
+
+        for batch in batches {
+            if batch.call_stmts.len() == 1 {
+                self.compile_stmt(batch.call_stmts[0]);
+            } else if batch.call_stmts.len() > 1 {
+                let prev_tasks = self.scope_tasks.len();
+                for &sid in &batch.call_stmts {
+                    match self.arena.stmts[sid.0 as usize] {
+                        StmtKind::Expr(e) => {
+                            self.compile_spawn(e);
+                        }
+                        _ => self.compile_stmt(sid),
+                    }
+                }
+                let host_join = self.get_host_symbol("neolang_join_task").unwrap_or(0);
+                for i in prev_tasks..self.scope_tasks.len() {
+                    let off = self.scope_tasks[i];
+                    self.asm.mov_reg_mem(Reg::Rcx, Reg::Rbp, -off);
+                    self.asm.mov_reg_imm64(Reg::R11, host_join as u64);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.call_reg(Reg::R11);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                }
+                self.scope_tasks.truncate(prev_tasks);
+            }
+        }
+
+        self.emit_epilogue();
     }
 }

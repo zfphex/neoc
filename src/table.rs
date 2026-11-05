@@ -295,6 +295,56 @@ impl TableStorage {
         }
     }
 
+    pub fn append_all(&mut self, other: &TableStorage) {
+        if other.header.count == 0 {
+            return;
+        }
+        let total_count = self.header.count + other.header.count;
+        if total_count > self.header.capacity {
+            self.reserve(total_count);
+        }
+
+        let start_dense = self.header.count as usize;
+        let append_count = other.header.count as usize;
+
+        let cols_to_copy = (self.num_columns as usize).min(other.num_columns as usize);
+        for c_idx in 0..cols_to_copy {
+            let elem_size = if self.is_region {
+                unsafe { *self.col_sizes_ptr.add(c_idx) }
+            } else {
+                self.column_elem_sizes[c_idx]
+            };
+            unsafe {
+                let dst_col = *self.header.columns.add(c_idx);
+                let src_col = *other.header.columns.add(c_idx);
+                std::ptr::copy_nonoverlapping(
+                    src_col,
+                    dst_col.add(start_dense * elem_size),
+                    append_count * elem_size,
+                );
+            }
+        }
+
+        for i in 0..append_count {
+            let dense_idx = (start_dense + i) as u32;
+            let slot_idx = self.header.free_head;
+            if slot_idx != u32::MAX {
+                unsafe {
+                    let slot = &mut *self.header.slots.add(slot_idx as usize);
+                    self.header.free_head = slot.dense_idx;
+                    slot.dense_idx = dense_idx;
+                    *self.header.dense_to_slot.add(dense_idx as usize) = slot_idx;
+                }
+            } else {
+                unsafe {
+                    *self.header.dense_to_slot.add(dense_idx as usize) = dense_idx;
+                }
+            }
+        }
+
+        self.header.count = total_count;
+    }
+
     pub fn destroy(&mut self, handle: Handle) -> bool {
         if handle.slot_idx >= self.slots_capacity || self.header.count == 0 {
             return false;

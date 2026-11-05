@@ -596,6 +596,17 @@ impl Arm64Assembler {
         });
     }
 
+    pub fn adr_reg_rel21_sys(&mut self, reg: AReg, symbol_id: u32) {
+        let rd = Self::reg_num(reg);
+        let patch_offset = self.code.len();
+        // adr Xd, 0 (to be backpatched)
+        self.emit_u32(0x10000000 | rd);
+        self.sys_relocs.push(ArmReloc {
+            symbol_id,
+            patch_offset,
+        });
+    }
+
     pub fn call_reg(&mut self, reg: AReg) {
         let rn = Self::reg_num(reg);
         // blr Xn
@@ -659,10 +670,25 @@ impl Arm64Assembler {
         for reloc in &self.sys_relocs {
             if let Some(Some(target_off)) = sys_offsets.get(reloc.symbol_id as usize) {
                 let diff = (*target_off as i64) - (reloc.patch_offset as i64);
-                let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
-                let insn = 0x94000000 | imm26;
-                self.code[reloc.patch_offset..reloc.patch_offset + 4]
-                    .copy_from_slice(&insn.to_le_bytes());
+                let current_insn = u32::from_le_bytes(
+                    self.code[reloc.patch_offset..reloc.patch_offset + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                if (current_insn & 0x1F000000) == 0x10000000 {
+                    // adr Xd, <diff>
+                    let rd = current_insn & 0x1F;
+                    let imm21 = (diff as u32) & 0x1FFFFF;
+                    let insn =
+                        0x10000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd;
+                    self.code[reloc.patch_offset..reloc.patch_offset + 4]
+                        .copy_from_slice(&insn.to_le_bytes());
+                } else {
+                    let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
+                    let insn = 0x94000000 | imm26;
+                    self.code[reloc.patch_offset..reloc.patch_offset + 4]
+                        .copy_from_slice(&insn.to_le_bytes());
+                }
             }
         }
     }

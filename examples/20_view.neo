@@ -1,0 +1,37 @@
+# 20_view.neo - Sub-Table Views and Safe Projections
+# Demonstrates defining a 'view' that projects a subset of columns from a table.
+# Systems can take views as parameters; the compiler verifies column masks at compile-time,
+# ensuring zero-copy projection while guaranteeing no access to unprojected columns.
+
+struct Vec2:
+    x: f32
+    y: f32
+
+table Asteroids(cap = 1024):
+    id: i32
+    mass: f32
+    pos: Vec2
+    vel: Vec2
+
+# View projecting only pos and vel columns (masks out id and mass)
+view Moving:
+    pos: Vec2
+    vel: Vec2
+
+# A system accepting a Moving view: can only touch pos and vel!
+# Attempting to access columns outside 'Moving' (like m.mass) generates a compile error.
+sys step_moving(mut m: Moving, dt: f32):
+    loop i in 0..10:
+        m.pos.x[i] += m.vel.x[i] * dt
+        m.pos.y[i] += m.vel.y[i] * dt
+
+fn main() -> int:
+    # Create an Asteroids table with full columns (id, mass, pos, vel)
+    a = Asteroids(cap = 64)
+
+    # Calling step_moving with the Asteroids table is zero-copy:
+    # The Asteroids table is compatible with the Moving view projection.
+    step_moving(a, 0.016)
+
+    print(1)
+    return 0

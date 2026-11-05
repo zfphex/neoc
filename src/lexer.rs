@@ -151,6 +151,8 @@ const OWN_U32: u32 = (b'o' as u32) | ((b'w' as u32) << 8) | ((b'n' as u32) << 16
 const SYS_U32: u32 = (b's' as u32) | ((b'y' as u32) << 8) | ((b's' as u32) << 16);
 const GPU_U32: u32 = (b'g' as u32) | ((b'p' as u32) << 8) | ((b'u' as u32) << 16);
 const SET_U32: u32 = (b's' as u32) | ((b'e' as u32) << 8) | ((b't' as u32) << 16);
+const PAR_U32: u32 = (b'p' as u32) | ((b'a' as u32) << 8) | ((b'r' as u32) << 16);
+const FOR_U32: u32 = (b'f' as u32) | ((b'o' as u32) << 8) | ((b'r' as u32) << 16);
 
 const ELSE_U32: u32 = u32::from_le_bytes(*b"else");
 const LOOP_U32: u32 = u32::from_le_bytes(*b"loop");
@@ -179,8 +181,9 @@ const WRITES_U64: u64 = (u32::from_le_bytes(*b"writ") as u64) | ((u16::from_le_b
 
 const CONTINUE_U64: u64 = u64::from_le_bytes(*b"continue");
 const PARALLEL_U64: u64 = u64::from_le_bytes(*b"parallel");
+const PIPELINE_U64: u64 = u64::from_le_bytes(*b"pipeline");
 
-const TOP_LEVEL_KEYWORDS: [&[u8]; 10] = [
+const TOP_LEVEL_KEYWORDS: [&[u8]; 11] = [
     b"fn",
     b"struct",
     b"enum",
@@ -191,6 +194,7 @@ const TOP_LEVEL_KEYWORDS: [&[u8]; 10] = [
     b"proto",
     b"bind",
     b"use",
+    b"pipeline",
 ];
 
 #[inline(always)]
@@ -758,6 +762,8 @@ impl<'a> Lexer<'a> {
                     SYS_U32 => TokenKind::Sys,
                     GPU_U32 => TokenKind::Gpu,
                     SET_U32 => TokenKind::Set,
+                    PAR_U32 => TokenKind::Par,
+                    FOR_U32 => TokenKind::For,
                     _ => TokenKind::Ident,
                 }
             }
@@ -809,6 +815,7 @@ impl<'a> Lexer<'a> {
                 match w {
                     CONTINUE_U64 => TokenKind::Continue,
                     PARALLEL_U64 => TokenKind::Parallel,
+                    PIPELINE_U64 => TokenKind::Pipeline,
                     _ => TokenKind::Ident,
                 }
             }
@@ -1018,7 +1025,7 @@ mod tests {
 
     #[test]
     fn test_keyword_swar_recognition() {
-        let src = "fn if in as use mut ref own sys gpu set else loop true enum flags view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel";
+        let src = "fn if in as use mut ref own sys gpu set else loop true enum flags view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel pipeline par for";
         let mut tokens = Tokens::new();
         let mut lexer = Lexer::new(src);
         lexer.lex(&mut tokens);

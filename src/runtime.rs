@@ -115,15 +115,72 @@ pub extern "C" fn neolang_assert_eq_i64(a: i64, b: i64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn neolang_spawn_task(fn_ptr: usize, arg0: usize, arg1: usize) -> usize {
+pub extern "C" fn neolang_spawn_task(
+    fn_ptr: usize,
+    arg0: usize,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+) -> usize {
     if fn_ptr == 0 {
         return 0;
     }
     let handle = std::thread::spawn(move || {
-        let f: extern "C" fn(usize, usize) = unsafe { std::mem::transmute(fn_ptr) };
-        f(arg0, arg1);
+        let f: extern "C" fn(usize, usize, usize, usize) = unsafe { std::mem::transmute(fn_ptr) };
+        f(arg0, arg1, arg2, arg3);
     });
     Box::into_raw(Box::new(handle)) as usize
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_par_for(
+    start: i64,
+    end: i64,
+    ctx: *mut u8,
+    worker_fn: extern "C" fn(start: i64, end: i64, ctx: *mut u8),
+) {
+    let total_items = end - start;
+    if total_items <= 0 {
+        return;
+    }
+    if total_items < 256 {
+        worker_fn(start, end, ctx);
+        return;
+    }
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(total_items as usize)
+        .max(1);
+
+    if num_threads <= 1 {
+        worker_fn(start, end, ctx);
+        return;
+    }
+
+    let chunk_size = (total_items + num_threads as i64 - 1) / num_threads as i64;
+    let ctx_addr = ctx as usize;
+    let worker_addr = worker_fn as usize;
+
+    std::thread::scope(|s| {
+        for t in 0..num_threads {
+            let chunk_start = start + (t as i64 * chunk_size);
+            let chunk_end = (chunk_start + chunk_size).min(end);
+            if chunk_start >= chunk_end {
+                break;
+            }
+            if t == num_threads - 1 {
+                let f: extern "C" fn(i64, i64, *mut u8) = unsafe { std::mem::transmute(worker_addr) };
+                f(chunk_start, chunk_end, ctx_addr as *mut u8);
+            } else {
+                s.spawn(move || {
+                    let f: extern "C" fn(i64, i64, *mut u8) = unsafe { std::mem::transmute(worker_addr) };
+                    f(chunk_start, chunk_end, ctx_addr as *mut u8);
+                });
+            }
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -203,6 +260,21 @@ pub extern "C" fn neolang_table_free(header: *mut crate::table::TableHeader) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn neolang_table_append_all(
+    dst: *mut crate::table::TableHeader,
+    src: *mut crate::table::TableHeader,
+) {
+    if dst.is_null() || src.is_null() {
+        return;
+    }
+    unsafe {
+        let dst_storage = &mut *(dst as *mut crate::table::TableStorage);
+        let src_storage = &*(src as *const crate::table::TableStorage);
+        dst_storage.append_all(src_storage);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn neolang_parallel_dispatch(f1: usize, a1: usize, f2: usize, a2: usize) {
     let h1 = std::thread::spawn(move || {
         let f: extern "C" fn(usize) = unsafe { std::mem::transmute(f1) };
@@ -228,6 +300,7 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "assert_eq" => Some(neolang_assert_eq_i64 as *const () as usize),
         "neolang_spawn_task" => Some(neolang_spawn_task as *const () as usize),
         "neolang_join_task" => Some(neolang_join_task as *const () as usize),
+        "neolang_par_for" => Some(neolang_par_for as *const () as usize),
         "neolang_parallel_dispatch" => Some(neolang_parallel_dispatch as *const () as usize),
         "neolang_alloc" => Some(neolang_alloc as *const () as usize),
         "neolang_alloc_bytes" | "alloc_bytes" => Some(neolang_alloc_bytes as *const () as usize),
@@ -239,6 +312,7 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_table_push" => Some(neolang_table_push as *const () as usize),
         "neolang_table_destroy" => Some(neolang_table_destroy as *const () as usize),
         "neolang_table_free" => Some(neolang_table_free as *const () as usize),
+        "neolang_table_append_all" => Some(neolang_table_append_all as *const () as usize),
 
         #[cfg(feature = "window")]
         "neolang_window_create" => Some(crate::runtime_window::neolang_window_create as *const () as usize),
@@ -307,6 +381,7 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("assert_eq".to_string(), neolang_assert_eq_i64 as *const () as usize);
     map.insert("neolang_spawn_task".to_string(), neolang_spawn_task as *const () as usize);
     map.insert("neolang_join_task".to_string(), neolang_join_task as *const () as usize);
+    map.insert("neolang_par_for".to_string(), neolang_par_for as *const () as usize);
     map.insert("neolang_parallel_dispatch".to_string(), neolang_parallel_dispatch as *const () as usize);
     map.insert("neolang_alloc".to_string(), neolang_alloc as *const () as usize);
     map.insert("neolang_alloc_bytes".to_string(), neolang_alloc_bytes as *const () as usize);
@@ -320,6 +395,7 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("neolang_table_push".to_string(), neolang_table_push as *const () as usize);
     map.insert("neolang_table_destroy".to_string(), neolang_table_destroy as *const () as usize);
     map.insert("neolang_table_free".to_string(), neolang_table_free as *const () as usize);
+    map.insert("neolang_table_append_all".to_string(), neolang_table_append_all as *const () as usize);
 
     #[cfg(feature = "window")]
     {

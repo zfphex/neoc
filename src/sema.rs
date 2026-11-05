@@ -215,6 +215,20 @@ pub struct ViewDef {
     pub fields: Vec<(String, SemType)>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PipelineBatch {
+    pub call_stmts: Vec<StmtId>,
+    pub read_mask: u64,
+    pub write_mask: u64,
+}
+
+pub struct PipelineDef {
+    pub name: String,
+    pub params: Vec<(String, SemType)>,
+    pub body: FunctionBody,
+    pub batches: Vec<PipelineBatch>,
+}
+
 pub struct ProtoSlotDef {
     pub name: String,
     pub read_cols: Vec<String>,
@@ -334,6 +348,8 @@ pub struct Sema {
     pub proto_map: FxHashMap<String, u32>,
     pub binds: Vec<BindDef>,
     pub bind_map: FxHashMap<String, u32>,
+    pub pipelines: Vec<PipelineDef>,
+    pub pipeline_map: FxHashMap<String, u32>,
     pub functions: Vec<FnDef>,
     pub fn_map: FxHashMap<String, u32>,
     pub field_map: FxHashMap<String, (usize, usize)>,
@@ -363,6 +379,8 @@ impl Sema {
             proto_map: FxHashMap::default(),
             binds: Vec::with_capacity(32),
             bind_map: FxHashMap::default(),
+            pipelines: Vec::with_capacity(16),
+            pipeline_map: FxHashMap::default(),
             functions: Vec::with_capacity(64),
             fn_map: FxHashMap::default(),
             field_map: FxHashMap::default(),
@@ -855,6 +873,7 @@ impl Sema {
                     let param_slice = arena.param_slice(params);
                     let mut table_param = String::new();
                     let mut table_id = 0;
+                    let mut view_id = None;
                     let mut sparams = Vec::with_capacity(param_slice.len());
                     for (i, p) in param_slice.iter().enumerate() {
                         let pname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
@@ -863,6 +882,20 @@ impl Sema {
                             table_param = pname.clone();
                             if let SemType::Table(tid) = pty {
                                 table_id = tid;
+                            } else if let SemType::View(vid) = pty {
+                                view_id = Some(vid);
+                                if (vid as usize) < self.views.len() {
+                                    let vdef = &self.views[vid as usize];
+                                    for (tid_candidate, t) in self.tables.iter().enumerate() {
+                                        let all_match = vdef.fields.iter().all(|(vfname, _)| {
+                                            t.columns.iter().any(|c| &c.name == vfname || c.name.ends_with(&format!(".{}", vfname)))
+                                        });
+                                        if all_match {
+                                            table_id = tid_candidate as u32;
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                         sparams.push((pname, pty));
@@ -875,6 +908,39 @@ impl Sema {
                         }
                         crate::ast::FunctionBody::LazyTokens { .. } => (TableAccessMask::default(), None),
                     };
+
+                    if let Some(vid) = view_id {
+                        let mut view_mask: u64 = 0;
+                        if (vid as usize) < self.views.len() && (table_id as usize) < self.tables.len() {
+                            let vdef = &self.views[vid as usize];
+                            let tdef = &self.tables[table_id as usize];
+                            for (vfname, _) in &vdef.fields {
+                                for (col_idx, col) in tdef.columns.iter().enumerate() {
+                                    if &col.name == vfname || col.name.starts_with(&(format!("{}.", vfname))) {
+                                        let bit = self.table_column_map.get(&col.name).copied().unwrap_or(col_idx as u8);
+                                        view_mask |= 1u64 << bit;
+                                    }
+                                }
+                            }
+                        }
+                        let touched = mask.read_mask | mask.write_mask;
+                        if (touched & !view_mask) != 0 {
+                            let vname = if (vid as usize) < self.views.len() {
+                                &self.views[vid as usize].name
+                            } else {
+                                "View"
+                            };
+                            self.push_error_at(
+                                src,
+                                name,
+                                format!(
+                                    "System '{}' accesses table columns outside of declared view '{}'",
+                                    sys_name, vname
+                                ),
+                            );
+                        }
+                    }
+
                     let sys_id = self.sys_funcs.len() as u32;
                     self.sys_funcs.push(SysDef {
                         name: sys_name.clone(),
@@ -904,6 +970,44 @@ impl Sema {
                         mappings: bmappings,
                     });
                     self.bind_map.insert(bname, bid);
+                }
+                DeclKind::Pipeline { name, params, body } => {
+                    let pipe_name = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let param_slice = arena.param_slice(params);
+                    let mut sparams = Vec::with_capacity(param_slice.len());
+                    let mut fparams = Vec::with_capacity(param_slice.len());
+                    for p in param_slice {
+                        let pname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                        let pty = self.resolve_ast_type(arena, src, p.ty);
+                        sparams.push((pname, pty));
+                        fparams.push((p.name, pty, PassMode::Borrow));
+                    }
+                    let batches = match body {
+                        crate::ast::FunctionBody::Parsed(stmts) => {
+                            self.compute_pipeline_batches(arena, src, stmts)
+                        }
+                        crate::ast::FunctionBody::LazyTokens { .. } => Vec::new(),
+                    };
+                    let pipe_id = self.pipelines.len() as u32;
+                    self.pipelines.push(PipelineDef {
+                        name: pipe_name.clone(),
+                        params: sparams,
+                        body,
+                        batches,
+                    });
+                    self.pipeline_map.insert(pipe_name.clone(), pipe_id);
+
+                    let fid = self.functions.len() as u32;
+                    self.functions.push(FnDef {
+                        name: pipe_name.clone(),
+                        name_span: name,
+                        params: fparams,
+                        ret_type: SemType::Void,
+                        from_source: None,
+                        set_params: Vec::new(),
+                        set_block_size: 16,
+                    });
+                    self.fn_map.insert(pipe_name, fid);
                 }
                 _ => {}
             }
@@ -1382,7 +1486,7 @@ impl Sema {
             StmtKind::Expr(expr_id) => {
                 self.walk_expr_for_mask(arena, src, table, table_param, expr_id, mask);
             }
-            StmtKind::Loop { var: _, range, where_cond, body } => {
+            StmtKind::Loop { var: _, range, where_cond, body } | StmtKind::ParallelLoop { var: _, range, where_cond, body, .. } => {
                 self.walk_expr_for_mask(arena, src, table, table_param, range, mask);
                 if let Some(wc) = where_cond {
                     self.walk_expr_for_mask(arena, src, table, table_param, wc, mask);
@@ -1515,6 +1619,85 @@ impl Sema {
             }
         }
         None
+    }
+
+    pub fn compute_pipeline_batches(
+        &self,
+        arena: &AstArena,
+        src: &str,
+        body: List<StmtId>,
+    ) -> Vec<PipelineBatch> {
+        let mut batches = Vec::new();
+        let stmts = arena.stmt_slice(body);
+
+        let mut current_calls = Vec::new();
+        let mut current_mask = TableAccessMask::default();
+
+        for &stmt_id in stmts {
+            let call_expr = match arena.stmts[stmt_id.0 as usize] {
+                StmtKind::Expr(e) => Some(e),
+                _ => None,
+            };
+
+            let mut sys_info = None;
+            if let Some(e) = call_expr {
+                let inner_call = match arena.exprs[e.0 as usize] {
+                    ExprKind::Call(callee, _) => Some(callee),
+                    ExprKind::Spawn(sub) => match arena.exprs[sub.0 as usize] {
+                        ExprKind::Call(callee, _) => Some(callee),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(callee) = inner_call {
+                    if let ExprKind::Ident(cs, cl) = arena.exprs[callee.0 as usize] {
+                        let cname = &src[cs as usize..cs as usize + cl as usize];
+                        if let Some(&sys_id) = self.sys_map.get(cname) {
+                            let mask = self.get_or_compute_sys_mask(sys_id, arena, src, None);
+                            sys_info = Some(mask);
+                        }
+                    }
+                }
+            }
+
+            if let Some(mask) = sys_info {
+                if !current_calls.is_empty() && current_mask.conflicts_with(mask) {
+                    batches.push(PipelineBatch {
+                        call_stmts: std::mem::take(&mut current_calls),
+                        read_mask: current_mask.read_mask,
+                        write_mask: current_mask.write_mask,
+                    });
+                    current_mask = TableAccessMask::default();
+                }
+                current_calls.push(stmt_id);
+                current_mask.read_mask |= mask.read_mask;
+                current_mask.write_mask |= mask.write_mask;
+            } else {
+                if !current_calls.is_empty() {
+                    batches.push(PipelineBatch {
+                        call_stmts: std::mem::take(&mut current_calls),
+                        read_mask: current_mask.read_mask,
+                        write_mask: current_mask.write_mask,
+                    });
+                    current_mask = TableAccessMask::default();
+                }
+                batches.push(PipelineBatch {
+                    call_stmts: vec![stmt_id],
+                    read_mask: 0,
+                    write_mask: 0,
+                });
+            }
+        }
+
+        if !current_calls.is_empty() {
+            batches.push(PipelineBatch {
+                call_stmts: current_calls,
+                read_mask: current_mask.read_mask,
+                write_mask: current_mask.write_mask,
+            });
+        }
+
+        batches
     }
 
 }
@@ -2109,6 +2292,20 @@ impl FunctionValidator {
                 if (sid as usize) < sema.structs.len() {
                     let sdef = &sema.structs[sid as usize];
                     if sdef.name.contains("Table") || sdef.name.contains("Mock") {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let SemType::View(vid) = expected {
+            if let SemType::Table(tid) = actual {
+                if (vid as usize) < sema.views.len() && (tid as usize) < sema.tables.len() {
+                    let vdef = &sema.views[vid as usize];
+                    let tdef = &sema.tables[tid as usize];
+                    let all_matched = vdef.fields.iter().all(|(vfname, _)| {
+                        tdef.columns.iter().any(|c| &c.name == vfname || c.name.starts_with(&format!("{}.", vfname)))
+                    });
+                    if all_matched {
                         return true;
                     }
                 }
@@ -2819,6 +3016,17 @@ impl FunctionValidator {
                             self.infer_expr_type(sema, arena, src, a);
                         }
                         return SemType::Bool;
+                    } else if mname == "append_all" || mname == "splice" {
+                        let arg_slice = arena.expr_slice(args);
+                        if arg_slice.len() != 1 {
+                            self.push_error_at(src, field_span, format!("Method '{}' expects 1 argument (other table), found {}", mname, arg_slice.len()));
+                        } else {
+                            let arg_ty = self.infer_expr_type(sema, arena, src, arg_slice[0]);
+                            if arg_ty != SemType::Table(tid) && arg_ty != SemType::Error {
+                                self.push_error_at(src, self.expr_span(arena, arg_slice[0]), format!("Method '{}' expects table of same type, found {:?}", mname, arg_ty));
+                            }
+                        }
+                        return SemType::Void;
                     } else if mname == "len" || mname == "count" || mname == "rows" || mname == "capacity" {
                         return SemType::I32;
                     }

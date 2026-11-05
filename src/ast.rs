@@ -289,6 +289,11 @@ pub enum DeclKind {
         proto: (u32, u32),
         mappings: List<BindMapping>,
     },
+    Pipeline {
+        name: (u32, u32),
+        params: List<Param>,
+        body: FunctionBody,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -462,6 +467,14 @@ impl AstArena {
                 }
                 DeclKind::Bind { mappings, .. } => {
                     mappings.start += base_bind_mappings;
+                }
+                DeclKind::Pipeline { params, body, .. } => {
+                    params.start += base_params;
+                    if base_token_offset > 0 {
+                        if let FunctionBody::LazyTokens { start_token, .. } = body {
+                            *start_token += base_token_offset;
+                        }
+                    }
                 }
             }
         }
