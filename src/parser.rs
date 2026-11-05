@@ -53,6 +53,7 @@ pub struct ParserScratch {
     pub scratch_match_arms: Vec<MatchArm>,
     pub scratch_proto_slots: Vec<ProtoSlot>,
     pub scratch_bind_mappings: Vec<BindMapping>,
+    pub scratch_table_fields: Vec<TableField>,
     pub scratch_diagnostics: Vec<Diagnostic>,
 }
 
@@ -73,6 +74,7 @@ impl ParserScratch {
             scratch_match_arms: Vec::new(),
             scratch_proto_slots: Vec::new(),
             scratch_bind_mappings: Vec::new(),
+            scratch_table_fields: Vec::new(),
             scratch_diagnostics: Vec::new(),
         }
     }
@@ -99,6 +101,7 @@ pub struct Parser<'a> {
     scratch_match_arms: Vec<MatchArm>,
     scratch_proto_slots: Vec<ProtoSlot>,
     scratch_bind_mappings: Vec<BindMapping>,
+    scratch_table_fields: Vec<TableField>,
 }
 
 impl<'a> Parser<'a> {
@@ -128,6 +131,7 @@ impl<'a> Parser<'a> {
             scratch_match_arms: scratch.scratch_match_arms,
             scratch_proto_slots: scratch.scratch_proto_slots,
             scratch_bind_mappings: scratch.scratch_bind_mappings,
+            scratch_table_fields: scratch.scratch_table_fields,
         }
     }
 
@@ -165,6 +169,7 @@ impl<'a> Parser<'a> {
         self.scratch_match_arms.clear();
         self.scratch_proto_slots.clear();
         self.scratch_bind_mappings.clear();
+        self.scratch_table_fields.clear();
     }
 
     pub fn take_scratch(mut self) -> ParserScratch {
@@ -183,6 +188,7 @@ impl<'a> Parser<'a> {
             scratch_match_arms: std::mem::take(&mut self.scratch_match_arms),
             scratch_proto_slots: std::mem::take(&mut self.scratch_proto_slots),
             scratch_bind_mappings: std::mem::take(&mut self.scratch_bind_mappings),
+            scratch_table_fields: std::mem::take(&mut self.scratch_table_fields),
             scratch_diagnostics: std::mem::take(&mut self.diagnostics),
         }
     }
@@ -687,7 +693,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Colon);
         self.skip_newlines();
 
-        let start_fields = self.scratch_params.len();
+        let start_fields = self.scratch_table_fields.len();
         if self.match_kind(TokenKind::Indent) {
             while !self.is_at_end() && self.peek() != TokenKind::Dedent {
                 let prev_pos = self.pos;
@@ -699,12 +705,14 @@ impl<'a> Parser<'a> {
                 if self.expect_member_name() {
                     self.expect(TokenKind::Colon);
                     let ty = self.parse_type(arena)?;
-                    self.scratch_params.push(Param {
-                        is_ref: false,
-                        is_mut: false,
-                        is_own: false,
+                    let mut default_val = None;
+                    if self.match_kind(TokenKind::Eq) {
+                        default_val = self.parse_expr(arena, 0);
+                    }
+                    self.scratch_table_fields.push(TableField {
                         name: fname_span,
                         ty,
+                        default_val,
                     });
                 } else {
                     self.advance();
@@ -716,8 +724,8 @@ impl<'a> Parser<'a> {
             }
             self.match_kind(TokenKind::Dedent);
         }
-        let fields = arena.alloc_param_slice(&self.scratch_params[start_fields..]);
-        self.scratch_params.truncate(start_fields);
+        let fields = arena.alloc_table_field_slice(&self.scratch_table_fields[start_fields..]);
+        self.scratch_table_fields.truncate(start_fields);
         Some(arena.alloc_decl(DeclKind::Table {
             name: name_span,
             cap,
@@ -980,8 +988,14 @@ impl<'a> Parser<'a> {
             return Some(arena.alloc_type(TypeKind::Slice(inner)));
         }
 
-        let name_span = self.span();
+        let mut name_span = self.span();
         if self.expect(TokenKind::Ident) {
+            while self.match_kind(TokenKind::Dot) {
+                let mspan = self.span();
+                if self.expect_member_name() {
+                    name_span.1 = (mspan.0 + mspan.1) - name_span.0;
+                }
+            }
             if self.match_kind(TokenKind::LBracket) {
                 let start_types = self.scratch_types.len();
                 while !self.is_at_end() && self.peek() != TokenKind::RBracket {
@@ -1606,7 +1620,22 @@ impl<'a> Parser<'a> {
 
                     while !self.is_at_end() && self.peek() != TokenKind::RParen {
                         let prev_pos = self.pos;
-                        if (self.peek() == TokenKind::Ident || (self.peek() as u8) <= (TokenKind::Flags as u8)) && self.pos + 1 < self.tokens.len() && (self.tokens[self.pos + 1].kind() == TokenKind::Colon || self.tokens[self.pos + 1].kind() == TokenKind::Eq) {
+                        if self.peek() == TokenKind::DotDot {
+                            is_named = true;
+                            let start_span = self.span();
+                            self.advance();
+                            let mut end_span = start_span;
+                            if self.peek() == TokenKind::Ident {
+                                end_span = self.span();
+                                self.advance();
+                            }
+                            let total_span = (start_span.0, (end_span.0 + end_span.1) - start_span.0);
+                            let dummy_val = arena.alloc_expr(ExprKind::IntLit(0));
+                            self.scratch_named_args.push(NamedArg {
+                                name: total_span,
+                                value: dummy_val,
+                            });
+                        } else if (self.peek() == TokenKind::Ident || (self.peek() as u8) <= (TokenKind::Flags as u8)) && self.pos + 1 < self.tokens.len() && (self.tokens[self.pos + 1].kind() == TokenKind::Colon || self.tokens[self.pos + 1].kind() == TokenKind::Eq) {
                             is_named = true;
                             let nspan = self.span();
                             self.advance();
@@ -1781,9 +1810,37 @@ impl<'a> Parser<'a> {
                         let base = arena.alloc_expr(ExprKind::Path(path));
                         self.advance();
                         let start_args = self.scratch_exprs.len();
+                        let start_named = self.scratch_named_args.len();
+                        let mut is_named = false;
                         while !self.is_at_end() && self.peek() != TokenKind::RParen {
                             let prev_pos = self.pos;
-                            if let Some(arg) = self.parse_expr(arena, 0) {
+                            if self.peek() == TokenKind::DotDot {
+                                is_named = true;
+                                let start_span = self.span();
+                                self.advance();
+                                let mut end_span = start_span;
+                                if self.peek() == TokenKind::Ident {
+                                    end_span = self.span();
+                                    self.advance();
+                                }
+                                let total_span = (start_span.0, (end_span.0 + end_span.1) - start_span.0);
+                                let dummy_val = arena.alloc_expr(ExprKind::IntLit(0));
+                                self.scratch_named_args.push(NamedArg {
+                                    name: total_span,
+                                    value: dummy_val,
+                                });
+                            } else if (self.peek() == TokenKind::Ident || (self.peek() as u8) <= (TokenKind::Flags as u8)) && self.pos + 1 < self.tokens.len() && (self.tokens[self.pos + 1].kind() == TokenKind::Colon || self.tokens[self.pos + 1].kind() == TokenKind::Eq) {
+                                is_named = true;
+                                let nspan = self.span();
+                                self.advance();
+                                self.advance();
+                                if let Some(val) = self.parse_expr(arena, 0) {
+                                    self.scratch_named_args.push(NamedArg {
+                                        name: nspan,
+                                        value: val,
+                                    });
+                                }
+                            } else if let Some(arg) = self.parse_expr(arena, 0) {
                                 self.scratch_exprs.push(arg);
                             }
                             if !self.match_kind(TokenKind::Comma) {
@@ -1794,9 +1851,19 @@ impl<'a> Parser<'a> {
                             }
                         }
                         self.expect(TokenKind::RParen);
-                        let args = arena.alloc_expr_slice(&self.scratch_exprs[start_args..]);
-                        self.scratch_exprs.truncate(start_args);
-                        Some(arena.alloc_expr(ExprKind::MethodCall(base, last, args)))
+
+                        if is_named {
+                            let named_args = arena.alloc_named_arg_slice(&self.scratch_named_args[start_named..]);
+                            self.scratch_named_args.truncate(start_named);
+                            self.scratch_exprs.truncate(start_args);
+                            let fa = arena.alloc_expr(ExprKind::FieldAccess(base, last));
+                            Some(arena.alloc_expr(ExprKind::NamedCall(fa, named_args)))
+                        } else {
+                            let args = arena.alloc_expr_slice(&self.scratch_exprs[start_args..]);
+                            self.scratch_exprs.truncate(start_args);
+                            self.scratch_named_args.truncate(start_named);
+                            Some(arena.alloc_expr(ExprKind::MethodCall(base, last, args)))
+                        }
                     } else {
                         self.scratch_spans.truncate(start_spans);
                         Some(arena.alloc_expr(ExprKind::Ident(span.0, span.1)))

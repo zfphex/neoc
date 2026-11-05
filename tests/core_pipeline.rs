@@ -1983,6 +1983,49 @@ fn main() -> int:
 }
 
 #[test]
+fn test_set_builder_setter_name_collision_with_standalone_fn() {
+    let src = r#"
+struct WidgetResult:
+    val: int
+
+fn width(dummy: int) -> int:
+    return dummy * 2
+
+fn widget(dummy: int) -> WidgetResult:
+    set width: int = 10
+    set height: int = 20
+    return WidgetResult(val: width + height)
+
+fn main() -> int:
+    res = widget(1).width(50).height(50)
+    return res.val
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        assert_eq!(main_fn(), 100);
+    }
+}
+
+#[test]
 fn test_scoped_container_protocol_nested_lifo() {
     let src = r#"
 proto Scope:
@@ -2392,7 +2435,7 @@ table Node(cap = 16384):
     weight: f32
 
 fn main() -> int:
-    nodes = Node()
+    nodes = Node(cap = 16384)
     if nodes.count == 0 && nodes.capacity == 16384:
         return 1
     return 0
@@ -2507,7 +2550,7 @@ fn check_handle(enemies: Enemies, h: int) -> int:
         return 0
 
 fn main() -> int:
-    enemies = Enemies()
+    enemies = Enemies(cap = 32)
     h1 = enemies.spawn()
     h2 = enemies.spawn()
     r1 = check_handle(enemies, h1)

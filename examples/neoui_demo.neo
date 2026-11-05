@@ -8,24 +8,24 @@
 # ------------------------------------------------------------------------------
 
 table Node(cap = 16384):
-    parent: u16         # Row index of parent container (always < current row)
-    first_child: u16
-    next_sibling: u16
-    flags: u16          # Bitmask: Clickable | Scrollable | ClipChildren | Container
+    parent: u16 = 0         # Row index of parent container (always < current row)
+    first_child: u16 = 0
+    next_sibling: u16 = 0
+    flags: u16 = 0          # Bitmask: Clickable | Scrollable | ClipChildren | Container
 
     # Layout constraint columns (inputs)
-    pref_w: f32
-    pref_h: f32
-    pad: f32
-    gap: f32
+    pref_w: f32 = 0.0
+    pref_h: f32 = 0.0
+    pad: f32 = 0.0
+    gap: f32 = 0.0
 
     # Computed geometry columns (outputs)
-    rect_x: f32
-    rect_y: f32
-    rect_w: f32
-    rect_h: f32
-    color: u32
-    corner_radius: f32
+    rect_x: f32 = 0.0
+    rect_y: f32 = 0.0
+    rect_w: f32 = 0.0
+    rect_h: f32 = 0.0
+    color: u32 = 0
+    corner_radius: f32 = 0.0
 
 # Flags
 flags NodeFlags: u16:
@@ -98,22 +98,6 @@ bind Ui as Scope:
 # ------------------------------------------------------------------------------
 
 fn emit_node(mut ui: Ui, flags: int, w: f32, h: f32, pad: f32, gap: f32, color: int, corner_radius: f32) -> int:
-    tbl = ui.nodes
-    idx = tbl.count
-    tbl.count += 1
-
-    # Guaranteed top-to-bottom: parent_idx < current row index
-    tbl.parent[idx] = ui.active_container
-    tbl.first_child[idx] = 0
-    tbl.next_sibling[idx] = 0
-    tbl.flags[idx] = flags
-    tbl.pref_w[idx] = w
-    tbl.pref_h[idx] = h
-    tbl.pad[idx] = pad
-    tbl.gap[idx] = gap
-    tbl.color[idx] = color
-    tbl.corner_radius[idx] = corner_radius
-
     # Single-pass placement based on container flow
     mut rx: f32 = ui.frame_cursor_x
     mut ry: f32 = ui.frame_cursor_y
@@ -127,12 +111,22 @@ fn emit_node(mut ui: Ui, flags: int, w: f32, h: f32, pad: f32, gap: f32, color: 
         ry = ui.frame_y + ui.frame_pad
         ui.frame_cursor_x += w + ui.frame_gap
 
-    tbl.rect_x[idx] = rx
-    tbl.rect_y[idx] = ry
-    tbl.rect_w[idx] = w
-    tbl.rect_h[idx] = h
-
-    return idx
+    # Push explicit Node.Row with explicit opt-in for remaining defaults
+    return ui.nodes.push(Node.Row(
+        parent: ui.active_container as u16,
+        flags: flags as u16,
+        pref_w: w,
+        pref_h: h,
+        pad: pad,
+        gap: gap,
+        rect_x: rx,
+        rect_y: ry,
+        rect_w: w,
+        rect_h: h,
+        color: color as u32,
+        corner_radius: corner_radius,
+        ..default
+    ))
 
 # ------------------------------------------------------------------------------
 # 5. Containers (Scoped with fluent set builders)

@@ -136,6 +136,7 @@ pub struct Lexer<'a> {
     indent_depth: usize,
     at_line_start: bool,
     base_offset: u32,
+    paren_depth: usize,
 }
 
 const FN_U16: u16 = u16::from_le_bytes(*b"fn");
@@ -220,6 +221,7 @@ impl<'a> Lexer<'a> {
             indent_depth: 1,
             at_line_start: true,
             base_offset,
+            paren_depth: 0,
         }
     }
 
@@ -462,10 +464,14 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 }
                 CLASS_LPAREN => {
+                    self.paren_depth += 1;
                     self.push_tok(tokens, TokenKind::LParen, start, 1, self.line);
                     self.pos += 1;
                 }
                 CLASS_RPAREN => {
+                    if self.paren_depth > 0 {
+                        self.paren_depth -= 1;
+                    }
                     self.push_tok(tokens, TokenKind::RParen, start, 1, self.line);
                     self.pos += 1;
                 }
@@ -476,26 +482,36 @@ impl<'a> Lexer<'a> {
                 CLASS_NEWLINE => {
                     self.pos += 1;
                     self.line += 1;
-                    self.at_line_start = true;
                     tokens.record_newline(self.pos as u32 + self.base_offset);
-                    self.push_tok(tokens, TokenKind::Newline, start, 1, self.line - 1);
+                    if self.paren_depth == 0 {
+                        self.at_line_start = true;
+                        self.push_tok(tokens, TokenKind::Newline, start, 1, self.line - 1);
+                    }
                 }
                 CLASS_DIGIT => self.lex_number(tokens),
                 CLASS_COMMENT => self.skip_comment(),
                 CLASS_STRING => self.lex_string(tokens),
                 CLASS_LBRACE => {
+                    self.paren_depth += 1;
                     self.push_tok(tokens, TokenKind::LBrace, start, 1, self.line);
                     self.pos += 1;
                 }
                 CLASS_RBRACE => {
+                    if self.paren_depth > 0 {
+                        self.paren_depth -= 1;
+                    }
                     self.push_tok(tokens, TokenKind::RBrace, start, 1, self.line);
                     self.pos += 1;
                 }
                 CLASS_LBRACKET => {
+                    self.paren_depth += 1;
                     self.push_tok(tokens, TokenKind::LBracket, start, 1, self.line);
                     self.pos += 1;
                 }
                 CLASS_RBRACKET => {
+                    if self.paren_depth > 0 {
+                        self.paren_depth -= 1;
+                    }
                     self.push_tok(tokens, TokenKind::RBracket, start, 1, self.line);
                     self.pos += 1;
                 }
@@ -808,12 +824,36 @@ impl<'a> Lexer<'a> {
         let has_next = self.pos + 1 < self.bytes.len();
 
         let (kind, len) = match b {
-            b'(' => (TokenKind::LParen, 1),
-            b')' => (TokenKind::RParen, 1),
-            b'{' => (TokenKind::LBrace, 1),
-            b'}' => (TokenKind::RBrace, 1),
-            b'[' => (TokenKind::LBracket, 1),
-            b']' => (TokenKind::RBracket, 1),
+            b'(' => {
+                self.paren_depth += 1;
+                (TokenKind::LParen, 1)
+            }
+            b')' => {
+                if self.paren_depth > 0 {
+                    self.paren_depth -= 1;
+                }
+                (TokenKind::RParen, 1)
+            }
+            b'{' => {
+                self.paren_depth += 1;
+                (TokenKind::LBrace, 1)
+            }
+            b'}' => {
+                if self.paren_depth > 0 {
+                    self.paren_depth -= 1;
+                }
+                (TokenKind::RBrace, 1)
+            }
+            b'[' => {
+                self.paren_depth += 1;
+                (TokenKind::LBracket, 1)
+            }
+            b']' => {
+                if self.paren_depth > 0 {
+                    self.paren_depth -= 1;
+                }
+                (TokenKind::RBracket, 1)
+            }
             b':' => (TokenKind::Colon, 1),
             b',' => (TokenKind::Comma, 1),
             b'?' => (TokenKind::Question, 1),
@@ -1043,5 +1083,31 @@ mod tests {
             parallel_tokens.source_map.line_starts,
             "SourceMap line_starts must match exactly"
         );
+    }
+
+    #[test]
+    fn test_implicit_line_continuation_in_delimiters() {
+        let src = "call(\n    a,\n    b,\n)\nnext_stmt = 1\n";
+        let mut tokens = Tokens::new();
+        let mut lexer = Lexer::new(src);
+        lexer.lex(&mut tokens);
+
+        let kinds: Vec<TokenKind> = tokens.as_slice().iter().map(|t| t.kind()).collect();
+        // Inside parens, newlines and indents are ignored (implicit line continuation).
+        assert_eq!(kinds, vec![
+            TokenKind::Ident,
+            TokenKind::LParen,
+            TokenKind::Ident,
+            TokenKind::Comma,
+            TokenKind::Ident,
+            TokenKind::Comma,
+            TokenKind::RParen,
+            TokenKind::Newline,
+            TokenKind::Ident,
+            TokenKind::Eq,
+            TokenKind::IntLit,
+            TokenKind::Newline,
+            TokenKind::Eof,
+        ]);
     }
 }

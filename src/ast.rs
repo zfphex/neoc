@@ -89,6 +89,13 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct TableField {
+    pub name: (u32, u32),
+    pub ty: TypeId,
+    pub default_val: Option<ExprId>,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct SetParam {
     pub name: (u32, u32),
     pub ty: TypeId,
@@ -262,7 +269,7 @@ pub enum DeclKind {
     Table {
         name: (u32, u32),
         cap: Option<u64>,
-        fields: List<Param>,
+        fields: List<TableField>,
     },
     Sys {
         name: (u32, u32),
@@ -326,6 +333,7 @@ pub struct AstArena {
     pub match_arms: Vec<MatchArm>,
     pub proto_slots: Vec<ProtoSlot>,
     pub bind_mappings: Vec<BindMapping>,
+    pub table_fields: Vec<TableField>,
 }
 
 fn alloc_list<T>(buf: &mut Vec<T>, items: impl IntoIterator<Item = T>) -> List<T> {
@@ -401,6 +409,7 @@ impl AstArena {
         let base_flag_variants = self.flag_variants.len() as u32;
         let base_proto_slots = self.proto_slots.len() as u32;
         let base_bind_mappings = self.bind_mappings.len() as u32;
+        let base_table_fields = self.table_fields.len() as u32;
         let base_exprs = self.exprs.len() as u32;
         let _base_expr_list = self.expr_list.len() as u32;
         let base_span_list = self.span_list.len() as u32;
@@ -435,7 +444,7 @@ impl AstArena {
                     }
                 }
                 DeclKind::Table { fields, .. } => {
-                    fields.start += base_params;
+                    fields.start += base_table_fields;
                 }
                 DeclKind::Sys { params, body, .. } => {
                     params.start += base_params;
@@ -454,6 +463,13 @@ impl AstArena {
                 DeclKind::Bind { mappings, .. } => {
                     mappings.start += base_bind_mappings;
                 }
+            }
+        }
+
+        for tf in &mut local.table_fields {
+            tf.ty.0 += base_types;
+            if let Some(dv) = &mut tf.default_val {
+                dv.0 += base_exprs;
             }
         }
 
@@ -519,6 +535,7 @@ impl AstArena {
         self.flag_variants.append(&mut local.flag_variants);
         self.proto_slots.append(&mut local.proto_slots);
         self.bind_mappings.append(&mut local.bind_mappings);
+        self.table_fields.append(&mut local.table_fields);
         self.exprs.append(&mut local.exprs);
         self.expr_list.append(&mut local.expr_list);
         self.span_list.append(&mut local.span_list);
@@ -553,6 +570,7 @@ impl AstArena {
             match_arms: Vec::with_capacity(64),
             proto_slots: Vec::with_capacity(32),
             bind_mappings: Vec::with_capacity(32),
+            table_fields: Vec::with_capacity(32),
         }
     }
 
@@ -578,6 +596,7 @@ impl AstArena {
             match_arms: Vec::new(),
             proto_slots: Vec::new(),
             bind_mappings: Vec::new(),
+            table_fields: Vec::new(),
         }
     }
 
@@ -602,6 +621,7 @@ impl AstArena {
             match_arms: self.match_arms.clone(),
             proto_slots: self.proto_slots.clone(),
             bind_mappings: self.bind_mappings.clone(),
+            table_fields: self.table_fields.clone(),
         }
     }
 
@@ -732,6 +752,17 @@ impl AstArena {
         let start = self.set_params.len() as u32;
         self.set_params.extend_from_slice(items);
         List::new(start, items.len() as u32)
+    }
+
+    pub fn alloc_table_field_slice(&mut self, items: &[TableField]) -> List<TableField> {
+        let start = self.table_fields.len() as u32;
+        self.table_fields.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
+    #[inline(always)]
+    pub fn table_field_slice(&self, list: List<TableField>) -> &[TableField] {
+        list_slice(&self.table_fields, list)
     }
 
     pub fn alloc_variants(

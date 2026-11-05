@@ -172,6 +172,7 @@ pub struct TableColumn {
     pub name: String,
     pub ty: SemType,
     pub bit_idx: u8,
+    pub default_val: Option<ExprId>,
 }
 
 pub struct TableDef {
@@ -179,6 +180,9 @@ pub struct TableDef {
     pub cap: Option<u64>,
     pub columns: Vec<TableColumn>,
     pub column_map: FxHashMap<String, u8>,
+    pub row_struct_size: usize,
+    pub row_offsets: Vec<usize>,
+    pub row_struct_id: u32,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -697,7 +701,7 @@ impl Sema {
                 }
                 DeclKind::Table { name, cap, fields } => {
                     let tname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    let field_slice = arena.param_slice(fields);
+                    let field_slice = arena.table_field_slice(fields);
                     let mut columns = Vec::new();
                     let mut column_map = FxHashMap::default();
                     let mut bit_idx = 0;
@@ -721,6 +725,7 @@ impl Sema {
                                     name: col_name.clone(),
                                     ty: sf.ty,
                                     bit_idx,
+                                    default_val: None,
                                 });
                                 column_map.insert(col_name, bit_idx);
                                 bit_idx += 1;
@@ -737,10 +742,51 @@ impl Sema {
                                 name: fname.clone(),
                                 ty: fty,
                                 bit_idx,
+                                default_val: p.default_val,
                             });
                             column_map.insert(fname, bit_idx);
                             bit_idx += 1;
                         }
+                    }
+
+                    let mut row_offsets = Vec::with_capacity(columns.len());
+                    let mut curr_offset = 0;
+                    for col in &columns {
+                        let align = col.ty.size_bytes(self).max(1);
+                        curr_offset = (curr_offset + align - 1) & !(align - 1);
+                        row_offsets.push(curr_offset);
+                        curr_offset += col.ty.size_bytes(self);
+                    }
+                    let row_struct_size = (curr_offset + 7) & !7;
+
+                    let mut sfields = Vec::with_capacity(columns.len());
+                    let mut sfield_map = FxHashMap::default();
+                    for (c, col) in columns.iter().enumerate() {
+                        let offset = row_offsets[c];
+                        let size = col.ty.size_bytes(self);
+                        sfields.push(StructField {
+                            name: std::sync::Arc::from(col.name.as_str()),
+                            ty: col.ty,
+                            offset,
+                        });
+                        sfield_map.insert(col.name.clone(), StructFieldInfo {
+                            offset,
+                            size,
+                            ty: col.ty,
+                        });
+                    }
+                    let row_struct_name = format!("{}.Row", tname);
+                    let sid = self.structs.len() as u32;
+                    self.structs.push(StructDef {
+                        name: row_struct_name.clone(),
+                        fields: sfields,
+                        field_map: sfield_map,
+                        total_size: row_struct_size,
+                    });
+                    self.struct_map.insert(row_struct_name, sid);
+                    self.struct_map.insert(format!("{}Row", tname), sid);
+                    if !self.types.contains(&SemType::Struct(sid)) {
+                        self.types.push(SemType::Struct(sid));
                     }
 
                     let tid = self.tables.len() as u32;
@@ -749,8 +795,14 @@ impl Sema {
                         cap,
                         columns,
                         column_map,
+                        row_struct_size,
+                        row_offsets,
+                        row_struct_id: sid,
                     });
                     self.table_map.insert(tname, tid);
+                    if !self.types.contains(&SemType::Table(tid)) {
+                        self.types.push(SemType::Table(tid));
+                    }
                 }
                 DeclKind::View { name, fields } => {
                     let vname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
@@ -2214,6 +2266,8 @@ impl FunctionValidator {
                         SemType::Flags(fid)
                     } else if let Some(&sid) = sema.struct_map.get(name) {
                         SemType::Struct(sid)
+                    } else if let Some(&tid) = sema.table_map.get(name) {
+                        SemType::Table(tid)
                     } else {
                         self.push_error_at(src, *first, format!("Cannot find symbol '{}' in this scope", name));
                         SemType::Error
@@ -2221,7 +2275,10 @@ impl FunctionValidator {
                 } else if slice.len() == 2 {
                     let name0 = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                     let name1 = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                    if let Some(&eid) = sema.enum_map.get(name0) {
+                    let combined = format!("{}.{}", name0, name1);
+                    if let Some(&sid) = sema.struct_map.get(&combined) {
+                        SemType::Struct(sid)
+                    } else if let Some(&eid) = sema.enum_map.get(name0) {
                         let edef = &sema.enums[eid as usize];
                         if edef.variant_map.contains_key(name1) {
                             SemType::Enum(eid)
@@ -2311,9 +2368,65 @@ impl FunctionValidator {
                 if let Some(eid) = self.get_enum_id(sema, arena, src, callee) {
                     return SemType::Enum(eid);
                 }
-                if let ExprKind::FieldAccess(base, _) = arena.exprs[callee.0 as usize] {
+                if let ExprKind::FieldAccess(base, field_span) = arena.exprs[callee.0 as usize] {
                     if let Some(eid) = self.get_enum_id(sema, arena, src, base) {
                         return SemType::Enum(eid);
+                    }
+                    let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                    let bname_opt = match arena.exprs[base.0 as usize] {
+                        ExprKind::Ident(bs, bl) => Some(&src[bs as usize..bs as usize + bl as usize]),
+                        ExprKind::Path(spans) => {
+                            let sl = arena.span_slice(spans);
+                            if sl.len() == 1 {
+                                Some(&src[sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize])
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(bname) = bname_opt {
+                        let combined = format!("{}.{}", bname, fname);
+                        if let Some(&sid) = sema.struct_map.get(&combined) {
+                            let sdef = &sema.structs[sid as usize];
+                            if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
+                                let named_slice = arena.named_arg_slice(named_args);
+                                let has_default = named_slice.iter().any(|a| src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize].starts_with(".."));
+                                let mut provided_mask = 0u64;
+                                for a in named_slice {
+                                    let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
+                                    if aname.starts_with("..") {
+                                        continue;
+                                    }
+                                    if let Some(f) = sdef.get_field(aname) {
+                                        let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                                        if !self.types_compatible(sema, val_ty, f.ty) {
+                                            self.push_error_at(src, a.name, format!("Field '{}' of struct '{}' expects {:?}, found {:?}", aname, sdef.name, f.ty, val_ty));
+                                        }
+                                        if let Some(idx) = sdef.fields.iter().position(|sf| sf.name.as_ref() == aname) {
+                                            if idx < 64 {
+                                                provided_mask |= 1u64 << idx;
+                                            }
+                                        }
+                                    } else {
+                                        self.push_error_at(src, a.name, format!("Struct '{}' has no field '{}'", sdef.name, aname));
+                                    }
+                                }
+                                if !has_default {
+                                    let all_mask = if sdef.fields.len() >= 64 { !0u64 } else { (1u64 << sdef.fields.len()) - 1 };
+                                    if provided_mask != all_mask {
+                                        for sf in &sdef.fields {
+                                            if let Some(idx) = sdef.fields.iter().position(|f| f.name == sf.name) {
+                                                if (provided_mask & (1u64 << idx)) == 0 {
+                                                    self.push_error_at(src, self.expr_span(arena, expr_id), format!("Field '{}' of struct '{}' not specified in constructor (specify all fields or use '..default')", sf.name, sdef.name));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return SemType::Struct(sid);
+                        }
                     }
                 }
                 if let ExprKind::Ident(cs, cl) = arena.exprs[callee.0 as usize] {
@@ -2392,15 +2505,38 @@ impl FunctionValidator {
                                 }
                             }
                         } else if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
-                            for a in arena.named_arg_slice(named_args) {
-                                let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                            let named_slice = arena.named_arg_slice(named_args);
+                            let has_default = named_slice.iter().any(|a| src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize].starts_with(".."));
+                            let mut provided_mask = 0u64;
+                            for a in named_slice {
                                 let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
+                                if aname.starts_with("..") {
+                                    continue;
+                                }
                                 if let Some(f) = sdef.get_field(aname) {
+                                    let val_ty = self.infer_expr_type(sema, arena, src, a.value);
                                     if !self.types_compatible(sema, val_ty, f.ty) {
                                         self.push_error_at(src, a.name, format!("Field '{}' of struct '{}' expects {:?}, found {:?}", aname, sdef.name, f.ty, val_ty));
                                     }
+                                    if let Some(idx) = sdef.fields.iter().position(|sf| sf.name.as_ref() == aname) {
+                                        if idx < 64 {
+                                            provided_mask |= 1u64 << idx;
+                                        }
+                                    }
                                 } else {
                                     self.push_error_at(src, a.name, format!("Struct '{}' has no field '{}'", sdef.name, aname));
+                                }
+                            }
+                            if !has_default {
+                                let all_mask = if sdef.fields.len() >= 64 { !0u64 } else { (1u64 << sdef.fields.len()) - 1 };
+                                if provided_mask != all_mask {
+                                    for sf in &sdef.fields {
+                                        if let Some(idx) = sdef.fields.iter().position(|f| f.name == sf.name) {
+                                            if (provided_mask & (1u64 << idx)) == 0 {
+                                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Field '{}' of struct '{}' not specified in constructor (specify all fields or use '..default')", sf.name, sdef.name));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2408,28 +2544,25 @@ impl FunctionValidator {
                     } else if let Some(&eid) = sema.enum_map.get(cname) {
                         return SemType::Enum(eid);
                     } else if let Some(&tid) = sema.table_map.get(cname) {
-                        let _tdef = &sema.tables[tid as usize];
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
                             let arg_slice = arena.expr_slice(args);
-                            if arg_slice.len() > 1 {
-                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Table '{}' constructor expects 0 or 1 argument (cap), found {}", cname, arg_slice.len()));
-                            } else if arg_slice.len() == 1 {
+                            if arg_slice.len() == 1 {
                                 let arg_ty = self.infer_expr_type(sema, arena, src, arg_slice[0]);
                                 if !matches!(arg_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
                                     self.push_error_at(src, self.expr_span(arena, arg_slice[0]), format!("Table '{}' capacity argument must be an integer, found {:?}", cname, arg_ty));
                                 }
+                            } else if arg_slice.len() > 1 {
+                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Table '{}' constructor expects 0 args or 1 arg (capacity), found {}", cname, arg_slice.len()));
                             }
                         } else if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
                             let named_slice = arena.named_arg_slice(named_args);
-                            for a in named_slice {
-                                let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
+                            if named_slice.len() == 1 {
+                                let aname = &src[named_slice[0].name.0 as usize..named_slice[0].name.0 as usize + named_slice[0].name.1 as usize];
                                 if aname == "cap" || aname == "capacity" {
-                                    let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                                    let val_ty = self.infer_expr_type(sema, arena, src, named_slice[0].value);
                                     if !matches!(val_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
-                                        self.push_error_at(src, a.name, format!("Table '{}' capacity argument must be an integer, found {:?}", cname, val_ty));
+                                        self.push_error_at(src, named_slice[0].name, format!("Table '{}' capacity argument must be an integer, found {:?}", cname, val_ty));
                                     }
-                                } else {
-                                    self.push_error_at(src, a.name, format!("Table '{}' constructor does not accept field '{}'", cname, aname));
                                 }
                             }
                         }
@@ -2526,7 +2659,11 @@ impl FunctionValidator {
                         }
                         SemType::I32
                     }
-                    SemType::Table(tid) => SemType::Table(tid),
+                    SemType::Table(tid) => {
+                        let tdef = &sema.tables[tid as usize];
+                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("Direct row indexing on table '{}' is not supported; access columns directly as '{}.column[i]' for optimal SoA performance", tdef.name, tdef.name));
+                        SemType::Error
+                    }
                     SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::F32 | SemType::F64 => base_ty,
                     SemType::Struct(sid) => {
                         if (sid as usize) < sema.structs.len() {
@@ -2633,9 +2770,21 @@ impl FunctionValidator {
                 }
                 let mname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                 let base_ty = self.infer_expr_type(sema, arena, src, base);
-                if matches!(base_ty, SemType::Table(_)) {
+                if let SemType::Table(tid) = base_ty {
                     if mname == "spawn" {
                         return SemType::I64;
+                    } else if mname == "push" {
+                        let arg_slice = arena.expr_slice(args);
+                        if arg_slice.len() != 1 {
+                            self.push_error_at(src, field_span, format!("Method 'push' on table expects 1 argument (row), found {}", arg_slice.len()));
+                        } else {
+                            let arg_ty = self.infer_expr_type(sema, arena, src, arg_slice[0]);
+                            let tdef = &sema.tables[tid as usize];
+                            if arg_ty != SemType::Struct(tdef.row_struct_id) && arg_ty != SemType::Error {
+                                self.push_error_at(src, self.expr_span(arena, arg_slice[0]), format!("Method 'push' on table '{}' expects row of type '{}.Row', found {:?}", tdef.name, tdef.name, arg_ty));
+                            }
+                        }
+                        return SemType::I32;
                     } else if mname == "destroy" {
                         for &a in arena.expr_slice(args) {
                             self.infer_expr_type(sema, arena, src, a);
@@ -2682,9 +2831,6 @@ impl FunctionValidator {
                     }
                     return runtime_builtin_return_type(mname);
                 }
-                if let Some(&fid) = sema.fn_map.get(mname) {
-                    return sema.functions[fid as usize].ret_type;
-                }
                 let mut curr = base;
                 let mut target_fid = None;
                 loop {
@@ -2717,6 +2863,9 @@ impl FunctionValidator {
                     }
                 }
                 if let Some(fid) = target_fid {
+                    return sema.functions[fid as usize].ret_type;
+                }
+                if let Some(&fid) = sema.fn_map.get(mname) {
                     return sema.functions[fid as usize].ret_type;
                 }
                 for f in &sema.functions {
@@ -2755,7 +2904,12 @@ impl FunctionValidator {
                 }
             }
             ExprKind::IfLet(pat, expr, then_body, else_body) => {
-                let _ = self.infer_expr_type(sema, arena, src, expr);
+                if let ExprKind::IndexAccess(tbl_expr, h_expr) = arena.exprs[expr.0 as usize] {
+                    let _ = self.infer_expr_type(sema, arena, src, tbl_expr);
+                    let _ = self.infer_expr_type(sema, arena, src, h_expr);
+                } else {
+                    let _ = self.infer_expr_type(sema, arena, src, expr);
+                }
                 let var_mark = self.vars.len();
                 self.register_pattern_vars(sema, arena, src, pat);
                 let then_ty = self.infer_block_type(sema, arena, src, then_body);
@@ -3435,7 +3589,12 @@ impl FunctionValidator {
                             }
                         }
                         ExprKind::IfLet(pat, expr, then_body, else_body) => {
-                            let _ = self.infer_expr_type(sema, arena, src, expr);
+                            if let ExprKind::IndexAccess(tbl_expr, h_expr) = arena.exprs[expr.0 as usize] {
+                                let _ = self.infer_expr_type(sema, arena, src, tbl_expr);
+                                let _ = self.infer_expr_type(sema, arena, src, h_expr);
+                            } else {
+                                let _ = self.infer_expr_type(sema, arena, src, expr);
+                            }
                             let var_mark = self.vars.len();
                             self.register_pattern_vars(sema, arena, src, pat);
                             for &s in arena.stmt_slice(then_body) {

@@ -130,6 +130,18 @@ pub extern "C" fn neolang_table_spawn(header: *mut crate::table::TableHeader) ->
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn neolang_table_push(header: *mut crate::table::TableHeader) -> u32 {
+    if header.is_null() {
+        return 0;
+    }
+    unsafe {
+        let storage = &mut *(header as *mut crate::table::TableStorage);
+        let h = storage.spawn();
+        storage.get_row(h).unwrap_or(storage.header.count.saturating_sub(1))
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn neolang_table_destroy(header: *mut crate::table::TableHeader, handle: u64) -> bool {
     if header.is_null() {
         return false;
@@ -186,6 +198,7 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_region_restore" => Some(neolang_region_restore as *const () as usize),
         "neolang_table_create" => Some(neolang_table_create as *const () as usize),
         "neolang_table_spawn" => Some(neolang_table_spawn as *const () as usize),
+        "neolang_table_push" => Some(neolang_table_push as *const () as usize),
         "neolang_table_destroy" => Some(neolang_table_destroy as *const () as usize),
         "neolang_table_free" => Some(neolang_table_free as *const () as usize),
 
@@ -256,6 +269,7 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("neolang_region_restore".to_string(), neolang_region_restore as *const () as usize);
     map.insert("neolang_table_create".to_string(), neolang_table_create as *const () as usize);
     map.insert("neolang_table_spawn".to_string(), neolang_table_spawn as *const () as usize);
+    map.insert("neolang_table_push".to_string(), neolang_table_push as *const () as usize);
     map.insert("neolang_table_destroy".to_string(), neolang_table_destroy as *const () as usize);
     map.insert("neolang_table_free".to_string(), neolang_table_free as *const () as usize);
 

@@ -165,6 +165,18 @@ impl Assembler {
         self.emit_modrm_disp(s & 7, b & 7, offset);
     }
 
+    pub fn mov_mem_reg16(&mut self, base: Reg, offset: i32, src: Reg) {
+        self.emit_u8(0x66);
+        let b = base as u8;
+        let s = src as u8;
+        let rex = (if s >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x89);
+        self.emit_modrm_disp(s & 7, b & 7, offset);
+    }
+
     pub fn mov_mem_reg8(&mut self, base: Reg, offset: i32, src: Reg) {
         let b = base as u8;
         let s = src as u8;
@@ -193,6 +205,18 @@ impl Assembler {
             self.emit_u8(0x40 | rex);
         }
         self.emit_u8(0x8B);
+        self.emit_modrm_disp(d & 7, b & 7, offset);
+    }
+
+    pub fn mov_reg_mem16(&mut self, dst: Reg, base: Reg, offset: i32) {
+        let d = dst as u8;
+        let b = base as u8;
+        let rex = (if d >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB7);
         self.emit_modrm_disp(d & 7, b & 7, offset);
     }
 
