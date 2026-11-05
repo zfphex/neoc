@@ -1,40 +1,137 @@
 # ==============================================================================
 # NeoUI Interactive & Test Demo
-# Demonstrates multi-file library consumption via `use neoui`
+# Demonstrates:
+# 1. Embedded Bitmap / Font Rendering for Text
+# 2. Antialiased Rounded Corners & SDF Span Rasterizer
+# 3. Damage / Dirty Rect Repainting
+# 4. SIMD / `sys` Data-Parallel Passes
+# 5. Layout Enhancements (Flexbox Alignment & Scroll Frames)
 # ==============================================================================
 
 use window
 use neoui
 
 # ------------------------------------------------------------------------------
-# Headless Tests & Verification Routine
+# Headless Tests & Verification Routine for all 5 Deliverables
 # ------------------------------------------------------------------------------
 
 fn run_headless_tests() -> bool:
     quads = Quad(cap = 1024)
-    frames: [Frame] = alloc_slice(Frame, 16)
-    mut ui = ui_create(quads, frames, 50.0, 50.0, false, false)
+    frames: [Frame] = alloc_slice(Frame, 32)
+    mut ui = ui_create(quads, frames, 50.0, 50.0, false, false, 0)
 
-    with ui.panel().x(10.0).y(20.0).width(200.0).height(300.0):
-        # 1. First button
-        b1 = ui.button("Button 1").width(100.0).height(30.0)
+    # --------------------------------------------------------------------------
+    # Deliverable 1: Embedded Bitmap Font & Text Rendering
+    # --------------------------------------------------------------------------
+    with ui.panel().width(300.0).height(400.0).x(10.0).y(20.0):
+        ui.label("Header Title")
+        b1 = ui.button("Button 1").width(120.0).height(32.0)
+        c1 = ui.checkbox("Checkbox 1", true)
 
-        # 2. Row of two buttons
-        with ui.row().pad(2.0).gap(4.0):
-            r1 = ui.button("R1").width(40.0).height(20.0)
-            r2 = ui.button("R2").width(40.0).height(20.0)
-
-    # Assertions
     tbl = ui.quads
     if tbl.count < 4:
         return false
 
-    # Check panel geometry
-    if tbl.rect_x[0] != 10.0 || tbl.rect_y[0] != 20.0:
+    # Check font glyph lookup for ASCII 'A' (65)
+    if font_glyph(65) != 28823038017824316:
         return false
 
-    # Check button 1 offset
-    if tbl.rect_x[1] != 22.0 || tbl.rect_y[1] != 32.0:
+    # Check text fields in quads
+    t1 = tbl.text[1]
+    t2 = tbl.text[2]
+    if str_len(t1) != 12:
+        return false
+    if str_len(t2) != 8:
+        return false
+
+    # --------------------------------------------------------------------------
+    # Deliverable 2: Antialiased Rounded Corners & SDF Math
+    # --------------------------------------------------------------------------
+    s25 = math_sqrt_f32(25.0)
+    if s25 < 4.99 || s25 > 5.01:
+        return false
+
+    s64 = math_sqrt_f32(64.0)
+    if s64 < 7.99 || s64 > 8.01:
+        return false
+
+    # Check blend_color (50% red, 50% blue)
+    blended = blend_color(0xFF0000, 0x0000FF, 0.5)
+    r_val = (blended >> 16) & 255
+    b_val = blended & 255
+    if r_val < 120 || r_val > 135 || b_val < 120 || b_val > 135:
+        return false
+
+    # Check panel and button corner radius
+    if tbl.corner_radius[0] != 8.0:
+        return false
+    if tbl.corner_radius[2] != 6.0:
+        return false
+
+    # --------------------------------------------------------------------------
+    # Deliverable 3: Damage / Dirty Rect Repainting
+    # --------------------------------------------------------------------------
+    mut tracker = damage_tracker_create()
+
+    # Initial frame must be dirty (force_redraw)
+    d1 = tracker.check_damage(50.0, 50.0, false, false, 0)
+    if !d1:
+        return false
+
+    # Static frame with identical inputs must be CLEAN (0 unnecessary draw calls!)
+    d2 = tracker.check_damage(50.0, 50.0, false, false, 0)
+    if d2:
+        return false
+
+    # Mouse moved must trigger dirty
+    d3 = tracker.check_damage(55.0, 50.0, false, false, 0)
+    if !d3:
+        return false
+
+    # Mouse click must trigger dirty
+    d4 = tracker.check_damage(55.0, 50.0, true, true, 0)
+    if !d4:
+        return false
+
+    # --------------------------------------------------------------------------
+    # Deliverable 4: SIMD / `sys` Data-Parallel Passes
+    # --------------------------------------------------------------------------
+    # Test cursor proximity pass: cursor at top-left of quad 0 (10.0, 20.0)
+    sys_cursor_proximity(tbl, 10.0, 20.0)
+    if tbl.hover_dist[0] > 1.0:
+        return false
+
+    # Test culling pass: screen limit 5.0 vs quad_x 10.0 yields alpha -5.0 (< 0.0)
+    sys_cull_quads(tbl, 5.0)
+    if tbl.alpha[0] >= 0.0:
+        return false
+
+    # --------------------------------------------------------------------------
+    # Deliverable 5: Layout Enhancements (Flexbox Alignment & Scroll Frames)
+    # --------------------------------------------------------------------------
+    # Test Alignment in a separate UI scope
+    quads2 = Quad(cap = 256)
+    frames2: [Frame] = alloc_slice(Frame, 16)
+    mut ui2 = ui_create(quads2, frames2, 0.0, 0.0, false, false, 0)
+
+    with ui2.panel().width(200.0).height(200.0).pad(10.0).align(Align.Center).x(0.0).y(0.0):
+        ui2.button("CenterBtn").width(80.0).height(24.0)
+
+    tbl2 = ui2.quads
+    if tbl2.rect_x[1] != 60.0:
+        return false
+
+    # Test Scroll Frame
+    quads3 = Quad(cap = 256)
+    frames3: [Frame] = alloc_slice(Frame, 16)
+    mut ui3 = ui_create(quads3, frames3, 0.0, 0.0, false, false, 0)
+
+    with ui3.panel().x(0.0).y(0.0).width(300.0).height(300.0):
+        with ui3.scroll_frame(40.0).x(10.0).y(10.0).width(200.0).height(100.0):
+            ui3.button("ScrollItem1").width(100.0).height(30.0)
+
+    tbl3 = ui3.quads
+    if tbl3.rect_y[2] != -20.0:
         return false
 
     return true
@@ -44,16 +141,19 @@ fn run_headless_tests() -> bool:
 # ------------------------------------------------------------------------------
 
 fn main() -> int:
-    # 1. Run headless validation first
+    # 1. Run headless validation of all 5 deliverables
     if !run_headless_tests():
-        print("NeoUI headless verification failed!")
+        err_msg = "NeoUI verification FAILED!"
+        print_str(err_msg, str_len(err_msg))
         return 1
 
-    win = window_create("NeoUI - Modular Immediate Mode UI Demo", 640, 480)
+    win = window_create("NeoUI - Software-Rendered Immediate Mode UI", 800, 600)
 
-    mut slider_val: f32 = 0.4
-    mut is_dark: bool = true
     mut counter: int = 0
+    mut slider_val: f32 = 0.45
+    mut is_dark: bool = true
+    mut scroll_offset: f32 = 0.0
+    mut tracker = damage_tracker_create()
 
     loop win.is_open():
         win.poll_events()
@@ -62,8 +162,23 @@ fn main() -> int:
             win.close()
             break
 
-        # Dark window background
-        win.clear(0x11111B)
+        # Check mouse & scroll events
+        mx = win.mouse_x() as f32
+        my = win.mouse_y() as f32
+        m_down = win.is_mouse_down(mouse_left())
+        m_pressed = win.is_mouse_pressed(mouse_left())
+        s_dy = win.scroll_dy()
+
+        # Update scroll offset with mouse wheel when over scroll frame
+        if mx >= 410.0 && mx <= 760.0 && my >= 70.0 && my <= 320.0:
+            if s_dy != 0:
+                scroll_offset -= (s_dy as f32) * 16.0
+                if scroll_offset < 0.0:
+                    scroll_offset = 0.0
+                if scroll_offset > 240.0:
+                    scroll_offset = 240.0
+
+        is_dirty = tracker.check_damage(mx, my, m_down, m_pressed, s_dy)
 
         # 1. Lexical arena checkpoint
         mark = neolang_region_checkpoint()
@@ -72,52 +187,113 @@ fn main() -> int:
         quads = Quad(cap = 16384)
         frames: [Frame] = alloc_slice(Frame, 32)
 
-        # 3. Create frame context from window input
-        mx = win.mouse_x() as f32
-        my = win.mouse_y() as f32
-        m_down = win.is_mouse_down(mouse_left())
-        m_pressed = win.is_mouse_pressed(mouse_left())
-
-        mut ui = ui_create(quads, frames, mx, my, m_down, m_pressed)
+        # 3. Create UI context
+        mut ui = ui_create(quads, frames, mx, my, m_down, m_pressed, s_dy)
 
         # 4. Immediate Mode UI Declaration
-        with ui.panel().x(40.0).y(40.0).width(360.0).height(380.0):
-            # Counter Button
-            if ui.button("Click Me").width(140.0).height(36.0).clicked:
-                counter += 1
-
+        # Left Panel: Controls & Interactive Widgets
+        with ui.panel().width(350.0).height(530.0).x(30.0).y(30.0):
+            ui.label("NeoUI Controls")
             ui.gap(8.0)
 
+            # Counter Button
+            if ui.button("Click Me (+1)").width(150.0).height(34.0).clicked:
+                counter += 1
+                tracker.request_repaint()
+
+            ui.gap(6.0)
+
             # Reset Button
-            if ui.button("Reset Counter").width(140.0).height(36.0).clicked:
+            if ui.button("Reset Counter").width(150.0).height(34.0).clicked:
                 counter = 0
+                tracker.request_repaint()
 
-            ui.gap(12.0)
+            ui.gap(10.0)
 
-            # Nested Row with two compact actions
-            with ui.row().pad(4.0).gap(8.0):
+            # Row with compact action buttons
+            with ui.row().pad(2.0).gap(8.0):
                 if ui.button("+10").width(60.0).height(28.0).clicked:
                     counter += 10
+                    tracker.request_repaint()
                 if ui.button("-10").width(60.0).height(28.0).clicked:
                     counter -= 10
+                    tracker.request_repaint()
 
-            ui.gap(16.0)
+            ui.gap(14.0)
 
             # Interactive Slider
+            ui.label("Slider Adjustment:")
             slider_val = ui.slider(slider_val).width(280.0)
+
+            ui.gap(14.0)
+
+            # Interactive Checkbox with text label
+            is_dark = ui.checkbox("Dark Theme Mode", is_dark)
+
+            ui.gap(14.0)
+
+            # Alignment container demonstration
+            with ui.row().pad(4.0).gap(8.0).align(Align.Center):
+                ui.label("Aligned:")
+                ui.button("Center").width(80.0).height(26.0)
 
             ui.gap(16.0)
 
-            # Interactive Checkbox
-            is_dark = ui.checkbox("Toggle", is_dark)
+            # Feature checklist
+            ui.label("Feature Telemetry:")
+            ui.label("- Bitmap 8x8 ASCII Font")
+            ui.label("- SDF AA Rounded Corners")
+            ui.label("- Dirty Rect Repaint")
+            ui.label("- SIMD Vectorized Pass")
+            ui.label("- Flexbox & Scroll View")
 
-        # 5. Flat array render pass (software clipped)
-        render_frame(win, quads)
+        # Right Panel: Scroll Frame & Telemetry View
+        with ui.panel().width(360.0).height(530.0).x(410.0).y(30.0):
+            ui.label("Scrollable Content View")
+            ui.gap(8.0)
 
-        win.present()
+            with ui.scroll_frame(scroll_offset).width(330.0).height(220.0):
+                ui.label("--- Beginning of List ---")
+                ui.gap(4.0)
+                ui.button("Item 1 - Notifications").width(260.0).height(28.0)
+                ui.gap(4.0)
+                ui.button("Item 2 - Storage Engine").width(260.0).height(28.0)
+                ui.gap(4.0)
+                ui.button("Item 3 - SIMD Dispatcher").width(260.0).height(28.0)
+                ui.gap(4.0)
+                ui.button("Item 4 - Pipeline Cache").width(260.0).height(28.0)
+                ui.gap(4.0)
+                ui.button("Item 5 - JIT Codegen").width(260.0).height(28.0)
+                ui.gap(4.0)
+                ui.button("Item 6 - Memory Arena").width(260.0).height(28.0)
+                ui.gap(4.0)
+                ui.button("Item 7 - Virtual Window").width(260.0).height(28.0)
+                ui.gap(4.0)
+                ui.label("--- End of List ---")
+
+            ui.gap(16.0)
+
+            ui.label("Damage Repainting Status:")
+            if is_dirty:
+                ui.label("Damage: DIRTY (Repainted)")
+            else:
+                ui.label("Damage: CLEAN (0 unnecessary draws)")
+
+        # 5. SIMD System Pass: compute proximity to mouse cursor
+        sys_cursor_proximity(quads, mx, my)
+
+        # 6. Render pass: only when dirty!
+        if is_dirty:
+            mut bg_color = 0x11111B
+            if !is_dark:
+                bg_color = 0x303446
+            win.clear(bg_color)
+            render_frame(win, quads, bg_color)
+            win.present()
+
         win.wait_for_vsync()
 
-        # 6. Restore arena watermark: zero-cost frame cleanup
+        # 7. Restore arena watermark: zero-cost frame cleanup
         neolang_region_restore(mark)
 
     win.destroy()

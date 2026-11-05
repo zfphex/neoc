@@ -68,9 +68,45 @@ pub extern "C" fn neolang_print_str(ptr: *const u8, len: usize) {
         println!();
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let p = unsafe { if *ptr == b'"' { ptr.add(1) } else { ptr } };
+    let slice = unsafe { std::slice::from_raw_parts(p, len) };
     let s = String::from_utf8_lossy(slice);
     println!("{}", s);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_str_len(ptr: *const u8) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    unsafe {
+        // If string was passed as raw pointer pointing to '"...', skip leading quote
+        let p = if *ptr == b'"' { ptr.add(1) } else { ptr };
+        let mut len = 0usize;
+        while *p.add(len) != 0 && *p.add(len) != b'"' {
+            len += 1;
+        }
+        len as i64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_str_byte(ptr: *const u8, index: usize) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    unsafe {
+        let p = if *ptr == b'"' { ptr.add(1) } else { ptr };
+        let mut len = 0usize;
+        while *p.add(len) != 0 && *p.add(len) != b'"' {
+            len += 1;
+        }
+        if index < len {
+            *p.add(index) as i64
+        } else {
+            0
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -187,6 +223,8 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "print_f64" => Some(neolang_print_f64 as *const () as usize),
         "print_f32" => Some(neolang_print_f32 as *const () as usize),
         "print_str" => Some(neolang_print_str as *const () as usize),
+        "neolang_str_len" | "str_len" => Some(neolang_str_len as *const () as usize),
+        "neolang_str_byte" | "str_byte" => Some(neolang_str_byte as *const () as usize),
         "assert_eq" => Some(neolang_assert_eq_i64 as *const () as usize),
         "neolang_spawn_task" => Some(neolang_spawn_task as *const () as usize),
         "neolang_join_task" => Some(neolang_join_task as *const () as usize),
@@ -246,6 +284,10 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_window_mouse_x" => Some(crate::runtime_window::neolang_window_mouse_x as *const () as usize),
         #[cfg(feature = "window")]
         "neolang_window_mouse_y" => Some(crate::runtime_window::neolang_window_mouse_y as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_scroll_dx" => Some(crate::runtime_window::neolang_window_scroll_dx as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_scroll_dy" => Some(crate::runtime_window::neolang_window_scroll_dy as *const () as usize),
 
         _ => None,
     }
@@ -258,6 +300,10 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("print_f64".to_string(), neolang_print_f64 as *const () as usize);
     map.insert("print_f32".to_string(), neolang_print_f32 as *const () as usize);
     map.insert("print_str".to_string(), neolang_print_str as *const () as usize);
+    map.insert("neolang_str_len".to_string(), neolang_str_len as *const () as usize);
+    map.insert("str_len".to_string(), neolang_str_len as *const () as usize);
+    map.insert("neolang_str_byte".to_string(), neolang_str_byte as *const () as usize);
+    map.insert("str_byte".to_string(), neolang_str_byte as *const () as usize);
     map.insert("assert_eq".to_string(), neolang_assert_eq_i64 as *const () as usize);
     map.insert("neolang_spawn_task".to_string(), neolang_spawn_task as *const () as usize);
     map.insert("neolang_join_task".to_string(), neolang_join_task as *const () as usize);
@@ -299,6 +345,8 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
         map.insert("neolang_window_mouse_pressed".to_string(), crate::runtime_window::neolang_window_mouse_pressed as *const () as usize);
         map.insert("neolang_window_mouse_x".to_string(), crate::runtime_window::neolang_window_mouse_x as *const () as usize);
         map.insert("neolang_window_mouse_y".to_string(), crate::runtime_window::neolang_window_mouse_y as *const () as usize);
+        map.insert("neolang_window_scroll_dx".to_string(), crate::runtime_window::neolang_window_scroll_dx as *const () as usize);
+        map.insert("neolang_window_scroll_dy".to_string(), crate::runtime_window::neolang_window_scroll_dy as *const () as usize);
     }
 
     map

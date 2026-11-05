@@ -1,7 +1,7 @@
 //! Thin C-ABI bindings to `minwin` for Neolang.
 #![cfg(feature = "window")]
 
-use minwin::{create_window, Key, Mouse, PlatformWindow, Window, WindowStyle};
+use minwin::{Key, Mouse, PlatformWindow, Window, WindowStyle, create_window};
 use std::pin::Pin;
 
 #[inline(always)]
@@ -60,11 +60,14 @@ pub extern "C" fn neolang_window_create(title_ptr: *const u8, width: i32, height
                 ptr = ptr.add(1);
             }
             let mut len = 0;
-            while len < 256 && *ptr.add(len) != 0 && *ptr.add(len) != b'"' && *ptr.add(len) != b'\n' {
+            while len < 256 && *ptr.add(len) != 0 && *ptr.add(len) != b'"' && *ptr.add(len) != b'\n'
+            {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);
-            std::str::from_utf8(slice).unwrap_or("Neolang Window").to_string()
+            std::str::from_utf8(slice)
+                .unwrap_or("Neolang Window")
+                .to_string()
         }
     };
 
@@ -264,7 +267,11 @@ pub extern "C" fn neolang_window_mouse_down(handle: usize, button: usize) -> i64
         return 0;
     }
     let win = unsafe { get_win(handle) };
-    if win.mouse_down(index_to_mouse(button)) { 1 } else { 0 }
+    if win.mouse_down(index_to_mouse(button)) {
+        1
+    } else {
+        0
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -273,7 +280,11 @@ pub extern "C" fn neolang_window_mouse_pressed(handle: usize, button: usize) -> 
         return 0;
     }
     let win = unsafe { get_win(handle) };
-    if win.mouse_pressed(index_to_mouse(button)) { 1 } else { 0 }
+    if win.mouse_pressed(index_to_mouse(button)) {
+        1
+    } else {
+        0
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -292,4 +303,22 @@ pub extern "C" fn neolang_window_mouse_y(handle: usize) -> i64 {
     }
     let win = unsafe { get_win(handle) };
     win.mouse_pos().map(|(_, y)| y.round() as i64).unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_window_scroll_dx(handle: usize) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    let win = unsafe { get_win(handle) };
+    win.scroll_delta().0.round() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_window_scroll_dy(handle: usize) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    let win = unsafe { get_win(handle) };
+    win.scroll_delta().1.round() as i64
 }

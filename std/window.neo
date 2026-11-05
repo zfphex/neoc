@@ -62,6 +62,12 @@ fn mouse_x(win: Window) -> int:
 fn mouse_y(win: Window) -> int:
     return neolang_window_mouse_y(win.handle)
 
+fn scroll_dx(win: Window) -> int:
+    return neolang_window_scroll_dx(win.handle)
+
+fn scroll_dy(win: Window) -> int:
+    return neolang_window_scroll_dy(win.handle)
+
 fn close(win: Window):
     neolang_window_close(win.handle)
 

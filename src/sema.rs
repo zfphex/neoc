@@ -1514,6 +1514,10 @@ fn is_runtime_builtin(name: &str) -> bool {
                 | "print_f64"
                 | "print_f32"
                 | "print_str"
+                | "neolang_str_len"
+                | "str_len"
+                | "neolang_str_byte"
+                | "str_byte"
                 | "println"
                 | "assert_eq"
                 | "alloc_bytes"
@@ -1535,6 +1539,8 @@ fn runtime_builtin_return_type(name: &str) -> SemType {
             | "neolang_window_fill_rect" => SemType::Void,
             _ => SemType::I64,
         }
+    } else if name == "neolang_str_len" || name == "str_len" || name == "neolang_str_byte" || name == "str_byte" {
+        SemType::I64
     } else if name == "neolang_region_restore" || name == "neolang_table_free" {
         SemType::Void
     } else if name == "neolang_table_destroy" {
