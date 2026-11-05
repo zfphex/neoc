@@ -1,6 +1,7 @@
 # ==============================================================================
 # NeoUI: Immediate Mode UI Library for NeoLang
 # Single-pass, zero ID system, flat arena-allocated node table
+# System-driven layout & transform pipelines
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -26,6 +27,10 @@ table Node(cap = 16384):
     rect_h: f32 = 0.0
     color: u32 = 0
     corner_radius: f32 = 0.0
+
+    # SIMD/System pipeline output channels
+    alpha: f32 = 1.0        # Viewport culling visibility / opacity channel
+    hover_dist: f32 = 0.0   # Proximity field to pointer for dynamic effects
 
 # Flags
 flags NodeFlags: u16:
@@ -94,11 +99,10 @@ bind Ui as Scope:
     exit = pop
 
 # ------------------------------------------------------------------------------
-# 4. Immediate Mode Node Emission & Walk Layout
+# 4. Immediate Mode Node Emission
 # ------------------------------------------------------------------------------
 
 fn emit_node(mut ui: Ui, flags: int, w: f32, h: f32, pad: f32, gap: f32, color: int, corner_radius: f32) -> int:
-    # Single-pass placement based on container flow
     mut rx: f32 = ui.frame_cursor_x
     mut ry: f32 = ui.frame_cursor_y
 
@@ -111,7 +115,6 @@ fn emit_node(mut ui: Ui, flags: int, w: f32, h: f32, pad: f32, gap: f32, color: 
         ry = ui.frame_y + ui.frame_pad
         ui.frame_cursor_x += w + ui.frame_gap
 
-    # Push explicit Node.Row with explicit opt-in for remaining defaults
     return ui.nodes.push(Node.Row(
         parent: ui.active_container as u16,
         flags: flags as u16,
@@ -188,7 +191,7 @@ fn button(mut ui: Ui, label: str) -> State:
     pressed = hovered && ui.mouse_down
 
     if hovered:
-        tbl.color[idx] = hover_color
+        tbl.color[idx] = hover_color as u32
 
     return State(clicked: clicked, pressed: pressed, released: false, hovered: hovered, bounds: bounds)
 
@@ -215,7 +218,23 @@ fn slider(mut ui: Ui, value: f32) -> f32:
     return value
 
 # ------------------------------------------------------------------------------
-# 7. Verification / Test Harness
+# 7. Data-Oriented Systems (Vectorized Passes over Table Rows)
+# ------------------------------------------------------------------------------
+
+# System 1: Viewport Culling & Bounds Checking
+# Vectorized computation of node offset relative to screen boundaries
+sys sys_cull_viewport(mut nodes: Node, screen_w: f32, screen_h: f32):
+    loop i in nodes.rows:
+        nodes.alpha[i] = screen_w - nodes.rect_x[i]
+
+# System 2: Pointer Proximity Field
+# Computes pointer relative distance to all elements for interactive effects
+sys sys_pointer_field(mut nodes: Node, mouse_x: f32):
+    loop i in nodes.rows:
+        nodes.hover_dist[i] = mouse_x - nodes.rect_x[i]
+
+# ------------------------------------------------------------------------------
+# 8. Verification / Test Harness
 # ------------------------------------------------------------------------------
 
 fn build_ui(mut ui: Ui) -> int:
@@ -252,7 +271,11 @@ fn main() -> int:
     # 4. Execute UI declaration pass
     score = build_ui(ui)
 
-    # 5. Verify flat node table layout invariants
+    # 5. Run Data-Oriented Systems across all emitted nodes
+    sys_cull_viewport(nodes, 800.0, 600.0)
+    sys_pointer_field(nodes, ui.mouse_x)
+
+    # 6. Verify flat node table layout and system execution invariants
     tbl = ui.nodes
     mut verification: int = 0
 
@@ -274,7 +297,15 @@ fn main() -> int:
     if tbl.count == 4:
         verification += 16
 
-    # 6. Lexical arena restore: zero allocation cleanup
+    # Verify System 1 execution: screen_w (800) - rect_x (32) = 768.0
+    if tbl.alpha[1] == 768.0:
+        verification += 32
+
+    # Verify System 2 execution: mouse_x (40) - rect_x (32) = 8.0
+    if tbl.hover_dist[1] == 8.0:
+        verification += 64
+
+    # 7. Lexical arena restore: zero allocation cleanup
     neolang_region_restore(arena_mark)
 
     return verification

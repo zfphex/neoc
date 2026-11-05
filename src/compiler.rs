@@ -1461,7 +1461,7 @@ impl<'a> Compiler<'a> {
         for (i, p) in param_slice.iter().skip(1).enumerate() {
             let pname = self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
             let ymm_idx = (i + 1) as u8;
-            let stack_off = 16 + (i as i32) * 8;
+            let stack_off = 56 + 16 + (i as i32) * 8;
             if i < scalar_in_regs.len() {
                 self.asm.mov_mem_reg(Reg::Rbp, -stack_off, scalar_in_regs[i]);
                 self.asm.vbroadcastss_ymm_mem(ymm_idx, Reg::Rbp, -stack_off);
@@ -1470,7 +1470,7 @@ impl<'a> Compiler<'a> {
         }
 
         self.asm.mov_reg_mem32(Reg::Rax, Reg::Rcx, 0);
-        self.asm.mov_mem_reg(Reg::Rbp, -8, Reg::Rax);
+        self.asm.mov_mem_reg(Reg::Rbp, -56, Reg::Rax);
         self.asm.mov_reg_mem(Reg::Rdx, Reg::Rcx, 32);
 
         let mask_def = opt_mask.unwrap_or(sys_def.access_mask);
@@ -1495,7 +1495,7 @@ impl<'a> Compiler<'a> {
         self.asm.mov_reg_imm64(Reg::Rsi, 0);
 
         let loop_start = self.asm.code.len();
-        self.asm.mov_reg_mem(Reg::Rax, Reg::Rbp, -8);
+        self.asm.mov_reg_mem(Reg::Rax, Reg::Rbp, -56);
         self.asm.cmp_reg_reg(Reg::Rsi, Reg::Rax);
         let jge_offset = self.asm.code.len();
         self.asm.jcc_rel32(Cond::GtEq, 0);

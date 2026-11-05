@@ -3060,3 +3060,55 @@ fn main() -> int:
         }
     }
 }
+
+#[test]
+fn test_sys_invocation_preserves_caller_registers() {
+    let src = r#"
+table Node(cap = 16):
+    rect_x: f32
+    alpha: f32
+
+sys sys_cull(mut n: Node, limit: f32):
+    loop i in n.rows:
+        n.alpha[i] = 0.0
+
+fn main() -> int:
+    a = 10
+    b = 20
+    c = 30
+    d = 40
+    n = Node(cap = 16)
+    n.push(Node.Row(rect_x = 1000.0, alpha = 1.0))
+    sys_cull(n, 800.0)
+    return a + b + c + d + n.count
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM Module errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            assert_eq!(main_fn(), 10 + 20 + 30 + 40 + 1);
+        }
+    }
+}

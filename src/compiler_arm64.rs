@@ -1312,7 +1312,7 @@ impl<'a> Arm64Compiler<'a> {
 
         // Table row count from X0 (TableHeader.count at offset 0)
         self.asm.mov_reg_mem32(AReg::X10, AReg::X0, 0);
-        self.asm.mov_mem_reg(AReg::X29, -8, AReg::X10);
+        self.asm.mov_mem_reg(AReg::X29, -56, AReg::X10);
         // Table columns array pointer from X0 (TableHeader.columns at offset 32)
         self.asm.mov_reg_mem(AReg::X1, AReg::X0, 32);
 
@@ -1340,7 +1340,7 @@ impl<'a> Arm64Compiler<'a> {
         self.asm.mov_reg_imm64(AReg::X26, 0);
 
         let loop_start = self.asm.code.len();
-        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -8);
+        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -56);
         self.asm.cmp_reg_reg(AReg::X25, AReg::X10);
         let bge_offset = self.asm.code.len();
         self.asm.jcc_rel32(ArmCond::Ge, 0);
