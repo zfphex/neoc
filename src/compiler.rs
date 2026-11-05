@@ -1363,7 +1363,7 @@ impl<'a> Compiler<'a> {
         self.scope_cleanups.clear();
         self.scope_tasks.clear();
         self.reg_alloc.reset();
-        self.asm.prologue(4096);
+        self.asm.prologue(16384);
         self.asm.push_reg(Reg::Rbx);
         self.asm.push_reg(Reg::R12);
         self.asm.push_reg(Reg::R13);
@@ -1396,6 +1396,18 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_mem_reg(Reg::Rbp, -off, param_regs[i]);
                     }
                 }
+            } else {
+                // Stack parameter passed by caller at [RBP + 48 + (i - 4) * 8]
+                let caller_arg_off = 48 + ((i - param_regs.len()) as i32 * 8);
+                self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, caller_arg_off);
+                match loc {
+                    VarLoc::Register(r) => {
+                        self.asm.mov_reg_reg(r, Reg::R10);
+                    }
+                    VarLoc::Stack(off) => {
+                        self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R10);
+                    }
+                }
             }
         }
 
@@ -1404,6 +1416,8 @@ impl<'a> Compiler<'a> {
             let cfg_reg = if param_slice.len() < param_regs.len() {
                 param_regs[param_slice.len()]
             } else {
+                let caller_arg_off = 48 + ((param_slice.len() - param_regs.len()) as i32 * 8);
+                self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, caller_arg_off);
                 Reg::R10
             };
             for sp in set_params {
@@ -1429,6 +1443,15 @@ impl<'a> Compiler<'a> {
                 returned = true;
             }
             self.compile_stmt(s);
+        }
+
+        if self.reg_alloc.total_stack_bytes() > 16384 {
+            let fname = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.name.as_str()).unwrap_or("unknown");
+            self.errors.push(format!(
+                "Function '{}' stack frame exceeded 16KB limit (allocated {} bytes)",
+                fname,
+                self.reg_alloc.total_stack_bytes()
+            ));
         }
 
         if !returned {
@@ -2581,60 +2604,63 @@ impl<'a> Compiler<'a> {
 
         // 3. Evaluate positional arguments
         let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
-        let mut pos_count = 0;
+        let mut arg_slots: Vec<i32> = Vec::new();
 
         match root {
             SetCallRoot::Direct(args) => {
                 let actual_args = self.arena.expr_slice(args);
                 for &arg in actual_args {
                     let r = self.compile_expr(arg);
-                    self.asm.push_reg(r);
-                    pos_count += 1;
-                }
-                for i in (0..pos_count).rev() {
-                    if i < param_regs.len() {
-                        self.asm.pop_reg(param_regs[i]);
-                    } else {
-                        self.asm.pop_reg(Reg::R10);
-                    }
+                    let slot = self.reg_alloc.alloc_stack_bytes(8);
+                    self.asm.mov_mem_reg(Reg::Rbp, -slot, r);
+                    arg_slots.push(slot);
                 }
             }
             SetCallRoot::Method(base, args) => {
                 let b_reg = self.compile_expr(base);
-                self.asm.push_reg(b_reg);
-                pos_count += 1;
+                let slot0 = self.reg_alloc.alloc_stack_bytes(8);
+                self.asm.mov_mem_reg(Reg::Rbp, -slot0, b_reg);
+                arg_slots.push(slot0);
 
                 let actual_args = self.arena.expr_slice(args);
                 for &arg in actual_args {
                     let r = self.compile_expr(arg);
-                    self.asm.push_reg(r);
-                    pos_count += 1;
-                }
-                for i in (0..pos_count).rev() {
-                    if i < param_regs.len() {
-                        self.asm.pop_reg(param_regs[i]);
-                    } else {
-                        self.asm.pop_reg(Reg::R10);
-                    }
+                    let slot = self.reg_alloc.alloc_stack_bytes(8);
+                    self.asm.mov_mem_reg(Reg::Rbp, -slot, r);
+                    arg_slots.push(slot);
                 }
             }
         }
 
-        // 4. Pass config block pointer in param_regs[pos_count]
+        let pos_count = arg_slots.len();
+        let total_args = pos_count + 1; // Positional args + config descriptor pointer
+        let num_stack_args = total_args.saturating_sub(param_regs.len());
+        let stack_bytes = ((32 + num_stack_args * 8 + 15) & !15) as u32;
+
+        self.asm.sub_rsp_imm(stack_bytes);
+        for i in param_regs.len()..pos_count {
+            let arg_off = (32 + (i - param_regs.len()) * 8) as i32;
+            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -arg_slots[i]);
+            self.asm.mov_mem_reg(Reg::Rsp, arg_off, Reg::R10);
+        }
+        if pos_count >= param_regs.len() {
+            let desc_arg_off = (32 + (pos_count - param_regs.len()) * 8) as i32;
+            self.asm.lea_reg_mem(Reg::R10, Reg::Rbp, -desc_off);
+            self.asm.mov_mem_reg(Reg::Rsp, desc_arg_off, Reg::R10);
+        }
+
+        for i in 0..pos_count.min(param_regs.len()) {
+            self.asm.mov_reg_mem(param_regs[i], Reg::Rbp, -arg_slots[i]);
+        }
+
+        // 4. Pass config block pointer in register if pos_count < 4
         if pos_count < param_regs.len() {
             self.asm.lea_reg_mem(param_regs[pos_count], Reg::Rbp, -desc_off);
         }
 
-        // 5. Emit call with shadow space
-        self.asm.emit_u8(0x48);
-        self.asm.emit_u8(0x83);
-        self.asm.emit_u8(0xEC);
-        self.asm.emit_u8(0x20);
+        // 5. Emit call
         self.asm.call_rel32(fid);
-        self.asm.emit_u8(0x48);
-        self.asm.emit_u8(0x83);
-        self.asm.emit_u8(0xC4);
-        self.asm.emit_u8(0x20);
+        self.asm.add_rsp_imm(stack_bytes);
 
         Reg::Rax
     }
@@ -3647,32 +3673,6 @@ impl<'a> Compiler<'a> {
                     let arg_list = args;
                     let args = &arg_slice[arg_list.start as usize..arg_list.start as usize + arg_list.len as usize];
 
-                    let param_types: Vec<Option<SemType>> = if let Some(&fid) = self.sema.fn_map.get(fname) {
-                        self.sema.functions[fid as usize].params.iter().map(|p| Some(p.1)).collect()
-                    } else if fname == "print_f64" {
-                        vec![Some(SemType::F64)]
-                    } else if fname == "print_f32" {
-                        vec![Some(SemType::F32)]
-                    } else {
-                        Vec::new()
-                    };
-
-                    let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
-                    let mut arg_count = 0;
-                    for (i, &arg) in args.iter().enumerate() {
-                        let pty = param_types.get(i).copied().flatten();
-                        let r = self.compile_expr_with_type(arg, pty);
-                        self.asm.push_reg(r);
-                        arg_count += 1;
-                    }
-                    for i in (0..arg_count).rev() {
-                        if i < param_regs.len() {
-                            self.asm.pop_reg(param_regs[i]);
-                        } else {
-                            self.asm.pop_reg(Reg::R10);
-                        }
-                    }
-
                     if fname == "alloc_slice" || fname == "neolang_alloc_slice" {
                         let (elem_size, align) = if args.len() >= 2 {
                             let type_expr = args[0];
@@ -3714,6 +3714,40 @@ impl<'a> Compiler<'a> {
                         return Reg::Rax;
                     }
 
+                    let param_types: Vec<Option<SemType>> = if let Some(&fid) = self.sema.fn_map.get(fname) {
+                        self.sema.functions[fid as usize].params.iter().map(|p| Some(p.1)).collect()
+                    } else if fname == "print_f64" {
+                        vec![Some(SemType::F64)]
+                    } else if fname == "print_f32" {
+                        vec![Some(SemType::F32)]
+                    } else {
+                        Vec::new()
+                    };
+
+                    let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
+                    let total_args = args.len();
+                    let num_stack_args = total_args.saturating_sub(param_regs.len());
+                    let stack_bytes = ((32 + num_stack_args * 8 + 15) & !15) as u32;
+
+                    let mut arg_slots: Vec<i32> = Vec::with_capacity(total_args);
+                    for (i, &arg) in args.iter().enumerate() {
+                        let pty = param_types.get(i).copied().flatten();
+                        let r = self.compile_expr_with_type(arg, pty);
+                        let slot = self.reg_alloc.alloc_stack_bytes(8);
+                        self.asm.mov_mem_reg(Reg::Rbp, -slot, r);
+                        arg_slots.push(slot);
+                    }
+
+                    self.asm.sub_rsp_imm(stack_bytes);
+                    for i in param_regs.len()..total_args {
+                        let arg_off = (32 + (i - param_regs.len()) * 8) as i32;
+                        self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -arg_slots[i]);
+                        self.asm.mov_mem_reg(Reg::Rsp, arg_off, Reg::R10);
+                    }
+                    for i in 0..total_args.min(param_regs.len()) {
+                        self.asm.mov_reg_mem(param_regs[i], Reg::Rbp, -arg_slots[i]);
+                    }
+
                     if let Some(&fid) = self.sema.fn_map.get(fname) {
                         let fdef = &self.sema.functions[fid as usize];
                         for (i, &arg) in args.iter().enumerate() {
@@ -3734,15 +3768,8 @@ impl<'a> Compiler<'a> {
                                 }
                             }
                         }
-                        self.asm.emit_u8(0x48);
-                        self.asm.emit_u8(0x83);
-                        self.asm.emit_u8(0xEC);
-                        self.asm.emit_u8(0x20);
                         self.asm.call_rel32(fid);
-                        self.asm.emit_u8(0x48);
-                        self.asm.emit_u8(0x83);
-                        self.asm.emit_u8(0xC4);
-                        self.asm.emit_u8(0x20);
+                        self.asm.add_rsp_imm(stack_bytes);
                         let ret_ty = self.sema.functions[fid as usize].ret_type;
                         let (copy_size, is_composite) = match ret_ty {
                             SemType::Struct(sid) => {
@@ -3763,15 +3790,8 @@ impl<'a> Compiler<'a> {
                             self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
                         }
                     } else if let Some(&sys_id) = self.sema.sys_map.get(fname) {
-                        self.asm.emit_u8(0x48);
-                        self.asm.emit_u8(0x83);
-                        self.asm.emit_u8(0xEC);
-                        self.asm.emit_u8(0x20);
                         self.asm.call_rel32_sys(sys_id);
-                        self.asm.emit_u8(0x48);
-                        self.asm.emit_u8(0x83);
-                        self.asm.emit_u8(0xC4);
-                        self.asm.emit_u8(0x20);
+                        self.asm.add_rsp_imm(stack_bytes);
                     } else if let Some(host_addr) = self.get_host_symbol(fname) {
                         if fname == "print_f64" {
                             self.asm.movq_xmm_reg(0, Reg::Rcx);
@@ -3781,15 +3801,8 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_reg_reg(Reg::Rdi, Reg::Rcx);
                         }
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                        self.asm.emit_u8(0x48);
-                        self.asm.emit_u8(0x83);
-                        self.asm.emit_u8(0xEC);
-                        self.asm.emit_u8(0x20);
                         self.asm.call_reg(Reg::R11);
-                        self.asm.emit_u8(0x48);
-                        self.asm.emit_u8(0x83);
-                        self.asm.emit_u8(0xC4);
-                        self.asm.emit_u8(0x20);
+                        self.asm.add_rsp_imm(stack_bytes);
 
                         if fname == "alloc_bytes" || fname == "neolang_alloc_bytes" || fname == "neolang_alloc" {
                             let copy_size = 16u32;
@@ -3801,6 +3814,8 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
                             self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
                         }
+                    } else {
+                        self.asm.add_rsp_imm(stack_bytes);
                     }
                 } else if let ExprKind::GenericInst(inst_base, inst_types) = self.arena.exprs[callee.0 as usize] {
                     if let ExprKind::Ident(s, l) = self.arena.exprs[inst_base.0 as usize] {
@@ -4443,30 +4458,50 @@ impl<'a> Compiler<'a> {
                     }
                 }
 
-                let b_reg = self.compile_expr(base);
-                self.asm.mov_reg_reg(Reg::Rcx, b_reg);
-
                 let arg_slice = self.arena.expr_list.as_slice();
                 let actual_args = &arg_slice[args.start as usize..args.start as usize + args.len as usize];
-                let param_regs = [Reg::Rdx, Reg::R8, Reg::R9];
+
+                let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
+                let total_args = 1 + actual_args.len();
+                let num_stack_args = total_args.saturating_sub(param_regs.len());
+                let stack_bytes = ((32 + num_stack_args * 8 + 15) & !15) as u32;
+
+                let mut arg_slots: Vec<i32> = Vec::with_capacity(total_args);
+
+                // Arg 0: receiver (base)
+                let b_reg = self.compile_expr(base);
+                let slot0 = self.reg_alloc.alloc_stack_bytes(8);
+                self.asm.mov_mem_reg(Reg::Rbp, -slot0, b_reg);
+                arg_slots.push(slot0);
+
+                // Args 1..N: actual_args
+                let param_types: Vec<Option<SemType>> = if let Some(&fid) = self.sema.fn_map.get(mname) {
+                    self.sema.functions[fid as usize].params.iter().skip(1).map(|p| Some(p.1)).collect()
+                } else {
+                    Vec::new()
+                };
 
                 for (i, &arg) in actual_args.iter().enumerate() {
-                    let r = self.compile_expr(arg);
-                    if i < param_regs.len() && r != param_regs[i] {
-                        self.asm.mov_reg_reg(param_regs[i], r);
-                    }
+                    let pty = param_types.get(i).copied().flatten();
+                    let r = self.compile_expr_with_type(arg, pty);
+                    let slot = self.reg_alloc.alloc_stack_bytes(8);
+                    self.asm.mov_mem_reg(Reg::Rbp, -slot, r);
+                    arg_slots.push(slot);
+                }
+
+                self.asm.sub_rsp_imm(stack_bytes);
+                for i in param_regs.len()..total_args {
+                    let arg_off = (32 + (i - param_regs.len()) * 8) as i32;
+                    self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -arg_slots[i]);
+                    self.asm.mov_mem_reg(Reg::Rsp, arg_off, Reg::R10);
+                }
+                for i in 0..total_args.min(param_regs.len()) {
+                    self.asm.mov_reg_mem(param_regs[i], Reg::Rbp, -arg_slots[i]);
                 }
 
                 if let Some(&fid) = self.sema.fn_map.get(mname) {
-                    self.asm.emit_u8(0x48);
-                    self.asm.emit_u8(0x83);
-                    self.asm.emit_u8(0xEC);
-                    self.asm.emit_u8(0x20);
                     self.asm.call_rel32(fid);
-                    self.asm.emit_u8(0x48);
-                    self.asm.emit_u8(0x83);
-                    self.asm.emit_u8(0xC4);
-                    self.asm.emit_u8(0x20);
+                    self.asm.add_rsp_imm(stack_bytes);
                     let ret_ty = self.sema.functions[fid as usize].ret_type;
                     let (copy_size, is_composite) = match ret_ty {
                         SemType::Struct(sid) => {
@@ -4488,15 +4523,8 @@ impl<'a> Compiler<'a> {
                     }
                 } else if let Some(host_addr) = self.get_host_symbol(mname) {
                     self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                    self.asm.emit_u8(0x48);
-                    self.asm.emit_u8(0x83);
-                    self.asm.emit_u8(0xEC);
-                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48);
-                    self.asm.emit_u8(0x83);
-                    self.asm.emit_u8(0xC4);
-                    self.asm.emit_u8(0x20);
+                    self.asm.add_rsp_imm(stack_bytes);
 
                     if mname == "alloc_bytes" || mname == "neolang_alloc_bytes" || mname == "neolang_alloc" {
                         let copy_size = 16u32;
@@ -4508,6 +4536,8 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
                         self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
                     }
+                } else {
+                    self.asm.add_rsp_imm(stack_bytes);
                 }
                 Reg::Rax
             }

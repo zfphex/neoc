@@ -1211,7 +1211,7 @@ impl<'a> Arm64Compiler<'a> {
         self.scope_cleanups.clear();
         self.scope_tasks.clear();
         self.reg_alloc.reset();
-        self.asm.prologue(4096);
+        self.asm.prologue(16384);
 
         let param_slice = self.arena.param_slice(params);
         let param_regs = [
@@ -1241,6 +1241,18 @@ impl<'a> Arm64Compiler<'a> {
                         self.asm.mov_mem_reg(AReg::X29, -off, param_regs[i]);
                     }
                 }
+            } else {
+                // Stack parameter passed by caller at [X29 + 16 + (i - 8) * 8]
+                let caller_arg_off = 16 + ((i - param_regs.len()) as i32 * 8);
+                self.asm.mov_reg_mem(AReg::X10, AReg::X29, caller_arg_off);
+                match loc {
+                    ArmVarLoc::Register(r) => {
+                        self.asm.mov_reg_reg(r, AReg::X10);
+                    }
+                    ArmVarLoc::Stack(off) => {
+                        self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
+                    }
+                }
             }
         }
 
@@ -1249,6 +1261,8 @@ impl<'a> Arm64Compiler<'a> {
             let cfg_reg = if param_slice.len() < param_regs.len() {
                 param_regs[param_slice.len()]
             } else {
+                let caller_arg_off = 16 + ((param_slice.len() - param_regs.len()) as i32 * 8);
+                self.asm.mov_reg_mem(AReg::X10, AReg::X29, caller_arg_off);
                 AReg::X10
             };
             for sp in set_params {
@@ -1276,13 +1290,22 @@ impl<'a> Arm64Compiler<'a> {
             self.compile_stmt(s);
         }
 
+        if self.reg_alloc.total_stack_bytes() > 16384 {
+            let fname = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.name.as_str()).unwrap_or("unknown");
+            self.errors.push(format!(
+                "Function '{}' stack frame exceeded 16KB limit (allocated {} bytes)",
+                fname,
+                self.reg_alloc.total_stack_bytes()
+            ));
+        }
+
         if !returned {
             self.emit_epilogue();
         }
     }
 
     fn emit_epilogue(&mut self) {
-        self.asm.epilogue(4096);
+        self.asm.epilogue(16384);
     }
 
     fn compile_sys(&mut self, sys_id: u32, params: List<Param>, body: List<StmtId>, opt_mask: Option<TableAccessMask>) {
@@ -2411,52 +2434,68 @@ impl<'a> Arm64Compiler<'a> {
             AReg::X0, AReg::X1, AReg::X2, AReg::X3,
             AReg::X4, AReg::X5, AReg::X6, AReg::X7,
         ];
-        let mut pos_count = 0;
+        let mut arg_slots: Vec<i32> = Vec::new();
 
         match root {
             ArmSetCallRoot::Direct(args) => {
                 let actual_args = self.arena.expr_slice(args);
                 for &arg in actual_args {
                     let r = self.compile_expr(arg);
-                    self.asm.push_reg(r);
-                    pos_count += 1;
-                }
-                for i in (0..pos_count).rev() {
-                    if i < param_regs.len() {
-                        self.asm.pop_reg(param_regs[i]);
-                    } else {
-                        self.asm.pop_reg(AReg::X10);
-                    }
+                    let slot = self.reg_alloc.alloc_stack_bytes(8);
+                    self.asm.mov_mem_reg(AReg::X29, -slot, r);
+                    arg_slots.push(slot);
                 }
             }
             ArmSetCallRoot::Method(base, args) => {
                 let b_reg = self.compile_expr(base);
-                self.asm.push_reg(b_reg);
-                pos_count += 1;
+                let slot0 = self.reg_alloc.alloc_stack_bytes(8);
+                self.asm.mov_mem_reg(AReg::X29, -slot0, b_reg);
+                arg_slots.push(slot0);
 
                 let actual_args = self.arena.expr_slice(args);
                 for &arg in actual_args {
                     let r = self.compile_expr(arg);
-                    self.asm.push_reg(r);
-                    pos_count += 1;
-                }
-                for i in (0..pos_count).rev() {
-                    if i < param_regs.len() {
-                        self.asm.pop_reg(param_regs[i]);
-                    } else {
-                        self.asm.pop_reg(AReg::X10);
-                    }
+                    let slot = self.reg_alloc.alloc_stack_bytes(8);
+                    self.asm.mov_mem_reg(AReg::X29, -slot, r);
+                    arg_slots.push(slot);
                 }
             }
         }
 
-        // 4. Pass the config descriptor pointer in param_regs[pos_count]
+        let pos_count = arg_slots.len();
+        let total_args = pos_count + 1; // Positional args + config descriptor pointer
+        let num_stack_args = total_args.saturating_sub(param_regs.len());
+        let stack_bytes = ((num_stack_args * 8 + 15) & !15) as u32;
+
+        if stack_bytes > 0 {
+            self.asm.sub_sp_imm(stack_bytes);
+            for i in param_regs.len()..pos_count {
+                let arg_off = ((i - param_regs.len()) * 8) as i32;
+                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -arg_slots[i]);
+                self.asm.mov_mem_reg(AReg::Sp, arg_off, AReg::X10);
+            }
+            if pos_count >= param_regs.len() {
+                let desc_arg_off = ((pos_count - param_regs.len()) * 8) as i32;
+                self.asm.lea_reg_mem(AReg::X10, AReg::X29, -desc_off);
+                self.asm.mov_mem_reg(AReg::Sp, desc_arg_off, AReg::X10);
+            }
+        }
+
+        for i in 0..pos_count.min(param_regs.len()) {
+            self.asm.mov_reg_mem(param_regs[i], AReg::X29, -arg_slots[i]);
+        }
+
+        // 4. Pass the config descriptor pointer in register if pos_count < 8
         if pos_count < param_regs.len() {
             self.asm.lea_reg_mem(param_regs[pos_count], AReg::X29, -desc_off);
         }
 
         // 5. Emit call
         self.asm.call_rel32(fid);
+
+        if stack_bytes > 0 {
+            self.asm.add_sp_imm(stack_bytes);
+        }
 
         AReg::X0
     }
@@ -3894,31 +3933,56 @@ impl<'a> Arm64Compiler<'a> {
                     }
                 }
 
-                let b_reg = self.compile_expr(base);
-                self.asm.push_reg(b_reg);
-
                 let actual_args = self.arena.expr_slice(args);
-                for &arg in actual_args {
-                    let r = self.compile_expr(arg);
-                    self.asm.push_reg(r);
-                }
-
-                let arg_count = actual_args.len() + 1;
+                let total_args = 1 + actual_args.len();
                 let param_regs = [
                     AReg::X0, AReg::X1, AReg::X2, AReg::X3,
                     AReg::X4, AReg::X5, AReg::X6, AReg::X7,
                 ];
+                let num_stack_args = total_args.saturating_sub(param_regs.len());
+                let stack_bytes = ((num_stack_args * 8 + 15) & !15) as u32;
 
-                for i in (0..arg_count).rev() {
-                    if i < param_regs.len() {
-                        self.asm.pop_reg(param_regs[i]);
-                    } else {
-                        self.asm.pop_reg(AReg::X10);
+                let mut arg_slots: Vec<i32> = Vec::with_capacity(total_args);
+
+                // Arg 0: receiver (base)
+                let b_reg = self.compile_expr(base);
+                let slot0 = self.reg_alloc.alloc_stack_bytes(8);
+                self.asm.mov_mem_reg(AReg::X29, -slot0, b_reg);
+                arg_slots.push(slot0);
+
+                // Args 1..N: actual_args
+                let param_types: Vec<Option<SemType>> = if let Some(&fid) = self.sema.fn_map.get(mname) {
+                    self.sema.functions[fid as usize].params.iter().skip(1).map(|p| Some(p.1)).collect()
+                } else {
+                    Vec::new()
+                };
+
+                for (i, &arg) in actual_args.iter().enumerate() {
+                    let pty = param_types.get(i).copied().flatten();
+                    let r = self.compile_expr_with_type(arg, pty);
+                    let slot = self.reg_alloc.alloc_stack_bytes(8);
+                    self.asm.mov_mem_reg(AReg::X29, -slot, r);
+                    arg_slots.push(slot);
+                }
+
+                if stack_bytes > 0 {
+                    self.asm.sub_sp_imm(stack_bytes);
+                    for i in param_regs.len()..total_args {
+                        let arg_off = ((i - param_regs.len()) * 8) as i32;
+                        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -arg_slots[i]);
+                        self.asm.mov_mem_reg(AReg::Sp, arg_off, AReg::X10);
                     }
+                }
+
+                for i in 0..total_args.min(param_regs.len()) {
+                    self.asm.mov_reg_mem(param_regs[i], AReg::X29, -arg_slots[i]);
                 }
 
                 if let Some(&fid) = self.sema.fn_map.get(mname) {
                     self.asm.call_rel32(fid);
+                    if stack_bytes > 0 {
+                        self.asm.add_sp_imm(stack_bytes);
+                    }
                     let ret_ty = self.sema.functions[fid as usize].ret_type;
                     let (copy_size, is_composite) = match ret_ty {
                         SemType::Struct(sid) => {
@@ -3941,6 +4005,9 @@ impl<'a> Arm64Compiler<'a> {
                 } else if let Some(host_addr) = self.get_host_symbol(mname) {
                     self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
                     self.asm.call_reg(AReg::X11);
+                    if stack_bytes > 0 {
+                        self.asm.add_sp_imm(stack_bytes);
+                    }
 
                     if mname == "alloc_bytes" || mname == "neolang_alloc_bytes" || mname == "neolang_alloc" {
                         let copy_size = 16u32;
@@ -4033,19 +4100,29 @@ impl<'a> Arm64Compiler<'a> {
                         AReg::X0, AReg::X1, AReg::X2, AReg::X3,
                         AReg::X4, AReg::X5, AReg::X6, AReg::X7,
                     ];
-                    let mut arg_count = 0;
+                    let total_args = actual_args.len();
+                    let num_stack_args = total_args.saturating_sub(param_regs.len());
+                    let stack_bytes = ((num_stack_args * 8 + 15) & !15) as u32;
+
+                    let mut arg_slots: Vec<i32> = Vec::with_capacity(total_args);
                     for (i, &arg) in actual_args.iter().enumerate() {
                         let pty = param_types.get(i).copied().flatten();
                         let r = self.compile_expr_with_type(arg, pty);
-                        self.asm.push_reg(r);
-                        arg_count += 1;
+                        let slot = self.reg_alloc.alloc_stack_bytes(8);
+                        self.asm.mov_mem_reg(AReg::X29, -slot, r);
+                        arg_slots.push(slot);
                     }
-                    for i in (0..arg_count).rev() {
-                        if i < param_regs.len() {
-                            self.asm.pop_reg(param_regs[i]);
-                        } else {
-                            self.asm.pop_reg(AReg::X10);
+
+                    if stack_bytes > 0 {
+                        self.asm.sub_sp_imm(stack_bytes);
+                        for i in param_regs.len()..total_args {
+                            let arg_off = ((i - param_regs.len()) * 8) as i32;
+                            self.asm.mov_reg_mem(AReg::X10, AReg::X29, -arg_slots[i]);
+                            self.asm.mov_mem_reg(AReg::Sp, arg_off, AReg::X10);
                         }
+                    }
+                    for i in 0..total_args.min(param_regs.len()) {
+                        self.asm.mov_reg_mem(param_regs[i], AReg::X29, -arg_slots[i]);
                     }
 
                     if fname == "alloc_slice" || fname == "neolang_alloc_slice" {
@@ -4108,6 +4185,9 @@ impl<'a> Arm64Compiler<'a> {
                             }
                         }
                         self.asm.call_rel32(fid);
+                        if stack_bytes > 0 {
+                            self.asm.add_sp_imm(stack_bytes);
+                        }
                         let ret_ty = self.sema.functions[fid as usize].ret_type;
                         let (copy_size, is_composite) = match ret_ty {
                             SemType::Struct(sid) => {
@@ -4129,6 +4209,9 @@ impl<'a> Arm64Compiler<'a> {
                         }
                     } else if let Some(&sys_id) = self.sema.sys_map.get(fname) {
                         self.asm.call_rel32_sys(sys_id);
+                        if stack_bytes > 0 {
+                            self.asm.add_sp_imm(stack_bytes);
+                        }
                         return AReg::X0;
                     } else if let Some(host_addr) = self.get_host_symbol(fname) {
                         if fname == "print_f64" {
@@ -4138,6 +4221,9 @@ impl<'a> Arm64Compiler<'a> {
                         }
                         self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
                         self.asm.call_reg(AReg::X11);
+                        if stack_bytes > 0 {
+                            self.asm.add_sp_imm(stack_bytes);
+                        }
 
                         if fname == "alloc_bytes" || fname == "neolang_alloc_bytes" || fname == "neolang_alloc" {
                             let copy_size = 16u32;

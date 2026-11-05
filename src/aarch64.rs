@@ -392,11 +392,12 @@ impl Arm64Assembler {
             let abs_off = (-offset) as u32;
             self.emit_u32(0xD1000000 | (abs_off << 10) | (rn << 5) | rd);
         } else {
-            self.mov_reg_imm64(AReg::X9, offset.unsigned_abs() as u64);
+            let scratch = if base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            self.mov_reg_imm64(scratch, offset.unsigned_abs() as u64);
             if offset >= 0 {
-                self.add_reg_reg_3(dst, base, AReg::X9);
+                self.add_reg_reg_3(dst, base, scratch);
             } else {
-                self.sub_reg_reg_3(dst, base, AReg::X9);
+                self.sub_reg_reg_3(dst, base, scratch);
             }
         }
     }
@@ -413,8 +414,10 @@ impl Arm64Assembler {
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0xF8400000 | (simm << 12) | (rn << 5) | rt);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0xF9400000 | (9 << 5) | rt);
+            let scratch = if dst == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0xF9400000 | (s_num << 5) | rt);
         }
     }
 
@@ -430,8 +433,10 @@ impl Arm64Assembler {
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0xB8400000 | (simm << 12) | (rn << 5) | rt);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0xB9400000 | (9 << 5) | rt);
+            let scratch = if dst == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0xB9400000 | (s_num << 5) | rt);
         }
     }
 
@@ -447,8 +452,10 @@ impl Arm64Assembler {
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0x78400000 | (simm << 12) | (rn << 5) | rt);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0x79400000 | (9 << 5) | rt);
+            let scratch = if dst == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0x79400000 | (s_num << 5) | rt);
         }
     }
 
@@ -463,8 +470,10 @@ impl Arm64Assembler {
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0x38400000 | (simm << 12) | (rn << 5) | rt);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0x39400000 | (9 << 5) | rt);
+            let scratch = if dst == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0x39400000 | (s_num << 5) | rt);
         }
     }
 
@@ -480,8 +489,10 @@ impl Arm64Assembler {
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0xF8000000 | (simm << 12) | (rn << 5) | rt);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0xF9000000 | (9 << 5) | rt);
+            let scratch = if src == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0xF9000000 | (s_num << 5) | rt);
         }
     }
 
@@ -497,8 +508,10 @@ impl Arm64Assembler {
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0xB8000000 | (simm << 12) | (rn << 5) | rt);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0xB9000000 | (9 << 5) | rt);
+            let scratch = if src == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0xB9000000 | (s_num << 5) | rt);
         }
     }
 
@@ -514,8 +527,10 @@ impl Arm64Assembler {
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0x78000000 | (simm << 12) | (rn << 5) | rt);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0x79000000 | (9 << 5) | rt);
+            let scratch = if src == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0x79000000 | (s_num << 5) | rt);
         }
     }
 
@@ -530,8 +545,10 @@ impl Arm64Assembler {
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0x38000000 | (simm << 12) | (rn << 5) | rt);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0x39000000 | (9 << 5) | rt);
+            let scratch = if src == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0x39000000 | (s_num << 5) | rt);
         }
     }
 
@@ -992,8 +1009,10 @@ impl Arm64Assembler {
             let pimm = (offset / 16) as u32;
             self.emit_u32(0x3DC00000 | (pimm << 10) | (rn << 5) | vd);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0x3DC00000 | (9 << 5) | vd);
+            let scratch = if base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0x3DC00000 | (s_num << 5) | vd);
         }
     }
 
@@ -1005,8 +1024,10 @@ impl Arm64Assembler {
             let pimm = (offset / 16) as u32;
             self.emit_u32(0x3D800000 | (pimm << 10) | (rn << 5) | vd);
         } else {
-            self.lea_reg_mem(AReg::X9, base, offset);
-            self.emit_u32(0x3D800000 | (9 << 5) | vd);
+            let scratch = if base == AReg::X9 { AReg::X10 } else { AReg::X9 };
+            let s_num = Self::reg_num(scratch);
+            self.lea_reg_mem(scratch, base, offset);
+            self.emit_u32(0x3D800000 | (s_num << 5) | vd);
         }
     }
 

@@ -120,6 +120,26 @@ impl Assembler {
         }
     }
 
+    pub fn sub_rsp_imm(&mut self, imm: u32) {
+        if imm > 0 {
+            let aligned = (imm + 15) & !15;
+            self.emit_u8(0x48);
+            self.emit_u8(0x81);
+            self.emit_u8(0xEC);
+            self.emit_u32(aligned);
+        }
+    }
+
+    pub fn add_rsp_imm(&mut self, imm: u32) {
+        if imm > 0 {
+            let aligned = (imm + 15) & !15;
+            self.emit_u8(0x48);
+            self.emit_u8(0x81);
+            self.emit_u8(0xC4);
+            self.emit_u32(aligned);
+        }
+    }
+
     pub fn epilogue(&mut self) {
         self.emit_u8(0xC9);
         self.emit_u8(0xC3);

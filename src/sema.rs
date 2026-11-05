@@ -1006,6 +1006,16 @@ impl Sema {
                                     let total_set_size = ((set_offset + 15) & !15) as u32;
                                     let set_block_size = total_set_size.max(16);
 
+                                    if fparams.len() > 64 {
+                                        let diag = crate::diagnostic::Diagnostic::error(
+                                            format!("Function '{}' has {} parameters (maximum supported is 64). Group parameters into a struct or table.", fname, fparams.len()),
+                                            name,
+                                        );
+                                        let default_sm = crate::token::SourceMap::new();
+                                        let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
+                                        local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
+                                    }
+
                                     local_funcs.push((idx, FnDef {
                                         name: fname,
                                         name_span: name,
@@ -1107,6 +1117,18 @@ impl Sema {
                     }
                     let total_set_size = ((set_offset + 15) & !15) as u32;
                     let set_block_size = total_set_size.max(16);
+
+                    if fparams.len() > 64 {
+                        self.push_error_at(
+                            src,
+                            name,
+                            format!(
+                                "Function '{}' has {} parameters (maximum supported is 64). Group parameters into a struct or table.",
+                                fname,
+                                fparams.len()
+                            ),
+                        );
+                    }
 
                     let fid = self.functions.len() as u32;
                     self.functions.push(FnDef {
