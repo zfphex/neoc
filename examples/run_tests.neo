@@ -85,6 +85,40 @@ fn main() -> int:
     if tbl3.rect_y[2] != -20.0:
         return 16
 
-    msg = "ALL 5 GOAL DELIVERABLES VERIFIED HEADLESSLY!"
+    # 6. Pipeline Hazard Auto-Batching Execution
+    tbl.hover_dist[0] = 9999.0
+    prepare_ui_frame(tbl, 10.0, 20.0, 0.016, 500.0)
+    if tbl.hover_dist[0] > 1.0:
+        return 17
+    if tbl.alpha[0] < 0.0:
+        return 181
+    if tbl.alpha[0] == 0.0:
+        return 182
+
+    # 7. Bulk Table Splice (append_all) & Subtree Decomposition
+    quads_master = Quad(cap = 512)
+    quads_side = Quad(cap = 128)
+    frames_side: [Frame] = alloc_slice(Frame, 8)
+    mut ui_side = ui_create(quads_side, frames_side, 0.0, 0.0, false, false, 0)
+    with ui_side.panel().width(100.0).height(200.0):
+        ui_side.button("SideBtn1")
+        ui_side.button("SideBtn2")
+
+    quads_main = Quad(cap = 128)
+    frames_main: [Frame] = alloc_slice(Frame, 8)
+    mut ui_main = ui_create(quads_main, frames_main, 0.0, 0.0, false, false, 0)
+    with ui_main.panel().width(300.0).height(200.0):
+        ui_main.button("MainBtn1")
+
+    # Bulk splice into master table
+    quads_master.append_all(quads_side)
+    quads_master.append_all(quads_main)
+    if quads_master.count != 5:
+        return 19
+
+    # 8. Tile / Scanline-Parallel Rasterization Headless Execution
+    render_frame_parallel(Window(handle: 0), quads_master, 0, 32)
+
+    msg = "ALL GOAL DELIVERABLES & PARALLEL EXTENSIONS VERIFIED!"
     print_str(msg, str_len(msg))
     return 0

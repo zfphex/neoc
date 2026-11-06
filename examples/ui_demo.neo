@@ -134,6 +134,24 @@ fn run_headless_tests() -> bool:
     if tbl3.rect_y[2] != -20.0:
         return false
 
+    # --------------------------------------------------------------------------
+    # Deliverable 6: Pipeline Hazard Auto-Batching & Bulk Table Splices
+    # --------------------------------------------------------------------------
+    prepare_ui_frame(tbl, 10.0, 20.0, 0.016, 500.0)
+    if tbl.hover_dist[0] > 1.0:
+        return false
+
+    quads_master = Quad(cap = 512)
+    quads_sub = Quad(cap = 128)
+    frames_sub: [Frame] = alloc_slice(Frame, 8)
+    mut ui_sub = ui_create(quads_sub, frames_sub, 0.0, 0.0, false, false, 0)
+    with ui_sub.panel().width(100.0).height(100.0):
+        ui_sub.button("SubBtn")
+
+    quads_master.append_all(quads_sub)
+    if quads_master.count != 2:
+        return false
+
     return true
 
 # ------------------------------------------------------------------------------
@@ -141,7 +159,7 @@ fn run_headless_tests() -> bool:
 # ------------------------------------------------------------------------------
 
 fn main() -> int:
-    # 1. Run headless validation of all 5 deliverables
+    # 1. Run headless validation of all deliverables
     if !run_headless_tests():
         err_msg = "NeoUI verification FAILED!"
         print_str(err_msg, str_len(err_msg))
@@ -183,117 +201,124 @@ fn main() -> int:
         # 1. Lexical arena checkpoint
         mark = neolang_region_checkpoint()
 
-        # 2. Pre-allocate table and layout stack in frame arena
+        # 2. Master Table and Branch Sub-tables
         quads = Quad(cap = 16384)
-        frames: [Frame] = alloc_slice(Frame, 32)
 
-        # 3. Create UI context
-        mut ui = ui_create(quads, frames, mx, my, m_down, m_pressed, s_dy)
+        # Branch 1: Controls Panel (Thread-local sub-table)
+        quads_left = Quad(cap = 4096)
+        frames_left: [Frame] = alloc_slice(Frame, 16)
+        mut ui_left = ui_create(quads_left, frames_left, mx, my, m_down, m_pressed, s_dy)
 
-        # 4. Immediate Mode UI Declaration
-        # Left Panel: Controls & Interactive Widgets
-        with ui.panel().width(350.0).height(530.0).x(30.0).y(30.0):
-            ui.label("NeoUI Controls")
-            ui.gap(8.0)
+        with ui_left.panel().width(350.0).height(530.0).x(30.0).y(30.0):
+            ui_left.label("NeoUI Controls (Branch 1)")
+            ui_left.gap(8.0)
 
             # Counter Button
-            if ui.button("Click Me (+1)").width(150.0).height(34.0).clicked:
+            if ui_left.button("Click Me (+1)").width(150.0).height(34.0).clicked:
                 counter += 1
                 tracker.request_repaint()
 
-            ui.gap(6.0)
+            ui_left.gap(6.0)
 
             # Reset Button
-            if ui.button("Reset Counter").width(150.0).height(34.0).clicked:
+            if ui_left.button("Reset Counter").width(150.0).height(34.0).clicked:
                 counter = 0
                 tracker.request_repaint()
 
-            ui.gap(10.0)
+            ui_left.gap(10.0)
 
             # Row with compact action buttons
-            with ui.row().pad(2.0).gap(8.0):
-                if ui.button("+10").width(60.0).height(28.0).clicked:
+            with ui_left.row().pad(2.0).gap(8.0):
+                if ui_left.button("+10").width(60.0).height(28.0).clicked:
                     counter += 10
                     tracker.request_repaint()
-                if ui.button("-10").width(60.0).height(28.0).clicked:
+                if ui_left.button("-10").width(60.0).height(28.0).clicked:
                     counter -= 10
                     tracker.request_repaint()
 
-            ui.gap(14.0)
+            ui_left.gap(14.0)
 
             # Interactive Slider
-            ui.label("Slider Adjustment:")
-            slider_val = ui.slider(slider_val).width(280.0)
+            ui_left.label("Slider Adjustment:")
+            slider_val = ui_left.slider(slider_val).width(280.0)
 
-            ui.gap(14.0)
+            ui_left.gap(14.0)
 
             # Interactive Checkbox with text label
-            is_dark = ui.checkbox("Dark Theme Mode", is_dark)
+            is_dark = ui_left.checkbox("Dark Theme Mode", is_dark)
 
-            ui.gap(14.0)
+            ui_left.gap(14.0)
 
             # Alignment container demonstration
-            with ui.row().pad(4.0).gap(8.0).align(Align.Center):
-                ui.label("Aligned:")
-                ui.button("Center").width(80.0).height(26.0)
+            with ui_left.row().pad(4.0).gap(8.0).align(Align.Center):
+                ui_left.label("Aligned:")
+                ui_left.button("Center").width(80.0).height(26.0)
 
-            ui.gap(16.0)
+            ui_left.gap(16.0)
 
             # Feature checklist
-            ui.label("Feature Telemetry:")
-            ui.label("- Bitmap 8x8 ASCII Font")
-            ui.label("- SDF AA Rounded Corners")
-            ui.label("- Dirty Rect Repaint")
-            ui.label("- SIMD Vectorized Pass")
-            ui.label("- Flexbox & Scroll View")
+            ui_left.label("Parallel Architecture:")
+            ui_left.label("- Pure Single-Pass (0 IDs)")
+            ui_left.label("- Subtree append_all Splicing")
+            ui_left.label("- Hazard-Free Pipeline SIMD")
+            ui_left.label("- Scanline par for Rasterizer")
+            ui_left.label("- Zero Retained State")
 
-        # Right Panel: Scroll Frame & Telemetry View
-        with ui.panel().width(360.0).height(530.0).x(410.0).y(30.0):
-            ui.label("Scrollable Content View")
-            ui.gap(8.0)
+        # Branch 2: Content & Telemetry Panel (Thread-local sub-table)
+        quads_right = Quad(cap = 4096)
+        frames_right: [Frame] = alloc_slice(Frame, 16)
+        mut ui_right = ui_create(quads_right, frames_right, mx, my, m_down, m_pressed, s_dy)
 
-            with ui.scroll_frame(scroll_offset).width(330.0).height(220.0):
-                ui.label("--- Beginning of List ---")
-                ui.gap(4.0)
-                ui.button("Item 1 - Notifications").width(260.0).height(28.0)
-                ui.gap(4.0)
-                ui.button("Item 2 - Storage Engine").width(260.0).height(28.0)
-                ui.gap(4.0)
-                ui.button("Item 3 - SIMD Dispatcher").width(260.0).height(28.0)
-                ui.gap(4.0)
-                ui.button("Item 4 - Pipeline Cache").width(260.0).height(28.0)
-                ui.gap(4.0)
-                ui.button("Item 5 - JIT Codegen").width(260.0).height(28.0)
-                ui.gap(4.0)
-                ui.button("Item 6 - Memory Arena").width(260.0).height(28.0)
-                ui.gap(4.0)
-                ui.button("Item 7 - Virtual Window").width(260.0).height(28.0)
-                ui.gap(4.0)
-                ui.label("--- End of List ---")
+        with ui_right.panel().width(360.0).height(530.0).x(410.0).y(30.0):
+            ui_right.label("Scrollable Content View (Branch 2)")
+            ui_right.gap(8.0)
 
-            ui.gap(16.0)
+            with ui_right.scroll_frame(scroll_offset).width(330.0).height(220.0):
+                ui_right.label("--- Beginning of List ---")
+                ui_right.gap(4.0)
+                ui_right.button("Item 1 - Notifications").width(260.0).height(28.0)
+                ui_right.gap(4.0)
+                ui_right.button("Item 2 - Storage Engine").width(260.0).height(28.0)
+                ui_right.gap(4.0)
+                ui_right.button("Item 3 - SIMD Dispatcher").width(260.0).height(28.0)
+                ui_right.gap(4.0)
+                ui_right.button("Item 4 - Pipeline Cache").width(260.0).height(28.0)
+                ui_right.gap(4.0)
+                ui_right.button("Item 5 - JIT Codegen").width(260.0).height(28.0)
+                ui_right.gap(4.0)
+                ui_right.button("Item 6 - Memory Arena").width(260.0).height(28.0)
+                ui_right.gap(4.0)
+                ui_right.button("Item 7 - Virtual Window").width(260.0).height(28.0)
+                ui_right.gap(4.0)
+                ui_right.label("--- End of List ---")
 
-            ui.label("Damage Repainting Status:")
+            ui_right.gap(16.0)
+
+            ui_right.label("Damage Repainting Status:")
             if is_dirty:
-                ui.label("Damage: DIRTY (Repainted)")
+                ui_right.label("Damage: DIRTY (Repainted)")
             else:
-                ui.label("Damage: CLEAN (0 unnecessary draws)")
+                ui_right.label("Damage: CLEAN (0 unnecessary draws)")
 
-        # 5. SIMD System Pass: compute proximity to mouse cursor
-        sys_cursor_proximity(quads, mx, my)
+        # 3. High-throughput Bulk Splice of subtrees into master frame table
+        quads.append_all(quads_left)
+        quads.append_all(quads_right)
 
-        # 6. Render pass: only when dirty!
+        # 4. Pipeline System Pass (Auto-batched SIMD proximity, animation, culling)
+        prepare_ui_frame(quads, mx, my, 0.016, win.width() as f32)
+
+        # 5. Render pass: only when dirty, using tile/scanline-parallel rasterizer!
         if is_dirty:
             mut bg_color = 0x11111B
             if !is_dark:
                 bg_color = 0x303446
             win.clear(bg_color)
-            render_frame(win, quads, bg_color)
+            render_frame_parallel(win, quads, bg_color, 32)
             win.present()
 
         win.wait_for_vsync()
 
-        # 7. Restore arena watermark: zero-cost frame cleanup
+        # 6. Restore arena watermark: zero-cost frame cleanup
         neolang_region_restore(mark)
 
     win.destroy()

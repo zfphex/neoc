@@ -717,10 +717,16 @@ impl<'a> Arm64Compiler<'a> {
                         }
                     }
                 }
-                DeclKind::Pipeline { name, params, body: _ } => {
+                DeclKind::Pipeline { name, params, body } => {
                     let pname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
                     if let Some(&pipe_id) = self.sema.pipeline_map.get(pname) {
-                        let batches = self.sema.pipelines[pipe_id as usize].batches.clone();
+                        let mut batches = self.sema.pipelines[pipe_id as usize].batches.clone();
+                        if batches.is_empty() {
+                            if let crate::ast::FunctionBody::LazyTokens { start_token, token_count } = body {
+                                let body_stmts = self.parse_lazy_tokens(start_token, token_count);
+                                batches = self.sema.compute_pipeline_batches(self.arena, self.src, body_stmts);
+                            }
+                        }
                         self.compile_pipeline(pipe_id, params, &batches);
                     }
                 }
@@ -811,10 +817,21 @@ impl<'a> Arm64Compiler<'a> {
                         work_items.push(CodegenWorkItem::Skip);
                     }
                 }
-                DeclKind::Pipeline { name, params, body: _ } => {
+                DeclKind::Pipeline { name, params, body } => {
                     let pname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
                     if let Some(&pipe_id) = sema.pipeline_map.get(pname) {
-                        let batches = sema.pipelines[pipe_id as usize].batches.clone();
+                        let mut batches = sema.pipelines[pipe_id as usize].batches.clone();
+                        if batches.is_empty() {
+                            if let crate::ast::FunctionBody::LazyTokens { start_token, token_count } = body {
+                                let mut scratch_arena = AstArena::new();
+                                let start = start_token as usize;
+                                let count = token_count as usize;
+                                let slice = if start + count <= tokens.len() { &tokens[start..start + count] } else { &tokens[start..] };
+                                let mut p = Parser::new(slice, src);
+                                let body_stmts = p.parse_block_from_tokens(&mut scratch_arena, slice);
+                                batches = sema.compute_pipeline_batches(&scratch_arena, src, body_stmts);
+                            }
+                        }
                         work_items.push(CodegenWorkItem::Pipeline { pipe_id, params, batches });
                     } else {
                         work_items.push(CodegenWorkItem::Skip);

@@ -1,0 +1,43 @@
+use window
+use neoui
+
+fn build_column(mut q: Quad, col_idx: int):
+    mut frames: [Frame] = alloc_slice(Frame, 16)
+    mut ui = ui_create(q, frames, 0.0, 0.0, false, false, 0)
+    col_x = (col_idx * 160) as f32
+    with ui.panel().x(col_x).y(0.0).width(150.0).height(600.0):
+        loop row in 0..200:
+            ui.button("Item")
+
+fn main() -> int:
+    q_col0 = Quad(cap = 1024)
+    q_col1 = Quad(cap = 1024)
+    q_col2 = Quad(cap = 1024)
+    q_col3 = Quad(cap = 1024)
+    q_col4 = Quad(cap = 1024)
+    q_master = Quad(cap = 8192)
+
+    parallel:
+        build_column(q_col0, 0)
+        build_column(q_col1, 1)
+        build_column(q_col2, 2)
+        build_column(q_col3, 3)
+        build_column(q_col4, 4)
+
+    q_master.append_all(q_col0)
+    q_master.append_all(q_col1)
+    q_master.append_all(q_col2)
+    q_master.append_all(q_col3)
+    q_master.append_all(q_col4)
+
+    # Each column has 1 panel + 200 buttons = 201 quads. 5 columns = 1005 quads!
+    if q_master.count != 1005:
+        return 1
+
+    # Run auto-batched pipeline pass across all 1005 quads
+    prepare_ui_frame(q_master, 50.0, 50.0, 0.016, 800.0)
+
+    # Run tile/scanline-parallel rasterizer across all 1005 quads
+    render_frame_parallel(Window(handle: 0), q_master, 0, 32)
+
+    return 0

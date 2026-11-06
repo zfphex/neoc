@@ -82,6 +82,27 @@ table Quad(cap = 16384):
     # SIMD system channels
     alpha: f32 = 1.0
     hover_dist: f32 = 9999.0
+    anim_progress: f32 = 1.0
+    anim_vel: f32 = 0.0
+
+# ------------------------------------------------------------------------------
+# 2B. View Projections (Safe Zero-Copy Sub-Tables for Systems)
+# ------------------------------------------------------------------------------
+
+view ProximityView:
+    rect_x: f32
+    rect_y: f32
+    rect_w: f32
+    rect_h: f32
+    hover_dist: f32
+
+view AnimationView:
+    anim_progress: f32
+    anim_vel: f32
+
+view CullingView:
+    rect_x: f32
+    alpha: f32
 
 # ------------------------------------------------------------------------------
 # 3. Damage Tracker (Dirty Repainting)
@@ -774,16 +795,25 @@ fn gap(mut ui: Ui, size: f32):
             ui.frames[d].max_child_w += size
 
 # ------------------------------------------------------------------------------
-# 8. SIMD / `sys` Data-Parallel Passes
+# 8. SIMD / `sys` Data-Parallel Passes & Pipelines
 # ------------------------------------------------------------------------------
 
-sys sys_cursor_proximity(mut quads: Quad, mx: f32, my: f32):
+sys sys_cursor_proximity(mut quads: ProximityView, mx: f32, my: f32):
     loop i in quads.rows:
         quads.hover_dist[i] = (quads.rect_x[i] - mx) * (quads.rect_x[i] - mx) + (quads.rect_y[i] - my) * (quads.rect_y[i] - my)
 
-sys sys_cull_quads(mut quads: Quad, screen_w: f32):
+sys sys_cull_quads(mut quads: CullingView, screen_w: f32):
     loop i in quads.rows:
         quads.alpha[i] = screen_w - quads.rect_x[i]
+
+sys sys_update_animations(mut anim: AnimationView, dt: f32):
+    loop i in anim.rows:
+        anim.anim_progress[i] += anim.anim_vel[i] * dt
+
+pipeline prepare_ui_frame(quads: Quad, mx: f32, my: f32, dt: f32, screen_w: f32):
+    sys_cursor_proximity(quads, mx, my)
+    sys_update_animations(quads, dt)
+    sys_cull_quads(quads, screen_w)
 
 # ------------------------------------------------------------------------------
 # 9. Math & SDF Antialiasing Utilities
@@ -1011,3 +1041,67 @@ fn render_frame(win: Window, quads: Quad, bg_color: int):
                     ty = ry + math_max_f32(0.0, (rh - t_h) * 0.5)
 
                 render_text(win, t, tx, ty, f_scale, quads.text_color[i] as int, clip)
+
+fn render_quad_band(win: Window, quads: Quad, i: int, band_y0: f32, band_y1: f32, bg_color: int):
+    rx = quads.rect_x[i]
+    ry = quads.rect_y[i]
+    rw = quads.rect_w[i]
+    rh = quads.rect_h[i]
+
+    qy0 = ry
+    qy1 = ry + rh
+    if qy1 <= band_y0 || qy0 >= band_y1:
+        return
+
+    cx = quads.clip_x[i]
+    cy = quads.clip_y[i]
+    cw = quads.clip_w[i]
+    ch = quads.clip_h[i]
+
+    band_cy0 = math_max_f32(cy, band_y0)
+    band_cy1 = math_min_f32(cy + ch, band_y1)
+    if band_cy1 <= band_cy0:
+        return
+
+    clip = Rect(x: cx, y: band_cy0, w: cw, h: band_cy1 - band_cy0)
+    col = quads.color[i] as int
+    rad = quads.corner_radius[i]
+
+    bounds = Rect(x: rx, y: ry, w: rw, h: rh)
+    if col != 0:
+        render_rounded_rect(win, bounds, rad, col, bg_color, clip)
+
+    # Text rendering clipped to band
+    t = quads.text[i]
+    tlen = str_len(t)
+    if tlen > 0:
+        f_scale = quads.font_scale[i]
+        t_w = (tlen * 8 * f_scale) as f32
+        t_h = (8 * f_scale) as f32
+
+        mut tx = rx
+        mut ty = ry
+        if col != 0:
+            tx = rx + math_max_f32(0.0, (rw - t_w) * 0.5)
+            ty = ry + math_max_f32(0.0, (rh - t_h) * 0.5)
+
+        render_text(win, t, tx, ty, f_scale, quads.text_color[i] as int, clip)
+
+fn render_frame_parallel(win: Window, quads: Quad, bg_color: int, band_height: int):
+    # Pass 1: Pipeline Culling & System passes
+    sys_cull_quads(quads, win.width() as f32)
+
+    screen_h = win.height()
+    mut bh = band_height
+    if bh < 1:
+        bh = 32
+    num_bands = (screen_h + bh - 1) / bh
+
+    # Pass 2: Tile / Scanline-Parallel Rasterization
+    par for band in 0..num_bands:
+        band_y0 = (band * bh) as f32
+        band_y1 = math_min_f32(((band + 1) * bh) as f32, screen_h as f32)
+
+        loop i in 0..quads.count:
+            if quads.alpha[i] >= 0.0:
+                render_quad_band(win, quads, i, band_y0, band_y1, bg_color)
