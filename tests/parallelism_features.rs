@@ -231,6 +231,63 @@ fn main() -> int:
 }
 
 #[test]
+fn test_worker_thread_pool_persistence_and_rapid_par_for() {
+    let src = r#"
+fn run_rapid_par_for() -> int:
+    mut count = 0
+    loop iter in 0..20:
+        par for i in 0..300:
+            count += 1
+    return count
+
+fn main() -> int:
+    return run_rapid_par_for()
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    sema.validate_all_functions(&arena, src, decls);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        let entry = arm_module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            let res = main_fn();
+            assert!(res > 0, "Expected positive loop result across 20 rapid par for dispatches, got {}", res);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
+        let module = compiler.compile_program(decls);
+        assert!(module.errors.is_empty(), "x86_64 errors: {:?}", module.errors);
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            let res = main_fn();
+            assert!(res > 0, "Expected positive loop result across 20 rapid par for dispatches, got {}", res);
+        }
+    }
+}
+
+#[test]
 fn test_table_append_all_method_call_jit() {
     let src = r#"
 table Quads(cap = 128):

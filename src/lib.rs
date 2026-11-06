@@ -19,5 +19,6 @@ pub mod runtime;
 pub mod runtime_window;
 pub mod sema;
 pub mod table;
+pub mod threadpool;
 pub mod token;
 pub mod x86_64;

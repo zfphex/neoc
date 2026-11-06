@@ -1,4 +1,7 @@
 use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use crate::threadpool::{global_thread_pool, TaskSync};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn neolang_print_i64(val: i64) {
@@ -125,11 +128,17 @@ pub extern "C" fn neolang_spawn_task(
     if fn_ptr == 0 {
         return 0;
     }
-    let handle = std::thread::spawn(move || {
+    let pool = global_thread_pool();
+    let sync = Arc::new(TaskSync::new());
+    let sync_clone = Arc::clone(&sync);
+
+    pool.submit(move || {
         let f: extern "C" fn(usize, usize, usize, usize) = unsafe { std::mem::transmute(fn_ptr) };
         f(arg0, arg1, arg2, arg3);
+        sync_clone.mark_done();
     });
-    Box::into_raw(Box::new(handle)) as usize
+
+    Box::into_raw(Box::new(sync)) as usize
 }
 
 #[unsafe(no_mangle)]
@@ -148,11 +157,8 @@ pub extern "C" fn neolang_par_for(
         return;
     }
 
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(total_items as usize)
-        .max(1);
+    let pool = global_thread_pool();
+    let num_threads = pool.num_threads().min(total_items as usize).max(1);
 
     if num_threads <= 1 {
         worker_fn(start, end, ctx);
@@ -163,31 +169,76 @@ pub extern "C" fn neolang_par_for(
     let ctx_addr = ctx as usize;
     let worker_addr = worker_fn as usize;
 
-    std::thread::scope(|s| {
-        for t in 0..num_threads {
-            let chunk_start = start + (t as i64 * chunk_size);
-            let chunk_end = (chunk_start + chunk_size).min(end);
-            if chunk_start >= chunk_end {
-                break;
-            }
-            if t == num_threads - 1 {
-                let f: extern "C" fn(i64, i64, *mut u8) = unsafe { std::mem::transmute(worker_addr) };
-                f(chunk_start, chunk_end, ctx_addr as *mut u8);
-            } else {
-                s.spawn(move || {
-                    let f: extern "C" fn(i64, i64, *mut u8) = unsafe { std::mem::transmute(worker_addr) };
-                    f(chunk_start, chunk_end, ctx_addr as *mut u8);
-                });
-            }
+    let mut chunks = Vec::with_capacity(num_threads);
+    for t in 0..num_threads {
+        let chunk_start = start + (t as i64 * chunk_size);
+        let chunk_end = (chunk_start + chunk_size).min(end);
+        if chunk_start < chunk_end {
+            chunks.push((chunk_start, chunk_end));
         }
+    }
+
+    if chunks.is_empty() {
+        return;
+    }
+    if chunks.len() == 1 {
+        worker_fn(chunks[0].0, chunks[0].1, ctx);
+        return;
+    }
+
+    struct ParForSync {
+        remaining: AtomicUsize,
+        lock: std::sync::Mutex<()>,
+        cond: std::sync::Condvar,
+    }
+
+    let worker_chunk_count = chunks.len() - 1;
+    let sync = Arc::new(ParForSync {
+        remaining: AtomicUsize::new(worker_chunk_count),
+        lock: std::sync::Mutex::new(()),
+        cond: std::sync::Condvar::new(),
     });
+
+    for &chunk in &chunks[1..] {
+        let sync_clone = Arc::clone(&sync);
+        let (c_start, c_end) = chunk;
+        pool.submit(move || {
+            let f: extern "C" fn(i64, i64, *mut u8) = unsafe { std::mem::transmute(worker_addr) };
+            f(c_start, c_end, ctx_addr as *mut u8);
+            if sync_clone.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _guard = sync_clone.lock.lock().unwrap();
+                sync_clone.cond.notify_all();
+            }
+        });
+    }
+
+    // Calling thread executes the first chunk directly
+    let (first_start, first_end) = chunks[0];
+    worker_fn(first_start, first_end, ctx);
+
+    // Wait for remaining chunks, helping drain the pool work while waiting
+    while sync.remaining.load(Ordering::Acquire) > 0 {
+        if !pool.try_run_one() {
+            let mut guard = sync.lock.lock().unwrap();
+            while sync.remaining.load(Ordering::Acquire) > 0 {
+                guard = sync.cond.wait(guard).unwrap();
+            }
+            break;
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn neolang_join_task(handle_ptr: usize) {
     if handle_ptr != 0 {
-        let handle = unsafe { Box::from_raw(handle_ptr as *mut std::thread::JoinHandle<()>) };
-        let _ = handle.join();
+        let sync = unsafe { Box::from_raw(handle_ptr as *mut Arc<TaskSync>) };
+        let pool = global_thread_pool();
+        while !sync.is_done() {
+            if !pool.try_run_one() {
+                sync.wait_done();
+                break;
+            }
+        }
     }
 }
 
@@ -276,16 +327,25 @@ pub extern "C" fn neolang_table_append_all(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn neolang_parallel_dispatch(f1: usize, a1: usize, f2: usize, a2: usize) {
-    let h1 = std::thread::spawn(move || {
+    let pool = global_thread_pool();
+    let sync = Arc::new(TaskSync::new());
+    let sync_clone = Arc::clone(&sync);
+
+    pool.submit(move || {
         let f: extern "C" fn(usize) = unsafe { std::mem::transmute(f1) };
         f(a1);
+        sync_clone.mark_done();
     });
-    let h2 = std::thread::spawn(move || {
-        let f: extern "C" fn(usize) = unsafe { std::mem::transmute(f2) };
-        f(a2);
-    });
-    let _ = h1.join();
-    let _ = h2.join();
+
+    let f: extern "C" fn(usize) = unsafe { std::mem::transmute(f2) };
+    f(a2);
+
+    while !sync.is_done() {
+        if !pool.try_run_one() {
+            sync.wait_done();
+            break;
+        }
+    }
 }
 
 #[inline(always)]
