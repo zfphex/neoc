@@ -1,7 +1,7 @@
 struct Window:
     handle: i64
 
-fn window_create(title: str, width: int, height: int) -> Window:
+fn window_create(title: str, width: i32, height: i32) -> Window:
     h = neolang_window_create(title, width, height)
     return Window(handle: h)
 
@@ -17,31 +17,31 @@ fn present(win: Window):
 fn wait_for_vsync(win: Window):
     neolang_window_wait_for_vsync(win.handle)
 
-fn scale_factor(win: Window) -> int:
+fn scale_factor(win: Window) -> i32:
     return neolang_window_scale_factor(win.handle)
 
-fn width(win: Window) -> int:
+fn width(win: Window) -> i32:
     return neolang_window_width(win.handle)
 
-fn height(win: Window) -> int:
+fn height(win: Window) -> i32:
     return neolang_window_height(win.handle)
 
-fn clear(win: Window, color: int):
+fn clear(win: Window, color: i32):
     neolang_window_clear(win.handle, color)
 
-fn set_pixel(win: Window, x: int, y: int, color: int):
+fn set_pixel(win: Window, x: i32, y: i32, color: i32):
     neolang_window_set_pixel(win.handle, x, y, color)
 
-fn fill_rect(win: Window, x: int, y: int, w: int, h: int, color: int):
+fn fill_rect(win: Window, x: i32, y: i32, w: i32, h: i32, color: i32):
     neolang_window_fill_rect(win.handle, x, y, w, h, color)
 
-fn is_key_down(win: Window, key: int) -> bool:
+fn is_key_down(win: Window, key: i32) -> bool:
     return neolang_window_key_down(win.handle, key) != 0
 
-fn is_key_pressed(win: Window, key: int) -> bool:
+fn is_key_pressed(win: Window, key: i32) -> bool:
     return neolang_window_key_pressed(win.handle, key) != 0
 
-fn is_key_released(win: Window, key: int) -> bool:
+fn is_key_released(win: Window, key: i32) -> bool:
     return neolang_window_key_released(win.handle, key) != 0
 
 fn is_escape_pressed(win: Window) -> bool:
@@ -50,22 +50,22 @@ fn is_escape_pressed(win: Window) -> bool:
 fn is_space_pressed(win: Window) -> bool:
     return neolang_window_key_pressed(win.handle, 32) != 0
 
-fn is_mouse_down(win: Window, button: int) -> bool:
+fn is_mouse_down(win: Window, button: i32) -> bool:
     return neolang_window_mouse_down(win.handle, button) != 0
 
-fn is_mouse_pressed(win: Window, button: int) -> bool:
+fn is_mouse_pressed(win: Window, button: i32) -> bool:
     return neolang_window_mouse_pressed(win.handle, button) != 0
 
-fn mouse_x(win: Window) -> int:
+fn mouse_x(win: Window) -> i32:
     return neolang_window_mouse_x(win.handle)
 
-fn mouse_y(win: Window) -> int:
+fn mouse_y(win: Window) -> i32:
     return neolang_window_mouse_y(win.handle)
 
-fn scroll_dx(win: Window) -> int:
+fn scroll_dx(win: Window) -> i32:
     return neolang_window_scroll_dx(win.handle)
 
-fn scroll_dy(win: Window) -> int:
+fn scroll_dy(win: Window) -> i32:
     return neolang_window_scroll_dy(win.handle)
 
 fn close(win: Window):
@@ -74,50 +74,50 @@ fn close(win: Window):
 fn destroy(win: Window):
     neolang_window_destroy(win.handle)
 
-fn key_backspace() -> int:
+fn key_backspace() -> i32:
     return 8
 
-fn key_tab() -> int:
+fn key_tab() -> i32:
     return 9
 
-fn key_enter() -> int:
+fn key_enter() -> i32:
     return 13
 
-fn key_escape() -> int:
+fn key_escape() -> i32:
     return 27
 
-fn key_space() -> int:
+fn key_space() -> i32:
     return 32
 
-fn key_left() -> int:
+fn key_left() -> i32:
     return 37
 
-fn key_up() -> int:
+fn key_up() -> i32:
     return 38
 
-fn key_right() -> int:
+fn key_right() -> i32:
     return 39
 
-fn key_down() -> int:
+fn key_down() -> i32:
     return 40
 
-fn key_w() -> int:
+fn key_w() -> i32:
     return 87
 
-fn key_a() -> int:
+fn key_a() -> i32:
     return 65
 
-fn key_s() -> int:
+fn key_s() -> i32:
     return 83
 
-fn key_d() -> int:
+fn key_d() -> i32:
     return 68
 
-fn mouse_left() -> int:
+fn mouse_left() -> i32:
     return 0
 
-fn mouse_right() -> int:
+fn mouse_right() -> i32:
     return 1
 
-fn mouse_middle() -> int:
+fn mouse_middle() -> i32:
     return 2

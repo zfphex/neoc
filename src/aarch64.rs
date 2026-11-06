@@ -1215,7 +1215,7 @@ mod tests {
     fn test_arm64_conversion_instructions_and_jit() {
         let mut asm = Arm64Assembler::new();
         asm.prologue(0);
-        // int 42 to f32
+        // i32 42 to f32
         asm.mov_reg_imm64(AReg::X0, 42);
         asm.scvtf_s_w(0, AReg::X0);
         asm.fmov_w_s(AReg::X0, 0);
@@ -1230,7 +1230,7 @@ mod tests {
 
         let mut asm2 = Arm64Assembler::new();
         asm2.prologue(0);
-        // float 42.75 to int
+        // f32 42.75 to i32
         asm2.mov_reg_imm64(AReg::X0, (42.75f32).to_bits() as u64);
         asm2.fmov_s_w(0, AReg::X0);
         asm2.fcvtzs_w_s(AReg::X0, 0);

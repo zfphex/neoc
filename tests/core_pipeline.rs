@@ -18,7 +18,7 @@ table Particles(cap = 65536):
     pos: Vec2
     vel: Vec2
     health: f32
-    active: b8
+    active: bool
 
 view Collider:
     pos: Vec2
@@ -253,10 +253,10 @@ fn test_macho_emitter_output() {
 #[test]
 fn test_end_to_end_jit_source_execution() {
     let src = r#"
-fn compute_square(x: int) -> int:
+fn compute_square(x: i32) -> i32:
     return x * x
 
-fn main() -> int:
+fn main() -> i32:
     mut total = 0
     loop i in 1..5:
         total += compute_square(i)
@@ -288,10 +288,10 @@ fn main() -> int:
 #[test]
 fn test_ufcs_method_call_desugaring() {
     let src = r#"
-fn multiply(a: int, b: int) -> int:
+fn multiply(a: i32, b: i32) -> i32:
     return a * b
 
-fn main() -> int:
+fn main() -> i32:
     mut num = 7
     return num.multiply(6)
 "#;
@@ -432,7 +432,7 @@ fn test_parallel_dispatcher_rows_and_hazards() {
 #[test]
 fn test_runtime_builtin_calls() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     assert_eq(10 + 5, 15)
     print(15)
     return 15
@@ -594,9 +594,9 @@ sys apply_damage(mut e: Enemies, mult: f32):
 #[test]
 fn test_control_flow_and_branching() {
     let src = r#"
-fn test_loop() -> int:
-    mut total: int = 0
-    mut count: int = 0
+fn test_loop() -> i32:
+    mut total: i32 = 0
+    mut count: i32 = 0
     loop:
         count += 1
         if count == 3:
@@ -606,16 +606,16 @@ fn test_loop() -> int:
             break
     total
 
-fn test_cond_loop() -> int:
-    mut x: int = 0
-    mut acc: int = 0
+fn test_cond_loop() -> i32:
+    mut x: i32 = 0
+    mut acc: i32 = 0
     loop x < 4:
         acc += x
         x += 1
     acc
 
-fn main() -> int:
-    mut res: int = 0
+fn main() -> i32:
+    mut res: i32 = 0
     if 5 > 3:
         res += 10
     else:
@@ -652,17 +652,17 @@ fn main() -> int:
 #[test]
 fn test_operators_and_scalar_exprs() {
     let src = r#"
-fn check_div(a: int, b: int) -> Result:
+fn check_div(a: i32, b: i32) -> Result:
     if b == 0:
         return Result.Err(99)
     Result.Ok(a / b)
 
-fn try_div(a: int, b: int) -> Result:
+fn try_div(a: i32, b: i32) -> Result:
     val = check_div(a, b)?
     Result.Ok(val + (a % b))
 
-fn main() -> int:
-    mut r1: int = 0
+fn main() -> i32:
+    mut r1: i32 = 0
     if 10 == 10:
         r1 += 1
     if 5 != 4:
@@ -726,47 +726,47 @@ fn main() -> int:
 fn test_aggregate_types_and_memory() {
     let src = r#"
 struct Point:
-    x: int
-    y: int
+    x: i32
+    y: i32
 
-fn test_struct() -> int:
+fn test_struct() -> i32:
     mut p = Point(10, 20)
     p.x += 5
     p.y += 10
     p.x + p.y
 
-fn test_opt(opt: Option) -> int:
+fn test_opt(opt: Option) -> i32:
     if let Option.Some(v) = opt:
         return v * 2
     else:
         return -1
 
 table Enemies(cap = 100):
-    hp: int
+    hp: i32
 
-fn sum_slice(data: [int]) -> int:
-    mut total: int = 0
+fn sum_slice(data: [i32]) -> i32:
+    mut total: i32 = 0
     loop i in 0..data.len():
         total += data[i]
     total
 
-fn subslice_and_sum(data: [int]) -> int:
+fn subslice_and_sum(data: [i32]) -> i32:
     sub = data[1..4]
-    mut total: int = 0
+    mut total: i32 = 0
     loop i in 0..sub.len():
         total += sub[i]
     total
 
-fn test_handle(tbl: Enemies, h: int) -> int:
-    mut res: int = 0
+fn test_handle(tbl: Enemies, h: i32) -> i32:
+    mut res: i32 = 0
     if e in tbl[h]:
         res = e + 1
     else:
         res = 999
     res
 
-fn main() -> int:
-    mut total: int = 0
+fn main() -> i32:
+    mut total: i32 = 0
     total += test_struct()
     total += test_opt(Option.Some(21))
     total += test_opt(Option.None)
@@ -841,8 +841,8 @@ sys update_particles(mut p: Particles):
     loop i in p.rows where p.active[i]:
         p.speed[i] += 10.0
 
-fn test_reductions(p: Particles) -> int:
-    mut total: int = 0
+fn test_reductions(p: Particles) -> i32:
+    mut total: i32 = 0
     total += p.speed.sum()
     total += p.speed.min()
     total += p.speed.max()
@@ -921,23 +921,23 @@ fn test_reductions(p: Particles) -> int:
 fn test_concurrency_scope_spawn() {
     let src = r#"
 struct Shared:
-    v1: int
-    v2: int
+    v1: i32
+    v2: i32
 
-fn worker1(s: Shared, dummy: int):
+fn worker1(s: Shared, dummy: i32):
     s.v1 = 100
 
-fn worker2(s: Shared, dummy: int):
+fn worker2(s: Shared, dummy: i32):
     s.v2 = 200
 
-fn test_scope() -> int:
+fn test_scope() -> i32:
     s = Shared(v1: 0, v2: 0)
     scope:
         spawn worker1(s, 0)
         spawn worker2(s, 0)
     s.v1 + s.v2
 
-fn test_parallel() -> int:
+fn test_parallel() -> i32:
     s = Shared(v1: 0, v2: 0)
     parallel:
         worker1(s, 0)
@@ -986,10 +986,10 @@ fn test_multi_file_compilation() {
     std::fs::create_dir_all(&tmp).unwrap();
 
     let math_src = r#"
-fn add_nums(a: int, b: int) -> int:
+fn add_nums(a: i32, b: i32) -> i32:
     a + b
 
-fn mul_nums(a: int, b: int) -> int:
+fn mul_nums(a: i32, b: i32) -> i32:
     a * b
 "#;
     std::fs::write(tmp.join("math.neo"), math_src).unwrap();
@@ -997,10 +997,10 @@ fn mul_nums(a: int, b: int) -> int:
     let main_src = r#"
 use math
 
-fn compute() -> int:
+fn compute() -> i32:
     add_nums(15, 25) + mul_nums(3, 4)
 
-fn main() -> int:
+fn main() -> i32:
     compute()
 "#;
     let main_path = tmp.join("main.neo");
@@ -1031,13 +1031,13 @@ fn main() -> int:
 fn test_ownership_struct_borrow_rejection() {
     let src = r#"
 struct InvalidBorrow:
-    borrow x: int
+    borrow x: i32
 
 struct InvalidMut:
-    mut y: int
+    mut y: i32
 
 struct ValidSlice:
-    items: [int]
+    items: [i32]
 "#;
     let mut tokens = Tokens::new();
     let mut lexer = Lexer::new(src);
@@ -1058,11 +1058,11 @@ struct ValidSlice:
 #[test]
 fn test_ownership_affine_move_and_use_after_move() {
     let src = r#"
-fn consume(own val: int):
+fn consume(own val: i32):
     val
 
 fn main():
-    mut x: int = 42
+    mut x: i32 = 42
     consume(x)
     consume(x)
 "#;
@@ -1083,16 +1083,16 @@ fn main():
 #[test]
 fn test_ownership_with_block_borrow_rules() {
     let src = r#"
-fn consume(own val: int):
+fn consume(own val: i32):
     val
 
 fn test_cannot_move():
-    mut x: int = 10
+    mut x: i32 = 10
     with mut x:
         consume(x)
 
 fn test_cannot_double_borrow():
-    mut y: int = 20
+    mut y: i32 = 20
     with mut y:
         with mut y:
             y += 1
@@ -1119,7 +1119,7 @@ fn dummy():
     1
 
 fn main():
-    mut x: int = 100
+    mut x: i32 = 100
     with x:
         spawn dummy()
 "#;
@@ -1140,13 +1140,13 @@ fn main():
 #[test]
 fn test_ownership_return_provenance() {
     let src = r#"
-fn invalid_missing_from(data: [int]) -> [int]:
+fn invalid_missing_from(data: [i32]) -> [i32]:
     data
 
-fn invalid_provenance(data: [int], other: [int]) -> [int] from data:
+fn invalid_provenance(data: [i32], other: [i32]) -> [i32] from data:
     other
 
-fn valid_provenance(data: [int]) -> [int] from data:
+fn valid_provenance(data: [i32]) -> [i32] from data:
     data[0..2]
 "#;
     let mut tokens = Tokens::new();
@@ -1168,10 +1168,10 @@ fn valid_provenance(data: [int]) -> [int] from data:
 fn test_ownership_with_block_jit_execution() {
     let src = r#"
 struct Point:
-    x: int
-    y: int
+    x: i32
+    y: i32
 
-fn main() -> int:
+fn main() -> i32:
     mut p = Point(x: 10, y: 20)
     with mut p:
         p.x += 5
@@ -1205,19 +1205,19 @@ fn main() -> int:
 #[test]
 fn test_set_block_builder_calls() {
     let src = r#"
-fn button(ui: int, label: int) -> int:
-    set width: int = 80
-    set height: int = 28
-    set color: int = 12345
+fn button(ui: i32, label: i32) -> i32:
+    set width: i32 = 80
+    set height: i32 = 28
+    set color: i32 = 12345
 
     return ui + label + width + height + color
 
-fn calc(base: int) -> int:
-    set factor: int = 2
+fn calc(base: i32) -> i32:
+    set factor: i32 = 2
 
     return base * factor
 
-fn main() -> int:
+fn main() -> i32:
     a = button(1, 2)
     b = button(10, 20).width(100).color(500)
     mut ui_val = 10
@@ -1261,13 +1261,13 @@ sys integrate(mut p: Particles, dt: f32):
     loop i in p.rows where p.active[i]:
         p.pos_x[i] += p.vel_x[i] * dt
 
-fn square(x: int) -> int:
+fn square(x: i32) -> i32:
     return x * x
 
-fn add(a: int, b: int) -> int:
+fn add(a: i32, b: i32) -> i32:
     return a + b
 
-fn main() -> int:
+fn main() -> i32:
     s = square(7)
     return add(s, 3)
 "#;
@@ -1332,16 +1332,16 @@ fn main() -> int:
 #[test]
 fn test_phase1_inline_validation_in_lazy_bodies() {
     let src = r#"
-fn consume(own val: int):
+fn consume(own val: i32):
     val
 
 fn test_move_violation():
-    mut x: int = 42
+    mut x: i32 = 42
     consume(x)
     consume(x)
 
 fn test_borrow_violation():
-    mut y: int = 20
+    mut y: i32 = 20
     with mut y:
         with mut y:
             y += 1
@@ -1377,13 +1377,13 @@ fn test_borrow_violation():
 #[test]
 fn test_phase2_zero_relex_tokens_and_l1_cache_recycling() {
     let src = r#"
-fn add(a: int, b: int) -> int:
+fn add(a: i32, b: i32) -> i32:
     return a + b
 
-fn mult(x: int, y: int) -> int:
+fn mult(x: i32, y: i32) -> i32:
     return x * y
 
-fn main() -> int:
+fn main() -> i32:
     return mult(add(3, 4), 2)
 "#;
     let mut tokens = Tokens::new();
@@ -1495,9 +1495,9 @@ fn conflict_caller():
 fn test_phase4_parallel_codegen_equivalence() {
     let mut src = String::new();
     for i in 0..20 {
-        src.push_str(&format!("fn func_{}(x: int) -> int:\n    return x + {}\n\n", i, i));
+        src.push_str(&format!("fn func_{}(x: i32) -> i32:\n    return x + {}\n\n", i, i));
     }
-    src.push_str("fn main() -> int:\n    mut res: int = 0\n");
+    src.push_str("fn main() -> i32:\n    mut res: i32 = 0\n");
     for i in 0..20 {
         src.push_str(&format!("    res = func_{}(res)\n", i));
     }
@@ -1549,9 +1549,9 @@ fn test_phase4_parallel_codegen_equivalence() {
 fn test_stage4_parallel_parsing_equivalence() {
     let mut src = String::new();
     for i in 0..50 {
-        src.push_str(&format!("fn add_{}(x: int) -> int:\n    return x + {}\n\n", i, i));
+        src.push_str(&format!("fn add_{}(x: i32) -> i32:\n    return x + {}\n\n", i, i));
     }
-    src.push_str("fn main() -> int:\n    mut total: int = 0\n");
+    src.push_str("fn main() -> i32:\n    mut total: i32 = 0\n");
     for i in 0..50 {
         src.push_str(&format!("    total = add_{}(total)\n", i));
     }
@@ -1595,18 +1595,18 @@ fn test_stage4_parallel_parsing_equivalence() {
 #[test]
 fn test_phase5_reachability_dead_code_elimination() {
     let src = r#"
-fn consume(own val: int):
+fn consume(own val: i32):
     val
 
 fn dead_unused_with_errors():
-    mut x: int = 42
+    mut x: i32 = 42
     consume(x)
     consume(x)
 
-fn reachable_worker(a: int) -> int:
+fn reachable_worker(a: i32) -> i32:
     return a * 3
 
-fn main() -> int:
+fn main() -> i32:
     return reachable_worker(7)
 "#;
     let mut tokens = Tokens::new();
@@ -1650,16 +1650,16 @@ fn main() -> int:
 fn test_struct_return_across_functions() {
     let src = r#"
 struct Point:
-    x: int
-    y: int
+    x: i32
+    y: i32
 
-fn make_point(a: int, b: int) -> Point:
+fn make_point(a: i32, b: i32) -> Point:
     return Point(x: a, y: b)
 
-fn dummy(z: int) -> int:
+fn dummy(z: i32) -> i32:
     return z * 2
 
-fn main() -> int:
+fn main() -> i32:
     p = make_point(15, 25)
     d = dummy(7)
     return p.x + p.y + d
@@ -1694,10 +1694,10 @@ fn test_window_module_compilation() {
     std::fs::write(&tmp_path, r#"
 use window
 
-fn helper_calc(w: int, h: int) -> int:
+fn helper_calc(w: i32, h: i32) -> i32:
     return w + h
 
-fn main() -> int:
+fn main() -> i32:
     esc = key_escape()
     sp = key_space()
     return helper_calc(esc, sp)
@@ -1719,22 +1719,22 @@ fn main() -> int:
 fn test_struct_field_disambiguation() {
     let src = r#"
 struct Small:
-    x: int
-    y: int
+    x: i32
+    y: i32
 
 struct Large:
-    pad1: int
-    pad2: int
-    pad3: int
-    x: int
+    pad1: i32
+    pad2: i32
+    pad3: i32
+    x: i32
 
-fn make_small(v: int) -> Small:
+fn make_small(v: i32) -> Small:
     return Small(x: v, y: 100)
 
-fn make_large(v: int) -> Large:
+fn make_large(v: i32) -> Large:
     return Large(pad1: 1, pad2: 2, pad3: 3, x: v)
 
-fn main() -> int:
+fn main() -> i32:
     s = make_small(42)
     l = make_large(99)
     return s.x + l.x
@@ -1768,7 +1768,7 @@ fn test_slice_i64_element_scaling() {
 fn get_second(data: [i64]) -> i64:
     return data[1]
 
-fn main() -> int:
+fn main() -> i32:
     return 0
 "#;
 
@@ -1805,13 +1805,13 @@ fn test_scoped_container_protocol_basic() {
     let src = r#"
 # No 'proto Scope:' declaration needed - provided by built-in prelude!
 struct UiState:
-    depth: int
-    active_row: int
+    depth: i32
+    active_row: i32
 
 bind UiState as Scope:
     exit = pop
 
-fn row(mut ui: UiState, id: int) -> int:
+fn row(mut ui: UiState, id: i32) -> i32:
     ui.depth += 1
     ui.active_row = id
     return id
@@ -1820,7 +1820,7 @@ fn pop(mut ui: UiState):
     ui.depth -= 1
     ui.active_row = 0
 
-fn main() -> int:
+fn main() -> i32:
     mut ui = UiState(depth: 0, active_row: 0)
     with ui.row(42):
         if ui.depth != 1:
@@ -1866,13 +1866,13 @@ proto Scope:
     panel: fn(mut self)
 
 struct UiPanelContext:
-    depth: int
-    status: int
+    depth: i32
+    status: i32
 
 bind UiPanelContext as Scope:
     panel = end_panel
 
-fn panel(mut ui: UiPanelContext, id: int) -> int:
+fn panel(mut ui: UiPanelContext, id: i32) -> i32:
     ui.depth += 1
     ui.status = id
     return id
@@ -1881,7 +1881,7 @@ fn end_panel(mut ui: UiPanelContext):
     ui.depth -= 1
     ui.status = 999
 
-fn main() -> int:
+fn main() -> i32:
     mut ui = UiPanelContext(depth: 0, status: 0)
     with ui.panel(55):
         if ui.depth != 1:
@@ -1927,15 +1927,15 @@ proto Scope:
     exit: fn(mut self)
 
 struct UiFluent:
-    depth: int
-    row_id: int
-    gap_val: int
+    depth: i32
+    row_id: i32
+    gap_val: i32
 
 bind UiFluent as Scope:
     exit = pop
 
-fn row(mut ui: UiFluent, id: int) -> int:
-    set gap: int = 4
+fn row(mut ui: UiFluent, id: i32) -> i32:
+    set gap: i32 = 4
     ui.depth += 1
     ui.row_id = id
     ui.gap_val = gap
@@ -1944,7 +1944,7 @@ fn row(mut ui: UiFluent, id: int) -> int:
 fn pop(mut ui: UiFluent):
     ui.depth -= 1
 
-fn main() -> int:
+fn main() -> i32:
     mut ui = UiFluent(depth: 0, row_id: 0, gap_val: 0)
     with ui.row(10).gap(16):
         if ui.depth != 1:
@@ -1986,17 +1986,17 @@ fn main() -> int:
 fn test_set_builder_setter_name_collision_with_standalone_fn() {
     let src = r#"
 struct WidgetResult:
-    val: int
+    val: i32
 
-fn width(dummy: int) -> int:
+fn width(dummy: i32) -> i32:
     return dummy * 2
 
-fn widget(dummy: int) -> WidgetResult:
-    set width: int = 10
-    set height: int = 20
+fn widget(dummy: i32) -> WidgetResult:
+    set width: i32 = 10
+    set height: i32 = 20
     return WidgetResult(val: width + height)
 
-fn main() -> int:
+fn main() -> i32:
     res = widget(1).width(50).height(50)
     return res.val
 "#;
@@ -2033,14 +2033,14 @@ proto Scope:
     row: fn(mut self)
 
 struct UiNested:
-    depth: int
-    order: int
+    depth: i32
+    order: i32
 
 bind UiNested as Scope:
     panel = end_panel
     row = end_row
 
-fn panel(mut ui: UiNested) -> int:
+fn panel(mut ui: UiNested) -> i32:
     ui.depth += 1
     ui.order += 1000
     return 1
@@ -2049,7 +2049,7 @@ fn end_panel(mut ui: UiNested):
     ui.depth -= 1
     ui.order += 4
 
-fn row(mut ui: UiNested) -> int:
+fn row(mut ui: UiNested) -> i32:
     ui.depth += 1
     ui.order += 200
     return 2
@@ -2058,7 +2058,7 @@ fn end_row(mut ui: UiNested):
     ui.depth -= 1
     ui.order += 30
 
-fn main() -> int:
+fn main() -> i32:
     mut ui = UiNested(depth: 0, order: 0)
     with ui.panel():
         with ui.row():
@@ -2104,25 +2104,25 @@ proto Scope:
     exit: fn(mut self)
 
 struct EarlyContext:
-    depth: int
+    depth: i32
 
 bind EarlyContext as Scope:
     exit = pop
 
-fn row(mut ctx: EarlyContext) -> int:
+fn row(mut ctx: EarlyContext) -> i32:
     ctx.depth += 1
     return 1
 
 fn pop(mut ctx: EarlyContext):
     ctx.depth -= 1
 
-fn helper(mut ctx: EarlyContext) -> int:
+fn helper(mut ctx: EarlyContext) -> i32:
     with ctx.row():
         if ctx.depth == 1:
             return 77
     return 0
 
-fn main() -> int:
+fn main() -> i32:
     mut ctx = EarlyContext(depth: 0)
     res = helper(ctx)
     if res != 77:
@@ -2164,20 +2164,20 @@ proto Scope:
     exit: fn(mut self)
 
 struct ArenaContext:
-    watermark: int
+    watermark: i32
 
 bind ArenaContext as Scope:
     exit = restore
 
-fn checkpoint(mut a: ArenaContext) -> int:
+fn checkpoint(mut a: ArenaContext) -> i32:
     prev = a.watermark
     a.watermark += 100
     return prev
 
-fn restore(mut a: ArenaContext, prev: int):
+fn restore(mut a: ArenaContext, prev: i32):
     a.watermark = prev
 
-fn main() -> int:
+fn main() -> i32:
     mut a = ArenaContext(watermark: 50)
     with a.checkpoint():
         if a.watermark != 150:
@@ -2216,12 +2216,12 @@ fn main() -> int:
 fn test_scoped_container_without_bind_fails() {
     let src = r#"
 struct UnboundType:
-    val: int
+    val: i32
 
-fn action(mut u: UnboundType) -> int:
+fn action(mut u: UnboundType) -> i32:
     return 1
 
-fn main() -> int:
+fn main() -> i32:
     mut u = UnboundType(val: 0)
     with u.action():
         pass
@@ -2249,9 +2249,9 @@ fn main() -> int:
 fn test_alloc_bytes_returns_bounded_slice() {
     let src = r#"
 struct Arena:
-    id: int
+    id: i32
 
-fn main() -> int:
+fn main() -> i32:
     arena = Arena(id: 1)
     raw_buf: [u8] = arena.alloc_bytes(1024)
     raw_buf[0] = 42
@@ -2289,13 +2289,13 @@ fn main() -> int:
 fn test_alloc_slice_typed_elements() {
     let src = r#"
 struct Arena:
-    id: int
+    id: i32
 
 struct Node:
-    id: int
-    val: int
+    id: i32
+    val: i32
 
-fn main() -> int:
+fn main() -> i32:
     arena = Arena(id: 1)
     nodes: [Node] = arena.alloc_slice(Node, 16384)
     nodes[0] = Node(id: 7, val: 42)
@@ -2332,7 +2332,7 @@ fn main() -> int:
 fn test_alloc_provenance_tracking() {
     let src = r#"
 struct Arena:
-    id: int
+    id: i32
 
 fn valid_alloc_provenance(arena: Arena) -> [u8] from arena:
     return arena.alloc_bytes(1024)
@@ -2362,7 +2362,7 @@ fn invalid_alloc_provenance_mismatched_from(arena: Arena, other: Arena) -> [u8] 
 fn test_alloc_alu_operations_rejected() {
     let src = r#"
 struct Arena:
-    id: int
+    id: i32
 
 fn test_alu(arena: Arena):
     raw_buf: [u8] = arena.alloc_bytes(1024)
@@ -2390,9 +2390,9 @@ fn test_alu(arena: Arena):
 fn test_region_watermark_checkpoint_restore() {
     let src = r#"
 struct Arena:
-    id: int
+    id: i32
 
-fn main() -> int:
+fn main() -> i32:
     arena = Arena(id: 1)
     cp = neolang_region_checkpoint()
     buf1: [u8] = arena.alloc_bytes(512)
@@ -2434,7 +2434,7 @@ table Node(cap = 16384):
     value: i32
     weight: f32
 
-fn main() -> int:
+fn main() -> i32:
     nodes = Node(cap = 16384)
     if nodes.count == 0 && nodes.capacity == 16384:
         return 1
@@ -2489,7 +2489,7 @@ table Units(cap = 64):
     hp: f32
     team: i32
 
-fn main() -> int:
+fn main() -> i32:
     u1 = Units(128)
     u2 = Units(cap = 256)
     return u1.capacity + u2.capacity
@@ -2543,13 +2543,13 @@ table Enemies(cap = 32):
     health: f32
     armor: f32
 
-fn check_handle(enemies: Enemies, h: int) -> int:
+fn check_handle(enemies: Enemies, h: i32) -> i32:
     if enemy in enemies[h]:
         return 100
     else:
         return 0
 
-fn main() -> int:
+fn main() -> i32:
     enemies = Enemies(cap = 32)
     h1 = enemies.spawn()
     h2 = enemies.spawn()
@@ -2612,7 +2612,7 @@ sys step_sim(mut p: Particles, dt: f32):
     loop i in p.rows:
         p.x[i] += dt
 
-fn main() -> int:
+fn main() -> i32:
     pts = Particles(cap = 64)
     pts.spawn()
     pts.spawn()
@@ -2694,8 +2694,8 @@ fn div_f64(a: f64, b: f64) -> f64:
 fn neg_f64(a: f64) -> f64:
     return -a
 
-fn test_f32_ops() -> int:
-    mut score: int = 0
+fn test_f32_ops() -> i32:
+    mut score: i32 = 0
     a: f32 = 12.5
     b: f32 = 2.5
 
@@ -2740,8 +2740,8 @@ fn test_f32_ops() -> int:
 
     return score
 
-fn test_f64_ops() -> int:
-    mut score: int = 0
+fn test_f64_ops() -> i32:
+    mut score: i32 = 0
     a: f64 = 100.5
     b: f64 = 20.1
 
@@ -2794,7 +2794,7 @@ fn test_f64_ops() -> int:
 
     return score
 
-fn main() -> int:
+fn main() -> i32:
     print_f32(3.14)
     print_f64(2.718281828)
     s1 = test_f32_ops()
@@ -2858,7 +2858,7 @@ table Nodes(cap = 16):
     rect_x: f32
     rect_y: f32
 
-fn populate_and_read(nodes: Nodes) -> int:
+fn populate_and_read(nodes: Nodes) -> i32:
     nodes.rect_x[0] = 100.0
     nodes.rect_x[1] = 200.0
     nodes.rect_y[0] = 50.0
@@ -2866,7 +2866,7 @@ fn populate_and_read(nodes: Nodes) -> int:
     val_x0 = nodes.rect_x[0]
     val_x1 = nodes.rect_x[1]
     val_y1 = nodes.rect_y[1]
-    mut score: int = 0
+    mut score: i32 = 0
     if val_x0 == 100.0:
         score += 100
     if val_x1 == 200.0:
@@ -2875,7 +2875,7 @@ fn populate_and_read(nodes: Nodes) -> int:
         score += 75
     return score
 
-fn main() -> int:
+fn main() -> i32:
     nodes = Nodes(cap = 16)
     return populate_and_read(nodes)
 "#;
@@ -2928,20 +2928,20 @@ table Nodes(cap = 64):
     rect_x: f32
     rect_y: f32
 
-fn frame() -> int:
+fn frame() -> i32:
     nodes = Nodes(cap = 64)
     nodes.rect_x[0] = 42.0
     nodes.rect_y[0] = 84.0
     x = nodes.rect_x[0]
     y = nodes.rect_y[0]
-    mut score: int = 0
+    mut score: i32 = 0
     if x == 42.0:
         score += 42
     if y == 84.0:
         score += 84
     return score
 
-fn main() -> int:
+fn main() -> i32:
     cp = neolang_region_checkpoint()
     r1 = frame()
     neolang_region_restore(cp)
@@ -3005,14 +3005,14 @@ struct NodeSoA:
 fn wrap_soa(nodes: Nodes) -> NodeSoA from nodes:
     return NodeSoA(x: nodes.rect_x, y: nodes.rect_y)
 
-fn main() -> int:
+fn main() -> i32:
     nodes = Nodes(cap = 16)
     soa = wrap_soa(nodes)
     soa.x[0] = 55.0
     soa.y[0] = 45.0
     from_tbl_x = nodes.rect_x[0]
     from_soa_y = soa.y[0]
-    mut score: int = 0
+    mut score: i32 = 0
     if from_tbl_x == 55.0:
         score += 55
     if from_soa_y == 45.0:
@@ -3072,7 +3072,7 @@ sys sys_cull(mut n: Node, limit: f32):
     loop i in n.rows:
         n.alpha[i] = 0.0
 
-fn main() -> int:
+fn main() -> i32:
     a = 10
     b = 20
     c = 30
@@ -3134,8 +3134,8 @@ flags FlowDirection: u8:
     Right = 1
 
 struct Frame:
-    node_idx: int
-    flow: int
+    node_idx: i32
+    flow: i32
     x: f32
     y: f32
     cursor_x: f32
@@ -3148,7 +3148,7 @@ struct Frame:
 struct Ui:
     nodes: Node
     frames: [Frame]
-    depth: int
+    depth: i32
 
 fn pop(mut ui: Ui):
     if ui.depth > 0:
@@ -3195,10 +3195,10 @@ fn pop(mut ui: Ui):
 bind Ui as Scope:
     exit = pop
 
-fn emit_node(mut ui: Ui, w: f32, h: f32) -> int:
+fn emit_node(mut ui: Ui, w: f32, h: f32) -> i32:
     mut rx: f32 = 0.0
     mut ry: f32 = 0.0
-    mut p_idx: int = 0
+    mut p_idx: i32 = 0
 
     if ui.depth > 0:
         cur_depth = ui.depth - 1
@@ -3230,7 +3230,7 @@ fn emit_node(mut ui: Ui, w: f32, h: f32) -> int:
         ..default
     ))
 
-fn push_frame(mut ui: Ui, node_idx: int, flow: int, x: f32, y: f32, pad: f32, gap: f32):
+fn push_frame(mut ui: Ui, node_idx: i32, flow: i32, x: f32, y: f32, pad: f32, gap: f32):
     d = ui.depth
     ui.frames[d] = Frame(
         node_idx: node_idx,
@@ -3246,7 +3246,7 @@ fn push_frame(mut ui: Ui, node_idx: int, flow: int, x: f32, y: f32, pad: f32, ga
     )
     ui.depth += 1
 
-fn panel(mut ui: Ui) -> int:
+fn panel(mut ui: Ui) -> i32:
     set x: f32 = 20.0
     set y: f32 = 20.0
     set width: f32 = 300.0
@@ -3269,7 +3269,7 @@ fn panel(mut ui: Ui) -> int:
     ui.push_frame(idx, FlowDirection.Down, x, y, pad, gap)
     return idx
 
-fn row(mut ui: Ui) -> int:
+fn row(mut ui: Ui) -> i32:
     set pad: f32 = 4.0
     set gap: f32 = 10.0
 
@@ -3293,7 +3293,7 @@ fn row(mut ui: Ui) -> int:
     ui.push_frame(idx, FlowDirection.Right, rx, ry, pad, gap)
     return idx
 
-fn button(mut ui: Ui, label: str) -> int:
+fn button(mut ui: Ui, label: str) -> i32:
     set width: f32 = 120.0
     set height: f32 = 32.0
     return emit_node(ui, width, height)
@@ -3302,7 +3302,7 @@ sys sys_cull(mut n: Node, screen_w: f32):
     loop i in n.rows:
         n.alpha[i] = screen_w - n.rect_x[i]
 
-fn main() -> int:
+fn main() -> i32:
     nodes = Node(cap = 16384)
     frames: [Frame] = alloc_slice(Frame, 32)
     mut ui = Ui(nodes: nodes, frames: frames, depth: 0)
@@ -3317,7 +3317,7 @@ fn main() -> int:
     sys_cull(nodes, 800.0)
 
     tbl = ui.nodes
-    mut score: int = 0
+    mut score: i32 = 0
     if tbl.rect_w[2] == 188.0 && tbl.rect_h[2] == 33.0:
         score += 1
     if tbl.rect_y[5] == 111.0:

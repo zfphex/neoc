@@ -16,7 +16,7 @@ table Node(cap = 64):
     gap: f32 = 4.0
     color: u32 = 255
 
-fn main() -> int:
+fn main() -> i32:
     nodes = Node(cap = 64)
     mut n = Node.Row(..default)
     if n.id != 42 || n.parent != 5 || n.flags != 3:
@@ -85,7 +85,7 @@ table Widget(cap = 32):
     h: f32 = 50.0
     tag: i32 = 1
 
-fn main() -> int:
+fn main() -> i32:
     widgets = Widget(cap = 32)
     # Rust parity: construct row struct using Widget.Row with all fields or ..default
     w0 = Widget.Row(w: 200.0, h: 80.0, tag: 9)
@@ -148,7 +148,7 @@ table Item(cap = 16):
     b: f32 = 2.0
     c: i64 = 3
 
-fn main() -> int:
+fn main() -> i32:
     // Missing column 'c' without ..default should be rejected at compile time
     it = Item.Row(a: 10, b: 20.0)
     return 0
@@ -176,7 +176,7 @@ table Item(cap = 16):
     b: f32 = 2.0
     c: i64 = 3
 
-fn main() -> int:
+fn main() -> i32:
     items = Item(cap = 16)
     // Missing column 'c' without ..default should be rejected at compile time
     items.push(Item.Row(a: 10, b: 20.0))
@@ -207,7 +207,7 @@ table Element(cap = 16):
     h: f32 = 50.0
     tag: i32 = 0
 
-fn main() -> int:
+fn main() -> i32:
     elements = Element(cap = 16)
     idx0 = elements.push(Element.Row(
         x: 10.0,
@@ -278,7 +278,7 @@ fn test_named_args_in_method_call_rejected() {
 table Item(cap = 16):
     a: i32 = 1
 
-fn main() -> int:
+fn main() -> i32:
     items = Item(cap = 16)
     // Named arguments in method calls are invalid grammar (only allowed in struct literals)
     items.push(a: 10)

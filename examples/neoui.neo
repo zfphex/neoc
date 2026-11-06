@@ -37,8 +37,8 @@ struct State:
     bounds: Rect
 
 struct Frame:
-    quad_idx: int
-    flow: int
+    quad_idx: i32
+    flow: i32
     x: f32
     y: f32
     cursor_x: f32
@@ -51,10 +51,10 @@ struct Frame:
     clip_y: f32
     clip_w: f32
     clip_h: f32
-    frame_align: int
+    frame_align: i32
     scroll_y: f32
     pad_unused: f32
-    is_scroll: int
+    is_scroll: i32
 
 # ------------------------------------------------------------------------------
 # 2. Quad Table Schema (Direct flat draw commands in lexical arena)
@@ -77,7 +77,7 @@ table Quad(cap = 16384):
     # Text rendering support
     text: str = ""
     text_color: u32 = 0xFFFFFFFF
-    font_scale: int = 1
+    font_scale: i32 = 1
 
     # SIMD system channels
     alpha: f32 = 1.0
@@ -113,10 +113,10 @@ struct DamageTracker:
     prev_my: f32
     prev_down: bool
     prev_pressed: bool
-    prev_scroll_y: int
+    prev_scroll_y: i32
     force_redraw: bool
-    dirty_count: int
-    clean_count: int
+    dirty_count: i32
+    clean_count: i32
 
 fn damage_tracker_create() -> DamageTracker:
     return DamageTracker(
@@ -130,7 +130,7 @@ fn damage_tracker_create() -> DamageTracker:
         clean_count: 0
     )
 
-fn check_damage(mut tracker: DamageTracker, mx: f32, my: f32, m_down: bool, m_pressed: bool, scroll_y: int) -> bool:
+fn check_damage(mut tracker: DamageTracker, mx: f32, my: f32, m_down: bool, m_pressed: bool, scroll_y: i32) -> bool:
     mut is_dirty = false
     if tracker.force_redraw:
         is_dirty = true
@@ -165,14 +165,14 @@ fn request_repaint(mut tracker: DamageTracker):
 struct Ui:
     quads: Quad
     frames: [Frame]
-    depth: int
+    depth: i32
     mouse_x: f32
     mouse_y: f32
     mouse_down: bool
     mouse_pressed: bool
-    scroll_dy: int
+    scroll_dy: i32
 
-fn ui_create(quads: Quad, frames: [Frame], mx: f32, my: f32, m_down: bool, m_pressed: bool, s_dy: int) -> Ui from frames:
+fn ui_create(quads: Quad, frames: [Frame], mx: f32, my: f32, m_down: bool, m_pressed: bool, s_dy: i32) -> Ui from frames:
     return Ui(
         quads: quads,
         frames: frames,
@@ -273,7 +273,7 @@ bind Ui as Scope:
 # 5. Immediate Mode Quad Emission & Alignment
 # ------------------------------------------------------------------------------
 
-fn emit_quad(mut ui: Ui, w: f32, h: f32, color: int, corner_radius: f32) -> int:
+fn emit_quad(mut ui: Ui, w: f32, h: f32, color: i32, corner_radius: f32) -> i32:
     mut rx: f32 = 0.0
     mut ry: f32 = 0.0
     mut cx: f32 = 0.0
@@ -373,15 +373,15 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: int, corner_radius: f32) -> int:
 # 6. Scoped Containers (Panel, Row, ScrollFrame)
 # ------------------------------------------------------------------------------
 
-fn panel(mut ui: Ui) -> int:
+fn panel(mut ui: Ui) -> i32:
     set x: f32 = 0.0
     set y: f32 = 0.0
     set width: f32 = 320.0
     set height: f32 = 400.0
     set pad: f32 = 12.0
     set gap: f32 = 8.0
-    set color: int = 0x24273A
-    set align: int = 0
+    set color: i32 = 0x24273A
+    set align: i32 = 0
 
     idx = ui.quads.push(Quad.Row(
         rect_x: x,
@@ -420,10 +420,10 @@ fn panel(mut ui: Ui) -> int:
     ui.depth += 1
     return idx
 
-fn row(mut ui: Ui) -> int:
+fn row(mut ui: Ui) -> i32:
     set pad: f32 = 4.0
     set gap: f32 = 8.0
-    set align: int = 0
+    set align: i32 = 0
 
     cur_d = ui.depth - 1
     rx = ui.frames[cur_d].x + ui.frames[cur_d].pad
@@ -470,15 +470,15 @@ fn row(mut ui: Ui) -> int:
     ui.depth += 1
     return idx
 
-fn scroll_frame(mut ui: Ui, scroll_y: f32) -> int:
+fn scroll_frame(mut ui: Ui, scroll_y: f32) -> i32:
     set x: f32 = 0.0
     set y: f32 = 0.0
     set width: f32 = 300.0
     set height: f32 = 140.0
     set pad: f32 = 8.0
     set gap: f32 = 6.0
-    set color: int = 0x1E2030
-    set align: int = 0
+    set color: i32 = 0x1E2030
+    set align: i32 = 0
 
     mut rx = x
     mut ry = y
@@ -588,7 +588,7 @@ fn size(mut ui: Ui, w: f32, h: f32) -> Ui from ui:
     ui.frames[cur_d].clip_h = h
     return ui
 
-fn align(mut ui: Ui, val: int) -> Ui from ui:
+fn align(mut ui: Ui, val: i32) -> Ui from ui:
     cur_d = ui.depth - 1
     ui.frames[cur_d].frame_align = val
     return ui
@@ -600,7 +600,7 @@ fn align(mut ui: Ui, val: int) -> Ui from ui:
 fn button(mut ui: Ui, label: str) -> State:
     set width: f32 = 120.0
     set height: f32 = 32.0
-    set color: int = 0x363A4F
+    set color: i32 = 0x363A4F
 
     idx = emit_quad(ui, width, height, color, 6.0)
     tbl = ui.quads
@@ -627,8 +627,8 @@ fn button(mut ui: Ui, label: str) -> State:
     )
 
 fn label(mut ui: Ui, text: str) -> State:
-    set font_scale: int = 1
-    set color: int = 0xCAD3F5
+    set font_scale: i32 = 1
+    set color: i32 = 0xCAD3F5
 
     tlen = str_len(text)
     w = (tlen * 8 * font_scale) as f32
@@ -653,9 +653,9 @@ fn label(mut ui: Ui, text: str) -> State:
 
 fn checkbox(mut ui: Ui, label: str, checked: bool) -> bool:
     set size: f32 = 20.0
-    set box_color: int = 0x313244
-    set check_color: int = 0xA6E3A1
-    set label_color: int = 0xCAD3F5
+    set box_color: i32 = 0x313244
+    set check_color: i32 = 0xA6E3A1
+    set label_color: i32 = 0xCAD3F5
 
     tlen = str_len(label)
     spacing = 8.0
@@ -739,8 +739,8 @@ fn checkbox(mut ui: Ui, label: str, checked: bool) -> bool:
 fn slider(mut ui: Ui, value: f32) -> f32:
     set width: f32 = 200.0
     set height: f32 = 18.0
-    set track_color: int = 0x1E2030
-    set handle_color: int = 0x8AADF4
+    set track_color: i32 = 0x1E2030
+    set handle_color: i32 = 0x8AADF4
 
     track_idx = emit_quad(ui, width, height, track_color, 4.0)
     tbl = ui.quads
@@ -843,7 +843,7 @@ fn math_sqrt_f32(x: f32) -> f32:
     g = 0.5 * (g + x / g)
     return g
 
-fn blend_color(fg: int, bg: int, alpha: f32) -> int:
+fn blend_color(fg: i32, bg: i32, alpha: f32) -> i32:
     if alpha >= 1.0:
         return fg
     if alpha <= 0.0:
@@ -857,9 +857,9 @@ fn blend_color(fg: int, bg: int, alpha: f32) -> int:
     b_bg = bg & 255
 
     inv = 1.0 - alpha
-    r = ((r_fg as f32) * alpha + (r_bg as f32) * inv) as int
-    g = ((g_fg as f32) * alpha + (g_bg as f32) * inv) as int
-    b = ((b_fg as f32) * alpha + (b_bg as f32) * inv) as int
+    r = ((r_fg as f32) * alpha + (r_bg as f32) * inv) as i32
+    g = ((g_fg as f32) * alpha + (g_bg as f32) * inv) as i32
+    b = ((b_fg as f32) * alpha + (b_bg as f32) * inv) as i32
 
     return (r << 16) | (g << 8) | b
 
@@ -867,7 +867,7 @@ fn blend_color(fg: int, bg: int, alpha: f32) -> int:
 # 10. Software Rasterizer (SDF Rounded Corners, Bitmap Text & Clipping)
 # ------------------------------------------------------------------------------
 
-fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: int, color: int, clip: Rect):
+fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: i32, color: i32, clip: Rect):
     tlen = str_len(text)
     if tlen <= 0:
         return
@@ -894,11 +894,11 @@ fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: i
                             if ((row_byte >> (7 - col)) & 1) != 0:
                                 lx = char_x + (col * font_scale) as f32
                                 if lx >= cx0 && (lx + (font_scale as f32)) <= cx1:
-                                    sx = (lx * (win_scale as f32)) as int
-                                    sy = (row_y * (win_scale as f32)) as int
+                                    sx = (lx * (win_scale as f32)) as i32
+                                    sy = (row_y * (win_scale as f32)) as i32
                                     win.fill_rect(sx, sy, eff_scale, eff_scale, color)
 
-fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: int, bg_color: int, clip: Rect):
+fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_color: i32, clip: Rect):
     s = win.scale_factor() as f32
     mut rad = radius
     max_rad = math_min_f32(bounds.w * 0.5, bounds.h * 0.5)
@@ -906,23 +906,23 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: int, bg_co
         rad = max_rad
 
     # Physical coordinates
-    px0 = (bounds.x * s) as int
-    py0 = (bounds.y * s) as int
-    pw = (bounds.w * s) as int
-    ph = (bounds.h * s) as int
-    pr = (rad * s) as int
+    px0 = (bounds.x * s) as i32
+    py0 = (bounds.y * s) as i32
+    pw = (bounds.w * s) as i32
+    ph = (bounds.h * s) as i32
+    pr = (rad * s) as i32
 
     # Physical clipping
-    cx0 = (clip.x * s) as int
-    cy0 = (clip.y * s) as int
-    cx1 = ((clip.x + clip.w) * s) as int
-    cy1 = ((clip.y + clip.h) * s) as int
+    cx0 = (clip.x * s) as i32
+    cy0 = (clip.y * s) as i32
+    cx1 = ((clip.x + clip.w) * s) as i32
+    cy1 = ((clip.y + clip.h) * s) as i32
 
     if pr <= 1:
-        vx0 = math_max_f32(px0 as f32, cx0 as f32) as int
-        vy0 = math_max_f32(py0 as f32, cy0 as f32) as int
-        vx1 = math_min_f32((px0 + pw) as f32, cx1 as f32) as int
-        vy1 = math_min_f32((py0 + ph) as f32, cy1 as f32) as int
+        vx0 = math_max_f32(px0 as f32, cx0 as f32) as i32
+        vy0 = math_max_f32(py0 as f32, cy0 as f32) as i32
+        vx1 = math_min_f32((px0 + pw) as f32, cx1 as f32) as i32
+        vy1 = math_min_f32((py0 + ph) as f32, cy1 as f32) as i32
         if vx1 > vx0 && vy1 > vy0:
             win.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, color)
         return
@@ -932,10 +932,10 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: int, bg_co
     by1 = py0 + ph - pr
     bx0 = px0
     bx1 = px0 + pw
-    v_by0 = math_max_f32(by0 as f32, cy0 as f32) as int
-    v_by1 = math_min_f32(by1 as f32, cy1 as f32) as int
-    v_bx0 = math_max_f32(bx0 as f32, cx0 as f32) as int
-    v_bx1 = math_min_f32(bx1 as f32, cx1 as f32) as int
+    v_by0 = math_max_f32(by0 as f32, cy0 as f32) as i32
+    v_by1 = math_min_f32(by1 as f32, cy1 as f32) as i32
+    v_bx0 = math_max_f32(bx0 as f32, cx0 as f32) as i32
+    v_bx1 = math_min_f32(bx1 as f32, cx1 as f32) as i32
     if v_bx1 > v_bx0 && v_by1 > v_by0:
         win.fill_rect(v_bx0, v_by0, v_bx1 - v_bx0, v_by1 - v_by0, color)
 
@@ -944,10 +944,10 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: int, bg_co
     ty1 = py0 + pr
     tx0 = px0 + pr
     tx1 = px0 + pw - pr
-    v_ty0 = math_max_f32(ty0 as f32, cy0 as f32) as int
-    v_ty1 = math_min_f32(ty1 as f32, cy1 as f32) as int
-    v_tx0 = math_max_f32(tx0 as f32, cx0 as f32) as int
-    v_tx1 = math_min_f32(tx1 as f32, cx1 as f32) as int
+    v_ty0 = math_max_f32(ty0 as f32, cy0 as f32) as i32
+    v_ty1 = math_min_f32(ty1 as f32, cy1 as f32) as i32
+    v_tx0 = math_max_f32(tx0 as f32, cx0 as f32) as i32
+    v_tx1 = math_min_f32(tx1 as f32, cx1 as f32) as i32
     if v_tx1 > v_tx0 && v_ty1 > v_ty0:
         win.fill_rect(v_tx0, v_ty0, v_tx1 - v_tx0, v_ty1 - v_ty0, color)
 
@@ -956,10 +956,10 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: int, bg_co
     ly1 = py0 + ph
     lx0 = px0 + pr
     lx1 = px0 + pw - pr
-    v_ly0 = math_max_f32(ly0 as f32, cy0 as f32) as int
-    v_ly1 = math_min_f32(ly1 as f32, cy1 as f32) as int
-    v_lx0 = math_max_f32(lx0 as f32, cx0 as f32) as int
-    v_lx1 = math_min_f32(lx1 as f32, cx1 as f32) as int
+    v_ly0 = math_max_f32(ly0 as f32, cy0 as f32) as i32
+    v_ly1 = math_min_f32(ly1 as f32, cy1 as f32) as i32
+    v_lx0 = math_max_f32(lx0 as f32, cx0 as f32) as i32
+    v_lx1 = math_min_f32(lx1 as f32, cx1 as f32) as i32
     if v_lx1 > v_lx0 && v_ly1 > v_ly0:
         win.fill_rect(v_lx0, v_ly0, v_lx1 - v_lx0, v_ly1 - v_ly0, color)
 
@@ -1000,7 +1000,7 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: int, bg_co
                 if x_br >= cx0 && x_br < cx1 && y_br >= cy0 && y_br < cy1:
                     win.fill_rect(x_br, y_br, 1, 1, c)
 
-fn render_frame(win: Window, quads: Quad, bg_color: int):
+fn render_frame(win: Window, quads: Quad, bg_color: i32):
     # Pass 1: SIMD Culling
     sys_cull_quads(quads, win.width() as f32)
 
@@ -1018,7 +1018,7 @@ fn render_frame(win: Window, quads: Quad, bg_color: int):
             ch = quads.clip_h[i]
             clip = Rect(x: cx, y: cy, w: cw, h: ch)
 
-            col = quads.color[i] as int
+            col = quads.color[i] as i32
             rad = quads.corner_radius[i]
 
             bounds = Rect(x: rx, y: ry, w: rw, h: rh)
@@ -1040,9 +1040,9 @@ fn render_frame(win: Window, quads: Quad, bg_color: int):
                     tx = rx + math_max_f32(0.0, (rw - t_w) * 0.5)
                     ty = ry + math_max_f32(0.0, (rh - t_h) * 0.5)
 
-                render_text(win, t, tx, ty, f_scale, quads.text_color[i] as int, clip)
+                render_text(win, t, tx, ty, f_scale, quads.text_color[i] as i32, clip)
 
-fn render_quad_band(win: Window, quads: Quad, i: int, band_y0: f32, band_y1: f32, bg_color: int):
+fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32, bg_color: i32):
     rx = quads.rect_x[i]
     ry = quads.rect_y[i]
     rw = quads.rect_w[i]
@@ -1064,7 +1064,7 @@ fn render_quad_band(win: Window, quads: Quad, i: int, band_y0: f32, band_y1: f32
         return
 
     clip = Rect(x: cx, y: band_cy0, w: cw, h: band_cy1 - band_cy0)
-    col = quads.color[i] as int
+    col = quads.color[i] as i32
     rad = quads.corner_radius[i]
 
     bounds = Rect(x: rx, y: ry, w: rw, h: rh)
@@ -1085,9 +1085,9 @@ fn render_quad_band(win: Window, quads: Quad, i: int, band_y0: f32, band_y1: f32
             tx = rx + math_max_f32(0.0, (rw - t_w) * 0.5)
             ty = ry + math_max_f32(0.0, (rh - t_h) * 0.5)
 
-        render_text(win, t, tx, ty, f_scale, quads.text_color[i] as int, clip)
+        render_text(win, t, tx, ty, f_scale, quads.text_color[i] as i32, clip)
 
-fn render_frame_parallel(win: Window, quads: Quad, bg_color: int, band_height: int):
+fn render_frame_parallel(win: Window, quads: Quad, bg_color: i32, band_height: i32):
     # Pass 1: Pipeline Culling & System passes
     sys_cull_quads(quads, win.width() as f32)
 

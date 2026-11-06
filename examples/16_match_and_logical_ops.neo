@@ -1,10 +1,10 @@
 enum Shape:
     Point
-    Circle(int)
+    Circle(i32)
 
 # Returns numeric code for classification:
 # 0 -> zero, 1 -> small (1|2|3), 2 -> medium (4..10), 3 -> huge (>100), 4 -> other
-fn classify_number(n: int) -> int:
+fn classify_number(n: i32) -> i32:
     match n:
         0:
             return 0
@@ -17,7 +17,7 @@ fn classify_number(n: int) -> int:
         _:
             return 4
 
-fn describe_shape(s: Shape) -> int:
+fn describe_shape(s: Shape) -> i32:
     match s:
         Shape.Point:
             return 0
@@ -26,7 +26,7 @@ fn describe_shape(s: Shape) -> int:
         Shape.Circle(r):
             return r
 
-fn check_eligibility(age: int, score: int, has_pass: bool) -> int:
+fn check_eligibility(age: i32, score: i32, has_pass: bool) -> i32:
     if age >= 18 && score >= 80 || has_pass:
         return 1
     else if age >= 16 && (score >= 90 || has_pass):
@@ -36,7 +36,7 @@ fn check_eligibility(age: int, score: int, has_pass: bool) -> int:
     else:
         return 0
 
-fn main() -> int:
+fn main() -> i32:
     # 1. Match patterns: literals, or-patterns, ranges, guards, and wildcard
     c0 = classify_number(0)
     c2 = classify_number(2)

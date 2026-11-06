@@ -67,7 +67,7 @@ flags NodeFlags:
     Scrollable
     ClipChildren
 
-fn main() -> int:
+fn main() -> i32:
     c = NodeFlags.Container
     k = NodeFlags.Clickable
     s = NodeFlags.Scrollable
@@ -87,7 +87,7 @@ flags NodeFlags:
     Scrollable
     ClipChildren
 
-fn main() -> int:
+fn main() -> i32:
     mask = NodeFlags.Container | NodeFlags.Clickable
     return mask
 "#;
@@ -104,12 +104,12 @@ flags NodeFlags:
     Scrollable
     ClipChildren
 
-fn has_flag(mask: int, flag: int) -> int:
+fn has_flag(mask: i32, flag: i32) -> i32:
     if (mask & flag) != 0:
         return 1
     return 0
 
-fn main() -> int:
+fn main() -> i32:
     mask = NodeFlags.Container | NodeFlags.Scrollable
     has_c = has_flag(mask, NodeFlags.Container)
     has_k = has_flag(mask, NodeFlags.Clickable)
@@ -129,7 +129,7 @@ flags WindowFlags: u16:
     Fullscreen = 4
     Default = Resizable | Closable
 
-fn main() -> int:
+fn main() -> i32:
     f = WindowFlags.Default
     return f
 "#;
@@ -145,7 +145,7 @@ flags Perms:
     Write
     Exec
 
-fn main() -> int:
+fn main() -> i32:
     all = Perms.Read | Perms.Write | Perms.Exec
     no_write = all ^ Perms.Write
     return no_write
@@ -157,7 +157,7 @@ fn main() -> int:
 #[test]
 fn test_bitwise_shift_operators() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     a = 1 << 4
     b = 32 >> 2
     return a + b
@@ -175,9 +175,9 @@ flags NodeFlags: u16:
 
 struct Node:
     flags: u16
-    width: int
+    width: i32
 
-fn main() -> int:
+fn main() -> i32:
     n = Node(flags: NodeFlags.Container | NodeFlags.Clickable, width: 100)
     return n.flags + n.width
 "#;
@@ -192,7 +192,7 @@ flags NodeFlags:
     Container
     Clickable
 
-fn main() -> int:
+fn main() -> i32:
     return NodeFlags.Invalid
 "#;
     let mut tokens = Tokens::new();

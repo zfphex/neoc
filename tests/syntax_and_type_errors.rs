@@ -60,7 +60,7 @@ fn test_syntax_error_fn_invalid_colon_token() {
 
 #[test]
 fn test_sema_error_missing_return_value() {
-    let src = "fn main() -> int:\n    x = 42\n";
+    let src = "fn main() -> i32:\n    x = 42\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected return error for non-void function without return");
     assert!(
@@ -72,7 +72,7 @@ fn test_sema_error_missing_return_value() {
 
 #[test]
 fn test_sema_error_empty_body_in_typed_function() {
-    let src = "fn main() -> int:\n";
+    let src = "fn main() -> i32:\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected return error for empty function body");
     assert!(
@@ -84,14 +84,14 @@ fn test_sema_error_empty_body_in_typed_function() {
 
 #[test]
 fn test_implicit_return_trailing_expression() {
-    let src = "fn add(a: int, b: int) -> int:\n    a + b\n";
+    let src = "fn add(a: i32, b: i32) -> i32:\n    a + b\n";
     let errors = collect_all_errors(src);
     assert!(errors.is_empty(), "Expected implicit return to be valid, found errors: {:?}", errors);
 }
 
 #[test]
 fn test_implicit_return_type_mismatch() {
-    let src = "fn main() -> int:\n    \"string\"\n";
+    let src = "fn main() -> i32:\n    \"string\"\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected implicit return type mismatch error");
     assert!(
@@ -103,14 +103,14 @@ fn test_implicit_return_type_mismatch() {
 
 #[test]
 fn test_implicit_return_if_else() {
-    let src = "fn choose(c: bool, a: int, b: int) -> int:\n    if c:\n        a\n    else:\n        b\n";
+    let src = "fn choose(c: bool, a: i32, b: i32) -> i32:\n    if c:\n        a\n    else:\n        b\n";
     let errors = collect_all_errors(src);
     assert!(errors.is_empty(), "Expected implicit return in if-else to be valid, found errors: {:?}", errors);
 }
 
 #[test]
 fn test_sema_error_return_type_mismatch() {
-    let src = "fn main() -> int:\n    return \"string\"\n";
+    let src = "fn main() -> i32:\n    return \"string\"\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected return type mismatch error");
     assert!(
@@ -122,7 +122,7 @@ fn test_sema_error_return_type_mismatch() {
 
 #[test]
 fn test_sema_error_missing_else_branch_in_typed_fn() {
-    let src = "fn check(x: int) -> int:\n    if x > 0:\n        return 1\n";
+    let src = "fn check(x: i32) -> i32:\n    if x > 0:\n        return 1\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected return error when 'else' branch is missing in typed fn");
     assert!(
@@ -134,7 +134,7 @@ fn test_sema_error_missing_else_branch_in_typed_fn() {
 
 #[test]
 fn test_sema_error_invariant_type_mismatch_assignment() {
-    let src = "fn main() -> int:\n    mut a: int = 10\n    b: bool = true\n    a = b\n    return a\n";
+    let src = "fn main() -> i32:\n    mut a: i32 = 10\n    b: bool = true\n    a = b\n    return a\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected type mismatch on invariant assignment");
     assert!(
@@ -146,7 +146,7 @@ fn test_sema_error_invariant_type_mismatch_assignment() {
 
 #[test]
 fn test_sema_error_binary_op_strict_invariant_types() {
-    let src = "fn main() -> int:\n    x = 10\n    y = true\n    z = x + y\n    return 0\n";
+    let src = "fn main() -> i32:\n    x = 10\n    y = true\n    z = x + y\n    return 0\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected operand type mismatch error");
     assert!(
@@ -158,7 +158,7 @@ fn test_sema_error_binary_op_strict_invariant_types() {
 
 #[test]
 fn test_syntax_error_file_scope_unexpected_token_recovery() {
-    let src = "42 + 99\nfn foo() -> int:\n    return 1\n";
+    let src = "42 + 99\nfn foo() -> i32:\n    return 1\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected unexpected token at file scope");
     assert!(
@@ -194,7 +194,7 @@ fn test_sema_error_unknown_return_type() {
 
 #[test]
 fn test_sema_error_var_decl_type_mismatch() {
-    let src = "fn foo() -> int:\n    x: int = \"hello\"\n    return x\n";
+    let src = "fn foo() -> i32:\n    x: i32 = \"hello\"\n    return x\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected variable declaration type mismatch");
     assert!(
@@ -206,7 +206,7 @@ fn test_sema_error_var_decl_type_mismatch() {
 
 #[test]
 fn test_sema_error_call_argument_type_mismatch() {
-    let src = "fn callee(a: int) -> int:\n    return a\nfn caller() -> int:\n    return callee(\"bad\")\n";
+    let src = "fn callee(a: i32) -> i32:\n    return a\nfn caller() -> i32:\n    return callee(\"bad\")\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected argument type mismatch");
     assert!(
@@ -218,7 +218,7 @@ fn test_sema_error_call_argument_type_mismatch() {
 
 #[test]
 fn test_sema_error_call_argument_count_mismatch() {
-    let src = "fn callee(a: int, b: int) -> int:\n    return a + b\nfn caller() -> int:\n    return callee(10)\n";
+    let src = "fn callee(a: i32, b: i32) -> i32:\n    return a + b\nfn caller() -> i32:\n    return callee(10)\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected argument count mismatch");
     assert!(
@@ -242,7 +242,7 @@ fn test_sema_error_strict_equality_type_mismatch() {
 
 #[test]
 fn test_error_undefined_function_call() {
-    let src = "fn main() -> int:\n    bad_function_call(1, 2)\n    return 0\n";
+    let src = "fn main() -> i32:\n    bad_function_call(1, 2)\n    return 0\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected error for undefined function call");
     assert!(
@@ -254,7 +254,7 @@ fn test_error_undefined_function_call() {
 
 #[test]
 fn test_error_field_access_on_non_struct() {
-    let src = "fn main() -> int:\n    x = 42\n    return x.foo\n";
+    let src = "fn main() -> i32:\n    x = 42\n    return x.foo\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected error for accessing field on integer");
     assert!(
@@ -266,7 +266,7 @@ fn test_error_field_access_on_non_struct() {
 
 #[test]
 fn test_error_indexing_non_indexable() {
-    let src = "fn main() -> int:\n    b = true\n    return b[0]\n";
+    let src = "fn main() -> i32:\n    b = true\n    return b[0]\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected error for indexing boolean");
     assert!(
@@ -278,7 +278,7 @@ fn test_error_indexing_non_indexable() {
 
 #[test]
 fn test_error_undefined_method_call() {
-    let src = "fn main() -> int:\n    x = 42\n    return x.nonexistent_method()\n";
+    let src = "fn main() -> i32:\n    x = 42\n    return x.nonexistent_method()\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected error for calling undefined method");
     assert!(
@@ -290,7 +290,7 @@ fn test_error_undefined_method_call() {
 
 #[test]
 fn test_error_undefined_variable_in_expression() {
-    let src = "fn main() -> int:\n    return undefined_var + 1\n";
+    let src = "fn main() -> i32:\n    return undefined_var + 1\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected error for undefined variable");
     assert!(
@@ -302,7 +302,7 @@ fn test_error_undefined_variable_in_expression() {
 
 #[test]
 fn test_error_non_exhaustive_match_enum() {
-    let src = "enum Color:\n    Red\n    Green\n    Blue\nfn main() -> int:\n    c = Color.Red\n    match c:\n        Color.Red:\n            return 1\n    return 0\n";
+    let src = "enum Color:\n    Red\n    Green\n    Blue\nfn main() -> i32:\n    c = Color.Red\n    match c:\n        Color.Red:\n            return 1\n    return 0\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected error for non-exhaustive match");
     assert!(
@@ -314,9 +314,9 @@ fn test_error_non_exhaustive_match_enum() {
 
 #[test]
 fn test_error_field_assignment_type_mismatch() {
-    let src = "struct Point:\n    x: int\n    y: int\nfn main() -> int:\n    p = Point(x: 1, y: 2)\n    p.x = \"string\"\n    return 0\n";
+    let src = "struct Point:\n    x: i32\n    y: i32\nfn main() -> i32:\n    p = Point(x: 1, y: 2)\n    p.x = \"string\"\n    return 0\n";
     let errors = collect_all_errors(src);
-    assert!(!errors.is_empty(), "Expected error for assigning string to int field");
+    assert!(!errors.is_empty(), "Expected error for assigning string to i32 field");
     assert!(
         errors.iter().any(|e| e.contains("Cannot assign Str to field 'x' of type I32")),
         "Actual errors: {:?}",
@@ -326,7 +326,7 @@ fn test_error_field_assignment_type_mismatch() {
 
 #[test]
 fn test_error_struct_call_unknown_field() {
-    let src = "struct Point:\n    x: int\n    y: int\nfn main() -> int:\n    p = Point(x: 1, z: 2)\n    return 0\n";
+    let src = "struct Point:\n    x: i32\n    y: i32\nfn main() -> i32:\n    p = Point(x: 1, z: 2)\n    return 0\n";
     let errors = collect_all_errors(src);
     assert!(!errors.is_empty(), "Expected error for initializing struct with unknown field");
     assert!(
@@ -340,13 +340,13 @@ fn test_error_struct_call_unknown_field() {
 fn test_error_double_mutable_borrow_in_call() {
     let src = r#"
 struct Point:
-    x: int
-    y: int
+    x: i32
+    y: i32
 
 fn mutate_both(mut a: Point, mut b: Point):
     a.x += 1
 
-fn main() -> int:
+fn main() -> i32:
     p = Point(x: 1, y: 2)
     mutate_both(p, p)
     return 0
@@ -364,13 +364,13 @@ fn main() -> int:
 fn test_error_use_after_move_inside_if() {
     let src = r#"
 struct Point:
-    x: int
-    y: int
+    x: i32
+    y: i32
 
 fn consume(own p: Point):
     pass
 
-fn main() -> int:
+fn main() -> i32:
     p = Point(x: 1, y: 2)
     if true:
         consume(p)
@@ -502,4 +502,24 @@ fn test_semantic_binary_type_mismatch_shows_source_location_and_snippet() {
     assert!(err.contains("return a + b"), "Expected line 4 snippet, got:\n{}", err);
     assert!(err.contains("^~~~~"), "Expected caret pointer under a + b, got:\n{}", err);
 }
+
+#[test]
+fn test_removed_type_aliases_rejected() {
+    for removed_ty in &["int", "b8", "float", "String"] {
+        let src = format!("fn test_alias(x: {}) -> {}:\n    return x\n", removed_ty, removed_ty);
+        let errors = collect_all_errors(&src);
+        assert!(
+            !errors.is_empty(),
+            "Expected error for removed type alias '{}', got none",
+            removed_ty
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("has unknown return type") || e.contains("has unknown type")),
+            "Expected unknown type error for '{}', got: {:?}",
+            removed_ty,
+            errors
+        );
+    }
+}
+
 

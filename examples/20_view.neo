@@ -25,7 +25,7 @@ sys step_moving(mut m: Moving, dt: f32):
         m.pos.x[i] += m.vel.x[i] * dt
         m.pos.y[i] += m.vel.y[i] * dt
 
-fn main() -> int:
+fn main() -> i32:
     # Create an Asteroids table with full columns (id, mass, pos, vel)
     a = Asteroids(cap = 64)
 

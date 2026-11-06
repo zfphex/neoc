@@ -1,7 +1,7 @@
 # 18_par_for.neo - Parallel For Loops with Chunked Work-Stealing
 # Demonstrates 'par for' distributing loop iterations across CPU worker threads.
 
-fn main() -> int:
+fn main() -> i32:
     mut total_processed = 0
 
     # The compiler outlines the loop body into a chunk worker trampoline

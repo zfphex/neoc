@@ -80,7 +80,7 @@ fn collect_sema_errors(src: &str) -> Vec<String> {
 
 #[test]
 fn test_cast_precedence_in_ast() {
-    let src = "fn main() -> int:\n    x = 10 as f64 * 2.0\n    return 0\n";
+    let src = "fn main() -> i32:\n    x = 10 as f64 * 2.0\n    return 0\n";
     let mut tokens = Tokens::new();
     let mut lexer = Lexer::new(src);
     lexer.lex(&mut tokens);
@@ -128,12 +128,12 @@ fn test_cast_chained_in_ast() {
 #[test]
 fn test_cast_integer_narrowing_and_truncation() {
     let src = r#"
-fn main() -> int:
-    a: int = 257
+fn main() -> i32:
+    a: i32 = 257
     b = a as u8
-    c: int = 65538
+    c: i32 = 65538
     d = c as u16
-    return (b as int) * 100 + (d as int)
+    return (b as i32) * 100 + (d as i32)
 "#;
     let res = compile_and_run(src);
     // 257 as u8 = 1
@@ -145,7 +145,7 @@ fn main() -> int:
 #[test]
 fn test_cast_signed_sign_extension() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     val: i8 = -5
     val64 = val as i64
     if val64 == -5:
@@ -159,7 +159,7 @@ fn main() -> int:
 #[test]
 fn test_cast_signed_to_unsigned_reinterpret() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     neg: i8 = -1
     u = neg as u32
     if u == 4294967295:
@@ -173,11 +173,11 @@ fn main() -> int:
 #[test]
 fn test_cast_bool_to_integer() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     t: bool = true
     f: bool = false
-    ti = t as int
-    fi = f as int
+    ti = t as i32
+    fi = f as i32
     return ti * 10 + fi
 "#;
     let res = compile_and_run(src);
@@ -185,26 +185,26 @@ fn main() -> int:
 }
 
 #[test]
-fn test_cast_int_to_float_and_arithmetic() {
+fn test_cast_i32_to_float_and_arithmetic() {
     let src = r#"
-fn main() -> int:
-    val: int = 15
+fn main() -> i32:
+    val: i32 = 15
     f = val as f32
     product = f * 2.0
-    return product as int
+    return product as i32
 "#;
     let res = compile_and_run(src);
     assert_eq!(res, 30);
 }
 
 #[test]
-fn test_cast_float_to_int_truncation() {
+fn test_cast_float_to_i32_truncation() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     a: f64 = 42.85
     b: f64 = -10.9
-    ai = a as int
-    bi = b as int
+    ai = a as i32
+    bi = b as i32
     return ai + bi
 "#;
     let res = compile_and_run(src);
@@ -215,11 +215,11 @@ fn main() -> int:
 #[test]
 fn test_cast_float_widening_and_narrowing() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     small: f32 = 1.5
     wide = small as f64
     back = wide as f32
-    return (back * 10.0) as int
+    return (back * 10.0) as i32
 "#;
     let res = compile_and_run(src);
     assert_eq!(res, 15);
@@ -228,9 +228,9 @@ fn main() -> int:
 #[test]
 fn test_cast_identity_no_op() {
     let src = r#"
-fn main() -> int:
-    x: int = 123
-    y = x as int
+fn main() -> i32:
+    x: i32 = 123
+    y = x as i32
     return y
 "#;
     let res = compile_and_run(src);
@@ -238,25 +238,25 @@ fn main() -> int:
 }
 
 #[test]
-fn test_sema_error_cast_int_to_bool_rejected() {
+fn test_sema_error_cast_i32_to_bool_rejected() {
     let src = r#"
-fn main() -> int:
-    x: int = 1
+fn main() -> i32:
+    x: i32 = 1
     b = x as bool
     return 0
 "#;
     let errors = collect_sema_errors(src);
     assert!(
         errors.iter().any(|e| e.contains("Cannot cast type I32 to Bool")),
-        "Expected int to bool cast error, got: {:?}",
+        "Expected i32 to bool cast error, got: {:?}",
         errors
     );
 }
 
 #[test]
-fn test_sema_error_cast_bool_to_float_rejected() {
+fn test_sema_error_cast_bool_to_f32_rejected() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     b: bool = true
     f = b as f32
     return 0
@@ -264,7 +264,7 @@ fn main() -> int:
     let errors = collect_sema_errors(src);
     assert!(
         errors.iter().any(|e| e.contains("Cannot cast type Bool to F32")),
-        "Expected bool to float cast error, got: {:?}",
+        "Expected bool to f32 cast error, got: {:?}",
         errors
     );
 }
@@ -273,12 +273,12 @@ fn main() -> int:
 fn test_sema_error_cast_struct_rejected() {
     let src = r#"
 struct Point:
-    x: int
-    y: int
+    x: i32
+    y: i32
 
-fn main() -> int:
+fn main() -> i32:
     p = Point(x: 1, y: 2)
-    n = p as int
+    n = p as i32
     return 0
 "#;
     let errors = collect_sema_errors(src);

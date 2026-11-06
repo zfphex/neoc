@@ -36,7 +36,7 @@ pipeline simulate_frame(p: Particles, dt: f32):
     decay_health(p, 0.5)
     render_particles(p)
 
-fn main() -> int:
+fn main() -> i32:
     return 42
 "#;
 
@@ -94,7 +94,7 @@ sys invalid_access(mut m: Moving):
     par for m in m:
         m.mass += 1.0
 
-fn main() -> int:
+fn main() -> i32:
     return 1
 "#;
 
@@ -177,13 +177,13 @@ fn test_table_append_all_storage() {
 #[test]
 fn test_par_for_jit_execution() {
     let src = r#"
-fn sum_parallel() -> int:
+fn sum_parallel() -> i32:
     mut total = 0
     par for i in 0..1000:
         total += 1
     return total
 
-fn main() -> int:
+fn main() -> i32:
     return sum_parallel()
 "#;
 
@@ -233,14 +233,14 @@ fn main() -> int:
 #[test]
 fn test_worker_thread_pool_persistence_and_rapid_par_for() {
     let src = r#"
-fn run_rapid_par_for() -> int:
+fn run_rapid_par_for() -> i32:
     mut count = 0
     loop iter in 0..20:
         par for i in 0..300:
             count += 1
     return count
 
-fn main() -> int:
+fn main() -> i32:
     return run_rapid_par_for()
 "#;
 
@@ -293,7 +293,7 @@ fn test_table_append_all_method_call_jit() {
 table Quads(cap = 128):
     id: i32
 
-fn main() -> int:
+fn main() -> i32:
     q1 = Quads(cap = 32)
     q1.spawn()
     q1.spawn()
@@ -377,7 +377,7 @@ pipeline run_points(p: Points, d: i32):
     step_y(p, d)
     step_z(p)
 
-fn main() -> int:
+fn main() -> i32:
     pts = Points(cap = 32)
     loop i in 0..10:
         pts.spawn()

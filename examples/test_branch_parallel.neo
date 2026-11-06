@@ -16,7 +16,7 @@ fn build_editor(mut q: Quad, mx: f32, my: f32, m_down: bool, m_pressed: bool):
         ui.button("Edit2")
         ui.button("Edit3")
 
-fn main() -> int:
+fn main() -> i32:
     q_side = Quad(cap = 128)
     q_edit = Quad(cap = 128)
     q_master = Quad(cap = 256)

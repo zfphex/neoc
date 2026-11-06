@@ -1,7 +1,7 @@
 use window
 use neoui
 
-fn main() -> int:
+fn main() -> i32:
     quads = Quad(cap = 1024)
     frames: [Frame] = alloc_slice(Frame, 32)
     mut ui = ui_create(quads, frames, 50.0, 50.0, false, false, 0)

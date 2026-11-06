@@ -1,7 +1,7 @@
 use window
 use neoui
 
-fn build_column(mut q: Quad, col_idx: int):
+fn build_column(mut q: Quad, col_idx: i32):
     mut frames: [Frame] = alloc_slice(Frame, 16)
     mut ui = ui_create(q, frames, 0.0, 0.0, false, false, 0)
     col_x = (col_idx * 160) as f32
@@ -9,7 +9,7 @@ fn build_column(mut q: Quad, col_idx: int):
         loop row in 0..200:
             ui.button("Item")
 
-fn main() -> int:
+fn main() -> i32:
     q_col0 = Quad(cap = 1024)
     q_col1 = Quad(cap = 1024)
     q_col2 = Quad(cap = 1024)

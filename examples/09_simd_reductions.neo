@@ -21,7 +21,7 @@ struct TableHeaderMock:
     dense_to_slot: i64
     columns: i64
 
-fn compute_stats(p: Particles) -> int:
+fn compute_stats(p: Particles) -> i32:
     s = p.speed.sum()
     mi = p.speed.min()
     ma = p.speed.max()
@@ -32,7 +32,7 @@ fn compute_stats(p: Particles) -> int:
     print(a)
     s + mi + ma + a
 
-fn main() -> int:
+fn main() -> i32:
     act = Buf4(a: 1, b: 0, c: 0, d: 0)
     spd = Buf4(a: 10, b: 20, c: 30, d: 40)
     cols = ColPtrs(c0: act, c1: spd)

@@ -92,13 +92,13 @@ fn check_sema_error(src: &str, expected_substring: &str) {
 #[test]
 fn test_logical_and_basic() {
     let src = r#"
-fn test_and(a: bool, b: bool) -> int:
+fn test_and(a: bool, b: bool) -> i32:
     if a && b:
         return 1
     return 0
 
-fn main() -> int:
-    mut res: int = 0
+fn main() -> i32:
+    mut res: i32 = 0
     if test_and(true, true) == 1:
         res += 1
     if test_and(true, false) == 0:
@@ -115,13 +115,13 @@ fn main() -> int:
 #[test]
 fn test_logical_or_basic() {
     let src = r#"
-fn test_or(a: bool, b: bool) -> int:
+fn test_or(a: bool, b: bool) -> i32:
     if a || b:
         return 1
     return 0
 
-fn main() -> int:
-    mut res: int = 0
+fn main() -> i32:
+    mut res: i32 = 0
     if test_or(true, true) == 1:
         res += 1
     if test_or(true, false) == 1:
@@ -139,12 +139,12 @@ fn main() -> int:
 fn test_logical_and_short_circuit() {
     // If denom != 0 is false, 100 / denom must NOT be executed (which would divide by zero).
     let src = r#"
-fn safe_div_and(denom: int) -> int:
+fn safe_div_and(denom: i32) -> i32:
     if denom != 0 && (100 / denom) > 5:
         return 1
     return 0
 
-fn main() -> int:
+fn main() -> i32:
     r0 = safe_div_and(0)
     r1 = safe_div_and(10)
     r2 = safe_div_and(50)
@@ -157,12 +157,12 @@ fn main() -> int:
 fn test_logical_or_short_circuit() {
     // If denom == 0 is true, 100 / denom must NOT be executed.
     let src = r#"
-fn safe_div_or(denom: int) -> int:
+fn safe_div_or(denom: i32) -> i32:
     if denom == 0 || (100 / denom) > 5:
         return 1
     return 0
 
-fn main() -> int:
+fn main() -> i32:
     r0 = safe_div_or(0)
     r1 = safe_div_or(10)
     r2 = safe_div_or(50)
@@ -174,8 +174,8 @@ fn main() -> int:
 #[test]
 fn test_logical_operator_precedence() {
     let src = r#"
-fn main() -> int:
-    mut res: int = 0
+fn main() -> i32:
+    mut res: i32 = 0
     // false || true && false => false || (true && false) => false
     if false || true && false:
         res += 1000
@@ -204,11 +204,11 @@ fn main() -> int:
 #[test]
 fn test_logical_and_or_in_expressions_assigned_to_vars() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     a = 10 > 5 && 3 < 4
     b = 10 < 5 || 2 == 2
     c = !(10 > 5)
-    mut res: int = 0
+    mut res: i32 = 0
     if a:
         res += 1
     if b:
@@ -223,7 +223,7 @@ fn main() -> int:
 #[test]
 fn test_else_if_multi_branch() {
     let src = r#"
-fn grade(score: int) -> int:
+fn grade(score: i32) -> i32:
     if score >= 90:
         return 4
     else if score >= 80:
@@ -235,7 +235,7 @@ fn grade(score: int) -> int:
     else:
         return 0
 
-fn main() -> int:
+fn main() -> i32:
     g1 = grade(95)
     g2 = grade(85)
     g3 = grade(75)
@@ -249,7 +249,7 @@ fn main() -> int:
 #[test]
 fn test_else_if_with_logical_conditions() {
     let src = r#"
-fn check_bounds(x: int) -> int:
+fn check_bounds(x: i32) -> i32:
     if x < 0 || x > 100:
         return 1
     else if x >= 10 && x <= 20:
@@ -257,7 +257,7 @@ fn check_bounds(x: int) -> int:
     else:
         return 3
 
-fn main() -> int:
+fn main() -> i32:
     r1 = check_bounds(-5)
     r2 = check_bounds(15)
     r3 = check_bounds(50)
@@ -269,7 +269,7 @@ fn main() -> int:
 #[test]
 fn test_match_integer_literals_and_wildcard() {
     let src = r#"
-fn test_int_match(x: int) -> int:
+fn test_i32_match(x: i32) -> i32:
     match x:
         0:
             return 10
@@ -280,11 +280,11 @@ fn test_int_match(x: int) -> int:
         _:
             return 99
 
-fn main() -> int:
-    r0 = test_int_match(0)
-    r1 = test_int_match(1)
-    r42 = test_int_match(42)
-    r99 = test_int_match(999)
+fn main() -> i32:
+    r0 = test_i32_match(0)
+    r1 = test_i32_match(1)
+    r42 = test_i32_match(42)
+    r99 = test_i32_match(999)
     return r0 + r1 + r42 + r99
 "#;
     assert_eq!(run_code(src), 159);
@@ -293,7 +293,7 @@ fn main() -> int:
 #[test]
 fn test_match_range_patterns() {
     let src = r#"
-fn classify_age(age: int) -> int:
+fn classify_age(age: i32) -> i32:
     match age:
         0..12:
             return 1
@@ -304,7 +304,7 @@ fn classify_age(age: int) -> int:
         _:
             return 4
 
-fn main() -> int:
+fn main() -> i32:
     a1 = classify_age(5)
     a2 = classify_age(15)
     a3 = classify_age(30)
@@ -317,7 +317,7 @@ fn main() -> int:
 #[test]
 fn test_match_rust_style_or_patterns() {
     let src = r#"
-fn classify_day(day: int) -> int:
+fn classify_day(day: i32) -> i32:
     match day:
         1 | 2 | 3 | 4 | 5:
             return 1
@@ -326,7 +326,7 @@ fn classify_day(day: int) -> int:
         _:
             return 0
 
-fn main() -> int:
+fn main() -> i32:
     d1 = classify_day(1)
     d2 = classify_day(6)
     d3 = classify_day(9)
@@ -338,7 +338,7 @@ fn main() -> int:
 #[test]
 fn test_match_guards_and_fallthrough() {
     let src = r#"
-fn fizzbuzz_classify(n: int) -> int:
+fn fizzbuzz_classify(n: i32) -> i32:
     match n:
         x if x % 15 == 0:
             return 15
@@ -349,7 +349,7 @@ fn fizzbuzz_classify(n: int) -> int:
         _:
             return 1
 
-fn main() -> int:
+fn main() -> i32:
     f1 = fizzbuzz_classify(30)
     f2 = fizzbuzz_classify(9)
     f3 = fizzbuzz_classify(10)
@@ -364,9 +364,9 @@ fn test_match_enum_with_payload_and_guard() {
     let src = r#"
 enum Shape:
     Point
-    Circle(int)
+    Circle(i32)
 
-fn shape_code(s: Shape) -> int:
+fn shape_code(s: Shape) -> i32:
     match s:
         Shape.Point:
             return 1
@@ -375,7 +375,7 @@ fn shape_code(s: Shape) -> int:
         Shape.Circle(r):
             return 3
 
-fn main() -> int:
+fn main() -> i32:
     p = Shape.Point
     c_large = Shape.Circle(25)
     c_small = Shape.Circle(5)
@@ -397,14 +397,14 @@ enum Status:
     Failed
     Cancelled
 
-fn is_done(s: Status) -> int:
+fn is_done(s: Status) -> i32:
     match s:
         Status.Success | Status.Failed | Status.Cancelled:
             return 1
         _:
             return 0
 
-fn main() -> int:
+fn main() -> i32:
     s1 = Status.Pending
     s2 = Status.Success
     s3 = Status.Cancelled
@@ -419,7 +419,7 @@ fn main() -> int:
 #[test]
 fn test_sema_error_logical_and_non_bool() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     if 1 && 2:
         return 1
     return 0
@@ -430,7 +430,7 @@ fn main() -> int:
 #[test]
 fn test_sema_error_logical_or_non_bool() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     if true || 5:
         return 1
     return 0
@@ -441,7 +441,7 @@ fn main() -> int:
 #[test]
 fn test_sema_error_match_guard_non_bool() {
     let src = r#"
-fn main() -> int:
+fn main() -> i32:
     x = 10
     match x:
         n if n + 1:
@@ -459,7 +459,7 @@ enum Color:
     Red
     Blue
 
-fn main() -> int:
+fn main() -> i32:
     c = Color.Red
     match c:
         Color.Red if false:

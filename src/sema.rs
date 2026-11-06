@@ -475,18 +475,18 @@ impl Sema {
     pub fn resolve_type_name(&self, name: &str) -> Option<SemType> {
         match name {
             "void" => Some(SemType::Void),
-            "bool" | "b8" => Some(SemType::Bool),
+            "bool" => Some(SemType::Bool),
             "i8" => Some(SemType::I8),
             "i16" => Some(SemType::I16),
-            "i32" | "int" => Some(SemType::I32),
+            "i32" => Some(SemType::I32),
             "i64" => Some(SemType::I64),
             "u8" => Some(SemType::U8),
             "u16" => Some(SemType::U16),
             "u32" => Some(SemType::U32),
             "u64" => Some(SemType::U64),
-            "f32" | "float" => Some(SemType::F32),
+            "f32" => Some(SemType::F32),
             "f64" => Some(SemType::F64),
-            "str" | "String" => Some(SemType::Str),
+            "str" => Some(SemType::Str),
             _ => {
                 if let Some(&id) = self.struct_map.get(name) {
                     Some(SemType::Struct(id))
@@ -519,8 +519,14 @@ impl Sema {
             SemType::Flags(fid) => self.flags.get(fid as usize).map(|f| f.name.as_str()),
             SemType::Table(tid) => self.tables.get(tid as usize).map(|t| t.name.as_str()),
             SemType::View(vid) => self.views.get(vid as usize).map(|v| v.name.as_str()),
-            SemType::I32 => Some("int"),
+            SemType::I8 => Some("i8"),
+            SemType::I16 => Some("i16"),
+            SemType::I32 => Some("i32"),
             SemType::I64 => Some("i64"),
+            SemType::U8 => Some("u8"),
+            SemType::U16 => Some("u16"),
+            SemType::U32 => Some("u32"),
+            SemType::U64 => Some("u64"),
             SemType::F32 => Some("f32"),
             SemType::F64 => Some("f64"),
             SemType::Bool => Some("bool"),

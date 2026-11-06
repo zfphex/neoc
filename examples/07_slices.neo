@@ -8,20 +8,20 @@ struct Buffer:
     c: i32
     d: i32
 
-fn sum_slice(data: [int]) -> int:
-    mut total: int = 0
+fn sum_slice(data: [i32]) -> i32:
+    mut total: i32 = 0
     loop i in 0..data.len():
         total += data[i]
     total
 
-fn subslice_and_sum(data: [int]) -> int:
+fn subslice_and_sum(data: [i32]) -> i32:
     sub = data[1..4]
-    mut total: int = 0
+    mut total: i32 = 0
     loop i in 0..sub.len():
         total += sub[i]
     total
 
-fn main() -> int:
+fn main() -> i32:
     buf = Buffer(a: 10, b: 20, c: 30, d: 40)
     s = SliceHolder(ptr: buf, len: 4)
     res1 = sum_slice(s)

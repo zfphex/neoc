@@ -1,6 +1,6 @@
 use window
 
-fn main() -> int:
+fn main() -> i32:
     win = window_create("Neolang Canvas - Press ESC to Exit", 640, 480)
 
     loop win.is_open():

@@ -37,7 +37,7 @@ pipeline simulate_frame(p: Particles, dt: f32):
     decay_health(p, 0.5)
     render_particles(p)
 
-fn main() -> int:
+fn main() -> i32:
     # Compile and execute the hazard-batched pipeline
     p = Particles(cap = 64)
     simulate_frame(p, 0.016)

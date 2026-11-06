@@ -2,13 +2,13 @@ table Enemies(cap = 16):
     health: f32
     armor: f32
 
-fn check_handle(enemies: Enemies, h: int) -> int:
+fn check_handle(enemies: Enemies, h: i32) -> i32:
     if enemy in enemies[h]:
         return 100
     else:
         return 0
 
-fn main() -> int:
+fn main() -> i32:
     enemies = Enemies()
     h1 = enemies.spawn()
     r1 = check_handle(enemies, h1)

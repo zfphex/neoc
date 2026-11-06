@@ -1,8 +1,8 @@
 struct Vec2:
-    x: int
-    y: int
+    x: i32
+    y: i32
 
-fn main() -> int:
+fn main() -> i32:
     v1 = Vec2(x: 10, y: 20)
     v2 = Vec2(30, 40)
     v1.x += 5

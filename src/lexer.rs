@@ -1065,7 +1065,7 @@ mod tests {
         let mut src = String::new();
         for i in 0..2000 {
             src.push_str(&format!(
-                "fn func_{}(a: int, b: int) -> int:\n    let x = a + {}\n    let y = b * {}\n    return x + y\n\n",
+                "fn func_{}(a: i32, b: i32) -> i32:\n    let x = a + {}\n    let y = b * {}\n    return x + y\n\n",
                 i, i, i
             ));
         }

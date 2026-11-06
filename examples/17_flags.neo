@@ -22,22 +22,22 @@ flags FileAccess: u32:
 
 # 3. Structs can embed flags as typed bitmasks
 struct FileHandle:
-    id: int
+    id: i32
     perms: Permissions
 
-fn has_permission(perms: int, flag: int) -> bool:
+fn has_permission(perms: i32, flag: i32) -> bool:
     return (perms & flag) != 0
 
-fn add_permission(perms: int, flag: int) -> int:
+fn add_permission(perms: i32, flag: i32) -> i32:
     return perms | flag
 
-fn remove_permission(perms: int, flag: int) -> int:
+fn remove_permission(perms: i32, flag: i32) -> i32:
     return perms & ~flag
 
-fn toggle_permission(perms: int, flag: int) -> int:
+fn toggle_permission(perms: i32, flag: i32) -> i32:
     return perms ^ flag
 
-fn main() -> int:
+fn main() -> i32:
     # Combine flags with bitwise OR (|)
     mut p = Permissions.Read | Permissions.Write
     print(p) # 3

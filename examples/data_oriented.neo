@@ -6,7 +6,7 @@ table Particles(cap = 65536):
     pos: Vec2
     vel: Vec2
     health: f32
-    active: b8
+    active: bool
 
 view Collider:
     pos: Vec2

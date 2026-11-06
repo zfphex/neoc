@@ -1,18 +1,18 @@
 struct State:
-    task_a: int
-    task_b: int
-    task_c: int
+    task_a: i32
+    task_b: i32
+    task_c: i32
 
-fn worker_a(s: State, dummy: int):
+fn worker_a(s: State, dummy: i32):
     s.task_a = 10
 
-fn worker_b(s: State, dummy: int):
+fn worker_b(s: State, dummy: i32):
     s.task_b = 20
 
-fn worker_c(s: State, dummy: int):
+fn worker_c(s: State, dummy: i32):
     s.task_c = 30
 
-fn main() -> int:
+fn main() -> i32:
     s = State(task_a: 0, task_b: 0, task_c: 0)
     scope:
         spawn worker_a(s, 0)

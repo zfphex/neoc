@@ -1,4 +1,4 @@
-fn test_branch(x: int) -> int:
+fn test_branch(x: i32) -> i32:
     if x > 10:
         return 100
     else:
@@ -7,7 +7,7 @@ fn test_branch(x: int) -> int:
         else:
             return 10
 
-fn main() -> int:
+fn main() -> i32:
     a = test_branch(15)
     b = test_branch(5)
     c = test_branch(2)

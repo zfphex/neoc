@@ -1,9 +1,9 @@
 struct Transform:
-    x: int
-    y: int
-    scale: int
+    x: i32
+    y: i32
+    scale: i32
 
-fn main() -> int:
+fn main() -> i32:
     mut t = Transform(x: 10, y: 20, scale: 1)
     with mut t:
         t.x += 15

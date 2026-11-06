@@ -1,9 +1,9 @@
 enum Status:
     Pending
     Active
-    Error(int)
+    Error(i32)
 
-fn handle_status(s: Status) -> int:
+fn handle_status(s: Status) -> i32:
     match s:
         Status.Pending:
             return 1
@@ -12,7 +12,7 @@ fn handle_status(s: Status) -> int:
         Status.Error(code):
             return code
 
-fn main() -> int:
+fn main() -> i32:
     s1 = Status.Pending
     s2 = Status.Active
     s3 = Status.Error(404)

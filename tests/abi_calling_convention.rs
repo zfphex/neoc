@@ -34,10 +34,10 @@ fn run_source(src: &str) -> (i64, Vec<String>) {
 #[test]
 fn test_nine_arguments_direct_call() {
     let src = r#"
-fn sum9(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int:
+fn sum9(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32) -> i32:
     return a + b + c + d + e + f + g + h + i
 
-fn main() -> int:
+fn main() -> i32:
     return sum9(1, 2, 3, 4, 5, 6, 7, 8, 9)
 "#;
     let (code, errors) = run_source(src);
@@ -48,11 +48,11 @@ fn main() -> int:
 #[test]
 fn test_sixteen_arguments_direct_call() {
     let src = r#"
-fn sum16(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int,
-         i: int, j: int, k: int, l: int, m: int, n: int, o: int, p: int) -> int:
+fn sum16(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32,
+         i: i32, j: i32, k: i32, l: i32, m: i32, n: i32, o: i32, p: i32) -> i32:
     return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p
 
-fn main() -> int:
+fn main() -> i32:
     return sum16(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 "#;
     let (code, errors) = run_source(src);
@@ -64,13 +64,13 @@ fn main() -> int:
 fn test_method_call_with_ten_arguments() {
     let src = r#"
 struct Calc:
-    factor: int
+    factor: i32
 
-fn compute(self: Calc, a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int:
+fn compute(self: Calc, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32) -> i32:
     sum = a + b + c + d + e + f + g + h + i
     return sum * self.factor
 
-fn main() -> int:
+fn main() -> i32:
     c = Calc(factor: 2)
     return c.compute(1, 2, 3, 4, 5, 6, 7, 8, 9)
 "#;
@@ -82,10 +82,10 @@ fn main() -> int:
 #[test]
 fn test_nested_calls_with_stack_arguments() {
     let src = r#"
-fn add9(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int:
+fn add9(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32) -> i32:
     return a + b + c + d + e + f + g + h + i
 
-fn main() -> int:
+fn main() -> i32:
     # Nested call: 9th argument is itself a call to add9
     res = add9(1, 2, 3, 4, 5, 6, 7, 8, add9(1, 1, 1, 1, 1, 1, 1, 1, 1))
     return res
@@ -98,12 +98,12 @@ fn main() -> int:
 #[test]
 fn test_twenty_arguments_direct_call() {
     let src = r#"
-fn eval20(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int,
-          i: int, j: int, k: int, l: int, m: int, n: int, o: int, p: int,
-          q: int, r: int, s: int, t: int) -> int:
+fn eval20(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32,
+          i: i32, j: i32, k: i32, l: i32, m: i32, n: i32, o: i32, p: i32,
+          q: i32, r: i32, s: i32, t: i32) -> i32:
     return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p + q + r + s + t
 
-fn main() -> int:
+fn main() -> i32:
     return eval20(1, 1, 1, 1, 1, 1, 1, 1,
                   2, 2, 2, 2, 2, 2, 2, 2,
                   3, 3, 3, 3)
@@ -117,11 +117,11 @@ fn main() -> int:
 fn test_sema_error_when_exceeding_max_params() {
     let mut params = Vec::new();
     for i in 0..65 {
-        params.push(format!("p{}: int", i));
+        params.push(format!("p{}: i32", i));
     }
     let param_str = params.join(", ");
     let src = format!(
-        "fn too_many({}) -> int:\n    return 0\nfn main() -> int:\n    return 0",
+        "fn too_many({}) -> i32:\n    return 0\nfn main() -> i32:\n    return 0",
         param_str
     );
 
@@ -149,12 +149,12 @@ fn test_sema_error_when_exceeding_max_params() {
 #[test]
 fn test_recursive_function_with_ten_arguments() {
     let src = r#"
-fn rec10(n: int, a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int:
+fn rec10(n: i32, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32) -> i32:
     if n <= 0:
         return a + b + c + d + e + f + g + h + i
     return rec10(n - 1, a + 1, b, c, d, e, f, g, h, i)
 
-fn main() -> int:
+fn main() -> i32:
     return rec10(100, 0, 1, 1, 1, 1, 1, 1, 1, 1)
 "#;
     let (code, errors) = run_source(src);
@@ -165,12 +165,12 @@ fn main() -> int:
 #[test]
 fn test_set_call_with_ten_arguments() {
     let src = r#"
-fn configure_box(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int:
-    set factor: int = 1
+fn configure_box(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32) -> i32:
+    set factor: i32 = 1
     sum = a + b + c + d + e + f + g + h + i
     return sum * factor
 
-fn main() -> int:
+fn main() -> i32:
     return configure_box(1, 2, 3, 4, 5, 6, 7, 8, 9).factor(3)
 "#;
     let (code, errors) = run_source(src);
@@ -184,12 +184,12 @@ fn test_thirty_two_arguments_direct_call() {
     let mut sum_exprs = Vec::new();
     let mut call_args = Vec::new();
     for i in 0..32 {
-        params.push(format!("p{}: int", i));
+        params.push(format!("p{}: i32", i));
         sum_exprs.push(format!("p{}", i));
         call_args.push(format!("{}", i + 1));
     }
     let src = format!(
-        "fn sum32({}) -> int:\n    return {}\n\nfn main() -> int:\n    return sum32({})",
+        "fn sum32({}) -> i32:\n    return {}\n\nfn main() -> i32:\n    return sum32({})",
         params.join(", "),
         sum_exprs.join(" + "),
         call_args.join(", ")

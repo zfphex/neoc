@@ -1,20 +1,20 @@
 # Fluent Call Builders with Set Parameters & Stack Descriptors (Option 1 ABI)
 
-fn button(ui_id: int, label_code: int) -> int:
-    set width: int = 80
-    set height: int = 28
-    set color: int = 12345
-    set icon: int = 0
+fn button(ui_id: i32, label_code: i32) -> i32:
+    set width: i32 = 80
+    set height: i32 = 28
+    set color: i32 = 12345
+    set icon: i32 = 0
 
     # Function body executes AFTER caller's builder chain completes
     return ui_id + label_code + width + height + color + icon
 
-fn calc_width(base: int) -> int:
-    set padding: int = 16
+fn calc_width(base: i32) -> i32:
+    set padding: i32 = 16
 
     return base + padding
 
-fn main() -> int:
+fn main() -> i32:
     # 1. Calling with default set arguments
     btn1 = button(1, 100)
     print(btn1)
