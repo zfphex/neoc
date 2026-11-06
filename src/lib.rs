@@ -22,3 +22,4 @@ pub mod table;
 pub mod threadpool;
 pub mod token;
 pub mod x86_64;
+pub mod lsp;

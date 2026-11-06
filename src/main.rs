@@ -52,6 +52,9 @@ fn main() {
             };
             bench_target(target);
         }
+        "lsp" => {
+            neolang::lsp::run_lsp_server();
+        }
         "help" | "--help" | "-h" => {
             print_help();
         }
@@ -72,6 +75,7 @@ fn print_help() {
     println!("  build <file.neo> [-o out.exe]   Compile source file to native executable");
     println!("  run   <file.neo>                JIT compile and execute source file immediately");
     println!("  bench [path]                    Benchmark parser throughput on .neo files");
+    println!("  lsp                             Start Language Server Protocol (LSP) over stdio");
     println!("  help                            Display this help information");
 }
 

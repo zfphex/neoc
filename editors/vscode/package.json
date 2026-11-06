@@ -1,0 +1,55 @@
+{
+  "name": "neolang",
+  "displayName": "NeoLang Support",
+  "description": "Zero-dependency Language Support for NeoLang",
+  "version": "0.1.0",
+  "publisher": "neolang",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:neolang"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "neolang",
+        "aliases": [
+          "NeoLang",
+          "neo"
+        ],
+        "extensions": [
+          ".neo"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "neolang",
+        "scopeName": "source.neo",
+        "path": "./syntaxes/neolang.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "neolang.restartServer",
+        "title": "NeoLang: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "NeoLang",
+      "properties": {
+        "neolang.lspPath": {
+          "type": "string",
+          "default": "",
+          "description": "Custom path to the neolang binary. Defaults to workspace target/release/neolang or PATH."
+        }
+      }
+    }
+  }
+}

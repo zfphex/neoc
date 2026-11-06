@@ -1716,7 +1716,7 @@ pub enum FlowStatus {
     Diverges = 2,
 }
 
-fn is_runtime_builtin(name: &str) -> bool {
+pub fn is_runtime_builtin(name: &str) -> bool {
     name.starts_with("neolang_")
         || matches!(
             name,
