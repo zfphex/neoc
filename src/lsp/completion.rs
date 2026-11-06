@@ -139,6 +139,19 @@ pub fn get_completions(state: &mut ServerState, uri: &str, line: u32, col: u32) 
                     ));
                 }
             }
+            // Suggest set builder methods
+            for f in &analysis.sema.functions {
+                for sp in &f.set_params {
+                    items.push(format!(
+                        r#"{{"label":"{}","kind":{},"detail":"(set parameter) {}.{}: {}"}}"#,
+                        escape_json(&sp.name),
+                        completion_item_kind::METHOD,
+                        escape_json(&f.name),
+                        escape_json(&sp.name),
+                        escape_json(&format_sem_type(&analysis.sema, sp.ty))
+                    ));
+                }
+            }
         }
         return format!("[{}]", items.join(","));
     }

@@ -44,7 +44,14 @@ pub fn find_definition(state: &mut ServerState, uri: &str, line: u32, col: u32) 
 
     let mut target_span = None;
 
-    // 1. Function declaration or function call: fn foo(...) or foo(...)
+    // 1. Set builder method: .x(30.0) or .width(350.0)
+    if prev_is_dot && target_span.is_none() {
+        if let Some(target) = super::state::find_set_builder_target(analysis, tok_idx) {
+            target_span = Some(target.span);
+        }
+    }
+
+    // 2. Function declaration or function call: fn foo(...) or foo(...)
     if (prev_is_fn || next_is_paren) && target_span.is_none() {
         for &did in &analysis.decls {
             let decl = &analysis.arena.decls[did.0 as usize];
@@ -78,10 +85,15 @@ pub fn find_definition(state: &mut ServerState, uri: &str, line: u32, col: u32) 
         }
     }
 
-    // 3. Member access or struct field position: obj.field or field: val
+    // 3. Member access or struct field position: obj.field or field: val or .x(...) set builder
     if (prev_is_dot || (next_is_colon && !prev_is_fn)) && target_span.is_none() {
+        if prev_is_dot {
+            if let Some(target) = super::state::find_set_builder_target(analysis, tok_idx) {
+                target_span = Some(target.span);
+            }
+        }
         // If next_is_colon, check if it's a function parameter first (e.g. fn foo(ident: type))
-        if next_is_colon {
+        if target_span.is_none() && next_is_colon {
             if let Some(scope_items) = super::state::find_enclosing_function_scope(analysis, offset) {
                 for item in &scope_items {
                     if item.name == ident && item.is_param {
@@ -276,6 +288,16 @@ pub fn find_definition(state: &mut ServerState, uri: &str, line: u32, col: u32) 
             DeclKind::Use(_) | DeclKind::Bind { .. } => {}
         }
     }
+    }
+
+    // Fallback: check set parameters across all functions
+    if target_span.is_none() {
+        for f in &analysis.sema.functions {
+            if let Some(sp) = f.set_params.iter().find(|p| p.name == ident) {
+                target_span = Some(sp.span);
+                break;
+            }
+        }
     }
 
     // 2. If not found in declarations, search local variable assignment (e.g. ident = ...)

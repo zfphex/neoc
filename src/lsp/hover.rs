@@ -21,8 +21,17 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
         let next_is_paren = next_tok.map(|t| t.kind()) == Some(TokenKind::LParen);
         let next_is_colon = next_tok.map(|t| t.kind()) == Some(TokenKind::Colon);
 
-        // 1. Function declaration or function call: ident(...)
-        if prev_is_fn || next_is_paren {
+        // 1. Set builder method: e.g. .x(30.0) or .width(350.0)
+        if prev_is_dot {
+            if let Some(target) = super::state::find_set_builder_target(analysis, tok_idx) {
+                markdown.push_str("```neolang\n");
+                markdown.push_str(&format!("(set parameter) {}.{}: {}\n", target.fn_name, target.param_name, target.ty_str));
+                markdown.push_str("```\n");
+            }
+        }
+
+        // 2. Function declaration or function call: ident(...)
+        if markdown.is_empty() && (prev_is_fn || next_is_paren) {
             for f in &analysis.sema.functions {
                 if f.name == ident {
                     let params_str: Vec<String> = f.params.iter().map(|p| {
@@ -62,19 +71,25 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
             }
         }
 
-        // 3. Member access: obj.field
+        // 3. Member access: obj.field or set builder call: .x(...)
         if markdown.is_empty() && prev_is_dot {
-            for s in &analysis.sema.structs {
-                for field in &s.fields {
-                    if field.name.as_ref() == ident {
-                        markdown.push_str("```neolang\n");
-                        markdown.push_str(&format!("(field) {}.{}: {}\n", s.name, field.name, format_sem_type(&analysis.sema, field.ty)));
-                        markdown.push_str("```\n");
+            if let Some(target) = super::state::find_set_builder_target(analysis, tok_idx) {
+                markdown.push_str("```neolang\n");
+                markdown.push_str(&format!("(set parameter) {}.{}: {}\n", target.fn_name, target.param_name, target.ty_str));
+                markdown.push_str("```\n");
+            } else {
+                for s in &analysis.sema.structs {
+                    for field in &s.fields {
+                        if field.name.as_ref() == ident {
+                            markdown.push_str("```neolang\n");
+                            markdown.push_str(&format!("(field) {}.{}: {}\n", s.name, field.name, format_sem_type(&analysis.sema, field.ty)));
+                            markdown.push_str("```\n");
+                            break;
+                        }
+                    }
+                    if !markdown.is_empty() {
                         break;
                     }
-                }
-                if !markdown.is_empty() {
-                    break;
                 }
             }
         }
@@ -210,7 +225,19 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
             }
         }
 
-        // 10. Built-in intrinsics
+        // 10. Set parameter fallback
+        if markdown.is_empty() {
+            for f in &analysis.sema.functions {
+                if let Some(sp) = f.set_params.iter().find(|p| p.name == ident) {
+                    markdown.push_str("```neolang\n");
+                    markdown.push_str(&format!("(set parameter) {}.{}: {}\n", f.name, sp.name, format_sem_type(&analysis.sema, sp.ty)));
+                    markdown.push_str("```\n");
+                    break;
+                }
+            }
+        }
+
+        // 11. Built-in intrinsics
         if markdown.is_empty() {
             match ident {
                 "alloc_slice" => markdown.push_str("```neolang\nfn alloc_slice(T: type, count: usize) -> [T]\n```\nAllocates a contiguous slice of `count` elements of type `T` on the heap or region."),

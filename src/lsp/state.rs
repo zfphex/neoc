@@ -220,6 +220,100 @@ pub fn find_enclosing_function_scope(
 }
 
 #[derive(Debug, Clone)]
+pub struct SetParamTarget {
+    pub fn_name: String,
+    pub param_name: String,
+    pub ty_str: String,
+    pub span: (u32, u32),
+}
+
+pub fn find_set_builder_target(
+    analysis: &AnalysisResult,
+    tok_idx: usize,
+) -> Option<SetParamTarget> {
+    if tok_idx == 0 {
+        return None;
+    }
+
+    let tokens = analysis.tokens.as_slice();
+    let tok = tokens[tok_idx];
+    if tok.kind() != TokenKind::Ident {
+        return None;
+    }
+
+    let ident = &analysis.combined_src[tok.start() as usize..(tok.start() + tok.len()) as usize];
+
+    // Must be preceded by `.` to be a chained builder method
+    if tokens[tok_idx - 1].kind() != TokenKind::Dot {
+        return None;
+    }
+
+    // Walk backwards through method chain to find the originating function
+    let mut cur = tok_idx - 1; // points to Dot
+    let mut target_fn: Option<&crate::sema::FnDef> = None;
+
+    while cur > 0 && tokens[cur].kind() == TokenKind::Dot {
+        let prev = cur - 1;
+        if tokens[prev].kind() == TokenKind::RParen {
+            // Find matching LParen by walking backwards
+            let mut depth = 1;
+            let mut p = prev;
+            while p > 0 && depth > 0 {
+                p -= 1;
+                if tokens[p].kind() == TokenKind::RParen {
+                    depth += 1;
+                } else if tokens[p].kind() == TokenKind::LParen {
+                    depth -= 1;
+                }
+            }
+            if depth != 0 || p == 0 {
+                break;
+            }
+            // Token before LParen is the callee ident
+            let callee_tok = tokens[p - 1];
+            if callee_tok.kind() == TokenKind::Ident {
+                let callee_name = &analysis.combined_src[callee_tok.start() as usize..(callee_tok.start() + callee_tok.len()) as usize];
+                if let Some(&fid) = analysis.sema.fn_map.get(callee_name) {
+                    let f = &analysis.sema.functions[fid as usize];
+                    if f.set_params.iter().any(|sp| sp.name == ident) {
+                        target_fn = Some(f);
+                        break;
+                    }
+                }
+                // If callee_tok is preceded by Dot, it might be another builder method in chain; continue loop
+                if p >= 2 && tokens[p - 2].kind() == TokenKind::Dot {
+                    cur = p - 2;
+                    continue;
+                }
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+
+    // Fallback: If backward walk didn't find the function, check all functions having this set_param
+    if target_fn.is_none() {
+        for f in &analysis.sema.functions {
+            if f.set_params.iter().any(|sp| sp.name == ident) {
+                target_fn = Some(f);
+                break;
+            }
+        }
+    }
+
+    let f = target_fn?;
+    let sp = f.set_params.iter().find(|p| p.name == ident)?;
+
+    Some(SetParamTarget {
+        fn_name: f.name.clone(),
+        param_name: sp.name.clone(),
+        ty_str: format_sem_type(&analysis.sema, sp.ty),
+        span: sp.span,
+    })
+}
+
+#[derive(Debug, Clone)]
 pub struct DiagnosticItem {
     pub uri: String,
     pub start_line: u32,
@@ -505,10 +599,22 @@ pub fn token_at_position<'a>(
     col: u32,
 ) -> Option<(usize, TokenKind, (u32, u32), &'a str)> {
     let offset = file_and_offset_for_position(analysis, uri, line, col)?;
+    // First pass: strictly contains offset
     for (i, tok) in analysis.tokens.as_slice().iter().enumerate() {
         let start = tok.start();
         let end = start + tok.len();
-        if offset >= start && offset <= end {
+        if offset >= start && offset < end {
+            let kind = tok.kind();
+            let span = (start, tok.len());
+            let text = &analysis.combined_src[start as usize..end as usize];
+            return Some((i, kind, span, text));
+        }
+    }
+    // Second pass: cursor at exact end of token (e.g. right after last character)
+    for (i, tok) in analysis.tokens.as_slice().iter().enumerate() {
+        let start = tok.start();
+        let end = start + tok.len();
+        if offset == end {
             let kind = tok.kind();
             let span = (start, tok.len());
             let text = &analysis.combined_src[start as usize..end as usize];
@@ -516,4 +622,47 @@ pub fn token_at_position<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_set_builder_debug() {
+        let mut state = ServerState::new();
+        let uri = "file:///Users/bay/Desktop/Projects/neolang2/examples/ui_demo.neo";
+        let text = std::fs::read_to_string("/Users/bay/Desktop/Projects/neolang2/examples/ui_demo.neo").unwrap();
+        state.set_document(uri, text);
+        let analysis = state.analyze(uri).expect("analysis failed");
+
+        let line = 211;
+        let line_str = analysis.combined_src.lines().nth(line as usize).unwrap();
+        println!("Line 212: {}", line_str);
+        let x_col = line_str.find(".x(").unwrap() + 1;
+        println!("x_col: {}, char: {:?}, slice: {:?}", x_col, &line_str[x_col..x_col+1], &line_str[x_col-2..x_col+3]);
+        println!("tokens around 1296:");
+        for i in 1294..=1298 {
+            let t = analysis.tokens.get(i);
+            let s = t.start() as usize;
+            let e = s + t.len() as usize;
+            println!("tok {}: {:?} span=({}, {}) text={:?}", i, t.kind(), t.start(), t.len(), &analysis.combined_src[s..e]);
+        }
+
+        let tok_res = token_at_position(&analysis, uri, line as u32, x_col as u32);
+        println!("tok_res: {:?}", tok_res);
+
+        if let Some((tok_idx, _kind, _span, _text)) = tok_res {
+            let target = find_set_builder_target(&analysis, tok_idx).expect("must find set builder target");
+            assert_eq!(target.fn_name, "panel");
+            assert_eq!(target.param_name, "x");
+            assert_eq!(target.ty_str, "f32");
+            let (target_uri, target_line, target_col) = position_for_offset(&analysis, target.span.0).expect("must find target position");
+            assert!(target_uri.ends_with("examples/neoui.neo"));
+            assert_eq!(target_line, 376);
+            assert_eq!(target_col, 8);
+        } else {
+            panic!("token at position not found");
+        }
+    }
 }
