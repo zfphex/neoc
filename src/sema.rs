@@ -37,6 +37,7 @@ pub enum SemType {
     Table(u32),
     View(u32),
     Flags(u32),
+    FieldRef(u32),
     Error,
 }
 
@@ -47,7 +48,7 @@ impl SemType {
             SemType::Bool | SemType::I8 | SemType::U8 => 1,
             SemType::I16 | SemType::U16 => 2,
             SemType::I32 | SemType::U32 | SemType::F32 => 4,
-            SemType::I64 | SemType::U64 | SemType::F64 | SemType::Str => 8,
+            SemType::I64 | SemType::U64 | SemType::F64 | SemType::Str | SemType::FieldRef(_) => 8,
             SemType::Slice(_) => 16,
             SemType::Handle(_) => 8,
             SemType::Struct(id) => {
@@ -1778,6 +1779,60 @@ pub fn is_len_intrinsic(name: &str) -> bool {
     name == "len"
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ReflectIntrinsic {
+    TypeName,
+    TypeId,
+    SizeOf,
+    AlignOf,
+    FieldCount,
+    FieldName,
+    FieldOffset,
+    FieldType,
+    FieldsOf,
+    VariantCount,
+    VariantName,
+    VariantValue,
+    ColumnCount,
+    ColumnName,
+    ColumnSize,
+}
+
+#[inline(always)]
+pub fn match_reflect_intrinsic(name: &str) -> Option<ReflectIntrinsic> {
+    match name {
+        "type_name" => Some(ReflectIntrinsic::TypeName),
+        "type_id" => Some(ReflectIntrinsic::TypeId),
+        "size_of" => Some(ReflectIntrinsic::SizeOf),
+        "align_of" => Some(ReflectIntrinsic::AlignOf),
+        "field_count" => Some(ReflectIntrinsic::FieldCount),
+        "field_name" => Some(ReflectIntrinsic::FieldName),
+        "field_offset" => Some(ReflectIntrinsic::FieldOffset),
+        "field_type" => Some(ReflectIntrinsic::FieldType),
+        "fields_of" => Some(ReflectIntrinsic::FieldsOf),
+        "variant_count" => Some(ReflectIntrinsic::VariantCount),
+        "variant_name" => Some(ReflectIntrinsic::VariantName),
+        "variant_value" => Some(ReflectIntrinsic::VariantValue),
+        "column_count" => Some(ReflectIntrinsic::ColumnCount),
+        "column_name" => Some(ReflectIntrinsic::ColumnName),
+        "column_size" => Some(ReflectIntrinsic::ColumnSize),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+pub fn reflect_intrinsic_return_type(intrinsic: ReflectIntrinsic) -> SemType {
+    match intrinsic {
+        ReflectIntrinsic::TypeName
+        | ReflectIntrinsic::FieldName
+        | ReflectIntrinsic::VariantName
+        | ReflectIntrinsic::ColumnName => SemType::Str,
+        ReflectIntrinsic::VariantValue => SemType::I64,
+        ReflectIntrinsic::FieldsOf => SemType::FieldRef(0),
+        _ => SemType::I32,
+    }
+}
+
 pub fn is_runtime_builtin(name: &str) -> bool {
     name.starts_with("neolang_")
         || matches!(
@@ -1795,6 +1850,10 @@ pub fn is_runtime_builtin(name: &str) -> bool {
                 | "assert_eq"
                 | "alloc_bytes"
                 | "alloc_slice"
+                | "reflect_get"
+                | "reflect_set"
+                | "reflect_print"
+                | "reflect_field_ptr"
         )
 }
 
@@ -1812,7 +1871,7 @@ fn runtime_builtin_return_type(name: &str) -> SemType {
             | "neolang_window_fill_rect" => SemType::Void,
             _ => SemType::I64,
         }
-    } else if name == "neolang_str_len" || name == "str_len" || name == "neolang_str_byte" || name == "str_byte" {
+    } else if name == "neolang_str_len" || name == "str_len" || name == "neolang_str_byte" || name == "str_byte" || name == "reflect_get" || name == "reflect_field_ptr" {
         SemType::I64
     } else if name == "neolang_region_restore" || name == "neolang_table_free" {
         SemType::Void
@@ -2543,6 +2602,189 @@ impl FunctionValidator {
         }
     }
 
+    pub fn resolve_reflect_target(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        expr_id: ExprId,
+    ) -> SemType {
+        if let ExprKind::Ident(s, l) = arena.exprs[expr_id.0 as usize] {
+            let name = &src[s as usize..s as usize + l as usize];
+            if let Some(ty) = sema.resolve_type_name(name) {
+                return ty;
+            }
+            if let Some(&sid) = sema.struct_map.get(name) {
+                return SemType::Struct(sid);
+            }
+            if let Some(&eid) = sema.enum_map.get(name) {
+                return SemType::Enum(eid);
+            }
+            if let Some(&fid) = sema.flag_map.get(name) {
+                return SemType::Flags(fid);
+            }
+            if let Some(&tid) = sema.table_map.get(name) {
+                return SemType::Table(tid);
+            }
+        }
+        self.infer_expr_type(sema, arena, src, expr_id)
+    }
+
+    pub fn infer_reflect_intrinsic(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        intrinsic: ReflectIntrinsic,
+        span: (u32, u32),
+        args: &[ExprId],
+    ) -> SemType {
+        let iname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+        if args.is_empty() {
+            self.push_error_at(src, span, format!("Reflection intrinsic '{}' expects at least 1 argument", iname));
+            return SemType::Error;
+        }
+        let target_ty = self.resolve_reflect_target(sema, arena, src, args[0]);
+        if target_ty == SemType::Error {
+            return SemType::Error;
+        }
+
+        match intrinsic {
+            ReflectIntrinsic::TypeName => {
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("type_name expects 1 argument, found {}", args.len()));
+                    return SemType::Error;
+                }
+                SemType::Str
+            }
+            ReflectIntrinsic::TypeId | ReflectIntrinsic::SizeOf | ReflectIntrinsic::AlignOf => {
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("{} expects 1 argument, found {}", iname, args.len()));
+                    return SemType::Error;
+                }
+                SemType::I32
+            }
+            ReflectIntrinsic::FieldCount => {
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("field_count expects 1 argument, found {}", args.len()));
+                    return SemType::Error;
+                }
+                if !matches!(target_ty, SemType::Struct(_) | SemType::Table(_)) {
+                    self.push_error_at(src, span, format!("field_count expects struct or table, found {:?}", target_ty));
+                    return SemType::Error;
+                }
+                SemType::I32
+            }
+            ReflectIntrinsic::FieldName => {
+                if args.len() != 2 {
+                    self.push_error_at(src, span, format!("field_name expects 2 arguments (target, index), found {}", args.len()));
+                    return SemType::Error;
+                }
+                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
+                if !idx_ty.is_integer() && idx_ty != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), "Field index must be an integer".to_string());
+                    return SemType::Error;
+                }
+                SemType::Str
+            }
+            ReflectIntrinsic::FieldOffset | ReflectIntrinsic::FieldType => {
+                if args.len() != 2 {
+                    self.push_error_at(src, span, format!("{} expects 2 arguments (target, index), found {}", iname, args.len()));
+                    return SemType::Error;
+                }
+                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
+                if !idx_ty.is_integer() && idx_ty != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), "Field index must be an integer".to_string());
+                    return SemType::Error;
+                }
+                SemType::I32
+            }
+            ReflectIntrinsic::FieldsOf => {
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("fields_of expects 1 argument, found {}", args.len()));
+                    return SemType::Error;
+                }
+                match target_ty {
+                    SemType::Struct(sid) => SemType::FieldRef(sid),
+                    _ => {
+                        self.push_error_at(src, span, format!("fields_of expects a struct type or instance, found {:?}", target_ty));
+                        SemType::Error
+                    }
+                }
+            }
+            ReflectIntrinsic::VariantCount => {
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("variant_count expects 1 argument, found {}", args.len()));
+                    return SemType::Error;
+                }
+                if !matches!(target_ty, SemType::Enum(_) | SemType::Flags(_)) {
+                    self.push_error_at(src, span, format!("variant_count expects enum or flags, found {:?}", target_ty));
+                    return SemType::Error;
+                }
+                SemType::I32
+            }
+            ReflectIntrinsic::VariantName => {
+                if args.len() != 2 {
+                    self.push_error_at(src, span, format!("variant_name expects 2 arguments (target, index), found {}", args.len()));
+                    return SemType::Error;
+                }
+                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
+                if !idx_ty.is_integer() && idx_ty != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), "Variant index must be an integer".to_string());
+                    return SemType::Error;
+                }
+                SemType::Str
+            }
+            ReflectIntrinsic::VariantValue => {
+                if args.len() != 2 {
+                    self.push_error_at(src, span, format!("variant_value expects 2 arguments (target, index), found {}", args.len()));
+                    return SemType::Error;
+                }
+                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
+                if !idx_ty.is_integer() && idx_ty != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), "Variant index must be an integer".to_string());
+                    return SemType::Error;
+                }
+                SemType::I64
+            }
+            ReflectIntrinsic::ColumnCount => {
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("column_count expects 1 argument, found {}", args.len()));
+                    return SemType::Error;
+                }
+                if !matches!(target_ty, SemType::Table(_)) {
+                    self.push_error_at(src, span, format!("column_count expects table, found {:?}", target_ty));
+                    return SemType::Error;
+                }
+                SemType::I32
+            }
+            ReflectIntrinsic::ColumnName => {
+                if args.len() != 2 {
+                    self.push_error_at(src, span, format!("column_name expects 2 arguments (target, index), found {}", args.len()));
+                    return SemType::Error;
+                }
+                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
+                if !idx_ty.is_integer() && idx_ty != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), "Column index must be an integer".to_string());
+                    return SemType::Error;
+                }
+                SemType::Str
+            }
+            ReflectIntrinsic::ColumnSize => {
+                if args.len() != 2 {
+                    self.push_error_at(src, span, format!("column_size expects 2 arguments (target, index), found {}", args.len()));
+                    return SemType::Error;
+                }
+                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
+                if !idx_ty.is_integer() && idx_ty != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), "Column index must be an integer".to_string());
+                    return SemType::Error;
+                }
+                SemType::I32
+            }
+        }
+    }
+
     pub fn infer_expr_type(&mut self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) -> SemType {
         if (expr_id.0 as usize) >= arena.exprs.len() {
             return SemType::Error;
@@ -2715,6 +2957,30 @@ impl FunctionValidator {
                     } else if let Some(idx) = self.find_var(src, name0) {
                         let var_ty = self.vars[idx].ty;
                         match var_ty {
+                            SemType::FieldRef(sid) => {
+                                match name1 {
+                                    "name" => SemType::Str,
+                                    "offset" | "size" => SemType::I32,
+                                    "type_id" => SemType::U32,
+                                    "value" => {
+                                        if (sid as usize) < sema.structs.len() && !sema.structs[sid as usize].fields.is_empty() {
+                                            let sdef = &sema.structs[sid as usize];
+                                            let first_ty = sdef.fields[0].ty;
+                                            if sdef.fields.iter().all(|f| f.ty == first_ty) {
+                                                first_ty
+                                            } else {
+                                                SemType::I64
+                                            }
+                                        } else {
+                                            SemType::I64
+                                        }
+                                    }
+                                    _ => {
+                                        self.push_error_at(src, slice[1], format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
+                                        SemType::Error
+                                    }
+                                }
+                            }
                             SemType::Struct(sid) => {
                                 let sdef = &sema.structs[sid as usize];
                                 if let Some(f) = sdef.get_field(name1) {
@@ -3016,6 +3282,13 @@ impl FunctionValidator {
                             &[]
                         };
                         return self.infer_math_intrinsic(sema, arena, src, intrinsic, (cs, cl), arg_slice);
+                    } else if let Some(intrinsic) = match_reflect_intrinsic(cname) {
+                        let arg_slice = if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
+                            arena.expr_slice(args)
+                        } else {
+                            &[]
+                        };
+                        return self.infer_reflect_intrinsic(sema, arena, src, intrinsic, (cs, cl), arg_slice);
                     } else if is_runtime_builtin(cname) {
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
                             let arg_slice = arena.expr_slice(args);
@@ -3046,6 +3319,9 @@ impl FunctionValidator {
                 } else if let ExprKind::GenericInst(g_base, g_types) = arena.exprs[callee.0 as usize] {
                     if let ExprKind::Ident(s, l) = arena.exprs[g_base.0 as usize] {
                         let cname = &src[s as usize..s as usize + l as usize];
+                        if let Some(intrinsic) = match_reflect_intrinsic(cname) {
+                            return reflect_intrinsic_return_type(intrinsic);
+                        }
                         if cname == "alloc_slice" || cname == "neolang_alloc_slice" {
                             let g_slice = arena.type_slice(g_types);
                             if !g_slice.is_empty() {
@@ -3189,6 +3465,30 @@ impl FunctionValidator {
                             SemType::Error
                         }
                     }
+                    SemType::FieldRef(sid) => {
+                        match fname {
+                            "name" => SemType::Str,
+                            "offset" | "size" => SemType::I32,
+                            "type_id" => SemType::U32,
+                            "value" => {
+                                if (sid as usize) < sema.structs.len() && !sema.structs[sid as usize].fields.is_empty() {
+                                    let sdef = &sema.structs[sid as usize];
+                                    let first_ty = sdef.fields[0].ty;
+                                    if sdef.fields.iter().all(|f| f.ty == first_ty) {
+                                        first_ty
+                                    } else {
+                                        SemType::I64
+                                    }
+                                } else {
+                                    SemType::I64
+                                }
+                            }
+                            _ => {
+                                self.push_error_at(src, field_span, format!("FieldRef has no property '{}'", fname));
+                                SemType::Error
+                            }
+                        }
+                    }
                     SemType::Error => SemType::Error,
                     other => {
                         self.push_error_at(src, field_span, format!("Cannot access field '{}' on type {:?}", fname, other));
@@ -3263,6 +3563,19 @@ impl FunctionValidator {
                             all_args[1 + i] = arg;
                         }
                         return self.infer_math_intrinsic(sema, arena, src, intrinsic, field_span, &all_args[..total_len]);
+                    } else {
+                        self.push_error_at(src, field_span, format!("Too many arguments to method '{}'", mname));
+                        return SemType::Error;
+                    }
+                }
+                if let Some(intrinsic) = match_reflect_intrinsic(mname) {
+                    let mut all_args = [base; 4];
+                    let total_len = 1 + actual_args.len();
+                    if total_len <= 4 {
+                        for (i, &arg) in actual_args.iter().enumerate() {
+                            all_args[1 + i] = arg;
+                        }
+                        return self.infer_reflect_intrinsic(sema, arena, src, intrinsic, field_span, &all_args[..total_len]);
                     } else {
                         self.push_error_at(src, field_span, format!("Too many arguments to method '{}'", mname));
                         return SemType::Error;
@@ -3978,6 +4291,7 @@ impl FunctionValidator {
             StmtKind::Loop { var, where_cond, body, range, .. } | StmtKind::ParallelLoop { var, where_cond, body, range, .. } => {
                 let range_ty = self.infer_expr_type(sema, arena, src, range);
                 let loop_var_ty = match range_ty {
+                    SemType::FieldRef(sid) => SemType::FieldRef(sid),
                     SemType::Slice(elem_id) => {
                         if (elem_id as usize) < sema.types.len() {
                             sema.types[elem_id as usize]

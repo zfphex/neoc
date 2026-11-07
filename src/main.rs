@@ -103,7 +103,11 @@ fn build_file(input_path: &Path, output_path: &Path) {
 
     #[cfg(windows)]
     {
-        let pe = PeEmitter::new(&module.asm.code, entry);
+        let pe = if !module.reflection_data.is_empty() {
+            PeEmitter::with_reflection(&module.asm.code, entry, &module.reflection_data)
+        } else {
+            PeEmitter::new(&module.asm.code, entry)
+        };
         match pe.write_exe(output_path) {
             Ok(()) => println!("Built {}", output_path.display()),
             Err(e) => eprintln!("Error writing {}: {}", output_path.display(), e),
@@ -112,7 +116,11 @@ fn build_file(input_path: &Path, output_path: &Path) {
 
     #[cfg(target_os = "macos")]
     {
-        let macho = neolang::macho::MachOEmitter::new(&module.asm.code, entry);
+        let macho = if !module.reflection_data.is_empty() {
+            neolang::macho::MachOEmitter::with_reflection(&module.asm.code, entry, &module.reflection_data)
+        } else {
+            neolang::macho::MachOEmitter::new(&module.asm.code, entry)
+        };
         match macho.write_exe(output_path) {
             Ok(()) => println!("Built {}", output_path.display()),
             Err(e) => eprintln!("Error writing {}: {}", output_path.display(), e),
@@ -147,6 +155,9 @@ fn run_file(input_path: &Path) {
     }
 
     if let Some(entry) = module.entry_point {
+        if !module.reflection_data.is_empty() {
+            neolang::runtime::neolang_set_reflection_data(module.reflection_data.as_ptr(), module.reflection_data.len());
+        }
         if let Some(jit) = JitEngine::new(&module.asm.code) {
             let code = jit.exec_at_offset(entry);
             println!("Program exited with: {}", code);

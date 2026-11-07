@@ -2,6 +2,151 @@ use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use crate::threadpool::{global_thread_pool, TaskSync};
+use crate::reflection::{NeoReflView, TypeDescriptor};
+
+static RUNTIME_METADATA_DATA: std::sync::atomic::AtomicPtr<u8> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static RUNTIME_METADATA_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_set_reflection_data(ptr: *const u8, len: usize) {
+    RUNTIME_METADATA_DATA.store(ptr as *mut u8, Ordering::Release);
+    RUNTIME_METADATA_LEN.store(len, Ordering::Release);
+}
+
+pub fn get_runtime_refl_view<'a>() -> Option<NeoReflView<'a>> {
+    let ptr = RUNTIME_METADATA_DATA.load(Ordering::Acquire);
+    let len = RUNTIME_METADATA_LEN.load(Ordering::Acquire);
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    NeoReflView::from_bytes(slice).ok()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_reflect_get_type(type_id: u32) -> *const TypeDescriptor {
+    if let Some(view) = get_runtime_refl_view() {
+        if let Some(t) = view.get_type(type_id) {
+            return t as *const TypeDescriptor;
+        }
+    }
+    std::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_reflect_field_ptr(base: *mut u8, type_id: u32, field_idx: u32) -> *mut u8 {
+    if base.is_null() {
+        return std::ptr::null_mut();
+    }
+    if let Some(view) = get_runtime_refl_view() {
+        if let Some(t) = view.get_type(type_id) {
+            if let Some(f) = view.get_field(t, field_idx) {
+                return unsafe { base.add(f.offset as usize) };
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_reflect_field_by_name(base: *mut u8, type_id: u32, name_ptr: *const u8, name_len: usize) -> *mut u8 {
+    if base.is_null() || name_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let name = unsafe {
+        let slice = std::slice::from_raw_parts(name_ptr, name_len);
+        std::str::from_utf8(slice).unwrap_or("")
+    };
+    if let Some(view) = get_runtime_refl_view() {
+        if let Some(t) = view.get_type(type_id) {
+            if let Some(f) = view.get_field_by_name(t, name) {
+                return unsafe { base.add(f.offset as usize) };
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_reflect_get_field_i64(base: *const u8, type_id: u32, field_idx: u32) -> i64 {
+    if base.is_null() {
+        return 0;
+    }
+    if let Some(view) = get_runtime_refl_view() {
+        if let Some(t) = view.get_type(type_id) {
+            if let Some(f) = view.get_field(t, field_idx) {
+                let ptr = unsafe { base.add(f.offset as usize) };
+                return unsafe {
+                    match f.size {
+                        1 => *ptr as i64,
+                        2 => *(ptr as *const i16) as i64,
+                        4 => *(ptr as *const i32) as i64,
+                        8 => *(ptr as *const i64),
+                        _ => 0,
+                    }
+                };
+            }
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_reflect_set_field_i64(base: *mut u8, type_id: u32, field_idx: u32, val: i64) {
+    if base.is_null() {
+        return;
+    }
+    if let Some(view) = get_runtime_refl_view() {
+        if let Some(t) = view.get_type(type_id) {
+            if let Some(f) = view.get_field(t, field_idx) {
+                let ptr = unsafe { base.add(f.offset as usize) };
+                unsafe {
+                    match f.size {
+                        1 => *ptr = val as u8,
+                        2 => *(ptr as *mut i16) = val as i16,
+                        4 => *(ptr as *mut i32) = val as i32,
+                        8 => *(ptr as *mut i64) = val,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_reflected(base: *const u8, type_id: u32) {
+    if base.is_null() {
+        println!("<null>");
+        return;
+    }
+    if let Some(view) = get_runtime_refl_view() {
+        if let Some(t) = view.get_type(type_id) {
+            let tname = view.get_string(t.name_str_off, t.name_str_len).unwrap_or("struct");
+            print!("{} {{ ", tname);
+            for i in 0..t.child_count {
+                if let Some(f) = view.get_field(t, i) {
+                    let fname = view.get_string(f.name_str_off, f.name_str_len).unwrap_or("field");
+                    let ptr = unsafe { base.add(f.offset as usize) };
+                    let val_str = match f.size {
+                        1 => format!("{}", unsafe { *ptr }),
+                        2 => format!("{}", unsafe { *(ptr as *const i16) }),
+                        4 => format!("{}", unsafe { *(ptr as *const i32) }),
+                        8 => format!("{}", unsafe { *(ptr as *const i64) }),
+                        _ => format!("<{} bytes>", f.size),
+                    };
+                    if i > 0 {
+                        print!(", ");
+                    }
+                    print!("{}: {}", fname, val_str);
+                }
+            }
+            println!(" }}");
+            return;
+        }
+    }
+    println!("<unreflected type_id {}>", type_id);
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn neolang_print_newline() {
@@ -80,6 +225,24 @@ pub extern "C" fn neolang_print_str(ptr: *const u8, len: usize) {
     let slice = unsafe { std::slice::from_raw_parts(p, len) };
     let s = String::from_utf8_lossy(slice);
     println!("{}", s);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_str_auto(ptr: *const u8) {
+    if ptr.is_null() {
+        println!();
+        return;
+    }
+    unsafe {
+        let p = if *ptr == b'"' { ptr.add(1) } else { ptr };
+        let mut len = 0usize;
+        while *p.add(len) != 0 && *p.add(len) != b'"' {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(p, len);
+        let s = String::from_utf8_lossy(slice);
+        println!("{}", s);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -361,6 +524,7 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "print_f64" => Some(neolang_print_f64 as *const () as usize),
         "print_f32" => Some(neolang_print_f32 as *const () as usize),
         "print_str" => Some(neolang_print_str as *const () as usize),
+        "neolang_print_str_auto" => Some(neolang_print_str_auto as *const () as usize),
         "neolang_str_len" | "str_len" => Some(neolang_str_len as *const () as usize),
         "neolang_str_byte" | "str_byte" => Some(neolang_str_byte as *const () as usize),
         "assert_eq" => Some(neolang_assert_eq_i64 as *const () as usize),
@@ -379,6 +543,13 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_table_destroy" => Some(neolang_table_destroy as *const () as usize),
         "neolang_table_free" => Some(neolang_table_free as *const () as usize),
         "neolang_table_append_all" => Some(neolang_table_append_all as *const () as usize),
+        "neolang_set_reflection_data" => Some(neolang_set_reflection_data as *const () as usize),
+        "neolang_reflect_get_type" => Some(neolang_reflect_get_type as *const () as usize),
+        "neolang_reflect_field_ptr" | "reflect_field_ptr" => Some(neolang_reflect_field_ptr as *const () as usize),
+        "neolang_reflect_field_by_name" => Some(neolang_reflect_field_by_name as *const () as usize),
+        "neolang_reflect_get_field_i64" | "reflect_get" => Some(neolang_reflect_get_field_i64 as *const () as usize),
+        "neolang_reflect_set_field_i64" | "reflect_set" => Some(neolang_reflect_set_field_i64 as *const () as usize),
+        "neolang_print_reflected" | "reflect_print" => Some(neolang_print_reflected as *const () as usize),
 
         #[cfg(feature = "window")]
         "neolang_window_create" => Some(crate::runtime_window::neolang_window_create as *const () as usize),
@@ -441,6 +612,7 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("print_f64".to_string(), neolang_print_f64 as *const () as usize);
     map.insert("print_f32".to_string(), neolang_print_f32 as *const () as usize);
     map.insert("print_str".to_string(), neolang_print_str as *const () as usize);
+    map.insert("neolang_print_str_auto".to_string(), neolang_print_str_auto as *const () as usize);
     map.insert("neolang_str_len".to_string(), neolang_str_len as *const () as usize);
     map.insert("str_len".to_string(), neolang_str_len as *const () as usize);
     map.insert("neolang_str_byte".to_string(), neolang_str_byte as *const () as usize);
@@ -463,6 +635,17 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("neolang_table_destroy".to_string(), neolang_table_destroy as *const () as usize);
     map.insert("neolang_table_free".to_string(), neolang_table_free as *const () as usize);
     map.insert("neolang_table_append_all".to_string(), neolang_table_append_all as *const () as usize);
+    map.insert("neolang_set_reflection_data".to_string(), neolang_set_reflection_data as *const () as usize);
+    map.insert("neolang_reflect_get_type".to_string(), neolang_reflect_get_type as *const () as usize);
+    map.insert("neolang_reflect_field_ptr".to_string(), neolang_reflect_field_ptr as *const () as usize);
+    map.insert("reflect_field_ptr".to_string(), neolang_reflect_field_ptr as *const () as usize);
+    map.insert("neolang_reflect_field_by_name".to_string(), neolang_reflect_field_by_name as *const () as usize);
+    map.insert("neolang_reflect_get_field_i64".to_string(), neolang_reflect_get_field_i64 as *const () as usize);
+    map.insert("reflect_get".to_string(), neolang_reflect_get_field_i64 as *const () as usize);
+    map.insert("neolang_reflect_set_field_i64".to_string(), neolang_reflect_set_field_i64 as *const () as usize);
+    map.insert("reflect_set".to_string(), neolang_reflect_set_field_i64 as *const () as usize);
+    map.insert("neolang_print_reflected".to_string(), neolang_print_reflected as *const () as usize);
+    map.insert("reflect_print".to_string(), neolang_print_reflected as *const () as usize);
 
     #[cfg(feature = "window")]
     {

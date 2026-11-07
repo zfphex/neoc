@@ -30,14 +30,24 @@ impl MachOEmitter {
     pub fn write_exe(&self, path: &Path) -> std::io::Result<()> {
         let page_size = 0x4000usize; // 16KB for Apple Silicon
         let code_len = self.code.len();
-        let code_off = 512usize; // code starts after headers (aligned to 16 bytes)
+
+        let has_data = !self.reflection_data.is_empty();
+        let data_len = self.reflection_data.len();
+
+        let mut ncmds = 7u32; // __PAGEZERO, __TEXT, __LINKEDIT, LC_LOAD_DYLINKER, LC_MAIN, LC_LOAD_DYLIB, LC_BUILD_VERSION
+        let mut sizeofcmds = 72u32 + 152u32 + 72u32 + 32u32 + 24u32 + 56u32 + 24u32;
+        if has_data {
+            ncmds += 1;
+            sizeofcmds += 152;
+        }
+
+        let header_len = 32 + sizeofcmds as usize;
+        let code_off = ((header_len + 511) & !511).max(512); // code starts after headers (aligned to 512 bytes)
 
         let total_text_file_size = (code_off + code_len + page_size - 1) & !(page_size - 1);
         let text_vmsize = total_text_file_size;
 
-        let has_data = !self.reflection_data.is_empty();
         let data_off = total_text_file_size;
-        let data_len = self.reflection_data.len();
         let data_file_size = if has_data {
             (data_len + page_size - 1) & !(page_size - 1)
         } else {
@@ -48,13 +58,6 @@ impl MachOEmitter {
         let linkedit_off = total_text_file_size + data_file_size;
         let linkedit_file_size = page_size;
         let linkedit_vmsize = page_size;
-
-        let mut ncmds = 7u32; // __PAGEZERO, __TEXT, __LINKEDIT, LC_LOAD_DYLINKER, LC_MAIN, LC_LOAD_DYLIB, LC_BUILD_VERSION
-        let mut sizeofcmds = 72u32 + 152u32 + 72u32 + 32u32 + 24u32 + 56u32 + 24u32;
-        if has_data {
-            ncmds += 1;
-            sizeofcmds += 152;
-        }
 
         let mut buf = Vec::with_capacity(total_text_file_size + data_file_size);
 
@@ -277,6 +280,33 @@ mod tests {
             let output = Command::new(&out_path)
                 .output()
                 .expect("Failed to execute generated Mach-O binary");
+            let code = output.status.code().unwrap_or(-1);
+            assert_eq!(code, 42, "Mach-O executable exited with: {:?}", output.status);
+        }
+
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn test_macho_emitter_with_reflection_data() {
+        let mut asm = Arm64Assembler::new();
+        // int main() { return 42; }
+        asm.prologue(0);
+        asm.mov_reg_imm64(AReg::X0, 42);
+        asm.epilogue(0);
+
+        let reflection_bytes = b"NEOREFL2_TEST_DATA";
+        let emitter = MachOEmitter::with_reflection(&asm.code, 0, reflection_bytes);
+        let out_path = std::path::PathBuf::from("target/test_macho_refl_bin");
+
+        assert!(emitter.write_exe(&out_path).is_ok());
+        assert!(out_path.exists());
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let output = Command::new(&out_path)
+                .output()
+                .expect("Failed to execute generated Mach-O binary with reflection");
             let code = output.status.code().unwrap_or(-1);
             assert_eq!(code, 42, "Mach-O executable exited with: {:?}", output.status);
         }

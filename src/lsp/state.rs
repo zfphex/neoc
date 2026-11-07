@@ -74,6 +74,13 @@ pub fn format_sem_type(sema: &Sema, ty: SemType) -> String {
                 "Handle".to_string()
             }
         }
+        SemType::FieldRef(sid) => {
+            if let Some(sdef) = sema.structs.get(sid as usize) {
+                format!("FieldRef[{}]", sdef.name)
+            } else {
+                "FieldRef".to_string()
+            }
+        }
         SemType::Error => "unknown".to_string(),
     }
 }

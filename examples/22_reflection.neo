@@ -1,0 +1,93 @@
+# ==============================================================================
+# NeoLang Reflection Example
+# Demonstrates:
+#   1. Compile-Time O(1) Reflection Intrinsics (Zero Runtime Overhead)
+#   2. Native Machine-Code Loop Unrolling (fields_of)
+#   3. Runtime Dynamic Reflection & Structural Pretty-Printing
+# ==============================================================================
+
+struct Transform:
+    pos_x: i32
+    pos_y: i32
+    pos_z: i32
+    scale: i32
+
+enum GameState:
+    Menu
+    Playing
+    Paused
+    GameOver
+
+flags Permissions:
+    Read
+    Write
+    Execute
+
+table Particles(cap = 128):
+    pos_x: f32
+    pos_y: f32
+    lifetime: f32
+
+fn main() -> i64:
+    print("--- 1. Compile-Time Type Introspection ---")
+    
+    # All of these evaluate directly to immediate constants at compile time:
+    name = type_name(Transform)
+    sz = size_of(Transform)
+    al = align_of(Transform)
+    cnt = field_count(Transform)
+    off1 = field_offset(Transform, 1)
+    f0_name = field_name(Transform, 0)
+    
+    print(name)
+    print(sz)
+    print(al)
+    print(cnt)
+    print(off1)
+    print(f0_name)
+
+    # Method syntax is also supported:
+    t = Transform(pos_x: 10, pos_y: 20, pos_z: 30, scale: 1)
+    print(t.type_name())
+    print(t.size_of())
+    print(t.field_count())
+
+    print("--- 2. Enum, Flags & Table Reflection ---")
+    print(variant_count(GameState))
+    print(variant_name(GameState, 1))
+    print(variant_count(Permissions))
+    print(variant_value(Permissions, 2))
+    print(column_count(Particles))
+    print(column_name(Particles, 2))
+
+    print("--- 3. Machine-Code Static Field Unrolling ---")
+    # Loop over fields of an instance: unrolled at the assembly level with 0 AST bloat
+    mut sum = 0
+    for field in fields_of(t):
+        print(field.name)
+        print(field.value)
+        sum += field.value
+    
+    print("Sum of fields:")
+    print(sum)
+
+    # Loop over struct type schema:
+    for field in fields_of(Transform):
+        print(field.name)
+        print(field.offset)
+
+    print("--- 4. Runtime Dynamic Reflection ---")
+    # Dynamic field reading, mutation, and automatic pretty-printing via NEOREFL2
+    tid = type_id(Transform)
+    
+    # Read field 0 dynamically
+    x_val = reflect_get(t, tid, 0)
+    print(x_val)
+
+    # Modify field 1 dynamically (pos_y becomes 777)
+    reflect_set(t, tid, 1, 777)
+    
+    # Generic Pretty-Printer inspecting flat binary descriptors:
+    reflect_print(t, tid)
+
+    return 0
