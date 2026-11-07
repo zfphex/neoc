@@ -57,8 +57,9 @@ impl Diagnostic {
 
     pub fn format(&self, src: &str, source_map: &SourceMap, file_name: Option<&str>) -> String {
         let loc = source_map.lookup(src, self.span.0);
-        let resolved_file = file_name
-            .or_else(|| source_map.lookup_file(self.span.0))
+        let resolved_file = source_map
+            .lookup_file(self.span.0)
+            .or(file_name)
             .unwrap_or("<unknown>");
 
         let (level_str, level_color) = match self.level {

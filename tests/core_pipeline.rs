@@ -461,6 +461,34 @@ fn main() -> i32:
 }
 
 #[test]
+fn test_print_no_args_execution() {
+    let src = r#"
+fn main() -> i32:
+    print()
+    return 42
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
+    let module = compiler.compile_program(decls);
+
+    let main_offset = module.entry_point.expect("main entry point found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(main_offset);
+        assert_eq!(result, 42);
+    }
+}
+
+#[test]
 fn test_sys_avx2_vector_execution() {
     let src = r#"
 struct Vec2:

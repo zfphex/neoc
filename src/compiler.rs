@@ -662,7 +662,16 @@ impl<'a> Compiler<'a> {
             let end_offset = combined_src.len() as u32;
             combined_src.push('\n');
 
-            combined_tokens.source_map.add_file(path.display().to_string(), base_offset, end_offset);
+            let display_path = if let Ok(cwd) = std::env::current_dir() {
+                if let Ok(rel) = path.strip_prefix(&cwd) {
+                    rel.display().to_string()
+                } else {
+                    path.display().to_string()
+                }
+            } else {
+                path.display().to_string()
+            };
+            combined_tokens.source_map.add_file(display_path, base_offset, end_offset);
 
             let mut lexer = Lexer::new_with_offset(&content, base_offset);
             let start_tok_idx = combined_tokens.len();
@@ -3870,6 +3879,14 @@ impl<'a> Compiler<'a> {
                         self.asm.call_rel32_sys(sys_id);
                         self.asm.add_rsp_imm(stack_bytes);
                     } else if let Some(host_addr) = self.get_host_symbol(fname) {
+                        if fname == "print" && total_args == 0 {
+                            if let Some(nl_addr) = self.get_host_symbol("neolang_print_newline") {
+                                self.asm.mov_reg_imm64(Reg::R11, nl_addr as u64);
+                                self.asm.call_reg(Reg::R11);
+                                self.asm.add_rsp_imm(stack_bytes);
+                                return Reg::Rax;
+                            }
+                        }
                         if fname == "print_f64" {
                             self.asm.movq_xmm_reg(0, Reg::Rcx);
                             self.asm.mov_reg_reg(Reg::Rdi, Reg::Rcx);

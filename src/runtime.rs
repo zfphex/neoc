@@ -4,6 +4,11 @@ use std::sync::Arc;
 use crate::threadpool::{global_thread_pool, TaskSync};
 
 #[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_newline() {
+    println!();
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn neolang_print_i64(val: i64) {
     println!("{}", val);
 }
@@ -351,6 +356,7 @@ pub extern "C" fn neolang_parallel_dispatch(f1: usize, a1: usize, f2: usize, a2:
 #[inline(always)]
 pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
     match name {
+        "neolang_print_newline" => Some(neolang_print_newline as *const () as usize),
         "print" | "print_i64" => Some(neolang_print_i64 as *const () as usize),
         "print_f64" => Some(neolang_print_f64 as *const () as usize),
         "print_f32" => Some(neolang_print_f32 as *const () as usize),
@@ -429,6 +435,7 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
 
 pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     let mut map = FxHashMap::default();
+    map.insert("neolang_print_newline".to_string(), neolang_print_newline as *const () as usize);
     map.insert("print".to_string(), neolang_print_i64 as *const () as usize);
     map.insert("print_i64".to_string(), neolang_print_i64 as *const () as usize);
     map.insert("print_f64".to_string(), neolang_print_f64 as *const () as usize);

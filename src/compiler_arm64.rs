@@ -4296,6 +4296,13 @@ impl<'a> Arm64Compiler<'a> {
                         }
                         return AReg::X0;
                     } else if let Some(host_addr) = self.get_host_symbol(fname) {
+                        if fname == "print" && total_args == 0 {
+                            if let Some(nl_addr) = self.get_host_symbol("neolang_print_newline") {
+                                self.asm.mov_reg_imm64(AReg::X11, nl_addr as u64);
+                                self.asm.call_reg(AReg::X11);
+                                return AReg::X0;
+                            }
+                        }
                         if fname == "print_f64" {
                             self.asm.fmov_d_x(0, AReg::X0);
                         } else if fname == "print_f32" {

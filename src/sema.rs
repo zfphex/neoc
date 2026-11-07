@@ -599,6 +599,10 @@ impl Sema {
                 }
                 DeclKind::Struct { name, fields } => {
                     let sname_str = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    if let Some(&_prev) = self.struct_map.get(sname_str) {
+                        self.push_error_at(src, name, format!("Struct '{}' is already defined", sname_str));
+                        continue;
+                    }
                     let field_slice = arena.param_slice(fields);
                     let mut sfields = Vec::with_capacity(field_slice.len());
                     let mut offset = 0;
@@ -659,6 +663,10 @@ impl Sema {
                 }
                 DeclKind::Enum { name, variants } => {
                     let ename = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    if let Some(&_prev) = self.enum_map.get(&ename) {
+                        self.push_error_at(src, name, format!("Enum '{}' is already defined", ename));
+                        continue;
+                    }
                     let var_slice = arena.variant_slice(variants);
                     let mut evariants = Vec::with_capacity(var_slice.len());
                     let mut variant_map = FxHashMap::default();
@@ -690,6 +698,10 @@ impl Sema {
                 }
                 DeclKind::Flags { name, underlying_type, variants } => {
                     let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    if let Some(&_prev) = self.flag_map.get(&fname) {
+                        self.push_error_at(src, name, format!("Flags '{}' is already defined", fname));
+                        continue;
+                    }
                     let uty = if let Some(uty_id) = underlying_type {
                         self.resolve_ast_type(arena, src, uty_id)
                     } else {
@@ -725,6 +737,10 @@ impl Sema {
                 }
                 DeclKind::Table { name, cap, fields } => {
                     let tname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    if let Some(&_prev) = self.table_map.get(&tname) {
+                        self.push_error_at(src, name, format!("Table '{}' is already defined", tname));
+                        continue;
+                    }
                     let field_slice = arena.table_field_slice(fields);
                     let mut columns = Vec::new();
                     let mut column_map = FxHashMap::default();
@@ -876,6 +892,10 @@ impl Sema {
                 }
                 DeclKind::Sys { name, params, body } => {
                     let sys_name = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    if let Some(&_prev) = self.sys_map.get(&sys_name) {
+                        self.push_error_at(src, name, format!("Sys '{}' is already defined", sys_name));
+                        continue;
+                    }
                     let param_slice = arena.param_slice(params);
                     let mut table_param = String::new();
                     let mut table_id = 0;
@@ -979,6 +999,14 @@ impl Sema {
                 }
                 DeclKind::Pipeline { name, params, body } => {
                     let pipe_name = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    if let Some(&_prev) = self.pipeline_map.get(&pipe_name) {
+                        self.push_error_at(src, name, format!("Pipeline '{}' is already defined", pipe_name));
+                        continue;
+                    }
+                    if let Some(&_prev) = self.fn_map.get(&pipe_name) {
+                        self.push_error_at(src, name, format!("Pipeline '{}' is already defined", pipe_name));
+                        continue;
+                    }
                     let param_slice = arena.param_slice(params);
                     let mut sparams = Vec::with_capacity(param_slice.len());
                     let mut fparams = Vec::with_capacity(param_slice.len());
@@ -1164,6 +1192,10 @@ impl Sema {
 
             for opt in sorted_funcs {
                 if let Some(fdef) = opt {
+                    if let Some(&_prev_fid) = self.fn_map.get(&fdef.name) {
+                        self.push_error_at(src, fdef.name_span, format!("Function '{}' is already defined", fdef.name));
+                        continue;
+                    }
                     let fid = self.functions.len() as u32;
                     self.fn_map.insert(fdef.name.clone(), fid);
                     self.functions.push(fdef);
@@ -1173,6 +1205,10 @@ impl Sema {
             for &decl_id in &func_decls {
                 if let DeclKind::Function { name, params, return_type, from_source, set_params, body: _ } = arena.decls[decl_id.0 as usize] {
                     let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    if let Some(&_prev_fid) = self.fn_map.get(&fname) {
+                        self.push_error_at(src, name, format!("Function '{}' is already defined", fname));
+                        continue;
+                    }
                     let param_slice = arena.param_slice(params);
                     let mut fparams = Vec::with_capacity(param_slice.len());
                     for p in param_slice {

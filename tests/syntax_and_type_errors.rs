@@ -522,4 +522,40 @@ fn test_removed_type_aliases_rejected() {
     }
 }
 
+#[test]
+fn test_duplicate_function_definition_rejected() {
+    let src = r#"
+fn gap():
+    print()
+
+fn gap(x: i32):
+    print(x)
+"#;
+    let errors = collect_all_errors(src);
+    assert!(
+        errors.iter().any(|e| e.contains("Function 'gap' is already defined")),
+        "Expected 'Function gap is already defined' error, got: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_duplicate_struct_definition_rejected() {
+    let src = r#"
+struct Point:
+    x: f32
+    y: f32
+
+struct Point:
+    x: f32
+    y: f32
+"#;
+    let errors = collect_all_errors(src);
+    assert!(
+        errors.iter().any(|e| e.contains("Struct 'Point' is already defined")),
+        "Expected 'Struct Point is already defined' error, got: {:?}",
+        errors
+    );
+}
+
 

@@ -193,7 +193,12 @@ impl SourceMap {
                 .find('\n')
                 .map(|i| byte_offset_bounded + i)
                 .unwrap_or(src.len());
-            let line = src[..true_start].chars().filter(|&c| c == '\n').count() + 1;
+            let line = if let Some(file) = self.files.iter().find(|f| byte_offset >= f.base_offset && byte_offset <= f.end_offset) {
+                let base = (file.base_offset as usize).min(true_start);
+                src[base..true_start].chars().filter(|&c| c == '\n').count() + 1
+            } else {
+                src[..true_start].chars().filter(|&c| c == '\n').count() + 1
+            };
             let col = byte_offset_bounded.saturating_sub(true_start) + 1;
             let line_text = src[true_start..true_end].trim_end_matches(&['\r', '\n'][..]);
             return DiagnosticLocation {
@@ -206,8 +211,19 @@ impl SourceMap {
         let col = byte_offset_bounded.saturating_sub(start_bounded) + 1;
         let line_text = raw_line.trim_end_matches(&['\r', '\n'][..]);
 
+        let line = if let Some(file) = self.files.iter().find(|f| byte_offset >= f.base_offset && byte_offset <= f.end_offset) {
+            let file_start_line = if !self.line_starts.is_empty() {
+                self.line_starts.partition_point(|&start| start <= file.base_offset).saturating_sub(1)
+            } else {
+                0
+            };
+            line_idx.saturating_sub(file_start_line) + 1
+        } else {
+            line_idx + 1
+        };
+
         DiagnosticLocation {
-            line: line_idx + 1,
+            line,
             col,
             line_text,
         }
