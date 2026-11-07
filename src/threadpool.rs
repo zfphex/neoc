@@ -21,8 +21,8 @@ impl TaskSync {
     }
 
     pub fn mark_done(&self) {
-        self.done.store(true, Ordering::Release);
         let _guard = self.lock.lock().unwrap();
+        self.done.store(true, Ordering::Release);
         self.cond.notify_all();
     }
 
@@ -79,7 +79,11 @@ impl WorkerThreadPool {
                             if sd.load(Ordering::Acquire) && lock.is_empty() {
                                 break;
                             }
-                            lock.pop_front()
+                            let j = lock.pop_front();
+                            if !lock.is_empty() {
+                                cv.notify_one();
+                            }
+                            j
                         };
 
                         if let Some(job) = job {

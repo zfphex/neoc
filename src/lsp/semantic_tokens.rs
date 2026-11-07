@@ -16,6 +16,52 @@ pub const LEGEND_TYPES: &[&str] = &[
     "operator",   // 9
 ];
 
+fn add_type_spans(
+    arena: &crate::ast::AstArena,
+    sema: &crate::sema::Sema,
+    src: &str,
+    ty_id: crate::ast::TypeId,
+    span_types: &mut FxHashMap<(u32, u32), u32>,
+) {
+    if (ty_id.0 as usize) >= arena.types.len() {
+        return;
+    }
+    match arena.types[ty_id.0 as usize] {
+        crate::ast::TypeKind::Named(span) => {
+            let start = span.0 as usize;
+            let len = span.1 as usize;
+            if start + len <= src.len() {
+                let text = &src[start..start + len];
+                let token_type = if sema.struct_map.contains_key(text) {
+                    3 // struct
+                } else {
+                    1 // type
+                };
+                span_types.insert(span, token_type);
+            }
+        }
+        crate::ast::TypeKind::Generic(span, args) => {
+            let start = span.0 as usize;
+            let len = span.1 as usize;
+            if start + len <= src.len() {
+                let text = &src[start..start + len];
+                let token_type = if sema.struct_map.contains_key(text) {
+                    3 // struct
+                } else {
+                    1 // type
+                };
+                span_types.insert(span, token_type);
+            }
+            for &arg in arena.type_slice(args) {
+                add_type_spans(arena, sema, src, arg, span_types);
+            }
+        }
+        crate::ast::TypeKind::Slice(inner) => {
+            add_type_spans(arena, sema, src, inner, span_types);
+        }
+    }
+}
+
 pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
     let analysis = match state.analyze(uri) {
         Some(a) => a,
@@ -41,39 +87,55 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                 span_types.insert(*name, 3); // struct
                 for f in analysis.arena.param_slice(*fields) {
                     span_types.insert(f.name, 6); // property / struct field
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, f.ty, &mut span_types);
                 }
             }
             DeclKind::Table { name, fields, .. } => {
                 span_types.insert(*name, 3); // struct / table
                 for f in analysis.arena.table_field_slice(*fields) {
                     span_types.insert(f.name, 6); // property
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, f.ty, &mut span_types);
                 }
             }
             DeclKind::View { name, fields } => {
                 span_types.insert(*name, 3); // struct / view
                 for f in analysis.arena.param_slice(*fields) {
                     span_types.insert(f.name, 6); // property
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, f.ty, &mut span_types);
                 }
             }
             DeclKind::Enum { name, variants } => {
                 span_types.insert(*name, 1); // type
                 for v in analysis.arena.variant_slice(*variants) {
                     span_types.insert(v.name, 6); // property / variant
+                    if let Some(payload_list) = v.payload {
+                        for &ty_id in analysis.arena.type_slice(payload_list) {
+                            add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, ty_id, &mut span_types);
+                        }
+                    }
                 }
             }
-            DeclKind::Flags { name, variants, .. } => {
+            DeclKind::Flags { name, underlying_type, variants } => {
                 span_types.insert(*name, 1); // type
+                if let Some(uty) = underlying_type {
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, *uty, &mut span_types);
+                }
                 for v in analysis.arena.flag_variant_slice(*variants) {
                     span_types.insert(v.name, 6); // property
                 }
             }
-            DeclKind::Function { name, params, set_params, .. } => {
+            DeclKind::Function { name, params, return_type, set_params, .. } => {
                 span_types.insert(*name, 2); // function
                 for p in analysis.arena.param_slice(*params) {
                     span_types.insert(p.name, 4); // parameter
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, p.ty, &mut span_types);
+                }
+                if let Some(rty) = return_type {
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, *rty, &mut span_types);
                 }
                 for sp in analysis.arena.set_param_slice(*set_params) {
                     span_types.insert(sp.name, 4); // set parameter (e.g. from frames:)
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, sp.ty, &mut span_types);
                 }
             }
             DeclKind::Proto { name, slots } => {
@@ -82,6 +144,10 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                     span_types.insert(s.name, 2); // slot function
                     for p in analysis.arena.param_slice(s.params) {
                         span_types.insert(p.name, 4); // parameter
+                        add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, p.ty, &mut span_types);
+                    }
+                    if let Some(rty) = s.return_type {
+                        add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, rty, &mut span_types);
                     }
                 }
             }
@@ -89,6 +155,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                 span_types.insert(*name, 2); // function
                 for p in analysis.arena.param_slice(*params) {
                     span_types.insert(p.name, 4); // parameter
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, p.ty, &mut span_types);
                 }
             }
             DeclKind::Bind { name, proto, .. } => {
@@ -145,7 +212,13 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                     let prev_tok = if i > 0 { Some(tokens_slice[i - 1]) } else { None };
                     let next_tok = if i + 1 < tokens_slice.len() { Some(tokens_slice[i + 1]) } else { None };
 
-                    if next_tok.map(|t| t.kind()) == Some(TokenKind::Colon) && prev_tok.map(|t| t.kind()) != Some(TokenKind::Fn) {
+                    let is_decl_or_arrow = prev_tok.map(|t| matches!(t.kind(),
+                        TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Flags |
+                        TokenKind::Table | TokenKind::View | TokenKind::Proto | TokenKind::Bind |
+                        TokenKind::Arrow
+                    )).unwrap_or(false);
+
+                    if next_tok.map(|t| t.kind()) == Some(TokenKind::Colon) && !is_decl_or_arrow {
                         // Named argument or field position: e.g. mouse_x: mx
                         Some(6) // property
                     } else if prev_tok.map(|t| t.kind()) == Some(TokenKind::Dot) {
@@ -169,6 +242,12 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                         let text = &analysis.combined_src[start as usize..(start + len) as usize];
                         if prev_tok.map(|t| t.kind()) == Some(TokenKind::Fn) {
                             Some(2) // function declaration
+                        } else if prev_tok.map(|t| t.kind()) == Some(TokenKind::Arrow) {
+                            if analysis.sema.struct_map.contains_key(text) {
+                                Some(3) // struct
+                            } else {
+                                Some(1) // type
+                            }
                         } else if crate::sema::is_runtime_builtin(text) || matches!(text, "alloc_slice" | "alloc_bytes" | "print" | "println" | "assert_eq" | "len" | "assert") {
                             Some(2) // builtin function
                         } else if analysis.sema.struct_map.contains_key(text) {
@@ -220,4 +299,48 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
 
     let items_str: Vec<String> = data.iter().map(|d| d.to_string()).collect();
     format!(r#"{{"data":[{}]}}"#, items_str.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_return_type_semantic_token() {
+        let mut state = ServerState::new();
+        let uri = "file:///test.neo";
+        let src = r#"struct DamageTracker:
+    prev_mx: f32
+
+fn damage_tracker_create() -> DamageTracker:
+    return DamageTracker(prev_mx: 0.0)
+"#;
+        state.set_document(uri, src.to_string());
+        let res = get_semantic_tokens(&mut state, uri);
+        
+        // Parse the json data array
+        let prefix = r#"{"data":["#;
+        let suffix = r#"]}"#;
+        assert!(res.starts_with(prefix) && res.ends_with(suffix));
+        let inner = &res[prefix.len()..res.len() - suffix.len()];
+        let numbers: Vec<u32> = inner.split(',').filter_map(|s| s.parse().ok()).collect();
+        assert!(!numbers.is_empty(), "semantic tokens should not be empty");
+
+        // The tokens are in 5-tuples: (delta_line, delta_col, len, token_type, modifiers)
+        // Find the token with length 13 (which is DamageTracker, len("DamageTracker") == 13)
+        // on the line containing `damage_tracker_create`
+        let mut found_return_type = false;
+        let mut current_line = 0;
+        for chunk in numbers.chunks_exact(5) {
+            current_line += chunk[0];
+            let len = chunk[2];
+            let token_type = chunk[3];
+            // Line 3 (0-indexed: 0=struct, 1=field, 2=blank, 3=fn damage_tracker_create() -> DamageTracker:)
+            if current_line == 3 && len == 13 {
+                assert_eq!(token_type, 3, "DamageTracker return type should be token_type 3 (struct), found {}", token_type);
+                found_return_type = true;
+            }
+        }
+        assert!(found_return_type, "Must find DamageTracker return type token on line 3");
+    }
 }
