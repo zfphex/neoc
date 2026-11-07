@@ -75,32 +75,27 @@ class RpcClient {
 }
 
 function resolveBinary(workspaceRoot) {
-  // 1. User configured path
   const configured = vscode.workspace.getConfiguration('neolang').get('lspPath');
   if (configured && fs.existsSync(configured)) {
     return configured;
   }
 
-  // 2. Workspace target directories
-  if (workspaceRoot) {
-    const rel = path.join(workspaceRoot, 'target', 'release', 'neolang');
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const bin = `neolang${ext}`;
+  const roots = [];
+  if (workspaceRoot) roots.push(workspaceRoot);
+  try {
+    roots.push(path.resolve(fs.realpathSync(__dirname), '..', '..'));
+  } catch (_) {}
+
+  for (const root of roots) {
+    const rel = path.join(root, 'target', 'release', bin);
     if (fs.existsSync(rel)) return rel;
-    const dbg = path.join(workspaceRoot, 'target', 'debug', 'neolang');
+    const dbg = path.join(root, 'target', 'debug', bin);
     if (fs.existsSync(dbg)) return dbg;
   }
 
-  // 3. Extension repository root (via symlink or installation folder)
-  try {
-    const realExtDir = fs.realpathSync(__dirname);
-    const repoRoot = path.resolve(realExtDir, '..', '..');
-    const repoRel = path.join(repoRoot, 'target', 'release', 'neolang');
-    if (fs.existsSync(repoRel)) return repoRel;
-    const repoDbg = path.join(repoRoot, 'target', 'debug', 'neolang');
-    if (fs.existsSync(repoDbg)) return repoDbg;
-  } catch (_) {}
-
-  // 4. Default to system PATH
-  return 'neolang';
+  return bin;
 }
 
 function activate(context) {
