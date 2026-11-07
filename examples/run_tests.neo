@@ -119,6 +119,144 @@ fn main() -> i32:
     # 8. Tile / Scanline-Parallel Rasterization Headless Execution
     render_frame_parallel(Window(handle: 0), quads_master, 0, 32)
 
+    # --------------------------------------------------------------------------
+    # 9. Ported Geometry Utilities from neoui
+    # --------------------------------------------------------------------------
+    rect_orig = Rect(x: 10.0, y: 20.0, w: 100.0, h: 50.0)
+    pair_h = split_rect_h(rect_orig, 0.3)
+    p_h1 = pair_h.first
+    p_h2 = pair_h.second
+    dw1 = p_h1.w - 30.0
+    dw2 = p_h2.w - 70.0
+    if abs(dw1) > 0.01 || abs(dw2) > 0.01:
+        return 20
+    dx2 = p_h2.x - 40.0
+    if abs(dx2) > 0.01:
+        return 21
+
+    pair_v = split_rect_v(rect_orig, 0.4)
+    p_v1 = pair_v.first
+    p_v2 = pair_v.second
+    dh1 = p_v1.h - 20.0
+    dh2 = p_v2.h - 30.0
+    if abs(dh1) > 0.01 || abs(dh2) > 0.01:
+        return 22
+    dy2 = p_v2.y - 40.0
+    if abs(dy2) > 0.01:
+        return 23
+
+    centered = center_rect(rect_orig, 40.0, 20.0)
+    dcx = centered.x - 40.0
+    dcy = centered.y - 35.0
+    if abs(dcx) > 0.01 || abs(dcy) > 0.01:
+        return 24
+
+    insetting = inset_rect(rect_orig, 5.0, 5.0)
+    dix = insetting.x - 15.0
+    diw = insetting.w - 90.0
+    if abs(dix) > 0.01 || abs(diw) > 0.01:
+        return 25
+
+    # --------------------------------------------------------------------------
+    # 10. Ported Easing & Animation Functions from neoui
+    # --------------------------------------------------------------------------
+    e_lin = ease_linear(0.5)
+    if e_lin != 0.5:
+        return 26
+    e_cub = ease_out_cubic(0.5)
+    if e_cub < 0.87 || e_cub > 0.88:
+        return 27
+    anim_val = animate_f32(0.0, 100.0, 0.1, 5.0, Ease.Linear as i32)
+    if anim_val < 49.0 || anim_val > 51.0:
+        return 28
+
+    e_sin = ease_in_out_sine(0.5)
+    d_sin = e_sin - 0.5
+    if abs(d_sin) > 0.05:
+        return 281
+
+    col_anim = animate_color(0xFF0000, 0x00FF00, 0.1, 5.0)
+    if col_anim == 0:
+        return 282
+
+    # --------------------------------------------------------------------------
+    # 11. Ported Shapes, Strokes, Gradients & SDF Math
+    # --------------------------------------------------------------------------
+    c_dist = circle_sdf(3.0, 4.0, 5.0)
+    if abs(c_dist) > 0.01:
+        return 29
+
+    quads_shapes = Quad(cap = 128)
+    frames_shapes: [Frame] = alloc_slice(Frame, 8)
+    mut ui_shapes = ui_create(quads_shapes, frames_shapes, 25.0, 25.0, false, false, 0)
+
+    # Circle widget
+    c_state = ui_shapes.circle(15.0).color(0x8AADF4)
+    if quads_shapes.shape_type[0] != 1:
+        return 30
+    if quads_shapes.rect_w[0] != 30.0:
+        return 31
+
+    # Triangle widget
+    t_state = ui_shapes.triangle(0.0, 0.0, 20.0, 0.0, 10.0, 15.0).color(0xA6E3A1)
+    if quads_shapes.shape_type[1] != 2:
+        return 32
+
+    # Linear Gradient widget
+    g_state = ui_shapes.gradient(80.0, 40.0, 0xFF0000, 0x0000FF).angle(90.0)
+    if quads_shapes.shape_type[2] != 3:
+        return 33
+    if quads_shapes.grad_angle[2] != 90.0:
+        return 34
+
+    # Border Stroke widget
+    s_state = ui_shapes.rect_stroke(60.0, 30.0, 0xFFFFFF, 2.0)
+    if quads_shapes.border_thickness[3] != 2.0:
+        return 35
+
+    # --------------------------------------------------------------------------
+    # 12. Ported Flow Containers & Widgets (Card, Badge, Separator, Toggle, Progress, FlowUp, FlowLeft)
+    # --------------------------------------------------------------------------
+    quads_flows = Quad(cap = 128)
+    frames_flows: [Frame] = alloc_slice(Frame, 8)
+    mut ui_flows = ui_create(quads_flows, frames_flows, 0.0, 0.0, false, false, 0)
+
+    with ui_flows.card().x(10.0).y(10.0):
+        ui_flows.badge("CardTitle")
+        ui_flows.separator()
+        is_tog = ui_flows.toggle("LiveSync", true)
+        pb = ui_flows.progress_bar(0.65)
+
+    if quads_flows.count < 4:
+        return 36
+
+    count_before_rev = quads_flows.count
+    with ui_flows.flow_up().x(200.0).y(200.0).width(100.0).height(200.0):
+        ui_flows.button("Up1").height(30.0)
+        ui_flows.button("Up2").height(30.0)
+
+    with ui_flows.flow_left().x(400.0).y(200.0).width(200.0).height(50.0):
+        ui_flows.button("Left1").width(60.0)
+        ui_flows.button("Left2").width(60.0)
+
+    if quads_flows.count <= count_before_rev:
+        return 37
+
+    # --------------------------------------------------------------------------
+    # 13. Ported Extended SIMD Pipeline (prepare_ui_frame_simd)
+    # --------------------------------------------------------------------------
+    quads_flows.anim_progress[0] = 0.5
+    quads_flows.anim_vel[0] = 2.0
+    prepare_ui_frame_simd(quads_flows, 15.0, 15.0, 0.016, 1000.0)
+    if quads_flows.anim_progress[0] == 0.5:
+        return 38
+
+    # --------------------------------------------------------------------------
+    # 14. Ported Shapes Headless Rasterization (render_frame & render_frame_parallel)
+    # --------------------------------------------------------------------------
+    render_frame(Window(handle: 0), quads_shapes, 0x1E1E2E)
+    render_frame_parallel(Window(handle: 0), quads_shapes, 0x1E1E2E, 32)
+
     msg = "ALL GOAL DELIVERABLES & PARALLEL EXTENSIONS VERIFIED!"
     print_str(msg, str_len(msg))
     return 0

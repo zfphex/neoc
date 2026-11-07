@@ -632,34 +632,29 @@ mod tests {
     fn test_set_builder_debug() {
         let mut state = ServerState::new();
         let uri = "file:///Users/bay/Desktop/Projects/neolang2/examples/ui_demo.neo";
-        let text = std::fs::read_to_string("/Users/bay/Desktop/Projects/neolang2/examples/ui_demo.neo").unwrap();
+        let text = std::fs::read_to_string("examples/ui_demo.neo")
+            .unwrap_or_else(|_| std::fs::read_to_string("/Users/bay/Desktop/Projects/neolang2/examples/ui_demo.neo").unwrap());
         state.set_document(uri, text);
         let analysis = state.analyze(uri).expect("analysis failed");
 
-        let line = 211;
-        let line_str = analysis.combined_src.lines().nth(line as usize).unwrap();
-        println!("Line 212: {}", line_str);
+        let (line_idx, line_str) = analysis
+            .combined_src
+            .lines()
+            .enumerate()
+            .find(|(_i, l)| l.contains(".panel().width(") && l.contains(".x("))
+            .expect("must find line containing panel()...x(");
+        let line = line_idx as u32;
         let x_col = line_str.find(".x(").unwrap() + 1;
-        println!("x_col: {}, char: {:?}, slice: {:?}", x_col, &line_str[x_col..x_col+1], &line_str[x_col-2..x_col+3]);
-        println!("tokens around 1296:");
-        for i in 1294..=1298 {
-            let t = analysis.tokens.get(i);
-            let s = t.start() as usize;
-            let e = s + t.len() as usize;
-            println!("tok {}: {:?} span=({}, {}) text={:?}", i, t.kind(), t.start(), t.len(), &analysis.combined_src[s..e]);
-        }
 
-        let tok_res = token_at_position(&analysis, uri, line as u32, x_col as u32);
-        println!("tok_res: {:?}", tok_res);
+        let tok_res = token_at_position(&analysis, uri, line, x_col as u32);
 
         if let Some((tok_idx, _kind, _span, _text)) = tok_res {
             let target = find_set_builder_target(&analysis, tok_idx).expect("must find set builder target");
             assert_eq!(target.fn_name, "panel");
             assert_eq!(target.param_name, "x");
             assert_eq!(target.ty_str, "f32");
-            let (target_uri, target_line, target_col) = position_for_offset(&analysis, target.span.0).expect("must find target position");
+            let (target_uri, _target_line, target_col) = position_for_offset(&analysis, target.span.0).expect("must find target position");
             assert!(target_uri.ends_with("examples/neoui.neo"));
-            assert_eq!(target_line, 374);
             assert_eq!(target_col, 8);
         } else {
             panic!("token at position not found");

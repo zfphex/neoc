@@ -152,6 +152,43 @@ fn run_headless_tests() -> bool:
     if quads_master.count != 2:
         return false
 
+    # --------------------------------------------------------------------------
+    # Deliverable 7: Ported Features from neoui (Shapes, Geometry, Easing, Containers)
+    # --------------------------------------------------------------------------
+    # Geometry splitting
+    rect_box = Rect(x: 0.0, y: 0.0, w: 200.0, h: 100.0)
+    pair = split_rect_h(rect_box, 0.5)
+    p_first = pair.first
+    if p_first.w != 100.0:
+        return false
+
+    # SDF & Easing
+    c_dist = circle_sdf(3.0, 4.0, 5.0)
+    if abs(c_dist) > 0.01:
+        return false
+    e_lin = ease_linear(0.5)
+    if e_lin != 0.5:
+        return false
+
+    # Extended containers & widgets
+    quads_ext = Quad(cap = 128)
+    frames_ext: [Frame] = alloc_slice(Frame, 8)
+    mut ui_ext = ui_create(quads_ext, frames_ext, 0.0, 0.0, false, false, 0)
+    with ui_ext.card().width(200.0).height(200.0):
+        ui_ext.badge("ExtCard")
+        ui_ext.separator()
+        is_t = ui_ext.toggle("ToggleA", true)
+        pb = ui_ext.progress_bar(0.5)
+        c_st = ui_ext.circle(10.0)
+        t_st = ui_ext.triangle(0.0, 0.0, 10.0, 0.0, 5.0, 8.0)
+        g_st = ui_ext.gradient(50.0, 20.0, 0xFF0000, 0x00FF00)
+        s_st = ui_ext.rect_stroke(50.0, 20.0, 0xFFFFFF, 1.0)
+
+    if quads_ext.count < 8:
+        return false
+
+    prepare_ui_frame_simd(quads_ext, 0.0, 0.0, 0.016, 500.0)
+
     return true
 
 # ------------------------------------------------------------------------------
@@ -170,6 +207,7 @@ fn main() -> i32:
     mut counter: i32 = 0
     mut slider_val: f32 = 0.45
     mut is_dark: bool = true
+    mut is_simd_active: bool = true
     mut scroll_offset: f32 = 0.0
     mut tracker = damage_tracker_create()
 
@@ -210,8 +248,12 @@ fn main() -> i32:
         mut ui_left = ui_create(quads_left, frames_left, mx, my, m_down, m_pressed, s_dy)
 
         with ui_left.panel().width(350.0).height(530.0).x(30.0).y(30.0):
-            ui_left.label("NeoUI Controls (Branch 1)")
-            ui_left.gap(8.0)
+            with ui_left.row().gap(8.0).align(Align.Center):
+                ui_left.label("NeoUI Controls")
+                ui_left.badge("SIMD v2")
+
+            ui_left.separator()
+            ui_left.gap(6.0)
 
             # Counter Button
             if ui_left.button("Click Me (+1)").width(150.0).height(34.0).clicked:
@@ -236,25 +278,24 @@ fn main() -> i32:
                     counter -= 10
                     tracker.request_repaint()
 
-            ui_left.gap(14.0)
+            ui_left.gap(12.0)
 
-            # Interactive Slider
+            # Interactive Slider & Progress Bar
             ui_left.label("Slider Adjustment:")
             slider_val = ui_left.slider(slider_val).width(280.0)
+            ui_left.gap(4.0)
+            ui_left.progress_bar(slider_val).width(280.0)
 
-            ui_left.gap(14.0)
+            ui_left.gap(12.0)
 
-            # Interactive Checkbox with text label
-            is_dark = ui_left.checkbox("Dark Theme Mode", is_dark)
+            # Interactive Toggles
+            is_dark = ui_left.toggle("Dark Theme", is_dark)
+            ui_left.gap(6.0)
+            is_simd_active = ui_left.toggle("SIMD Acceleration", is_simd_active)
 
-            ui_left.gap(14.0)
-
-            # Alignment container demonstration
-            with ui_left.row().pad(4.0).gap(8.0).align(Align.Center):
-                ui_left.label("Aligned:")
-                ui_left.button("Center").width(80.0).height(26.0)
-
-            ui_left.gap(16.0)
+            ui_left.gap(12.0)
+            ui_left.separator()
+            ui_left.gap(8.0)
 
             # Feature checklist
             ui_left.label("Parallel Architecture:")
@@ -270,10 +311,27 @@ fn main() -> i32:
         mut ui_right = ui_create(quads_right, frames_right, mx, my, m_down, m_pressed, s_dy)
 
         with ui_right.panel().width(360.0).height(530.0).x(410.0).y(30.0):
-            ui_right.label("Scrollable Content View (Branch 2)")
+            # Gradient decorative header
+            ui_right.gradient(336.0, 24.0, 0x8AADF4, 0xC6A0F6).angle(90.0)
+            ui_right.gap(6.0)
+
+            with ui_right.row().gap(8.0).align(Align.Center):
+                ui_right.label("SDF & Content")
+                ui_right.badge("Parallel")
+
+            ui_right.separator()
+            ui_right.gap(6.0)
+
+            # SDF Geometric Shapes Showcase
+            with ui_right.row().gap(12.0).align(Align.Center):
+                ui_right.circle(10.0).color(0xA6E3A1)
+                ui_right.triangle(0.0, 0.0, 16.0, 0.0, 8.0, 14.0).color(0xF38BA8)
+                ui_right.rect_stroke(40.0, 18.0, 0xF9E2AF, 2.0)
+                ui_right.label("SDF AA Primitives")
+
             ui_right.gap(8.0)
 
-            with ui_right.scroll_frame(scroll_offset).width(330.0).height(220.0):
+            with ui_right.scroll_frame(scroll_offset).width(330.0).height(180.0):
                 ui_right.label("--- Beginning of List ---")
                 ui_right.gap(4.0)
                 ui_right.button("Item 1 - Notifications").width(260.0).height(28.0)
@@ -292,7 +350,9 @@ fn main() -> i32:
                 ui_right.gap(4.0)
                 ui_right.label("--- End of List ---")
 
-            ui_right.gap(16.0)
+            ui_right.gap(12.0)
+            ui_right.separator()
+            ui_right.gap(8.0)
 
             ui_right.label("Damage Repainting Status:")
             if is_dirty:
@@ -305,7 +365,10 @@ fn main() -> i32:
         quads.append_all(quads_right)
 
         # 4. Pipeline System Pass (Auto-batched SIMD proximity, animation, culling)
-        prepare_ui_frame(quads, mx, my, 0.016, win.width() as f32)
+        if is_simd_active:
+            prepare_ui_frame_simd(quads, mx, my, 0.016, win.width() as f32)
+        else:
+            prepare_ui_frame(quads, mx, my, 0.016, win.width() as f32)
 
         # 5. Render pass: only when dirty, using tile/scanline-parallel rasterizer!
         if is_dirty:
