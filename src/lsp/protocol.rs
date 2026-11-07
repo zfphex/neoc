@@ -90,6 +90,10 @@ pub fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     {
         if decoded.starts_with('/') && decoded.chars().nth(2) == Some(':') {
             decoded.remove(0);
+        } else if let Some(stripped) = decoded.strip_prefix("/?/") {
+            decoded = stripped.to_string();
+        } else if let Some(stripped) = decoded.strip_prefix("?/") {
+            decoded = stripped.to_string();
         }
     }
 
@@ -97,7 +101,9 @@ pub fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
 }
 
 pub fn path_to_uri(path: &std::path::Path) -> String {
-    let p = path.to_string_lossy().replace('\\', "/");
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let p = s.replace('\\', "/");
     #[cfg(windows)]
     {
         format!("file:///{}", p.trim_start_matches('/'))

@@ -477,11 +477,14 @@ impl ServerState {
                     } else if cand2.exists() {
                         Some(cand2)
                     } else {
-                        let std_cand = self.workspace_root
+                        self.workspace_root
                             .as_ref()
                             .map(|r| r.join("std").join(format!("{}.neo", rel)))
-                            .filter(|p| p.exists());
-                        std_cand
+                            .filter(|p| p.exists())
+                            .or_else(|| {
+                                let p = Path::new("std").join(format!("{}.neo", rel));
+                                if p.exists() { Some(p) } else { None }
+                            })
                     }
                 };
 
@@ -638,14 +641,14 @@ mod tests {
     #[test]
     fn test_set_builder_debug() {
         let mut state = ServerState::new();
-        let uri = "file:///Users/bay/Desktop/Projects/neolang2/examples/ui_demo.neo";
-        let text = std::fs::read_to_string("examples/ui_demo.neo")
-            .unwrap_or_else(|_| std::fs::read_to_string("/Users/bay/Desktop/Projects/neolang2/examples/ui_demo.neo").unwrap());
-        state.set_document(uri, text);
+        let canon = std::fs::canonicalize("examples/ui_demo.neo").unwrap();
+        let uri_str = crate::lsp::protocol::path_to_uri(&canon);
+        let uri = &uri_str;
+        let text = std::fs::read_to_string(&canon).unwrap();
+        state.set_document(uri, text.clone());
         let analysis = state.analyze(uri).expect("analysis failed");
 
-        let (line_idx, line_str) = analysis
-            .combined_src
+        let (line_idx, line_str) = text
             .lines()
             .enumerate()
             .find(|(_i, l)| l.contains(".panel().width(") && l.contains(".x("))
@@ -654,14 +657,14 @@ mod tests {
         let x_col = line_str.find(".x(").unwrap() + 1;
 
         let tok_res = token_at_position(&analysis, uri, line, x_col as u32);
-
         if let Some((tok_idx, _kind, _span, _text)) = tok_res {
             let target = find_set_builder_target(&analysis, tok_idx).expect("must find set builder target");
             assert_eq!(target.fn_name, "panel");
             assert_eq!(target.param_name, "x");
             assert_eq!(target.ty_str, "f32");
             let (target_uri, _target_line, target_col) = position_for_offset(&analysis, target.span.0).expect("must find target position");
-            assert!(target_uri.ends_with("examples/neoui.neo"));
+            let norm_target = target_uri.replace('\\', "/");
+            assert!(norm_target.ends_with("examples/neoui.neo"));
             assert_eq!(target_col, 8);
         } else {
             panic!("token at position not found");

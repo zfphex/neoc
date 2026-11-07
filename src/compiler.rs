@@ -3598,9 +3598,9 @@ impl<'a> Compiler<'a> {
                     self.asm.and_reg_imm32(r, 0x7FFFFFFF);
                     self.asm.mov_reg_reg(Reg::Rax, r);
                 } else {
-                    self.asm.cmp_reg_imm32(r, 0);
                     self.asm.mov_reg_reg(Reg::R11, r);
                     self.asm.neg_reg(Reg::R11);
+                    self.asm.cmp_reg_imm32(r, 0);
                     self.asm.cmov_reg_reg(Cond::Lt, r, Reg::R11);
                     self.asm.mov_reg_reg(Reg::Rax, r);
                 }
@@ -3989,9 +3989,10 @@ impl<'a> Compiler<'a> {
                 };
 
                 let l_reg = self.compile_expr_with_type(lhs, operand_ty);
-                self.asm.push_reg(l_reg);
+                let slot = self.reg_alloc.alloc_stack_bytes(8);
+                self.asm.mov_mem_reg(Reg::Rbp, -slot, l_reg);
                 let r_reg = self.compile_expr_with_type(rhs, operand_ty);
-                self.asm.pop_reg(Reg::R10);
+                self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -slot);
 
                 if is_f64 {
                     self.asm.movq_xmm_reg(0, Reg::R10);
@@ -6078,6 +6079,12 @@ impl<'a> Compiler<'a> {
         self.scope_tasks.clear();
         self.reg_alloc.reset();
         self.asm.prologue(16384);
+        self.asm.push_reg(Reg::Rbx);
+        self.asm.push_reg(Reg::R12);
+        self.asm.push_reg(Reg::R13);
+        self.asm.push_reg(Reg::R14);
+        self.asm.push_reg(Reg::R15);
+        self.asm.push_reg(Reg::Rsi);
 
         let param_slice = self.arena.param_slice(params);
         let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
