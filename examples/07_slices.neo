@@ -21,11 +21,9 @@ fn subslice_and_sum(data: [i32]) -> i32:
         total += sub[i]
     total
 
-# TODO:
 fn subslice_iter(data: [i32]) -> i32:
-    sub = data[1..4]
     mut total: i32 = 0
-    loop i in sub:
+    loop i in data[1..4]:
         total += i
     total
 

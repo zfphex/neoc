@@ -1986,7 +1986,7 @@ impl<'a> Arm64Compiler<'a> {
                     }
                 }
             }
-            StmtKind::Loop { var, range, body, .. } => {
+            StmtKind::Loop { var, range, body, where_cond } => {
                 if var.1 == 0 && range.0 == u32::MAX {
                     let loop_start = self.asm.code.len();
                     self.loop_stack.push(LoopContext {
@@ -2038,8 +2038,28 @@ impl<'a> Arm64Compiler<'a> {
                     let vname = &self.src[var.0 as usize..var.0 as usize + var.1 as usize];
                     let loc = self.reg_alloc.alloc_var();
                     self.var_map.insert(vname, loc);
+                    self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
+
+                    let opt_slice_elem_ty = match self.infer_expr_sem_type(range) {
+                        Some(SemType::Slice(elem_id)) => {
+                            Some(self.sema.types.get(elem_id as usize).copied().unwrap_or(SemType::I32))
+                        }
+                        Some(SemType::Struct(sid)) => {
+                            if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                                if sdef.name.contains("Slice") || (sdef.fields.len() == 2 && sdef.fields[0].name.as_ref() == "ptr") {
+                                    Some(SemType::I32)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
 
                     if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) = self.arena.exprs[range.0 as usize] {
+                        self.var_types.insert(vname, SemType::I32);
                         let start_reg = self.compile_expr(start_expr);
                         match loc {
                             ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, start_reg),
@@ -2074,8 +2094,17 @@ impl<'a> Arm64Compiler<'a> {
                         let jge_offset = self.asm.code.len();
                         self.asm.jcc_rel32(ArmCond::Ge, 0);
 
+                        let mut skip_where_patches = Vec::new();
+                        if let Some(wc) = where_cond {
+                            let cond_reg = self.compile_expr(wc);
+                            self.asm.test_reg_reg(cond_reg, cond_reg);
+                            let skip = self.asm.code.len();
+                            self.asm.jcc_rel32(ArmCond::Eq, 0);
+                            skip_where_patches.push(skip);
+                        }
+
                         self.loop_stack.push(LoopContext {
-                            break_patches: vec![jge_offset],
+                            break_patches: Vec::new(),
                             continue_target: None,
                             continue_patches: Vec::new(),
                             scope_cleanup_depth: self.scope_cleanups.len(),
@@ -2100,13 +2129,229 @@ impl<'a> Arm64Compiler<'a> {
                         self.asm.jmp_rel32(back_diff as i32);
 
                         let loop_end = self.asm.code.len();
+                        self.asm.patch_b_cond(jge_offset, loop_end, ArmCond::Ge);
                         if let Some(ctx) = self.loop_stack.pop() {
                             for p in ctx.break_patches {
-                                self.asm.patch_b_cond(p, loop_end, ArmCond::Ge);
+                                self.asm.patch_b(p, loop_end);
                             }
                             for p in ctx.continue_patches {
                                 self.asm.patch_b(p, cont_target);
                             }
+                        }
+                        for p in skip_where_patches {
+                            self.asm.patch_b_cond(p, cont_target, ArmCond::Eq);
+                        }
+                    } else if let Some(elem_ty) = opt_slice_elem_ty {
+                        self.var_types.insert(vname, elem_ty);
+                        let elem_size = elem_ty.size_bytes(self.sema).max(1);
+                        let is_struct_elem = matches!(elem_ty, SemType::Struct(_));
+
+                        let slice_ptr_reg = self.compile_expr(range);
+                        let buf_loc = self.reg_alloc.alloc_var();
+                        let len_loc = self.reg_alloc.alloc_var();
+                        let idx_loc = self.reg_alloc.alloc_var();
+
+                        self.asm.mov_reg_mem(AReg::X12, slice_ptr_reg, 0); // buffer ptr
+                        self.asm.mov_reg_mem(AReg::X13, slice_ptr_reg, 8); // len
+
+                        match buf_loc {
+                            ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, AReg::X12),
+                            ArmVarLoc::Stack(off) => self.asm.mov_mem_reg(AReg::X29, -off, AReg::X12),
+                        }
+                        match len_loc {
+                            ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, AReg::X13),
+                            ArmVarLoc::Stack(off) => self.asm.mov_mem_reg(AReg::X29, -off, AReg::X13),
+                        }
+                        self.asm.mov_reg_imm64(AReg::X12, 0);
+                        match idx_loc {
+                            ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, AReg::X12),
+                            ArmVarLoc::Stack(off) => self.asm.mov_mem_reg(AReg::X29, -off, AReg::X12),
+                        }
+
+                        let loop_start = self.asm.code.len();
+                        match (idx_loc, len_loc) {
+                            (ArmVarLoc::Register(ir), ArmVarLoc::Register(lr)) => self.asm.cmp_reg_reg(ir, lr),
+                            (ArmVarLoc::Register(ir), ArmVarLoc::Stack(loff)) => {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -loff);
+                                self.asm.cmp_reg_reg(ir, AReg::X10);
+                            }
+                            (ArmVarLoc::Stack(ioff), ArmVarLoc::Register(lr)) => {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -ioff);
+                                self.asm.cmp_reg_reg(AReg::X10, lr);
+                            }
+                            (ArmVarLoc::Stack(ioff), ArmVarLoc::Stack(loff)) => {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -ioff);
+                                self.asm.mov_reg_mem(AReg::X11, AReg::X29, -loff);
+                                self.asm.cmp_reg_reg(AReg::X10, AReg::X11);
+                            }
+                        }
+
+                        let jge_offset = self.asm.code.len();
+                        self.asm.jcc_rel32(ArmCond::Ge, 0);
+
+                        // Load current element into `loc`
+                        match idx_loc {
+                            ArmVarLoc::Register(r) => self.asm.mov_reg_reg(AReg::X10, r),
+                            ArmVarLoc::Stack(off) => self.asm.mov_reg_mem(AReg::X10, AReg::X29, -off),
+                        }
+                        self.asm.mov_reg_imm64(AReg::X11, elem_size as u64);
+                        self.asm.imul_reg_reg(AReg::X10, AReg::X11);
+                        match buf_loc {
+                            ArmVarLoc::Register(r) => self.asm.mov_reg_reg(AReg::X11, r),
+                            ArmVarLoc::Stack(off) => self.asm.mov_reg_mem(AReg::X11, AReg::X29, -off),
+                        }
+                        self.asm.add_reg_reg(AReg::X11, AReg::X10); // X11 = buf_ptr + idx * elem_size
+
+                        if is_struct_elem {
+                            match loc {
+                                ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, AReg::X11),
+                                ArmVarLoc::Stack(off) => self.asm.mov_mem_reg(AReg::X29, -off, AReg::X11),
+                            }
+                        } else {
+                            if elem_size == 1 {
+                                self.asm.mov_reg_mem8(AReg::X10, AReg::X11, 0);
+                            } else if elem_size == 2 {
+                                self.asm.mov_reg_mem16(AReg::X10, AReg::X11, 0);
+                            } else if elem_size <= 4 {
+                                self.asm.mov_reg_mem32(AReg::X10, AReg::X11, 0);
+                            } else {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X11, 0);
+                            }
+                            match loc {
+                                ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, AReg::X10),
+                                ArmVarLoc::Stack(off) => self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10),
+                            }
+                        }
+
+                        let mut skip_where_patches = Vec::new();
+                        if let Some(wc) = where_cond {
+                            let cond_reg = self.compile_expr(wc);
+                            self.asm.test_reg_reg(cond_reg, cond_reg);
+                            let skip = self.asm.code.len();
+                            self.asm.jcc_rel32(ArmCond::Eq, 0);
+                            skip_where_patches.push(skip);
+                        }
+
+                        self.loop_stack.push(LoopContext {
+                            break_patches: Vec::new(),
+                            continue_target: None,
+                            continue_patches: Vec::new(),
+                            scope_cleanup_depth: self.scope_cleanups.len(),
+                        });
+
+                        for &b in self.arena.stmt_slice(body) {
+                            self.compile_stmt(b);
+                        }
+
+                        let cont_target = self.asm.code.len();
+                        self.asm.mov_reg_imm64(AReg::X11, 1);
+                        match idx_loc {
+                            ArmVarLoc::Register(r) => self.asm.add_reg_reg(r, AReg::X11),
+                            ArmVarLoc::Stack(off) => {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -off);
+                                self.asm.add_reg_reg(AReg::X10, AReg::X11);
+                                self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
+                            }
+                        }
+
+                        let back_diff = (loop_start as i64) - (self.asm.code.len() as i64);
+                        self.asm.jmp_rel32(back_diff as i32);
+
+                        let loop_end = self.asm.code.len();
+                        self.asm.patch_b_cond(jge_offset, loop_end, ArmCond::Ge);
+                        if let Some(ctx) = self.loop_stack.pop() {
+                            for p in ctx.break_patches {
+                                self.asm.patch_b(p, loop_end);
+                            }
+                            for p in ctx.continue_patches {
+                                self.asm.patch_b(p, cont_target);
+                            }
+                        }
+                        for p in skip_where_patches {
+                            self.asm.patch_b_cond(p, cont_target, ArmCond::Eq);
+                        }
+                    } else {
+                        self.var_types.insert(vname, SemType::I32);
+                        self.asm.mov_reg_imm64(AReg::X10, 0);
+                        match loc {
+                            ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, AReg::X10),
+                            ArmVarLoc::Stack(off) => self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10),
+                        }
+
+                        let end_reg = self.compile_expr(range);
+                        let end_loc = self.reg_alloc.alloc_var();
+                        match end_loc {
+                            ArmVarLoc::Register(r) => self.asm.mov_reg_reg(r, end_reg),
+                            ArmVarLoc::Stack(off) => self.asm.mov_mem_reg(AReg::X29, -off, end_reg),
+                        }
+
+                        let loop_start = self.asm.code.len();
+                        match (loc, end_loc) {
+                            (ArmVarLoc::Register(r), ArmVarLoc::Register(er)) => self.asm.cmp_reg_reg(r, er),
+                            (ArmVarLoc::Register(r), ArmVarLoc::Stack(eoff)) => {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -eoff);
+                                self.asm.cmp_reg_reg(r, AReg::X10);
+                            }
+                            (ArmVarLoc::Stack(off), ArmVarLoc::Register(er)) => {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -off);
+                                self.asm.cmp_reg_reg(AReg::X10, er);
+                            }
+                            (ArmVarLoc::Stack(off), ArmVarLoc::Stack(eoff)) => {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -off);
+                                self.asm.mov_reg_mem(AReg::X11, AReg::X29, -eoff);
+                                self.asm.cmp_reg_reg(AReg::X10, AReg::X11);
+                            }
+                        }
+
+                        let jge_offset = self.asm.code.len();
+                        self.asm.jcc_rel32(ArmCond::Ge, 0);
+
+                        let mut skip_where_patches = Vec::new();
+                        if let Some(wc) = where_cond {
+                            let cond_reg = self.compile_expr(wc);
+                            self.asm.test_reg_reg(cond_reg, cond_reg);
+                            let skip = self.asm.code.len();
+                            self.asm.jcc_rel32(ArmCond::Eq, 0);
+                            skip_where_patches.push(skip);
+                        }
+
+                        self.loop_stack.push(LoopContext {
+                            break_patches: Vec::new(),
+                            continue_target: None,
+                            continue_patches: Vec::new(),
+                            scope_cleanup_depth: self.scope_cleanups.len(),
+                        });
+
+                        for &b in self.arena.stmt_slice(body) {
+                            self.compile_stmt(b);
+                        }
+
+                        let cont_target = self.asm.code.len();
+                        self.asm.mov_reg_imm64(AReg::X11, 1);
+                        match loc {
+                            ArmVarLoc::Register(r) => self.asm.add_reg_reg(r, AReg::X11),
+                            ArmVarLoc::Stack(off) => {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -off);
+                                self.asm.add_reg_reg(AReg::X10, AReg::X11);
+                                self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
+                            }
+                        }
+
+                        let back_diff = (loop_start as i64) - (self.asm.code.len() as i64);
+                        self.asm.jmp_rel32(back_diff as i32);
+
+                        let loop_end = self.asm.code.len();
+                        self.asm.patch_b_cond(jge_offset, loop_end, ArmCond::Ge);
+                        if let Some(ctx) = self.loop_stack.pop() {
+                            for p in ctx.break_patches {
+                                self.asm.patch_b(p, loop_end);
+                            }
+                            for p in ctx.continue_patches {
+                                self.asm.patch_b(p, cont_target);
+                            }
+                        }
+                        for p in skip_where_patches {
+                            self.asm.patch_b_cond(p, cont_target, ArmCond::Eq);
                         }
                     }
                 }

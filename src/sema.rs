@@ -3976,9 +3976,31 @@ impl FunctionValidator {
                 }
             }
             StmtKind::Loop { var, where_cond, body, range, .. } | StmtKind::ParallelLoop { var, where_cond, body, range, .. } => {
-                let _ = self.infer_expr_type(sema, arena, src, range);
+                let range_ty = self.infer_expr_type(sema, arena, src, range);
+                let loop_var_ty = match range_ty {
+                    SemType::Slice(elem_id) => {
+                        if (elem_id as usize) < sema.types.len() {
+                            sema.types[elem_id as usize]
+                        } else {
+                            SemType::I32
+                        }
+                    }
+                    SemType::Struct(sid) => {
+                        if (sid as usize) < sema.structs.len() {
+                            let sdef = &sema.structs[sid as usize];
+                            if sdef.name.contains("Slice") || (sdef.fields.len() == 2 && sdef.fields[0].name.as_ref() == "ptr") {
+                                SemType::I32
+                            } else {
+                                SemType::I32
+                            }
+                        } else {
+                            SemType::I32
+                        }
+                    }
+                    _ => SemType::I32,
+                };
                 let var_mark = self.vars.len();
-                self.vars.push(VarInfo::new(src, var, SemType::I32, PassMode::Own));
+                self.vars.push(VarInfo::new(src, var, loop_var_ty, PassMode::Own));
                 if let Some(wc) = where_cond {
                     let cond_ty = self.infer_expr_type(sema, arena, src, wc);
                     if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {

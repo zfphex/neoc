@@ -785,6 +785,13 @@ fn subslice_and_sum(data: [i32]) -> i32:
         total += sub[i]
     total
 
+fn subslice_iter(data: [i32]) -> i32:
+    sub = data[1..4]
+    mut total: i32 = 0
+    loop i in sub:
+        total += i
+    total
+
 fn test_handle(tbl: Enemies, h: i32) -> i32:
     mut res: i32 = 0
     if e in tbl[h]:
@@ -854,6 +861,13 @@ fn main() -> i32:
             std::mem::transmute((jit.exec_mem as *const u8).add(subslice_fn_off))
         };
         assert_eq!(subslice_fn(slice_repr.as_ptr()), 90);
+
+        let subslice_iter_id = sema.fn_map["subslice_iter"];
+        let subslice_iter_off = module.func_offsets[subslice_iter_id as usize].unwrap();
+        let subslice_iter_fn: extern "C" fn(*const u64) -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(subslice_iter_off))
+        };
+        assert_eq!(subslice_iter_fn(slice_repr.as_ptr()), 90);
     }
 }
 
@@ -3382,5 +3396,86 @@ fn main() -> i32:
             };
             assert_eq!(main_fn(), 7);
         }
+    }
+}
+
+#[test]
+fn test_slice_iteration_comprehensive() {
+    let src = r#"
+struct SliceHolder:
+    ptr: i64
+    len: i64
+
+struct Buffer:
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+    e: i32
+
+fn sum_iter(data: [i32]) -> i32:
+    mut total: i32 = 0
+    loop x in data:
+        total += x
+    total
+
+fn subslice_iter(data: [i32]) -> i32:
+    sub = data[1..4]
+    mut total: i32 = 0
+    loop x in sub:
+        total += x
+    total
+
+fn subslice_where_iter(data: [i32]) -> i32:
+    sub = data[1..5]
+    mut total: i32 = 0
+    loop x in sub where x > 25:
+        total += x
+    total
+
+fn subslice_control_flow(data: [i32]) -> i32:
+    sub = data[0..5]
+    mut total: i32 = 0
+    loop x in sub:
+        if x == 20:
+            continue
+        if x == 50:
+            break
+        total += x
+    total
+
+fn main() -> i32:
+    buf = Buffer(a: 10, b: 20, c: 30, d: 40, e: 50)
+    s = SliceHolder(ptr: buf, len: 5)
+    r1 = sum_iter(s)
+    r2 = subslice_iter(s)
+    r3 = subslice_where_iter(s)
+    r4 = subslice_control_flow(s)
+    # r1: 10+20+30+40+50 = 150
+    # r2: 20+30+40 = 90
+    # r3: 30+40+50 = 120
+    # r4: 10+30+40 = 80
+    r1 + r2 + r3 + r4
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(entry);
+        assert_eq!(result, 150 + 90 + 120 + 80);
     }
 }
