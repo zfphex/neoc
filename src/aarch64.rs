@@ -355,6 +355,14 @@ impl Arm64Assembler {
         self.emit_u32(0x9A9F07E0 | (inv << 12) | rd);
     }
 
+    pub fn csel_reg(&mut self, dst: AReg, src1: AReg, src2: AReg, cond: ArmCond) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(src1);
+        let rm = Self::reg_num(src2);
+        // csel Xd, Xn, Xm, cond
+        self.emit_u32(0x9A800000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | rd);
+    }
+
     pub fn neg_reg(&mut self, reg: AReg) {
         let rd = Self::reg_num(reg);
         // neg Xd, Xd -> sub Xd, XZR, Xd
@@ -815,6 +823,66 @@ impl Arm64Assembler {
         self.emit_u32(0x1E602000 | (vm << 16) | (vn << 5));
     }
 
+    pub fn fsqrt_s(&mut self, dst: u8, src: u8) {
+        // fsqrt Sd, Sn
+        let vd = (dst & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x1E21C000 | (vn << 5) | vd);
+    }
+
+    pub fn fsqrt_d(&mut self, dst: u8, src: u8) {
+        // fsqrt Dd, Dn
+        let vd = (dst & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x1E61C000 | (vn << 5) | vd);
+    }
+
+    pub fn fmin_s(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fmin Sd, Sn, Sm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E205800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fmin_d(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fmin Dd, Dn, Dm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E605800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fmax_s(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fmax Sd, Sn, Sm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E204800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fmax_d(&mut self, dst: u8, src1: u8, src2: u8) {
+        // fmax Dd, Dn, Dm
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x1E604800 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn fabs_s(&mut self, dst: u8, src: u8) {
+        // fabs Sd, Sn
+        let vd = (dst & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x1E20C000 | (vn << 5) | vd);
+    }
+
+    pub fn fabs_d(&mut self, dst: u8, src: u8) {
+        // fabs Dd, Dn
+        let vd = (dst & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x1E60C000 | (vn << 5) | vd);
+    }
+
     pub fn fcvt_d_s(&mut self, dst_d: u8, src_s: u8) {
         // fcvt Dd, Sn
         let vd = (dst_d & 31) as u32;
@@ -1208,6 +1276,38 @@ mod tests {
             let result = jit.exec_fn();
             let f = f64::from_bits(result as u64);
             assert_eq!(f, 2.0);
+        }
+
+        // Test fsqrt, fmin, fmax, fabs, csel
+        let mut asm_math = Arm64Assembler::new();
+        asm_math.prologue(0);
+        asm_math.mov_reg_imm64(AReg::X0, (64.0f64).to_bits());
+        asm_math.fmov_d_x(0, AReg::X0);
+        asm_math.fsqrt_d(0, 0); // d0 = 8.0
+        asm_math.fmov_x_d(AReg::X0, 0);
+        asm_math.epilogue(0);
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let jit = crate::jit::JitEngine::new(&asm_math.code).expect("JIT engine allocation");
+            let result = jit.exec_fn();
+            let f = f64::from_bits(result as u64);
+            assert_eq!(f, 8.0);
+        }
+
+        let mut asm_csel = Arm64Assembler::new();
+        asm_csel.prologue(0);
+        asm_csel.mov_reg_imm64(AReg::X0, 10);
+        asm_csel.mov_reg_imm64(AReg::X1, 25);
+        asm_csel.cmp_reg_reg(AReg::X0, AReg::X1);
+        // if X0 <= X1 pick X0 else X1 -> min(10, 25) = 10
+        asm_csel.csel_reg(AReg::X0, AReg::X0, AReg::X1, ArmCond::Le);
+        asm_csel.epilogue(0);
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let jit = crate::jit::JitEngine::new(&asm_csel.code).expect("JIT engine allocation");
+            assert_eq!(jit.exec_fn(), 10);
         }
     }
 

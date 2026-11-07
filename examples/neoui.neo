@@ -223,13 +223,11 @@ fn pop(mut ui: Ui):
                     track_h = final_h - 8.0
 
                     ratio = final_h / fitted_h
-                    thumb_h = math_max_f32(16.0, track_h * ratio)
+                    thumb_h = max(16.0, track_h * ratio)
                     max_scroll = fitted_h - final_h
                     mut scroll_ratio: f32 = 0.0
                     if max_scroll > 0.0:
-                        scroll_ratio = ui.frames[cur_d].scroll_y / max_scroll
-                    if scroll_ratio > 1.0:
-                        scroll_ratio = 1.0
+                        scroll_ratio = (ui.frames[cur_d].scroll_y / max_scroll).clamp(0.0, 1.0)
 
                     thumb_y = track_y + scroll_ratio * (track_h - thumb_h)
 
@@ -296,9 +294,9 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: i32, corner_radius: f32) -> i32:
             avail_w = cw - frame_pad * 2.0
             mut child_w = w
             if frame_align == 1:
-                rx = f.x + frame_pad + math_max_f32(0.0, (avail_w - w) * 0.5)
+                rx = f.x + frame_pad + max(0.0, (avail_w - w) * 0.5)
             else if frame_align == 2:
-                rx = f.x + frame_pad + math_max_f32(0.0, avail_w - w)
+                rx = f.x + frame_pad + max(0.0, avail_w - w)
             else if frame_align == 3:
                 rx = f.x + frame_pad
                 child_w = avail_w
@@ -328,7 +326,7 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: i32, corner_radius: f32) -> i32:
             avail_h = ch - frame_pad * 2.0
             mut child_h = h
             if frame_align == 1:
-                ry = f.y + frame_pad + math_max_f32(0.0, (avail_h - h) * 0.5)
+                ry = f.y + frame_pad + max(0.0, (avail_h - h) * 0.5)
             else if frame_align == 3:
                 ry = f.y + frame_pad
                 child_h = avail_h
@@ -509,12 +507,12 @@ fn scroll_frame(mut ui: Ui, scroll_y: f32) -> i32:
             if height > ui.frames[cur_d].max_child_h:
                 ui.frames[cur_d].max_child_h = height
 
-    vx0 = math_max_f32(rx, cx)
-    vy0 = math_max_f32(ry, cy)
-    vx1 = math_min_f32(rx + width, cx + cw)
-    vy1 = math_min_f32(ry + height, cy + ch)
-    sc_w = math_max_f32(0.0, vx1 - vx0)
-    sc_h = math_max_f32(0.0, vy1 - vy0)
+    vx0 = max(rx, cx)
+    vy0 = max(ry, cy)
+    vx1 = min(rx + width, cx + cw)
+    vy1 = min(ry + height, cy + ch)
+    sc_w = max(0.0, vx1 - vx0)
+    sc_h = max(0.0, vy1 - vy0)
 
     idx = ui.quads.push(Quad.Row(
         rect_x: rx,
@@ -756,12 +754,7 @@ fn slider(mut ui: Ui, value: f32) -> f32:
     mut current_val = value
     if hovered && ui.mouse_down:
         rel_x = ui.mouse_x - tx
-        mut clamped = rel_x / tw
-        if clamped < 0.0:
-            clamped = 0.0
-        if clamped > 1.0:
-            clamped = 1.0
-        current_val = clamped
+        current_val = (rel_x / tw).clamp(0.0, 1.0)
 
     # Draw handle inside track
     handle_w: f32 = 14.0
@@ -818,30 +811,6 @@ pipeline prepare_ui_frame(quads: Quad, mx: f32, my: f32, dt: f32, screen_w: f32)
 # ------------------------------------------------------------------------------
 # 9. Math & SDF Antialiasing Utilities
 # ------------------------------------------------------------------------------
-
-fn math_max_f32(a: f32, b: f32) -> f32:
-    if a > b:
-        return a
-    return b
-
-fn math_min_f32(a: f32, b: f32) -> f32:
-    if a < b:
-        return a
-    return b
-
-fn math_sqrt_f32(x: f32) -> f32:
-    if x <= 0.0:
-        return 0.0
-    mut g = x
-    if x > 4.0:
-        g = x * 0.5
-    # 5 iterations Newton-Raphson
-    g = 0.5 * (g + x / g)
-    g = 0.5 * (g + x / g)
-    g = 0.5 * (g + x / g)
-    g = 0.5 * (g + x / g)
-    g = 0.5 * (g + x / g)
-    return g
 
 fn blend_color(fg: i32, bg: i32, alpha: f32) -> i32:
     if alpha >= 1.0:
@@ -900,10 +869,8 @@ fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: i
 
 fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_color: i32, clip: Rect):
     s = win.scale_factor() as f32
-    mut rad = radius
-    max_rad = math_min_f32(bounds.w * 0.5, bounds.h * 0.5)
-    if rad > max_rad:
-        rad = max_rad
+    max_rad = min(bounds.w * 0.5, bounds.h * 0.5)
+    rad = min(radius, max_rad)
 
     # Physical coordinates
     px0 = (bounds.x * s) as i32
@@ -919,10 +886,10 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_co
     cy1 = ((clip.y + clip.h) * s) as i32
 
     if pr <= 1:
-        vx0 = math_max_f32(px0 as f32, cx0 as f32) as i32
-        vy0 = math_max_f32(py0 as f32, cy0 as f32) as i32
-        vx1 = math_min_f32((px0 + pw) as f32, cx1 as f32) as i32
-        vy1 = math_min_f32((py0 + ph) as f32, cy1 as f32) as i32
+        vx0 = max(px0, cx0)
+        vy0 = max(py0, cy0)
+        vx1 = min(px0 + pw, cx1)
+        vy1 = min(py0 + ph, cy1)
         if vx1 > vx0 && vy1 > vy0:
             win.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, color)
         return
@@ -932,10 +899,10 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_co
     by1 = py0 + ph - pr
     bx0 = px0
     bx1 = px0 + pw
-    v_by0 = math_max_f32(by0 as f32, cy0 as f32) as i32
-    v_by1 = math_min_f32(by1 as f32, cy1 as f32) as i32
-    v_bx0 = math_max_f32(bx0 as f32, cx0 as f32) as i32
-    v_bx1 = math_min_f32(bx1 as f32, cx1 as f32) as i32
+    v_by0 = max(by0, cy0)
+    v_by1 = min(by1, cy1)
+    v_bx0 = max(bx0, cx0)
+    v_bx1 = min(bx1, cx1)
     if v_bx1 > v_bx0 && v_by1 > v_by0:
         win.fill_rect(v_bx0, v_by0, v_bx1 - v_bx0, v_by1 - v_by0, color)
 
@@ -944,10 +911,10 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_co
     ty1 = py0 + pr
     tx0 = px0 + pr
     tx1 = px0 + pw - pr
-    v_ty0 = math_max_f32(ty0 as f32, cy0 as f32) as i32
-    v_ty1 = math_min_f32(ty1 as f32, cy1 as f32) as i32
-    v_tx0 = math_max_f32(tx0 as f32, cx0 as f32) as i32
-    v_tx1 = math_min_f32(tx1 as f32, cx1 as f32) as i32
+    v_ty0 = max(ty0, cy0)
+    v_ty1 = min(ty1, cy1)
+    v_tx0 = max(tx0, cx0)
+    v_tx1 = min(tx1, cx1)
     if v_tx1 > v_tx0 && v_ty1 > v_ty0:
         win.fill_rect(v_tx0, v_ty0, v_tx1 - v_tx0, v_ty1 - v_ty0, color)
 
@@ -956,10 +923,10 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_co
     ly1 = py0 + ph
     lx0 = px0 + pr
     lx1 = px0 + pw - pr
-    v_ly0 = math_max_f32(ly0 as f32, cy0 as f32) as i32
-    v_ly1 = math_min_f32(ly1 as f32, cy1 as f32) as i32
-    v_lx0 = math_max_f32(lx0 as f32, cx0 as f32) as i32
-    v_lx1 = math_min_f32(lx1 as f32, cx1 as f32) as i32
+    v_ly0 = max(ly0, cy0)
+    v_ly1 = min(ly1, cy1)
+    v_lx0 = max(lx0, cx0)
+    v_lx1 = min(lx1, cx1)
     if v_lx1 > v_lx0 && v_ly1 > v_ly0:
         win.fill_rect(v_lx0, v_ly0, v_lx1 - v_lx0, v_ly1 - v_ly0, color)
 
@@ -968,7 +935,7 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_co
         loop cx in 0..pr:
             dx = ((pr - 1 - cx) as f32) + 0.5
             dy = ((pr - 1 - cy) as f32) + 0.5
-            dist = math_sqrt_f32(dx * dx + dy * dy)
+            dist = sqrt(dx * dx + dy * dy)
             cov = (pr as f32) - dist + 0.5
 
             if cov > 0.0:
@@ -1037,8 +1004,8 @@ fn render_frame(win: Window, quads: Quad, bg_color: i32):
                 mut tx = rx
                 mut ty = ry
                 if col != 0:
-                    tx = rx + math_max_f32(0.0, (rw - t_w) * 0.5)
-                    ty = ry + math_max_f32(0.0, (rh - t_h) * 0.5)
+                    tx = rx + max(0.0, (rw - t_w) * 0.5)
+                    ty = ry + max(0.0, (rh - t_h) * 0.5)
 
                 render_text(win, t, tx, ty, f_scale, quads.text_color[i] as i32, clip)
 
@@ -1058,8 +1025,8 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
     cw = quads.clip_w[i]
     ch = quads.clip_h[i]
 
-    band_cy0 = math_max_f32(cy, band_y0)
-    band_cy1 = math_min_f32(cy + ch, band_y1)
+    band_cy0 = max(cy, band_y0)
+    band_cy1 = min(cy + ch, band_y1)
     if band_cy1 <= band_cy0:
         return
 
@@ -1082,8 +1049,8 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
         mut tx = rx
         mut ty = ry
         if col != 0:
-            tx = rx + math_max_f32(0.0, (rw - t_w) * 0.5)
-            ty = ry + math_max_f32(0.0, (rh - t_h) * 0.5)
+            tx = rx + max(0.0, (rw - t_w) * 0.5)
+            ty = ry + max(0.0, (rh - t_h) * 0.5)
 
         render_text(win, t, tx, ty, f_scale, quads.text_color[i] as i32, clip)
 
@@ -1100,7 +1067,7 @@ fn render_frame_parallel(win: Window, quads: Quad, bg_color: i32, band_height: i
     # Pass 2: Tile / Scanline-Parallel Rasterization
     par for band in 0..num_bands:
         band_y0 = (band * bh) as f32
-        band_y1 = math_min_f32(((band + 1) * bh) as f32, screen_h as f32)
+        band_y1 = min(((band + 1) * bh) as f32, screen_h as f32)
 
         loop i in 0..quads.count:
             if quads.alpha[i] >= 0.0:

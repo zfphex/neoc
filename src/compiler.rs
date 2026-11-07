@@ -342,6 +342,12 @@ impl<'a> Compiler<'a> {
                     if name == "alloc_bytes" || name == "neolang_alloc_bytes" || name == "neolang_alloc" {
                         return Some(SemType::Slice(crate::sema::TYPE_U8));
                     }
+                    if let Some(_intrinsic) = crate::sema::match_math_intrinsic(name) {
+                        let actual_args = self.arena.expr_slice(args);
+                        if !actual_args.is_empty() {
+                            return self.infer_expr_sem_type(actual_args[0]);
+                        }
+                    }
                     if name == "alloc_slice" || name == "neolang_alloc_slice" {
                         let actual_args = self.arena.expr_slice(args);
                         if actual_args.len() >= 2 {
@@ -456,6 +462,9 @@ impl<'a> Compiler<'a> {
                 }
                 if mname == "push" || mname == "len" || mname == "count" || mname == "rows" || mname == "capacity" {
                     return Some(SemType::I32);
+                }
+                if let Some(_intrinsic) = crate::sema::match_math_intrinsic(mname) {
+                    return self.infer_expr_sem_type(_base);
                 }
                 if let Some(&fid) = self.sema.fn_map.get(mname) {
                     return Some(self.sema.functions[fid as usize].ret_type);
@@ -2751,6 +2760,119 @@ impl<'a> Compiler<'a> {
         Reg::Rax
     }
 
+    fn compile_math_intrinsic(&mut self, intrinsic: crate::sema::MathIntrinsic, args: &[ExprId], expected_ty: Option<SemType>) -> Reg {
+        use crate::sema::MathIntrinsic;
+        match intrinsic {
+            MathIntrinsic::Sqrt => {
+                let op_ty = expected_ty.or_else(|| self.infer_expr_sem_type(args[0])).unwrap_or(SemType::F32);
+                let r = self.compile_expr_with_type(args[0], Some(op_ty));
+                if op_ty == SemType::F64 {
+                    self.asm.movq_xmm_reg(0, r);
+                    self.asm.sqrtsd(0, 0);
+                    self.asm.movq_reg_xmm(Reg::Rax, 0);
+                } else {
+                    self.asm.movd_xmm_reg(0, r);
+                    self.asm.sqrtss(0, 0);
+                    self.asm.movd_reg_xmm(Reg::Rax, 0);
+                }
+                Reg::Rax
+            }
+            MathIntrinsic::Min | MathIntrinsic::Max => {
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .or_else(|| self.infer_expr_sem_type(args[1]))
+                    .unwrap_or(SemType::I32);
+                let r0 = self.compile_expr_with_type(args[0], Some(op_ty));
+                self.asm.push_reg(r0);
+                let r1 = self.compile_expr_with_type(args[1], Some(op_ty));
+                self.asm.pop_reg(Reg::R10);
+
+                if op_ty == SemType::F64 {
+                    self.asm.movq_xmm_reg(0, Reg::R10);
+                    self.asm.movq_xmm_reg(1, r1);
+                    if intrinsic == MathIntrinsic::Min {
+                        self.asm.minsd(0, 1);
+                    } else {
+                        self.asm.maxsd(0, 1);
+                    }
+                    self.asm.movq_reg_xmm(Reg::Rax, 0);
+                } else if op_ty == SemType::F32 {
+                    self.asm.movd_xmm_reg(0, Reg::R10);
+                    self.asm.movd_xmm_reg(1, r1);
+                    if intrinsic == MathIntrinsic::Min {
+                        self.asm.minss(0, 1);
+                    } else {
+                        self.asm.maxss(0, 1);
+                    }
+                    self.asm.movd_reg_xmm(Reg::Rax, 0);
+                } else {
+                    self.asm.cmp_reg_reg(Reg::R10, r1);
+                    let is_signed = op_ty.is_signed_int();
+                    let cond = match (intrinsic, is_signed) {
+                        (MathIntrinsic::Min, true) => Cond::Gt,
+                        (MathIntrinsic::Min, false) => Cond::Above,
+                        (MathIntrinsic::Max, true) => Cond::Lt,
+                        (MathIntrinsic::Max, false) => Cond::Below,
+                        _ => unreachable!(),
+                    };
+                    self.asm.cmov_reg_reg(cond, Reg::R10, r1);
+                    self.asm.mov_reg_reg(Reg::Rax, Reg::R10);
+                }
+                Reg::Rax
+            }
+            MathIntrinsic::Abs => {
+                let op_ty = expected_ty.or_else(|| self.infer_expr_sem_type(args[0])).unwrap_or(SemType::I32);
+                let r = self.compile_expr_with_type(args[0], Some(op_ty));
+                if op_ty == SemType::F64 {
+                    self.asm.mov_reg_imm64(Reg::R11, 0x7FFFFFFFFFFFFFFF);
+                    self.asm.and_reg_reg(r, Reg::R11);
+                    self.asm.mov_reg_reg(Reg::Rax, r);
+                } else if op_ty == SemType::F32 {
+                    self.asm.and_reg_imm32(r, 0x7FFFFFFF);
+                    self.asm.mov_reg_reg(Reg::Rax, r);
+                } else {
+                    self.asm.cmp_reg_imm32(r, 0);
+                    self.asm.mov_reg_reg(Reg::R11, r);
+                    self.asm.neg_reg(Reg::R11);
+                    self.asm.cmov_reg_reg(Cond::Lt, r, Reg::R11);
+                    self.asm.mov_reg_reg(Reg::Rax, r);
+                }
+                Reg::Rax
+            }
+            MathIntrinsic::Clamp => {
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .or_else(|| self.infer_expr_sem_type(args[1]))
+                    .or_else(|| self.infer_expr_sem_type(args[2]))
+                    .unwrap_or(SemType::I32);
+                let max_args = [args[0], args[1]];
+                let max_reg = self.compile_math_intrinsic(MathIntrinsic::Max, &max_args, Some(op_ty));
+                self.asm.push_reg(max_reg);
+                let high_reg = self.compile_expr_with_type(args[2], Some(op_ty));
+                self.asm.pop_reg(Reg::R10);
+
+                if op_ty == SemType::F64 {
+                    self.asm.movq_xmm_reg(0, Reg::R10);
+                    self.asm.movq_xmm_reg(1, high_reg);
+                    self.asm.minsd(0, 1);
+                    self.asm.movq_reg_xmm(Reg::Rax, 0);
+                } else if op_ty == SemType::F32 {
+                    self.asm.movd_xmm_reg(0, Reg::R10);
+                    self.asm.movd_xmm_reg(1, high_reg);
+                    self.asm.minss(0, 1);
+                    self.asm.movd_reg_xmm(Reg::Rax, 0);
+                } else {
+                    self.asm.cmp_reg_reg(Reg::R10, high_reg);
+                    let is_signed = op_ty.is_signed_int();
+                    let cond = if is_signed { Cond::Gt } else { Cond::Above };
+                    self.asm.cmov_reg_reg(cond, Reg::R10, high_reg);
+                    self.asm.mov_reg_reg(Reg::Rax, Reg::R10);
+                }
+                Reg::Rax
+            }
+        }
+    }
+
     #[inline(always)]
     fn compile_expr(&mut self, expr_id: ExprId) -> Reg {
         self.compile_expr_with_type(expr_id, None)
@@ -3696,6 +3818,11 @@ impl<'a> Compiler<'a> {
                 if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
                     let fname = &self.src[s as usize..s as usize + l as usize];
 
+                    if let Some(intrinsic) = crate::sema::match_math_intrinsic(fname) {
+                        let actual_args = self.arena.expr_slice(args);
+                        return self.compile_math_intrinsic(intrinsic, actual_args, expected_ty);
+                    }
+
                     if let Some(&tid) = self.sema.table_map.get(fname) {
                         let tdef = &self.sema.tables[tid as usize];
                         let actual_args = self.arena.expr_slice(args);
@@ -4574,6 +4701,17 @@ impl<'a> Compiler<'a> {
 
                 let arg_slice = self.arena.expr_list.as_slice();
                 let actual_args = &arg_slice[args.start as usize..args.start as usize + args.len as usize];
+
+                if let Some(intrinsic) = crate::sema::match_math_intrinsic(mname) {
+                    let mut all_args = [base; 4];
+                    let total_len = 1 + actual_args.len();
+                    if total_len <= 4 {
+                        for (i, &arg) in actual_args.iter().enumerate() {
+                            all_args[1 + i] = arg;
+                        }
+                        return self.compile_math_intrinsic(intrinsic, &all_args[..total_len], expected_ty);
+                    }
+                }
 
                 let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
                 let total_args = 1 + actual_args.len();

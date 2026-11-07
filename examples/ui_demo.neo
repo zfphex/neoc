@@ -47,11 +47,11 @@ fn run_headless_tests() -> bool:
     # --------------------------------------------------------------------------
     # Deliverable 2: Antialiased Rounded Corners & SDF Math
     # --------------------------------------------------------------------------
-    s25 = math_sqrt_f32(25.0)
+    s25 = sqrt(25.0)
     if s25 < 4.99 || s25 > 5.01:
         return false
 
-    s64 = math_sqrt_f32(64.0)
+    s64 = sqrt(64.0)
     if s64 < 7.99 || s64 > 8.01:
         return false
 

@@ -1752,6 +1752,27 @@ pub enum FlowStatus {
     Diverges = 2,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum MathIntrinsic {
+    Sqrt,
+    Min,
+    Max,
+    Abs,
+    Clamp,
+}
+
+#[inline(always)]
+pub fn match_math_intrinsic(name: &str) -> Option<MathIntrinsic> {
+    match name {
+        "sqrt" => Some(MathIntrinsic::Sqrt),
+        "min" => Some(MathIntrinsic::Min),
+        "max" => Some(MathIntrinsic::Max),
+        "abs" => Some(MathIntrinsic::Abs),
+        "clamp" => Some(MathIntrinsic::Clamp),
+        _ => None,
+    }
+}
+
 pub fn is_runtime_builtin(name: &str) -> bool {
     name.starts_with("neolang_")
         || matches!(
@@ -2393,6 +2414,93 @@ impl FunctionValidator {
         SemType::Void
     }
 
+    pub fn infer_math_intrinsic(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        intrinsic: MathIntrinsic,
+        span: (u32, u32),
+        args: &[ExprId],
+    ) -> SemType {
+        match intrinsic {
+            MathIntrinsic::Sqrt => {
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("sqrt expects 1 argument, found {}", args.len()));
+                    return SemType::Error;
+                }
+                let ty = self.infer_expr_type(sema, arena, src, args[0]);
+                if ty == SemType::Error {
+                    return SemType::Error;
+                }
+                if ty.is_float() {
+                    ty
+                } else {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("sqrt expects f32 or f64, found {:?}", ty));
+                    SemType::Error
+                }
+            }
+            MathIntrinsic::Abs => {
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("abs expects 1 argument, found {}", args.len()));
+                    return SemType::Error;
+                }
+                let ty = self.infer_expr_type(sema, arena, src, args[0]);
+                if ty == SemType::Error {
+                    return SemType::Error;
+                }
+                if ty.is_signed_int() || ty.is_float() {
+                    ty
+                } else {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("abs expects signed numeric type, found {:?}", ty));
+                    SemType::Error
+                }
+            }
+            MathIntrinsic::Min | MathIntrinsic::Max => {
+                let name = if intrinsic == MathIntrinsic::Min { "min" } else { "max" };
+                if args.len() != 2 {
+                    self.push_error_at(src, span, format!("{} expects 2 arguments, found {}", name, args.len()));
+                    return SemType::Error;
+                }
+                let ty0 = self.infer_expr_type(sema, arena, src, args[0]);
+                let ty1 = self.infer_expr_type(sema, arena, src, args[1]);
+                if ty0 == SemType::Error || ty1 == SemType::Error {
+                    return SemType::Error;
+                }
+                if !ty0.is_numeric() {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} operand must be numeric, found {:?}", name, ty0));
+                    return SemType::Error;
+                }
+                if ty0 != ty1 {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in {}: expected {:?}, found {:?}", name, ty0, ty1));
+                    return SemType::Error;
+                }
+                ty0
+            }
+            MathIntrinsic::Clamp => {
+                if args.len() != 3 {
+                    self.push_error_at(src, span, format!("clamp expects 3 arguments (val, low, high), found {}", args.len()));
+                    return SemType::Error;
+                }
+                let ty0 = self.infer_expr_type(sema, arena, src, args[0]);
+                let ty1 = self.infer_expr_type(sema, arena, src, args[1]);
+                let ty2 = self.infer_expr_type(sema, arena, src, args[2]);
+                if ty0 == SemType::Error || ty1 == SemType::Error || ty2 == SemType::Error {
+                    return SemType::Error;
+                }
+                if !ty0.is_numeric() {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("clamp operand must be numeric, found {:?}", ty0));
+                    return SemType::Error;
+                }
+                if ty0 != ty1 || ty0 != ty2 {
+                    self.push_error_at(src, span, format!("All arguments to clamp must have matching types: found {:?}, {:?}, {:?}", ty0, ty1, ty2));
+                    return SemType::Error;
+                }
+                ty0
+            }
+        }
+    }
+
     pub fn infer_expr_type(&mut self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) -> SemType {
         if (expr_id.0 as usize) >= arena.exprs.len() {
             return SemType::Error;
@@ -2852,6 +2960,13 @@ impl FunctionValidator {
                             }
                         }
                         return SemType::Void;
+                    } else if let Some(intrinsic) = match_math_intrinsic(cname) {
+                        let arg_slice = if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
+                            arena.expr_slice(args)
+                        } else {
+                            &[]
+                        };
+                        return self.infer_math_intrinsic(sema, arena, src, intrinsic, (cs, cl), arg_slice);
                     } else if is_runtime_builtin(cname) {
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
                             let arg_slice = arena.expr_slice(args);
@@ -3073,8 +3188,27 @@ impl FunctionValidator {
                         return SemType::I32;
                     }
                 }
-                if mname == "len" || mname == "sum" || mname == "min" || mname == "max" || mname == "any" || mname == "all" {
+                if mname == "len" {
+                    let _ = self.infer_expr_type(sema, arena, src, base);
                     return SemType::I32;
+                }
+                let actual_args = arena.expr_slice(args);
+                if mname == "sum" || mname == "any" || mname == "all" || ((mname == "min" || mname == "max") && actual_args.is_empty()) {
+                    let _ = self.infer_expr_type(sema, arena, src, base);
+                    return SemType::I32;
+                }
+                if let Some(intrinsic) = match_math_intrinsic(mname) {
+                    let mut all_args = [base; 4];
+                    let total_len = 1 + actual_args.len();
+                    if total_len <= 4 {
+                        for (i, &arg) in actual_args.iter().enumerate() {
+                            all_args[1 + i] = arg;
+                        }
+                        return self.infer_math_intrinsic(sema, arena, src, intrinsic, field_span, &all_args[..total_len]);
+                    } else {
+                        self.push_error_at(src, field_span, format!("Too many arguments to method '{}'", mname));
+                        return SemType::Error;
+                    }
                 }
                 if mname == "alloc_bytes" {
                     let _ = self.infer_expr_type(sema, arena, src, base);

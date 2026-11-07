@@ -27,6 +27,10 @@ pub enum Cond {
     LtEq,
     Gt,
     GtEq,
+    Below,
+    BelowEq,
+    Above,
+    AboveEq,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -303,9 +307,35 @@ impl Assembler {
             Cond::LtEq => 0x8E,
             Cond::Gt => 0x8F,
             Cond::GtEq => 0x8D,
+            Cond::Below => 0x82,
+            Cond::BelowEq => 0x86,
+            Cond::Above => 0x87,
+            Cond::AboveEq => 0x83,
         };
         self.emit_u8(op);
         self.emit_u32(rel32 as u32);
+    }
+
+    pub fn cmov_reg_reg(&mut self, cond: Cond, dst: Reg, src: Reg) {
+        let rd = dst as u8;
+        let rs = src as u8;
+        let rex = 0x48 | (if rd >= 8 { 4 } else { 0 }) | (if rs >= 8 { 1 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x0F);
+        let op = match cond {
+            Cond::Eq => 0x44,
+            Cond::NotEq => 0x45,
+            Cond::Lt => 0x4C,
+            Cond::LtEq => 0x4E,
+            Cond::Gt => 0x4F,
+            Cond::GtEq => 0x4D,
+            Cond::Below => 0x42,
+            Cond::BelowEq => 0x46,
+            Cond::Above => 0x47,
+            Cond::AboveEq => 0x43,
+        };
+        self.emit_u8(op);
+        self.emit_u8(0xC0 | ((rd & 7) << 3) | (rs & 7));
     }
 
     pub fn patch_jcc(&mut self, offset: usize, target: usize) {
@@ -410,6 +440,10 @@ impl Assembler {
             Cond::LtEq => 0x9E,
             Cond::Gt => 0x9F,
             Cond::GtEq => 0x9D,
+            Cond::Below => 0x92,
+            Cond::BelowEq => 0x96,
+            Cond::Above => 0x97,
+            Cond::AboveEq => 0x93,
         };
         self.emit_u8(op);
         self.emit_u8(0xC0);
@@ -829,6 +863,72 @@ impl Assembler {
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
     }
 
+    pub fn sqrtss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x51);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn sqrtsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x51);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn minss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5D);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn minsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5D);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn maxss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5F);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn maxsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5F);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
     pub fn cvtsd2ss(&mut self, dst: u8, src: u8) {
         self.emit_u8(0xF2);
         let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
@@ -1145,6 +1245,22 @@ mod tests {
         assert_eq!(&asm.code[45..49], &[0xF2, 0x0F, 0x59, 0xC1]); // mulsd %xmm1, %xmm0
         assert_eq!(&asm.code[49..53], &[0xF2, 0x0F, 0x5E, 0xC1]); // divsd %xmm1, %xmm0
         assert_eq!(&asm.code[53..57], &[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd %xmm1, %xmm0
+
+        let mut asm2 = Assembler::new();
+        asm2.sqrtss(0, 1);
+        asm2.sqrtsd(0, 1);
+        asm2.minss(0, 1);
+        asm2.minsd(0, 1);
+        asm2.maxss(0, 1);
+        asm2.maxsd(0, 1);
+        asm2.cmov_reg_reg(Cond::Gt, Reg::Rax, Reg::Rcx);
+        assert_eq!(&asm2.code[0..4], &[0xF3, 0x0F, 0x51, 0xC1]); // sqrtss %xmm1, %xmm0
+        assert_eq!(&asm2.code[4..8], &[0xF2, 0x0F, 0x51, 0xC1]); // sqrtsd %xmm1, %xmm0
+        assert_eq!(&asm2.code[8..12], &[0xF3, 0x0F, 0x5D, 0xC1]); // minss %xmm1, %xmm0
+        assert_eq!(&asm2.code[12..16], &[0xF2, 0x0F, 0x5D, 0xC1]); // minsd %xmm1, %xmm0
+        assert_eq!(&asm2.code[16..20], &[0xF3, 0x0F, 0x5F, 0xC1]); // maxss %xmm1, %xmm0
+        assert_eq!(&asm2.code[20..24], &[0xF2, 0x0F, 0x5F, 0xC1]); // maxsd %xmm1, %xmm0
+        assert_eq!(&asm2.code[24..28], &[0x48, 0x0F, 0x4F, 0xC1]); // cmovg %rcx, %rax
     }
 
     #[test]

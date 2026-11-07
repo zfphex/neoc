@@ -25,7 +25,7 @@ fn main() -> i32:
         return 4
 
     # 2. SDF Math & Rounded Corners
-    s25 = math_sqrt_f32(25.0)
+    s25 = sqrt(25.0)
     if s25 < 4.99 || s25 > 5.01:
         return 5
     blended = blend_color(0xFF0000, 0x0000FF, 0.5)

@@ -659,7 +659,7 @@ mod tests {
             assert_eq!(target.ty_str, "f32");
             let (target_uri, target_line, target_col) = position_for_offset(&analysis, target.span.0).expect("must find target position");
             assert!(target_uri.ends_with("examples/neoui.neo"));
-            assert_eq!(target_line, 376);
+            assert_eq!(target_line, 374);
             assert_eq!(target_col, 8);
         } else {
             panic!("token at position not found");
