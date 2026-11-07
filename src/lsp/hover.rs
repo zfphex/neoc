@@ -246,7 +246,12 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
                 "println" => markdown.push_str("```neolang\nfn println(val: any) -> void\n```\nPrints value followed by a newline to standard output."),
                 "assert" => markdown.push_str("```neolang\nfn assert(condition: bool) -> void\n```\nAsserts condition is true; panics otherwise."),
                 "assert_eq" => markdown.push_str("```neolang\nfn assert_eq(a: any, b: any) -> void\n```\nAsserts two values are equal; panics with debug information otherwise."),
-                "len" => markdown.push_str("```neolang\nfn len(container: any) -> usize\n```\nReturns element count of slice, array, or string."),
+                "len" => markdown.push_str("```neolang\nfn len(container: any) -> i32\n```\nReturns element count of slice, table, string, or collection."),
+                "sqrt" => markdown.push_str("```neolang\nfn sqrt(x: f32 | f64) -> f32 | f64\n```\nReturns square root of a floating-point number."),
+                "min" => markdown.push_str("```neolang\nfn min(a: T, b: T) -> T\n```\nReturns minimum of two values."),
+                "max" => markdown.push_str("```neolang\nfn max(a: T, b: T) -> T\n```\nReturns maximum of two values."),
+                "abs" => markdown.push_str("```neolang\nfn abs(x: T) -> T\n```\nReturns absolute value of a number."),
+                "clamp" => markdown.push_str("```neolang\nfn clamp(val: T, min: T, max: T) -> T\n```\nClamps value between min and max bounds."),
                 "str_len" => markdown.push_str("```neolang\nfn str_len(s: str) -> i64\n```\nReturns byte length of a string."),
                 "str_byte" => markdown.push_str("```neolang\nfn str_byte(s: str, idx: i64) -> u8\n```\nReturns byte at index `idx` in string."),
                 _ => {}

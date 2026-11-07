@@ -67,7 +67,12 @@ const BUILTINS: &[(&str, &str)] = &[
     ("println", "fn println(val: any) -> void"),
     ("assert", "fn assert(condition: bool) -> void"),
     ("assert_eq", "fn assert_eq(a: any, b: any) -> void"),
-    ("len", "fn len(container: any) -> usize"),
+    ("len", "fn len(val: any) -> i32"),
+    ("sqrt", "fn sqrt(x: f32 | f64) -> f32 | f64"),
+    ("min", "fn min(a: T, b: T) -> T"),
+    ("max", "fn max(a: T, b: T) -> T"),
+    ("abs", "fn abs(x: T) -> T"),
+    ("clamp", "fn clamp(val: T, min: T, max: T) -> T"),
     ("str_len", "fn str_len(s: str) -> i64"),
     ("str_byte", "fn str_byte(s: str, idx: i64) -> u8"),
 ];

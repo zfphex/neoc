@@ -323,7 +323,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     if let Some(SemType::Table(tid)) = self.var_types.get(bname) {
-                        if fname == "count" || fname == "rows" || fname == "capacity" {
+                        if fname == "count" || fname == "rows" || fname == "capacity" || fname == "len" {
                             return Some(SemType::I32);
                         }
                         if let Some(tdef) = self.sema.tables.get(*tid as usize) {
@@ -341,6 +341,9 @@ impl<'a> Compiler<'a> {
                     let name = &self.src[*s as usize..*s as usize + *l as usize];
                     if name == "alloc_bytes" || name == "neolang_alloc_bytes" || name == "neolang_alloc" {
                         return Some(SemType::Slice(crate::sema::TYPE_U8));
+                    }
+                    if crate::sema::is_len_intrinsic(name) {
+                        return Some(SemType::I32);
                     }
                     if let Some(_intrinsic) = crate::sema::match_math_intrinsic(name) {
                         let actual_args = self.arena.expr_slice(args);
@@ -483,7 +486,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 if let Some(SemType::Table(tid)) = self.infer_expr_sem_type(base) {
-                    if fname == "count" || fname == "rows" || fname == "capacity" {
+                    if fname == "count" || fname == "rows" || fname == "capacity" || fname == "len" {
                         return Some(SemType::I32);
                     }
                     if let Some(tdef) = self.sema.tables.get(tid as usize) {
@@ -2873,6 +2876,58 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn compile_len_intrinsic(&mut self, arg: ExprId) -> Reg {
+        let arg_ty = self.infer_expr_sem_type(arg);
+        match arg_ty {
+            Some(SemType::Str) => {
+                let b_reg = self.compile_expr(arg);
+                if b_reg != Reg::Rcx {
+                    self.asm.mov_reg_reg(Reg::Rcx, b_reg);
+                }
+                self.asm.mov_reg_reg(Reg::Rdi, Reg::Rcx);
+                let host_addr = self.get_host_symbol("neolang_str_len").expect("neolang_str_len found");
+                self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                self.asm.sub_rsp_imm(32);
+                self.asm.call_reg(Reg::R11);
+                self.asm.add_rsp_imm(32);
+                Reg::Rax
+            }
+            Some(SemType::Slice(_)) => {
+                let b_reg = self.compile_expr(arg);
+                self.asm.mov_reg_mem(Reg::Rax, b_reg, 8);
+                Reg::Rax
+            }
+            Some(SemType::Table(_)) | Some(SemType::View(_)) => {
+                let b_reg = self.compile_expr(arg);
+                self.asm.mov_reg_mem32(Reg::Rax, b_reg, 0);
+                Reg::Rax
+            }
+            Some(SemType::Struct(sid)) => {
+                if (sid as usize) < self.sema.structs.len() {
+                    let sdef = &self.sema.structs[sid as usize];
+                    if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == "len") {
+                        let (offset, size) = self.sema.find_field_by_id(sid, &f.name);
+                        let b_reg = self.compile_expr(arg);
+                        if size <= 4 {
+                            self.asm.mov_reg_mem32(Reg::Rax, b_reg, offset as i32);
+                        } else {
+                            self.asm.mov_reg_mem(Reg::Rax, b_reg, offset as i32);
+                        }
+                        return Reg::Rax;
+                    }
+                }
+                let b_reg = self.compile_expr(arg);
+                self.asm.mov_reg_mem(Reg::Rax, b_reg, 8);
+                Reg::Rax
+            }
+            _ => {
+                let b_reg = self.compile_expr(arg);
+                self.asm.mov_reg_mem(Reg::Rax, b_reg, 8);
+                Reg::Rax
+            }
+        }
+    }
+
     #[inline(always)]
     fn compile_expr(&mut self, expr_id: ExprId) -> Reg {
         self.compile_expr_with_type(expr_id, None)
@@ -2974,7 +3029,7 @@ impl<'a> Compiler<'a> {
                             }
                         };
                         if let Some(SemType::Table(tid)) = self.var_types.get(ename) {
-                            if vname == "count" || vname == "rows" {
+                            if vname == "count" || vname == "rows" || vname == "len" {
                                 self.asm.mov_reg_mem32(Reg::Rax, b_reg, 0);
                                 return Reg::Rax;
                             } else if vname == "capacity" {
@@ -3818,6 +3873,13 @@ impl<'a> Compiler<'a> {
                 if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
                     let fname = &self.src[s as usize..s as usize + l as usize];
 
+                    if crate::sema::is_len_intrinsic(fname) {
+                        let actual_args = self.arena.expr_slice(args);
+                        if !actual_args.is_empty() {
+                            return self.compile_len_intrinsic(actual_args[0]);
+                        }
+                    }
+
                     if let Some(intrinsic) = crate::sema::match_math_intrinsic(fname) {
                         let actual_args = self.arena.expr_slice(args);
                         return self.compile_math_intrinsic(intrinsic, actual_args, expected_ty);
@@ -4254,7 +4316,7 @@ impl<'a> Compiler<'a> {
                 }
                 if let Some(SemType::Table(tid)) = self.infer_expr_sem_type(base) {
                     let b_reg = self.compile_expr(base);
-                    if fname == "count" || fname == "rows" {
+                    if fname == "count" || fname == "rows" || fname == "len" {
                         self.asm.mov_reg_mem32(Reg::Rax, b_reg, 0);
                         return Reg::Rax;
                     } else if fname == "capacity" {
@@ -4536,10 +4598,8 @@ impl<'a> Compiler<'a> {
                     }
                 }
 
-                if mname == "len" {
-                    let b_reg = self.compile_expr(base);
-                    self.asm.mov_reg_mem(Reg::Rax, b_reg, 8);
-                    return Reg::Rax;
+                if crate::sema::is_len_intrinsic(mname) {
+                    return self.compile_len_intrinsic(base);
                 }
 
                 if mname == "sum" || mname == "min" || mname == "max" || mname == "any" {

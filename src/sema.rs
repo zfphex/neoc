@@ -1773,6 +1773,11 @@ pub fn match_math_intrinsic(name: &str) -> Option<MathIntrinsic> {
     }
 }
 
+#[inline(always)]
+pub fn is_len_intrinsic(name: &str) -> bool {
+    name == "len"
+}
+
 pub fn is_runtime_builtin(name: &str) -> bool {
     name.starts_with("neolang_")
         || matches!(
@@ -2501,6 +2506,43 @@ impl FunctionValidator {
         }
     }
 
+    pub fn infer_len_intrinsic(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        span: (u32, u32),
+        args: &[ExprId],
+    ) -> SemType {
+        let iname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+        if args.len() != 1 {
+            self.push_error_at(src, span, format!("Built-in function '{}' expects 1 argument, found {}", iname, args.len()));
+            return SemType::Error;
+        }
+        let ty = self.infer_expr_type(sema, arena, src, args[0]);
+        if ty == SemType::Error {
+            return SemType::Error;
+        }
+        match ty {
+            SemType::Str | SemType::Slice(_) | SemType::Table(_) | SemType::View(_) => SemType::I32,
+            SemType::Struct(sid) => {
+                if (sid as usize) < sema.structs.len() {
+                    let sdef = &sema.structs[sid as usize];
+                    if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == "len") {
+                        return f.ty;
+                    }
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("Built-in function '{}' cannot be applied to struct '{}' without a 'len' field", iname, sdef.name));
+                    return SemType::Error;
+                }
+                SemType::I32
+            }
+            other => {
+                self.push_error_at(src, self.expr_span(arena, args[0]), format!("Built-in function '{}' expects an argument of type str, slice, table, or struct with len field, found {:?}", iname, other));
+                SemType::Error
+            }
+        }
+    }
+
     pub fn infer_expr_type(&mut self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) -> SemType {
         if (expr_id.0 as usize) >= arena.exprs.len() {
             return SemType::Error;
@@ -2683,7 +2725,7 @@ impl FunctionValidator {
                                 }
                             }
                             SemType::Table(tid) => {
-                                if name1 == "rows" || name1 == "count" || name1 == "capacity" {
+                                if name1 == "rows" || name1 == "count" || name1 == "capacity" || name1 == "len" {
                                     SemType::I32
                                 } else {
                                     let tdef = &sema.tables[tid as usize];
@@ -2960,6 +3002,13 @@ impl FunctionValidator {
                             }
                         }
                         return SemType::Void;
+                    } else if is_len_intrinsic(cname) {
+                        let arg_slice = if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
+                            arena.expr_slice(args)
+                        } else {
+                            &[]
+                        };
+                        return self.infer_len_intrinsic(sema, arena, src, (cs, cl), arg_slice);
                     } else if let Some(intrinsic) = match_math_intrinsic(cname) {
                         let arg_slice = if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
                             arena.expr_slice(args)
@@ -3100,7 +3149,7 @@ impl FunctionValidator {
                         }
                     }
                     SemType::Table(tid) => {
-                        if fname == "rows" || fname == "count" || fname == "capacity" {
+                        if fname == "rows" || fname == "count" || fname == "capacity" || fname == "len" {
                             return SemType::I32;
                         }
                         let tdef = &sema.tables[tid as usize];
@@ -3184,15 +3233,24 @@ impl FunctionValidator {
                             }
                         }
                         return SemType::Void;
-                    } else if mname == "len" || mname == "count" || mname == "rows" || mname == "capacity" {
+                    } else if mname == "count" || mname == "rows" || mname == "capacity" {
                         return SemType::I32;
                     }
                 }
-                if mname == "len" {
-                    let _ = self.infer_expr_type(sema, arena, src, base);
-                    return SemType::I32;
-                }
                 let actual_args = arena.expr_slice(args);
+                if is_len_intrinsic(mname) {
+                    let mut all_args = [base; 4];
+                    let total_len = 1 + actual_args.len();
+                    if total_len <= 4 {
+                        for (i, &arg) in actual_args.iter().enumerate() {
+                            all_args[1 + i] = arg;
+                        }
+                        return self.infer_len_intrinsic(sema, arena, src, field_span, &all_args[..total_len]);
+                    } else {
+                        self.push_error_at(src, field_span, format!("Too many arguments to method '{}'", mname));
+                        return SemType::Error;
+                    }
+                }
                 if mname == "sum" || mname == "any" || mname == "all" || ((mname == "min" || mname == "max") && actual_args.is_empty()) {
                     let _ = self.infer_expr_type(sema, arena, src, base);
                     return SemType::I32;

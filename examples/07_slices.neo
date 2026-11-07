@@ -21,11 +21,21 @@ fn subslice_and_sum(data: [i32]) -> i32:
         total += sub[i]
     total
 
+# TODO:
+fn subslice_iter(data: [i32]) -> i32:
+    sub = data[1..4]
+    mut total: i32 = 0
+    loop i in sub:
+        total += i
+    total
+
 fn main() -> i32:
     buf = Buffer(a: 10, b: 20, c: 30, d: 40)
     s = SliceHolder(ptr: buf, len: 4)
     res1 = sum_slice(s)
     res2 = subslice_and_sum(s)
+    res3 = subslice_iter(s)
     print(res1)
     print(res2)
-    res1 + res2
+    print(res3)
+    res1 + res2 + res3
