@@ -99,9 +99,8 @@ fn main() {
     );
     println!("║ Source File: {:<67} ║", bench_path.display());
     println!(
-        "║ File Size:   {:<6.2} MB ({:<12} bytes)                                   ║",
-        file_size_mb,
-        meta.len()
+        "║ File Size:   {:<67} ║",
+        format!("{:.2} MB ({} bytes)", file_size_mb, meta.len())
     );
     println!(
         "╚══════════════════════════════════════════════════════════════════════════════════╝\n"
@@ -151,33 +150,43 @@ fn main() {
         "├─────────────────────────────┼──────────────┼─────────────────────────────────────┤"
     );
     println!(
-        "│ 0. File Read (I/O)          │ {:12.2?} │ {:8.2} MB/s                        │",
+        "│ 0. File Read (I/O)          │ {:12.2?} │ {:<35} │",
         t_read,
-        file_size_mb / t_read.as_secs_f64()
+        format!("{:8.2} MB/s", file_size_mb / t_read.as_secs_f64())
     );
     println!(
-        "│ 1+2. Fused Lex + AST Parse  │ {:12.2?} │ {:8.2} MB/s | {:6.2} M tokens/sec  │",
+        "│ 1+2. Fused Lex + AST Parse  │ {:12.2?} │ {:<35} │",
         t_frontend,
-        file_size_mb / t_frontend.as_secs_f64(),
-        token_count as f64 / (t_frontend.as_secs_f64() * 1_000_000.0)
+        format!(
+            "{:8.2} MB/s | {:6.2} M tokens/sec",
+            file_size_mb / t_frontend.as_secs_f64(),
+            token_count as f64 / (t_frontend.as_secs_f64() * 1_000_000.0)
+        )
     );
     println!(
-        "│ 3. Sema Pass 1 (Signatures) │ {:12.2?} │ {:6} structs | {:6} functions    │",
+        "│ 3. Sema Pass 1 (Signatures) │ {:12.2?} │ {:<35} │",
         t_sema1,
-        sema.structs.len(),
-        sema.functions.len()
+        format!(
+            "{:6} structs | {:6} functions",
+            sema.structs.len(),
+            sema.functions.len()
+        )
     );
     println!(
-        "│ 4/5. Codegen & JIT Assembly │ {:12.2?} │ {:8.2} MB machine code              │",
+        "│ 4/5. Codegen & JIT Assembly │ {:12.2?} │ {:<35} │",
         t_codegen,
-        code_size_bytes as f64 / (1024.0 * 1024.0)
+        format!(
+            "{:8.2} MB machine code",
+            code_size_bytes as f64 / (1024.0 * 1024.0)
+        )
     );
     println!(
         "├─────────────────────────────┼──────────────┼─────────────────────────────────────┤"
     );
     println!(
-        "│ Total Compilation Time      │ {:12.2?} │ Peak RSS: {:6.2} MB                 │",
-        total_time, peak_rss
+        "│ Total Compilation Time      │ {:12.2?} │ {:<35} │",
+        total_time,
+        format!("Peak RSS: {:6.2} MB", peak_rss)
     );
     println!(
         "└─────────────────────────────┴──────────────┴─────────────────────────────────────┘"
