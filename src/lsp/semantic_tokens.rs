@@ -193,7 +193,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
             TokenKind::Gpu | TokenKind::Borrow | TokenKind::Own | TokenKind::Ref |
             TokenKind::Mut | TokenKind::Flags | TokenKind::Pipeline | TokenKind::Par |
             TokenKind::With | TokenKind::As | TokenKind::Where | TokenKind::Reads |
-            TokenKind::Writes | TokenKind::From | TokenKind::Set => Some(0),
+            TokenKind::Writes | TokenKind::From | TokenKind::Set | TokenKind::Profile => Some(0),
 
             TokenKind::StringLit => Some(7),
             TokenKind::IntLit | TokenKind::FloatLit => Some(8),
@@ -248,7 +248,10 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                             } else {
                                 Some(1) // type
                             }
-                        } else if crate::sema::is_runtime_builtin(text) || matches!(text, "alloc_slice" | "alloc_bytes" | "print" | "println" | "assert_eq" | "len" | "assert") {
+                        } else if crate::sema::is_runtime_builtin(text)
+                            || crate::sema::match_reflect_intrinsic(text).is_some()
+                            || crate::sema::match_math_intrinsic(text).is_some()
+                            || matches!(text, "alloc_slice" | "alloc_bytes" | "print" | "println" | "assert_eq" | "len" | "assert" | "str_len" | "str_byte") {
                             Some(2) // builtin function
                         } else if analysis.sema.struct_map.contains_key(text) {
                             Some(3) // struct
@@ -342,5 +345,53 @@ fn damage_tracker_create() -> DamageTracker:
             }
         }
         assert!(found_return_type, "Must find DamageTracker return type token on line 3");
+    }
+
+    #[test]
+    fn test_profile_and_reflection_semantic_tokens() {
+        let mut state = ServerState::new();
+        let uri = "file:///test_profile.neo";
+        let src = r#"struct Vec3:
+    x: f32
+
+fn main() -> i64:
+    profile "physics":
+        c = clock_cycles()
+        name = type_name(Vec3)
+    return 0
+"#;
+        state.set_document(uri, src.to_string());
+        let res = get_semantic_tokens(&mut state, uri);
+        let prefix = r#"{"data":["#;
+        let suffix = r#"]}"#;
+        assert!(res.starts_with(prefix) && res.ends_with(suffix));
+        let inner = &res[prefix.len()..res.len() - suffix.len()];
+        let numbers: Vec<u32> = inner.split(',').filter_map(|s| s.parse().ok()).collect();
+
+        let mut current_line = 0;
+        let mut found_profile_kw = false;
+        let mut found_clock_fn = false;
+        let mut found_type_name_fn = false;
+
+        for chunk in numbers.chunks_exact(5) {
+            current_line += chunk[0];
+            let len = chunk[2];
+            let token_type = chunk[3];
+            // On line 4: `    profile "physics":`
+            if current_line == 4 && len == 7 && token_type == 0 {
+                found_profile_kw = true;
+            }
+            // On line 5: `        c = clock_cycles()`
+            if current_line == 5 && len == 12 && token_type == 2 {
+                found_clock_fn = true;
+            }
+            // On line 6: `        name = type_name(Vec3)`
+            if current_line == 6 && len == 9 && token_type == 2 {
+                found_type_name_fn = true;
+            }
+        }
+        assert!(found_profile_kw, "profile keyword must be classified as keyword (0)");
+        assert!(found_clock_fn, "clock_cycles must be classified as function (2)");
+        assert!(found_type_name_fn, "type_name must be classified as function (2)");
     }
 }

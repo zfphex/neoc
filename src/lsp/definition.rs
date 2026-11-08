@@ -329,3 +329,31 @@ pub fn find_definition(state: &mut ServerState, uri: &str, line: u32, col: u32) 
         end_col
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_go_to_definition_user_and_builtins() {
+        let mut state = ServerState::new();
+        let uri = "file:///def_test.neo";
+        let src = r#"fn user_helper() -> i32:
+    return 42
+
+fn main() -> i64:
+    x = user_helper()
+    c = clock_cycles()
+    return 0
+"#;
+        state.set_document(uri, src.to_string());
+
+        // Line 4: `    x = user_helper()` (user_helper at col 10)
+        let def_user = find_definition(&mut state, uri, 4, 10).expect("must find definition for user_helper");
+        assert!(def_user.contains("def_test.neo"), "user_helper must resolve to local document: {}", def_user);
+
+        // Line 5: `    c = clock_cycles()` (inlined builtins return None as intended)
+        let def_clock = find_definition(&mut state, uri, 5, 10);
+        assert!(def_clock.is_none(), "inlined builtins return None for definition");
+    }
+}

@@ -254,6 +254,43 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
                 "clamp" => markdown.push_str("```neolang\nfn clamp(val: T, min: T, max: T) -> T\n```\nClamps value between min and max bounds."),
                 "str_len" => markdown.push_str("```neolang\nfn str_len(s: str) -> i64\n```\nReturns byte length of a string."),
                 "str_byte" => markdown.push_str("```neolang\nfn str_byte(s: str, idx: i64) -> u8\n```\nReturns byte at index `idx` in string."),
+
+                // Profiling & Timers
+                "clock_cycles" => markdown.push_str("```neolang\nfn clock_cycles() -> i64\n```\nReturns current CPU cycle counter using high-precision hardware registers (`rdtsc` on x86_64, `cntvct_el0` on AArch64). Ideal for sub-nanosecond micro-benchmarks."),
+                "clock_nanos" => markdown.push_str("```neolang\nfn clock_nanos() -> i64\n```\nReturns monotonic elapsed system time in nanoseconds."),
+                "clock_frequency" => markdown.push_str("```neolang\nfn clock_frequency() -> i64\n```\nReturns system hardware timer / CPU frequency in Hertz (cycles per second)."),
+                "timer_overhead" => markdown.push_str("```neolang\nfn timer_overhead() -> i64\n```\nReturns calibrated probe measurement overhead in timer ticks."),
+                "profile_start" => markdown.push_str("```neolang\nfn profile_start() -> void\n```\nStarts or resets a programmatic performance profiling session."),
+                "profile_stop" => markdown.push_str("```neolang\nfn profile_stop() -> void\n```\nStops the active profiling session and processes collected span events into a report."),
+                "profile_dump_summary" => markdown.push_str("```neolang\nfn profile_dump_summary() -> void\n```\nDumps a formatted ASCII summary table of all recorded profile spans to stdout."),
+                "profile_dump_chrome_trace" => markdown.push_str("```neolang\nfn profile_dump_chrome_trace(path: str) -> void\n```\nExports profiling session events as Google Chrome Trace Event format JSON (viewable at chrome://tracing or https://ui.perfetto.dev)."),
+                "profile_dump_flamegraph" => markdown.push_str("```neolang\nfn profile_dump_flamegraph(path: str) -> void\n```\nExports profiling session events as an interactive SVG flamegraph visualization."),
+                "profile_is_active" => markdown.push_str("```neolang\nfn profile_is_active() -> i32\n```\nReturns 1 if a profiling session is currently active and recording, 0 otherwise."),
+                "profile_enter" => markdown.push_str("```neolang\nfn profile_enter(name: str) -> void\n```\nManually enters a named profiling span."),
+                "profile_exit" => markdown.push_str("```neolang\nfn profile_exit() -> void\n```\nManually exits the current profiling span."),
+
+                // Compile-Time Reflection
+                "type_name" => markdown.push_str("```neolang\nfn type_name(target: type | any) -> str\n```\nEvaluates to the string name of a type or instance's schema at compile time.\nMethod syntax: `val.type_name()`"),
+                "type_id" => markdown.push_str("```neolang\nfn type_id(target: type | any) -> i32\n```\nReturns unique 32-bit type identifier used for runtime reflection and schema lookups.\nMethod syntax: `val.type_id()`"),
+                "size_of" => markdown.push_str("```neolang\nfn size_of(target: type | any) -> i32\n```\nEvaluates to total byte size of a type or instance at compile time.\nMethod syntax: `val.size_of()`"),
+                "align_of" => markdown.push_str("```neolang\nfn align_of(target: type | any) -> i32\n```\nEvaluates to byte alignment requirement of a type or instance at compile time.\nMethod syntax: `val.align_of()`"),
+                "field_count" => markdown.push_str("```neolang\nfn field_count(target: type | any) -> i32\n```\nEvaluates to number of fields in a struct type or instance at compile time.\nMethod syntax: `val.field_count()`"),
+                "field_name" => markdown.push_str("```neolang\nfn field_name(target: type, index: i32) -> str\n```\nEvaluates to string name of struct field at given 0-based index at compile time."),
+                "field_offset" => markdown.push_str("```neolang\nfn field_offset(target: type, index: i32) -> i32\n```\nEvaluates to byte offset of struct field at given 0-based index at compile time."),
+                "field_type" => markdown.push_str("```neolang\nfn field_type(target: type, index: i32) -> i32\n```\nEvaluates to type ID of struct field at given 0-based index at compile time."),
+                "fields_of" => markdown.push_str("```neolang\nfn fields_of(target: any) -> Iterable<Field>\n```\nIterates over all fields of a struct type or instance with native machine-code unrolling (providing `.name`, `.value`, `.offset`).\nMethod syntax: `for f in val.fields_of():`"),
+                "variant_count" => markdown.push_str("```neolang\nfn variant_count(target: enum | flags) -> i32\n```\nEvaluates to number of variants in enum or flags type at compile time."),
+                "variant_name" => markdown.push_str("```neolang\nfn variant_name(target: enum | flags, index: i32) -> str\n```\nEvaluates to string name of enum or flags variant at given 0-based index at compile time."),
+                "variant_value" => markdown.push_str("```neolang\nfn variant_value(target: enum | flags, index: i32) -> i64\n```\nEvaluates to numeric discriminant or bitmask value of variant at given 0-based index at compile time."),
+                "column_count" => markdown.push_str("```neolang\nfn column_count(target: table) -> i32\n```\nEvaluates to number of columns in SoA table at compile time."),
+                "column_name" => markdown.push_str("```neolang\nfn column_name(target: table, index: i32) -> str\n```\nEvaluates to string name of table column at given 0-based index at compile time."),
+                "column_size" => markdown.push_str("```neolang\nfn column_size(target: table, index: i32) -> i32\n```\nEvaluates to element byte size of table column at given 0-based index at compile time."),
+
+                // Dynamic Runtime Reflection (NEOREFL2)
+                "reflect_get" => markdown.push_str("```neolang\nfn reflect_get(target: any, type_id: i32, field_idx: i32) -> i64\n```\nDynamically reads 64-bit field value from struct or buffer at `field_idx` using runtime type metadata."),
+                "reflect_set" => markdown.push_str("```neolang\nfn reflect_set(target: any, type_id: i32, field_idx: i32, val: i64) -> void\n```\nDynamically writes 64-bit value to struct or buffer field at `field_idx` using runtime type metadata."),
+                "reflect_print" => markdown.push_str("```neolang\nfn reflect_print(target: any, type_id: i32) -> void\n```\nGeneric runtime pretty-printer that inspects NEOREFL2 binary descriptors and prints type and field values to stdout."),
+                "reflect_field_ptr" => markdown.push_str("```neolang\nfn reflect_field_ptr(target: any, type_id: i32, field_idx: i32) -> i64\n```\nReturns raw memory address pointer to struct field at `field_idx`."),
                 _ => {}
             }
         }
@@ -276,6 +313,7 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
             TokenKind::Reads => Some("`reads` declares read permission requirements."),
             TokenKind::Writes => Some("`writes` declares write permission requirements."),
             TokenKind::Use => Some("`use` imports declarations from another `.neo` module."),
+            TokenKind::Profile => Some("`profile \"tag\":` executes a scoped block with sub-nanosecond hardware cycle profiling. Compiles to zero overhead when profiling is disabled."),
             _ => None,
         };
         if let Some(doc) = kw_doc {
@@ -291,4 +329,49 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
         r#"{{"contents":{{"kind":"markdown","value":"{}"}}}}"#,
         escape_json(&markdown)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hover_profile_and_reflection() {
+        let mut state = ServerState::new();
+        let uri = "file:///hover_test.neo";
+        let src = r#"struct Point:
+    x: f32
+    y: f32
+
+fn main() -> i64:
+    profile "frame":
+        c = clock_cycles()
+        name = type_name(Point)
+        p = Point(x: 1.0, y: 2.0)
+        sz = p.size_of()
+        v = reflect_get(p, 0, 0)
+    return 0
+"#;
+        state.set_document(uri, src.to_string());
+
+        // Line 5: `    profile "frame":` (profile is at col 4)
+        let h_prof = get_hover(&mut state, uri, 5, 5).expect("must find hover for profile keyword");
+        assert!(h_prof.contains("profile \\\"tag\\\":"), "hover must contain profile docs: {}", h_prof);
+
+        // Line 6: `        c = clock_cycles()` (clock_cycles is at col 14)
+        let h_clk = get_hover(&mut state, uri, 6, 14).expect("must find hover for clock_cycles");
+        assert!(h_clk.contains("clock_cycles"), "hover must contain clock_cycles: {}", h_clk);
+
+        // Line 7: `        name = type_name(Point)` (type_name is at col 16)
+        let h_tn = get_hover(&mut state, uri, 7, 16).expect("must find hover for type_name");
+        assert!(h_tn.contains("type_name"), "hover must contain type_name: {}", h_tn);
+
+        // Line 9: `        sz = p.size_of()` (size_of is at col 16)
+        let h_sz = get_hover(&mut state, uri, 9, 16).expect("must find hover for size_of");
+        assert!(h_sz.contains("size_of"), "hover must contain size_of: {}", h_sz);
+
+        // Line 10: `        v = reflect_get(p, 0, 0)` (reflect_get is at col 15)
+        let h_rg = get_hover(&mut state, uri, 10, 15).expect("must find hover for reflect_get");
+        assert!(h_rg.contains("reflect_get"), "hover must contain reflect_get: {}", h_rg);
+    }
 }

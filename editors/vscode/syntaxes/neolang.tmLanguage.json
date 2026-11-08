@@ -60,7 +60,7 @@
         },
         {
           "name": "keyword.control.neo",
-          "match": "\\b(if|else|match|loop|for|in|return|break|continue|parallel|par|scope|spawn|gpu|with|where)\\b"
+          "match": "\\b(if|else|match|loop|for|in|return|break|continue|parallel|par|profile|scope|spawn|gpu|with|where)\\b"
         },
         {
           "name": "keyword.other.neo",
@@ -96,7 +96,7 @@
         },
         {
           "name": "support.function.builtin.neo",
-          "match": "\\b(alloc_slice|alloc_bytes|print|println|print_i64|print_f64|print_f32|print_str|str_len|str_byte|assert_eq|len|assert|neolang_[a-zA-Z0-9_]+)\\b"
+          "match": "\\b(alloc_slice|alloc_bytes|print|println|print_i64|print_f64|print_f32|print_str|str_len|str_byte|assert_eq|len|assert|sqrt|min|max|abs|clamp|clock_cycles|clock_nanos|clock_frequency|timer_overhead|profile_start|profile_stop|profile_dump_summary|profile_dump_chrome_trace|profile_dump_flamegraph|profile_is_active|profile_enter|profile_exit|type_name|type_id|size_of|align_of|field_count|field_name|field_offset|field_type|fields_of|variant_count|variant_name|variant_value|column_count|column_name|column_size|reflect_get|reflect_set|reflect_print|reflect_field_ptr|neolang_[a-zA-Z0-9_]+)\\b"
         },
         {
           "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",

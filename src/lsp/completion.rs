@@ -42,6 +42,7 @@ const KEYWORDS: &[(&str, &str)] = &[
     ("return", "Return statement"),
     ("break", "Break loop"),
     ("continue", "Continue loop"),
+    ("profile", "Scoped profiling block"),
 ];
 
 const TYPES: &[(&str, &str)] = &[
@@ -75,6 +76,40 @@ const BUILTINS: &[(&str, &str)] = &[
     ("clamp", "fn clamp(val: T, min: T, max: T) -> T"),
     ("str_len", "fn str_len(s: str) -> i64"),
     ("str_byte", "fn str_byte(s: str, idx: i64) -> u8"),
+    // Hardware Timers & Profiling
+    ("clock_cycles", "fn clock_cycles() -> i64"),
+    ("clock_nanos", "fn clock_nanos() -> i64"),
+    ("clock_frequency", "fn clock_frequency() -> i64"),
+    ("timer_overhead", "fn timer_overhead() -> i64"),
+    ("profile_start", "fn profile_start() -> void"),
+    ("profile_stop", "fn profile_stop() -> void"),
+    ("profile_dump_summary", "fn profile_dump_summary() -> void"),
+    ("profile_dump_chrome_trace", "fn profile_dump_chrome_trace(path: str) -> void"),
+    ("profile_dump_flamegraph", "fn profile_dump_flamegraph(path: str) -> void"),
+    ("profile_is_active", "fn profile_is_active() -> i32"),
+    ("profile_enter", "fn profile_enter(name: str) -> void"),
+    ("profile_exit", "fn profile_exit() -> void"),
+    // Compile-Time Reflection
+    ("type_name", "fn type_name(target: any) -> str"),
+    ("type_id", "fn type_id(target: any) -> i32"),
+    ("size_of", "fn size_of(target: any) -> i32"),
+    ("align_of", "fn align_of(target: any) -> i32"),
+    ("field_count", "fn field_count(target: any) -> i32"),
+    ("field_name", "fn field_name(target: any, index: i32) -> str"),
+    ("field_offset", "fn field_offset(target: any, index: i32) -> i32"),
+    ("field_type", "fn field_type(target: any, index: i32) -> i32"),
+    ("fields_of", "fn fields_of(target: any) -> Iterable<Field>"),
+    ("variant_count", "fn variant_count(target: any) -> i32"),
+    ("variant_name", "fn variant_name(target: any, index: i32) -> str"),
+    ("variant_value", "fn variant_value(target: any, index: i32) -> i64"),
+    ("column_count", "fn column_count(target: any) -> i32"),
+    ("column_name", "fn column_name(target: any, index: i32) -> str"),
+    ("column_size", "fn column_size(target: any, index: i32) -> i32"),
+    // Dynamic Runtime Reflection (NEOREFL2)
+    ("reflect_get", "fn reflect_get(target: any, type_id: i32, field_idx: i32) -> i64"),
+    ("reflect_set", "fn reflect_set(target: any, type_id: i32, field_idx: i32, val: i64) -> void"),
+    ("reflect_print", "fn reflect_print(target: any, type_id: i32) -> void"),
+    ("reflect_field_ptr", "fn reflect_field_ptr(target: any, type_id: i32, field_idx: i32) -> i64"),
 ];
 
 pub fn get_completions(state: &mut ServerState, uri: &str, line: u32, col: u32) -> String {
@@ -156,6 +191,24 @@ pub fn get_completions(state: &mut ServerState, uri: &str, line: u32, col: u32) 
                         escape_json(&format_sem_type(&analysis.sema, sp.ty))
                     ));
                 }
+            }
+
+            // Suggest reflection methods on objects/instances
+            const REFL_METHODS: &[(&str, &str)] = &[
+                ("type_name", "fn type_name() -> str"),
+                ("type_id", "fn type_id() -> i32"),
+                ("size_of", "fn size_of() -> i32"),
+                ("align_of", "fn align_of() -> i32"),
+                ("field_count", "fn field_count() -> i32"),
+                ("fields_of", "fn fields_of() -> Iterable<Field>"),
+            ];
+            for (mname, sig) in REFL_METHODS {
+                items.push(format!(
+                    r#"{{"label":"{}","kind":{},"detail":"(reflection method) {}"}}"#,
+                    mname,
+                    completion_item_kind::METHOD,
+                    sig
+                ));
             }
         }
         return format!("[{}]", items.join(","));
@@ -241,4 +294,38 @@ pub fn get_completions(state: &mut ServerState, uri: &str, line: u32, col: u32) 
     }
 
     format!("[{}]", items.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_completion_profiling_and_reflection() {
+        let mut state = ServerState::new();
+        let uri = "file:///completion_test.neo";
+        let src = r#"struct Sprite:
+    x: f32
+    y: f32
+
+fn main():
+    s = Sprite(x: 10.0, y: 20.0)
+    s.
+"#;
+        state.set_document(uri, src.to_string());
+
+        // 1. General completions (e.g. at line 4: `fn main():`)
+        let gen_completions = get_completions(&mut state, uri, 4, 0);
+        assert!(gen_completions.contains(r#""label":"profile""#), "Must contain profile keyword completion");
+        assert!(gen_completions.contains(r#""label":"clock_cycles""#), "Must contain clock_cycles completion");
+        assert!(gen_completions.contains(r#""label":"type_name""#), "Must contain type_name completion");
+        assert!(gen_completions.contains(r#""label":"reflect_set""#), "Must contain reflect_set completion");
+
+        // 2. Dot completions (at line 6: `    s.`, col 6)
+        let dot_completions = get_completions(&mut state, uri, 6, 6);
+        assert!(dot_completions.contains(r#""label":"x""#), "Must contain struct field x");
+        assert!(dot_completions.contains(r#""label":"size_of""#), "Must contain reflection method size_of");
+        assert!(dot_completions.contains(r#""label":"type_name""#), "Must contain reflection method type_name");
+        assert!(dot_completions.contains(r#""label":"fields_of""#), "Must contain reflection method fields_of");
+    }
 }
