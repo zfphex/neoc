@@ -211,6 +211,87 @@ fn add3(a: i32, b: i32, c: i32) -> i32:
 }
 
 #[test]
+fn test_x86_branch_folding_and_no_stack_spills() {
+    let src = r#"
+fn check(x: i32) -> i32:
+    if x > 10:
+        return 100
+    return 10
+
+fn add3(a: i32, b: i32, c: i32) -> i32:
+    return a + b + c
+"#;
+    let temp_dir = std::env::temp_dir().join("neolang_test_folding_x86");
+    let _ = fs::create_dir_all(&temp_dir);
+    let temp_file = temp_dir.join("test_folding_x86.neo");
+    fs::write(&temp_file, src).expect("write temp source");
+
+    let (module, sema, _arena, combined_src) =
+        Compiler::compile_project_file_for_target(&temp_file, false, TargetArch::X86_64)
+            .expect("compile success");
+
+    let opts = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("check".to_string()),
+        target: TargetArch::X86_64,
+    };
+    let asm_check = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts);
+    assert!(asm_check.contains("cmp"), "should contain cmp");
+    assert!(asm_check.contains("jle"), "should branch with jle directly without set/test");
+    assert!(!asm_check.contains("set"), "should NOT contain setcc boolean materialization");
+    assert!(!asm_check.contains("test"), "should NOT contain redundant test");
+
+    let opts_add = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("add3".to_string()),
+        target: TargetArch::X86_64,
+    };
+    let asm_add = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts_add);
+    assert!(asm_add.contains("add"), "should contain add");
+    assert!(!asm_add.contains("[rbp -"), "a + b + c should NOT push operands to stack slots");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_x86_short_circuit_and_chains() {
+    let src = r#"
+fn check_range(a: i32, b: i32) -> i32:
+    if a > 10 && b < 20:
+        return 1
+    return 0
+"#;
+    let temp_dir = std::env::temp_dir().join("neolang_test_short_circuit");
+    let _ = fs::create_dir_all(&temp_dir);
+    let temp_file = temp_dir.join("test_sc.neo");
+    fs::write(&temp_file, src).expect("write temp source");
+
+    let (module, sema, _arena, combined_src) =
+        Compiler::compile_project_file_for_target(&temp_file, false, TargetArch::X86_64)
+            .expect("compile success");
+
+    let opts = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("check_range".to_string()),
+        target: TargetArch::X86_64,
+    };
+    let asm = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts);
+    assert!(asm.contains("cmp"), "should contain cmp");
+    assert!(asm.contains("jle"), "should contain jle for first condition");
+    assert!(asm.contains("jge"), "should contain jge for second condition");
+    assert!(!asm.contains("set"), "should NOT contain setcc boolean materialization");
+    assert!(!asm.contains("test"), "should NOT contain redundant test");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn test_aarch64_disasm_pipeline_neon_and_adr() {
     let example_path = std::path::Path::new("examples/19_pipeline.neo");
     let (module, sema, _arena, combined_src) =

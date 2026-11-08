@@ -33,6 +33,40 @@ pub enum Cond {
     AboveEq,
 }
 
+impl Cond {
+    #[inline(always)]
+    pub fn invert(self) -> Self {
+        match self {
+            Cond::Eq => Cond::NotEq,
+            Cond::NotEq => Cond::Eq,
+            Cond::Lt => Cond::GtEq,
+            Cond::LtEq => Cond::Gt,
+            Cond::Gt => Cond::LtEq,
+            Cond::GtEq => Cond::Lt,
+            Cond::Below => Cond::AboveEq,
+            Cond::BelowEq => Cond::Above,
+            Cond::Above => Cond::BelowEq,
+            Cond::AboveEq => Cond::Below,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LabelId(pub u32);
+
+#[derive(Default, Debug, Clone)]
+pub struct LabelData {
+    pub offset: Option<usize>,
+    pub jcc_patches: Vec<usize>,
+    pub jmp_patches: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchTarget {
+    Fallthrough,
+    Jump(LabelId),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Reloc {
     pub symbol_id: u32,
@@ -43,6 +77,13 @@ pub struct Assembler {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub sys_relocs: Vec<Reloc>,
+    pub labels: Vec<LabelData>,
+}
+
+impl Default for Assembler {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Assembler {
@@ -55,6 +96,7 @@ impl Assembler {
             code: Vec::with_capacity(code_cap),
             relocs: Vec::with_capacity(reloc_cap),
             sys_relocs: Vec::with_capacity(reloc_cap),
+            labels: Vec::with_capacity(64),
         }
     }
 
@@ -146,6 +188,11 @@ impl Assembler {
 
     pub fn epilogue(&mut self) {
         self.emit_u8(0xC9);
+        self.emit_u8(0xC3);
+    }
+
+    #[inline(always)]
+    pub fn ret(&mut self) {
         self.emit_u8(0xC3);
     }
 
@@ -368,6 +415,72 @@ impl Assembler {
         self.code[offset + 1..offset + 5].copy_from_slice(&rel.to_le_bytes());
     }
 
+    #[inline(always)]
+    pub fn new_label(&mut self) -> LabelId {
+        let id = LabelId(self.labels.len() as u32);
+        self.labels.push(LabelData::default());
+        id
+    }
+
+    pub fn bind_label(&mut self, label: LabelId) {
+        let target = self.code.len();
+        let idx = label.0 as usize;
+        if idx >= self.labels.len() {
+            return;
+        }
+        self.labels[idx].offset = Some(target);
+        let jcc_patches = std::mem::take(&mut self.labels[idx].jcc_patches);
+        for p in jcc_patches {
+            self.patch_jcc(p, target);
+        }
+        let jmp_patches = std::mem::take(&mut self.labels[idx].jmp_patches);
+        for p in jmp_patches {
+            self.patch_jmp(p, target);
+        }
+    }
+
+    pub fn emit_jcc_to(&mut self, cond: Cond, target: BranchTarget) {
+        match target {
+            BranchTarget::Fallthrough => {}
+            BranchTarget::Jump(label) => {
+                let idx = label.0 as usize;
+                if idx < self.labels.len() {
+                    if let Some(target_offset) = self.labels[idx].offset {
+                        let rel = (target_offset as i64 - (self.code.len() as i64 + 6)) as i32;
+                        self.jcc_rel32(cond, rel);
+                        return;
+                    }
+                }
+                let patch = self.code.len();
+                self.jcc_rel32(cond, 0);
+                if idx < self.labels.len() {
+                    self.labels[idx].jcc_patches.push(patch);
+                }
+            }
+        }
+    }
+
+    pub fn emit_jmp_to(&mut self, target: BranchTarget) {
+        match target {
+            BranchTarget::Fallthrough => {}
+            BranchTarget::Jump(label) => {
+                let idx = label.0 as usize;
+                if idx < self.labels.len() {
+                    if let Some(target_offset) = self.labels[idx].offset {
+                        let rel = (target_offset as i64 - (self.code.len() as i64 + 5)) as i32;
+                        self.jmp_rel32(rel);
+                        return;
+                    }
+                }
+                let patch = self.code.len();
+                self.jmp_rel32(0);
+                if idx < self.labels.len() {
+                    self.labels[idx].jmp_patches.push(patch);
+                }
+            }
+        }
+    }
+
     pub fn ud2(&mut self) {
         self.emit_u8(0x0F);
         self.emit_u8(0x0B);
@@ -448,6 +561,24 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x81);
         self.emit_u8(0xF8 | (r & 7));
+        self.emit_u32(imm as u32);
+    }
+
+    pub fn add_reg_imm32(&mut self, reg: Reg, imm: i32) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0x81);
+        self.emit_u8(0xC0 | (r & 7));
+        self.emit_u32(imm as u32);
+    }
+
+    pub fn sub_reg_imm32(&mut self, reg: Reg, imm: i32) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0x81);
+        self.emit_u8(0xE8 | (r & 7));
         self.emit_u32(imm as u32);
     }
 
@@ -1323,5 +1454,25 @@ mod tests {
         assert_eq!(&asm.code[0..3], &[0x0F, 0xAE, 0xE8]); // lfence
         assert_eq!(&asm.code[3..5], &[0x0F, 0x31]);       // rdtsc
         assert_eq!(&asm.code[5..8], &[0x0F, 0x01, 0xF9]); // rdtscp
+    }
+
+    #[test]
+    fn test_x86_label_patching() {
+        let mut asm = Assembler::new();
+        let target = asm.new_label();
+        asm.emit_jcc_to(Cond::Eq, BranchTarget::Jump(target));
+        asm.emit_jmp_to(BranchTarget::Jump(target));
+        asm.mov_reg_imm64(Reg::Rax, 42);
+        asm.bind_label(target);
+        asm.ret();
+
+        // Target is at offset of ret
+        let ret_offset = asm.code.len() - 1;
+        // Verify jcc rel32 points to ret_offset
+        let jcc_rel = i32::from_le_bytes(asm.code[2..6].try_into().unwrap());
+        assert_eq!(2 + 4 + jcc_rel as usize, ret_offset);
+        // Verify jmp rel32 points to ret_offset
+        let jmp_rel = i32::from_le_bytes(asm.code[7..11].try_into().unwrap());
+        assert_eq!(6 + 5 + jmp_rel as usize, ret_offset);
     }
 }

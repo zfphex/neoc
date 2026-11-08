@@ -1,5 +1,17 @@
 use rustc_hash::{FxHashMap, FxHashSet};
-use crate::aarch64::{AReg, Arm64Assembler, Arm64RegAlloc, ArmCond, ArmVarLoc};
+use crate::aarch64::{AReg, Arm64Assembler, Arm64RegAlloc, ArmBranchTarget, ArmCond, ArmVarLoc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmDest {
+    Reg(AReg),
+    Stack(i32),
+    Return,
+    Branch {
+        on_true: ArmBranchTarget,
+        on_false: ArmBranchTarget,
+    },
+    Ignore,
+}
 use crate::ast::*;
 use crate::compiler::{CompiledModule, StringArena};
 use crate::lexer::Lexer;
@@ -936,6 +948,7 @@ impl<'a> Arm64Compiler<'a> {
                 code: std::mem::take(&mut self.asm.code),
                 relocs: Vec::new(),
                 sys_relocs: Vec::new(),
+                labels: Vec::new(),
             },
             func_offsets: std::mem::take(&mut self.func_offsets),
             sys_offsets: std::mem::take(&mut self.sys_offsets),
@@ -1301,6 +1314,7 @@ impl<'a> Arm64Compiler<'a> {
                 code: total_code,
                 relocs: Vec::new(),
                 sys_relocs: Vec::new(),
+                labels: Vec::new(),
             },
             func_offsets,
             sys_offsets,
@@ -1899,17 +1913,11 @@ impl<'a> Arm64Compiler<'a> {
                 }
 
                 if let Some(init_expr) = init {
-                    let res_reg = self.compile_expr_with_type(init_expr, expected_ty);
-                    match loc {
-                        ArmVarLoc::Register(r) => {
-                            if r != res_reg {
-                                self.asm.mov_reg_reg(r, res_reg);
-                            }
-                        }
-                        ArmVarLoc::Stack(off) => {
-                            self.asm.mov_mem_reg(AReg::X29, -off, res_reg);
-                        }
-                    }
+                    let dest = match loc {
+                        ArmVarLoc::Register(r) => ArmDest::Reg(r),
+                        ArmVarLoc::Stack(off) => ArmDest::Stack(off),
+                    };
+                    self.compile_expr_to(init_expr, dest, expected_ty);
                 }
             }
             StmtKind::Assign { target, op, value } => {
@@ -2229,12 +2237,12 @@ impl<'a> Arm64Compiler<'a> {
                 let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
                 let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
                 if let Some(e) = expr_opt {
-                    let res_reg = self.compile_expr_with_type(e, ret_ty);
                     if is_two_word {
+                        let res_reg = self.compile_expr_with_type(e, ret_ty);
                         self.asm.mov_reg_mem(AReg::X1, res_reg, 8);
                         self.asm.mov_reg_mem(AReg::X0, res_reg, 0);
-                    } else if res_reg != AReg::X0 {
-                        self.asm.mov_reg_reg(AReg::X0, res_reg);
+                    } else {
+                        self.compile_expr_to(e, ArmDest::Return, ret_ty);
                     }
                 } else {
                     self.asm.mov_reg_imm64(AReg::X0, 0);
@@ -2330,12 +2338,19 @@ impl<'a> Arm64Compiler<'a> {
                         }
                     }
                 } else if var.1 == 0 && range.0 != u32::MAX {
-                    let loop_start = self.asm.code.len();
-                    let (exit_jcc, exit_cond) = self.compile_cond_branch_if_false(range);
+                    let loop_start = self.asm.new_label();
+                    let loop_exit = self.asm.new_label();
+                    self.asm.bind_label(loop_start);
 
+                    self.compile_expr_to(range, ArmDest::Branch {
+                        on_true: ArmBranchTarget::Fallthrough,
+                        on_false: ArmBranchTarget::Jump(loop_exit),
+                    }, Some(SemType::Bool));
+
+                    let continue_offset = self.asm.code.len();
                     self.loop_stack.push(LoopContext {
                         break_patches: Vec::new(),
-                        continue_target: Some(loop_start),
+                        continue_target: Some(continue_offset),
                         continue_patches: Vec::new(),
                         scope_cleanup_depth: self.scope_cleanups.len(),
                     });
@@ -2344,10 +2359,9 @@ impl<'a> Arm64Compiler<'a> {
                         self.compile_stmt(b);
                     }
 
-                    let back_diff = (loop_start as i64) - (self.asm.code.len() as i64);
-                    self.asm.jmp_rel32(back_diff as i32);
+                    self.asm.emit_b_to(ArmBranchTarget::Jump(loop_start));
+                    self.asm.bind_label(loop_exit);
                     let loop_end = self.asm.code.len();
-                    self.asm.patch_b_cond(exit_jcc, loop_end, exit_cond);
                     if let Some(ctx) = self.loop_stack.pop() {
                         for p in ctx.break_patches {
                             self.asm.patch_b(p, loop_end);
@@ -3798,6 +3812,287 @@ impl<'a> Arm64Compiler<'a> {
         (jcc, ArmCond::Eq)
     }
 
+    #[inline]
+    fn emit_cond_branch(&mut self, cond: ArmCond, on_true: ArmBranchTarget, on_false: ArmBranchTarget) {
+        match (on_true, on_false) {
+            (ArmBranchTarget::Fallthrough, ArmBranchTarget::Fallthrough) => {}
+            (ArmBranchTarget::Fallthrough, target) => {
+                self.asm.emit_b_cond_to(cond.invert(), target);
+            }
+            (target, ArmBranchTarget::Fallthrough) => {
+                self.asm.emit_b_cond_to(cond, target);
+            }
+            (true_tgt, false_tgt) => {
+                self.asm.emit_b_cond_to(cond, true_tgt);
+                self.asm.emit_b_to(false_tgt);
+            }
+        }
+    }
+
+    #[inline]
+    fn place_in_dest(&mut self, val_reg: AReg, dest: ArmDest) -> Option<AReg> {
+        match dest {
+            ArmDest::Reg(r) => {
+                if r != val_reg {
+                    self.asm.mov_reg_reg(r, val_reg);
+                }
+                Some(r)
+            }
+            ArmDest::Stack(off) => {
+                self.asm.mov_mem_reg(AReg::X29, -off, val_reg);
+                None
+            }
+            ArmDest::Return => {
+                if val_reg != AReg::X0 {
+                    self.asm.mov_reg_reg(AReg::X0, val_reg);
+                }
+                Some(AReg::X0)
+            }
+            ArmDest::Branch { on_true, on_false } => {
+                self.asm.test_reg_reg(val_reg, val_reg);
+                self.emit_cond_branch(ArmCond::Ne, on_true, on_false);
+                None
+            }
+            ArmDest::Ignore => None,
+        }
+    }
+
+    #[inline]
+    fn place_cond_in_dest(&mut self, cond: ArmCond, dest: ArmDest) -> Option<AReg> {
+        match dest {
+            ArmDest::Branch { on_true, on_false } => {
+                self.emit_cond_branch(cond, on_true, on_false);
+                None
+            }
+            ArmDest::Reg(r) => {
+                self.asm.cset_reg(r, cond);
+                Some(r)
+            }
+            ArmDest::Return => {
+                self.asm.cset_reg(AReg::X0, cond);
+                Some(AReg::X0)
+            }
+            ArmDest::Stack(off) => {
+                self.asm.cset_reg(AReg::X10, cond);
+                self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
+                None
+            }
+            ArmDest::Ignore => None,
+        }
+    }
+
+    fn compile_expr_to(&mut self, expr_id: ExprId, dest: ArmDest, expected_ty: Option<SemType>) -> Option<AReg> {
+        if (expr_id.0 as usize) >= self.arena.exprs.len() {
+            return self.place_in_dest(AReg::X0, dest);
+        }
+
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::BoolLit(b) => {
+                match dest {
+                    ArmDest::Branch { on_true, on_false } => {
+                        if b {
+                            self.asm.emit_b_to(on_true);
+                        } else {
+                            self.asm.emit_b_to(on_false);
+                        }
+                        None
+                    }
+                    _ => {
+                        self.asm.mov_reg_imm64(AReg::X0, if b { 1 } else { 0 });
+                        self.place_in_dest(AReg::X0, dest)
+                    }
+                }
+            }
+            ExprKind::Binary(BinaryOp::LogicalAnd, lhs, rhs) => {
+                match dest {
+                    ArmDest::Branch { on_true, on_false } => {
+                        let (lhs_false, else_lbl) = match on_false {
+                            ArmBranchTarget::Jump(_) => (on_false, None),
+                            ArmBranchTarget::Fallthrough => {
+                                let lbl = self.asm.new_label();
+                                (ArmBranchTarget::Jump(lbl), Some(lbl))
+                            }
+                        };
+                        self.compile_expr_to(lhs, ArmDest::Branch {
+                            on_true: ArmBranchTarget::Fallthrough,
+                            on_false: lhs_false,
+                        }, Some(SemType::Bool));
+                        self.compile_expr_to(rhs, ArmDest::Branch {
+                            on_true,
+                            on_false,
+                        }, Some(SemType::Bool));
+                        if let Some(lbl) = else_lbl {
+                            self.asm.bind_label(lbl);
+                        }
+                        None
+                    }
+                    _ => {
+                        let true_lbl = self.asm.new_label();
+                        let false_lbl = self.asm.new_label();
+                        let done_lbl = self.asm.new_label();
+                        self.compile_expr_to(expr_id, ArmDest::Branch {
+                            on_true: ArmBranchTarget::Jump(true_lbl),
+                            on_false: ArmBranchTarget::Jump(false_lbl),
+                        }, Some(SemType::Bool));
+                        self.asm.bind_label(true_lbl);
+                        let r_target = match dest { ArmDest::Reg(r) => r, _ => AReg::X0 };
+                        self.asm.mov_reg_imm64(r_target, 1);
+                        self.asm.emit_b_to(ArmBranchTarget::Jump(done_lbl));
+                        self.asm.bind_label(false_lbl);
+                        self.asm.mov_reg_imm64(r_target, 0);
+                        self.asm.bind_label(done_lbl);
+                        self.place_in_dest(r_target, dest)
+                    }
+                }
+            }
+            ExprKind::Binary(BinaryOp::LogicalOr, lhs, rhs) => {
+                match dest {
+                    ArmDest::Branch { on_true, on_false } => {
+                        let (lhs_true, then_lbl) = match on_true {
+                            ArmBranchTarget::Jump(_) => (on_true, None),
+                            ArmBranchTarget::Fallthrough => {
+                                let lbl = self.asm.new_label();
+                                (ArmBranchTarget::Jump(lbl), Some(lbl))
+                            }
+                        };
+                        self.compile_expr_to(lhs, ArmDest::Branch {
+                            on_true: lhs_true,
+                            on_false: ArmBranchTarget::Fallthrough,
+                        }, Some(SemType::Bool));
+                        self.compile_expr_to(rhs, ArmDest::Branch {
+                            on_true,
+                            on_false,
+                        }, Some(SemType::Bool));
+                        if let Some(lbl) = then_lbl {
+                            self.asm.bind_label(lbl);
+                        }
+                        None
+                    }
+                    _ => {
+                        let true_lbl = self.asm.new_label();
+                        let false_lbl = self.asm.new_label();
+                        let done_lbl = self.asm.new_label();
+                        self.compile_expr_to(expr_id, ArmDest::Branch {
+                            on_true: ArmBranchTarget::Jump(true_lbl),
+                            on_false: ArmBranchTarget::Jump(false_lbl),
+                        }, Some(SemType::Bool));
+                        self.asm.bind_label(true_lbl);
+                        let r_target = match dest { ArmDest::Reg(r) => r, _ => AReg::X0 };
+                        self.asm.mov_reg_imm64(r_target, 1);
+                        self.asm.emit_b_to(ArmBranchTarget::Jump(done_lbl));
+                        self.asm.bind_label(false_lbl);
+                        self.asm.mov_reg_imm64(r_target, 0);
+                        self.asm.bind_label(done_lbl);
+                        self.place_in_dest(r_target, dest)
+                    }
+                }
+            }
+            ExprKind::Binary(op, lhs, rhs) if matches!(op, BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq) => {
+                let l_sem_ty = self.infer_expr_sem_type(lhs);
+                let r_sem_ty = self.infer_expr_sem_type(rhs);
+                let is_float = l_sem_ty == Some(SemType::F64)
+                    || r_sem_ty == Some(SemType::F64)
+                    || l_sem_ty == Some(SemType::F32)
+                    || r_sem_ty == Some(SemType::F32)
+                    || matches!(self.arena.exprs[lhs.0 as usize], ExprKind::FloatLit(_))
+                    || matches!(self.arena.exprs[rhs.0 as usize], ExprKind::FloatLit(_));
+
+                if is_float {
+                    let is_f64 = expected_ty == Some(SemType::F64) || l_sem_ty == Some(SemType::F64) || r_sem_ty == Some(SemType::F64);
+                    let operand_ty = if is_f64 { Some(SemType::F64) } else { Some(SemType::F32) };
+                    let l_reg = self.compile_expr_with_type(lhs, operand_ty);
+                    self.asm.push_reg(l_reg);
+                    let r_reg = self.compile_expr_with_type(rhs, operand_ty);
+                    self.asm.pop_reg(AReg::X10);
+                    if is_f64 {
+                        self.asm.fmov_d_x(0, AReg::X10);
+                        self.asm.fmov_d_x(1, r_reg);
+                        self.asm.fcmp_d(0, 1);
+                    } else {
+                        self.asm.fmov_s_w(0, AReg::X10);
+                        self.asm.fmov_s_w(1, r_reg);
+                        self.asm.fcmp_s(0, 1);
+                    }
+                    let float_cond = match op {
+                        BinaryOp::Eq => ArmCond::Eq,
+                        BinaryOp::NotEq => ArmCond::Ne,
+                        BinaryOp::Lt => ArmCond::Mi,
+                        BinaryOp::LtEq => ArmCond::Ls,
+                        BinaryOp::Gt => ArmCond::Gt,
+                        BinaryOp::GtEq => ArmCond::Ge,
+                        _ => ArmCond::Eq,
+                    };
+                    return self.place_cond_in_dest(float_cond, dest);
+                }
+
+                let cond = match op {
+                    BinaryOp::Eq => ArmCond::Eq,
+                    BinaryOp::NotEq => ArmCond::Ne,
+                    BinaryOp::Lt => ArmCond::Lt,
+                    BinaryOp::LtEq => ArmCond::Le,
+                    BinaryOp::Gt => ArmCond::Gt,
+                    BinaryOp::GtEq => ArmCond::Ge,
+                    _ => ArmCond::Eq,
+                };
+
+                // Fast path: RHS is small integer constant
+                if let ExprKind::IntLit(val) = self.arena.exprs[rhs.0 as usize] {
+                    if val >= 0 && val <= 4095 {
+                        let l_reg = self.compile_expr_with_type(lhs, expected_ty);
+                        self.asm.cmp_reg_imm32(l_reg, val as i32);
+                        return self.place_cond_in_dest(cond, dest);
+                    }
+                }
+
+                // Fast path: RHS is variable
+                if let ExprKind::Ident(s, l) = self.arena.exprs[rhs.0 as usize] {
+                    let vname = &self.src[s as usize..s as usize + l as usize];
+                    if let Some(&loc) = self.var_map.get(vname) {
+                        let l_reg = self.compile_expr_with_type(lhs, expected_ty);
+                        match loc {
+                            ArmVarLoc::Register(r) => self.asm.cmp_reg_reg(l_reg, r),
+                            ArmVarLoc::Stack(off) => {
+                                self.asm.mov_reg_mem(AReg::X11, AReg::X29, -off);
+                                self.asm.cmp_reg_reg(l_reg, AReg::X11);
+                            }
+                        }
+                        return self.place_cond_in_dest(cond, dest);
+                    }
+                }
+
+                // General binary comparison: push/pop without permanent stack leaks
+                let l_reg = self.compile_expr_with_type(lhs, expected_ty);
+                let is_callee_saved = matches!(
+                    l_reg,
+                    AReg::X19
+                        | AReg::X20
+                        | AReg::X21
+                        | AReg::X22
+                        | AReg::X23
+                        | AReg::X24
+                        | AReg::X25
+                        | AReg::X26
+                        | AReg::X27
+                        | AReg::X28
+                );
+                if is_callee_saved {
+                    let r_reg = self.compile_expr_with_type(rhs, expected_ty);
+                    self.asm.cmp_reg_reg(l_reg, r_reg);
+                } else {
+                    self.asm.push_reg(l_reg);
+                    let r_reg = self.compile_expr_with_type(rhs, expected_ty);
+                    self.asm.pop_reg(AReg::X10);
+                    self.asm.cmp_reg_reg(AReg::X10, r_reg);
+                }
+                self.place_cond_in_dest(cond, dest)
+            }
+            _ => {
+                let r = self.compile_expr_with_type(expr_id, expected_ty);
+                self.place_in_dest(r, dest)
+            }
+        }
+    }
+
     #[inline(always)]
     fn compile_expr(&mut self, expr_id: ExprId) -> AReg {
         self.compile_expr_with_type(expr_id, None)
@@ -4354,37 +4649,39 @@ impl<'a> Arm64Compiler<'a> {
                 AReg::X0
             }
             ExprKind::If(cond_expr, then_stmts, else_stmts) => {
-                let (else_jcc, else_cond) = self.compile_cond_branch_if_false(cond_expr);
-
-                let then_terminated = self.block_terminates(then_stmts);
-                for &s in self.arena.stmt_slice(then_stmts) {
-                    self.compile_stmt(s);
-                }
-
+                let else_lbl = self.asm.new_label();
+                let end_lbl = self.asm.new_label();
                 let else_slice = self.arena.stmt_slice(else_stmts);
-                if !else_slice.is_empty() {
-                    let end_jmp = if !then_terminated {
-                        let j = self.asm.code.len();
-                        self.asm.jmp_rel32(0);
-                        Some(j)
-                    } else {
-                        None
-                    };
 
-                    let else_start = self.asm.code.len();
-                    self.asm.patch_b_cond(else_jcc, else_start, else_cond);
+                if !else_slice.is_empty() {
+                    self.compile_expr_to(cond_expr, ArmDest::Branch {
+                        on_true: ArmBranchTarget::Fallthrough,
+                        on_false: ArmBranchTarget::Jump(else_lbl),
+                    }, Some(SemType::Bool));
+
+                    for &s in self.arena.stmt_slice(then_stmts) {
+                        self.compile_stmt(s);
+                    }
+
+                    self.asm.emit_b_to(ArmBranchTarget::Jump(end_lbl));
+                    self.asm.bind_label(else_lbl);
 
                     for &s in else_slice {
                         self.compile_stmt(s);
                     }
 
-                    let end_target = self.asm.code.len();
-                    if let Some(j) = end_jmp {
-                        self.asm.patch_b(j, end_target);
-                    }
+                    self.asm.bind_label(end_lbl);
                 } else {
-                    let end_target = self.asm.code.len();
-                    self.asm.patch_b_cond(else_jcc, end_target, else_cond);
+                    self.compile_expr_to(cond_expr, ArmDest::Branch {
+                        on_true: ArmBranchTarget::Fallthrough,
+                        on_false: ArmBranchTarget::Jump(end_lbl),
+                    }, Some(SemType::Bool));
+
+                    for &s in self.arena.stmt_slice(then_stmts) {
+                        self.compile_stmt(s);
+                    }
+
+                    self.asm.bind_label(end_lbl);
                 }
                 AReg::X0
             }

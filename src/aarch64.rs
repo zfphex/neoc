@@ -52,6 +52,42 @@ pub enum ArmCond {
     Le = 13,
 }
 
+impl ArmCond {
+    #[inline(always)]
+    pub fn invert(self) -> Self {
+        match self {
+            ArmCond::Eq => ArmCond::Ne,
+            ArmCond::Ne => ArmCond::Eq,
+            ArmCond::Hs => ArmCond::Lo,
+            ArmCond::Lo => ArmCond::Hs,
+            ArmCond::Mi => ArmCond::Pl,
+            ArmCond::Pl => ArmCond::Mi,
+            ArmCond::Hi => ArmCond::Ls,
+            ArmCond::Ls => ArmCond::Hi,
+            ArmCond::Ge => ArmCond::Lt,
+            ArmCond::Lt => ArmCond::Ge,
+            ArmCond::Gt => ArmCond::Le,
+            ArmCond::Le => ArmCond::Gt,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ArmLabelId(pub u32);
+
+#[derive(Default, Debug, Clone)]
+pub struct ArmLabelData {
+    pub offset: Option<usize>,
+    pub b_cond_patches: Vec<(usize, ArmCond)>,
+    pub b_patches: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmBranchTarget {
+    Fallthrough,
+    Jump(ArmLabelId),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ArmReloc {
     pub symbol_id: u32,
@@ -62,6 +98,7 @@ pub struct Arm64Assembler {
     pub code: Vec<u8>,
     pub relocs: Vec<ArmReloc>,
     pub sys_relocs: Vec<ArmReloc>,
+    pub labels: Vec<ArmLabelData>,
 }
 
 impl Default for Arm64Assembler {
@@ -80,6 +117,7 @@ impl Arm64Assembler {
             code: Vec::with_capacity(code_cap),
             relocs: Vec::with_capacity(reloc_cap),
             sys_relocs: Vec::with_capacity(reloc_cap),
+            labels: Vec::with_capacity(64),
         }
     }
 
@@ -702,6 +740,73 @@ impl Arm64Assembler {
         let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
         let insn = 0x94000000 | imm26;
         self.code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
+    #[inline(always)]
+    pub fn new_label(&mut self) -> ArmLabelId {
+        let id = ArmLabelId(self.labels.len() as u32);
+        self.labels.push(ArmLabelData::default());
+        id
+    }
+
+    pub fn bind_label(&mut self, label: ArmLabelId) {
+        let target = self.code.len();
+        let idx = label.0 as usize;
+        if idx >= self.labels.len() {
+            return;
+        }
+        self.labels[idx].offset = Some(target);
+        let b_cond_patches = std::mem::take(&mut self.labels[idx].b_cond_patches);
+        for (p, cond) in b_cond_patches {
+            self.patch_b_cond(p, target, cond);
+        }
+        let b_patches = std::mem::take(&mut self.labels[idx].b_patches);
+        for p in b_patches {
+            self.patch_b(p, target);
+        }
+    }
+
+    pub fn emit_b_cond_to(&mut self, cond: ArmCond, target: ArmBranchTarget) {
+        match target {
+            ArmBranchTarget::Fallthrough => {}
+            ArmBranchTarget::Jump(label) => {
+                let idx = label.0 as usize;
+                if idx < self.labels.len() {
+                    if let Some(target_offset) = self.labels[idx].offset {
+                        let diff = (target_offset as i64) - (self.code.len() as i64);
+                        let word_offset = (diff / 4) as i32;
+                        self.b_cond(cond, word_offset);
+                        return;
+                    }
+                }
+                let patch = self.code.len();
+                self.b_cond(cond, 0);
+                if idx < self.labels.len() {
+                    self.labels[idx].b_cond_patches.push((patch, cond));
+                }
+            }
+        }
+    }
+
+    pub fn emit_b_to(&mut self, target: ArmBranchTarget) {
+        match target {
+            ArmBranchTarget::Fallthrough => {}
+            ArmBranchTarget::Jump(label) => {
+                let idx = label.0 as usize;
+                if idx < self.labels.len() {
+                    if let Some(target_offset) = self.labels[idx].offset {
+                        let diff = (target_offset as i64) - (self.code.len() as i64);
+                        self.jmp_rel32(diff as i32);
+                        return;
+                    }
+                }
+                let patch = self.code.len();
+                self.jmp_rel32(0);
+                if idx < self.labels.len() {
+                    self.labels[idx].b_patches.push(patch);
+                }
+            }
+        }
     }
 
     pub fn b_cond(&mut self, cond: ArmCond, word_offset: i32) {
