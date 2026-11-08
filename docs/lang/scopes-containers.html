@@ -91,7 +91,11 @@
 &nbsp;&nbsp;&nbsp;&nbsp;<span class="field">exit</span> = <span class="fn">cleanup_function</span></code>
       </div>
 
-      <div class="doc-section">
+      <div class="doc-section" id="scope-protocol">
+        <h2 class="section-heading">
+          The Scope Protocol
+          <a class="anchor" href="#scope-protocol">#</a>
+        </h2>
         <p>
           Neolang provides a generalized Scope Protocol that turns Pythonic indentation into automatic lifecycle scopes. Types binding to <code>Scope</code> automatically execute their designated <code>exit</code> function whenever an indentation block dedents, making UI hierarchy construction and arena allocation leak-free.
         </p>

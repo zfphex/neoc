@@ -32,8 +32,8 @@
         <ul class="sidebar-links in-page-toc">
           <li><a href="#soa-layout">Structure of Arrays (SoA)</a></li>
           <li><a href="#generational-handles">Generational Handles</a></li>
-          <li><a href="#lifecycle">Lifecycle (spawn & destroy)</a></li>
           <li><a href="#safety">Handle Validation Safety</a></li>
+          <li><a href="#lifecycle">Lifecycle (spawn & destroy)</a></li>
         </ul>
       </div>
       <div class="sidebar-section">
@@ -94,6 +94,10 @@
       </div>
 
       <div class="doc-section">
+        <h2 class="section-heading" id="soa-layout">
+          Structure of Arrays (SoA) Layout
+          <a class="anchor" href="#soa-layout">#</a>
+        </h2>
         <p>
           In Neolang, <code>table</code> is a first-class language primitive for Data-Oriented Design (DOD). Unlike conventional arrays of objects (Array of Structures / AoS), a table stores each field in a separate, contiguous column array (Structure of Arrays / SoA). This guarantees optimal L1/L2 data cache utilization and facilitates zero-cost auto-vectorization.
         </p>
@@ -101,7 +105,7 @@
 
       <div class="doc-section">
         <h2 class="section-heading" id="generational-handles">
-          Generational Handles & Memory Safety
+          Generational Handles
           <a class="anchor" href="#generational-handles">#</a>
         </h2>
         <p>
@@ -117,10 +121,13 @@
       </div>
 
       <div class="doc-section">
-        <h2 class="section-heading" id="examples">
-          Code Example
-          <a class="anchor" href="#examples">#</a>
+        <h2 class="section-heading" id="safety">
+          Handle Validation Safety
+          <a class="anchor" href="#safety">#</a>
         </h2>
+        <p>
+          The <code>in</code> operator validates handle freshness against table generation counters at runtime:
+        </p>
         <div class="example-wrap">
           <pre class="code-block"><code class="language-neo"><span class="kw">table</span> <span class="ty">Enemies</span>(<span class="field">cap</span> = <span class="num">16</span>):
     <span class="field">health</span>: <span class="ty">f32</span>
@@ -149,7 +156,7 @@
 
       <div class="doc-section">
         <h2 class="section-heading" id="lifecycle">
-          Table Methods
+          Table Methods & Lifecycle
           <a class="anchor" href="#lifecycle">#</a>
         </h2>
         <table class="item-table">
@@ -161,12 +168,12 @@
             </tr>
           </thead>
           <tbody>
-            <tr>
+            <tr id="spawn">
               <td><code>.spawn()</code></td>
               <td><code>tbl.spawn() -> i32 / u64</code></td>
               <td>Allocates a free slot and returns a new generational handle.</td>
             </tr>
-            <tr>
+            <tr id="destroy">
               <td><code>.destroy(h)</code></td>
               <td><code>tbl.destroy(handle) -> bool</code></td>
               <td>Frees the slot and increments the slot generation counter.</td>

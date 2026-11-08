@@ -101,8 +101,28 @@
 
       <div class="doc-section">
         <h2 class="section-heading" id="declaration">
-          Declaration & Pattern Matching
+          Declaration & Variants
           <a class="anchor" href="#declaration">#</a>
+        </h2>
+        <p>
+          Enums declare named variants representing distinct mutually-exclusive states.
+        </p>
+      </div>
+
+      <div class="doc-section" id="payloads">
+        <h2 class="section-heading">
+          Payload Variants
+          <a class="anchor" href="#payloads">#</a>
+        </h2>
+        <p>
+          Variants can attach typed payload data tuples, such as <code>Error(i32)</code> or <code>Custom(i32, f32)</code>.
+        </p>
+      </div>
+
+      <div class="doc-section" id="matching">
+        <h2 class="section-heading">
+          Pattern Matching
+          <a class="anchor" href="#matching">#</a>
         </h2>
         <div class="example-wrap">
           <pre class="code-block"><code class="language-neo"><span class="kw">enum</span> <span class="ty">Status</span>:

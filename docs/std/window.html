@@ -87,10 +87,6 @@
         <h1 class="item-title">Module <code>std::window</code></h1>
       </div>
 
-      <div class="rustdoc-decl">
-        <code><span class="kw">use</span> <span class="field">window</span> — Native OS window creation, software framebuffer rendering, VSync, and keyboard/mouse event handling.</code>
-      </div>
-
       <div class="doc-section">
         <p>
           The <code>std::window</code> module interfaces with the underlying operating system window server (Win32 on Windows, Cocoa on macOS, X11/Wayland on Linux) through <code>minwin</code>. It provides a direct 32-bit ARGB software framebuffer, hardware event polling, and delta-timing without external dependencies.
@@ -103,7 +99,7 @@
           Struct <code>Window</code>
           <a class="anchor" href="#window-struct">#</a>
         </h2>
-        <div class="rustdoc-decl">
+        <div class="rustdoc-decl" id="window">
           <code><span class="kw">struct</span> <span class="ty">Window</span>:<br>
 &nbsp;&nbsp;&nbsp;&nbsp;<span class="field">handle</span>: <span class="ty">i64</span></code>
         </div>
@@ -158,7 +154,7 @@
             </tr>
           </thead>
           <tbody>
-            <tr>
+            <tr id="window_create">
               <td><code>window_create</code></td>
               <td><code>window_create(title: str, width: i32, height: i32) -> Window</code></td>
               <td>Initializes a native OS window with the given title and client dimensions.</td>
@@ -168,17 +164,17 @@
               <td><code>is_open(win: Window) -> bool</code></td>
               <td>Returns <code>true</code> if the window has not been closed by the user or OS.</td>
             </tr>
-            <tr>
+            <tr id="poll_events">
               <td><code>poll_events</code></td>
               <td><code>poll_events(win: Window)</code></td>
               <td>Pumps OS event queues and updates input keystrokes and mouse state.</td>
             </tr>
-            <tr>
+            <tr id="clear">
               <td><code>clear</code></td>
               <td><code>clear(win: Window, color: i32)</code></td>
               <td>Fills the entire backbuffer with an ARGB 32-bit hex color (e.g. <code>0xFF112233</code>).</td>
             </tr>
-            <tr>
+            <tr id="fill_rect">
               <td><code>fill_rect</code></td>
               <td><code>fill_rect(win: Window, x: i32, y: i32, w: i32, h: i32, color: i32)</code></td>
               <td>Draws a solid filled rectangle clipped to the framebuffer boundaries.</td>
@@ -222,7 +218,7 @@
               <td><code>is_key_down(win: Window, key: i32) -> bool</code></td>
               <td>Returns <code>true</code> continuously while key is held down.</td>
             </tr>
-            <tr>
+            <tr id="is_key_pressed">
               <td><code>is_key_pressed</code></td>
               <td><code>is_key_pressed(win: Window, key: i32) -> bool</code></td>
               <td>Returns <code>true</code> only on the first frame key transitioned to pressed.</td>

@@ -87,10 +87,6 @@
         <h1 class="item-title">Slices <code>[T]</code></h1>
       </div>
 
-      <div class="rustdoc-decl">
-        <code><span class="kw">type</span> <span class="ty">[T]</span> — A contiguous dynamically-sized view into an array or buffer of type <span class="ty">T</span>.</code>
-      </div>
-
       <div class="doc-section">
         <p>
           A slice <code>[T]</code> represents a view into a contiguous sequence of elements of type <code>T</code>. Slices do not own the underlying memory by default; they reference existing memory (such as stack buffers, heap allocations, or memory-mapped files) without performing copies.
@@ -132,9 +128,9 @@
       </div>
 
       <div class="doc-section">
-        <h2 class="section-heading" id="examples">
-          Examples
-          <a class="anchor" href="#examples">#</a>
+        <h2 class="section-heading" id="iteration">
+          Iteration Patterns
+          <a class="anchor" href="#iteration">#</a>
         </h2>
         <div class="example-wrap">
           <pre class="code-block"><code class="language-neo"><span class="com"># Sum elements of a slice using index looping</span>

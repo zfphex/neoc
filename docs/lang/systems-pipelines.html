@@ -101,10 +101,33 @@
       </div>
 
       <div class="doc-section">
-        <h2 class="section-heading" id="code-example">
-          Hazard Auto-Batching Example
-          <a class="anchor" href="#code-example">#</a>
+        <h2 class="section-heading" id="systems">
+          Systems (<code>sys</code>)
+          <a class="anchor" href="#systems">#</a>
         </h2>
+        <p>
+          A <code>sys</code> is a function specifically designed to process data in tables and views. The compiler analyzes parameter annotations (e.g. <code>mut</code> vs immutable) and field accesses within each system to construct read and write bitmasks across the table's columns.
+        </p>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="pipelines">
+          Pipelines (<code>pipeline</code>)
+          <a class="anchor" href="#pipelines">#</a>
+        </h2>
+        <p>
+          A <code>pipeline</code> declares an ordered sequence of system invocations representing an execution stage (such as a game frame or simulation tick).
+        </p>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="auto-batching">
+          Hazard Auto-Batching
+          <a class="anchor" href="#auto-batching">#</a>
+        </h2>
+        <p>
+          Systems within a pipeline that have zero conflicting read-write or write-write column dependencies are grouped automatically into concurrent execution batches.
+        </p>
         <div class="example-wrap">
           <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">Vec2</span>:
     <span class="field">x</span>: <span class="ty">f32</span>
@@ -142,6 +165,16 @@
     <span class="fn">decay_health</span>(<span class="field">p</span>, <span class="num">0.5</span>)
     <span class="fn">render_particles</span>(<span class="field">p</span>)</code></pre>
         </div>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="barriers">
+          Synchronization Barriers
+          <a class="anchor" href="#barriers">#</a>
+        </h2>
+        <p>
+          When the compiler detects a hazard between consecutive systems (for instance, <code>render_particles</code> reading <code>pos</code> while <code>update_physics</code> writes to <code>pos</code>), it automatically inserts a synchronization barrier between execution batches. Worker threads synchronize at the barrier before proceeding to the subsequent batch.
+        </p>
       </div>
     </main>
   </div>

@@ -93,16 +93,23 @@
       </div>
 
       <div class="doc-section">
+        <h2 class="section-heading" id="projections">
+          Column Projections
+          <a class="anchor" href="#projections">#</a>
+        </h2>
         <p>
-          A <code>view</code> defines a projection over a subset of columns from an SoA table. Systems declare views as parameters to strictly restrict their read/write column permissions, enabling the compiler to safely schedule non-conflicting systems concurrently.
+          A <code>view</code> defines a structural projection over a subset of columns from an SoA table. Systems declare views as parameters to strictly restrict their read/write column permissions, enabling the compiler to safely schedule non-conflicting systems concurrently.
         </p>
       </div>
 
       <div class="doc-section">
-        <h2 class="section-heading" id="projections">
-          Defining Views & Zero-Copy Compatibility
-          <a class="anchor" href="#projections">#</a>
+        <h2 class="section-heading" id="zero-copy">
+          Zero-Copy Compatibility
+          <a class="anchor" href="#zero-copy">#</a>
         </h2>
+        <p>
+          When passing a table to a function or system expecting a compatible view, Neolang binds the view directly to the underlying column pointers with zero allocation or data copying:
+        </p>
         <div class="example-wrap">
           <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">Vec2</span>:
     <span class="field">x</span>: <span class="ty">f32</span>
@@ -132,6 +139,16 @@
     <span class="fn">step_moving</span>(<span class="field">a</span>, <span class="num">0.016</span>)
     <span class="kw">return</span> <span class="num">0</span></code></pre>
         </div>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="masking">
+          Compile-Time Column Masking
+          <a class="anchor" href="#masking">#</a>
+        </h2>
+        <p>
+          Views restrict field access at compile time. Accessing any column not declared in the view definition results in an immediate static type error, preventing accidental mutation of unprojected table data.
+        </p>
       </div>
     </main>
   </div>

@@ -170,6 +170,21 @@
           </tbody>
         </table>
       </div>
+
+      <div class="doc-section" id="struct-embedding">
+        <h2 class="section-heading">
+          Embedding in Structs
+          <a class="anchor" href="#struct-embedding">#</a>
+        </h2>
+        <p>
+          Structs can embed flags as typed, memory-efficient bitmasks:
+        </p>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">FileHandle</span>:
+    <span class="field">id</span>: <span class="ty">i32</span>
+    <span class="field">perms</span>: <span class="ty">Permissions</span></code></pre>
+        </div>
+      </div>
     </main>
   </div>
 

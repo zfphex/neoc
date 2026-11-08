@@ -87,10 +87,6 @@
         <h1 class="item-title">Module <code>std::core</code></h1>
       </div>
 
-      <div class="rustdoc-decl">
-        <code><span class="kw">use</span> <span class="field">core</span> — Fundamental intrinsics, math routines, assertions, and memory primitives.</code>
-      </div>
-
       <div class="doc-section">
         <p>
           The <code>std::core</code> module provides essential runtime routines, hardware math instructions, string inspection, and region memory allocators.
@@ -173,6 +169,35 @@
               <td><code>clamp</code></td>
               <td><code>clamp(v: T, min: T, max: T) -> T</code></td>
               <td>Restricts <code>v</code> within the range [min, max].</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Strings -->
+      <div class="doc-section">
+        <h2 class="section-heading" id="strings">
+          String Operations
+          <a class="anchor" href="#strings">#</a>
+        </h2>
+        <table class="item-table">
+          <thead>
+            <tr>
+              <th>Function / Method</th>
+              <th>Signature</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>len</code></td>
+              <td><code>len(s: str) -> i64</code></td>
+              <td>Returns the byte length of the UTF-8 string slice.</td>
+            </tr>
+            <tr>
+              <td><code>str_byte</code></td>
+              <td><code>str_byte(s: str, idx: i64) -> i64</code></td>
+              <td>Returns the byte value at the zero-based index.</td>
             </tr>
           </tbody>
         </table>

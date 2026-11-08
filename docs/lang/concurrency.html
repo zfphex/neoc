@@ -98,9 +98,9 @@
       </div>
 
       <!-- Structured scopes -->
-      <div class="doc-section">
+      <div class="doc-section" id="scope">
         <h2 class="section-heading" id="structured-scopes">
-          Structured Scopes & <code>spawn</code>
+          Structured Scopes (scope)
           <a class="anchor" href="#structured-scopes">#</a>
         </h2>
         <div class="example-wrap">
@@ -124,6 +124,28 @@
 
     <span class="kw">return</span> <span class="field">s</span>.<span class="field">task_a</span> + <span class="field">s</span>.<span class="field">task_b</span></code></pre>
         </div>
+      </div>
+
+      <!-- Spawn -->
+      <div class="doc-section" id="spawn">
+        <h2 class="section-heading">
+          Task Dispatch (spawn)
+          <a class="anchor" href="#spawn">#</a>
+        </h2>
+        <p>
+          The <code>spawn</code> statement dispatches an asynchronous worker function to the runtime thread pool.
+        </p>
+      </div>
+
+      <!-- Parallel -->
+      <div class="doc-section" id="parallel">
+        <h2 class="section-heading">
+          Dual Dispatch (parallel)
+          <a class="anchor" href="#parallel">#</a>
+        </h2>
+        <p>
+          The <code>parallel:</code> block runs tasks concurrently across available CPU threads before synchronizing.
+        </p>
       </div>
 
       <!-- Par for -->

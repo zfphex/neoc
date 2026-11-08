@@ -34,6 +34,7 @@
           <li><a href="#instantiation">Named & Positional Init</a></li>
           <li><a href="#mutation">Field Mutation</a></li>
           <li><a href="#memory-layout">Memory Layout & ABI</a></li>
+          <li><a href="#ufcs">Methods via UFCS</a></li>
         </ul>
       </div>
       <div class="sidebar-section">
@@ -102,26 +103,64 @@
 
       <div class="doc-section">
         <h2 class="section-heading" id="declaration">
-          Declaration & Instantiation
+          Declaration
           <a class="anchor" href="#declaration">#</a>
         </h2>
+        <p>
+          Structs are declared using the <code>struct</code> keyword followed by an indented list of field names and their types:
+        </p>
         <div class="example-wrap">
           <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">Vec2</span>:
     <span class="field">x</span>: <span class="ty">i32</span>
     <span class="field">y</span>: <span class="ty">i32</span>
 
 <span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
-    <span class="com"># 1. Named constructor initialization</span>
+    <span class="kw">return</span> <span class="num">0</span></code></pre>
+        </div>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="instantiation">
+          Named & Positional Init
+          <a class="anchor" href="#instantiation">#</a>
+        </h2>
+        <p>
+          Instances can be created using either named argument syntax or positional arguments in declaration order:
+        </p>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">Vec2</span>:
+    <span class="field">x</span>: <span class="ty">i32</span>
+    <span class="field">y</span>: <span class="ty">i32</span>
+
+<span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
+    <span class="com"># Named constructor initialization</span>
     <span class="field">v1</span> = <span class="ty">Vec2</span>(<span class="field">x</span>: <span class="num">10</span>, <span class="field">y</span>: <span class="num">20</span>)
 
-    <span class="com"># 2. Positional constructor initialization</span>
+    <span class="com"># Positional constructor initialization</span>
     <span class="field">v2</span> = <span class="ty">Vec2</span>(<span class="num">30</span>, <span class="num">40</span>)
 
-    <span class="com"># 3. Field mutation</span>
-    <span class="field">v1</span>.<span class="field">x</span> += <span class="num">5</span>
-    <span class="field">v2</span>.<span class="field">y</span> = <span class="num">50</span>
+    <span class="kw">return</span> <span class="field">v1</span>.<span class="field">x</span> + <span class="field">v2</span>.<span class="field">y</span></code></pre>
+        </div>
+      </div>
 
-    <span class="kw">return</span> <span class="field">v1</span>.<span class="field">x</span> + <span class="field">v1</span>.<span class="field">y</span> + <span class="field">v2</span>.<span class="field">x</span> + <span class="field">v2</span>.<span class="field">y</span></code></pre>
+      <div class="doc-section">
+        <h2 class="section-heading" id="mutation">
+          Field Mutation
+          <a class="anchor" href="#mutation">#</a>
+        </h2>
+        <p>
+          Fields can be mutated or reassigned directly through dot access:
+        </p>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">Vec2</span>:
+    <span class="field">x</span>: <span class="ty">i32</span>
+    <span class="field">y</span>: <span class="ty">i32</span>
+
+<span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
+    <span class="field">v</span> = <span class="ty">Vec2</span>(<span class="num">10</span>, <span class="num">20</span>)
+    <span class="field">v</span>.<span class="field">x</span> += <span class="num">5</span>
+    <span class="field">v</span>.<span class="field">y</span> = <span class="num">50</span>
+    <span class="kw">return</span> <span class="field">v</span>.<span class="field">x</span> + <span class="field">v</span>.<span class="field">y</span></code></pre>
         </div>
       </div>
 
