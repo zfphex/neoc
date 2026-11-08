@@ -178,6 +178,7 @@ const BORROW_U64: u64 = (u32::from_le_bytes(*b"borr") as u64) | ((u16::from_le_b
 const STRUCT_U64: u64 = (u32::from_le_bytes(*b"stru") as u64) | ((u16::from_le_bytes(*b"ct") as u64) << 32);
 const RETURN_U64: u64 = (u32::from_le_bytes(*b"retu") as u64) | ((u16::from_le_bytes(*b"rn") as u64) << 32);
 const WRITES_U64: u64 = (u32::from_le_bytes(*b"writ") as u64) | ((u16::from_le_bytes(*b"es") as u64) << 32);
+const PROFILE_U64: u64 = (u32::from_le_bytes(*b"prof") as u64) | ((u16::from_le_bytes(*b"il") as u64) << 32) | ((b'e' as u64) << 48);
 
 const CONTINUE_U64: u64 = u64::from_le_bytes(*b"continue");
 const PARALLEL_U64: u64 = u64::from_le_bytes(*b"parallel");
@@ -807,6 +808,16 @@ impl<'a> Lexer<'a> {
                     STRUCT_U64 => TokenKind::Struct,
                     RETURN_U64 => TokenKind::Return,
                     WRITES_U64 => TokenKind::Writes,
+                    _ => TokenKind::Ident,
+                }
+            }
+            7 => {
+                let w4 = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                let w2 = u16::from_le_bytes([word[4], word[5]]);
+                let w1 = word[6] as u64;
+                let w = (w4 as u64) | ((w2 as u64) << 32) | (w1 << 48);
+                match w {
+                    PROFILE_U64 => TokenKind::Profile,
                     _ => TokenKind::Ident,
                 }
             }

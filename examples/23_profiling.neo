@@ -1,0 +1,61 @@
+# ==============================================================================
+# NeoLang Profiling & Performance Analysis Example
+# Demonstrates:
+#   1. Sub-nanosecond hardware cycle timer intrinsics (clock_cycles, clock_nanos)
+#   2. Zero-overhead scoped profiling blocks (profile "tag": ...)
+#   3. Nested profiling hierarchy (phases, algorithms, sub-kernels)
+#   4. Programmatic profiling session telemetry
+# ==============================================================================
+
+fn simulate_physics(count: i32) -> i32:
+    energy = 0
+    profile "physics_broadphase":
+        loop i in 0..count:
+            energy = energy + (i * 3)
+
+    profile "physics_narrowphase":
+        loop i in 0..count:
+            energy = energy + ((i * 7) % 19)
+
+    return energy
+
+fn simulate_particles(count: i32) -> i32:
+    alive = 0
+    profile "particle_integrator":
+        loop i in 0..count:
+            alive = alive + (i % 2)
+    return alive
+
+fn main() -> i64:
+    print("--- 1. Hardware Counter Timings ---")
+    c_start = clock_cycles()
+    n_start = clock_nanos()
+    freq = clock_frequency()
+    overhead = timer_overhead()
+
+    print("Counter frequency (Hz):")
+    print(freq)
+    print("Calibrated timer probe overhead (ticks):")
+    print(overhead)
+
+    print("--- 2. Scoped Block Profiling ---")
+    total_energy = 0
+    profile "frame_simulation":
+        profile "physics_subsystem":
+            total_energy = total_energy + simulate_physics(2000)
+
+        profile "particle_subsystem":
+            total_energy = total_energy + simulate_particles(5000)
+
+    c_end = clock_cycles()
+    n_end = clock_nanos()
+    elapsed_cycles = c_end - c_start
+    elapsed_nanos = n_end - n_start
+
+    print("Elapsed frame cycles:")
+    print(elapsed_cycles)
+    print("Elapsed frame nanos:")
+    print(elapsed_nanos)
+
+    print("--- 3. Done ---")
+    return total_energy

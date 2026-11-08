@@ -133,6 +133,9 @@ pub struct Arm64Compiler<'a> {
     pub parallel: Option<bool>,
     pub direct_jit: bool,
     pub reflection_enabled: bool,
+    pub profiling_enabled: bool,
+    pub auto_profile_functions: bool,
+    current_func_span_id: Option<u32>,
     pub active_field_unrolls: Vec<ArmActiveFieldUnroll>,
     var_map: FlatVarMap<&'a str, ArmVarLoc>,
     var_types: FlatVarMap<&'a str, SemType>,
@@ -176,6 +179,9 @@ impl<'a> Arm64Compiler<'a> {
             parallel: None,
             direct_jit: false,
             reflection_enabled: false,
+            profiling_enabled: false,
+            auto_profile_functions: false,
+            current_func_span_id: None,
             active_field_unrolls: Vec::new(),
             string_arena: StringArena::new(),
             string_map: FxHashMap::default(),
@@ -230,6 +236,16 @@ impl<'a> Arm64Compiler<'a> {
 
     pub fn with_reflection(mut self, enabled: bool) -> Self {
         self.reflection_enabled = enabled;
+        self
+    }
+
+    pub fn with_profiling(mut self, enabled: bool) -> Self {
+        self.profiling_enabled = enabled;
+        self
+    }
+
+    pub fn with_auto_profile_functions(mut self, enabled: bool) -> Self {
+        self.auto_profile_functions = enabled;
         self
     }
 
@@ -1329,7 +1345,7 @@ impl<'a> Arm64Compiler<'a> {
             StmtKind::Expr(e) => {
                 self.collect_calls_in_expr(e, called);
             }
-            StmtKind::Scope { body } | StmtKind::Parallel { body } => {
+            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
                 self.collect_calls_in_stmts(body, called);
             }
             StmtKind::With { target, body, .. } => {
@@ -1411,6 +1427,19 @@ impl<'a> Arm64Compiler<'a> {
         self.reg_alloc.reset();
         self.asm.prologue(16384);
 
+        let func_span_id = if self.profiling_enabled && self.auto_profile_functions {
+            let fname = self.sema.functions.get(func_id as usize).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn_{}", func_id));
+            Some(crate::profiler::GLOBAL_REGISTRY.register(
+                fname,
+                self.file_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                0,
+                0,
+            ))
+        } else {
+            None
+        };
+        self.current_func_span_id = func_span_id;
+
         let param_slice = self.arena.param_slice(params);
         let param_regs = [
             AReg::X0, AReg::X1, AReg::X2, AReg::X3,
@@ -1479,6 +1508,13 @@ impl<'a> Arm64Compiler<'a> {
             }
         }
 
+        if let Some(span_id) = self.current_func_span_id {
+            let enter_addr = self.get_host_symbol("neolang_profile_enter").unwrap_or(0);
+            self.asm.mov_reg_imm64(AReg::X0, span_id as u64);
+            self.asm.mov_reg_imm64(AReg::X11, enter_addr as u64);
+            self.asm.call_reg(AReg::X11);
+        }
+
         let stmts = self.arena.stmt_slice(body);
         let mut returned = false;
         for &s in stmts {
@@ -1498,8 +1534,17 @@ impl<'a> Arm64Compiler<'a> {
         }
 
         if !returned {
+            if let Some(span_id) = self.current_func_span_id {
+                let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                self.asm.push_reg(AReg::X0);
+                self.asm.mov_reg_imm64(AReg::X0, span_id as u64);
+                self.asm.mov_reg_imm64(AReg::X11, exit_addr as u64);
+                self.asm.call_reg(AReg::X11);
+                self.asm.pop_reg(AReg::X0);
+            }
             self.emit_epilogue();
         }
+        self.current_func_span_id = None;
     }
 
     fn emit_epilogue(&mut self) {
@@ -1556,13 +1601,13 @@ impl<'a> Arm64Compiler<'a> {
             }
         }
 
-        // Loop counter in X25 = 0, byte offset in X26 = 0
-        self.asm.mov_reg_imm64(AReg::X25, 0);
-        self.asm.mov_reg_imm64(AReg::X26, 0);
+        // Loop counter in X12 = 0, byte offset in X13 = 0
+        self.asm.mov_reg_imm64(AReg::X12, 0);
+        self.asm.mov_reg_imm64(AReg::X13, 0);
 
         let loop_start = self.asm.code.len();
         self.asm.mov_reg_mem(AReg::X10, AReg::X29, -56);
-        self.asm.cmp_reg_reg(AReg::X25, AReg::X10);
+        self.asm.cmp_reg_reg(AReg::X12, AReg::X10);
         let bge_offset = self.asm.code.len();
         self.asm.jcc_rel32(ArmCond::Ge, 0);
 
@@ -1587,46 +1632,46 @@ impl<'a> Arm64Compiler<'a> {
                                 let res_v = self.compile_sys_expr(value, &sys_def.table_param, &col_reg_map, &scalar_neon, &mut v_calc);
                                 match op {
                                     Some(BinaryOp::Add) => {
-                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X26);
+                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
                                         self.asm.neon_fadd(7, 2, res_v);
                                         if let Some(mask) = mask_v {
-                                            self.asm.neon_mov(30, mask);
-                                            self.asm.neon_bsl(30, 7, 2);
-                                            self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X26);
+                                             self.asm.neon_mov(30, mask);
+                                             self.asm.neon_bsl(30, 7, 2);
+                                             self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
                                         } else {
-                                            self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X26);
+                                             self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X13);
                                         }
                                     }
                                     Some(BinaryOp::Sub) => {
-                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X26);
+                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
                                         self.asm.neon_fsub(7, 2, res_v);
                                         if let Some(mask) = mask_v {
-                                            self.asm.neon_mov(30, mask);
-                                            self.asm.neon_bsl(30, 7, 2);
-                                            self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X26);
+                                             self.asm.neon_mov(30, mask);
+                                             self.asm.neon_bsl(30, 7, 2);
+                                             self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
                                         } else {
-                                            self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X26);
+                                             self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X13);
                                         }
                                     }
                                     Some(BinaryOp::Mul) => {
-                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X26);
+                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
                                         self.asm.neon_fmul(7, 2, res_v);
                                         if let Some(mask) = mask_v {
-                                            self.asm.neon_mov(30, mask);
-                                            self.asm.neon_bsl(30, 7, 2);
-                                            self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X26);
+                                             self.asm.neon_mov(30, mask);
+                                             self.asm.neon_bsl(30, 7, 2);
+                                             self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
                                         } else {
-                                            self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X26);
+                                             self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X13);
                                         }
                                     }
                                     None => {
                                         if let Some(mask) = mask_v {
-                                            self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X26);
-                                            self.asm.neon_mov(30, mask);
-                                            self.asm.neon_bsl(30, res_v, 2);
-                                            self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X26);
+                                             self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
+                                             self.asm.neon_mov(30, mask);
+                                             self.asm.neon_bsl(30, res_v, 2);
+                                             self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
                                         } else {
-                                            self.asm.neon_store_128_indexed(res_v, tgt_reg, AReg::X26);
+                                             self.asm.neon_store_128_indexed(res_v, tgt_reg, AReg::X13);
                                         }
                                     }
                                     _ => {}
@@ -1640,9 +1685,9 @@ impl<'a> Arm64Compiler<'a> {
 
         // Advance row counter by 4, byte offset by 16
         self.asm.mov_reg_imm64(AReg::X9, 4);
-        self.asm.add_reg_reg(AReg::X25, AReg::X9);
+        self.asm.add_reg_reg(AReg::X12, AReg::X9);
         self.asm.mov_reg_imm64(AReg::X9, 16);
-        self.asm.add_reg_reg(AReg::X26, AReg::X9);
+        self.asm.add_reg_reg(AReg::X13, AReg::X9);
 
         let back_diff = (loop_start as i64) - (self.asm.code.len() as i64);
         self.asm.jmp_rel32(back_diff as i32);
@@ -1706,7 +1751,7 @@ impl<'a> Arm64Compiler<'a> {
                         if *v_idx >= 7 {
                             *v_idx = 3;
                         }
-                        self.asm.neon_load_128_indexed(dst, col_reg, AReg::X26);
+                        self.asm.neon_load_128_indexed(dst, col_reg, AReg::X13);
                         dst
                     } else {
                         0
@@ -2079,6 +2124,14 @@ impl<'a> Arm64Compiler<'a> {
                     for cleanup in self.scope_cleanups.clone().iter().rev() {
                         self.emit_scope_exit(cleanup);
                     }
+                    self.asm.pop_reg(AReg::X0);
+                }
+                if let Some(span_id) = self.current_func_span_id {
+                    let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                    self.asm.push_reg(AReg::X0);
+                    self.asm.mov_reg_imm64(AReg::X0, span_id as u64);
+                    self.asm.mov_reg_imm64(AReg::X11, exit_addr as u64);
+                    self.asm.call_reg(AReg::X11);
                     self.asm.pop_reg(AReg::X0);
                 }
                 self.emit_epilogue();
@@ -2607,6 +2660,40 @@ impl<'a> Arm64Compiler<'a> {
                     self.asm.call_reg(AReg::X11);
                 }
                 self.scope_tasks.truncate(prev_tasks);
+            }
+            StmtKind::Profile { name, body } => {
+                let span_name = if name.1 > 0 {
+                    let raw = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    raw.trim_matches('"').to_string()
+                } else {
+                    format!("profile_span_{}", name.0)
+                };
+                let span_id = crate::profiler::GLOBAL_REGISTRY.register(
+                    span_name,
+                    self.file_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                    0,
+                    0,
+                );
+
+                if self.profiling_enabled {
+                    let enter_addr = self.get_host_symbol("neolang_profile_enter").unwrap_or(0);
+                    self.asm.mov_reg_imm64(AReg::X0, span_id as u64);
+                    self.asm.mov_reg_imm64(AReg::X11, enter_addr as u64);
+                    self.asm.call_reg(AReg::X11);
+
+                    for &b in self.arena.stmt_slice(body) {
+                        self.compile_stmt(b);
+                    }
+
+                    let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                    self.asm.mov_reg_imm64(AReg::X0, span_id as u64);
+                    self.asm.mov_reg_imm64(AReg::X11, exit_addr as u64);
+                    self.asm.call_reg(AReg::X11);
+                } else {
+                    for &b in self.arena.stmt_slice(body) {
+                        self.compile_stmt(b);
+                    }
+                }
             }
             StmtKind::Parallel { body } => {
                 for (_, k, (_, bc)) in &self.var_states.entries {
@@ -5844,6 +5931,19 @@ impl<'a> Arm64Compiler<'a> {
         self.scope_tasks.clear();
         self.reg_alloc.reset();
         self.asm.prologue(16384);
+
+        let func_span_id = if self.profiling_enabled && self.auto_profile_functions {
+            let fname = self.sema.functions.get(func_id as usize).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn_{}", func_id));
+            Some(crate::profiler::GLOBAL_REGISTRY.register(
+                fname,
+                self.file_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                0,
+                0,
+            ))
+        } else {
+            None
+        };
+        self.current_func_span_id = func_span_id;
 
         let param_slice = self.arena.param_slice(params);
         let param_regs = [

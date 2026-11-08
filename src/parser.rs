@@ -1189,6 +1189,7 @@ impl<'a> Parser<'a> {
             TokenKind::Match => self.parse_match_stmt(arena),
             TokenKind::Return => self.parse_return(arena),
             TokenKind::Scope => self.parse_scope(arena),
+            TokenKind::Profile => self.parse_profile(arena),
             TokenKind::Parallel | TokenKind::Par | TokenKind::Gpu => self.parse_parallel(arena),
             TokenKind::With => self.parse_with(arena),
             TokenKind::Break => {
@@ -1330,6 +1331,20 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Colon);
         let body = self.parse_block(arena);
         Some(arena.alloc_stmt(StmtKind::Scope { body }))
+    }
+
+    fn parse_profile(&mut self, arena: &mut AstArena) -> Option<StmtId> {
+        self.advance();
+        let name = if self.peek() == TokenKind::StringLit || self.peek() == TokenKind::Ident {
+            let sp = self.span();
+            self.advance();
+            sp
+        } else {
+            (0, 0)
+        };
+        self.expect(TokenKind::Colon);
+        let body = self.parse_block(arena);
+        Some(arena.alloc_stmt(StmtKind::Profile { name, body }))
     }
 
     fn parse_parallel(&mut self, arena: &mut AstArena) -> Option<StmtId> {

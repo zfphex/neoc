@@ -664,10 +664,6 @@ impl Sema {
                 }
                 DeclKind::Enum { name, variants } => {
                     let ename = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    if let Some(&_prev) = self.enum_map.get(&ename) {
-                        self.push_error_at(src, name, format!("Enum '{}' is already defined", ename));
-                        continue;
-                    }
                     let var_slice = arena.variant_slice(variants);
                     let mut evariants = Vec::with_capacity(var_slice.len());
                     let mut variant_map = FxHashMap::default();
@@ -685,6 +681,18 @@ impl Sema {
                             payload_types,
                         });
                         variant_map.insert(vname, i as u32);
+                    }
+                    if let Some(&_prev) = self.enum_map.get(&ename) {
+                        if _prev >= 2 {
+                            self.push_error_at(src, name, format!("Enum '{}' is already defined", ename));
+                            continue;
+                        }
+                        self.enums[_prev as usize] = EnumDef {
+                            name: ename,
+                            variants: evariants,
+                            variant_map,
+                        };
+                        continue;
                     }
                     let eid = self.enums.len() as u32;
                     self.enums.push(EnumDef {
@@ -1529,6 +1537,11 @@ impl Sema {
             StmtKind::Expr(expr_id) => {
                 self.walk_expr_for_mask(arena, src, table, table_param, expr_id, mask);
             }
+            StmtKind::Scope { body } | StmtKind::Profile { body, .. } => {
+                for &s in arena.stmt_slice(body) {
+                    self.walk_stmt_for_mask(arena, src, table, table_param, s, mask);
+                }
+            }
             StmtKind::Loop { var: _, range, where_cond, body } | StmtKind::ParallelLoop { var: _, range, where_cond, body, .. } => {
                 self.walk_expr_for_mask(arena, src, table, table_param, range, mask);
                 if let Some(wc) = where_cond {
@@ -1854,11 +1867,37 @@ pub fn is_runtime_builtin(name: &str) -> bool {
                 | "reflect_set"
                 | "reflect_print"
                 | "reflect_field_ptr"
+                | "clock_cycles"
+                | "clock_nanos"
+                | "clock_frequency"
+                | "timer_overhead"
+                | "profile_start"
+                | "profile_stop"
+                | "profile_dump_summary"
+                | "profile_dump_chrome_trace"
+                | "profile_dump_flamegraph"
+                | "profile_is_active"
+                | "profile_enter"
+                | "profile_exit"
         )
 }
 
 fn runtime_builtin_return_type(name: &str) -> SemType {
-    if name.starts_with("neolang_window_") {
+    if matches!(
+        name,
+        "neolang_clock_cycles"
+            | "clock_cycles"
+            | "neolang_clock_nanos"
+            | "clock_nanos"
+            | "neolang_clock_frequency"
+            | "clock_frequency"
+            | "neolang_timer_overhead"
+            | "timer_overhead"
+    ) {
+        SemType::I64
+    } else if matches!(name, "neolang_profile_is_active" | "profile_is_active") {
+        SemType::I32
+    } else if name.starts_with("neolang_window_") {
         match name {
             "neolang_window_scale_factor" => SemType::I64,
             "neolang_window_destroy"
@@ -2128,6 +2167,7 @@ impl FunctionValidator {
                 }
             }
             StmtKind::With { target, .. } => self.expr_span(arena, target),
+            StmtKind::Profile { name, .. } => if name.1 > 0 { name } else { (0, 0) },
             _ => (0, 0),
         }
     }
@@ -4278,7 +4318,7 @@ impl FunctionValidator {
                     }
                 }
             }
-            StmtKind::Scope { body } | StmtKind::Parallel { body } => {
+            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
                 if matches!(arena.stmts[stmt_id.0 as usize], StmtKind::Parallel { .. }) {
                     if let Err(e) = self.check_suspension_safety(src) {
                         self.push_error_at(src, (0, 0), e);

@@ -215,6 +215,9 @@ pub struct Compiler<'a> {
     pub parallel: Option<bool>,
     pub direct_jit: bool,
     pub reflection_enabled: bool,
+    pub profiling_enabled: bool,
+    pub auto_profile_functions: bool,
+    current_func_span_id: Option<u32>,
     pub active_field_unrolls: Vec<ActiveFieldUnroll>,
     pub current_func_id: Option<u32>,
     pub string_arena: StringArena,
@@ -258,6 +261,9 @@ impl<'a> Compiler<'a> {
             parallel: None,
             direct_jit: false,
             reflection_enabled: false,
+            profiling_enabled: false,
+            auto_profile_functions: false,
+            current_func_span_id: None,
             active_field_unrolls: Vec::new(),
             current_func_id: None,
             string_arena: StringArena::new(),
@@ -283,6 +289,16 @@ impl<'a> Compiler<'a> {
 
     pub fn with_reflection(mut self, enabled: bool) -> Self {
         self.reflection_enabled = enabled;
+        self
+    }
+
+    pub fn with_profiling(mut self, enabled: bool) -> Self {
+        self.profiling_enabled = enabled;
+        self
+    }
+
+    pub fn with_auto_profile_functions(mut self, enabled: bool) -> Self {
+        self.auto_profile_functions = enabled;
         self
     }
 
@@ -818,6 +834,10 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn compile_project_file(root_path: &Path) -> Result<(CompiledModule, Sema, AstArena, String), String> {
+        Self::compile_project_file_with_profiling(root_path, false)
+    }
+
+    pub fn compile_project_file_with_profiling(root_path: &Path, profiling: bool) -> Result<(CompiledModule, Sema, AstArena, String), String> {
         let mut arena = AstArena::new();
         let mut sema = Sema::new();
         let mut combined_src = String::new();
@@ -963,7 +983,9 @@ impl<'a> Compiler<'a> {
             .with_tokens(&combined_tokens)
             .with_source_map(&combined_tokens.source_map)
             .with_file_name(root_path.display().to_string())
-            .with_reflection(true);
+            .with_reflection(true)
+            .with_profiling(profiling)
+            .with_auto_profile_functions(profiling);
         let module = compiler.compile_program(decl_list);
         if !module.errors.is_empty() {
             for err in &module.errors {
@@ -1021,6 +1043,8 @@ impl<'a> Compiler<'a> {
             arm_compiler.reachability = self.reachability;
             arm_compiler.parallel = self.parallel;
             arm_compiler.reflection_enabled = self.reflection_enabled;
+            arm_compiler.profiling_enabled = self.profiling_enabled;
+            arm_compiler.auto_profile_functions = self.auto_profile_functions;
             let module = arm_compiler.compile_program(decls);
             self.errors = module.errors.clone();
             return module;
@@ -1544,7 +1568,7 @@ impl<'a> Compiler<'a> {
             StmtKind::Expr(e) => {
                 self.collect_calls_in_expr(e, called);
             }
-            StmtKind::Scope { body } | StmtKind::Parallel { body } => {
+            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
                 self.collect_calls_in_stmts(body, called);
             }
             StmtKind::With { target, body, .. } => {
@@ -1625,6 +1649,20 @@ impl<'a> Compiler<'a> {
         self.scope_tasks.clear();
         self.reg_alloc.reset();
         self.asm.prologue(16384);
+
+        let func_span_id = if self.profiling_enabled && self.auto_profile_functions {
+            let fname = self.sema.functions.get(func_id as usize).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn_{}", func_id));
+            Some(crate::profiler::GLOBAL_REGISTRY.register(
+                fname,
+                self.file_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                0,
+                0,
+            ))
+        } else {
+            None
+        };
+        self.current_func_span_id = func_span_id;
+
         self.asm.push_reg(Reg::Rbx);
         self.asm.push_reg(Reg::R12);
         self.asm.push_reg(Reg::R13);
@@ -1697,6 +1735,16 @@ impl<'a> Compiler<'a> {
             }
         }
 
+        if let Some(span_id) = self.current_func_span_id {
+            let enter_addr = self.get_host_symbol("neolang_profile_enter").unwrap_or(0);
+            self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
+            self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
+            self.asm.mov_reg_imm64(Reg::R11, enter_addr as u64);
+            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+            self.asm.call_reg(Reg::R11);
+            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+        }
+
         let stmts = self.arena.stmt_slice(body);
         let mut returned = false;
         for &s in stmts {
@@ -1716,8 +1764,20 @@ impl<'a> Compiler<'a> {
         }
 
         if !returned {
+            if let Some(span_id) = self.current_func_span_id {
+                let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                self.asm.push_reg(Reg::Rax);
+                self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
+                self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
+                self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
+                self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                self.asm.call_reg(Reg::R11);
+                self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                self.asm.pop_reg(Reg::Rax);
+            }
             self.emit_epilogue();
         }
+        self.current_func_span_id = None;
     }
 
     fn compile_sys(&mut self, sys_id: u32, params: List<Param>, body: List<StmtId>, opt_mask: Option<crate::sema::TableAccessMask>) {
@@ -2296,6 +2356,17 @@ impl<'a> Compiler<'a> {
                     }
                     self.asm.pop_reg(Reg::Rax);
                 }
+                if let Some(span_id) = self.current_func_span_id {
+                    let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                    self.asm.push_reg(Reg::Rax);
+                    self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
+                    self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
+                    self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.call_reg(Reg::R11);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.pop_reg(Reg::Rax);
+                }
                 self.emit_epilogue();
             }
             StmtKind::Expr(expr_id) => {
@@ -2840,6 +2911,46 @@ impl<'a> Compiler<'a> {
                     self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
                 }
                 self.scope_tasks.truncate(prev_tasks);
+            }
+            StmtKind::Profile { name, body } => {
+                let span_name = if name.1 > 0 {
+                    let raw = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    raw.trim_matches('"').to_string()
+                } else {
+                    format!("profile_span_{}", name.0)
+                };
+                let span_id = crate::profiler::GLOBAL_REGISTRY.register(
+                    span_name,
+                    self.file_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                    0,
+                    0,
+                );
+
+                if self.profiling_enabled {
+                    let enter_addr = self.get_host_symbol("neolang_profile_enter").unwrap_or(0);
+                    self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
+                    self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
+                    self.asm.mov_reg_imm64(Reg::R11, enter_addr as u64);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.call_reg(Reg::R11);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+
+                    for &b in self.arena.stmt_slice(body) {
+                        self.compile_stmt(b);
+                    }
+
+                    let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                    self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
+                    self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
+                    self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.call_reg(Reg::R11);
+                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                } else {
+                    for &b in self.arena.stmt_slice(body) {
+                        self.compile_stmt(b);
+                    }
+                }
             }
             StmtKind::Parallel { body } => {
                 for (_, k, (_, bc)) in &self.var_states.entries {
@@ -6079,6 +6190,20 @@ impl<'a> Compiler<'a> {
         self.scope_tasks.clear();
         self.reg_alloc.reset();
         self.asm.prologue(16384);
+
+        let func_span_id = if self.profiling_enabled && self.auto_profile_functions {
+            let fname = self.sema.functions.get(func_id as usize).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn_{}", func_id));
+            Some(crate::profiler::GLOBAL_REGISTRY.register(
+                fname,
+                self.file_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                0,
+                0,
+            ))
+        } else {
+            None
+        };
+        self.current_func_span_id = func_span_id;
+
         self.asm.push_reg(Reg::Rbx);
         self.asm.push_reg(Reg::R12);
         self.asm.push_reg(Reg::R13);

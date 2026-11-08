@@ -149,6 +149,26 @@ impl Assembler {
         self.emit_u8(0xC3);
     }
 
+    #[inline(always)]
+    pub fn rdtsc(&mut self) {
+        self.emit_u8(0x0F);
+        self.emit_u8(0x31);
+    }
+
+    #[inline(always)]
+    pub fn rdtscp(&mut self) {
+        self.emit_u8(0x0F);
+        self.emit_u8(0x01);
+        self.emit_u8(0xF9);
+    }
+
+    #[inline(always)]
+    pub fn lfence(&mut self) {
+        self.emit_u8(0x0F);
+        self.emit_u8(0xAE);
+        self.emit_u8(0xE8);
+    }
+
     pub fn mov_reg_imm64(&mut self, reg: Reg, imm: u64) {
         let r = reg as u8;
         let rex = 0x48 | if r >= 8 { 1 } else { 0 };
@@ -1291,5 +1311,17 @@ mod tests {
         assert_eq!(&asm.code[39..43], &[0x48, 0x0F, 0xBE, 0xC1]); // movsbq %cl, %rax
         assert_eq!(&asm.code[43..47], &[0x48, 0x0F, 0xBF, 0xC1]); // movswq %cx, %rax
         assert_eq!(&asm.code[47..49], &[0x89, 0xC8]); // mov %ecx, %eax
+    }
+
+    #[test]
+    fn test_x86_64_timer_encodings() {
+        let mut asm = Assembler::new();
+        asm.lfence();
+        asm.rdtsc();
+        asm.rdtscp();
+
+        assert_eq!(&asm.code[0..3], &[0x0F, 0xAE, 0xE8]); // lfence
+        assert_eq!(&asm.code[3..5], &[0x0F, 0x31]);       // rdtsc
+        assert_eq!(&asm.code[5..8], &[0x0F, 0x01, 0xF9]); // rdtscp
     }
 }

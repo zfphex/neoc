@@ -141,6 +141,26 @@ impl Arm64Assembler {
         self.emit_u32(0xD65F03C0);
     }
 
+    #[inline(always)]
+    pub fn isb(&mut self) {
+        // isb sy -> 0xD5033FDF
+        self.emit_u32(0xD5033FDF);
+    }
+
+    #[inline(always)]
+    pub fn mrs_cntvct(&mut self, reg: AReg) {
+        let r = Self::reg_num(reg);
+        // mrs Xt, CNTVCT_EL0 -> 0xD53BE040 | (r & 0x1F)
+        self.emit_u32(0xD53BE040 | (r & 0x1F));
+    }
+
+    #[inline(always)]
+    pub fn mrs_cntfrq(&mut self, reg: AReg) {
+        let r = Self::reg_num(reg);
+        // mrs Xt, CNTFRQ_EL0 -> 0xD53BE000 | (r & 0x1F)
+        self.emit_u32(0xD53BE000 | (r & 0x1F));
+    }
+
     pub fn sub_sp_imm(&mut self, mut imm: u32) {
         while imm > 4080 {
             self.emit_u32(0xD1000000 | (4080 << 10) | (31 << 5) | 31);
@@ -1355,6 +1375,36 @@ mod tests {
             let jit = crate::jit::JitEngine::new(&asm3.code).expect("JIT engine allocation");
             let result = jit.exec_fn();
             assert_eq!(result as i64, -5);
+        }
+    }
+
+    #[test]
+    fn test_arm64_timer_instructions_and_jit() {
+        let mut asm = Arm64Assembler::new();
+        asm.prologue(0);
+        asm.isb();
+        asm.mrs_cntvct(AReg::X0);
+        asm.epilogue(0);
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let jit = crate::jit::JitEngine::new(&asm.code).expect("JIT engine allocation");
+            let count1 = jit.exec_fn() as u64;
+            let count2 = jit.exec_fn() as u64;
+            assert!(count1 > 0, "Counter should be non-zero");
+            assert!(count2 >= count1, "Counter must be monotonically non-decreasing");
+        }
+
+        let mut asm_frq = Arm64Assembler::new();
+        asm_frq.prologue(0);
+        asm_frq.mrs_cntfrq(AReg::X0);
+        asm_frq.epilogue(0);
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let jit = crate::jit::JitEngine::new(&asm_frq.code).expect("JIT engine allocation");
+            let freq = jit.exec_fn() as u64;
+            assert!(freq > 0, "Timer frequency must be positive");
         }
     }
 }

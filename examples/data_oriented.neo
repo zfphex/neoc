@@ -26,7 +26,8 @@ fn first_half(data: [f32]) -> [f32] from data:
     data[0..data.len() / 2]
 
 fn main():
+    mut world_particles = Particles(cap = 1024)
     scope:
-        task1 = spawn integrate_motion(world.particles, 0.016)
+        task1 = spawn integrate_motion(world_particles, 0.016)
     parallel:
-        integrate_motion(world.particles, 0.016)
+        integrate_motion(world_particles, 0.016)

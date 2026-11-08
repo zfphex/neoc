@@ -12,6 +12,7 @@ pub mod mmap;
 pub mod parallel;
 pub mod parser;
 pub mod pe;
+pub mod profiler;
 pub mod reflection;
 pub mod region;
 pub mod runtime;

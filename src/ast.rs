@@ -191,6 +191,10 @@ pub enum StmtKind {
     Scope {
         body: List<StmtId>,
     },
+    Profile {
+        name: (u32, u32),
+        body: List<StmtId>,
+    },
     Parallel {
         body: List<StmtId>,
     },

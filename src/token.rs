@@ -28,6 +28,7 @@ pub enum TokenKind {
     Where,
     Parallel,
     Scope,
+    Profile,
     Spawn,
     Gpu,
     With,

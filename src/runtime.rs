@@ -149,6 +149,85 @@ pub extern "C" fn neolang_print_reflected(base: *const u8, type_id: u32) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn neolang_clock_cycles() -> i64 {
+    crate::profiler::read_hardware_counter() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_clock_nanos() -> i64 {
+    let ticks = crate::profiler::read_hardware_counter();
+    crate::profiler::ticks_to_nanos(ticks) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_clock_frequency() -> i64 {
+    crate::profiler::read_hardware_frequency() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_timer_overhead() -> i64 {
+    crate::profiler::calibrate_timer_overhead() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_profile_enter(span_id: u32) {
+    crate::profiler::enter_span(span_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_profile_exit(span_id: u32) {
+    crate::profiler::exit_span(span_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_profile_start() {
+    crate::profiler::start_session("profile_session");
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_profile_stop() {
+    let report = crate::profiler::stop_session();
+    print!("{}", report.render_summary_table());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_profile_dump_summary() {
+    let report = crate::profiler::stop_session();
+    print!("{}", report.render_summary_table());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_profile_dump_chrome_trace(path_ptr: *const u8, path_len: usize) {
+    let report = crate::profiler::stop_session();
+    let json = report.render_chrome_trace_json();
+    let path = if !path_ptr.is_null() && path_len > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
+        std::str::from_utf8(slice).unwrap_or("trace.json")
+    } else {
+        "trace.json"
+    };
+    let _ = std::fs::write(path, json);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_profile_dump_flamegraph(path_ptr: *const u8, path_len: usize) {
+    let report = crate::profiler::stop_session();
+    let svg = report.render_flamegraph_svg();
+    let path = if !path_ptr.is_null() && path_len > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
+        std::str::from_utf8(slice).unwrap_or("flamegraph.svg")
+    } else {
+        "flamegraph.svg"
+    };
+    let _ = std::fs::write(path, svg);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_profile_is_active() -> i32 {
+    if crate::profiler::is_active() { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn neolang_print_newline() {
     println!();
 }
@@ -187,6 +266,7 @@ pub extern "C" fn neolang_alloc_slice(count: usize, elem_size: usize, align: usi
     let ptr = RUNTIME_REGION.with(|r| r.borrow_mut().alloc(total_bytes, align));
     if !ptr.is_null() && total_bytes > 0 {
         unsafe { std::ptr::write_bytes(ptr, 0, total_bytes); }
+        crate::profiler::record_alloc(total_bytes);
     }
     RUNTIME_SLICE.with(|s| {
         s.set(SliceRepr { ptr, len: count });
@@ -550,6 +630,18 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_reflect_get_field_i64" | "reflect_get" => Some(neolang_reflect_get_field_i64 as *const () as usize),
         "neolang_reflect_set_field_i64" | "reflect_set" => Some(neolang_reflect_set_field_i64 as *const () as usize),
         "neolang_print_reflected" | "reflect_print" => Some(neolang_print_reflected as *const () as usize),
+        "neolang_clock_cycles" | "clock_cycles" => Some(neolang_clock_cycles as *const () as usize),
+        "neolang_clock_nanos" | "clock_nanos" => Some(neolang_clock_nanos as *const () as usize),
+        "neolang_clock_frequency" | "clock_frequency" => Some(neolang_clock_frequency as *const () as usize),
+        "neolang_timer_overhead" | "timer_overhead" => Some(neolang_timer_overhead as *const () as usize),
+        "neolang_profile_enter" | "profile_enter" => Some(neolang_profile_enter as *const () as usize),
+        "neolang_profile_exit" | "profile_exit" => Some(neolang_profile_exit as *const () as usize),
+        "neolang_profile_start" | "profile_start" => Some(neolang_profile_start as *const () as usize),
+        "neolang_profile_stop" | "profile_stop" => Some(neolang_profile_stop as *const () as usize),
+        "neolang_profile_dump_summary" | "profile_dump_summary" => Some(neolang_profile_dump_summary as *const () as usize),
+        "neolang_profile_dump_chrome_trace" | "profile_dump_chrome_trace" => Some(neolang_profile_dump_chrome_trace as *const () as usize),
+        "neolang_profile_dump_flamegraph" | "profile_dump_flamegraph" => Some(neolang_profile_dump_flamegraph as *const () as usize),
+        "neolang_profile_is_active" | "profile_is_active" => Some(neolang_profile_is_active as *const () as usize),
 
         #[cfg(feature = "window")]
         "neolang_window_create" => Some(crate::runtime_window::neolang_window_create as *const () as usize),
@@ -646,6 +738,30 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("reflect_set".to_string(), neolang_reflect_set_field_i64 as *const () as usize);
     map.insert("neolang_print_reflected".to_string(), neolang_print_reflected as *const () as usize);
     map.insert("reflect_print".to_string(), neolang_print_reflected as *const () as usize);
+    map.insert("neolang_clock_cycles".to_string(), neolang_clock_cycles as *const () as usize);
+    map.insert("clock_cycles".to_string(), neolang_clock_cycles as *const () as usize);
+    map.insert("neolang_clock_nanos".to_string(), neolang_clock_nanos as *const () as usize);
+    map.insert("clock_nanos".to_string(), neolang_clock_nanos as *const () as usize);
+    map.insert("neolang_clock_frequency".to_string(), neolang_clock_frequency as *const () as usize);
+    map.insert("clock_frequency".to_string(), neolang_clock_frequency as *const () as usize);
+    map.insert("neolang_timer_overhead".to_string(), neolang_timer_overhead as *const () as usize);
+    map.insert("timer_overhead".to_string(), neolang_timer_overhead as *const () as usize);
+    map.insert("neolang_profile_enter".to_string(), neolang_profile_enter as *const () as usize);
+    map.insert("profile_enter".to_string(), neolang_profile_enter as *const () as usize);
+    map.insert("neolang_profile_exit".to_string(), neolang_profile_exit as *const () as usize);
+    map.insert("profile_exit".to_string(), neolang_profile_exit as *const () as usize);
+    map.insert("neolang_profile_start".to_string(), neolang_profile_start as *const () as usize);
+    map.insert("profile_start".to_string(), neolang_profile_start as *const () as usize);
+    map.insert("neolang_profile_stop".to_string(), neolang_profile_stop as *const () as usize);
+    map.insert("profile_stop".to_string(), neolang_profile_stop as *const () as usize);
+    map.insert("neolang_profile_dump_summary".to_string(), neolang_profile_dump_summary as *const () as usize);
+    map.insert("profile_dump_summary".to_string(), neolang_profile_dump_summary as *const () as usize);
+    map.insert("neolang_profile_dump_chrome_trace".to_string(), neolang_profile_dump_chrome_trace as *const () as usize);
+    map.insert("profile_dump_chrome_trace".to_string(), neolang_profile_dump_chrome_trace as *const () as usize);
+    map.insert("neolang_profile_dump_flamegraph".to_string(), neolang_profile_dump_flamegraph as *const () as usize);
+    map.insert("profile_dump_flamegraph".to_string(), neolang_profile_dump_flamegraph as *const () as usize);
+    map.insert("neolang_profile_is_active".to_string(), neolang_profile_is_active as *const () as usize);
+    map.insert("profile_is_active".to_string(), neolang_profile_is_active as *const () as usize);
 
     #[cfg(feature = "window")]
     {
