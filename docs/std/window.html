@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>std::window - NeoLang Documentation</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+
+  <!-- Left Sidebar Navigation -->
+  <nav class="sidebar">
+    <div class="sidebar-header">
+      <a href="../index.html" class="sidebar-brand">
+        <div class="sidebar-logo">N</div>
+        <span class="sidebar-title">NeoLang</span>
+        <span class="sidebar-version">v0.1.0</span>
+      </a>
+    </div>
+
+    <div class="sidebar-search-box">
+      <div class="search-input-wrapper">
+        <input type="text" class="sidebar-search-input" placeholder="Search docs..." />
+        <span class="search-key-hint">S</span>
+      </div>
+    </div>
+
+    <div class="sidebar-menu">
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Language Reference</p>
+        <ul class="sidebar-links">
+          <li><a href="../lang/types.html">Primitive Types</a></li>
+          <li><a href="../lang/slices.html">Slices [T]</a></li>
+          <li><a href="../lang/structs.html">Structs</a></li>
+          <li><a href="../lang/enums.html">Enums & ADTs</a></li>
+          <li><a href="../lang/flags.html">Flags (Bitmasks)</a></li>
+          <li><a href="../lang/control-flow.html">Control Flow & Match</a></li>
+          <li><a href="../lang/functions.html">Functions & Builders</a></li>
+          <li><a href="../lang/tables-and-handles.html">Tables & Handles</a></li>
+          <li><a href="../lang/views.html">Sub-Table Views</a></li>
+          <li><a href="../lang/systems-pipelines.html">Systems & Pipelines</a></li>
+          <li><a href="../lang/simd.html">SIMD Reductions</a></li>
+          <li><a href="../lang/ownership-borrowing.html">Affine Ownership</a></li>
+          <li><a href="../lang/scopes-containers.html">Scopes & Arenas</a></li>
+          <li><a href="../lang/concurrency.html">Concurrency Runtime</a></li>
+          <li><a href="../lang/reflection.html">Reflection & Metaprog</a></li>
+          <li><a href="../lang/profiling.html">Profiling & Timers</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">On This Page</p>
+        <ul class="sidebar-links in-page-toc">
+          <li><a href="#window-struct">Struct Window</a></li>
+          <li><a href="#lifecycle">Creation & Presentation</a></li>
+          <li><a href="#drawing">2D Framebuffer Drawing</a></li>
+          <li><a href="#input">Input Queries</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Standard Library</p>
+        <ul class="sidebar-links">
+          <li><a href="core.html">std::core</a></li>
+          <li><a href="window.html" class="active">std::window</a></li>
+          <li><a href="ui.html">std::ui (NeoUI)</a></li>
+        </ul>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Main Content Wrapper -->
+  <div class="main-wrapper">
+    <header class="top-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">neolang</a>
+        <span class="separator">::</span>
+        <a href="window.html">std</a>
+        <span class="separator">::</span>
+        <span class="current">window</span>
+      </div>
+      <div class="top-bar-actions">
+        <span class="top-badge">Module std::window</span>
+      </div>
+    </header>
+
+    <main class="content">
+      <div class="item-header">
+        <div class="item-category">Standard Module</div>
+        <h1 class="item-title">Module <code>std::window</code></h1>
+      </div>
+
+      <div class="rustdoc-decl">
+        <code><span class="kw">use</span> <span class="field">window</span> — Native OS window creation, software framebuffer rendering, VSync, and keyboard/mouse event handling.</code>
+      </div>
+
+      <div class="doc-section">
+        <p>
+          The <code>std::window</code> module interfaces with the underlying operating system window server (Win32 on Windows, Cocoa on macOS, X11/Wayland on Linux) through <code>minwin</code>. It provides a direct 32-bit ARGB software framebuffer, hardware event polling, and delta-timing without external dependencies.
+        </p>
+      </div>
+
+      <!-- Struct Window -->
+      <div class="doc-section">
+        <h2 class="section-heading" id="window-struct">
+          Struct <code>Window</code>
+          <a class="anchor" href="#window-struct">#</a>
+        </h2>
+        <div class="rustdoc-decl">
+          <code><span class="kw">struct</span> <span class="ty">Window</span>:<br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="field">handle</span>: <span class="ty">i64</span></code>
+        </div>
+        <p>
+          An opaque handle representing an OS window instance.
+        </p>
+      </div>
+
+      <!-- Lifecycle Example -->
+      <div class="doc-section">
+        <h2 class="section-heading" id="lifecycle">
+          Window Lifecycle Example
+          <a class="anchor" href="#lifecycle">#</a>
+        </h2>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">use</span> <span class="field">window</span>
+
+<span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
+    <span class="field">win</span> = <span class="fn">window_create</span>(<span class="str">"My NeoLang Game"</span>, <span class="num">800</span>, <span class="num">600</span>)
+
+    <span class="kw">loop</span> <span class="field">frame</span> <span class="kw">in</span> <span class="num">0</span>..<span class="num">1000000</span>:
+        <span class="kw">if</span> !<span class="fn">is_open</span>(<span class="field">win</span>) || <span class="fn">is_escape_pressed</span>(<span class="field">win</span>):
+            <span class="kw">break</span>
+
+        <span class="fn">poll_events</span>(<span class="field">win</span>)
+
+        <span class="com"># Clear screen with dark slate color</span>
+        <span class="fn">clear</span>(<span class="field">win</span>, <span class="num">0x141820</span>)
+
+        <span class="com"># Draw filled rectangle (x=100, y=100, w=200, h=150, color=0x58a6ff)</span>
+        <span class="fn">fill_rect</span>(<span class="field">win</span>, <span class="num">100</span>, <span class="num">100</span>, <span class="num">200</span>, <span class="num">150</span>, <span class="num">0x58a6ff</span>)
+
+        <span class="fn">present</span>(<span class="field">win</span>)
+        <span class="fn">wait_for_vsync</span>(<span class="field">win</span>)
+
+    <span class="kw">return</span> <span class="num">0</span></code></pre>
+        </div>
+      </div>
+
+      <!-- Functions Table -->
+      <div class="doc-section">
+        <h2 class="section-heading" id="drawing">
+          Framebuffer & Drawing Functions
+          <a class="anchor" href="#drawing">#</a>
+        </h2>
+        <table class="item-table">
+          <thead>
+            <tr>
+              <th>Function</th>
+              <th>Signature</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>window_create</code></td>
+              <td><code>window_create(title: str, width: i32, height: i32) -> Window</code></td>
+              <td>Initializes a native OS window with the given title and client dimensions.</td>
+            </tr>
+            <tr>
+              <td><code>is_open</code></td>
+              <td><code>is_open(win: Window) -> bool</code></td>
+              <td>Returns <code>true</code> if the window has not been closed by the user or OS.</td>
+            </tr>
+            <tr>
+              <td><code>poll_events</code></td>
+              <td><code>poll_events(win: Window)</code></td>
+              <td>Pumps OS event queues and updates input keystrokes and mouse state.</td>
+            </tr>
+            <tr>
+              <td><code>clear</code></td>
+              <td><code>clear(win: Window, color: i32)</code></td>
+              <td>Fills the entire backbuffer with an ARGB 32-bit hex color (e.g. <code>0xFF112233</code>).</td>
+            </tr>
+            <tr>
+              <td><code>fill_rect</code></td>
+              <td><code>fill_rect(win: Window, x: i32, y: i32, w: i32, h: i32, color: i32)</code></td>
+              <td>Draws a solid filled rectangle clipped to the framebuffer boundaries.</td>
+            </tr>
+            <tr>
+              <td><code>set_pixel</code></td>
+              <td><code>set_pixel(win: Window, x: i32, y: i32, color: i32)</code></td>
+              <td>Sets a single pixel in the framebuffer.</td>
+            </tr>
+            <tr>
+              <td><code>present</code></td>
+              <td><code>present(win: Window)</code></td>
+              <td>Blits the backbuffer to the physical display.</td>
+            </tr>
+            <tr>
+              <td><code>wait_for_vsync</code></td>
+              <td><code>wait_for_vsync(win: Window)</code></td>
+              <td>Blocks until the next vertical blanking interval to eliminate screen tearing.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Input Table -->
+      <div class="doc-section">
+        <h2 class="section-heading" id="input">
+          Keyboard & Mouse Input Queries
+          <a class="anchor" href="#input">#</a>
+        </h2>
+        <table class="item-table">
+          <thead>
+            <tr>
+              <th>Function</th>
+              <th>Signature</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>is_key_down</code></td>
+              <td><code>is_key_down(win: Window, key: i32) -> bool</code></td>
+              <td>Returns <code>true</code> continuously while key is held down.</td>
+            </tr>
+            <tr>
+              <td><code>is_key_pressed</code></td>
+              <td><code>is_key_pressed(win: Window, key: i32) -> bool</code></td>
+              <td>Returns <code>true</code> only on the first frame key transitioned to pressed.</td>
+            </tr>
+            <tr>
+              <td><code>is_key_released</code></td>
+              <td><code>is_key_released(win: Window, key: i32) -> bool</code></td>
+              <td>Returns <code>true</code> only on the frame key transitioned to released.</td>
+            </tr>
+            <tr>
+              <td><code>mouse_x</code> / <code>mouse_y</code></td>
+              <td><code>mouse_x(win: Window) -> i32</code></td>
+              <td>Returns the current cursor position in physical pixels relative to top-left of window.</td>
+            </tr>
+            <tr>
+              <td><code>is_mouse_down</code></td>
+              <td><code>is_mouse_down(win: Window, button: i32) -> bool</code></td>
+              <td>Returns <code>true</code> if mouse button (0=left, 1=right) is held down.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <script src="../search-index.js"></script>
+  <script src="../search.js"></script>
+</body>
+</html>

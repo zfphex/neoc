@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tables & Generational Handles - NeoLang Documentation</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+
+  <!-- Left Sidebar Navigation -->
+  <nav class="sidebar">
+    <div class="sidebar-header">
+      <a href="../index.html" class="sidebar-brand">
+        <div class="sidebar-logo">N</div>
+        <span class="sidebar-title">NeoLang</span>
+        <span class="sidebar-version">v0.1.0</span>
+      </a>
+    </div>
+
+    <div class="sidebar-search-box">
+      <div class="search-input-wrapper">
+        <input type="text" class="sidebar-search-input" placeholder="Search docs..." />
+        <span class="search-key-hint">S</span>
+      </div>
+    </div>
+
+    <div class="sidebar-menu">
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Language Reference</p>
+        <ul class="sidebar-links">
+          <li><a href="types.html">Primitive Types</a></li>
+          <li><a href="slices.html">Slices [T]</a></li>
+          <li><a href="structs.html">Structs</a></li>
+          <li><a href="enums.html">Enums & ADTs</a></li>
+          <li><a href="flags.html">Flags (Bitmasks)</a></li>
+          <li><a href="control-flow.html">Control Flow & Match</a></li>
+          <li><a href="functions.html">Functions & Builders</a></li>
+          <li><a href="tables-and-handles.html" class="active">Tables & Handles</a></li>
+          <li><a href="views.html">Sub-Table Views</a></li>
+          <li><a href="systems-pipelines.html">Systems & Pipelines</a></li>
+          <li><a href="simd.html">SIMD Reductions</a></li>
+          <li><a href="ownership-borrowing.html">Affine Ownership</a></li>
+          <li><a href="scopes-containers.html">Scopes & Arenas</a></li>
+          <li><a href="concurrency.html">Concurrency Runtime</a></li>
+          <li><a href="reflection.html">Reflection & Metaprog</a></li>
+          <li><a href="profiling.html">Profiling & Timers</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">On This Page</p>
+        <ul class="sidebar-links in-page-toc">
+          <li><a href="#soa-layout">Structure of Arrays (SoA)</a></li>
+          <li><a href="#generational-handles">Generational Handles</a></li>
+          <li><a href="#lifecycle">Lifecycle (spawn & destroy)</a></li>
+          <li><a href="#safety">Handle Validation Safety</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Standard Library</p>
+        <ul class="sidebar-links">
+          <li><a href="../std/core.html">std::core</a></li>
+          <li><a href="../std/window.html">std::window</a></li>
+          <li><a href="../std/ui.html">std::ui (NeoUI)</a></li>
+        </ul>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Main Content Wrapper -->
+  <div class="main-wrapper">
+    <header class="top-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">neolang</a>
+        <span class="separator">::</span>
+        <a href="tables-and-handles.html">lang</a>
+        <span class="separator">::</span>
+        <span class="current">tables-and-handles</span>
+      </div>
+      <div class="top-bar-actions">
+        <span class="top-badge">Data-Oriented Design</span>
+      </div>
+    </header>
+
+    <main class="content">
+      <div class="item-header">
+        <div class="item-category">DOD Declaration</div>
+        <h1 class="item-title">Tables & Generational Handles</h1>
+      </div>
+
+      <div class="rustdoc-decl">
+        <code><span class="kw">table</span> <span class="ty">Name</span>(<span class="field">cap</span> = <span class="num">N</span>):<br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="field">column1</span>: <span class="ty">Type1</span><br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="field">column2</span>: <span class="ty">Type2</span></code>
+      </div>
+
+      <div class="doc-section">
+        <p>
+          In NeoLang, <code>table</code> is a first-class language primitive for Data-Oriented Design (DOD). Unlike conventional arrays of objects (Array of Structures / AoS), a table stores each field in a separate, contiguous column array (Structure of Arrays / SoA). This guarantees optimal L1/L2 data cache utilization and facilitates zero-cost auto-vectorization.
+        </p>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="generational-handles">
+          Generational Handles & Memory Safety
+          <a class="anchor" href="#generational-handles">#</a>
+        </h2>
+        <p>
+          Entities inside a table are referenced via 64-bit <strong>generational handles</strong> rather than raw pointers. A handle encodes:
+        </p>
+        <ul>
+          <li><strong>Slot Index (32 bits)</strong>: Position in the internal dense/sparse index table.</li>
+          <li><strong>Generation (32 bits)</strong>: Incremented each time a slot is freed and re-allocated.</li>
+        </ul>
+        <p>
+          When you destroy an entity, its slot generation increments. Any subsequent access with an old handle fails the generational check (<code>if enemy in enemies[h]: ...</code>), completely eliminating use-after-free and dangling pointer bugs.
+        </p>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="examples">
+          Code Example
+          <a class="anchor" href="#examples">#</a>
+        </h2>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">table</span> <span class="ty">Enemies</span>(<span class="field">cap</span> = <span class="num">16</span>):
+    <span class="field">health</span>: <span class="ty">f32</span>
+    <span class="field">armor</span>: <span class="ty">f32</span>
+
+<span class="kw">fn</span> <span class="fn">check_handle</span>(<span class="field">enemies</span>: <span class="ty">Enemies</span>, <span class="field">h</span>: <span class="ty">i32</span>) -> <span class="ty">i32</span>:
+    <span class="com"># Generational membership check</span>
+    <span class="kw">if</span> <span class="field">enemy</span> <span class="kw">in</span> <span class="field">enemies</span>[<span class="field">h</span>]:
+        <span class="kw">return</span> <span class="num">100</span>
+    <span class="kw">else</span>:
+        <span class="kw">return</span> <span class="num">0</span>
+
+<span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
+    <span class="field">enemies</span> = <span class="ty">Enemies</span>()
+    <span class="field">h1</span> = <span class="field">enemies</span>.<span class="fn">spawn</span>()
+
+    <span class="field">r1</span> = <span class="fn">check_handle</span>(<span class="field">enemies</span>, <span class="field">h1</span>) <span class="com"># Returns 100</span>
+    <span class="field">enemies</span>.<span class="fn">destroy</span>(<span class="field">h1</span>)
+    <span class="field">r2</span> = <span class="fn">check_handle</span>(<span class="field">enemies</span>, <span class="field">h1</span>) <span class="com"># Returns 0 (safely detected as dead!)</span>
+
+    <span class="fn">print</span>(<span class="field">r1</span>)
+    <span class="fn">print</span>(<span class="field">r2</span>)
+    <span class="kw">return</span> <span class="field">r1</span> + <span class="field">r2</span></code></pre>
+        </div>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="lifecycle">
+          Table Methods
+          <a class="anchor" href="#lifecycle">#</a>
+        </h2>
+        <table class="item-table">
+          <thead>
+            <tr>
+              <th>Method</th>
+              <th>Signature</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>.spawn()</code></td>
+              <td><code>tbl.spawn() -> i32 / u64</code></td>
+              <td>Allocates a free slot and returns a new generational handle.</td>
+            </tr>
+            <tr>
+              <td><code>.destroy(h)</code></td>
+              <td><code>tbl.destroy(handle) -> bool</code></td>
+              <td>Frees the slot and increments the slot generation counter.</td>
+            </tr>
+            <tr>
+              <td><code>in tbl[h]</code></td>
+              <td><code>if x in tbl[h]: ...</code></td>
+              <td>Checks whether handle <code>h</code> is still valid and alive in table <code>tbl</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <script src="../search-index.js"></script>
+  <script src="../search.js"></script>
+</body>
+</html>

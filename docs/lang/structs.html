@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Structs - NeoLang Documentation</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+
+  <!-- Left Sidebar Navigation -->
+  <nav class="sidebar">
+    <div class="sidebar-header">
+      <a href="../index.html" class="sidebar-brand">
+        <div class="sidebar-logo">N</div>
+        <span class="sidebar-title">NeoLang</span>
+        <span class="sidebar-version">v0.1.0</span>
+      </a>
+    </div>
+
+    <div class="sidebar-search-box">
+      <div class="search-input-wrapper">
+        <input type="text" class="sidebar-search-input" placeholder="Search docs..." />
+        <span class="search-key-hint">S</span>
+      </div>
+    </div>
+
+    <div class="sidebar-menu">
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Language Reference</p>
+        <ul class="sidebar-links">
+          <li><a href="types.html">Primitive Types</a></li>
+          <li><a href="slices.html">Slices [T]</a></li>
+          <li><a href="structs.html" class="active">Structs</a></li>
+          <li><a href="enums.html">Enums & ADTs</a></li>
+          <li><a href="flags.html">Flags (Bitmasks)</a></li>
+          <li><a href="control-flow.html">Control Flow & Match</a></li>
+          <li><a href="functions.html">Functions & Builders</a></li>
+          <li><a href="tables-and-handles.html">Tables & Handles</a></li>
+          <li><a href="views.html">Sub-Table Views</a></li>
+          <li><a href="systems-pipelines.html">Systems & Pipelines</a></li>
+          <li><a href="simd.html">SIMD Reductions</a></li>
+          <li><a href="ownership-borrowing.html">Affine Ownership</a></li>
+          <li><a href="scopes-containers.html">Scopes & Arenas</a></li>
+          <li><a href="concurrency.html">Concurrency Runtime</a></li>
+          <li><a href="reflection.html">Reflection & Metaprog</a></li>
+          <li><a href="profiling.html">Profiling & Timers</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">On This Page</p>
+        <ul class="sidebar-links in-page-toc">
+          <li><a href="#declaration">Declaration</a></li>
+          <li><a href="#instantiation">Named & Positional Init</a></li>
+          <li><a href="#mutation">Field Mutation</a></li>
+          <li><a href="#memory-layout">Memory Layout & ABI</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Standard Library</p>
+        <ul class="sidebar-links">
+          <li><a href="../std/core.html">std::core</a></li>
+          <li><a href="../std/window.html">std::window</a></li>
+          <li><a href="../std/ui.html">std::ui (NeoUI)</a></li>
+        </ul>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Main Content Wrapper -->
+  <div class="main-wrapper">
+    <header class="top-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">neolang</a>
+        <span class="separator">::</span>
+        <a href="structs.html">lang</a>
+        <span class="separator">::</span>
+        <span class="current">structs</span>
+      </div>
+      <div class="top-bar-actions">
+        <span class="top-badge">Composite Types</span>
+      </div>
+    </header>
+
+    <main class="content">
+      <div class="item-header">
+        <div class="item-category">Declaration Keyword</div>
+        <h1 class="item-title"><code>struct</code></h1>
+      </div>
+
+      <div class="rustdoc-decl">
+        <code><span class="kw">struct</span> <span class="ty">Name</span>:<br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="field">field1</span>: <span class="ty">Type1</span><br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="field">field2</span>: <span class="ty">Type2</span></code>
+      </div>
+
+      <div class="doc-section">
+        <p>
+          Structs are user-defined composite types that group related data fields together into a contiguous memory block.
+          They use indentation blocks to declare fields and support both named and positional construction syntax.
+        </p>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="declaration">
+          Declaration & Instantiation
+          <a class="anchor" href="#declaration">#</a>
+        </h2>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">Vec2</span>:
+    <span class="field">x</span>: <span class="ty">i32</span>
+    <span class="field">y</span>: <span class="ty">i32</span>
+
+<span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
+    <span class="com"># 1. Named constructor initialization</span>
+    <span class="field">v1</span> = <span class="ty">Vec2</span>(<span class="field">x</span>: <span class="num">10</span>, <span class="field">y</span>: <span class="num">20</span>)
+
+    <span class="com"># 2. Positional constructor initialization</span>
+    <span class="field">v2</span> = <span class="ty">Vec2</span>(<span class="num">30</span>, <span class="num">40</span>)
+
+    <span class="com"># 3. Field mutation</span>
+    <span class="field">v1</span>.<span class="field">x</span> += <span class="num">5</span>
+    <span class="field">v2</span>.<span class="field">y</span> = <span class="num">50</span>
+
+    <span class="kw">return</span> <span class="field">v1</span>.<span class="field">x</span> + <span class="field">v1</span>.<span class="field">y</span> + <span class="field">v2</span>.<span class="field">x</span> + <span class="field">v2</span>.<span class="field">y</span></code></pre>
+        </div>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="memory-layout">
+          Memory Layout & Alignment
+          <a class="anchor" href="#memory-layout">#</a>
+        </h2>
+        <p>
+          Struct fields are placed sequentially in memory following natural platform alignment rules:
+        </p>
+        <table class="item-table">
+          <thead>
+            <tr>
+              <th>Field Type</th>
+              <th>Natural Alignment</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>i8</code>, <code>u8</code>, <code>bool</code></td>
+              <td>1 byte</td>
+              <td>Aligned to any byte boundary</td>
+            </tr>
+            <tr>
+              <td><code>i16</code>, <code>u16</code></td>
+              <td>2 bytes</td>
+              <td>Aligned to 2-byte multiples</td>
+            </tr>
+            <tr>
+              <td><code>i32</code>, <code>u32</code>, <code>f32</code></td>
+              <td>4 bytes</td>
+              <td>Aligned to 4-byte multiples</td>
+            </tr>
+            <tr>
+              <td><code>i64</code>, <code>u64</code>, <code>f64</code>, <code>str</code></td>
+              <td>8 bytes</td>
+              <td>Aligned to 8-byte multiples</td>
+            </tr>
+            <tr>
+              <td><code>[T]</code> (Slice)</td>
+              <td>8 bytes</td>
+              <td>Total 16 bytes (ptr: 8 bytes, len: 8 bytes)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="ufcs">
+          Methods via Uniform Function Call Syntax (UFCS)
+          <a class="anchor" href="#ufcs">#</a>
+        </h2>
+        <p>
+          In NeoLang, any function whose first parameter matches the struct type can be called using method dot-syntax:
+        </p>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">Point</span>:
+    <span class="field">x</span>: <span class="ty">i32</span>
+    <span class="field">y</span>: <span class="ty">i32</span>
+
+<span class="kw">fn</span> <span class="fn">manhattan_distance</span>(<span class="field">p</span>: <span class="ty">Point</span>) -> <span class="ty">i32</span>:
+    <span class="kw">return</span> <span class="field">p</span>.<span class="field">x</span> + <span class="field">p</span>.<span class="field">y</span>
+
+<span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
+    <span class="field">pt</span> = <span class="ty">Point</span>(<span class="num">15</span>, <span class="num">25</span>)
+    <span class="com"># Called cleanly as pt.manhattan_distance()</span>
+    <span class="field">dist</span> = <span class="field">pt</span>.<span class="fn">manhattan_distance</span>()
+    <span class="kw">return</span> <span class="field">dist</span></code></pre>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="../search-index.js"></script>
+  <script src="../search.js"></script>
+</body>
+</html>

@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Enums & ADTs - NeoLang Documentation</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+
+  <!-- Left Sidebar Navigation -->
+  <nav class="sidebar">
+    <div class="sidebar-header">
+      <a href="../index.html" class="sidebar-brand">
+        <div class="sidebar-logo">N</div>
+        <span class="sidebar-title">NeoLang</span>
+        <span class="sidebar-version">v0.1.0</span>
+      </a>
+    </div>
+
+    <div class="sidebar-search-box">
+      <div class="search-input-wrapper">
+        <input type="text" class="sidebar-search-input" placeholder="Search docs..." />
+        <span class="search-key-hint">S</span>
+      </div>
+    </div>
+
+    <div class="sidebar-menu">
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Language Reference</p>
+        <ul class="sidebar-links">
+          <li><a href="types.html">Primitive Types</a></li>
+          <li><a href="slices.html">Slices [T]</a></li>
+          <li><a href="structs.html">Structs</a></li>
+          <li><a href="enums.html" class="active">Enums & ADTs</a></li>
+          <li><a href="flags.html">Flags (Bitmasks)</a></li>
+          <li><a href="control-flow.html">Control Flow & Match</a></li>
+          <li><a href="functions.html">Functions & Builders</a></li>
+          <li><a href="tables-and-handles.html">Tables & Handles</a></li>
+          <li><a href="views.html">Sub-Table Views</a></li>
+          <li><a href="systems-pipelines.html">Systems & Pipelines</a></li>
+          <li><a href="simd.html">SIMD Reductions</a></li>
+          <li><a href="ownership-borrowing.html">Affine Ownership</a></li>
+          <li><a href="scopes-containers.html">Scopes & Arenas</a></li>
+          <li><a href="concurrency.html">Concurrency Runtime</a></li>
+          <li><a href="reflection.html">Reflection & Metaprog</a></li>
+          <li><a href="profiling.html">Profiling & Timers</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">On This Page</p>
+        <ul class="sidebar-links in-page-toc">
+          <li><a href="#declaration">Declaration</a></li>
+          <li><a href="#payloads">Payload Variants</a></li>
+          <li><a href="#matching">Pattern Matching</a></li>
+          <li><a href="#memory-layout">Tagged Union Layout</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Standard Library</p>
+        <ul class="sidebar-links">
+          <li><a href="../std/core.html">std::core</a></li>
+          <li><a href="../std/window.html">std::window</a></li>
+          <li><a href="../std/ui.html">std::ui (NeoUI)</a></li>
+        </ul>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Main Content Wrapper -->
+  <div class="main-wrapper">
+    <header class="top-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">neolang</a>
+        <span class="separator">::</span>
+        <a href="enums.html">lang</a>
+        <span class="separator">::</span>
+        <span class="current">enums</span>
+      </div>
+      <div class="top-bar-actions">
+        <span class="top-badge">Algebraic Data Types</span>
+      </div>
+    </header>
+
+    <main class="content">
+      <div class="item-header">
+        <div class="item-category">Declaration Keyword</div>
+        <h1 class="item-title"><code>enum</code></h1>
+      </div>
+
+      <div class="rustdoc-decl">
+        <code><span class="kw">enum</span> <span class="ty">Name</span>:<br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="field">Variant1</span><br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="field">Variant2</span>(<span class="ty">PayloadType</span>)</code>
+      </div>
+
+      <div class="doc-section">
+        <p>
+          Enums in NeoLang are first-class Algebraic Data Types (sum types / tagged unions). An enum instance represents a value that is one of several possible variants, with optional associated payload data.
+        </p>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="declaration">
+          Declaration & Pattern Matching
+          <a class="anchor" href="#declaration">#</a>
+        </h2>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">enum</span> <span class="ty">Status</span>:
+    <span class="field">Pending</span>
+    <span class="field">Active</span>
+    <span class="field">Error</span>(<span class="ty">i32</span>)
+
+<span class="kw">fn</span> <span class="fn">handle_status</span>(<span class="field">s</span>: <span class="ty">Status</span>) -> <span class="ty">i32</span>:
+    <span class="kw">match</span> <span class="field">s</span>:
+        <span class="ty">Status</span>.<span class="field">Pending</span>:
+            <span class="kw">return</span> <span class="num">1</span>
+        <span class="ty">Status</span>.<span class="field">Active</span>:
+            <span class="kw">return</span> <span class="num">2</span>
+        <span class="ty">Status</span>.<span class="field">Error</span>(<span class="field">code</span>):
+            <span class="kw">return</span> <span class="field">code</span>
+
+<span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
+    <span class="field">s1</span> = <span class="ty">Status</span>.<span class="field">Pending</span>
+    <span class="field">s2</span> = <span class="ty">Status</span>.<span class="field">Active</span>
+    <span class="field">s3</span> = <span class="ty">Status</span>.<span class="field">Error</span>(<span class="num">404</span>)
+
+    <span class="field">r1</span> = <span class="fn">handle_status</span>(<span class="field">s1</span>)
+    <span class="field">r2</span> = <span class="fn">handle_status</span>(<span class="field">s2</span>)
+    <span class="field">r3</span> = <span class="fn">handle_status</span>(<span class="field">s3</span>)
+
+    <span class="kw">return</span> <span class="field">r1</span> + <span class="field">r2</span> + <span class="field">r3</span></code></pre>
+        </div>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="memory-layout">
+          Memory Layout & Discriminant
+          <a class="anchor" href="#memory-layout">#</a>
+        </h2>
+        <p>
+          Enums are stored as tagged unions:
+        </p>
+        <table class="item-table">
+          <thead>
+            <tr>
+              <th>Component</th>
+              <th>Size</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>discriminant</code></td>
+              <td>4 or 8 bytes</td>
+              <td>Integer tag identifying which variant is currently active (0, 1, 2, ...).</td>
+            </tr>
+            <tr>
+              <td><code>payload</code></td>
+              <td>Variable</td>
+              <td>Memory buffer sized to fit the largest payload variant, aligned accordingly.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <script src="../search-index.js"></script>
+  <script src="../search.js"></script>
+</body>
+</html>

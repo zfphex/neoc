@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Systems & Pipelines - NeoLang Documentation</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+
+  <!-- Left Sidebar Navigation -->
+  <nav class="sidebar">
+    <div class="sidebar-header">
+      <a href="../index.html" class="sidebar-brand">
+        <div class="sidebar-logo">N</div>
+        <span class="sidebar-title">NeoLang</span>
+        <span class="sidebar-version">v0.1.0</span>
+      </a>
+    </div>
+
+    <div class="sidebar-search-box">
+      <div class="search-input-wrapper">
+        <input type="text" class="sidebar-search-input" placeholder="Search docs..." />
+        <span class="search-key-hint">S</span>
+      </div>
+    </div>
+
+    <div class="sidebar-menu">
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Language Reference</p>
+        <ul class="sidebar-links">
+          <li><a href="types.html">Primitive Types</a></li>
+          <li><a href="slices.html">Slices [T]</a></li>
+          <li><a href="structs.html">Structs</a></li>
+          <li><a href="enums.html">Enums & ADTs</a></li>
+          <li><a href="flags.html">Flags (Bitmasks)</a></li>
+          <li><a href="control-flow.html">Control Flow & Match</a></li>
+          <li><a href="functions.html">Functions & Builders</a></li>
+          <li><a href="tables-and-handles.html">Tables & Handles</a></li>
+          <li><a href="views.html">Sub-Table Views</a></li>
+          <li><a href="systems-pipelines.html" class="active">Systems & Pipelines</a></li>
+          <li><a href="simd.html">SIMD Reductions</a></li>
+          <li><a href="ownership-borrowing.html">Affine Ownership</a></li>
+          <li><a href="scopes-containers.html">Scopes & Arenas</a></li>
+          <li><a href="concurrency.html">Concurrency Runtime</a></li>
+          <li><a href="reflection.html">Reflection & Metaprog</a></li>
+          <li><a href="profiling.html">Profiling & Timers</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">On This Page</p>
+        <ul class="sidebar-links in-page-toc">
+          <li><a href="#systems">Systems (sys)</a></li>
+          <li><a href="#pipelines">Pipelines (pipeline)</a></li>
+          <li><a href="#auto-batching">Hazard Auto-Batching</a></li>
+          <li><a href="#barriers">Synchronization Barriers</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">Standard Library</p>
+        <ul class="sidebar-links">
+          <li><a href="../std/core.html">std::core</a></li>
+          <li><a href="../std/window.html">std::window</a></li>
+          <li><a href="../std/ui.html">std::ui (NeoUI)</a></li>
+        </ul>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Main Content Wrapper -->
+  <div class="main-wrapper">
+    <header class="top-bar">
+      <div class="breadcrumbs">
+        <a href="../index.html">neolang</a>
+        <span class="separator">::</span>
+        <a href="systems-pipelines.html">lang</a>
+        <span class="separator">::</span>
+        <span class="current">systems-pipelines</span>
+      </div>
+      <div class="top-bar-actions">
+        <span class="top-badge">Concurrency Architecture</span>
+      </div>
+    </header>
+
+    <main class="content">
+      <div class="item-header">
+        <div class="item-category">DOD Concurrency</div>
+        <h1 class="item-title">Systems & Concurrent Pipelines</h1>
+      </div>
+
+      <div class="rustdoc-decl">
+        <code><span class="kw">sys</span> <span class="fn">name</span>(<span class="field">params</span>): ...<br>
+<span class="kw">pipeline</span> <span class="fn">name</span>(<span class="field">params</span>):<br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="fn">sys1</span>(...)<br>
+&nbsp;&nbsp;&nbsp;&nbsp;<span class="fn">sys2</span>(...)</code>
+      </div>
+
+      <div class="doc-section">
+        <p>
+          NeoLang introduces <code>sys</code> (systems) and <code>pipeline</code> to provide safe, automatic concurrency for game frames and physics engines. The compiler tracks column read/write access bitmasks for each system, automatically batches independent systems into concurrent worker threads, and inserts hardware synchronization barriers whenever hazards occur.
+        </p>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="code-example">
+          Hazard Auto-Batching Example
+          <a class="anchor" href="#code-example">#</a>
+        </h2>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">Vec2</span>:
+    <span class="field">x</span>: <span class="ty">f32</span>
+    <span class="field">y</span>: <span class="ty">f32</span>
+
+<span class="kw">table</span> <span class="ty">Particles</span>(<span class="field">cap</span> = <span class="num">1024</span>):
+    <span class="field">pos</span>: <span class="ty">Vec2</span>
+    <span class="field">vel</span>: <span class="ty">Vec2</span>
+    <span class="field">health</span>: <span class="ty">f32</span>
+
+<span class="com"># update_physics writes columns [pos.x, pos.y] (mask = 0b000011)</span>
+<span class="kw">sys</span> <span class="fn">update_physics</span>(<span class="mod">mut</span> <span class="field">p</span>: <span class="ty">Particles</span>, <span class="field">dt</span>: <span class="ty">f32</span>):
+    <span class="kw">loop</span> <span class="field">i</span> <span class="kw">in</span> <span class="num">0</span>..<span class="num">10</span>:
+        <span class="field">p</span>.<span class="field">pos</span>.<span class="field">x</span>[<span class="field">i</span>] += <span class="field">p</span>.<span class="field">vel</span>.<span class="field">x</span>[<span class="field">i</span>] * <span class="field">dt</span>
+        <span class="field">p</span>.<span class="field">pos</span>.<span class="field">y</span>[<span class="field">i</span>] += <span class="field">p</span>.<span class="field">vel</span>.<span class="field">y</span>[<span class="field">i</span>] * <span class="field">dt</span>
+
+<span class="com"># decay_health writes column [health] (mask = 0b010000)</span>
+<span class="com"># Column overlap with update_physics is ZERO!</span>
+<span class="kw">sys</span> <span class="fn">decay_health</span>(<span class="mod">mut</span> <span class="field">p</span>: <span class="ty">Particles</span>, <span class="field">rate</span>: <span class="ty">f32</span>):
+    <span class="kw">loop</span> <span class="field">i</span> <span class="kw">in</span> <span class="num">0</span>..<span class="num">10</span>:
+        <span class="field">p</span>.<span class="field">health</span>[<span class="field">i</span>] += <span class="field">rate</span>
+
+<span class="com"># render_particles reads columns [pos.x, pos.y, health]</span>
+<span class="com"># Overlaps with update_physics! Compiler inserts a barrier before this!</span>
+<span class="kw">sys</span> <span class="fn">render_particles</span>(<span class="mod">mut</span> <span class="field">p</span>: <span class="ty">Particles</span>):
+    <span class="kw">loop</span> <span class="field">i</span> <span class="kw">in</span> <span class="num">0</span>..<span class="num">10</span>:
+        <span class="field">p</span>.<span class="field">pos</span>.<span class="field">x</span>[<span class="field">i</span>] += <span class="field">p</span>.<span class="field">health</span>[<span class="field">i</span>]
+
+<span class="com"># The pipeline executes:</span>
+<span class="com"># Batch 1 (Concurrent): update_physics + decay_health</span>
+<span class="com"># --- BARRIER SYNCHRONIZATION ---</span>
+<span class="com"># Batch 2: render_particles</span>
+<span class="kw">pipeline</span> <span class="fn">simulate_frame</span>(<span class="field">p</span>: <span class="ty">Particles</span>, <span class="field">dt</span>: <span class="ty">f32</span>):
+    <span class="fn">update_physics</span>(<span class="field">p</span>, <span class="field">dt</span>)
+    <span class="fn">decay_health</span>(<span class="field">p</span>, <span class="num">0.5</span>)
+    <span class="fn">render_particles</span>(<span class="field">p</span>)</code></pre>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="../search-index.js"></script>
+  <script src="../search.js"></script>
+</body>
+</html>
