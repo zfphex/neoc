@@ -162,3 +162,50 @@ fn main() -> i32:
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_branch_folding_and_no_stack_spills() {
+    let src = r#"
+fn check(x: i32) -> i32:
+    if x > 10:
+        return 100
+    return 10
+
+fn add3(a: i32, b: i32, c: i32) -> i32:
+    return a + b + c
+"#;
+    let temp_dir = std::env::temp_dir().join("neolang_test_folding");
+    let _ = fs::create_dir_all(&temp_dir);
+    let temp_file = temp_dir.join("test_folding.neo");
+    fs::write(&temp_file, src).expect("write temp source");
+
+    let (module, sema, _arena, combined_src) =
+        Compiler::compile_project_file_for_target(&temp_file, false, TargetArch::AArch64)
+            .expect("compile success");
+
+    let opts = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("check".to_string()),
+        target: TargetArch::AArch64,
+    };
+    let asm_check = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts);
+    assert!(asm_check.contains("cmp"), "should contain cmp");
+    assert!(asm_check.contains("b.le"), "should branch with b.le directly without cset/tst");
+    assert!(!asm_check.contains("cset"), "should NOT contain cset boolean materialization");
+    assert!(!asm_check.contains("tst"), "should NOT contain tst");
+
+    let opts_add = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("add3".to_string()),
+        target: TargetArch::AArch64,
+    };
+    let asm_add = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts_add);
+    assert!(asm_add.contains("add"), "should contain add");
+    assert!(!asm_add.contains("str      x"), "a + b + c should NOT push operands to stack via str");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

@@ -240,7 +240,7 @@ pub fn decode_arm64(word: u32, offset: usize, symbols: &[SymbolInfo]) -> Decoded
             format!("0x{:x}", target)
         };
         let comment = if sym_name.is_none() {
-            Some(format!("offset 0x{:x}", target))
+            Some(format!("target: 0x{:x}", target))
         } else {
             None
         };
@@ -696,6 +696,17 @@ pub fn decode_arm64(word: u32, offset: usize, symbols: &[SymbolInfo]) -> Decoded
             comment: None,
         };
     }
+    if (word & 0xFFE0001F) == 0xD4000001 {
+        let imm16 = (word >> 5) & 0xFFFF;
+        return DecodedInst {
+            offset,
+            len: 4,
+            bytes,
+            mnemonic: "svc".into(),
+            operands: format!("#0x{:x}", imm16),
+            comment: None,
+        };
+    }
 
     // Fallback: raw instruction word
     DecodedInst {
@@ -748,6 +759,15 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
             0 => "eax", 1 => "ecx", 2 => "edx", 3 => "ebx", 4 => "esp", 5 => "ebp", 6 => "esi", 7 => "edi",
             8 => "r8d", 9 => "r9d", 10 => "r10d", 11 => "r11d", 12 => "r12d", 13 => "r13d", 14 => "r14d", 15 => "r15d",
             _ => "eax",
+        }
+    };
+
+    let reg_name8 = |r: u8, b: bool| -> &'static str {
+        let num = (r & 7) + if b { 8 } else { 0 };
+        match num {
+            0 => "al", 1 => "cl", 2 => "dl", 3 => "bl", 4 => "spl", 5 => "bpl", 6 => "sil", 7 => "dil",
+            8 => "r8b", 9 => "r9b", 10 => "r10b", 11 => "r11b", 12 => "r12b", 13 => "r13b", 14 => "r14b", 15 => "r15b",
+            _ => "al",
         }
     };
 
@@ -919,14 +939,14 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
                     let modrm = slice[idx];
                     idx += 1;
                     let rm = modrm & 7;
-                    let reg = reg_name64(rm, rex_b); // low byte
+                    let reg = reg_name8(rm, rex_b);
                     let mnemonic = format!("set{}", cond_str(b1));
                     return DecodedInst {
                         offset,
                         len: idx,
                         bytes: slice[..idx].to_vec(),
                         mnemonic,
-                        operands: format!("{}_byte", reg),
+                        operands: reg.into(),
                         comment: None,
                     };
                 }
@@ -939,13 +959,46 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
                     let reg = (modrm >> 3) & 7;
                     let rm = modrm & 7;
                     let r_dst = reg_name64(reg, rex_r);
-                    let r_src = reg_name64(rm, rex_b);
+                    let r_src = reg_name8(rm, rex_b);
                     return DecodedInst {
                         offset,
                         len: idx,
                         bytes: slice[..idx].to_vec(),
                         mnemonic: "movzx".into(),
-                        operands: format!("{}, {}l", r_dst, r_src),
+                        operands: format!("{}, {}", r_dst, r_src),
+                        comment: None,
+                    };
+                }
+            }
+            // imul r64, r/m64 (0x0F 0xAF)
+            0xAF => {
+                if idx < slice.len() {
+                    let modrm = slice[idx];
+                    idx += 1;
+                    let mode = (modrm >> 6) & 3;
+                    let reg = (modrm >> 3) & 7;
+                    let rm = modrm & 7;
+                    let r_dst = if rex_w { reg_name64(reg, rex_r) } else { reg_name32(reg, rex_r) };
+                    let r_src = if rex_w { reg_name64(rm, rex_b) } else { reg_name32(rm, rex_b) };
+                    let operands = if mode == 3 {
+                        format!("{}, {}", r_dst, r_src)
+                    } else if mode == 1 && idx < slice.len() {
+                        let disp = slice[idx] as i8 as i32;
+                        idx += 1;
+                        if disp == 0 { format!("{}, [{}]", r_dst, r_src) } else { format!("{}, [{} + {}]", r_dst, r_src, disp) }
+                    } else if mode == 2 && idx + 4 <= slice.len() {
+                        let disp = i32::from_le_bytes(slice[idx..idx + 4].try_into().unwrap());
+                        idx += 4;
+                        format!("{}, [{} + {}]", r_dst, r_src, disp)
+                    } else {
+                        format!("{}, [{}]", r_dst, r_src)
+                    };
+                    return DecodedInst {
+                        offset,
+                        len: idx,
+                        bytes: slice[..idx].to_vec(),
+                        mnemonic: "imul".into(),
+                        operands,
                         comment: None,
                     };
                 }
@@ -1048,6 +1101,48 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
                 comment: None,
             };
         }
+    }
+
+    // 5.6 Group 5 instructions: 0xFF /0 inc, /1 dec, /2 call, /4 jmp, /6 push
+    if b0 == 0xFF && idx < slice.len() {
+        let modrm = slice[idx];
+        let mode = (modrm >> 6) & 3;
+        let op = (modrm >> 3) & 7;
+        let rm = modrm & 7;
+        idx += 1;
+
+        let r_target = reg_name64(rm, rex_b);
+        let operands = if mode == 3 {
+            r_target.to_string()
+        } else if mode == 1 && idx < slice.len() {
+            let disp = slice[idx] as i8 as i32;
+            idx += 1;
+            if disp == 0 { format!("[{}]", r_target) } else { format!("[{} + {}]", r_target, disp) }
+        } else if mode == 2 && idx + 4 <= slice.len() {
+            let disp = i32::from_le_bytes(slice[idx..idx + 4].try_into().unwrap());
+            idx += 4;
+            format!("[{} + {}]", r_target, disp)
+        } else {
+            format!("[{}]", r_target)
+        };
+
+        let mnemonic = match op {
+            0 => "inc",
+            1 => "dec",
+            2 => "call",
+            4 => "jmp",
+            6 => "push",
+            _ => "op",
+        };
+
+        return DecodedInst {
+            offset,
+            len: idx,
+            bytes: slice[..idx].to_vec(),
+            mnemonic: mnemonic.into(),
+            operands,
+            comment: None,
+        };
     }
 
     // 6. Common ModR/M instructions: mov, add, sub, cmp, test, lea

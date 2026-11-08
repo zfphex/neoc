@@ -199,3 +199,36 @@ fn test_thirty_two_arguments_direct_call() {
     assert!(errors.is_empty(), "Errors: {:?}", errors);
     assert_eq!(code, (32 * 33) / 2); // 528
 }
+
+#[test]
+fn test_enum_return_abi_and_stack_preservation() {
+    let src = r#"
+enum Action:
+    Stop
+    Move(i32)
+
+fn get_action(cmd: i32) -> Action:
+    if cmd == 1:
+        return Action.Move(100)
+    else:
+        return Action.Stop
+
+fn eval_action(act: Action) -> i32:
+    match act:
+        Action.Move(dist):
+            return dist + 5
+        Action.Stop:
+            return 0
+
+fn clobber_stack(a: i32, b: i32, c: i32, d: i32) -> i32:
+    return a + b + c + d
+
+fn main() -> i32:
+    act = get_action(1)
+    _ = clobber_stack(99, 88, 77, 66)
+    return eval_action(act)
+"#;
+    let (code, errors) = run_source(src);
+    assert!(errors.is_empty(), "Errors: {:?}", errors);
+    assert_eq!(code, 105);
+}

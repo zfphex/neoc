@@ -255,6 +255,28 @@ impl Arm64Assembler {
         self.emit_u32(0xCB000000 | (rm << 16) | (rn << 5) | rd);
     }
 
+    pub fn add_reg_imm(&mut self, dst: AReg, src: AReg, imm: u32) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(src);
+        if imm <= 4095 {
+            self.emit_u32(0x91000000 | ((imm & 0xFFF) << 10) | (rn << 5) | rd);
+        } else {
+            self.mov_reg_imm64(AReg::X11, imm as u64);
+            self.add_reg_reg_3(dst, src, AReg::X11);
+        }
+    }
+
+    pub fn sub_reg_imm(&mut self, dst: AReg, src: AReg, imm: u32) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(src);
+        if imm <= 4095 {
+            self.emit_u32(0xD1000000 | ((imm & 0xFFF) << 10) | (rn << 5) | rd);
+        } else {
+            self.mov_reg_imm64(AReg::X11, imm as u64);
+            self.sub_reg_reg_3(dst, src, AReg::X11);
+        }
+    }
+
     pub fn imul_reg_reg(&mut self, dst: AReg, src: AReg) {
         self.mul_reg_reg_3(dst, dst, src);
     }
@@ -273,6 +295,14 @@ impl Arm64Assembler {
         let rm = Self::reg_num(b);
         // sdiv Xd, Xn, Xm
         self.emit_u32(0x9AC00C00 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn udiv_reg_reg(&mut self, dst: AReg, a: AReg, b: AReg) {
+        let rd = Self::reg_num(dst);
+        let rn = Self::reg_num(a);
+        let rm = Self::reg_num(b);
+        // udiv Xd, Xn, Xm
+        self.emit_u32(0x9AC00800 | (rm << 16) | (rn << 5) | rd);
     }
 
     pub fn msub_reg_reg(&mut self, dst: AReg, a: AReg, b: AReg, c: AReg) {
@@ -357,6 +387,17 @@ impl Arm64Assembler {
             self.emit_u32(0xF100001F | ((imm as u32) << 10) | (rn << 5));
         } else {
             self.mov_reg_imm64(AReg::X9, imm as u64);
+            self.cmp_reg_reg(a, AReg::X9);
+        }
+    }
+
+    pub fn cmp_reg_imm64(&mut self, a: AReg, imm: u64) {
+        let rn = Self::reg_num(a);
+        if imm <= 4095 {
+            // cmp Xn, #imm -> subs XZR, Xn, #imm
+            self.emit_u32(0xF100001F | ((imm as u32) << 10) | (rn << 5));
+        } else {
+            self.mov_reg_imm64(AReg::X9, imm);
             self.cmp_reg_reg(a, AReg::X9);
         }
     }
@@ -656,6 +697,13 @@ impl Arm64Assembler {
         self.code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
     }
 
+    pub fn patch_bl(&mut self, offset: usize, target: usize) {
+        let diff = (target as i64) - (offset as i64);
+        let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
+        let insn = 0x94000000 | imm26;
+        self.code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
     pub fn b_cond(&mut self, cond: ArmCond, word_offset: i32) {
         let imm19 = (word_offset as u32) & 0x7FFFF;
         let c = cond as u32;
@@ -719,6 +767,114 @@ impl Arm64Assembler {
                 }
             }
         }
+    }
+
+    pub fn emit_rt_print_newline(&mut self) {
+        // stp fp, lr, [sp, #-16]!
+        self.emit_u32(0xA9BF7BFD);
+        // mov fp, sp
+        self.emit_u32(0x910003FD);
+
+        // Store '\n' at [sp, #-16]!
+        self.mov_reg_imm64(AReg::X14, 10);
+        self.mov_mem_reg8(AReg::X29, -1, AReg::X14);
+
+        self.lea_reg_mem(AReg::X1, AReg::X29, -1); // buffer
+        self.mov_reg_imm64(AReg::X2, 1);           // len = 1
+        self.mov_reg_imm64(AReg::X0, 1);           // stdout
+
+        // macOS write syscall: 0x2000004
+        self.emit_u32(0xD2800090); // movz x16, #4
+        self.emit_u32(0xF2A04010); // movk x16, #0x200, lsl #16
+        self.emit_u32(0xD4001001); // svc #0x80
+
+        // ldp fp, lr, [sp], #16; ret
+        self.emit_u32(0xA8C17BFD);
+        self.emit_u32(0xD65F03C0);
+    }
+
+    pub fn emit_rt_print_i64(&mut self) {
+        // Input in x0: i64 to format and print with trailing newline
+        // stp fp, lr, [sp, #-48]!
+        self.emit_u32(0xA9BD7BFD);
+        // mov fp, sp
+        self.emit_u32(0x910003FD);
+
+        // Store '\n' (10) at [fp + 47]
+        self.mov_reg_imm64(AReg::X14, 10);
+        self.mov_mem_reg8(AReg::X29, 47, AReg::X14);
+        // x10 = fp + 47
+        self.lea_reg_mem(AReg::X10, AReg::X29, 47);
+
+        // If x0 == 0, print '0'
+        self.cmp_reg_imm32(AReg::X0, 0);
+        let jump_not_zero = self.code.len();
+        self.jcc_rel32(ArmCond::Ne, 0);
+
+        // Zero case: store '0' (48) at [x10 - 1]
+        self.lea_reg_mem(AReg::X10, AReg::X10, -1);
+        self.mov_reg_imm64(AReg::X14, 48);
+        self.mov_mem_reg8(AReg::X10, 0, AReg::X14);
+        let jump_do_write = self.code.len();
+        self.jmp_rel32(0);
+
+        // Non-zero:
+        let not_zero_target = self.code.len();
+        self.patch_b_cond(jump_not_zero, not_zero_target, ArmCond::Ne);
+
+        self.mov_reg_reg(AReg::X9, AReg::X0);
+        self.mov_reg_imm64(AReg::X12, 0); // is_negative = 0
+        self.cmp_reg_imm32(AReg::X9, 0);
+        let jump_not_neg = self.code.len();
+        self.jcc_rel32(ArmCond::Ge, 0);
+        self.mov_reg_imm64(AReg::X12, 1);
+        self.neg_reg(AReg::X9);
+
+        let not_neg_target = self.code.len();
+        self.patch_b_cond(jump_not_neg, not_neg_target, ArmCond::Ge);
+
+        // Div loop:
+        let div_loop_target = self.code.len();
+        self.mov_reg_imm64(AReg::X11, 10);
+        self.udiv_reg_reg(AReg::X13, AReg::X9, AReg::X11);
+        self.msub_reg_reg(AReg::X14, AReg::X13, AReg::X11, AReg::X9);
+        self.lea_reg_mem(AReg::X14, AReg::X14, 48); // + '0'
+        self.lea_reg_mem(AReg::X10, AReg::X10, -1);
+        self.mov_mem_reg8(AReg::X10, 0, AReg::X14);
+        self.mov_reg_reg(AReg::X9, AReg::X13);
+        self.cmp_reg_imm32(AReg::X9, 0);
+        let jump_loop_again = self.code.len();
+        self.jcc_rel32(ArmCond::Ne, 0);
+        self.patch_b_cond(jump_loop_again, div_loop_target, ArmCond::Ne);
+
+        // Check if was negative:
+        self.cmp_reg_imm32(AReg::X12, 0);
+        let jump_skip_minus = self.code.len();
+        self.jcc_rel32(ArmCond::Eq, 0);
+        self.mov_reg_imm64(AReg::X14, 45); // '-'
+        self.lea_reg_mem(AReg::X10, AReg::X10, -1);
+        self.mov_mem_reg8(AReg::X10, 0, AReg::X14);
+        let skip_minus_target = self.code.len();
+        self.patch_b_cond(jump_skip_minus, skip_minus_target, ArmCond::Eq);
+
+        // .Ldo_write:
+        let do_write_target = self.code.len();
+        self.patch_b(jump_do_write, do_write_target);
+
+        // x2 = len = (fp + 48) - x10
+        self.lea_reg_mem(AReg::X1, AReg::X29, 48);
+        self.sub_reg_reg_3(AReg::X2, AReg::X1, AReg::X10);
+        self.mov_reg_reg(AReg::X1, AReg::X10); // buffer
+        self.mov_reg_imm64(AReg::X0, 1);       // stdout
+
+        // macOS write syscall: 0x2000004
+        self.emit_u32(0xD2800090); // movz x16, #4
+        self.emit_u32(0xF2A04010); // movk x16, #0x200, lsl #16
+        self.emit_u32(0xD4001001); // svc #0x80
+
+        // epilogue: ldp fp, lr, [sp], #48; ret
+        self.emit_u32(0xA8C37BFD);
+        self.emit_u32(0xD65F03C0);
     }
 
     // --- Scalar Floating-Point Instructions ---
@@ -1200,6 +1356,17 @@ impl Arm64RegAlloc {
     pub fn reset(&mut self) {
         self.var_locations.clear();
         self.next_stack_offset = 48;
+    }
+
+    #[inline(always)]
+    pub fn checkpoint(&self) -> (usize, i32) {
+        (self.var_locations.len(), self.next_stack_offset)
+    }
+
+    #[inline(always)]
+    pub fn restore(&mut self, cp: (usize, i32)) {
+        self.var_locations.truncate(cp.0);
+        self.next_stack_offset = cp.1;
     }
 
     pub fn alloc_var(&mut self) -> ArmVarLoc {

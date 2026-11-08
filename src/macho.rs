@@ -418,4 +418,76 @@ mod tests {
 
         let _ = std::fs::remove_file(&out_path);
     }
+
+    #[test]
+    fn test_macho_stdout_write() {
+        let mut asm = Arm64Assembler::new();
+        asm.prologue(32);
+        // "Hello\n" = 0x0a6f6c6c6548
+        asm.mov_reg_imm64(AReg::X10, 0x0a6f6c6c6548);
+        asm.mov_mem_reg(AReg::Sp, 0, AReg::X10);
+
+        asm.mov_reg_imm64(AReg::X0, 1); // stdout
+        asm.lea_reg_mem(AReg::X1, AReg::Sp, 0); // buffer
+        asm.mov_reg_imm64(AReg::X2, 6); // len
+
+        // macOS SYS_write = 0x2000004
+        asm.emit_u32(0xD2800090); // movz x16, #4
+        asm.emit_u32(0xF2A04010); // movk x16, #0x200, lsl #16
+        asm.emit_u32(0xD4001001); // svc #0x80
+
+        asm.mov_reg_imm64(AReg::X0, 0);
+        asm.epilogue(32);
+
+        let emitter = MachOEmitter::new(&asm.code, 0);
+        let out_path = std::path::PathBuf::from("target/test_macho_stdout");
+        assert!(emitter.write_exe(&out_path).is_ok());
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let output = Command::new(&out_path)
+                .output()
+                .expect("Failed to execute test_macho_stdout");
+            assert_eq!(output.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "Hello\n");
+        }
+
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn test_macho_print_i64_standalone() {
+        let mut asm = Arm64Assembler::new();
+        // Offset 0: main
+        let main_start = asm.code.len();
+        asm.prologue(16);
+        asm.mov_reg_imm64(AReg::X0, 12345);
+        // bl to print_i64 (which will be at rt_start)
+        let call_idx = asm.code.len();
+        asm.emit_u32(0x94000000); // placeholder bl
+
+        asm.mov_reg_imm64(AReg::X0, 0);
+        asm.epilogue(16);
+
+        // rt_print_i64 implementation
+        let rt_start = asm.code.len();
+        asm.patch_bl(call_idx, rt_start);
+
+        asm.emit_rt_print_i64();
+
+        let emitter = MachOEmitter::new(&asm.code, main_start as u32);
+        let out_path = std::path::PathBuf::from("target/test_macho_print_i64");
+        assert!(emitter.write_exe(&out_path).is_ok());
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let output = Command::new(&out_path)
+                .output()
+                .expect("Failed to execute test_macho_print_i64");
+            assert_eq!(output.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "12345\n");
+        }
+
+        let _ = std::fs::remove_file(&out_path);
+    }
 }
