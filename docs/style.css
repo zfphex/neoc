@@ -1,4 +1,4 @@
-/* NeoLang Documentation Theme - Modern Dark Rustdoc Style */
+/* Neolang Documentation Theme - Modern Dark Rustdoc Style */
 :root {
   --bg-canvas: #0e1117;
   --bg-sidebar: #161b22;
@@ -42,6 +42,36 @@
 
 *, *::before, *::after {
   box-sizing: border-box;
+}
+
+/* Dark Theme Scrollbars */
+* {
+  scrollbar-color: #30363d #161b22;
+  scrollbar-width: thin;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0e1117;
+}
+
+nav.sidebar::-webkit-scrollbar-track {
+  background: #161b22;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: #30363d;
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: #58a6ff;
 }
 
 body {
@@ -392,8 +422,18 @@ pre.code-block {
   margin: 0;
 }
 
-pre.code-block code {
+pre.code-block code,
+.rustdoc-decl code {
   font-family: inherit;
+  font-size: inherit;
+  background: transparent !important;
+  background-color: transparent !important;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  display: block;
+  color: var(--text-primary);
 }
 
 .copy-button {
@@ -426,16 +466,17 @@ pre.code-block code {
   border-color: #7ee787;
 }
 
-/* Inline Code & Highlighting Tokens */
-code {
+/* Inline Code (only when NOT inside a pre block) */
+:not(pre) > code {
   font-family: var(--font-mono);
   font-size: 13px;
-  background-color: rgba(110, 118, 129, 0.15);
+  background-color: rgba(110, 118, 129, 0.2);
   padding: 2px 5px;
   border-radius: 4px;
   color: var(--text-primary);
 }
 
+/* Syntax Highlighting Tokens */
 .kw { color: var(--syn-keyword); font-weight: 600; }
 .ty { color: var(--syn-type); }
 .fn { color: var(--syn-fn); }
@@ -444,7 +485,7 @@ code {
 .com { color: var(--syn-comment); font-style: italic; }
 .mod { color: var(--syn-modifier); font-weight: 600; }
 .op { color: var(--syn-operator); }
-.field { color: #79c0ff; }
+.field { color: #e6edf3; }
 
 /* Tables (Item Fields, Parameters, Returns) */
 table.item-table {

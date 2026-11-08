@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>std::window - NeoLang Documentation</title>
+  <title>std::window - Neolang Documentation</title>
   <link rel="stylesheet" href="../style.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
     <div class="sidebar-header">
       <a href="../index.html" class="sidebar-brand">
         <div class="sidebar-logo">N</div>
-        <span class="sidebar-title">NeoLang</span>
+        <span class="sidebar-title">Neolang</span>
         <span class="sidebar-version">v0.1.0</span>
       </a>
     </div>
@@ -26,6 +26,16 @@
     </div>
 
     <div class="sidebar-menu">
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">On This Page</p>
+        <ul class="sidebar-links in-page-toc">
+          <li><a href="#window-struct">Struct Window</a></li>
+          <li><a href="#lifecycle">Creation & Presentation</a></li>
+          <li><a href="#drawing">2D Framebuffer Drawing</a></li>
+          <li><a href="#input">Input Queries</a></li>
+        </ul>
+      </div>
       <div class="sidebar-section">
         <p class="sidebar-section-title">Language Reference</p>
         <ul class="sidebar-links">
@@ -49,21 +59,11 @@
       </div>
 
       <div class="sidebar-section">
-        <p class="sidebar-section-title">On This Page</p>
-        <ul class="sidebar-links in-page-toc">
-          <li><a href="#window-struct">Struct Window</a></li>
-          <li><a href="#lifecycle">Creation & Presentation</a></li>
-          <li><a href="#drawing">2D Framebuffer Drawing</a></li>
-          <li><a href="#input">Input Queries</a></li>
-        </ul>
-      </div>
-
-      <div class="sidebar-section">
         <p class="sidebar-section-title">Standard Library</p>
         <ul class="sidebar-links">
           <li><a href="core.html">std::core</a></li>
           <li><a href="window.html" class="active">std::window</a></li>
-          <li><a href="ui.html">std::ui (NeoUI)</a></li>
+          <li><a href="ui.html">std::ui (Neoui)</a></li>
         </ul>
       </div>
     </div>
@@ -78,9 +78,6 @@
         <a href="window.html">std</a>
         <span class="separator">::</span>
         <span class="current">window</span>
-      </div>
-      <div class="top-bar-actions">
-        <span class="top-badge">Module std::window</span>
       </div>
     </header>
 
@@ -125,7 +122,7 @@
           <pre class="code-block"><code class="language-neo"><span class="kw">use</span> <span class="field">window</span>
 
 <span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
-    <span class="field">win</span> = <span class="fn">window_create</span>(<span class="str">"My NeoLang Game"</span>, <span class="num">800</span>, <span class="num">600</span>)
+    <span class="field">win</span> = <span class="fn">window_create</span>(<span class="str">"My Neolang Game"</span>, <span class="num">800</span>, <span class="num">600</span>)
 
     <span class="kw">loop</span> <span class="field">frame</span> <span class="kw">in</span> <span class="num">0</span>..<span class="num">1000000</span>:
         <span class="kw">if</span> !<span class="fn">is_open</span>(<span class="field">win</span>) || <span class="fn">is_escape_pressed</span>(<span class="field">win</span>):

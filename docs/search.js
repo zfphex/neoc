@@ -1,13 +1,14 @@
-// NeoLang Docs - Zero-Dependency Search & Interactive UI Engine
+// Neolang Docs - Zero-Dependency Search & Interactive UI Engine
 (function() {
   'use strict';
 
-  // 1. Copy-to-clipboard for code blocks
   document.addEventListener('DOMContentLoaded', () => {
     initCopyButtons();
     initSearch();
+    initSidebarScroll();
   });
 
+  // 1. Copy-to-clipboard for code blocks
   function initCopyButtons() {
     document.querySelectorAll('.example-wrap').forEach(wrap => {
       let btn = wrap.querySelector('.copy-button');
@@ -31,6 +32,23 @@
         });
       });
     });
+  }
+
+  // Helper to resolve relative path from current page to docs root
+  function getRootPrefix() {
+    const css = document.querySelector('link[rel="stylesheet"][href*="style.css"]');
+    if (css) {
+      const href = css.getAttribute('href');
+      const idx = href.indexOf('style.css');
+      if (idx !== -1) {
+        return href.substring(0, idx); // "" at root, "../" in subdirectories
+      }
+    }
+    // Fallback based on pathname
+    if (window.location.pathname.includes('/lang/') || window.location.pathname.includes('/std/')) {
+      return '../';
+    }
+    return '';
   }
 
   // 2. Client-side Search Modal Engine
@@ -93,7 +111,7 @@
         } else if (e.key === 'Enter') {
           e.preventDefault();
           if (selectedIndex >= 0 && selectedIndex < currentResults.length) {
-            window.location.href = currentResults[selectedIndex].url;
+            window.location.href = getRootPrefix() + currentResults[selectedIndex].url;
           }
         }
       }
@@ -146,7 +164,7 @@
           <span class="search-result-badge">${escapeHtml(item.category)}</span>
         `;
         li.addEventListener('click', () => {
-          window.location.href = item.url;
+          window.location.href = getRootPrefix() + item.url;
         });
         resultsList.appendChild(li);
       });
@@ -167,5 +185,23 @@
     function escapeHtml(str) {
       return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     }
+  }
+
+  // 3. Preserve sidebar scroll position across page navigation
+  function initSidebarScroll() {
+    const sidebar = document.querySelector('nav.sidebar');
+    if (!sidebar) return;
+
+    const saved = sessionStorage.getItem('neolang-sidebar-scroll');
+    if (saved !== null) {
+      sidebar.scrollTop = parseInt(saved, 10);
+    }
+
+    const saveScroll = () => {
+      sessionStorage.setItem('neolang-sidebar-scroll', sidebar.scrollTop);
+    };
+
+    sidebar.addEventListener('scroll', saveScroll, { passive: true });
+    window.addEventListener('beforeunload', saveScroll);
   }
 })();

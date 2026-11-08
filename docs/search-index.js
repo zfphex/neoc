@@ -1,4 +1,4 @@
-// Static offline search index for NeoLang Documentation
+// Static offline search index for Neolang Documentation
 window.NEOLANG_SEARCH_INDEX = [
   // Language Guide & Syntax
   { name: "Primitive Types (i8..i64, u8..u64, f32, f64, bool, str)", category: "Language", desc: "Built-in numerical, boolean, string, and void types", url: "lang/types.html" },

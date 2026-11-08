@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Primitive Types - NeoLang Documentation</title>
+  <title>Primitive Types - Neolang Documentation</title>
   <link rel="stylesheet" href="../style.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
     <div class="sidebar-header">
       <a href="../index.html" class="sidebar-brand">
         <div class="sidebar-logo">N</div>
-        <span class="sidebar-title">NeoLang</span>
+        <span class="sidebar-title">Neolang</span>
         <span class="sidebar-version">v0.1.0</span>
       </a>
     </div>
@@ -26,6 +26,17 @@
     </div>
 
     <div class="sidebar-menu">
+
+      <div class="sidebar-section">
+        <p class="sidebar-section-title">On This Page</p>
+        <ul class="sidebar-links in-page-toc">
+          <li><a href="#integers">Integer Types</a></li>
+          <li><a href="#floats">Floating-Point Types</a></li>
+          <li><a href="#booleans">Boolean Type</a></li>
+          <li><a href="#strings">String Slices (str)</a></li>
+          <li><a href="#casting">Explicit Casting (as)</a></li>
+        </ul>
+      </div>
       <div class="sidebar-section">
         <p class="sidebar-section-title">Language Reference</p>
         <ul class="sidebar-links">
@@ -49,22 +60,11 @@
       </div>
 
       <div class="sidebar-section">
-        <p class="sidebar-section-title">On This Page</p>
-        <ul class="sidebar-links in-page-toc">
-          <li><a href="#integers">Integer Types</a></li>
-          <li><a href="#floats">Floating-Point Types</a></li>
-          <li><a href="#booleans">Boolean Type</a></li>
-          <li><a href="#strings">String Slices (str)</a></li>
-          <li><a href="#casting">Explicit Casting (as)</a></li>
-        </ul>
-      </div>
-
-      <div class="sidebar-section">
         <p class="sidebar-section-title">Standard Library</p>
         <ul class="sidebar-links">
           <li><a href="../std/core.html">std::core</a></li>
           <li><a href="../std/window.html">std::window</a></li>
-          <li><a href="../std/ui.html">std::ui (NeoUI)</a></li>
+          <li><a href="../std/ui.html">std::ui (Neoui)</a></li>
         </ul>
       </div>
     </div>
@@ -80,9 +80,6 @@
         <span class="separator">::</span>
         <span class="current">types</span>
       </div>
-      <div class="top-bar-actions">
-        <span class="top-badge">Primitive Types</span>
-      </div>
     </header>
 
     <main class="content">
@@ -97,7 +94,7 @@
 
       <div class="doc-section">
         <p>
-          NeoLang provides low-level primitive scalar types with deterministic bit-widths, two's-complement integer arithmetic, IEEE-754 floating-point operations, and native machine register mapping.
+          Neolang provides low-level primitive scalar types with deterministic bit-widths, two's-complement integer arithmetic, IEEE-754 floating-point operations, and native machine register mapping.
         </p>
       </div>
 
@@ -258,7 +255,7 @@
     <span class="fn">print</span>(<span class="field">msg</span>)
 
 <span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
-    <span class="fn">greet</span>(<span class="str">"Hello, NeoLang!"</span>)
+    <span class="fn">greet</span>(<span class="str">"Hello, Neolang!"</span>)
     <span class="kw">return</span> <span class="num">0</span></code></pre>
         </div>
       </div>
@@ -270,7 +267,7 @@
           <a class="anchor" href="#casting">#</a>
         </h2>
         <p>
-          NeoLang disallows implicit lossy conversions. Explicit conversion between numeric types is performed with the <code>as</code> keyword:
+          Neolang disallows implicit lossy conversions. Explicit conversion between numeric types is performed with the <code>as</code> keyword:
         </p>
         <div class="example-wrap">
           <pre class="code-block"><code class="language-neo"><span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
