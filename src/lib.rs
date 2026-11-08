@@ -4,6 +4,7 @@ pub mod bench_generator;
 pub mod compiler;
 pub mod compiler_arm64;
 pub mod diagnostic;
+pub mod disasm;
 pub mod fiber;
 pub mod jit;
 pub mod lexer;

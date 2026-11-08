@@ -886,6 +886,7 @@ impl<'a> Arm64Compiler<'a> {
         self.asm.backpatch_sys(&self.sys_offsets);
 
         let entry = self.sema.fn_map.get("main").copied().and_then(|id| self.func_offsets.get(id as usize).copied().flatten());
+        let symbols = crate::compiler::build_symbols(self.sema, &self.func_offsets, &self.sys_offsets, self.asm.code.len());
 
         CompiledModule {
             asm: Assembler {
@@ -904,6 +905,7 @@ impl<'a> Arm64Compiler<'a> {
             } else {
                 Vec::new()
             },
+            symbols,
         }
     }
 
@@ -1249,6 +1251,7 @@ impl<'a> Arm64Compiler<'a> {
         };
 
         let entry = self.sema.fn_map.get("main").copied().and_then(|id| func_offsets.get(id as usize).copied().flatten());
+        let symbols = crate::compiler::build_symbols(self.sema, &func_offsets, &sys_offsets, total_code.len());
 
         CompiledModule {
             asm: Assembler {
@@ -1267,6 +1270,7 @@ impl<'a> Arm64Compiler<'a> {
             } else {
                 Vec::new()
             },
+            symbols,
         }
     }
 

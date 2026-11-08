@@ -6,6 +6,7 @@ pub struct PeEmitter {
     pub code: Vec<u8>,
     pub entry_offset: u32,
     pub reflection_data: Vec<u8>,
+    pub symbols: Vec<crate::compiler::SymbolInfo>,
 }
 
 impl PeEmitter {
@@ -14,6 +15,7 @@ impl PeEmitter {
             code: code.to_vec(),
             entry_offset,
             reflection_data: Vec::new(),
+            symbols: Vec::new(),
         }
     }
 
@@ -22,7 +24,13 @@ impl PeEmitter {
             code: code.to_vec(),
             entry_offset,
             reflection_data: reflection_data.to_vec(),
+            symbols: Vec::new(),
         }
+    }
+
+    pub fn with_symbols(mut self, symbols: &[crate::compiler::SymbolInfo]) -> Self {
+        self.symbols = symbols.to_vec();
+        self
     }
 
     pub fn write_exe(&self, path: &Path) -> std::io::Result<()> {
@@ -87,7 +95,42 @@ impl PeEmitter {
         let header_raw_size = file_align;
         let image_size = 0x1000 + virt_code_len + virt_rdata_len;
 
-        let mut buf = Vec::with_capacity(header_raw_size + raw_code_len + raw_rdata_len);
+        let has_symbols = !self.symbols.is_empty();
+        let sym_table_offset = if has_symbols {
+            (header_raw_size + raw_code_len + raw_rdata_len) as u32
+        } else {
+            0
+        };
+        let num_symbols = self.symbols.len() as u32;
+
+        let mut sym_bytes = Vec::new();
+        let mut str_table = Vec::new();
+        if has_symbols {
+            str_table.extend_from_slice(&(0u32).to_le_bytes()); // Placeholder for total string table size
+            for sym in &self.symbols {
+                let name_bytes = sym.name.as_bytes();
+                if name_bytes.len() <= 8 {
+                    let mut short_name = [0u8; 8];
+                    short_name[..name_bytes.len()].copy_from_slice(name_bytes);
+                    sym_bytes.extend_from_slice(&short_name);
+                } else {
+                    let str_off = str_table.len() as u32;
+                    sym_bytes.extend_from_slice(&(0u32).to_le_bytes());
+                    sym_bytes.extend_from_slice(&str_off.to_le_bytes());
+                    str_table.extend_from_slice(name_bytes);
+                    str_table.push(0);
+                }
+                sym_bytes.extend_from_slice(&(sym.offset as u32).to_le_bytes()); // Value = offset in .text
+                sym_bytes.extend_from_slice(&(1i16).to_le_bytes()); // SectionNumber = 1 (.text)
+                sym_bytes.extend_from_slice(&(0x0020u16).to_le_bytes()); // Type = IMAGE_SYM_DTYPE_FUNCTION
+                sym_bytes.push(2); // StorageClass = IMAGE_SYM_CLASS_EXTERNAL
+                sym_bytes.push(0); // NumberOfAuxSymbols
+            }
+            let str_len = str_table.len() as u32;
+            str_table[..4].copy_from_slice(&str_len.to_le_bytes());
+        }
+
+        let mut buf = Vec::with_capacity(header_raw_size + raw_code_len + raw_rdata_len + sym_bytes.len() + str_table.len());
 
         buf.extend_from_slice(b"MZ");
         buf.resize(60, 0);
@@ -99,8 +142,8 @@ impl PeEmitter {
         buf.extend_from_slice(&(0x8664u16).to_le_bytes());
         buf.extend_from_slice(&(2u16).to_le_bytes());
         buf.extend_from_slice(&(0u32).to_le_bytes());
-        buf.extend_from_slice(&(0u32).to_le_bytes());
-        buf.extend_from_slice(&(0u32).to_le_bytes());
+        buf.extend_from_slice(&sym_table_offset.to_le_bytes());
+        buf.extend_from_slice(&num_symbols.to_le_bytes());
         buf.extend_from_slice(&(240u16).to_le_bytes());
         buf.extend_from_slice(&(0x0022u16).to_le_bytes());
 
@@ -187,6 +230,11 @@ impl PeEmitter {
 
         buf.extend_from_slice(&rdata);
         buf.resize(header_raw_size + raw_code_len + raw_rdata_len, 0);
+
+        if has_symbols {
+            buf.extend_from_slice(&sym_bytes);
+            buf.extend_from_slice(&str_table);
+        }
 
         let mut file = File::create(path)?;
         file.write_all(&buf)?;

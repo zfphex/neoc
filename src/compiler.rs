@@ -7,6 +7,14 @@ use crate::sema::{Sema, SemType, TableAccessMask};
 use crate::token::{SourceMap, Tokens};
 use crate::x86_64::{Assembler, Cond, Reg, RegAlloc, VarLoc};
 
+#[derive(Clone, Debug)]
+pub struct SymbolInfo {
+    pub name: String,
+    pub offset: usize,
+    pub size: usize,
+    pub is_sys: bool,
+}
+
 pub struct CompiledModule {
     pub asm: Assembler,
     pub func_offsets: Vec<Option<usize>>,
@@ -16,6 +24,48 @@ pub struct CompiledModule {
     pub jit: Option<crate::jit::JitEngine>,
     pub string_arena: StringArena,
     pub reflection_data: Vec<u8>,
+    pub symbols: Vec<SymbolInfo>,
+}
+
+pub fn build_symbols(
+    sema: &crate::sema::Sema,
+    func_offsets: &[Option<usize>],
+    sys_offsets: &[Option<usize>],
+    code_len: usize,
+) -> Vec<SymbolInfo> {
+    let mut symbols = Vec::new();
+    for (fid, &off_opt) in func_offsets.iter().enumerate() {
+        if let Some(off) = off_opt {
+            let name = sema.functions.get(fid).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn_{}", fid));
+            symbols.push(SymbolInfo {
+                name,
+                offset: off,
+                size: 0,
+                is_sys: false,
+            });
+        }
+    }
+    for (sid, &off_opt) in sys_offsets.iter().enumerate() {
+        if let Some(off) = off_opt {
+            let name = sema.sys_funcs.get(sid).map(|s| s.name.clone()).unwrap_or_else(|| format!("sys_{}", sid));
+            symbols.push(SymbolInfo {
+                name,
+                offset: off,
+                size: 0,
+                is_sys: true,
+            });
+        }
+    }
+    symbols.sort_by_key(|s| s.offset);
+    for i in 0..symbols.len() {
+        let next_off = if i + 1 < symbols.len() {
+            symbols[i + 1].offset
+        } else {
+            code_len
+        };
+        symbols[i].size = next_off.saturating_sub(symbols[i].offset);
+    }
+    symbols
 }
 
 impl CompiledModule {
@@ -29,6 +79,7 @@ impl CompiledModule {
             jit: None,
             string_arena: StringArena::new(),
             reflection_data: Vec::new(),
+            symbols: Vec::new(),
         }
     }
 
@@ -834,10 +885,18 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn compile_project_file(root_path: &Path) -> Result<(CompiledModule, Sema, AstArena, String), String> {
-        Self::compile_project_file_with_profiling(root_path, false)
+        Self::compile_project_file_for_target(root_path, false, crate::disasm::TargetArch::host())
     }
 
     pub fn compile_project_file_with_profiling(root_path: &Path, profiling: bool) -> Result<(CompiledModule, Sema, AstArena, String), String> {
+        Self::compile_project_file_for_target(root_path, profiling, crate::disasm::TargetArch::host())
+    }
+
+    pub fn compile_project_file_for_target(
+        root_path: &Path,
+        profiling: bool,
+        target: crate::disasm::TargetArch,
+    ) -> Result<(CompiledModule, Sema, AstArena, String), String> {
         let mut arena = AstArena::new();
         let mut sema = Sema::new();
         let mut combined_src = String::new();
@@ -986,7 +1045,7 @@ impl<'a> Compiler<'a> {
             .with_reflection(true)
             .with_profiling(profiling)
             .with_auto_profile_functions(profiling);
-        let module = compiler.compile_program(decl_list);
+        let module = compiler.compile_program_for_target(decl_list, target);
         if !module.errors.is_empty() {
             for err in &module.errors {
                 if !sema.errors.contains(err) {
@@ -1028,29 +1087,38 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn compile_program(&mut self, decls: List<DeclId>) -> CompiledModule {
-        #[cfg(target_arch = "aarch64")]
-        {
-            let mut arm_compiler = crate::compiler_arm64::Arm64Compiler::new(unsafe { &mut *self.arena_mut }, self.src, self.sema);
-            if let Some(toks) = self.tokens {
-                arm_compiler = arm_compiler.with_token_slice(toks);
+        self.compile_program_for_target(decls, crate::disasm::TargetArch::host())
+    }
+
+    pub fn compile_program_for_target(&mut self, decls: List<DeclId>, target: crate::disasm::TargetArch) -> CompiledModule {
+        match target {
+            crate::disasm::TargetArch::AArch64 => {
+                let mut arm_compiler = crate::compiler_arm64::Arm64Compiler::new(unsafe { &mut *self.arena_mut }, self.src, self.sema);
+                if let Some(toks) = self.tokens {
+                    arm_compiler = arm_compiler.with_token_slice(toks);
+                }
+                if let Some(sm) = self.source_map {
+                    arm_compiler = arm_compiler.with_source_map(sm);
+                }
+                if let Some(ref f) = self.file_name {
+                    arm_compiler = arm_compiler.with_file_name(f.clone());
+                }
+                arm_compiler.reachability = self.reachability;
+                arm_compiler.parallel = self.parallel;
+                arm_compiler.reflection_enabled = self.reflection_enabled;
+                arm_compiler.profiling_enabled = self.profiling_enabled;
+                arm_compiler.auto_profile_functions = self.auto_profile_functions;
+                let module = arm_compiler.compile_program(decls);
+                self.errors = module.errors.clone();
+                module
             }
-            if let Some(sm) = self.source_map {
-                arm_compiler = arm_compiler.with_source_map(sm);
+            crate::disasm::TargetArch::X86_64 => {
+                self.compile_program_x86_internal(decls)
             }
-            if let Some(ref f) = self.file_name {
-                arm_compiler = arm_compiler.with_file_name(f.clone());
-            }
-            arm_compiler.reachability = self.reachability;
-            arm_compiler.parallel = self.parallel;
-            arm_compiler.reflection_enabled = self.reflection_enabled;
-            arm_compiler.profiling_enabled = self.profiling_enabled;
-            arm_compiler.auto_profile_functions = self.auto_profile_functions;
-            let module = arm_compiler.compile_program(decls);
-            self.errors = module.errors.clone();
-            return module;
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
+    }
+
+    fn compile_program_x86_internal(&mut self, decls: List<DeclId>) -> CompiledModule {
             if !self.sema.errors.is_empty() {
                 self.errors.extend(self.sema.errors.clone());
             }
@@ -1161,6 +1229,8 @@ impl<'a> Compiler<'a> {
 
             let entry = self.sema.fn_map.get("main").copied().and_then(|id| self.func_offsets.get(id as usize).copied().flatten());
 
+            let symbols = build_symbols(self.sema, &self.func_offsets, &self.sys_offsets, self.asm.code.len());
+
             CompiledModule {
                 asm: std::mem::replace(&mut self.asm, Assembler::new()),
                 func_offsets: std::mem::take(&mut self.func_offsets),
@@ -1174,9 +1244,9 @@ impl<'a> Compiler<'a> {
                 } else {
                     Vec::new()
                 },
+                symbols,
             }
         }
-    }
 
     fn compile_program_parallel(
         &mut self,
@@ -1472,6 +1542,7 @@ impl<'a> Compiler<'a> {
         };
 
         let entry = self.sema.fn_map.get("main").copied().and_then(|id| func_offsets.get(id as usize).copied().flatten());
+        let symbols = build_symbols(self.sema, &func_offsets, &sys_offsets, total_code.len());
 
         CompiledModule {
             asm: Assembler {
@@ -1490,6 +1561,7 @@ impl<'a> Compiler<'a> {
             } else {
                 Vec::new()
             },
+            symbols,
         }
     }
 
