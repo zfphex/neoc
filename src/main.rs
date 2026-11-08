@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use neolang::compiler::Compiler;
+use neolang::disasm::{DisasmOptions, TargetArch};
 use neolang::jit::JitEngine;
 use neolang::parallel::ParallelPipeline;
 #[cfg(windows)]
@@ -17,30 +18,24 @@ fn main() {
     match args[0].as_str() {
         "build" => {
             if args.len() < 2 {
-                eprintln!("Usage: neolang build <file.neo> [-o out]");
+                eprintln!("Usage: neolang build <file.neo> [-o out.exe] [-S] [--emit-asm[=out.s]]");
                 return;
             }
-            let input_path = Path::new(&args[1]);
-            let output_path = if args.len() >= 4 && args[2] == "-o" {
-                PathBuf::from(&args[3])
-            } else {
-                #[cfg(windows)]
-                {
-                    input_path.with_extension("exe")
-                }
-                #[cfg(not(windows))]
-                {
-                    input_path.with_extension("")
-                }
-            };
-            build_file(input_path, &output_path);
+            build_command(&args[1..]);
+        }
+        "asm" => {
+            if args.len() < 2 {
+                eprintln!("Usage: neolang asm <file.neo> [-o out.s] [--target x86_64|aarch64] [--fn name] [--bytes] [--no-comments] [--stats]");
+                return;
+            }
+            asm_command(&args[1..]);
         }
         "run" => {
             if args.len() < 2 {
-                eprintln!("Usage: neolang run <file.neo>");
+                eprintln!("Usage: neolang run <file.neo> [--asm]");
                 return;
             }
-            run_file(Path::new(&args[1]));
+            run_command(&args[1..]);
         }
         "bench" => {
             let target = if args.len() > 1 {
@@ -67,7 +62,7 @@ fn main() {
         }
         other => {
             if other.ends_with(".neo") {
-                run_file(Path::new(other));
+                run_file(Path::new(other), false);
             } else {
                 eprintln!("Unknown command: {}", other);
                 print_help();
@@ -79,12 +74,95 @@ fn main() {
 fn print_help() {
     println!("Usage: neolang <command> [options]\n");
     println!("Commands:");
-    println!("  build <file.neo> [-o out.exe]   Compile source file to native executable");
-    println!("  run   <file.neo>                JIT compile and execute source file immediately");
-    println!("  profile <file.neo> [options]    Profile execution (summary, flamegraph, chrome-trace)");
-    println!("  bench [path]                    Benchmark parser throughput on .neo files");
-    println!("  lsp                             Start Language Server Protocol (LSP) over stdio");
-    println!("  help                            Display this help information");
+    println!("  build <file.neo> [-o out] [-S] [--emit-asm]   Compile source file to native executable or assembly");
+    println!("  asm   <file.neo> [options]                    Output disassembled assembly for debugging / optimizing");
+    println!("  run   <file.neo> [--asm]                      JIT compile and execute source file immediately");
+    println!("  profile <file.neo> [options]                  Profile execution (summary, flamegraph, chrome-trace)");
+    println!("  bench [path]                                  Benchmark parser throughput on .neo files");
+    println!("  lsp                                           Start Language Server Protocol (LSP) over stdio");
+    println!("  help                                          Display this help information\n");
+    println!("Assembly & Debug Options for 'build' and 'asm':");
+    println!("  -S                              Compile to assembly file (.s) instead of binary");
+    println!("  --emit-asm[=file.s]             Emit assembly file in addition to executable");
+    println!("  --target <aarch64|x86_64>       Target architecture (inspect cross-platform assembly)");
+    println!("  --fn <name>                     Filter assembly output to matching function symbol");
+    println!("  --bytes, --hex                  Display address and raw hex instruction bytes");
+    println!("  --no-comments                   Emit clean assembly without headers/comments");
+    println!("  --stats                         Display compiler code size and instruction statistics");
+}
+
+fn build_command(args: &[String]) {
+    let mut input_path = None;
+    let mut output_path = None;
+    let mut emit_asm_only = false;
+    let mut emit_asm_file = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                if i + 1 < args.len() {
+                    output_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            }
+            "-S" => {
+                emit_asm_only = true;
+            }
+            arg if arg.starts_with("--emit-asm") => {
+                if let Some(eq_idx) = arg.find('=') {
+                    emit_asm_file = Some(PathBuf::from(&arg[eq_idx + 1..]));
+                } else if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    emit_asm_file = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                } else {
+                    emit_asm_file = Some(PathBuf::new());
+                }
+            }
+            other => {
+                if input_path.is_none() && !other.starts_with('-') {
+                    input_path = Some(Path::new(other));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let input_path = match input_path {
+        Some(p) => p,
+        None => {
+            eprintln!("Error: No input .neo file specified for build command.");
+            return;
+        }
+    };
+
+    if emit_asm_only {
+        let asm_out = output_path.unwrap_or_else(|| input_path.with_extension("s"));
+        emit_asm_to_file(input_path, &asm_out, DisasmOptions::default());
+        return;
+    }
+
+    let out = output_path.unwrap_or_else(|| {
+        #[cfg(windows)]
+        {
+            input_path.with_extension("exe")
+        }
+        #[cfg(not(windows))]
+        {
+            input_path.with_extension("")
+        }
+    });
+
+    build_file(input_path, &out);
+
+    if let Some(asm_target) = emit_asm_file {
+        let asm_out = if asm_target.as_os_str().is_empty() {
+            input_path.with_extension("s")
+        } else {
+            asm_target
+        };
+        emit_asm_to_file(input_path, &asm_out, DisasmOptions::default());
+    }
 }
 
 fn build_file(input_path: &Path, output_path: &Path) {
@@ -112,9 +190,9 @@ fn build_file(input_path: &Path, output_path: &Path) {
     #[cfg(windows)]
     {
         let pe = if !module.reflection_data.is_empty() {
-            PeEmitter::with_reflection(&module.asm.code, entry, &module.reflection_data)
+            PeEmitter::with_reflection(&module.asm.code, entry, &module.reflection_data).with_symbols(&module.symbols)
         } else {
-            PeEmitter::new(&module.asm.code, entry)
+            PeEmitter::new(&module.asm.code, entry).with_symbols(&module.symbols)
         };
         match pe.write_exe(output_path) {
             Ok(()) => println!("Built {}", output_path.display()),
@@ -125,9 +203,9 @@ fn build_file(input_path: &Path, output_path: &Path) {
     #[cfg(target_os = "macos")]
     {
         let macho = if !module.reflection_data.is_empty() {
-            neolang::macho::MachOEmitter::with_reflection(&module.asm.code, entry, &module.reflection_data)
+            neolang::macho::MachOEmitter::with_reflection(&module.asm.code, entry, &module.reflection_data).with_symbols(&module.symbols)
         } else {
-            neolang::macho::MachOEmitter::new(&module.asm.code, entry)
+            neolang::macho::MachOEmitter::new(&module.asm.code, entry).with_symbols(&module.symbols)
         };
         match macho.write_exe(output_path) {
             Ok(()) => println!("Built {}", output_path.display()),
@@ -142,8 +220,199 @@ fn build_file(input_path: &Path, output_path: &Path) {
     }
 }
 
-fn run_file(input_path: &Path) {
-    let (module, sema, _arena, _src) = match Compiler::compile_project_file(input_path) {
+fn emit_asm_to_file(input_path: &Path, output_path: &Path, opts: DisasmOptions) {
+    let (module, sema, _arena, src) = match Compiler::compile_project_file_for_target(input_path, false, opts.target) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Error compiling {}: {}", input_path.display(), e);
+            return;
+        }
+    };
+
+    if !sema.errors.is_empty() {
+        for err in &sema.errors {
+            eprintln!("{}", err);
+        }
+        return;
+    }
+
+    let asm_text = neolang::disasm::disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&src), &opts);
+    if let Err(e) = fs::write(output_path, asm_text) {
+        eprintln!("Error writing assembly to {}: {}", output_path.display(), e);
+    } else {
+        println!("Emitted assembly: {}", output_path.display());
+    }
+}
+
+fn asm_command(args: &[String]) {
+    let mut input_path = None;
+    let mut output_path = None;
+    let mut target = TargetArch::host();
+    let mut show_bytes = false;
+    let mut no_comments = false;
+    let mut filter_fn = None;
+    let mut stats = false;
+    let mut system_objdump = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                if i + 1 < args.len() {
+                    output_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            }
+            "--bytes" | "--hex" => {
+                show_bytes = true;
+            }
+            "--no-comments" => {
+                no_comments = true;
+            }
+            "--stats" => {
+                stats = true;
+            }
+            "--system-objdump" => {
+                system_objdump = true;
+            }
+            "--target" => {
+                if i + 1 < args.len() {
+                    match args[i + 1].to_lowercase().as_str() {
+                        "x86_64" | "x86-64" | "x64" => target = TargetArch::X86_64,
+                        "aarch64" | "arm64" => target = TargetArch::AArch64,
+                        other => eprintln!("Warning: Unknown target '{}', defaulting to {:?}", other, target),
+                    }
+                    i += 1;
+                }
+            }
+            arg if arg.starts_with("--target=") => {
+                let val = &arg[9..].to_lowercase();
+                match val.as_str() {
+                    "x86_64" | "x86-64" | "x64" => target = TargetArch::X86_64,
+                    "aarch64" | "arm64" => target = TargetArch::AArch64,
+                    other => eprintln!("Warning: Unknown target '{}', defaulting to {:?}", other, target),
+                }
+            }
+            "--fn" => {
+                if i + 1 < args.len() {
+                    filter_fn = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            }
+            arg if arg.starts_with("--fn=") => {
+                filter_fn = Some(arg[5..].to_string());
+            }
+            other => {
+                if input_path.is_none() && !other.starts_with('-') {
+                    input_path = Some(Path::new(other));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let input_path = match input_path {
+        Some(p) => p,
+        None => {
+            eprintln!("Error: No input .neo file specified for asm command.");
+            return;
+        }
+    };
+
+    if system_objdump {
+        #[cfg(target_os = "macos")]
+        {
+            let temp_bin = std::env::temp_dir().join(format!("neolang_dump_{}", std::process::id()));
+            build_file(input_path, &temp_bin);
+            let mut cmd = std::process::Command::new("objdump");
+            cmd.arg("-d");
+            if let Some(ref f) = filter_fn {
+                cmd.arg(format!("--dis-symname=_{}", f));
+            }
+            cmd.arg(&temp_bin);
+            match cmd.output() {
+                Ok(out) => {
+                    print!("{}", String::from_utf8_lossy(&out.stdout));
+                }
+                Err(e) => eprintln!("Error invoking system objdump: {}", e),
+            }
+            let _ = fs::remove_file(&temp_bin);
+            return;
+        }
+    }
+
+    let (module, sema, _arena, src) = match Compiler::compile_project_file_for_target(input_path, false, target) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Error compiling {}: {}", input_path.display(), e);
+            return;
+        }
+    };
+
+    if !sema.errors.is_empty() {
+        for err in &sema.errors {
+            eprintln!("{}", err);
+        }
+        return;
+    }
+
+    let opts = DisasmOptions {
+        show_bytes,
+        show_source: true,
+        no_comments,
+        filter_fn: filter_fn.clone(),
+        target,
+    };
+
+    let asm_text = neolang::disasm::disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&src), &opts);
+
+    if stats {
+        println!("=== Compiler Optimization & Assembly Stats ===");
+        println!("Target Architecture : {:?}", target);
+        println!("Total Code Size     : {} bytes", module.asm.code.len());
+        println!("Total Functions     : {}", module.symbols.len());
+        println!("\nSymbol Breakdown:");
+        for sym in &module.symbols {
+            println!("  {:<32} {:>6} bytes  (offset: 0x{:06x})", sym.name, sym.size, sym.offset);
+        }
+        println!("==============================================\n");
+    }
+
+    if let Some(out_p) = output_path {
+        if let Err(e) = fs::write(&out_p, asm_text) {
+            eprintln!("Error writing assembly to {}: {}", out_p.display(), e);
+        } else {
+            println!("Emitted assembly: {}", out_p.display());
+        }
+    } else {
+        print!("{}", asm_text);
+    }
+}
+
+fn run_command(args: &[String]) {
+    let mut file_idx = None;
+    let mut print_asm = false;
+    for (i, arg) in args.iter().enumerate() {
+        if arg == "--asm" {
+            print_asm = true;
+        } else if file_idx.is_none() && !arg.starts_with('-') {
+            file_idx = Some(i);
+        }
+    }
+
+    let file_path = match file_idx {
+        Some(idx) => Path::new(&args[idx]),
+        None => {
+            eprintln!("Usage: neolang run <file.neo> [--asm]");
+            return;
+        }
+    };
+
+    run_file(file_path, print_asm);
+}
+
+fn run_file(input_path: &Path, print_asm: bool) {
+    let (module, sema, _arena, src) = match Compiler::compile_project_file(input_path) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("Error compiling {}: {}", input_path.display(), e);
@@ -160,6 +429,14 @@ fn run_file(input_path: &Path) {
             }
         }
         return;
+    }
+
+    if print_asm {
+        let opts = DisasmOptions::default();
+        let asm_text = neolang::disasm::disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&src), &opts);
+        println!("=== JIT Assembly Listing ===");
+        print!("{}", asm_text);
+        println!("============================\n");
     }
 
     if let Some(entry) = module.entry_point {

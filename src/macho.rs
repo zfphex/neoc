@@ -8,6 +8,7 @@ pub struct MachOEmitter {
     pub code: Vec<u8>,
     pub entry_offset: u32,
     pub reflection_data: Vec<u8>,
+    pub symbols: Vec<crate::compiler::SymbolInfo>,
 }
 
 impl MachOEmitter {
@@ -16,6 +17,7 @@ impl MachOEmitter {
             code: code.to_vec(),
             entry_offset,
             reflection_data: Vec::new(),
+            symbols: Vec::new(),
         }
     }
 
@@ -24,7 +26,13 @@ impl MachOEmitter {
             code: code.to_vec(),
             entry_offset,
             reflection_data: reflection_data.to_vec(),
+            symbols: Vec::new(),
         }
+    }
+
+    pub fn with_symbols(mut self, symbols: &[crate::compiler::SymbolInfo]) -> Self {
+        self.symbols = symbols.to_vec();
+        self
     }
 
     pub fn write_exe(&self, path: &Path) -> std::io::Result<()> {
@@ -34,11 +42,17 @@ impl MachOEmitter {
         let has_data = !self.reflection_data.is_empty();
         let data_len = self.reflection_data.len();
 
+        let has_symbols = !self.symbols.is_empty();
+
         let mut ncmds = 7u32; // __PAGEZERO, __TEXT, __LINKEDIT, LC_LOAD_DYLINKER, LC_MAIN, LC_LOAD_DYLIB, LC_BUILD_VERSION
         let mut sizeofcmds = 72u32 + 152u32 + 72u32 + 32u32 + 24u32 + 56u32 + 24u32;
         if has_data {
             ncmds += 1;
             sizeofcmds += 152;
+        }
+        if has_symbols {
+            ncmds += 1;
+            sizeofcmds += 24; // LC_SYMTAB is 24 bytes
         }
 
         let header_len = 32 + sizeofcmds as usize;
@@ -56,8 +70,30 @@ impl MachOEmitter {
         let data_vmsize = data_file_size;
 
         let linkedit_off = total_text_file_size + data_file_size;
-        let linkedit_file_size = page_size;
-        let linkedit_vmsize = page_size;
+
+        let mut str_table = Vec::new();
+        let mut nlist_bytes = Vec::new();
+        if has_symbols {
+            str_table.push(0); // Mach-O string table must start with null byte
+            let text_sec_addr = 0x100000000u64 + code_off as u64;
+            for sym in &self.symbols {
+                let strx = str_table.len() as u32;
+                str_table.push(b'_');
+                str_table.extend_from_slice(sym.name.as_bytes());
+                str_table.push(0);
+
+                let sym_val = text_sec_addr + sym.offset as u64;
+                nlist_bytes.extend_from_slice(&strx.to_le_bytes());
+                nlist_bytes.push(0x0F); // N_SECT | N_EXT
+                nlist_bytes.push(1);    // 1-based index of __text section
+                nlist_bytes.extend_from_slice(&(0u16).to_le_bytes());
+                nlist_bytes.extend_from_slice(&sym_val.to_le_bytes());
+            }
+        }
+
+        let linkedit_needed = nlist_bytes.len() + str_table.len();
+        let linkedit_file_size = ((linkedit_needed + page_size - 1) & !(page_size - 1)).max(page_size);
+        let linkedit_vmsize = linkedit_file_size;
 
         let mut buf = Vec::with_capacity(total_text_file_size + data_file_size);
 
@@ -202,6 +238,21 @@ impl MachOEmitter {
         buf.extend_from_slice(&(0x000B0000u32).to_le_bytes()); // sdk = 11.0.0
         buf.extend_from_slice(&(0u32).to_le_bytes()); // ntools = 0
 
+        // 9. Optional LC_SYMTAB (24 bytes)
+        if has_symbols {
+            let symoff = linkedit_off as u32;
+            let nsyms = self.symbols.len() as u32;
+            let stroff = symoff + (nsyms * 16);
+            let strsize = str_table.len() as u32;
+
+            buf.extend_from_slice(&(0x02u32).to_le_bytes()); // LC_SYMTAB
+            buf.extend_from_slice(&(24u32).to_le_bytes());   // cmdsize
+            buf.extend_from_slice(&symoff.to_le_bytes());
+            buf.extend_from_slice(&nsyms.to_le_bytes());
+            buf.extend_from_slice(&stroff.to_le_bytes());
+            buf.extend_from_slice(&strsize.to_le_bytes());
+        }
+
         // Pad headers up to code_off
         buf.resize(code_off, 0);
 
@@ -215,6 +266,13 @@ impl MachOEmitter {
         if has_data {
             buf.extend_from_slice(&self.reflection_data);
             buf.resize(total_text_file_size + data_file_size, 0);
+        }
+
+        // Fill __LINKEDIT with symbol table and string table
+        buf.resize(linkedit_off, 0);
+        if has_symbols {
+            buf.extend_from_slice(&nlist_bytes);
+            buf.extend_from_slice(&str_table);
         }
 
         // Pad for __LINKEDIT
@@ -309,6 +367,53 @@ mod tests {
                 .expect("Failed to execute generated Mach-O binary with reflection");
             let code = output.status.code().unwrap_or(-1);
             assert_eq!(code, 42, "Mach-O executable exited with: {:?}", output.status);
+        }
+
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn test_macho_emitter_with_symbols() {
+        let mut asm = Arm64Assembler::new();
+        let main_off = 0;
+        asm.prologue(0);
+        asm.mov_reg_imm64(AReg::X0, 42);
+        asm.epilogue(0);
+
+        let sub_off = asm.code.len();
+        asm.prologue(0);
+        asm.mov_reg_imm64(AReg::X0, 100);
+        asm.epilogue(0);
+
+        let symbols = vec![
+            crate::compiler::SymbolInfo {
+                name: "main".into(),
+                offset: main_off,
+                size: sub_off,
+                is_sys: false,
+            },
+            crate::compiler::SymbolInfo {
+                name: "helper_func".into(),
+                offset: sub_off,
+                size: asm.code.len() - sub_off,
+                is_sys: false,
+            },
+        ];
+
+        let emitter = MachOEmitter::new(&asm.code, 0).with_symbols(&symbols);
+        let out_path = std::path::PathBuf::from("target/test_macho_symbols_bin");
+        assert!(emitter.write_exe(&out_path).is_ok());
+
+        #[cfg(target_os = "macos")]
+        {
+            let output = Command::new("objdump")
+                .arg("-t")
+                .arg(&out_path)
+                .output()
+                .expect("Failed to execute objdump");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("_main"), "objdump -t should contain _main: {}", stdout);
+            assert!(stdout.contains("_helper_func"), "objdump -t should contain _helper_func: {}", stdout);
         }
 
         let _ = std::fs::remove_file(&out_path);
