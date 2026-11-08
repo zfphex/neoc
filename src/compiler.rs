@@ -280,6 +280,7 @@ pub struct Compiler<'a> {
     pub reflection_enabled: bool,
     pub profiling_enabled: bool,
     pub auto_profile_functions: bool,
+    pub record_asm: bool,
     current_func_span_id: Option<u32>,
     pub active_field_unrolls: Vec<ActiveFieldUnroll>,
     pub current_func_id: Option<u32>,
@@ -326,6 +327,7 @@ impl<'a> Compiler<'a> {
             reflection_enabled: false,
             profiling_enabled: false,
             auto_profile_functions: false,
+            record_asm: false,
             current_func_span_id: None,
             active_field_unrolls: Vec::new(),
             current_func_id: None,
@@ -362,6 +364,12 @@ impl<'a> Compiler<'a> {
 
     pub fn with_auto_profile_functions(mut self, enabled: bool) -> Self {
         self.auto_profile_functions = enabled;
+        self
+    }
+
+    pub fn with_asm_recording(mut self, enabled: bool) -> Self {
+        self.record_asm = enabled;
+        self.asm.record_asm = enabled;
         self
     }
 
@@ -1056,7 +1064,8 @@ impl<'a> Compiler<'a> {
             .with_file_name(root_path.display().to_string())
             .with_reflection(true)
             .with_profiling(profiling)
-            .with_auto_profile_functions(profiling);
+            .with_auto_profile_functions(profiling)
+            .with_asm_recording(true);
         let module = compiler.compile_program_for_target(decl_list, target);
         if !module.errors.is_empty() {
             for err in &module.errors {
@@ -1105,7 +1114,7 @@ impl<'a> Compiler<'a> {
     pub fn compile_program_for_target(&mut self, decls: List<DeclId>, target: crate::disasm::TargetArch) -> CompiledModule {
         match target {
             crate::disasm::TargetArch::AArch64 => {
-                let mut arm_compiler = crate::compiler_arm64::Arm64Compiler::new(unsafe { &mut *self.arena_mut }, self.src, self.sema);
+                let mut arm_compiler = crate::compiler_arm64::Arm64Compiler::new(unsafe { &mut *self.arena_mut }, self.src, self.sema).with_asm_recording(self.record_asm);
                 if let Some(toks) = self.tokens {
                     arm_compiler = arm_compiler.with_token_slice(toks);
                 }
@@ -1359,6 +1368,7 @@ impl<'a> Compiler<'a> {
             sys_offsets: Vec<(u32, usize)>,
             errors: Vec<String>,
             string_arena: StringArena,
+            asm_entries: Vec<crate::disasm::AsmEntry>,
         }
 
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
@@ -1371,7 +1381,7 @@ impl<'a> Compiler<'a> {
             for _ in 0..num_threads {
                 let handle = s.spawn(|| {
                     let mut local_arena = arena_ref.clone_for_body_worker();
-                    let mut local_compiler = Compiler::new(&mut local_arena, src, sema).with_token_slice(tokens);
+                    let mut local_compiler = Compiler::new(&mut local_arena, src, sema).with_token_slice(tokens).with_asm_recording(self.record_asm);
                     let est_per_thread = work_items_ref.len() / num_threads + 64;
                     local_compiler.asm.code.reserve(est_per_thread * 140);
                     local_compiler.asm.relocs.reserve(est_per_thread * 4);
@@ -1454,6 +1464,7 @@ impl<'a> Compiler<'a> {
                         sys_offsets,
                         errors,
                         string_arena: local_compiler.string_arena,
+                        asm_entries: local_compiler.asm.asm_entries,
                     }
                 });
                 handles.push(handle);
@@ -1479,6 +1490,7 @@ impl<'a> Compiler<'a> {
         let mut sys_offsets = vec![None; self.sema.sys_funcs.len()];
         let mut total_errors = std::mem::take(&mut self.errors);
         let mut total_string_arena = std::mem::take(&mut self.string_arena);
+        let mut total_asm_entries = Vec::new();
 
         for (i, out) in thread_outputs.iter_mut().enumerate() {
             let base_offset = base_offsets[i];
@@ -1492,9 +1504,14 @@ impl<'a> Compiler<'a> {
                     sys_offsets[sid as usize] = Some(base_offset + off);
                 }
             }
+            for mut entry in out.asm_entries.drain(..) {
+                entry.offset += base_offset;
+                total_asm_entries.push(entry);
+            }
             total_errors.extend(out.errors.clone());
             total_string_arena.merge(std::mem::take(&mut out.string_arena));
         }
+        total_asm_entries.sort_by_key(|e| e.offset);
 
         let func_offsets_ref = &func_offsets;
         let sys_offsets_ref = &sys_offsets;
@@ -1562,6 +1579,8 @@ impl<'a> Compiler<'a> {
                 relocs: Vec::new(),
                 sys_relocs: Vec::new(),
                 labels: Vec::new(),
+                asm_entries: total_asm_entries,
+                record_asm: self.record_asm,
             },
             func_offsets,
             sys_offsets,
@@ -6594,9 +6613,9 @@ impl<'a> Compiler<'a> {
             };
             if let Some(name) = fname {
                 if let Some(&fid) = self.sema.fn_map.get(name) {
-                    self.asm.lea_reg_rip_rel32(Reg::Rcx, fid);
+                    self.asm.lea_reg_rip_rel32_named(Reg::Rcx, fid, name);
                 } else if let Some(&sid) = self.sema.sys_map.get(name) {
-                    self.asm.lea_reg_rip_rel32_sys(Reg::Rcx, sid);
+                    self.asm.lea_reg_rip_rel32_sys_named(Reg::Rcx, sid, name);
                 } else {
                     self.asm.mov_reg_imm64(Reg::Rcx, 0);
                 }
