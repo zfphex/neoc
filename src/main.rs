@@ -57,6 +57,14 @@ fn main() {
             }
             profile_command(&args[1..]);
         }
+        "doc" => {
+            let target = if args.len() > 1 {
+                &args[1]
+            } else {
+                "docs"
+            };
+            doc_test_command(Path::new(target));
+        }
         "help" | "--help" | "-h" => {
             print_help();
         }
@@ -79,6 +87,7 @@ fn print_help() {
     println!("  run   <file.neo> [--asm]                      JIT compile and execute source file immediately");
     println!("  profile <file.neo> [options]                  Profile execution (summary, flamegraph, chrome-trace)");
     println!("  bench [path]                                  Benchmark parser throughput on .neo files");
+    println!("  doc   [path]                                  Test compilation of code examples in documentation");
     println!("  lsp                                           Start Language Server Protocol (LSP) over stdio");
     println!("  help                                          Display this help information\n");
     println!("Assembly & Debug Options for 'build' and 'asm':");
@@ -609,4 +618,187 @@ fn bench_target(target: &str) {
         "Total Tokens: {}, AST Nodes: (Exprs: {}, Stmts: {}, Decls: {})",
         total_tokens, total_exprs, total_stmts, total_decls
     );
+}
+
+fn doc_test_command(target: &Path) {
+    if !target.exists() {
+        eprintln!("Documentation path does not exist: {}", target.display());
+        return;
+    }
+
+    let mut html_files = Vec::new();
+    collect_html_files(target, &mut html_files);
+    html_files.sort();
+
+    if html_files.is_empty() {
+        println!("No .html files found in {}", target.display());
+        return;
+    }
+
+    println!("Running doctests in {}...\n", target.display());
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut ignored = 0;
+
+    let temp_file = std::env::temp_dir().join(format!("neolang_doctest_{}.neo", std::process::id()));
+
+    for html_path in &html_files {
+        let content = match fs::read_to_string(html_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+
+        let snippets = extract_code_snippets(&content);
+        for (idx, snippet) in snippets.into_iter().enumerate() {
+            let display_name = format!("{} (snippet #{})", html_path.display(), idx + 1);
+
+            if snippet.contains("# doc-ignore") || snippet.contains("# no-run") {
+                ignored += 1;
+                println!("test {} ... \x1b[33mignored\x1b[0m", display_name);
+                continue;
+            }
+
+            let test_code = prepare_doctest_code(&snippet);
+            if let Err(e) = fs::write(&temp_file, &test_code) {
+                eprintln!("Error writing doctest file: {}", e);
+                failed += 1;
+                continue;
+            }
+
+            match Compiler::compile_project_file(&temp_file) {
+                Ok((module, sema, _arena, _src)) => {
+                    let mut all_errors = sema.errors.clone();
+                    all_errors.extend(module.errors);
+                    if all_errors.is_empty() {
+                        passed += 1;
+                        println!("test {} ... \x1b[32mok\x1b[0m", display_name);
+                    } else {
+                        failed += 1;
+                        println!("test {} ... \x1b[31mFAILED\x1b[0m", display_name);
+                        for err in &all_errors {
+                            eprintln!("    {}", err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    println!("test {} ... \x1b[31mFAILED\x1b[0m", display_name);
+                    eprintln!("    {}", err);
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&temp_file);
+
+    println!(
+        "\nDoc-tests result: {}. {} passed; {} failed; {} ignored.\n",
+        if failed == 0 { "\x1b[32mok\x1b[0m" } else { "\x1b[31mFAILED\x1b[0m" },
+        passed, failed, ignored
+    );
+
+    if failed > 0 {
+        std::process::exit(1);
+    }
+}
+
+fn collect_html_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if dir.is_file() {
+        if dir.extension().and_then(|s| s.to_str()) == Some("html") {
+            out.push(dir.to_path_buf());
+        }
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_html_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("html") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn extract_code_snippets(html: &str) -> Vec<String> {
+    let mut snippets = Vec::new();
+    let marker = "<code class=\"language-neo\">";
+    let end_marker = "</code>";
+
+    let mut cursor = 0;
+    while let Some(start_idx) = html[cursor..].find(marker) {
+        let code_start = cursor + start_idx + marker.len();
+        if let Some(end_idx) = html[code_start..].find(end_marker) {
+            let raw_code = &html[code_start..code_start + end_idx];
+            let cleaned = strip_html_tags(raw_code);
+            if !cleaned.trim().is_empty() {
+                snippets.push(cleaned);
+            }
+            cursor = code_start + end_idx + end_marker.len();
+        } else {
+            break;
+        }
+    }
+    snippets
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' {
+            let mut j = i + 1;
+            let mut is_tag = false;
+            if j < chars.len() && (chars[j] == '/' || chars[j] == '!' || chars[j].is_ascii_alphabetic()) {
+                while j < chars.len() && chars[j] != '>' {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '>' {
+                    is_tag = true;
+                    i = j + 1;
+                }
+            }
+            if !is_tag {
+                out.push(chars[i]);
+                i += 1;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn prepare_doctest_code(snippet: &str) -> String {
+    let trimmed = snippet.trim();
+    // Check if the snippet contains top-level declarations
+    let starts_with_decl = trimmed.lines().any(|line| {
+        let l = line.trim();
+        l.starts_with("fn ") || l.starts_with("struct ") || l.starts_with("enum ") ||
+        l.starts_with("flags ") || l.starts_with("table ") || l.starts_with("sys ") ||
+        l.starts_with("view ") || l.starts_with("bind ") || l.starts_with("pipeline ") ||
+        l.starts_with("use ")
+    });
+
+    if starts_with_decl {
+        snippet.to_string()
+    } else {
+        let mut wrapped = String::from("fn main() -> i32:\n");
+        for line in snippet.lines() {
+            wrapped.push_str("    ");
+            wrapped.push_str(line);
+            wrapped.push('\n');
+        }
+        wrapped.push_str("    return 0\n");
+        wrapped
+    }
 }
