@@ -658,9 +658,7 @@ impl Sema {
                         total_size: offset,
                     });
                     self.struct_map.insert(sname, sid);
-                    if !self.types.contains(&SemType::Struct(sid)) {
-                        self.types.push(SemType::Struct(sid));
-                    }
+                    self.types.push(SemType::Struct(sid));
                 }
                 DeclKind::Enum { name, variants } => {
                     let ename = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
@@ -701,9 +699,7 @@ impl Sema {
                         variant_map,
                     });
                     self.enum_map.insert(ename, eid);
-                    if !self.types.contains(&SemType::Enum(eid)) {
-                        self.types.push(SemType::Enum(eid));
-                    }
+                    self.types.push(SemType::Enum(eid));
                 }
                 DeclKind::Flags { name, underlying_type, variants } => {
                     let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
@@ -740,9 +736,7 @@ impl Sema {
                         variant_map,
                     });
                     self.flag_map.insert(fname, fid);
-                    if !self.types.contains(&SemType::Flags(fid)) {
-                        self.types.push(SemType::Flags(fid));
-                    }
+                    self.types.push(SemType::Flags(fid));
                 }
                 DeclKind::Table { name, cap, fields } => {
                     let tname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
@@ -834,9 +828,7 @@ impl Sema {
                     });
                     self.struct_map.insert(row_struct_name, sid);
                     self.struct_map.insert(format!("{}Row", tname), sid);
-                    if !self.types.contains(&SemType::Struct(sid)) {
-                        self.types.push(SemType::Struct(sid));
-                    }
+                    self.types.push(SemType::Struct(sid));
 
                     let tid = self.tables.len() as u32;
                     self.tables.push(TableDef {
@@ -849,9 +841,7 @@ impl Sema {
                         row_struct_id: sid,
                     });
                     self.table_map.insert(tname, tid);
-                    if !self.types.contains(&SemType::Table(tid)) {
-                        self.types.push(SemType::Table(tid));
-                    }
+                    self.types.push(SemType::Table(tid));
                 }
                 DeclKind::View { name, fields } => {
                     let vname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();

@@ -19,6 +19,14 @@ pub enum Dest {
     Ignore,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FunctionFramePlan {
+    pub is_leaf: bool,
+    pub used_callee_regs: u8,
+    pub omit_frame_pointer: bool,
+    pub sub_rsp_patch_offset: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SymbolInfo {
     pub name: String,
@@ -290,6 +298,7 @@ pub struct Compiler<'a> {
     var_types: FlatVarMap<&'a str, SemType>,
     var_states: FlatVarMap<&'a str, (crate::sema::VarState, u32)>,
     reg_alloc: RegAlloc,
+    current_frame_plan: Option<FunctionFramePlan>,
     loop_stack: Vec<LoopContext>,
     scope_cleanups: Vec<ScopeExitCleanup>,
     scope_tasks: Vec<i32>,
@@ -337,6 +346,7 @@ impl<'a> Compiler<'a> {
             var_types: FlatVarMap::new(),
             var_states: FlatVarMap::new(),
             reg_alloc: RegAlloc::new(),
+            current_frame_plan: None,
             loop_stack: Vec::new(),
             scope_cleanups: Vec::new(),
             scope_tasks: Vec::new(),
@@ -1735,6 +1745,208 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[inline(always)]
+    fn is_function_leaf(&self, body: List<StmtId>) -> bool {
+        if self.profiling_enabled && self.auto_profile_functions {
+            return false;
+        }
+        !self.has_calls_in_stmts(body)
+    }
+
+    fn has_calls_in_stmts(&self, stmts: List<StmtId>) -> bool {
+        for &s in self.arena.stmt_slice(stmts) {
+            if self.has_calls_in_stmt(s) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_calls_in_stmt(&self, stmt_id: StmtId) -> bool {
+        if (stmt_id.0 as usize) >= self.arena.stmts.len() {
+            return false;
+        }
+        match self.arena.stmts[stmt_id.0 as usize] {
+            StmtKind::VarDecl { init, .. } => init.map_or(false, |ie| self.has_calls_in_expr(ie)),
+            StmtKind::Assign { value, .. } => self.has_calls_in_expr(value),
+            StmtKind::Return(opt_e) => opt_e.map_or(false, |e| self.has_calls_in_expr(e)),
+            StmtKind::Expr(e) => self.has_calls_in_expr(e),
+            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
+                self.has_calls_in_stmts(body)
+            }
+            StmtKind::With { target, body, .. } => {
+                if self.has_calls_in_expr(target) {
+                    return true;
+                }
+                let (recv_expr, enter_fname) = self.extract_scope_info(target);
+                if self.resolve_scope_exit(recv_expr, enter_fname).is_some() {
+                    return true;
+                }
+                self.has_calls_in_stmts(body)
+            }
+            StmtKind::Loop { where_cond, body, range, .. } | StmtKind::ParallelLoop { where_cond, body, range, .. } => {
+                if self.has_calls_in_expr(range) {
+                    return true;
+                }
+                if let Some(wc) = where_cond {
+                    if self.has_calls_in_expr(wc) {
+                        return true;
+                    }
+                }
+                self.has_calls_in_stmts(body)
+            }
+            _ => false,
+        }
+    }
+
+    fn has_calls_in_expr(&self, expr_id: ExprId) -> bool {
+        if (expr_id.0 as usize) >= self.arena.exprs.len() {
+            return false;
+        }
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::Call(..) | ExprKind::MethodCall(..) => true,
+            ExprKind::Binary(_, lhs, rhs) => self.has_calls_in_expr(lhs) || self.has_calls_in_expr(rhs),
+            ExprKind::Unary(_, sub) | ExprKind::Spawn(sub) | ExprKind::FieldAccess(sub, _) | ExprKind::GenericInst(sub, _) | ExprKind::Try(sub) => {
+                self.has_calls_in_expr(sub)
+            }
+            ExprKind::IndexAccess(base, idx) => self.has_calls_in_expr(base) || self.has_calls_in_expr(idx),
+            ExprKind::If(c, then_b, else_b) | ExprKind::IfLet(_, c, then_b, else_b) => {
+                self.has_calls_in_expr(c) || self.has_calls_in_stmts(then_b) || self.has_calls_in_stmts(else_b)
+            }
+            ExprKind::Match(scrutinee, arms) => {
+                if self.has_calls_in_expr(scrutinee) {
+                    return true;
+                }
+                for arm in self.arena.match_arm_slice(arms) {
+                    if self.has_calls_in_stmts(arm.body) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn count_vars_in_stmts(&self, stmts: List<StmtId>) -> usize {
+        let mut count = 0;
+        for &s in self.arena.stmt_slice(stmts) {
+            count += self.count_vars_in_stmt(s);
+        }
+        count
+    }
+
+    fn count_vars_in_stmt(&self, stmt_id: StmtId) -> usize {
+        if (stmt_id.0 as usize) >= self.arena.stmts.len() {
+            return 0;
+        }
+        match self.arena.stmts[stmt_id.0 as usize] {
+            StmtKind::VarDecl { .. } => 1,
+            StmtKind::Assign { target, .. } => {
+                if matches!(self.arena.exprs[target.0 as usize], ExprKind::Ident(..)) {
+                    1
+                } else {
+                    0
+                }
+            }
+            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
+                self.count_vars_in_stmts(body)
+            }
+            StmtKind::With { body, .. } => {
+                self.count_vars_in_stmts(body)
+            }
+            StmtKind::Loop { body, range, .. } | StmtKind::ParallelLoop { body, range, .. } => {
+                let loop_vars = match self.infer_expr_sem_type(range) {
+                    Some(SemType::Slice(_)) => 3,
+                    _ => 2,
+                };
+                loop_vars + self.count_vars_in_stmts(body)
+            }
+            StmtKind::Expr(e) => self.count_vars_in_expr(e),
+            _ => 0,
+        }
+    }
+
+    fn count_vars_in_expr(&self, expr_id: ExprId) -> usize {
+        if (expr_id.0 as usize) >= self.arena.exprs.len() {
+            return 0;
+        }
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::If(_, then_b, else_b) => {
+                self.count_vars_in_stmts(then_b) + self.count_vars_in_stmts(else_b)
+            }
+            ExprKind::IfLet(_, _, then_b, else_b) => {
+                1 + self.count_vars_in_stmts(then_b) + self.count_vars_in_stmts(else_b)
+            }
+            ExprKind::Match(_, arms) => {
+                let mut c = 0;
+                for arm in self.arena.match_arm_slice(arms) {
+                    c += 1 + self.count_vars_in_stmts(arm.body);
+                }
+                c
+            }
+            _ => 0,
+        }
+    }
+
+    fn is_pure_leaf_candidate_rest(&self, func_id: u32, body: List<StmtId>) -> bool {
+        if let Some(fdef) = self.sema.functions.get(func_id as usize) {
+            match fdef.ret_type {
+                SemType::I32 | SemType::I64 | SemType::U32 | SemType::U64 | SemType::U8 | SemType::I8
+                | SemType::I16 | SemType::U16 | SemType::F32 | SemType::F64 | SemType::Bool | SemType::Void => {}
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+
+        for &s in self.arena.stmt_slice(body) {
+            if !self.is_pure_leaf_stmt(s) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_pure_leaf_stmt(&self, stmt_id: StmtId) -> bool {
+        if (stmt_id.0 as usize) >= self.arena.stmts.len() {
+            return false;
+        }
+        match self.arena.stmts[stmt_id.0 as usize] {
+            StmtKind::Return(opt_e) => {
+                if let Some(e) = opt_e {
+                    self.is_pure_leaf_expr(e)
+                } else {
+                    true
+                }
+            }
+            StmtKind::Expr(e) => self.is_pure_leaf_expr(e),
+            _ => false,
+        }
+    }
+
+    fn is_pure_leaf_expr(&self, expr_id: ExprId) -> bool {
+        if (expr_id.0 as usize) >= self.arena.exprs.len() {
+            return false;
+        }
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident(..) => true,
+            ExprKind::Binary(op, lhs, rhs) => {
+                if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                    return false;
+                }
+                self.is_pure_leaf_expr(lhs) && self.is_pure_leaf_expr(rhs)
+            }
+            ExprKind::Unary(_, sub) => self.is_pure_leaf_expr(sub),
+            ExprKind::If(c, then_b, else_b) => {
+                self.is_pure_leaf_expr(c)
+                    && self.arena.stmt_slice(then_b).iter().all(|&s| self.is_pure_leaf_stmt(s))
+                    && self.arena.stmt_slice(else_b).iter().all(|&s| self.is_pure_leaf_stmt(s))
+            }
+            _ => false,
+        }
+    }
+
     fn compile_function(&mut self, func_id: u32, params: List<Param>, body: List<StmtId>) {
         self.current_func_id = Some(func_id);
         let offset = self.asm.code.len();
@@ -1752,7 +1964,6 @@ impl<'a> Compiler<'a> {
         self.scope_cleanups.clear();
         self.scope_tasks.clear();
         self.reg_alloc.reset();
-        self.asm.prologue(16384);
 
         let func_span_id = if self.profiling_enabled && self.auto_profile_functions {
             let fname = self.sema.functions.get(func_id as usize).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn_{}", func_id));
@@ -1767,73 +1978,108 @@ impl<'a> Compiler<'a> {
         };
         self.current_func_span_id = func_span_id;
 
-        self.asm.push_reg(Reg::Rbx);
-        self.asm.push_reg(Reg::R12);
-        self.asm.push_reg(Reg::R13);
-        self.asm.push_reg(Reg::R14);
-        self.asm.push_reg(Reg::R15);
-        self.asm.push_reg(Reg::Rsi);
-
         let param_slice = self.arena.param_slice(params);
         let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
+        let set_params = &self.sema.functions[func_id as usize].set_params;
 
-        for (i, p) in param_slice.iter().enumerate() {
-            let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
-            let loc = self.reg_alloc.alloc_var();
-            self.var_map.insert(pname, loc);
-            self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
-            if let Some(fdef) = self.sema.functions.get(func_id as usize) {
-                if let Some(param_def) = fdef.params.get(i) {
-                    self.var_types.insert(pname, param_def.1);
+        let is_leaf = self.is_function_leaf(body);
+        let vars_in_body = self.count_vars_in_stmts(body);
+        let total_vars = param_slice.len() + set_params.len() + vars_in_body;
+
+        let is_pure_leaf = is_leaf
+            && param_slice.is_empty()
+            && set_params.is_empty()
+            && vars_in_body == 0
+            && self.is_pure_leaf_candidate_rest(func_id, body);
+        let plan = if is_pure_leaf {
+            FunctionFramePlan {
+                is_leaf: true,
+                used_callee_regs: 0,
+                omit_frame_pointer: true,
+                sub_rsp_patch_offset: None,
+            }
+        } else {
+            let used_callee_regs = total_vars.min(crate::x86_64::GP_REGISTER_POOL.len()) as u8;
+            let patch_offset = self.asm.prologue_shrink_wrapped(used_callee_regs);
+            FunctionFramePlan {
+                is_leaf,
+                used_callee_regs,
+                omit_frame_pointer: false,
+                sub_rsp_patch_offset: Some(patch_offset),
+            }
+        };
+        self.current_frame_plan = Some(plan);
+
+        if is_pure_leaf {
+            for (i, p) in param_slice.iter().enumerate() {
+                let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
+                let reg = param_regs[i];
+                self.var_map.insert(pname, VarLoc::Register(reg));
+                self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
+                if let Some(fdef) = self.sema.functions.get(func_id as usize) {
+                    if let Some(param_def) = fdef.params.get(i) {
+                        self.var_types.insert(pname, param_def.1);
+                    }
                 }
             }
+        } else {
+            for (i, p) in param_slice.iter().enumerate() {
+                let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
+                let loc = self.reg_alloc.alloc_var();
+                self.var_map.insert(pname, loc);
+                self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
+                if let Some(fdef) = self.sema.functions.get(func_id as usize) {
+                    if let Some(param_def) = fdef.params.get(i) {
+                        self.var_types.insert(pname, param_def.1);
+                    }
+                }
 
-            if i < param_regs.len() {
-                match loc {
-                    VarLoc::Register(r) => {
-                        if r != param_regs[i] {
-                            self.asm.mov_reg_reg(r, param_regs[i]);
+                if i < param_regs.len() {
+                    match loc {
+                        VarLoc::Register(r) => {
+                            if r != param_regs[i] {
+                                self.asm.mov_reg_reg(r, param_regs[i]);
+                            }
+                        }
+                        VarLoc::Stack(off) => {
+                            self.asm.mov_mem_reg(Reg::Rbp, -off, param_regs[i]);
                         }
                     }
-                    VarLoc::Stack(off) => {
-                        self.asm.mov_mem_reg(Reg::Rbp, -off, param_regs[i]);
-                    }
-                }
-            } else {
-                // Stack parameter passed by caller at [RBP + 48 + (i - 4) * 8]
-                let caller_arg_off = 48 + ((i - param_regs.len()) as i32 * 8);
-                self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, caller_arg_off);
-                match loc {
-                    VarLoc::Register(r) => {
-                        self.asm.mov_reg_reg(r, Reg::R10);
-                    }
-                    VarLoc::Stack(off) => {
-                        self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R10);
+                } else {
+                    // Stack parameter passed by caller at [RBP + 48 + (i - 4) * 8]
+                    let caller_arg_off = 48 + ((i - param_regs.len()) as i32 * 8);
+                    self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, caller_arg_off);
+                    match loc {
+                        VarLoc::Register(r) => {
+                            self.asm.mov_reg_reg(r, Reg::R10);
+                        }
+                        VarLoc::Stack(off) => {
+                            self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R10);
+                        }
                     }
                 }
             }
-        }
 
-        let set_params = &self.sema.functions[func_id as usize].set_params;
-        if !set_params.is_empty() {
-            let cfg_reg = if param_slice.len() < param_regs.len() {
-                param_regs[param_slice.len()]
-            } else {
-                let caller_arg_off = 48 + ((param_slice.len() - param_regs.len()) as i32 * 8);
-                self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, caller_arg_off);
-                Reg::R10
-            };
-            for sp in set_params {
-                let loc = self.reg_alloc.alloc_var();
-                let sp_name = &self.src[sp.span.0 as usize..sp.span.0 as usize + sp.span.1 as usize];
-                self.var_map.insert(sp_name, loc);
-                match loc {
-                    VarLoc::Register(r) => {
-                        self.asm.mov_reg_mem(r, cfg_reg, sp.offset as i32);
-                    }
-                    VarLoc::Stack(off) => {
-                        self.asm.mov_reg_mem(Reg::R11, cfg_reg, sp.offset as i32);
-                        self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R11);
+            if !set_params.is_empty() {
+                let cfg_reg = if param_slice.len() < param_regs.len() {
+                    param_regs[param_slice.len()]
+                } else {
+                    let caller_arg_off = 48 + ((param_slice.len() - param_regs.len()) as i32 * 8);
+                    self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, caller_arg_off);
+                    Reg::R10
+                };
+                for sp in set_params {
+                    let loc = self.reg_alloc.alloc_var();
+                    let sp_name = &self.src[sp.span.0 as usize..sp.span.0 as usize + sp.span.1 as usize];
+                    self.var_map.insert(sp_name, loc);
+                    match loc {
+                        VarLoc::Register(r) => {
+                            self.asm.mov_reg_mem(r, cfg_reg, sp.offset as i32);
+                        }
+                        VarLoc::Stack(off) => {
+                            self.asm.mov_reg_mem(Reg::R11, cfg_reg, sp.offset as i32);
+                            self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R11);
+                        }
                     }
                 }
             }
@@ -1856,15 +2102,6 @@ impl<'a> Compiler<'a> {
                 returned = true;
             }
             self.compile_stmt(s);
-        }
-
-        if self.reg_alloc.total_stack_bytes() > 16384 {
-            let fname = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.name.as_str()).unwrap_or("unknown");
-            self.errors.push(format!(
-                "Function '{}' stack frame exceeded 16KB limit (allocated {} bytes)",
-                fname,
-                self.reg_alloc.total_stack_bytes()
-            ));
         }
 
         if !returned {
@@ -1893,6 +2130,14 @@ impl<'a> Compiler<'a> {
             }
             self.emit_epilogue();
         }
+
+        if let Some(plan) = self.current_frame_plan {
+            if let Some(patch_offset) = plan.sub_rsp_patch_offset {
+                let aligned = (self.reg_alloc.total_stack_bytes() + 15) & !15;
+                self.asm.patch_stack_size(patch_offset, aligned);
+            }
+        }
+        self.current_frame_plan = None;
         self.current_func_span_id = None;
     }
 
@@ -2127,13 +2372,21 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_epilogue(&mut self) {
-        self.asm.pop_reg(Reg::Rsi);
-        self.asm.pop_reg(Reg::R15);
-        self.asm.pop_reg(Reg::R14);
-        self.asm.pop_reg(Reg::R13);
-        self.asm.pop_reg(Reg::R12);
-        self.asm.pop_reg(Reg::Rbx);
-        self.asm.epilogue();
+        if let Some(plan) = self.current_frame_plan {
+            if plan.omit_frame_pointer {
+                self.asm.ret();
+                return;
+            }
+            self.asm.epilogue_shrink_wrapped(plan.used_callee_regs);
+        } else {
+            self.asm.pop_reg(Reg::Rsi);
+            self.asm.pop_reg(Reg::R15);
+            self.asm.pop_reg(Reg::R14);
+            self.asm.pop_reg(Reg::R13);
+            self.asm.pop_reg(Reg::R12);
+            self.asm.pop_reg(Reg::Rbx);
+            self.asm.epilogue();
+        }
     }
 
     fn compile_stmt(&mut self, stmt_id: StmtId) {

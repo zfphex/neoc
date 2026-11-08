@@ -266,3 +266,19 @@ fn main() -> i32:
     assert!(errors.is_empty(), "Errors: {:?}", errors);
     assert_eq!(code, 50); // 20 + 30 = 50
 }
+
+#[test]
+fn test_deep_recursion_no_stack_overflow() {
+    let src = r#"
+fn count_down(n: i32) -> i32:
+    if n <= 0:
+        return 0
+    return 1 + count_down(n - 1)
+
+fn main() -> i32:
+    return count_down(3000)
+"#;
+    let (code, errors) = run_source(src);
+    assert!(errors.is_empty(), "Errors: {:?}", errors);
+    assert_eq!(code, 3000);
+}

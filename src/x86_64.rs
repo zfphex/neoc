@@ -368,6 +368,44 @@ impl Assembler {
         if self.record_asm { self.record(start2, "ret", ""); }
     }
 
+    pub fn prologue_shrink_wrapped(&mut self, num_callee_regs: u8) -> usize {
+        self.push_reg(Reg::Rbp);
+        let start = self.code.len();
+        self.emit_u8(0x48);
+        self.emit_u8(0x89);
+        self.emit_u8(0xE5);
+        if self.record_asm { self.record(start, "mov", "rbp, rsp"); }
+
+        let sub_start = self.code.len();
+        self.emit_u8(0x48);
+        self.emit_u8(0x81);
+        self.emit_u8(0xEC);
+        let patch_offset = self.code.len();
+        self.emit_u32(0);
+        if self.record_asm { self.record(sub_start, "sub", "rsp, 0"); }
+
+        let count = (num_callee_regs as usize).min(GP_REGISTER_POOL.len());
+        for i in 0..count {
+            self.push_reg(GP_REGISTER_POOL[i]);
+        }
+
+        patch_offset
+    }
+
+    pub fn patch_stack_size(&mut self, patch_offset: usize, aligned: u32) {
+        if patch_offset + 4 <= self.code.len() {
+            self.code[patch_offset..patch_offset + 4].copy_from_slice(&aligned.to_le_bytes());
+        }
+    }
+
+    pub fn epilogue_shrink_wrapped(&mut self, num_callee_regs: u8) {
+        let count = (num_callee_regs as usize).min(GP_REGISTER_POOL.len());
+        for i in (0..count).rev() {
+            self.pop_reg(GP_REGISTER_POOL[i]);
+        }
+        self.epilogue();
+    }
+
     #[inline(always)]
     pub fn ret(&mut self) {
         let start = self.code.len();
@@ -1706,7 +1744,7 @@ pub enum VarLoc {
     Stack(i32),
 }
 
-const GP_REGISTER_POOL: [Reg; 6] = [
+pub const GP_REGISTER_POOL: [Reg; 6] = [
     Reg::Rbx,
     Reg::R12,
     Reg::R13,

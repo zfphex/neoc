@@ -350,6 +350,99 @@ impl Arm64Assembler {
         if self.record_asm { self.record(s, "ret", ""); }
     }
 
+    pub fn prologue_shrink_wrapped(&mut self, num_pairs: u8) -> usize {
+        let s = self.code.len();
+        self.emit_u32(0xA9BF7BFD);
+        if self.record_asm { self.record(s, "stp", "fp, lr, [sp, #-16]!"); }
+
+        let s = self.code.len();
+        self.emit_u32(0x910003FD);
+        if self.record_asm { self.record(s, "mov", "fp, sp"); }
+
+        if num_pairs >= 1 {
+            let s = self.code.len();
+            self.emit_u32(0xA9BF53F3);
+            if self.record_asm { self.record(s, "stp", "x19, x20, [sp, #-16]!"); }
+        }
+        if num_pairs >= 2 {
+            let s = self.code.len();
+            self.emit_u32(0xA9BF5BF5);
+            if self.record_asm { self.record(s, "stp", "x21, x22, [sp, #-16]!"); }
+        }
+        if num_pairs >= 3 {
+            let s = self.code.len();
+            self.emit_u32(0xA9BF63F7);
+            if self.record_asm { self.record(s, "stp", "x23, x24, [sp, #-16]!"); }
+        }
+
+        // Placeholder for stack adjustment (two instructions up to 16MB):
+        // 1. sub sp, sp, #0, lsl #12
+        // 2. sub sp, sp, #0
+        let patch_offset = self.code.len();
+        self.emit_u32(0xD14003FF);
+        if self.record_asm { self.record(patch_offset, "sub", "sp, sp, #0, lsl #12"); }
+        let s2 = self.code.len();
+        self.emit_u32(0xD10003FF);
+        if self.record_asm { self.record(s2, "sub", "sp, sp, #0"); }
+
+        patch_offset
+    }
+
+    pub fn patch_stack_size(&mut self, patch_offset: usize, aligned: u32) {
+        if patch_offset + 8 <= self.code.len() {
+            let high = ((aligned >> 12) & 0xFFF) as u32;
+            let low = (aligned & 0xFFF) as u32;
+            let insn_high = 0xD1400000 | (high << 10) | (31 << 5) | 31;
+            let insn_low = 0xD1000000 | (low << 10) | (31 << 5) | 31;
+            self.code[patch_offset..patch_offset + 4].copy_from_slice(&insn_high.to_le_bytes());
+            self.code[patch_offset + 4..patch_offset + 8].copy_from_slice(&insn_low.to_le_bytes());
+        }
+    }
+
+    pub fn epilogue_shrink_wrapped(&mut self, num_pairs: u8) {
+        if num_pairs == 0 {
+            let s = self.code.len();
+            self.emit_u32(0x910003BF); // add sp, fp, #0 (mov sp, fp)
+            if self.record_asm { self.record(s, "mov", "sp, fp"); }
+        } else {
+            let s = self.code.len();
+            let imm = (num_pairs as u32) * 16;
+            self.emit_u32(0xD1000000 | ((imm & 0xFFF) << 10) | (29 << 5) | 31); // sub sp, fp, #(16 * num_pairs)
+            if self.record_asm { self.record(s, "sub", format!("sp, fp, #{}", imm)); }
+
+            if num_pairs >= 3 {
+                let s = self.code.len();
+                self.emit_u32(0xA8C163F7);
+                if self.record_asm { self.record(s, "ldp", "x23, x24, [sp], #16"); }
+            }
+            if num_pairs >= 2 {
+                let s = self.code.len();
+                self.emit_u32(0xA8C15BF5);
+                if self.record_asm { self.record(s, "ldp", "x21, x22, [sp], #16"); }
+            }
+            if num_pairs >= 1 {
+                let s = self.code.len();
+                self.emit_u32(0xA8C153F3);
+                if self.record_asm { self.record(s, "ldp", "x19, x20, [sp], #16"); }
+            }
+        }
+
+        let s = self.code.len();
+        self.emit_u32(0xA8C17BFD);
+        if self.record_asm { self.record(s, "ldp", "fp, lr, [sp], #16"); }
+
+        let s = self.code.len();
+        self.emit_u32(0xD65F03C0);
+        if self.record_asm { self.record(s, "ret", ""); }
+    }
+
+    #[inline(always)]
+    pub fn ret(&mut self) {
+        let s = self.code.len();
+        self.emit_u32(0xD65F03C0);
+        if self.record_asm { self.record(s, "ret", ""); }
+    }
+
     #[inline(always)]
     pub fn isb(&mut self) {
         let s = self.code.len();
@@ -1870,7 +1963,7 @@ pub enum ArmVarLoc {
     Stack(i32),
 }
 
-const ARM64_GP_REGISTER_POOL: [AReg; 6] = [
+pub const ARM64_GP_REGISTER_POOL: [AReg; 6] = [
     AReg::X19,
     AReg::X20,
     AReg::X21,
@@ -1913,6 +2006,10 @@ impl Arm64RegAlloc {
     pub fn restore(&mut self, cp: (usize, i32)) {
         self.var_locations.truncate(cp.0);
         self.next_stack_offset = cp.1;
+    }
+
+    pub fn var_count(&self) -> usize {
+        self.var_locations.len()
     }
 
     pub fn alloc_var(&mut self) -> ArmVarLoc {

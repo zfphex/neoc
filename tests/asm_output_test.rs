@@ -340,3 +340,109 @@ fn test_x86_64_disasm_pipeline_avx_and_rip_rel() {
     assert!(asm.contains("target: update_physics"), "Disassembly should resolve RIP-relative target symbol update_physics");
     assert!(asm.contains("target: decay_health"), "Disassembly should resolve RIP-relative target symbol decay_health");
 }
+
+#[test]
+fn test_x86_64_shrink_wrapping_and_leaf_fpo() {
+    let src = r#"
+fn pure_leaf() -> i32:
+    return 42
+
+fn single_var() -> i32:
+    x = 10
+    return x
+"#;
+    let temp_dir = std::env::temp_dir().join("neolang_test_shrink_x86");
+    let _ = fs::create_dir_all(&temp_dir);
+    let temp_file = temp_dir.join("test.neo");
+    fs::write(&temp_file, src).expect("write temp source");
+
+    let (module, sema, _arena, combined_src) =
+        Compiler::compile_project_file_for_target(&temp_file, false, TargetArch::X86_64)
+            .expect("compile success");
+
+    assert!(module.errors.is_empty(), "module errors: {:?}", module.errors);
+
+    // 1. Pure leaf has FPO (no push rbp, no sub rsp, only ret)
+    let opts_leaf = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("pure_leaf".to_string()),
+        target: TargetArch::X86_64,
+    };
+    let asm_leaf = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts_leaf);
+    assert!(!asm_leaf.contains("push     rbp"), "pure leaf should omit frame pointer push");
+    assert!(!asm_leaf.contains("sub      rsp"), "pure leaf should not allocate stack space");
+    assert!(!asm_leaf.contains("push     rbx"), "pure leaf should not push callee-saved registers");
+    assert!(asm_leaf.contains("ret"), "pure leaf should return directly");
+
+    // 2. Single var function pushes only 1 callee-saved register (rbx), not all 6
+    let opts_single = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("single_var".to_string()),
+        target: TargetArch::X86_64,
+    };
+    let asm_single = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts_single);
+    assert!(asm_single.contains("push     rbx"), "single var function should push rbx");
+    assert!(!asm_single.contains("push     r12"), "single var function should NOT push r12");
+    assert!(!asm_single.contains("push     r13"), "single var function should NOT push r13");
+    assert!(!asm_single.contains("push     r14"), "single var function should NOT push r14");
+    assert!(!asm_single.contains("push     r15"), "single var function should NOT push r15");
+    assert!(!asm_single.contains("push     rsi"), "single var function should NOT push rsi");
+    assert!(!asm_single.contains("16384"), "single var function should NOT allocate 16KB stack");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_aarch64_shrink_wrapping_and_leaf_fpo() {
+    let src = r#"
+fn pure_leaf() -> i32:
+    return 42
+
+fn single_var() -> i32:
+    x = 10
+    return x
+"#;
+    let temp_dir = std::env::temp_dir().join("neolang_test_shrink_arm64");
+    let _ = fs::create_dir_all(&temp_dir);
+    let temp_file = temp_dir.join("test.neo");
+    fs::write(&temp_file, src).expect("write temp source");
+
+    let (module, sema, _arena, combined_src) =
+        Compiler::compile_project_file_for_target(&temp_file, false, TargetArch::AArch64)
+            .expect("compile success");
+
+    assert!(module.errors.is_empty(), "module errors: {:?}", module.errors);
+
+    // 1. Pure leaf has FPO (no stp fp, lr, no sub sp, only ret)
+    let opts_leaf = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("pure_leaf".to_string()),
+        target: TargetArch::AArch64,
+    };
+    let asm_leaf = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts_leaf);
+    assert!(!asm_leaf.contains("stp      fp, lr"), "pure leaf should omit frame pointer stp");
+    assert!(!asm_leaf.contains("stp      x19, x20"), "pure leaf should not push callee-saved registers");
+    assert!(asm_leaf.contains("ret"), "pure leaf should return directly");
+
+    // 2. Single var function pushes only 1 pair (x19, x20), not pairs 2 and 3
+    let opts_single = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("single_var".to_string()),
+        target: TargetArch::AArch64,
+    };
+    let asm_single = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts_single);
+    assert!(asm_single.contains("stp      x19, x20"), "single var function should push x19, x20");
+    assert!(!asm_single.contains("stp      x21, x22"), "single var function should NOT push x21, x22");
+    assert!(!asm_single.contains("stp      x23, x24"), "single var function should NOT push x23, x24");
+    assert!(!asm_single.contains("16384"), "single var function should NOT allocate 16KB stack");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
