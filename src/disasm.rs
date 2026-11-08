@@ -226,7 +226,27 @@ pub fn decode_arm64(word: u32, offset: usize, symbols: &[SymbolInfo]) -> Decoded
         return DecodedInst { offset, len: 4, bytes, mnemonic: "blr".into(), operands: reg_x(rn).into(), comment: None };
     }
 
-    // 3. Unconditional branch / branch with link (b / bl)
+    // 2.5. ADR (PC-relative address)
+    if (word & 0x9F000000) == 0x10000000 {
+        let rd = word & 0x1F;
+        let immlo = (word >> 29) & 3;
+        let immhi = (word >> 5) & 0x7FFFF;
+        let imm21 = (immhi << 2) | immlo;
+        let signed_diff = ((imm21 as i32) << 11) >> 11;
+        let target = (offset as isize + signed_diff as isize) as usize;
+        let sym_name = resolve_symbol(target);
+        let operands = if let Some(ref sym) = sym_name {
+            format!("{}, {}", reg_x(rd), sym)
+        } else {
+            format!("{}, 0x{:x}", reg_x(rd), target)
+        };
+        let comment = if sym_name.is_some() {
+            Some(format!("target: 0x{:x}", target))
+        } else {
+            None
+        };
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "adr".into(), operands, comment };
+    }
     if (word & 0x7C000000) == 0x14000000 {
         let is_bl = (word >> 31) & 1 == 1;
         let imm26 = (word & 0x03FFFFFF) as i32;
@@ -352,7 +372,7 @@ pub fn decode_arm64(word: u32, offset: usize, symbols: &[SymbolInfo]) -> Decoded
     }
 
     // 8. Load/Store Unsigned Immediate (ldr / str unsigned offset)
-    if (word & 0x3B000000) == 0x39000000 {
+    if (word & 0x3F000000) == 0x39000000 {
         let size = (word >> 30) & 3;
         let is_load = (word >> 22) & 1 == 1;
         let imm12 = ((word >> 10) & 0xFFF) as usize;
@@ -708,6 +728,178 @@ pub fn decode_arm64(word: u32, offset: usize, symbols: &[SymbolInfo]) -> Decoded
         };
     }
 
+    // 17. Sign-extension / Bitfield (sxtw, sxth, sxtb, uxtw)
+    if (word & 0xFFFFFC00) == 0x93407C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "sxtw".into(), operands: format!("{}, {}", reg_x(rd), reg_w(rn)), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x93403C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "sxth".into(), operands: format!("{}, {}", reg_x(rd), reg_w(rn)), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x93401C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "sxtb".into(), operands: format!("{}, {}", reg_x(rd), reg_w(rn)), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0xD3407C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "uxtw".into(), operands: format!("{}, {}", reg_x(rd), reg_w(rn)), comment: None };
+    }
+
+    // 18. NEON Vector and FP instructions
+    if (word & 0xFFFFFC00) == 0x4E040C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "dup".into(), operands: format!("v{}.4s, {}", rd, reg_w(rn)), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x0E043C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "umov".into(), operands: format!("{}, v{}.s[0]", reg_w(rd), rn), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x4EB1B800 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "addv".into(), operands: format!("s{}, v{}.4s", rd, rn), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x4EB1A800 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "sminv".into(), operands: format!("s{}, v{}.4s", rd, rn), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x4EB0A800 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "smaxv".into(), operands: format!("s{}, v{}.4s", rd, rn), comment: None };
+    }
+    if (word & 0xFFE0FC00) == 0x4EA08400 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "add".into(), operands: format!("v{}.4s, v{}.4s, v{}.4s", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFFE0FC00) == 0x4EA06C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "smin".into(), operands: format!("v{}.4s, v{}.4s, v{}.4s", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFFE0FC00) == 0x4EA06400 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "smax".into(), operands: format!("v{}.4s, v{}.4s, v{}.4s", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFF20FC00) == 0x4E20D400 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fadd".into(), operands: format!("v{}.4s, v{}.4s, v{}.4s", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFF20FC00) == 0x4EA0D400 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fsub".into(), operands: format!("v{}.4s, v{}.4s, v{}.4s", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFF20FC00) == 0x4E20DC00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fmul".into(), operands: format!("v{}.4s, v{}.4s, v{}.4s", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFF20FC00) == 0x4E20FC00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fdiv".into(), operands: format!("v{}.4s, v{}.4s, v{}.4s", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFF20FC00) == 0x4E20E400 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fcmeq".into(), operands: format!("v{}.4s, v{}.4s, v{}.4s", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFF20FC00) == 0x6EA0E400 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fcmgt".into(), operands: format!("v{}.4s, v{}.4s, v{}.4s", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFF20FC00) == 0x4EA01C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        let (mnem, ops) = if rn == rm {
+            ("mov", format!("v{}.16b, v{}.16b", rd, rn))
+        } else {
+            ("orr", format!("v{}.16b, v{}.16b, v{}.16b", rd, rn, rm))
+        };
+        return DecodedInst { offset, len: 4, bytes, mnemonic: mnem.into(), operands: ops, comment: None };
+    }
+    if (word & 0xFF20FC00) == 0x6E601C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "bsl".into(), operands: format!("v{}.16b, v{}.16b, v{}.16b", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFF20FC00) == 0x6E201C00 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "eor".into(), operands: format!("v{}.16b, v{}.16b, v{}.16b", rd, rn, rm), comment: None };
+    }
+    if (word & 0xFFE0FC00) == 0x3CE06800 {
+        let rt = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "ldr".into(), operands: format!("q{}, [{}, {}]", rt, reg_x(rn), reg_x(rm)), comment: None };
+    }
+    if (word & 0xFFE0FC00) == 0x3CA06800 {
+        let rt = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "str".into(), operands: format!("q{}, [{}, {}]", rt, reg_x(rn), reg_x(rm)), comment: None };
+    }
+    if (word & 0xFFC00000) == 0x3DC00000 {
+        let rt = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let pimm = ((word >> 10) & 0xFFF) * 16;
+        let ops = if pimm == 0 { format!("q{}, [{}]", rt, reg_x(rn)) } else { format!("q{}, [{}, #{}]", rt, reg_x(rn), pimm) };
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "ldr".into(), operands: ops, comment: None };
+    }
+    if (word & 0xFFC00000) == 0x3D800000 {
+        let rt = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        let pimm = ((word >> 10) & 0xFFF) * 16;
+        let ops = if pimm == 0 { format!("q{}, [{}]", rt, reg_x(rn)) } else { format!("q{}, [{}, #{}]", rt, reg_x(rn), pimm) };
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "str".into(), operands: ops, comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x1E260000 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fmov".into(), operands: format!("{}, s{}", reg_w(rd), rn), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x1E270000 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fmov".into(), operands: format!("s{}, {}", rd, reg_w(rn)), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x9E660000 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fmov".into(), operands: format!("{}, d{}", reg_x(rd), rn), comment: None };
+    }
+    if (word & 0xFFFFFC00) == 0x9E670000 {
+        let rd = word & 0x1F;
+        let rn = (word >> 5) & 0x1F;
+        return DecodedInst { offset, len: 4, bytes, mnemonic: "fmov".into(), operands: format!("d{}, {}", rd, reg_x(rn)), comment: None };
+    }
+
     // Fallback: raw instruction word
     DecodedInst {
         offset,
@@ -717,6 +909,205 @@ pub fn decode_arm64(word: u32, offset: usize, symbols: &[SymbolInfo]) -> Decoded
         operands: format!("0x{:08x}", word),
         comment: None,
     }
+}
+
+struct ModRmResult {
+    reg: u8,
+    is_reg: bool,
+    rm: u8,
+    mem_str: String,
+    consumed: usize,
+    rip_target: Option<usize>,
+}
+
+fn parse_modrm(
+    slice: &[u8],
+    rex_r: bool,
+    rex_x: bool,
+    rex_b: bool,
+    inst_offset: usize,
+    prefix_len: usize,
+    extra_imm_len: usize,
+) -> Option<ModRmResult> {
+    if slice.is_empty() {
+        return None;
+    }
+    let modrm = slice[0];
+    let mode = (modrm >> 6) & 3;
+    let reg = ((modrm >> 3) & 7) | if rex_r { 8 } else { 0 };
+    let rm_raw = modrm & 7;
+    let mut idx = 1;
+
+    let reg_name64 = |r: u8| -> &'static str {
+        match r & 15 {
+            0 => "rax", 1 => "rcx", 2 => "rdx", 3 => "rbx", 4 => "rsp", 5 => "rbp", 6 => "rsi", 7 => "rdi",
+            8 => "r8", 9 => "r9", 10 => "r10", 11 => "r11", 12 => "r12", 13 => "r13", 14 => "r14", 15 => "r15",
+            _ => "rax",
+        }
+    };
+
+    if mode == 3 {
+        let rm = rm_raw | if rex_b { 8 } else { 0 };
+        return Some(ModRmResult {
+            reg,
+            is_reg: true,
+            rm,
+            mem_str: String::new(),
+            consumed: idx,
+            rip_target: None,
+        });
+    }
+
+    // Memory addressing
+    if rm_raw == 4 {
+        // SIB byte follows
+        if idx >= slice.len() {
+            return None;
+        }
+        let sib = slice[idx];
+        idx += 1;
+        let scale = (sib >> 6) & 3;
+        let index_raw = (sib >> 3) & 7;
+        let base_raw = sib & 7;
+        let has_index = !(index_raw == 4 && !rex_x);
+        let index_reg = index_raw | if rex_x { 8 } else { 0 };
+
+        if mode == 0 && base_raw == 5 {
+            // No base, disp32 follows
+            if idx + 4 > slice.len() {
+                return None;
+            }
+            let disp = i32::from_le_bytes(slice[idx..idx + 4].try_into().unwrap());
+            idx += 4;
+            let mem_str = if has_index {
+                let scale_factor = 1 << scale;
+                if scale_factor > 1 {
+                    format!("[{}*{} + {}]", reg_name64(index_reg), scale_factor, disp)
+                } else {
+                    format!("[{} + {}]", reg_name64(index_reg), disp)
+                }
+            } else {
+                format!("[{}]", disp)
+            };
+            return Some(ModRmResult {
+                reg,
+                is_reg: false,
+                rm: 0,
+                mem_str,
+                consumed: idx,
+                rip_target: None,
+            });
+        }
+
+        let base_reg = base_raw | if rex_b { 8 } else { 0 };
+        let base_name = reg_name64(base_reg);
+        let disp: i32 = if mode == 0 {
+            0
+        } else if mode == 1 {
+            if idx >= slice.len() {
+                return None;
+            }
+            let d = slice[idx] as i8 as i32;
+            idx += 1;
+            d
+        } else {
+            if idx + 4 > slice.len() {
+                return None;
+            }
+            let d = i32::from_le_bytes(slice[idx..idx + 4].try_into().unwrap());
+            idx += 4;
+            d
+        };
+
+        let mut s = String::from("[");
+        s.push_str(base_name);
+        if has_index {
+            let scale_factor = 1 << scale;
+            let idx_name = reg_name64(index_reg);
+            if scale_factor > 1 {
+                s.push_str(&format!(" + {}*{}", idx_name, scale_factor));
+            } else {
+                s.push_str(&format!(" + {}", idx_name));
+            }
+        }
+        if disp > 0 {
+            s.push_str(&format!(" + {}", disp));
+        } else if disp < 0 {
+            s.push_str(&format!(" - {}", -disp));
+        }
+        s.push(']');
+
+        return Some(ModRmResult {
+            reg,
+            is_reg: false,
+            rm: 0,
+            mem_str: s,
+            consumed: idx,
+            rip_target: None,
+        });
+    }
+
+    if mode == 0 && rm_raw == 5 {
+        // RIP-relative addressing [rip + disp32]
+        if idx + 4 > slice.len() {
+            return None;
+        }
+        let disp = i32::from_le_bytes(slice[idx..idx + 4].try_into().unwrap());
+        idx += 4;
+        let next_ip = inst_offset + prefix_len + idx + extra_imm_len;
+        let target = (next_ip as isize + disp as isize) as usize;
+        let mem_str = if disp >= 0 {
+            format!("[rip + 0x{:x}]", disp)
+        } else {
+            format!("[rip - 0x{:x}]", -disp)
+        };
+        return Some(ModRmResult {
+            reg,
+            is_reg: false,
+            rm: 0,
+            mem_str,
+            consumed: idx,
+            rip_target: Some(target),
+        });
+    }
+
+    // Standard [base + disp]
+    let base_reg = rm_raw | if rex_b { 8 } else { 0 };
+    let base_name = reg_name64(base_reg);
+    let disp: i32 = if mode == 0 {
+        0
+    } else if mode == 1 {
+        if idx >= slice.len() {
+            return None;
+        }
+        let d = slice[idx] as i8 as i32;
+        idx += 1;
+        d
+    } else {
+        if idx + 4 > slice.len() {
+            return None;
+        }
+        let d = i32::from_le_bytes(slice[idx..idx + 4].try_into().unwrap());
+        idx += 4;
+        d
+    };
+
+    let mem_str = if disp == 0 {
+        format!("[{}]", base_name)
+    } else if disp > 0 {
+        format!("[{} + {}]", base_name, disp)
+    } else {
+        format!("[{} - {}]", base_name, -disp)
+    };
+
+    Some(ModRmResult {
+        reg,
+        is_reg: false,
+        rm: 0,
+        mem_str,
+        consumed: idx,
+        rip_target: None,
+    })
 }
 
 pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> DecodedInst {
@@ -731,40 +1122,24 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
         };
     }
 
-    let mut idx = 0;
-    let mut rex = 0u8;
-
-    // Optional REX prefix (0x40..=0x4F)
-    if idx < slice.len() && (slice[idx] >= 0x40 && slice[idx] <= 0x4F) {
-        rex = slice[idx];
-        idx += 1;
-    }
-
-    let rex_w = (rex & 8) != 0;
-    let rex_r = (rex & 4) != 0;
-    let rex_b = (rex & 1) != 0;
-
-    let reg_name64 = |r: u8, b: bool| -> &'static str {
-        let num = (r & 7) + if b { 8 } else { 0 };
-        match num {
+    let reg_name64 = |r: u8| -> &'static str {
+        match r & 15 {
             0 => "rax", 1 => "rcx", 2 => "rdx", 3 => "rbx", 4 => "rsp", 5 => "rbp", 6 => "rsi", 7 => "rdi",
             8 => "r8", 9 => "r9", 10 => "r10", 11 => "r11", 12 => "r12", 13 => "r13", 14 => "r14", 15 => "r15",
             _ => "rax",
         }
     };
 
-    let reg_name32 = |r: u8, b: bool| -> &'static str {
-        let num = (r & 7) + if b { 8 } else { 0 };
-        match num {
+    let reg_name32 = |r: u8| -> &'static str {
+        match r & 15 {
             0 => "eax", 1 => "ecx", 2 => "edx", 3 => "ebx", 4 => "esp", 5 => "ebp", 6 => "esi", 7 => "edi",
             8 => "r8d", 9 => "r9d", 10 => "r10d", 11 => "r11d", 12 => "r12d", 13 => "r13d", 14 => "r14d", 15 => "r15d",
             _ => "eax",
         }
     };
 
-    let reg_name8 = |r: u8, b: bool| -> &'static str {
-        let num = (r & 7) + if b { 8 } else { 0 };
-        match num {
+    let reg_name8 = |r: u8| -> &'static str {
+        match r & 15 {
             0 => "al", 1 => "cl", 2 => "dl", 3 => "bl", 4 => "spl", 5 => "bpl", 6 => "sil", 7 => "dil",
             8 => "r8b", 9 => "r9b", 10 => "r10b", 11 => "r11b", 12 => "r12b", 13 => "r13b", 14 => "r14b", 15 => "r15b",
             _ => "al",
@@ -788,6 +1163,155 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
         None
     };
 
+    // 1. Check for VEX prefix (0xC4 or 0xC5)
+    if slice[0] == 0xC4 || slice[0] == 0xC5 {
+        let is_3byte = slice[0] == 0xC4;
+        if (is_3byte && slice.len() >= 4) || (!is_3byte && slice.len() >= 3) {
+            let (rex_r, rex_x, rex_b, m_mmmm, _rex_w, vvvv, l_bit, pp, opcode, prefix_len) = if is_3byte {
+                let b1 = slice[1];
+                let b2 = slice[2];
+                let opcode = slice[3];
+                let r = (b1 & 0x80) == 0;
+                let x = (b1 & 0x40) == 0;
+                let b = (b1 & 0x20) == 0;
+                let m = b1 & 0x1F;
+                let w = (b2 & 0x80) != 0;
+                let v = ((!b2) >> 3) & 0x0F;
+                let l = (b2 & 4) != 0;
+                let p = b2 & 3;
+                (r, x, b, m, w, v, l, p, opcode, 4)
+            } else {
+                let b1 = slice[1];
+                let opcode = slice[2];
+                let r = (b1 & 0x80) == 0;
+                let x = false;
+                let b = false;
+                let m = 1; // 0x0F
+                let w = false;
+                let v = ((!b1) >> 3) & 0x0F;
+                let l = (b1 & 4) != 0;
+                let p = b1 & 3;
+                (r, x, b, m, w, v, l, p, opcode, 3)
+            };
+
+            let vreg_name = |r: u8| -> String {
+                let pfx = if l_bit { "ymm" } else { "xmm" };
+                format!("{}{}", pfx, r)
+            };
+
+            let extra_imm_len = if (m_mmmm == 1 && opcode == 0xC2) || (m_mmmm == 3 && opcode == 0x4A) {
+                1
+            } else {
+                0
+            };
+
+            if let Some(mem) = parse_modrm(&slice[prefix_len..], rex_r, rex_x, rex_b, offset, prefix_len, extra_imm_len) {
+                let rm_repr = if mem.is_reg {
+                    vreg_name(mem.rm)
+                } else {
+                    mem.mem_str.clone()
+                };
+                let mut consumed = prefix_len + mem.consumed;
+                let mut mnemonic = String::new();
+                let mut operands = String::new();
+                let mut handled = true;
+
+                match (m_mmmm, pp, opcode) {
+                    (1, 0, 0x58) => {
+                        mnemonic = "vaddps".into();
+                        operands = format!("{}, {}, {}", vreg_name(mem.reg), vreg_name(vvvv), rm_repr);
+                    }
+                    (1, 0, 0x59) => {
+                        mnemonic = "vmulps".into();
+                        operands = format!("{}, {}, {}", vreg_name(mem.reg), vreg_name(vvvv), rm_repr);
+                    }
+                    (1, 0, 0x5C) => {
+                        mnemonic = "vsubps".into();
+                        operands = format!("{}, {}, {}", vreg_name(mem.reg), vreg_name(vvvv), rm_repr);
+                    }
+                    (1, 0, 0x5E) => {
+                        mnemonic = "vdivps".into();
+                        operands = format!("{}, {}, {}", vreg_name(mem.reg), vreg_name(vvvv), rm_repr);
+                    }
+                    (1, 0, 0x57) => {
+                        mnemonic = "vxorps".into();
+                        operands = format!("{}, {}, {}", vreg_name(mem.reg), vreg_name(vvvv), rm_repr);
+                    }
+                    (1, 0, 0xC2) => {
+                        mnemonic = "vcmpps".into();
+                        if consumed < slice.len() {
+                            let imm = slice[consumed];
+                            consumed += 1;
+                            let pred = match imm & 7 {
+                                0 => "eq", 1 => "lt", 2 => "le", 3 => "unord",
+                                4 => "neq", 5 => "nlt", 6 => "nle", 7 => "ord",
+                                _ => "",
+                            };
+                            operands = format!("{}, {}, {}, {}", vreg_name(mem.reg), vreg_name(vvvv), rm_repr, pred);
+                        }
+                    }
+                    (1, 0, 0x10) => {
+                        mnemonic = "vmovups".into();
+                        operands = format!("{}, {}", vreg_name(mem.reg), rm_repr);
+                    }
+                    (1, 0, 0x11) => {
+                        mnemonic = "vmovups".into();
+                        operands = format!("{}, {}", rm_repr, vreg_name(mem.reg));
+                    }
+                    (2, 1, 0x18) => {
+                        mnemonic = "vbroadcastss".into();
+                        operands = format!("{}, {}", vreg_name(mem.reg), rm_repr);
+                    }
+                    (3, 1, 0x4A) => {
+                        mnemonic = "vblendvps".into();
+                        if consumed < slice.len() {
+                            let imm = slice[consumed];
+                            consumed += 1;
+                            let mask = (imm >> 4) & 0x0F;
+                            operands = format!("{}, {}, {}, {}", vreg_name(mem.reg), vreg_name(vvvv), rm_repr, vreg_name(mask));
+                        }
+                    }
+                    _ => {
+                        handled = false;
+                    }
+                }
+
+                if handled {
+                    let comment = mem.rip_target.and_then(|t| resolve_symbol(t).map(|s| format!("target: {} (0x{:x})", s, t)));
+                    return DecodedInst {
+                        offset,
+                        len: consumed,
+                        bytes: slice[..consumed].to_vec(),
+                        mnemonic,
+                        operands,
+                        comment,
+                    };
+                }
+            }
+        }
+    }
+
+    let mut idx = 0;
+    let mut prefix = None;
+    let mut rex = 0u8;
+
+    // Optional legacy prefix (0x66, 0xF2, 0xF3)
+    if idx < slice.len() && (slice[idx] == 0x66 || slice[idx] == 0xF2 || slice[idx] == 0xF3) {
+        prefix = Some(slice[idx]);
+        idx += 1;
+    }
+
+    // Optional REX prefix (0x40..=0x4F)
+    if idx < slice.len() && (slice[idx] >= 0x40 && slice[idx] <= 0x4F) {
+        rex = slice[idx];
+        idx += 1;
+    }
+
+    let rex_w = (rex & 8) != 0;
+    let rex_r = (rex & 4) != 0;
+    let rex_x = (rex & 2) != 0;
+    let rex_b = (rex & 1) != 0;
+
     if idx >= slice.len() {
         return DecodedInst {
             offset,
@@ -802,213 +1326,123 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
     let b0 = slice[idx];
     idx += 1;
 
-    // 1. push reg / pop reg
-    if (0x50..=0x57).contains(&b0) {
-        let r = b0 - 0x50;
-        let name = reg_name64(r, rex_b);
+    // 2. Push reg / Pop reg
+    if prefix.is_none() && (0x50..=0x57).contains(&b0) {
+        let r = (b0 - 0x50) | if rex_b { 8 } else { 0 };
         return DecodedInst {
             offset,
             len: idx,
             bytes: slice[..idx].to_vec(),
             mnemonic: "push".into(),
-            operands: name.into(),
+            operands: reg_name64(r).into(),
             comment: None,
         };
     }
-    if (0x58..=0x5F).contains(&b0) {
-        let r = b0 - 0x58;
-        let name = reg_name64(r, rex_b);
+    if prefix.is_none() && (0x58..=0x5F).contains(&b0) {
+        let r = (b0 - 0x58) | if rex_b { 8 } else { 0 };
         return DecodedInst {
             offset,
             len: idx,
             bytes: slice[..idx].to_vec(),
             mnemonic: "pop".into(),
-            operands: name.into(),
+            operands: reg_name64(r).into(),
             comment: None,
         };
     }
 
-    // 2. Simple single-byte instructions
-    match b0 {
-        0xC3 => {
-            return DecodedInst {
-                offset,
-                len: idx,
-                bytes: slice[..idx].to_vec(),
-                mnemonic: "ret".into(),
-                operands: String::new(),
-                comment: None,
-            };
-        }
-        0xC9 => {
-            return DecodedInst {
-                offset,
-                len: idx,
-                bytes: slice[..idx].to_vec(),
-                mnemonic: "leave".into(),
-                operands: String::new(),
-                comment: None,
-            };
-        }
-        0x90 => {
-            return DecodedInst {
-                offset,
-                len: idx,
-                bytes: slice[..idx].to_vec(),
-                mnemonic: "nop".into(),
-                operands: String::new(),
-                comment: None,
-            };
-        }
-        0x99 => {
-            let mnem = if rex_w { "cqo" } else { "cdq" };
-            return DecodedInst {
-                offset,
-                len: idx,
-                bytes: slice[..idx].to_vec(),
-                mnemonic: mnem.into(),
-                operands: String::new(),
-                comment: None,
-            };
-        }
-        _ => {}
-    }
-
-    // 3. Two-byte escape (0x0F ...)
-    if b0 == 0x0F && idx < slice.len() {
-        let b1 = slice[idx];
-        idx += 1;
-
-        match b1 {
-            0x0B => {
+    // 3. Simple single-byte instructions
+    if prefix.is_none() {
+        match b0 {
+            0xC3 => {
                 return DecodedInst {
                     offset,
                     len: idx,
                     bytes: slice[..idx].to_vec(),
-                    mnemonic: "ud2".into(),
+                    mnemonic: "ret".into(),
                     operands: String::new(),
                     comment: None,
                 };
             }
-            0x05 => {
+            0xC9 => {
                 return DecodedInst {
                     offset,
                     len: idx,
                     bytes: slice[..idx].to_vec(),
-                    mnemonic: "syscall".into(),
+                    mnemonic: "leave".into(),
                     operands: String::new(),
                     comment: None,
                 };
             }
-            0x31 => {
+            0x90 => {
                 return DecodedInst {
                     offset,
                     len: idx,
                     bytes: slice[..idx].to_vec(),
-                    mnemonic: "rdtsc".into(),
+                    mnemonic: "nop".into(),
                     operands: String::new(),
                     comment: None,
                 };
             }
-            // Conditional jumps: jcc rel32 (0x0F 0x80..=0x8F)
-            0x80..=0x8F => {
-                if idx + 4 <= slice.len() {
-                    let rel = i32::from_le_bytes([slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]]);
-                    idx += 4;
-                    let target = (offset + idx) as isize + rel as isize;
-                    let mnemonic = format!("j{}", cond_str(b1));
-                    let sym_name = resolve_symbol(target as usize);
-                    let operands = if let Some(ref sym) = sym_name {
-                        sym.clone()
-                    } else {
-                        format!("0x{:x}", target)
-                    };
-                    return DecodedInst {
-                        offset,
-                        len: idx,
-                        bytes: slice[..idx].to_vec(),
-                        mnemonic,
-                        operands,
-                        comment: Some(format!("target: 0x{:x}", target)),
-                    };
-                }
-            }
-            // Conditional set: setcc r/m8 (0x0F 0x90..=0x9F)
-            0x90..=0x9F => {
-                if idx < slice.len() {
-                    let modrm = slice[idx];
-                    idx += 1;
-                    let rm = modrm & 7;
-                    let reg = reg_name8(rm, rex_b);
-                    let mnemonic = format!("set{}", cond_str(b1));
-                    return DecodedInst {
-                        offset,
-                        len: idx,
-                        bytes: slice[..idx].to_vec(),
-                        mnemonic,
-                        operands: reg.into(),
-                        comment: None,
-                    };
-                }
-            }
-            // movzx r64, r/m8 (0x0F 0xB6)
-            0xB6 => {
-                if idx < slice.len() {
-                    let modrm = slice[idx];
-                    idx += 1;
-                    let reg = (modrm >> 3) & 7;
-                    let rm = modrm & 7;
-                    let r_dst = reg_name64(reg, rex_r);
-                    let r_src = reg_name8(rm, rex_b);
-                    return DecodedInst {
-                        offset,
-                        len: idx,
-                        bytes: slice[..idx].to_vec(),
-                        mnemonic: "movzx".into(),
-                        operands: format!("{}, {}", r_dst, r_src),
-                        comment: None,
-                    };
-                }
-            }
-            // imul r64, r/m64 (0x0F 0xAF)
-            0xAF => {
-                if idx < slice.len() {
-                    let modrm = slice[idx];
-                    idx += 1;
-                    let mode = (modrm >> 6) & 3;
-                    let reg = (modrm >> 3) & 7;
-                    let rm = modrm & 7;
-                    let r_dst = if rex_w { reg_name64(reg, rex_r) } else { reg_name32(reg, rex_r) };
-                    let r_src = if rex_w { reg_name64(rm, rex_b) } else { reg_name32(rm, rex_b) };
-                    let operands = if mode == 3 {
-                        format!("{}, {}", r_dst, r_src)
-                    } else if mode == 1 && idx < slice.len() {
-                        let disp = slice[idx] as i8 as i32;
-                        idx += 1;
-                        if disp == 0 { format!("{}, [{}]", r_dst, r_src) } else { format!("{}, [{} + {}]", r_dst, r_src, disp) }
-                    } else if mode == 2 && idx + 4 <= slice.len() {
-                        let disp = i32::from_le_bytes(slice[idx..idx + 4].try_into().unwrap());
-                        idx += 4;
-                        format!("{}, [{} + {}]", r_dst, r_src, disp)
-                    } else {
-                        format!("{}, [{}]", r_dst, r_src)
-                    };
-                    return DecodedInst {
-                        offset,
-                        len: idx,
-                        bytes: slice[..idx].to_vec(),
-                        mnemonic: "imul".into(),
-                        operands,
-                        comment: None,
-                    };
-                }
+            0x99 => {
+                let mnem = if rex_w { "cqo" } else { "cdq" };
+                return DecodedInst {
+                    offset,
+                    len: idx,
+                    bytes: slice[..idx].to_vec(),
+                    mnemonic: mnem.into(),
+                    operands: String::new(),
+                    comment: None,
+                };
             }
             _ => {}
         }
     }
 
-    // 4. Call rel32 (0xE8) and Jmp rel32 (0xE9)
-    if (b0 == 0xE8 || b0 == 0xE9) && idx + 4 <= slice.len() {
+    // 4. Short conditional jumps: jcc rel8 (0x70..=0x7F)
+    if prefix.is_none() && (0x70..=0x7F).contains(&b0) && idx < slice.len() {
+        let rel = slice[idx] as i8;
+        idx += 1;
+        let target = ((offset + idx) as isize + rel as isize) as usize;
+        let mnemonic = format!("j{}", cond_str(b0 & 0xF));
+        let sym_name = resolve_symbol(target);
+        let operands = if let Some(ref sym) = sym_name {
+            sym.clone()
+        } else {
+            format!("0x{:x}", target)
+        };
+        return DecodedInst {
+            offset,
+            len: idx,
+            bytes: slice[..idx].to_vec(),
+            mnemonic,
+            operands,
+            comment: Some(format!("target: 0x{:x}", target)),
+        };
+    }
+
+    // 5. Short unconditional jump: jmp rel8 (0xEB)
+    if prefix.is_none() && b0 == 0xEB && idx < slice.len() {
+        let rel = slice[idx] as i8;
+        idx += 1;
+        let target = ((offset + idx) as isize + rel as isize) as usize;
+        let sym_name = resolve_symbol(target);
+        let operands = if let Some(ref sym) = sym_name {
+            sym.clone()
+        } else {
+            format!("0x{:x}", target)
+        };
+        return DecodedInst {
+            offset,
+            len: idx,
+            bytes: slice[..idx].to_vec(),
+            mnemonic: "jmp".into(),
+            operands,
+            comment: Some(format!("target: 0x{:x}", target)),
+        };
+    }
+
+    // 6. Call rel32 (0xE8) and Jmp rel32 (0xE9)
+    if prefix.is_none() && (b0 == 0xE8 || b0 == 0xE9) && idx + 4 <= slice.len() {
         let rel = i32::from_le_bytes([slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]]);
         idx += 4;
         let target = ((offset + idx) as isize + rel as isize) as usize;
@@ -1029,9 +1463,9 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
         };
     }
 
-    // 5. Mov reg, imm (0xB8..=0xBF)
-    if (0xB8..=0xBF).contains(&b0) {
-        let r = b0 - 0xB8;
+    // 7. Mov reg, imm (0xB8..=0xBF)
+    if prefix.is_none() && (0xB8..=0xBF).contains(&b0) {
+        let r = (b0 - 0xB8) | if rex_b { 8 } else { 0 };
         if rex_w && idx + 8 <= slice.len() {
             let imm = u64::from_le_bytes(slice[idx..idx + 8].try_into().unwrap());
             idx += 8;
@@ -1040,7 +1474,7 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
                 len: idx,
                 bytes: slice[..idx].to_vec(),
                 mnemonic: "mov".into(),
-                operands: format!("{}, 0x{:x}", reg_name64(r, rex_b), imm),
+                operands: format!("{}, 0x{:x}", reg_name64(r), imm),
                 comment: None,
             };
         } else if idx + 4 <= slice.len() {
@@ -1051,175 +1485,358 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, symbols: &[SymbolInfo]) -> Dec
                 len: idx,
                 bytes: slice[..idx].to_vec(),
                 mnemonic: "mov".into(),
-                operands: format!("{}, 0x{:x}", reg_name32(r, rex_b), imm),
+                operands: format!("{}, 0x{:x}", reg_name32(r), imm),
                 comment: None,
             };
         }
     }
 
-    // 5.5 Immediate ALU operations: 0x81 (imm32) and 0x83 (imm8)
-    if (b0 == 0x81 || b0 == 0x83) && idx < slice.len() {
-        let modrm = slice[idx];
-        let op = (modrm >> 3) & 7;
-        let _mode = (modrm >> 6) & 3;
-        let rm = modrm & 7;
+    // 8. Two-byte escape (0x0F ...) with or without prefix
+    if b0 == 0x0F && idx < slice.len() {
+        let b1 = slice[idx];
         idx += 1;
 
-        let mnemonic = match op {
-            0 => "add",
-            1 => "or",
-            2 => "adc",
-            3 => "sbb",
-            4 => "and",
-            5 => "sub",
-            6 => "xor",
-            7 => "cmp",
-            _ => "alu",
-        };
+        match b1 {
+            0x0B => {
+                return DecodedInst { offset, len: idx, bytes: slice[..idx].to_vec(), mnemonic: "ud2".into(), operands: String::new(), comment: None };
+            }
+            0x05 => {
+                return DecodedInst { offset, len: idx, bytes: slice[..idx].to_vec(), mnemonic: "syscall".into(), operands: String::new(), comment: None };
+            }
+            0x31 => {
+                return DecodedInst { offset, len: idx, bytes: slice[..idx].to_vec(), mnemonic: "rdtsc".into(), operands: String::new(), comment: None };
+            }
+            0xAE if idx < slice.len() && slice[idx] == 0xE8 => {
+                idx += 1;
+                return DecodedInst { offset, len: idx, bytes: slice[..idx].to_vec(), mnemonic: "lfence".into(), operands: String::new(), comment: None };
+            }
+            0x01 if idx < slice.len() && slice[idx] == 0xF9 => {
+                idx += 1;
+                return DecodedInst { offset, len: idx, bytes: slice[..idx].to_vec(), mnemonic: "rdtscp".into(), operands: String::new(), comment: None };
+            }
+            // Conditional jumps: jcc rel32 (0x0F 0x80..=0x8F)
+            0x80..=0x8F => {
+                if idx + 4 <= slice.len() {
+                    let rel = i32::from_le_bytes([slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]]);
+                    idx += 4;
+                    let target = ((offset + idx) as isize + rel as isize) as usize;
+                    let mnemonic = format!("j{}", cond_str(b1));
+                    let sym_name = resolve_symbol(target);
+                    let operands = if let Some(ref sym) = sym_name {
+                        sym.clone()
+                    } else {
+                        format!("0x{:x}", target)
+                    };
+                    return DecodedInst {
+                        offset,
+                        len: idx,
+                        bytes: slice[..idx].to_vec(),
+                        mnemonic,
+                        operands,
+                        comment: Some(format!("target: 0x{:x}", target)),
+                    };
+                }
+            }
+            _ => {}
+        }
 
-        let target_reg = if rex_w { reg_name64(rm, rex_b) } else { reg_name32(rm, rex_b) };
-        if b0 == 0x81 && idx + 4 <= slice.len() {
-            let imm = i32::from_le_bytes([slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]]);
-            idx += 4;
-            return DecodedInst {
-                offset,
-                len: idx,
-                bytes: slice[..idx].to_vec(),
-                mnemonic: mnemonic.into(),
-                operands: format!("{}, {}", target_reg, imm),
-                comment: None,
+        // ModR/M operations under 0x0F
+        let prefix_len = idx;
+        if let Some(mem) = parse_modrm(&slice[prefix_len..], rex_r, rex_x, rex_b, offset, prefix_len, 0) {
+            let consumed = prefix_len + mem.consumed;
+            let reg64 = reg_name64(mem.reg);
+            let reg32 = reg_name32(mem.reg);
+            let xmm_reg = format!("xmm{}", mem.reg);
+
+            let (rm64, rm32, rm_xmm) = if mem.is_reg {
+                (reg_name64(mem.rm).to_string(), reg_name32(mem.rm).to_string(), format!("xmm{}", mem.rm))
+            } else {
+                (mem.mem_str.clone(), mem.mem_str.clone(), mem.mem_str.clone())
             };
-        } else if b0 == 0x83 && idx < slice.len() {
-            let imm = slice[idx] as i8;
-            idx += 1;
+
+            let comment = mem.rip_target.and_then(|t| resolve_symbol(t).map(|s| format!("target: {} (0x{:x})", s, t)));
+
+            // Conditional set: setcc r/m8 (0x0F 0x90..=0x9F)
+            if (0x90..=0x9F).contains(&b1) {
+                let r8 = if mem.is_reg { reg_name8(mem.rm).to_string() } else { mem.mem_str.clone() };
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: format!("set{}", cond_str(b1)),
+                    operands: r8,
+                    comment,
+                };
+            }
+
+            // Cmovcc (0x0F 0x40..=0x4F)
+            if (0x40..=0x4F).contains(&b1) {
+                let r_dst = if rex_w { reg64 } else { reg32 };
+                let r_src = if rex_w { rm64 } else { rm32 };
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: format!("cmov{}", cond_str(b1)),
+                    operands: format!("{}, {}", r_dst, r_src),
+                    comment,
+                };
+            }
+
+            // movzx r64/r32, r/m8 (0x0F 0xB6)
+            if b1 == 0xB6 {
+                let r_dst = if rex_w { reg64 } else { reg32 };
+                let r_src = if mem.is_reg { reg_name8(mem.rm).to_string() } else { mem.mem_str };
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: "movzx".into(),
+                    operands: format!("{}, {}", r_dst, r_src),
+                    comment,
+                };
+            }
+
+            // movsbq (0x0F 0xBE)
+            if b1 == 0xBE {
+                let r_dst = if rex_w { reg64 } else { reg32 };
+                let r_src = if mem.is_reg { reg_name8(mem.rm).to_string() } else { mem.mem_str };
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: "movsbq".into(),
+                    operands: format!("{}, {}", r_dst, r_src),
+                    comment,
+                };
+            }
+
+            // movswq (0x0F 0xBF)
+            if b1 == 0xBF {
+                let r_dst = if rex_w { reg64 } else { reg32 };
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: "movswq".into(),
+                    operands: format!("{}, {}", r_dst, rm32),
+                    comment,
+                };
+            }
+
+            // imul r64/r32, r/m64/r/m32 (0x0F 0xAF)
+            if b1 == 0xAF {
+                let r_dst = if rex_w { reg64 } else { reg32 };
+                let r_src = if rex_w { rm64 } else { rm32 };
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: "imul".into(),
+                    operands: format!("{}, {}", r_dst, r_src),
+                    comment,
+                };
+            }
+
+            // SSE FP operations
+            let sse_mnem = match (prefix, b1) {
+                (Some(0xF3), 0x58) => Some("addss"),
+                (Some(0xF2), 0x58) => Some("addsd"),
+                (None, 0x58) => Some("addps"),
+                (Some(0xF3), 0x5C) => Some("subss"),
+                (Some(0xF2), 0x5C) => Some("subsd"),
+                (None, 0x5C) => Some("subps"),
+                (Some(0xF3), 0x59) => Some("mulss"),
+                (Some(0xF2), 0x59) => Some("mulsd"),
+                (None, 0x59) => Some("mulps"),
+                (Some(0xF3), 0x5E) => Some("divss"),
+                (Some(0xF2), 0x5E) => Some("divsd"),
+                (None, 0x5E) => Some("divps"),
+                (Some(0xF3), 0x51) => Some("sqrtss"),
+                (Some(0xF2), 0x51) => Some("sqrtsd"),
+                (Some(0xF3), 0x5D) => Some("minss"),
+                (Some(0xF2), 0x5D) => Some("minsd"),
+                (Some(0xF3), 0x5F) => Some("maxss"),
+                (Some(0xF2), 0x5F) => Some("maxsd"),
+                (Some(0x66), 0x57) => Some("xorpd"),
+                (None, 0x57) => Some("xorps"),
+                (Some(0x66), 0x2E) => Some("ucomisd"),
+                (None, 0x2E) => Some("ucomiss"),
+                (Some(0xF3), 0x2A) => Some("cvtsi2ss"),
+                (Some(0xF2), 0x2A) => Some("cvtsi2sd"),
+                (Some(0xF3), 0x2C) => Some("cvttss2si"),
+                (Some(0xF2), 0x2C) => Some("cvttsd2si"),
+                (Some(0xF3), 0x5A) => Some("cvtss2sd"),
+                (Some(0xF2), 0x5A) => Some("cvtsd2ss"),
+                (Some(0x66), 0x6E) => Some(if rex_w { "movq" } else { "movd" }),
+                (Some(0x66), 0x7E) => Some(if rex_w { "movq" } else { "movd" }),
+                (Some(0xF3), 0x10) => Some("movss"),
+                (Some(0xF2), 0x10) => Some("movsd"),
+                (Some(0xF3), 0x11) => Some("movss"),
+                (Some(0xF2), 0x11) => Some("movsd"),
+                (None, 0x28) => Some("movaps"),
+                (None, 0x29) => Some("movaps"),
+                _ => None,
+            };
+
+            if let Some(mnem) = sse_mnem {
+                let operands = match b1 {
+                    0x2A => {
+                        // cvtsi2s* xmm, gpr
+                        let src = if rex_w { rm64 } else { rm32 };
+                        format!("{}, {}", xmm_reg, src)
+                    }
+                    0x2C => {
+                        // cvtts*2si gpr, xmm
+                        let dst = if rex_w { reg64 } else { reg32 };
+                        format!("{}, {}", dst, rm_xmm)
+                    }
+                    0x6E => {
+                        // movd/movq xmm, gpr
+                        let src = if rex_w { rm64 } else { rm32 };
+                        format!("{}, {}", xmm_reg, src)
+                    }
+                    0x7E => {
+                        // movd/movq gpr, xmm
+                        let dst = if rex_w { rm64 } else { rm32 };
+                        format!("{}, {}", dst, xmm_reg)
+                    }
+                    0x11 | 0x29 => {
+                        // store xmm to mem
+                        format!("{}, {}", rm_xmm, xmm_reg)
+                    }
+                    _ => {
+                        format!("{}, {}", xmm_reg, rm_xmm)
+                    }
+                };
+
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: mnem.into(),
+                    operands,
+                    comment,
+                };
+            }
+        }
+    }
+
+    // 9. Immediate ALU operations: 0x81 (imm32) and 0x83 (imm8)
+    if prefix.is_none() && (b0 == 0x81 || b0 == 0x83) {
+        let prefix_len = idx;
+        let imm_len = if b0 == 0x81 { 4 } else { 1 };
+        if let Some(mem) = parse_modrm(&slice[prefix_len..], rex_r, rex_x, rex_b, offset, prefix_len, imm_len) {
+            let mut consumed = prefix_len + mem.consumed;
+            let op = mem.reg & 7;
+            let mnemonic = match op {
+                0 => "add", 1 => "or", 2 => "adc", 3 => "sbb",
+                4 => "and", 5 => "sub", 6 => "xor", 7 => "cmp",
+                _ => "alu",
+            };
+            let target_str = if mem.is_reg {
+                if rex_w { reg_name64(mem.rm).to_string() } else { reg_name32(mem.rm).to_string() }
+            } else {
+                mem.mem_str
+            };
+
+            if b0 == 0x81 && consumed + 4 <= slice.len() {
+                let imm = i32::from_le_bytes(slice[consumed..consumed + 4].try_into().unwrap());
+                consumed += 4;
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: mnemonic.into(),
+                    operands: format!("{}, {}", target_str, imm),
+                    comment: None,
+                };
+            } else if b0 == 0x83 && consumed < slice.len() {
+                let imm = slice[consumed] as i8;
+                consumed += 1;
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: mnemonic.into(),
+                    operands: format!("{}, {}", target_str, imm),
+                    comment: None,
+                };
+            }
+        }
+    }
+
+    // 10. Group 5 instructions: 0xFF /0 inc, /1 dec, /2 call, /4 jmp, /6 push
+    if prefix.is_none() && b0 == 0xFF {
+        let prefix_len = idx;
+        if let Some(mem) = parse_modrm(&slice[prefix_len..], rex_r, rex_x, rex_b, offset, prefix_len, 0) {
+            let consumed = prefix_len + mem.consumed;
+            let op = mem.reg & 7;
+            let mnemonic = match op {
+                0 => "inc", 1 => "dec", 2 => "call", 4 => "jmp", 6 => "push", _ => "op",
+            };
+            let target_str = if mem.is_reg {
+                reg_name64(mem.rm).to_string()
+            } else {
+                mem.mem_str
+            };
+            let comment = mem.rip_target.and_then(|t| resolve_symbol(t).map(|s| format!("target: {} (0x{:x})", s, t)));
             return DecodedInst {
                 offset,
-                len: idx,
-                bytes: slice[..idx].to_vec(),
+                len: consumed,
+                bytes: slice[..consumed].to_vec(),
                 mnemonic: mnemonic.into(),
-                operands: format!("{}, {}", target_reg, imm),
-                comment: None,
+                operands: target_str,
+                comment,
             };
         }
     }
 
-    // 5.6 Group 5 instructions: 0xFF /0 inc, /1 dec, /2 call, /4 jmp, /6 push
-    if b0 == 0xFF && idx < slice.len() {
-        let modrm = slice[idx];
-        let mode = (modrm >> 6) & 3;
-        let op = (modrm >> 3) & 7;
-        let rm = modrm & 7;
-        idx += 1;
+    // 11. Common ModR/M instructions: mov, add, sub, cmp, test, xor, lea, movsxd
+    if prefix.is_none() {
+        let prefix_len = idx;
+        if let Some(mem) = parse_modrm(&slice[prefix_len..], rex_r, rex_x, rex_b, offset, prefix_len, 0) {
+            let consumed = prefix_len + mem.consumed;
+            let r_reg = if rex_w { reg_name64(mem.reg) } else { reg_name32(mem.reg) };
+            let r_rm = if mem.is_reg {
+                if rex_w { reg_name64(mem.rm).to_string() } else { reg_name32(mem.rm).to_string() }
+            } else {
+                mem.mem_str.clone()
+            };
 
-        let r_target = reg_name64(rm, rex_b);
-        let operands = if mode == 3 {
-            r_target.to_string()
-        } else if mode == 1 && idx < slice.len() {
-            let disp = slice[idx] as i8 as i32;
-            idx += 1;
-            if disp == 0 { format!("[{}]", r_target) } else { format!("[{} + {}]", r_target, disp) }
-        } else if mode == 2 && idx + 4 <= slice.len() {
-            let disp = i32::from_le_bytes(slice[idx..idx + 4].try_into().unwrap());
-            idx += 4;
-            format!("[{} + {}]", r_target, disp)
-        } else {
-            format!("[{}]", r_target)
-        };
+            let comment = mem.rip_target.and_then(|t| resolve_symbol(t).map(|s| format!("target: {} (0x{:x})", s, t)));
 
-        let mnemonic = match op {
-            0 => "inc",
-            1 => "dec",
-            2 => "call",
-            4 => "jmp",
-            6 => "push",
-            _ => "op",
-        };
-
-        return DecodedInst {
-            offset,
-            len: idx,
-            bytes: slice[..idx].to_vec(),
-            mnemonic: mnemonic.into(),
-            operands,
-            comment: None,
-        };
-    }
-
-    // 6. Common ModR/M instructions: mov, add, sub, cmp, test, lea
-    if idx < slice.len() {
-        let modrm = slice[idx];
-        let mode = (modrm >> 6) & 3;
-        let reg = (modrm >> 3) & 7;
-        let rm = modrm & 7;
-        idx += 1;
-
-        let r_dst = if rex_w { reg_name64(reg, rex_r) } else { reg_name32(reg, rex_r) };
-        let r_src = if rex_w { reg_name64(rm, rex_b) } else { reg_name32(rm, rex_b) };
-
-        // Register-to-register (mode == 3)
-        if mode == 3 {
             let (mnemonic, operands) = match b0 {
-                0x89 => ("mov", format!("{}, {}", r_src, r_dst)),
-                0x8B => ("mov", format!("{}, {}", r_dst, r_src)),
-                0x01 => ("add", format!("{}, {}", r_src, r_dst)),
-                0x03 => ("add", format!("{}, {}", r_dst, r_src)),
-                0x29 => ("sub", format!("{}, {}", r_src, r_dst)),
-                0x2B => ("sub", format!("{}, {}", r_dst, r_src)),
-                0x39 => ("cmp", format!("{}, {}", r_src, r_dst)),
-                0x3B => ("cmp", format!("{}, {}", r_dst, r_src)),
-                0x85 => ("test", format!("{}, {}", r_src, r_dst)),
-                _ => ("op", format!("{}, {}", r_dst, r_src)),
+                0x89 => ("mov", format!("{}, {}", r_rm, r_reg)),
+                0x8B => ("mov", format!("{}, {}", r_reg, r_rm)),
+                0x8D => ("lea", format!("{}, {}", r_reg, r_rm)),
+                0x63 => {
+                    let r64 = reg_name64(mem.reg);
+                    let rm32 = if mem.is_reg { reg_name32(mem.rm).to_string() } else { mem.mem_str.clone() };
+                    ("movsxd", format!("{}, {}", r64, rm32))
+                }
+                0x01 => ("add", format!("{}, {}", r_rm, r_reg)),
+                0x03 => ("add", format!("{}, {}", r_reg, r_rm)),
+                0x29 => ("sub", format!("{}, {}", r_rm, r_reg)),
+                0x2B => ("sub", format!("{}, {}", r_reg, r_rm)),
+                0x31 => ("xor", format!("{}, {}", r_rm, r_reg)),
+                0x33 => ("xor", format!("{}, {}", r_reg, r_rm)),
+                0x39 => ("cmp", format!("{}, {}", r_rm, r_reg)),
+                0x3B => ("cmp", format!("{}, {}", r_reg, r_rm)),
+                0x85 => ("test", format!("{}, {}", r_rm, r_reg)),
+                _ => ("op", format!("{}, {}", r_reg, r_rm)),
             };
 
-            return DecodedInst {
-                offset,
-                len: idx,
-                bytes: slice[..idx].to_vec(),
-                mnemonic: mnemonic.into(),
-                operands,
-                comment: None,
-            };
-        }
-
-        // Memory addressing [base + disp]
-        if mode == 1 && idx < slice.len() {
-            let disp = slice[idx] as i8 as i32;
-            idx += 1;
-            let mem = if disp == 0 { format!("[{}]", r_src) } else { format!("[{} + {}]", r_src, disp) };
-            let (mnemonic, operands) = match b0 {
-                0x89 => ("mov", format!("{}, {}", mem, r_dst)),
-                0x8B => ("mov", format!("{}, {}", r_dst, mem)),
-                0x8D => ("lea", format!("{}, {}", r_dst, mem)),
-                _ => ("op", format!("{}, {}", r_dst, mem)),
-            };
-            return DecodedInst {
-                offset,
-                len: idx,
-                bytes: slice[..idx].to_vec(),
-                mnemonic: mnemonic.into(),
-                operands,
-                comment: None,
-            };
-        }
-
-        if mode == 2 && idx + 4 <= slice.len() {
-            let disp = i32::from_le_bytes(slice[idx..idx + 4].try_into().unwrap());
-            idx += 4;
-            let mem = format!("[{} + {}]", r_src, disp);
-            let (mnemonic, operands) = match b0 {
-                0x89 => ("mov", format!("{}, {}", mem, r_dst)),
-                0x8B => ("mov", format!("{}, {}", r_dst, mem)),
-                0x8D => ("lea", format!("{}, {}", r_dst, mem)),
-                _ => ("op", format!("{}, {}", r_dst, mem)),
-            };
-            return DecodedInst {
-                offset,
-                len: idx,
-                bytes: slice[..idx].to_vec(),
-                mnemonic: mnemonic.into(),
-                operands,
-                comment: None,
-            };
+            if mnemonic != "op" {
+                return DecodedInst {
+                    offset,
+                    len: consumed,
+                    bytes: slice[..consumed].to_vec(),
+                    mnemonic: mnemonic.into(),
+                    operands,
+                    comment,
+                };
+            }
         }
     }
 

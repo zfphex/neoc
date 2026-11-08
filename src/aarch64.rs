@@ -1255,6 +1255,59 @@ impl Arm64Assembler {
         self.emit_u32(0x6E201C00 | (vd << 16) | (vd << 5) | vd);
     }
 
+    pub fn neon_add_i32(&mut self, dst: u8, src1: u8, src2: u8) {
+        // add Vd.4s, Vn.4s, Vm.4s
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4EA08400 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_smin_i32(&mut self, dst: u8, src1: u8, src2: u8) {
+        // smin Vd.4s, Vn.4s, Vm.4s
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4EA06C00 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_smax_i32(&mut self, dst: u8, src1: u8, src2: u8) {
+        // smax Vd.4s, Vn.4s, Vm.4s
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4EA06400 | (vm << 16) | (vn << 5) | vd);
+    }
+
+    pub fn neon_addv_i32(&mut self, dst_s: u8, src: u8) {
+        // addv Sd, Vn.4s
+        let vd = (dst_s & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x4EB1B800 | (vn << 5) | vd);
+    }
+
+    pub fn neon_sminv_i32(&mut self, dst_s: u8, src: u8) {
+        // sminv Sd, Vn.4s
+        let vd = (dst_s & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x4EB1A800 | (vn << 5) | vd);
+    }
+
+    pub fn neon_smaxv_i32(&mut self, dst_s: u8, src: u8) {
+        // smaxv Sd, Vn.4s
+        let vd = (dst_s & 31) as u32;
+        let vn = (src & 31) as u32;
+        self.emit_u32(0x4EB0A800 | (vn << 5) | vd);
+    }
+
+    pub fn neon_umov_w(&mut self, dst_w: AReg, src: u8, lane: u8) {
+        // umov Wd, Vn.s[lane]
+        let wd = Self::reg_num(dst_w);
+        let vn = (src & 31) as u32;
+        let l = (lane & 3) as u32;
+        self.emit_u32(0x0E043C00 | (l << 19) | (vn << 5) | wd);
+    }
+
     pub fn neon_fcmeq(&mut self, dst: u8, src1: u8, src2: u8) {
         // fcmeq Vd.4s, Vn.4s, Vm.4s
         let vd = (dst & 31) as u32;

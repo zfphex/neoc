@@ -3479,3 +3479,131 @@ fn main() -> i32:
         assert_eq!(result, 150 + 90 + 120 + 80);
     }
 }
+
+#[test]
+fn test_simd_reductions_negative_numbers() {
+    let src = r#"
+table Particles(cap = 16):
+    active: i32
+    speed: i32
+
+struct Buf4:
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+
+struct ColPtrs:
+    c0: i64
+    c1: i64
+
+struct TableHeaderMock:
+    count: i32
+    capacity: i32
+    free_head: i32
+    pad: i32
+    slots: i64
+    dense_to_slot: i64
+    columns: i64
+
+fn compute_stats(p: Particles) -> i32:
+    s = p.speed.sum()
+    mi = p.speed.min()
+    ma = p.speed.max()
+    return s + mi + ma
+
+fn main() -> i32:
+    act = Buf4(a: 1, b: 0, c: 0, d: 0)
+    spd = Buf4(a: -10, b: -20, c: -30, d: -40)
+    cols = ColPtrs(c0: act, c1: spd)
+    tbl = TableHeaderMock(count: 4, capacity: 16, free_head: 0, pad: 0, slots: 0, dense_to_slot: 0, columns: cols)
+    return compute_stats(tbl)
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(entry);
+        assert_eq!(result as i32, -150);
+    }
+}
+
+#[test]
+fn test_simd_reductions_vector_and_remainder() {
+    let src = r#"
+table Particles(cap = 16):
+    active: i32
+    speed: i32
+
+struct Buf8:
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+    e: i32
+    f: i32
+    g: i32
+    h: i32
+
+struct ColPtrs:
+    c0: i64
+    c1: i64
+
+struct TableHeaderMock:
+    count: i32
+    capacity: i32
+    free_head: i32
+    pad: i32
+    slots: i64
+    dense_to_slot: i64
+    columns: i64
+
+fn compute_stats(p: Particles) -> i32:
+    s = p.speed.sum()
+    mi = p.speed.min()
+    ma = p.speed.max()
+    return s + mi + ma
+
+fn main() -> i32:
+    act = Buf8(a: 1, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0)
+    spd = Buf8(a: 10, b: -20, c: 30, d: -40, e: 50, f: -60, g: 70, h: 0)
+    cols = ColPtrs(c0: act, c1: spd)
+    tbl = TableHeaderMock(count: 7, capacity: 16, free_head: 0, pad: 0, slots: 0, dense_to_slot: 0, columns: cols)
+    return compute_stats(tbl)
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(entry);
+        assert_eq!(result as i32, 50);
+    }
+}

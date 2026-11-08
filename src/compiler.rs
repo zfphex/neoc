@@ -1836,15 +1836,27 @@ impl<'a> Compiler<'a> {
         }
 
         if !returned {
+            let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
+            let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+            if is_two_word {
+                self.asm.mov_reg_mem(Reg::Rdx, Reg::Rax, 8);
+                self.asm.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+            }
             if let Some(span_id) = self.current_func_span_id {
                 let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
                 self.asm.push_reg(Reg::Rax);
+                if is_two_word {
+                    self.asm.push_reg(Reg::Rdx);
+                }
                 self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
                 self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
                 self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
                 self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
                 self.asm.call_reg(Reg::R11);
                 self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                if is_two_word {
+                    self.asm.pop_reg(Reg::Rdx);
+                }
                 self.asm.pop_reg(Reg::Rax);
             }
             self.emit_epilogue();
@@ -1885,9 +1897,29 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        self.asm.mov_reg_mem32(Reg::Rax, Reg::Rcx, 0);
-        self.asm.mov_mem_reg(Reg::Rbp, -56, Reg::Rax);
         self.asm.mov_reg_mem(Reg::Rdx, Reg::Rcx, 32);
+
+        let mut loop_count_expr = None;
+        for &sid in self.arena.stmt_slice(body) {
+            if let StmtKind::Loop { range, .. } | StmtKind::ParallelLoop { range, .. } = self.arena.stmts[sid.0 as usize] {
+                if (range.0 as usize) < self.arena.exprs.len() {
+                    if let ExprKind::Binary(BinaryOp::Range, _start, end_expr) = self.arena.exprs[range.0 as usize] {
+                        loop_count_expr = Some(end_expr);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(end_expr) = loop_count_expr {
+            self.asm.push_reg(Reg::Rdx);
+            let count_reg = self.compile_expr(end_expr);
+            self.asm.mov_mem_reg(Reg::Rbp, -56, count_reg);
+            self.asm.pop_reg(Reg::Rdx);
+        } else {
+            self.asm.mov_reg_mem32(Reg::Rax, Reg::Rcx, 0);
+            self.asm.mov_mem_reg(Reg::Rbp, -56, Reg::Rax);
+        }
 
         let mask_def = opt_mask.unwrap_or(sys_def.access_mask);
         let mask = mask_def.read_mask | mask_def.write_mask;
@@ -2412,10 +2444,14 @@ impl<'a> Compiler<'a> {
                     }
                 }
             StmtKind::Return(opt_expr) => {
+                let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
+                let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
                 if let Some(expr) = opt_expr {
-                    let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
                     let res_reg = self.compile_expr_with_type(expr, ret_ty);
-                    if res_reg != Reg::Rax {
+                    if is_two_word {
+                        self.asm.mov_reg_mem(Reg::Rdx, res_reg, 8);
+                        self.asm.mov_reg_mem(Reg::Rax, res_reg, 0);
+                    } else if res_reg != Reg::Rax {
                         self.asm.mov_reg_reg(Reg::Rax, res_reg);
                     }
                 } else {
@@ -2423,20 +2459,32 @@ impl<'a> Compiler<'a> {
                 }
                 if !self.scope_cleanups.is_empty() {
                     self.asm.push_reg(Reg::Rax);
+                    if is_two_word {
+                        self.asm.push_reg(Reg::Rdx);
+                    }
                     for cleanup in self.scope_cleanups.clone().iter().rev() {
                         self.emit_scope_exit(cleanup);
+                    }
+                    if is_two_word {
+                        self.asm.pop_reg(Reg::Rdx);
                     }
                     self.asm.pop_reg(Reg::Rax);
                 }
                 if let Some(span_id) = self.current_func_span_id {
                     let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
                     self.asm.push_reg(Reg::Rax);
+                    if is_two_word {
+                        self.asm.push_reg(Reg::Rdx);
+                    }
                     self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
                     self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
                     self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
                     self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
                     self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    if is_two_word {
+                        self.asm.pop_reg(Reg::Rdx);
+                    }
                     self.asm.pop_reg(Reg::Rax);
                 }
                 self.emit_epilogue();
@@ -5063,23 +5111,30 @@ impl<'a> Compiler<'a> {
                         self.asm.call_rel32(fid);
                         self.asm.add_rsp_imm(stack_bytes);
                         let ret_ty = self.sema.functions[fid as usize].ret_type;
-                        let (copy_size, is_composite) = match ret_ty {
-                            SemType::Struct(sid) => {
-                                let sdef = &self.sema.structs[sid as usize];
-                                ((sdef.total_size.max(8) + 15) as u32, true)
+                        if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+                            let struct_off = self.reg_alloc.alloc_stack_bytes(16);
+                            self.asm.lea_reg_mem(Reg::R8, Reg::Rbp, -struct_off);
+                            self.asm.mov_mem_reg(Reg::R8, 0, Reg::Rax);
+                            self.asm.mov_mem_reg(Reg::R8, 8, Reg::Rdx);
+                            self.asm.mov_reg_reg(Reg::Rax, Reg::R8);
+                        } else {
+                            let (copy_size, is_composite) = match ret_ty {
+                                SemType::Struct(sid) => {
+                                    let sdef = &self.sema.structs[sid as usize];
+                                    ((sdef.total_size.max(8) + 15) as u32, true)
+                                }
+                                _ => (0, false),
+                            };
+                            if is_composite {
+                                let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                                self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                                let chunks = (copy_size / 8) as i32;
+                                for c in 0..chunks {
+                                    self.asm.mov_reg_mem(Reg::R10, Reg::Rax, c * 8);
+                                    self.asm.mov_mem_reg(Reg::Rdx, c * 8, Reg::R10);
+                                }
+                                self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
                             }
-                            SemType::Slice(_) => (16, true),
-                            _ => (0, false),
-                        };
-                        if is_composite {
-                            let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
-                            self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
-                            let chunks = (copy_size / 8) as i32;
-                            for c in 0..chunks {
-                                self.asm.mov_reg_mem(Reg::R10, Reg::Rax, c * 8);
-                                self.asm.mov_mem_reg(Reg::Rdx, c * 8, Reg::R10);
-                            }
-                            self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
                         }
                     } else if let Some(&sys_id) = self.sema.sys_map.get(fname) {
                         self.asm.call_rel32_sys(sys_id);
@@ -5746,6 +5801,7 @@ impl<'a> Compiler<'a> {
                                 self.asm.jcc_rel32(Cond::GtEq, 0);
 
                                 self.asm.mov_reg_mem32(Reg::R10, Reg::R8, 0);
+                                self.asm.movsxd(Reg::R10, Reg::R10);
                                 self.asm.add_reg_reg(Reg::Rax, Reg::R10);
                                 self.asm.mov_reg_imm64(Reg::R11, 4);
                                 self.asm.add_reg_reg(Reg::R8, Reg::R11);
@@ -5766,6 +5822,7 @@ impl<'a> Compiler<'a> {
                                 self.asm.jcc_rel32(Cond::GtEq, 0);
 
                                 self.asm.mov_reg_mem32(Reg::R10, Reg::R8, 0);
+                                self.asm.movsxd(Reg::R10, Reg::R10);
                                 self.asm.cmp_reg_reg(Reg::R10, Reg::Rax);
                                 let skip_j = self.asm.code.len();
                                 self.asm.jcc_rel32(Cond::GtEq, 0);
@@ -5786,13 +5843,14 @@ impl<'a> Compiler<'a> {
                                 self.asm.code[exit_j + 2..exit_j + 6].copy_from_slice(&end_rel.to_le_bytes());
                             }
                             "max" => {
-                                self.asm.mov_reg_imm64(Reg::Rax, 0);
+                                self.asm.mov_reg_imm64(Reg::Rax, (-2147483648i64) as u64);
                                 let loop_s = self.asm.code.len();
                                 self.asm.cmp_reg_reg(Reg::Rcx, Reg::Rdx);
                                 let exit_j = self.asm.code.len();
                                 self.asm.jcc_rel32(Cond::GtEq, 0);
 
                                 self.asm.mov_reg_mem32(Reg::R10, Reg::R8, 0);
+                                self.asm.movsxd(Reg::R10, Reg::R10);
                                 self.asm.cmp_reg_reg(Reg::R10, Reg::Rax);
                                 let skip_j = self.asm.code.len();
                                 self.asm.jcc_rel32(Cond::LtEq, 0);
@@ -5811,6 +5869,7 @@ impl<'a> Compiler<'a> {
                                 let end_pos = self.asm.code.len();
                                 let end_rel = (end_pos as i64 - (exit_j as i64 + 6)) as i32;
                                 self.asm.code[exit_j + 2..exit_j + 6].copy_from_slice(&end_rel.to_le_bytes());
+                                return Reg::Rax;
                             }
                             "any" => {
                                 self.asm.mov_reg_imm64(Reg::Rax, 0);
@@ -5913,23 +5972,30 @@ impl<'a> Compiler<'a> {
                     self.asm.call_rel32(fid);
                     self.asm.add_rsp_imm(stack_bytes);
                     let ret_ty = self.sema.functions[fid as usize].ret_type;
-                    let (copy_size, is_composite) = match ret_ty {
-                        SemType::Struct(sid) => {
-                            let sdef = &self.sema.structs[sid as usize];
-                            ((sdef.total_size.max(8) + 15) as u32, true)
+                    if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+                        let struct_off = self.reg_alloc.alloc_stack_bytes(16);
+                        self.asm.lea_reg_mem(Reg::R8, Reg::Rbp, -struct_off);
+                        self.asm.mov_mem_reg(Reg::R8, 0, Reg::Rax);
+                        self.asm.mov_mem_reg(Reg::R8, 8, Reg::Rdx);
+                        self.asm.mov_reg_reg(Reg::Rax, Reg::R8);
+                    } else {
+                        let (copy_size, is_composite) = match ret_ty {
+                            SemType::Struct(sid) => {
+                                let sdef = &self.sema.structs[sid as usize];
+                                ((sdef.total_size.max(8) + 15) as u32, true)
+                            }
+                            _ => (0, false),
+                        };
+                        if is_composite {
+                            let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                            self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
+                            let chunks = (copy_size / 8) as i32;
+                            for c in 0..chunks {
+                                self.asm.mov_reg_mem(Reg::R10, Reg::Rax, c * 8);
+                                self.asm.mov_mem_reg(Reg::Rdx, c * 8, Reg::R10);
+                            }
+                            self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
                         }
-                        SemType::Slice(_) => (16, true),
-                        _ => (0, false),
-                    };
-                    if is_composite {
-                        let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
-                        self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
-                        let chunks = (copy_size / 8) as i32;
-                        for c in 0..chunks {
-                            self.asm.mov_reg_mem(Reg::R10, Reg::Rax, c * 8);
-                            self.asm.mov_mem_reg(Reg::Rdx, c * 8, Reg::R10);
-                        }
-                        self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
                     }
                 } else if let Some(host_addr) = self.get_host_symbol(mname) {
                     self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);

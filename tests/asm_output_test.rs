@@ -209,3 +209,53 @@ fn add3(a: i32, b: i32, c: i32) -> i32:
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_aarch64_disasm_pipeline_neon_and_adr() {
+    let example_path = std::path::Path::new("examples/19_pipeline.neo");
+    let (module, sema, _arena, combined_src) =
+        Compiler::compile_project_file_for_target(example_path, false, TargetArch::AArch64)
+            .expect("compile pipeline success");
+
+    let opts = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: false,
+        filter_fn: None,
+        target: TargetArch::AArch64,
+    };
+    let asm = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts);
+
+    assert!(asm.contains("adr"), "Disassembly should contain adr for task entry pointers");
+    assert!(asm.contains("dup"), "Disassembly should contain dup for broadcast scalar to vector");
+    assert!(asm.contains("fadd"), "Disassembly should contain fadd for NEON addition");
+    assert!(asm.contains("fmul"), "Disassembly should contain fmul for NEON multiplication");
+    assert!(asm.contains("ldr      q") || asm.contains("ldr      q3"), "Disassembly should contain 128-bit NEON load");
+    assert!(asm.contains("str      q") || asm.contains("str      q7"), "Disassembly should contain 128-bit NEON store");
+    assert!(!asm.contains(".inst"), "Disassembly should have zero raw .inst fallback instructions");
+}
+
+#[test]
+fn test_x86_64_disasm_pipeline_avx_and_rip_rel() {
+    let example_path = std::path::Path::new("examples/19_pipeline.neo");
+    let (module, sema, _arena, combined_src) =
+        Compiler::compile_project_file_for_target(example_path, false, TargetArch::X86_64)
+            .expect("compile pipeline success");
+
+    let opts = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: false,
+        filter_fn: None,
+        target: TargetArch::X86_64,
+    };
+    let asm = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts);
+
+    assert!(asm.contains("vbroadcastss"), "Disassembly should contain vbroadcastss");
+    assert!(asm.contains("vmovups"), "Disassembly should contain vmovups");
+    assert!(asm.contains("vaddps"), "Disassembly should contain vaddps");
+    assert!(asm.contains("vmulps"), "Disassembly should contain vmulps");
+    assert!(asm.contains("lea") && asm.contains("rip"), "Disassembly should contain RIP-relative lea");
+    assert!(asm.contains("target: update_physics"), "Disassembly should resolve RIP-relative target symbol update_physics");
+    assert!(asm.contains("target: decay_health"), "Disassembly should resolve RIP-relative target symbol decay_health");
+}

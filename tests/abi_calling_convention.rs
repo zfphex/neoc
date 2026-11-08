@@ -232,3 +232,37 @@ fn main() -> i32:
     assert!(errors.is_empty(), "Errors: {:?}", errors);
     assert_eq!(code, 105);
 }
+
+#[test]
+fn test_slice_return_abi_and_stack_preservation() {
+    let src = r#"
+struct Buffer:
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+
+struct SliceHolder:
+    ptr: i64
+    len: i64
+
+fn extract_slice(data: [i32]) -> [i32] from data:
+    return data[1..3]
+
+fn clobber_stack(a: i32, b: i32, c: i32, d: i32) -> i32:
+    return a + b + c + d
+
+fn eval_slice(s: [i32]) -> i32:
+    return s[0] + s[1]
+
+fn main() -> i32:
+    buf = Buffer(a: 10, b: 20, c: 30, d: 40)
+    s = SliceHolder(ptr: buf, len: 4)
+    sub = extract_slice(s)
+    _ = clobber_stack(99, 88, 77, 66)
+    return eval_slice(sub)
+"#;
+    let (code, errors) = run_source(src);
+    assert!(errors.is_empty(), "Errors: {:?}", errors);
+    assert_eq!(code, 50); // 20 + 30 = 50
+}

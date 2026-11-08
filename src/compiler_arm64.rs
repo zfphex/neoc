@@ -1619,21 +1619,21 @@ impl<'a> Arm64Compiler<'a> {
 
         if !returned {
             let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
-            let is_enum = matches!(ret_ty, Some(SemType::Enum(_)));
-            if is_enum {
+            let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+            if is_two_word {
                 self.asm.mov_reg_mem(AReg::X1, AReg::X0, 8);
                 self.asm.mov_reg_mem(AReg::X0, AReg::X0, 0);
             }
             if let Some(span_id) = self.current_func_span_id {
                 let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
                 self.asm.push_reg(AReg::X0);
-                if is_enum {
+                if is_two_word {
                     self.asm.push_reg(AReg::X1);
                 }
                 self.asm.mov_reg_imm64(AReg::X0, span_id as u64);
                 self.asm.mov_reg_imm64(AReg::X11, exit_addr as u64);
                 self.asm.call_reg(AReg::X11);
-                if is_enum {
+                if is_two_word {
                     self.asm.pop_reg(AReg::X1);
                 }
                 self.asm.pop_reg(AReg::X0);
@@ -1672,11 +1672,31 @@ impl<'a> Arm64Compiler<'a> {
             }
         }
 
-        // Table row count from X0 (TableHeader.count at offset 0)
-        self.asm.mov_reg_mem32(AReg::X10, AReg::X0, 0);
-        self.asm.mov_mem_reg(AReg::X29, -56, AReg::X10);
         // Table columns array pointer from X0 (TableHeader.columns at offset 32)
         self.asm.mov_reg_mem(AReg::X1, AReg::X0, 32);
+
+        let mut loop_count_expr = None;
+        for &sid in self.arena.stmt_slice(body) {
+            if let StmtKind::Loop { range, .. } | StmtKind::ParallelLoop { range, .. } = self.arena.stmts[sid.0 as usize] {
+                if (range.0 as usize) < self.arena.exprs.len() {
+                    if let ExprKind::Binary(BinaryOp::Range, _start, end_expr) = self.arena.exprs[range.0 as usize] {
+                        loop_count_expr = Some(end_expr);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(end_expr) = loop_count_expr {
+            self.asm.push_reg(AReg::X1);
+            let count_reg = self.compile_expr(end_expr);
+            self.asm.mov_mem_reg(AReg::X29, -56, count_reg);
+            self.asm.pop_reg(AReg::X1);
+        } else {
+            // Table row count from X0 (TableHeader.count at offset 0)
+            self.asm.mov_reg_mem32(AReg::X10, AReg::X0, 0);
+            self.asm.mov_mem_reg(AReg::X29, -56, AReg::X10);
+        }
 
         let mask_def = opt_mask.unwrap_or(sys_def.access_mask);
         let mask = mask_def.read_mask | mask_def.write_mask;
@@ -2207,10 +2227,10 @@ impl<'a> Arm64Compiler<'a> {
                 }
             StmtKind::Return(expr_opt) => {
                 let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
-                let is_enum = matches!(ret_ty, Some(SemType::Enum(_)));
+                let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
                 if let Some(e) = expr_opt {
                     let res_reg = self.compile_expr_with_type(e, ret_ty);
-                    if is_enum {
+                    if is_two_word {
                         self.asm.mov_reg_mem(AReg::X1, res_reg, 8);
                         self.asm.mov_reg_mem(AReg::X0, res_reg, 0);
                     } else if res_reg != AReg::X0 {
@@ -2221,13 +2241,13 @@ impl<'a> Arm64Compiler<'a> {
                 }
                 if !self.scope_cleanups.is_empty() {
                     self.asm.push_reg(AReg::X0);
-                    if is_enum {
+                    if is_two_word {
                         self.asm.push_reg(AReg::X1);
                     }
                     for cleanup in self.scope_cleanups.clone().iter().rev() {
                         self.emit_scope_exit(cleanup);
                     }
-                    if is_enum {
+                    if is_two_word {
                         self.asm.pop_reg(AReg::X1);
                     }
                     self.asm.pop_reg(AReg::X0);
@@ -2235,13 +2255,13 @@ impl<'a> Arm64Compiler<'a> {
                 if let Some(span_id) = self.current_func_span_id {
                     let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
                     self.asm.push_reg(AReg::X0);
-                    if is_enum {
+                    if is_two_word {
                         self.asm.push_reg(AReg::X1);
                     }
                     self.asm.mov_reg_imm64(AReg::X0, span_id as u64);
                     self.asm.mov_reg_imm64(AReg::X11, exit_addr as u64);
                     self.asm.call_reg(AReg::X11);
-                    if is_enum {
+                    if is_two_word {
                         self.asm.pop_reg(AReg::X1);
                     }
                     self.asm.pop_reg(AReg::X0);
@@ -4318,8 +4338,8 @@ impl<'a> Arm64Compiler<'a> {
                 self.asm.jcc_rel32(ArmCond::Eq, 0);
 
                 let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
-                let is_enum = matches!(ret_ty, Some(SemType::Enum(_)));
-                if is_enum {
+                let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+                if is_two_word {
                     self.asm.mov_reg_mem(AReg::X1, r, 8);
                     self.asm.mov_reg_mem(AReg::X0, r, 0);
                 } else {
@@ -5275,13 +5295,43 @@ impl<'a> Arm64Compiler<'a> {
 
                         match mname {
                             "sum" => {
+                                self.asm.mov_reg_imm64(AReg::X10, !3u64);
+                                self.asm.and_reg_reg(AReg::X10, AReg::X1); // X10 = X1 & ~3
                                 self.asm.mov_reg_imm64(AReg::X0, 0);
+
+                                self.asm.cmp_reg_reg(AReg::X3, AReg::X10);
+                                let skip_vec_j = self.asm.code.len();
+                                self.asm.jcc_rel32(ArmCond::Ge, 0);
+
+                                // NEON 4-lane vector loop
+                                self.asm.neon_zero(0); // v0 = 0
+                                let vec_loop_s = self.asm.code.len();
+                                self.asm.neon_load_128_offset(1, AReg::X2, 0); // ldr q1, [x2]
+                                self.asm.neon_add_i32(0, 0, 1); // add v0.4s, v0.4s, v1.4s
+                                self.asm.mov_reg_imm64(AReg::X9, 16);
+                                self.asm.add_reg_reg(AReg::X2, AReg::X9);
+                                self.asm.mov_reg_imm64(AReg::X9, 4);
+                                self.asm.add_reg_reg(AReg::X3, AReg::X9);
+                                self.asm.cmp_reg_reg(AReg::X3, AReg::X10);
+                                let back_diff = (vec_loop_s as i64) - (self.asm.code.len() as i64);
+                                self.asm.jcc_rel32(ArmCond::Lt, back_diff as i32);
+
+                                // Across-lane sum
+                                self.asm.neon_addv_i32(0, 0);
+                                self.asm.neon_umov_w(AReg::X0, 0, 0);
+                                self.asm.sxtw(AReg::X0, AReg::X0);
+
+                                let vec_done_pos = self.asm.code.len();
+                                self.asm.patch_b_cond(skip_vec_j, vec_done_pos, ArmCond::Ge);
+
+                                // Scalar remainder loop
                                 let loop_s = self.asm.code.len();
                                 self.asm.cmp_reg_reg(AReg::X3, AReg::X1);
                                 let exit_j = self.asm.code.len();
                                 self.asm.jcc_rel32(ArmCond::Ge, 0);
 
                                 self.asm.mov_reg_mem32(AReg::X4, AReg::X2, 0);
+                                self.asm.sxtw(AReg::X4, AReg::X4);
                                 self.asm.add_reg_reg(AReg::X0, AReg::X4);
                                 self.asm.mov_reg_imm64(AReg::X9, 4);
                                 self.asm.add_reg_reg(AReg::X2, AReg::X9);
@@ -5295,13 +5345,45 @@ impl<'a> Arm64Compiler<'a> {
                                 return AReg::X0;
                             }
                             "min" => {
+                                self.asm.mov_reg_imm64(AReg::X10, !3u64);
+                                self.asm.and_reg_reg(AReg::X10, AReg::X1); // X10 = X1 & ~3
                                 self.asm.mov_reg_imm64(AReg::X0, 0x7FFFFFFF);
+
+                                self.asm.cmp_reg_reg(AReg::X3, AReg::X10);
+                                let skip_vec_j = self.asm.code.len();
+                                self.asm.jcc_rel32(ArmCond::Ge, 0);
+
+                                // NEON 4-lane vector loop initialized to 0x7FFFFFFF
+                                self.asm.mov_reg_imm64(AReg::X4, 0x7FFFFFFF);
+                                self.asm.neon_dup_scalar(0, AReg::X4);
+
+                                let vec_loop_s = self.asm.code.len();
+                                self.asm.neon_load_128_offset(1, AReg::X2, 0); // ldr q1, [x2]
+                                self.asm.neon_smin_i32(0, 0, 1); // smin v0.4s, v0.4s, v1.4s
+                                self.asm.mov_reg_imm64(AReg::X9, 16);
+                                self.asm.add_reg_reg(AReg::X2, AReg::X9);
+                                self.asm.mov_reg_imm64(AReg::X9, 4);
+                                self.asm.add_reg_reg(AReg::X3, AReg::X9);
+                                self.asm.cmp_reg_reg(AReg::X3, AReg::X10);
+                                let back_diff = (vec_loop_s as i64) - (self.asm.code.len() as i64);
+                                self.asm.jcc_rel32(ArmCond::Lt, back_diff as i32);
+
+                                // Across-lane min
+                                self.asm.neon_sminv_i32(0, 0);
+                                self.asm.neon_umov_w(AReg::X0, 0, 0);
+                                self.asm.sxtw(AReg::X0, AReg::X0);
+
+                                let vec_done_pos = self.asm.code.len();
+                                self.asm.patch_b_cond(skip_vec_j, vec_done_pos, ArmCond::Ge);
+
+                                // Scalar remainder loop
                                 let loop_s = self.asm.code.len();
                                 self.asm.cmp_reg_reg(AReg::X3, AReg::X1);
                                 let exit_j = self.asm.code.len();
                                 self.asm.jcc_rel32(ArmCond::Ge, 0);
 
                                 self.asm.mov_reg_mem32(AReg::X4, AReg::X2, 0);
+                                self.asm.sxtw(AReg::X4, AReg::X4);
                                 self.asm.cmp_reg_reg(AReg::X4, AReg::X0);
                                 let skip_j = self.asm.code.len();
                                 self.asm.jcc_rel32(ArmCond::Ge, 0);
@@ -5321,13 +5403,45 @@ impl<'a> Arm64Compiler<'a> {
                                 return AReg::X0;
                             }
                             "max" => {
-                                self.asm.mov_reg_imm64(AReg::X0, 0);
+                                self.asm.mov_reg_imm64(AReg::X10, !3u64);
+                                self.asm.and_reg_reg(AReg::X10, AReg::X1); // X10 = X1 & ~3
+                                self.asm.mov_reg_imm64(AReg::X0, (-2147483648i64) as u64);
+
+                                self.asm.cmp_reg_reg(AReg::X3, AReg::X10);
+                                let skip_vec_j = self.asm.code.len();
+                                self.asm.jcc_rel32(ArmCond::Ge, 0);
+
+                                // NEON 4-lane vector loop initialized to -2147483648
+                                self.asm.mov_reg_imm64(AReg::X4, (-2147483648i64) as u64);
+                                self.asm.neon_dup_scalar(0, AReg::X4);
+
+                                let vec_loop_s = self.asm.code.len();
+                                self.asm.neon_load_128_offset(1, AReg::X2, 0); // ldr q1, [x2]
+                                self.asm.neon_smax_i32(0, 0, 1); // smax v0.4s, v0.4s, v1.4s
+                                self.asm.mov_reg_imm64(AReg::X9, 16);
+                                self.asm.add_reg_reg(AReg::X2, AReg::X9);
+                                self.asm.mov_reg_imm64(AReg::X9, 4);
+                                self.asm.add_reg_reg(AReg::X3, AReg::X9);
+                                self.asm.cmp_reg_reg(AReg::X3, AReg::X10);
+                                let back_diff = (vec_loop_s as i64) - (self.asm.code.len() as i64);
+                                self.asm.jcc_rel32(ArmCond::Lt, back_diff as i32);
+
+                                // Across-lane max
+                                self.asm.neon_smaxv_i32(0, 0);
+                                self.asm.neon_umov_w(AReg::X0, 0, 0);
+                                self.asm.sxtw(AReg::X0, AReg::X0);
+
+                                let vec_done_pos = self.asm.code.len();
+                                self.asm.patch_b_cond(skip_vec_j, vec_done_pos, ArmCond::Ge);
+
+                                // Scalar remainder loop
                                 let loop_s = self.asm.code.len();
                                 self.asm.cmp_reg_reg(AReg::X3, AReg::X1);
                                 let exit_j = self.asm.code.len();
                                 self.asm.jcc_rel32(ArmCond::Ge, 0);
 
                                 self.asm.mov_reg_mem32(AReg::X4, AReg::X2, 0);
+                                self.asm.sxtw(AReg::X4, AReg::X4);
                                 self.asm.cmp_reg_reg(AReg::X4, AReg::X0);
                                 let skip_j = self.asm.code.len();
                                 self.asm.jcc_rel32(ArmCond::Le, 0);
@@ -5450,23 +5564,30 @@ impl<'a> Arm64Compiler<'a> {
                         self.asm.add_sp_imm(stack_bytes);
                     }
                     let ret_ty = self.sema.functions[fid as usize].ret_type;
-                    let (copy_size, is_composite) = match ret_ty {
-                        SemType::Struct(sid) => {
-                            let sdef = &self.sema.structs[sid as usize];
-                            ((sdef.total_size.max(8) + 15) as u32, true)
+                    if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+                        let struct_off = self.reg_alloc.alloc_stack_bytes(16);
+                        self.asm.lea_reg_mem(AReg::X2, AReg::X29, -struct_off);
+                        self.asm.mov_mem_reg(AReg::X2, 0, AReg::X0);
+                        self.asm.mov_mem_reg(AReg::X2, 8, AReg::X1);
+                        self.asm.mov_reg_reg(AReg::X0, AReg::X2);
+                    } else {
+                        let (copy_size, is_composite) = match ret_ty {
+                            SemType::Struct(sid) => {
+                                let sdef = &self.sema.structs[sid as usize];
+                                ((sdef.total_size.max(8) + 15) as u32, true)
+                            }
+                            _ => (0, false),
+                        };
+                        if is_composite {
+                            let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                            self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
+                            let chunks = (copy_size / 8) as i32;
+                            for c in 0..chunks {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X0, c * 8);
+                                self.asm.mov_mem_reg(AReg::X1, c * 8, AReg::X10);
+                            }
+                            self.asm.lea_reg_mem(AReg::X0, AReg::X29, -struct_off);
                         }
-                        SemType::Slice(_) => (16, true),
-                        _ => (0, false),
-                    };
-                    if is_composite {
-                        let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
-                        self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
-                        let chunks = (copy_size / 8) as i32;
-                        for c in 0..chunks {
-                            self.asm.mov_reg_mem(AReg::X10, AReg::X0, c * 8);
-                            self.asm.mov_mem_reg(AReg::X1, c * 8, AReg::X10);
-                        }
-                        self.asm.lea_reg_mem(AReg::X0, AReg::X29, -struct_off);
                     }
                 } else if let Some(host_addr) = self.get_host_symbol(mname) {
                     self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
@@ -5680,7 +5801,7 @@ impl<'a> Arm64Compiler<'a> {
                             self.asm.add_sp_imm(stack_bytes);
                         }
                         let ret_ty = self.sema.functions[fid as usize].ret_type;
-                        if matches!(ret_ty, SemType::Enum(_)) {
+                        if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
                             let struct_off = self.reg_alloc.alloc_stack_bytes(16);
                             self.asm.lea_reg_mem(AReg::X2, AReg::X29, -struct_off);
                             self.asm.mov_mem_reg(AReg::X2, 0, AReg::X0);
@@ -5692,7 +5813,6 @@ impl<'a> Arm64Compiler<'a> {
                                     let sdef = &self.sema.structs[sid as usize];
                                     ((sdef.total_size.max(8) + 15) as u32, true)
                                 }
-                                SemType::Slice(_) => (16, true),
                                 _ => (0, false),
                             };
                             if is_composite {
