@@ -393,6 +393,7 @@ pub struct TimelineSpan {
 #[derive(Clone, Debug)]
 pub struct ProfileReport {
     pub session_name: String,
+    pub min_ts: u64,
     pub total_wall_ticks: u64,
     pub total_wall_nanos: u64,
     pub overhead_per_probe_ticks: u64,
@@ -479,21 +480,75 @@ impl ProfileReport {
         // Sort descending by total duration
         stats.sort_by(|a, b| b.total_ticks.cmp(&a.total_ticks));
 
-        let total_wall_ticks = if max_ts >= min_ts && min_ts != u64::MAX {
+        let min_ts = if min_ts == u64::MAX { 0 } else { min_ts };
+        let total_wall_ticks = if max_ts >= min_ts {
             max_ts - min_ts
         } else {
             0
         };
         let total_wall_nanos = ticks_to_nanos(total_wall_ticks);
 
+        // Sort timeline spans chronologically by start timestamp, with outer spans preceding inner spans.
+        // This is critical for Chrome Tracing and Perfetto slice tracker nesting invariants.
+        timeline_spans.sort_by(|a, b| {
+            a.thread_id
+                .cmp(&b.thread_id)
+                .then_with(|| a.start_ts.cmp(&b.start_ts))
+                .then_with(|| b.end_ts.cmp(&a.end_ts))
+                .then_with(|| a.depth.cmp(&b.depth))
+        });
+
+        // Sanitize timeline spans per thread to ensure strict nesting:
+        // No child slice may start before or end after its enclosing parent slice.
+        let mut sanitized_spans = Vec::with_capacity(timeline_spans.len());
+        let mut thread_groups = std::collections::BTreeMap::<u16, Vec<TimelineSpan>>::new();
+        for s in timeline_spans {
+            thread_groups.entry(s.thread_id).or_default().push(s);
+        }
+
+        for (_tid, spans_in_thread) in thread_groups {
+            let mut stack: Vec<(u64, u64)> = Vec::new(); // (start_ts, end_ts)
+            let mut prev_sibling_end = 0u64;
+
+            for mut s in spans_in_thread {
+                while let Some(&(_, parent_end)) = stack.last() {
+                    if s.start_ts >= parent_end {
+                        prev_sibling_end = parent_end;
+                        stack.pop();
+                    } else {
+                        break;
+                    }
+                }
+
+                if let Some(&(parent_start, parent_end)) = stack.last() {
+                    s.start_ts = s.start_ts.max(parent_start);
+                    if s.end_ts > parent_end {
+                        s.end_ts = parent_end;
+                    }
+                } else if s.start_ts < prev_sibling_end {
+                    s.start_ts = prev_sibling_end;
+                }
+
+                if s.end_ts < s.start_ts {
+                    s.end_ts = s.start_ts;
+                }
+
+                let cur_start = s.start_ts;
+                let cur_end = s.end_ts;
+                sanitized_spans.push(s);
+                stack.push((cur_start, cur_end));
+            }
+        }
+
         Self {
             session_name: session_name.to_string(),
+            min_ts,
             total_wall_ticks,
             total_wall_nanos,
             overhead_per_probe_ticks: overhead,
             frequency_hz: freq,
             stats,
-            timeline_spans,
+            timeline_spans: sanitized_spans,
             total_alloc_bytes,
             alloc_count,
         }
@@ -567,11 +622,15 @@ impl ProfileReport {
             }
             first = false;
 
-            let start_us = ticks_to_nanos(s.start_ts) as f64 / 1000.0;
-            let dur_us = ticks_to_nanos(s.end_ts.saturating_sub(s.start_ts)) as f64 / 1000.0;
+            let start_ns = ticks_to_nanos(s.start_ts.saturating_sub(self.min_ts));
+            let end_ns = ticks_to_nanos(s.end_ts.saturating_sub(self.min_ts));
+            let dur_ns = end_ns.saturating_sub(start_ns);
+
+            let start_us = start_ns as f64 / 1000.0;
+            let dur_us = dur_ns as f64 / 1000.0;
 
             out.push_str(&format!(
-                "  {{\"name\": \"{}\", \"cat\": \"profile\", \"ph\": \"X\", \"ts\": {:.2}, \"dur\": {:.2}, \"pid\": 1, \"tid\": {}}}",
+                "  {{\"name\": \"{}\", \"cat\": \"profile\", \"ph\": \"X\", \"ts\": {:.3}, \"dur\": {:.3}, \"pid\": 1, \"tid\": {}}}",
                 escape_json_str(&s.name),
                 start_us,
                 dur_us,

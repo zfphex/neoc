@@ -193,3 +193,88 @@ fn main() -> i64:
     let report = profiler::stop_session();
     assert!(report.timeline_spans.iter().any(|s| s.name.contains("runtime_work")));
 }
+
+#[test]
+fn test_perfetto_chrome_trace_nesting_invariants() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let src = r#"
+fn sub_leaf(x: i64) -> i64:
+    return x * 2
+
+fn sub_intermediate(a: i64) -> i64:
+    profile "inner_step_1":
+        y = sub_leaf(a)
+    profile "inner_step_2":
+        z = sub_leaf(y)
+    return z
+
+fn main() -> i64:
+    profile "frame_root":
+        res = 0
+        loop i in 0..10:
+            res = res + sub_intermediate(i)
+    return res
+"#;
+
+    profiler::start_session("perfetto_invariants_test");
+    let res = compile_and_exec_program(src, true);
+    assert!(res > 0);
+
+    let report = profiler::stop_session();
+    let trace_json = report.render_chrome_trace_json();
+
+    // Parse and simulate Perfetto SliceTracker
+    let json_val = neolang::lsp::json::JsonParser::parse(&trace_json)
+        .expect("Generated Chrome trace must be valid JSON");
+
+    let trace_events = json_val
+        .get("traceEvents")
+        .and_then(|v| v.as_array())
+        .expect("Must have traceEvents array");
+
+    let mut by_tid = std::collections::HashMap::<u64, Vec<(&str, f64, f64)>>::new();
+    for ev in trace_events {
+        if ev.get("ph").and_then(|v| v.as_str()) == Some("X") {
+            let name = ev.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
+            let tid = ev.get("tid").and_then(|v| v.as_u64()).unwrap_or(0);
+            let ts = ev.get("ts").and_then(|v| v.as_f64()).expect("ts must be f64");
+            let dur = ev.get("dur").and_then(|v| v.as_f64()).expect("dur must be f64");
+            by_tid.entry(tid).or_default().push((name, ts, dur));
+        }
+    }
+
+    assert!(!by_tid.is_empty(), "Must have at least one thread with slices");
+
+    for (tid, slices) in by_tid {
+        let mut stack: Vec<(&str, f64, f64)> = Vec::new(); // (name, start, end)
+
+        for (name, ts, dur) in slices {
+            let end = ((ts + dur) * 1000.0).round() / 1000.0;
+            let ts = (ts * 1000.0).round() / 1000.0;
+
+            // Pop slices that ended
+            while let Some(&(_, _, parent_end)) = stack.last() {
+                if ts >= parent_end {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(&(parent_name, parent_start, parent_end)) = stack.last() {
+                assert!(
+                    ts >= parent_start,
+                    "Slice '{}' (start {}) started before parent '{}' (start {}) on tid {}",
+                    name, ts, parent_name, parent_start, tid
+                );
+                assert!(
+                    end <= parent_end + 1e-6,
+                    "Slice '{}' (start {}, end {}) outlasted parent '{}' (start {}, end {}) on tid {} (slice_spill_overlapping_complete_event)",
+                    name, ts, end, parent_name, parent_start, parent_end, tid
+                );
+            }
+
+            stack.push((name, ts, end));
+        }
+    }
+}
