@@ -250,11 +250,11 @@ fn main() -> i32:
     sema.register_decls(&arena, src, decls);
     sema.validate_all_functions(&arena, src, decls);
 
-    let m_b = Compiler::new(&mut arena, src, &sema).with_regalloc_mode(neolang::compiler_arm64::RegAllocMode::Baseline).compile_program_for_target(decls, TargetArch::AArch64);
+    let m_b = Compiler::new(&mut arena, src, &sema).with_regalloc_mode(neolang::compiler_arm64::RegAllocMode::Baseline).compile_program_for_target(decls, TargetArch::host());
     let j_b = JitEngine::new(&m_b.asm.code).unwrap();
     let r_b = j_b.exec_at_offset(m_b.entry_point.unwrap());
 
-    let m_2 = Compiler::new(&mut arena, src, &sema).with_regalloc_mode(neolang::compiler_arm64::RegAllocMode::Arch2MicroIR).compile_program_for_target(decls, TargetArch::AArch64);
+    let m_2 = Compiler::new(&mut arena, src, &sema).with_regalloc_mode(neolang::compiler_arm64::RegAllocMode::Arch2MicroIR).compile_program_for_target(decls, TargetArch::host());
     let j_2 = JitEngine::new(&m_2.asm.code).unwrap();
     let r_2 = j_2.exec_at_offset(m_2.entry_point.unwrap());
     assert_eq!(r_b, r_2);
@@ -266,7 +266,7 @@ fn main() -> i32:
             show_source: false,
             no_comments: false,
             filter_fn: Some("test_single".to_string()),
-            target: TargetArch::AArch64,
+            target: TargetArch::host(),
         };
         let asm_b = neolang::disasm::disassemble_module(&m_b, Some(&sema), None, Some(src), &opts);
         let asm_2 = neolang::disasm::disassemble_module(&m_2, Some(&sema), None, Some(src), &opts);
@@ -322,20 +322,20 @@ fn main() -> i32:
     sema.register_decls(&arena, src, decls);
     sema.validate_all_functions(&arena, src, decls);
 
-    let m_b = Compiler::new(&mut arena, src, &sema).with_regalloc_mode(neolang::compiler_arm64::RegAllocMode::Baseline).compile_program_for_target(decls, TargetArch::AArch64);
+    let m_b = Compiler::new(&mut arena, src, &sema).with_regalloc_mode(neolang::compiler_arm64::RegAllocMode::Baseline).compile_program_for_target(decls, TargetArch::host());
     let opts = neolang::disasm::DisasmOptions {
         show_bytes: true,
         show_source: false,
         no_comments: false,
         filter_fn: None,
-        target: TargetArch::AArch64,
+        target: TargetArch::host(),
     };
     println!("DISASM:\n{}", neolang::disasm::disassemble_module(&m_b, Some(&sema), None, Some(src), &opts));
     let j_b = JitEngine::new(&m_b.asm.code).unwrap();
     let r_b = j_b.exec_at_offset(m_b.entry_point.unwrap());
     println!("Baseline early_return: {}", r_b);
 
-    let m_3 = Compiler::new(&mut arena, src, &sema).with_regalloc_mode(neolang::compiler_arm64::RegAllocMode::Arch3DeathCounters).compile_program_for_target(decls, TargetArch::AArch64);
+    let m_3 = Compiler::new(&mut arena, src, &sema).with_regalloc_mode(neolang::compiler_arm64::RegAllocMode::Arch3DeathCounters).compile_program_for_target(decls, TargetArch::host());
     println!("m_b len: {}, m_3 len: {}", m_b.asm.code.len(), m_3.asm.code.len());
     if m_b.asm.code != m_3.asm.code {
         println!("Code differs!");

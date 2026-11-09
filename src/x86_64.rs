@@ -376,6 +376,11 @@ impl Assembler {
         self.emit_u8(0xE5);
         if self.record_asm { self.record(start, "mov", "rbp, rsp"); }
 
+        let count = (num_callee_regs as usize).min(GP_REGISTER_POOL.len());
+        for i in 0..count {
+            self.push_reg(GP_REGISTER_POOL[i]);
+        }
+
         let sub_start = self.code.len();
         self.emit_u8(0x48);
         self.emit_u8(0x81);
@@ -384,24 +389,25 @@ impl Assembler {
         self.emit_u32(0);
         if self.record_asm { self.record(sub_start, "sub", "rsp, 0"); }
 
-        let count = (num_callee_regs as usize).min(GP_REGISTER_POOL.len());
-        for i in 0..count {
-            self.push_reg(GP_REGISTER_POOL[i]);
-        }
-
         patch_offset
     }
 
-    pub fn patch_stack_size(&mut self, patch_offset: usize, aligned: u32) {
+    pub fn patch_stack_size(&mut self, patch_offset: usize, locals_bytes: u32, num_callee_regs: u8) {
+        let count = (num_callee_regs as usize).min(GP_REGISTER_POOL.len());
+        let total_frame = (count * 8 + locals_bytes as usize + 15) & !15;
+        let sub_rsp_val = (total_frame - count * 8) as u32;
         if patch_offset + 4 <= self.code.len() {
-            self.code[patch_offset..patch_offset + 4].copy_from_slice(&aligned.to_le_bytes());
+            self.code[patch_offset..patch_offset + 4].copy_from_slice(&sub_rsp_val.to_le_bytes());
         }
     }
 
     pub fn epilogue_shrink_wrapped(&mut self, num_callee_regs: u8) {
         let count = (num_callee_regs as usize).min(GP_REGISTER_POOL.len());
-        for i in (0..count).rev() {
-            self.pop_reg(GP_REGISTER_POOL[i]);
+        if count > 0 {
+            self.lea_reg_mem(Reg::Rsp, Reg::Rbp, -((count * 8) as i32));
+            for i in (0..count).rev() {
+                self.pop_reg(GP_REGISTER_POOL[i]);
+            }
         }
         self.epilogue();
     }
@@ -942,6 +948,57 @@ impl Assembler {
         self.emit_u8(0x8D);
         self.emit_modrm_disp(d & 7, b & 7, offset);
         if self.record_asm { self.record(start, "lea", format!("{}, [{}{:+}]", dst.name(), base.name(), offset)); }
+    }
+
+    pub fn lock_add_mem_reg(&mut self, base: Reg, offset: i32, src: Reg) {
+        let start = self.code.len();
+        let b = base as u8;
+        let s = src as u8;
+        self.emit_u8(0xF0);
+        self.emit_u8(0x48 | (if s >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 }));
+        self.emit_u8(0x01);
+        self.emit_modrm_disp(s & 7, b & 7, offset);
+        if self.record_asm { self.record(start, "lock add", format!("[{}{:+}], {}", base.name(), offset, src.name())); }
+    }
+
+    pub fn lock_cmpxchg_mem_reg(&mut self, base: Reg, offset: i32, src: Reg) {
+        let start = self.code.len();
+        let b = base as u8;
+        let s = src as u8;
+        self.emit_u8(0xF0);
+        self.emit_u8(0x48 | (if s >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 }));
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB1);
+        self.emit_modrm_disp(s & 7, b & 7, offset);
+        if self.record_asm { self.record(start, "lock cmpxchg", format!("[{}{:+}], {}", base.name(), offset, src.name())); }
+    }
+
+    pub fn rep_movsq(&mut self) {
+        let start = self.code.len();
+        self.emit_u8(0xF3);
+        self.emit_u8(0x48);
+        self.emit_u8(0xA5);
+        if self.record_asm { self.record(start, "rep movsq", ""); }
+    }
+
+    pub fn and_reg_imm8(&mut self, reg: Reg, imm: i8) {
+        let start = self.code.len();
+        let r = reg as u8;
+        self.emit_u8(0x48 | if r >= 8 { 1 } else { 0 });
+        self.emit_u8(0x83);
+        self.emit_u8(0xE0 | (r & 7));
+        self.emit_u8(imm as u8);
+        if self.record_asm { self.record(start, "and", format!("{}, {}", reg.name(), imm)); }
+    }
+
+    pub fn add_reg_imm8(&mut self, reg: Reg, imm: i8) {
+        let start = self.code.len();
+        let r = reg as u8;
+        self.emit_u8(0x48 | if r >= 8 { 1 } else { 0 });
+        self.emit_u8(0x83);
+        self.emit_u8(0xC0 | (r & 7));
+        self.emit_u8(imm as u8);
+        if self.record_asm { self.record(start, "add", format!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn shr_reg_imm8(&mut self, reg: Reg, imm: u8) {
@@ -1780,6 +1837,14 @@ impl RegAlloc {
     pub fn reset(&mut self) {
         self.var_locations.clear();
         self.next_stack_offset = 0;
+        self.free_mask = (1 << GP_REGISTER_POOL.len()) - 1;
+        self.highest_reg_used = 0;
+    }
+
+    #[inline(always)]
+    pub fn reset_with_callee_saved(&mut self, callee_count: usize) {
+        self.var_locations.clear();
+        self.next_stack_offset = (callee_count * 8) as i32;
         self.free_mask = (1 << GP_REGISTER_POOL.len()) - 1;
         self.highest_reg_used = 0;
     }

@@ -319,6 +319,7 @@ pub struct Compiler<'a> {
     loop_stack: Vec<LoopContext>,
     scope_cleanups: Vec<ScopeExitCleanup>,
     scope_tasks: Vec<i32>,
+    par_outer: Option<(i32, Vec<(&'a str, i32)>)>,
     scratch_stack: [Reg; 2],
     scratch_top: usize,
     scratch_tokens: Tokens,
@@ -386,6 +387,7 @@ impl<'a> Compiler<'a> {
             loop_stack: Vec::new(),
             scope_cleanups: Vec::new(),
             scope_tasks: Vec::new(),
+            par_outer: None,
             scratch_stack: [Reg::R11, Reg::R8],
             scratch_top: 0,
             scratch_tokens: Tokens::with_capacity(256),
@@ -2497,6 +2499,12 @@ impl<'a> Compiler<'a> {
                 body,
                 range,
                 ..
+            }
+            | StmtKind::ParallelLoop {
+                where_cond,
+                body,
+                range,
+                ..
             } => {
                 *loop_depth += 1;
                 self.scan_expr_usage(range, loop_depth);
@@ -2840,8 +2848,7 @@ impl<'a> Compiler<'a> {
         let is_pure_leaf = mfunc.is_leaf && alloc.max_callee_regs == 0 && !alloc.has_spills();
         if !is_pure_leaf {
             let patch_offset = self.asm.prologue_shrink_wrapped(alloc.max_callee_regs);
-            let aligned_stack = (alloc.total_stack_bytes + 15) & !15;
-            self.asm.patch_stack_size(patch_offset, aligned_stack);
+            self.asm.patch_stack_size(patch_offset, alloc.total_stack_bytes, alloc.max_callee_regs);
         }
 
         alloc.emit_x86_64(&mfunc, &mut self.asm);
@@ -3178,6 +3185,7 @@ impl<'a> Compiler<'a> {
             }
         } else {
             let used_callee_regs = total_vars.min(crate::x86_64::GP_REGISTER_POOL.len()) as u8;
+            self.reg_alloc.reset_with_callee_saved(used_callee_regs as usize);
             let patch_offset = self.asm.prologue_shrink_wrapped(used_callee_regs);
             FunctionFramePlan {
                 is_leaf,
@@ -3329,8 +3337,8 @@ impl<'a> Compiler<'a> {
 
         if let Some(plan) = self.current_frame_plan {
             if let Some(patch_offset) = plan.sub_rsp_patch_offset {
-                let aligned = (self.reg_alloc.total_stack_bytes() + 15) & !15;
-                self.asm.patch_stack_size(patch_offset, aligned);
+                let locals = self.reg_alloc.total_stack_bytes().saturating_sub((plan.used_callee_regs as u32) * 8);
+                self.asm.patch_stack_size(patch_offset, locals, plan.used_callee_regs);
             }
         }
         self.current_frame_plan = None;
@@ -3628,6 +3636,100 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn compile_print_multi(&mut self, args: &[ExprId]) -> Reg {
+        for (i, &a) in args.iter().enumerate() {
+            let sym = match self.infer_expr_sem_type(a) {
+                Some(SemType::Str) => "neolang_print_part_str",
+                Some(SemType::F64) => "neolang_print_part_f64",
+                Some(SemType::F32) => "neolang_print_part_f32",
+                _ => "neolang_print_part_i64",
+            };
+            let r = self.compile_expr(a);
+            if r != Reg::Rcx {
+                self.asm.mov_reg_reg(Reg::Rcx, r);
+            }
+            self.asm.mov_reg_imm64(Reg::Rdx, (i > 0) as u64);
+            if let Some(addr) = self.get_host_symbol(sym) {
+                self.asm.mov_reg_imm64(Reg::R11, addr as u64);
+                self.asm.sub_rsp_imm(32);
+                self.asm.call_reg(Reg::R11);
+                self.asm.add_rsp_imm(32);
+            }
+        }
+        if let Some(nl_addr) = self.get_host_symbol("neolang_print_newline") {
+            self.asm.mov_reg_imm64(Reg::R11, nl_addr as u64);
+            self.asm.sub_rsp_imm(32);
+            self.asm.call_reg(Reg::R11);
+            self.asm.add_rsp_imm(32);
+        }
+        Reg::Rax
+    }
+
+    fn emit_par_outer_store(
+        &mut self,
+        parent_slot: i32,
+        off: i32,
+        op: Option<BinaryOp>,
+        val_reg: Reg,
+        is_f64: bool,
+        is_f32: bool,
+    ) {
+        let val = if matches!(val_reg, Reg::Rax | Reg::R10 | Reg::R11) {
+            self.asm.mov_reg_reg(Reg::Rcx, val_reg);
+            Reg::Rcx
+        } else {
+            val_reg
+        };
+        self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -parent_slot);
+        match op {
+            None => {
+                self.asm.mov_mem_reg(Reg::R11, -off, val);
+                self.asm.mov_mem_reg(Reg::Rbp, -off, val);
+            }
+            Some(BinaryOp::Add) if !is_f64 && !is_f32 => {
+                self.asm.lock_add_mem_reg(Reg::R11, -off, val);
+            }
+            Some(BinaryOp::Sub) if !is_f64 && !is_f32 => {
+                self.asm.mov_reg_reg(Reg::R10, val);
+                self.asm.neg_reg(Reg::R10);
+                self.asm.lock_add_mem_reg(Reg::R11, -off, Reg::R10);
+            }
+            Some(bop) => {
+                let retry = self.asm.code.len();
+                self.asm.mov_reg_mem(Reg::Rax, Reg::R11, -off);
+                self.asm.mov_reg_reg(Reg::R10, Reg::Rax);
+                if is_f64 {
+                    self.asm.movq_xmm_reg(0, Reg::R10);
+                    self.asm.movq_xmm_reg(1, val);
+                    match bop {
+                        BinaryOp::Add => self.asm.addsd(0, 1),
+                        BinaryOp::Sub => self.asm.subsd(0, 1),
+                        BinaryOp::Mul => self.asm.mulsd(0, 1),
+                        BinaryOp::Div => self.asm.divsd(0, 1),
+                        _ => {}
+                    }
+                    self.asm.movq_reg_xmm(Reg::R10, 0);
+                } else if is_f32 {
+                    self.asm.movd_xmm_reg(0, Reg::R10);
+                    self.asm.movd_xmm_reg(1, val);
+                    match bop {
+                        BinaryOp::Add => self.asm.addss(0, 1),
+                        BinaryOp::Sub => self.asm.subss(0, 1),
+                        BinaryOp::Mul => self.asm.mulss(0, 1),
+                        BinaryOp::Div => self.asm.divss(0, 1),
+                        _ => {}
+                    }
+                    self.asm.movd_reg_xmm(Reg::R10, 0);
+                } else if bop == BinaryOp::Mul {
+                    self.asm.imul_reg_reg(Reg::R10, val);
+                }
+                self.asm.lock_cmpxchg_mem_reg(Reg::R11, -off, Reg::R10);
+                let back = retry as i64 - (self.asm.code.len() as i64 + 6);
+                self.asm.jcc_rel32(Cond::NotEq, back as i32);
+            }
+        }
+    }
+
     fn emit_epilogue(&mut self) {
         if let Some(plan) = self.current_frame_plan {
             if plan.omit_frame_pointer {
@@ -3695,7 +3797,19 @@ impl<'a> Compiler<'a> {
                     let vty = self.var_types.get(vname).copied().or(target_ty);
                     let is_f64 = vty == Some(SemType::F64);
                     let is_f32 = vty == Some(SemType::F32);
+                    let outer_slot = match (loc, &self.par_outer) {
+                        (VarLoc::Stack(off), Some((pslot, vars)))
+                            if vars.iter().any(|&(k, o)| k == vname && o == off) =>
+                        {
+                            Some((*pslot, off))
+                        }
+                        _ => None,
+                    };
                     match (loc, op) {
+                        _ if outer_slot.is_some() => {
+                            let (pslot, off) = outer_slot.unwrap();
+                            self.emit_par_outer_store(pslot, off, op, val_reg, is_f64, is_f32);
+                        }
                         (VarLoc::Register(r), None) => {
                             if r != val_reg {
                                 self.asm.mov_reg_reg(r, val_reg);
@@ -4939,6 +5053,20 @@ impl<'a> Compiler<'a> {
                         }
                     }
 
+                    let outer_vars: Vec<(&'a str, i32)> = self
+                        .var_map
+                        .entries
+                        .iter()
+                        .filter_map(|(_, k, v)| match *v {
+                            VarLoc::Stack(off) => Some((*k, off)),
+                            VarLoc::Register(_) => None,
+                        })
+                        .collect();
+                    let sp_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let idx_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let end_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let parent_slot = self.reg_alloc.alloc_stack_bytes(8);
+
                     let host_par_for = self.get_host_symbol("neolang_par_for").unwrap_or(0);
 
                     let s_reg = self.compile_expr(start_expr);
@@ -4950,6 +5078,7 @@ impl<'a> Compiler<'a> {
                     }
                     self.asm.pop_reg(Reg::Rcx);
 
+                    self.asm.mov_mem_reg(Reg::Rbp, -sp_slot, Reg::Rsp);
                     self.asm.mov_reg_reg(Reg::R8, Reg::Rbp);
 
                     self.asm.emit_u8(0x4C);
@@ -4977,18 +5106,43 @@ impl<'a> Compiler<'a> {
                     let rel32 = (worker_entry as i64 - next_ip as i64) as i32;
                     self.asm.code[lea_patch..lea_patch + 4].copy_from_slice(&rel32.to_le_bytes());
 
-                    self.asm.push_reg(Reg::Rbp);
-                    self.asm.mov_reg_reg(Reg::Rbp, Reg::R8);
-                    self.asm.push_reg(Reg::R12);
-                    self.asm.push_reg(Reg::R13);
-                    self.asm.push_reg(Reg::R14);
-                    self.asm.push_reg(Reg::R15);
-
+                    const WORKER_SAVED: [Reg; 8] = [
+                        Reg::Rbp,
+                        Reg::Rbx,
+                        Reg::R12,
+                        Reg::R13,
+                        Reg::R14,
+                        Reg::R15,
+                        Reg::Rsi,
+                        Reg::Rdi,
+                    ];
+                    for r in WORKER_SAVED {
+                        self.asm.push_reg(r);
+                    }
                     self.asm.mov_reg_reg(Reg::R12, Reg::Rcx);
                     self.asm.mov_reg_reg(Reg::R13, Reg::Rdx);
+                    self.asm.mov_reg_reg(Reg::R14, Reg::R8);
+                    self.asm.lea_reg_mem(Reg::Rbp, Reg::Rsp, -8);
+                    self.asm.mov_reg_reg(Reg::Rcx, Reg::R14);
+                    self.asm.mov_reg_mem(Reg::R11, Reg::R14, -sp_slot);
+                    self.asm.sub_reg_reg(Reg::Rcx, Reg::R11);
+                    self.asm.add_reg_imm8(Reg::Rcx, 15);
+                    self.asm.and_reg_imm8(Reg::Rcx, -16);
+                    self.asm.mov_reg_reg(Reg::Rsp, Reg::Rbp);
+                    self.asm.sub_reg_reg(Reg::Rsp, Reg::Rcx);
+                    self.asm.mov_reg_reg(Reg::Rdi, Reg::Rsp);
+                    self.asm.mov_reg_reg(Reg::Rsi, Reg::R14);
+                    self.asm.sub_reg_reg(Reg::Rsi, Reg::Rcx);
+                    self.asm.shr_reg_imm8(Reg::Rcx, 3);
+                    self.asm.rep_movsq();
+                    self.asm.mov_mem_reg(Reg::Rbp, -idx_slot, Reg::R12);
+                    self.asm.mov_mem_reg(Reg::Rbp, -end_slot, Reg::R13);
+                    self.asm.mov_mem_reg(Reg::Rbp, -parent_slot, Reg::R14);
 
                     let loop_start = self.asm.code.len();
-                    self.asm.cmp_reg_reg(Reg::R12, Reg::R13);
+                    self.asm.mov_reg_mem(Reg::Rax, Reg::Rbp, -idx_slot);
+                    self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -end_slot);
+                    self.asm.cmp_reg_reg(Reg::Rax, Reg::R11);
                     let exit_jge = self.asm.code.len();
                     self.asm.jcc_rel32(Cond::GtEq, 0);
 
@@ -5000,19 +5154,25 @@ impl<'a> Compiler<'a> {
                     });
 
                     let prev_loc = self.var_map.get(vname).copied();
-                    self.var_map.insert(vname, VarLoc::Register(Reg::R12));
+                    self.var_map.insert(vname, VarLoc::Stack(idx_slot));
+                    let prev_outer = self.par_outer.replace((
+                        parent_slot,
+                        outer_vars.into_iter().filter(|&(k, _)| k != vname).collect(),
+                    ));
 
                     for &b in self.arena.stmt_slice(body) {
                         self.compile_stmt(b);
                     }
 
+                    self.par_outer = prev_outer;
                     if let Some(ploc) = prev_loc {
                         self.var_map.insert(vname, ploc);
                     }
 
                     let cont_target = self.asm.code.len();
-                    self.asm.mov_reg_imm64(Reg::R11, 1);
-                    self.asm.add_reg_reg(Reg::R12, Reg::R11);
+                    self.asm.mov_reg_mem(Reg::Rax, Reg::Rbp, -idx_slot);
+                    self.asm.add_reg_imm8(Reg::Rax, 1);
+                    self.asm.mov_mem_reg(Reg::Rbp, -idx_slot, Reg::Rax);
 
                     let back_diff = (loop_start as i64) - (self.asm.code.len() as i64 + 5);
                     self.asm.jmp_rel32(back_diff as i32);
@@ -5032,12 +5192,11 @@ impl<'a> Compiler<'a> {
                         }
                     }
 
-                    self.asm.pop_reg(Reg::R15);
-                    self.asm.pop_reg(Reg::R14);
-                    self.asm.pop_reg(Reg::R13);
-                    self.asm.pop_reg(Reg::R12);
-                    self.asm.pop_reg(Reg::Rbp);
-                    self.asm.emit_u8(0xC3); // ret
+                    self.asm.lea_reg_mem(Reg::Rsp, Reg::Rbp, 8);
+                    for r in WORKER_SAVED.iter().rev() {
+                        self.asm.pop_reg(*r);
+                    }
+                    self.asm.ret();
 
                     let after_worker = self.asm.code.len();
                     let rel = (after_worker as i64 - (jmp_after as i64 + 5)) as i32;
@@ -6783,7 +6942,17 @@ impl<'a> Compiler<'a> {
                 let ok_jcc = self.asm.code.len();
                 self.asm.jcc_rel32(Cond::Eq, 0);
 
-                self.asm.mov_reg_reg(Reg::Rax, r);
+                let ret_ty = self
+                    .current_func_id
+                    .and_then(|fid| self.sema.functions.get(fid as usize))
+                    .map(|f| f.ret_type);
+                let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+                if is_two_word {
+                    self.asm.mov_reg_mem(Reg::Rdx, r, 8);
+                    self.asm.mov_reg_mem(Reg::Rax, r, 0);
+                } else {
+                    self.asm.mov_reg_reg(Reg::Rax, r);
+                }
                 self.emit_epilogue();
 
                 let ok_target = self.asm.code.len();
@@ -7307,6 +7476,13 @@ impl<'a> Compiler<'a> {
                     if let Some(intrinsic) = crate::sema::match_reflect_intrinsic(fname) {
                         let actual_args = self.arena.expr_slice(args);
                         return self.compile_reflect_intrinsic(intrinsic, actual_args);
+                    }
+
+                    if fname == "print" && !self.sema.fn_map.contains_key(fname) {
+                        let actual_args = self.arena.expr_slice(args);
+                        if actual_args.len() > 1 {
+                            return self.compile_print_multi(actual_args);
+                        }
                     }
 
                     if let Some(&tid) = self.sema.table_map.get(fname) {
@@ -8846,15 +9022,11 @@ impl<'a> Compiler<'a> {
             }
 
             self.asm.mov_reg_imm64(Reg::R11, host_spawn as u64);
-            self.asm.emit_u8(0x48);
-            self.asm.emit_u8(0x83);
-            self.asm.emit_u8(0xEC);
-            self.asm.emit_u8(0x20);
+            self.asm.sub_rsp_imm(48);
+            self.asm.mov_reg_imm64(Reg::R10, 0);
+            self.asm.mov_mem_reg(Reg::Rsp, 32, Reg::R10);
             self.asm.call_reg(Reg::R11);
-            self.asm.emit_u8(0x48);
-            self.asm.emit_u8(0x83);
-            self.asm.emit_u8(0xC4);
-            self.asm.emit_u8(0x20);
+            self.asm.add_rsp_imm(48);
 
             let off = self.reg_alloc.alloc_stack_bytes(8);
             self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::Rax);

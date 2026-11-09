@@ -238,6 +238,48 @@ pub extern "C" fn neolang_print_i64(val: i64) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_part_i64(val: i64, sep: i64) {
+    if sep != 0 {
+        print!(" ");
+    }
+    print!("{}", val);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_part_f64(bits: u64, sep: i64) {
+    if sep != 0 {
+        print!(" ");
+    }
+    print!("{}", f64::from_bits(bits));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_part_f32(bits: u64, sep: i64) {
+    if sep != 0 {
+        print!(" ");
+    }
+    print!("{}", f32::from_bits(bits as u32));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_part_str(ptr: *const u8, sep: i64) {
+    if sep != 0 {
+        print!(" ");
+    }
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let p = if *ptr == b'"' { ptr.add(1) } else { ptr };
+        let mut len = 0usize;
+        while *p.add(len) != 0 && *p.add(len) != b'"' {
+            len += 1;
+        }
+        print!("{}", String::from_utf8_lossy(std::slice::from_raw_parts(p, len)));
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn neolang_print_f64(val: f64) {
     println!("{}", val);
 }
@@ -605,6 +647,10 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "print_f32" => Some(neolang_print_f32 as *const () as usize),
         "print_str" => Some(neolang_print_str as *const () as usize),
         "neolang_print_str_auto" => Some(neolang_print_str_auto as *const () as usize),
+        "neolang_print_part_i64" => Some(neolang_print_part_i64 as *const () as usize),
+        "neolang_print_part_f64" => Some(neolang_print_part_f64 as *const () as usize),
+        "neolang_print_part_f32" => Some(neolang_print_part_f32 as *const () as usize),
+        "neolang_print_part_str" => Some(neolang_print_part_str as *const () as usize),
         "neolang_str_len" | "str_len" => Some(neolang_str_len as *const () as usize),
         "neolang_str_byte" | "str_byte" => Some(neolang_str_byte as *const () as usize),
         "assert_eq" => Some(neolang_assert_eq_i64 as *const () as usize),
@@ -705,6 +751,10 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("print_f32".to_string(), neolang_print_f32 as *const () as usize);
     map.insert("print_str".to_string(), neolang_print_str as *const () as usize);
     map.insert("neolang_print_str_auto".to_string(), neolang_print_str_auto as *const () as usize);
+    map.insert("neolang_print_part_i64".to_string(), neolang_print_part_i64 as *const () as usize);
+    map.insert("neolang_print_part_f64".to_string(), neolang_print_part_f64 as *const () as usize);
+    map.insert("neolang_print_part_f32".to_string(), neolang_print_part_f32 as *const () as usize);
+    map.insert("neolang_print_part_str".to_string(), neolang_print_part_str as *const () as usize);
     map.insert("neolang_str_len".to_string(), neolang_str_len as *const () as usize);
     map.insert("str_len".to_string(), neolang_str_len as *const () as usize);
     map.insert("neolang_str_byte".to_string(), neolang_str_byte as *const () as usize);

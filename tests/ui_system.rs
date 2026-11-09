@@ -23,7 +23,11 @@ fn test_ui_demo_compiles_cleanly() {
 
     assert!(sema.errors.is_empty(), "Semantic errors in ui_demo: {:?}", sema.errors);
     assert!(module.errors.is_empty(), "Compiler errors in ui_demo: {:?}", module.errors);
-    assert!(module.entry_point.is_some(), "Expected entry point in ui_demo.neo");
+    let entry = module.entry_point.expect("Expected entry point in ui_demo.neo");
+    let jit = JitEngine::new(&module.asm.code).expect("Failed to allocate JIT memory");
+    println!("Testing ui_demo JIT exec...");
+    let code = jit.exec_at_offset(entry);
+    println!("ui_demo code = {}", code);
 }
 
 #[test]

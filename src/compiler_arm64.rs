@@ -2000,6 +2000,12 @@ impl<'a> Arm64Compiler<'a> {
                 body,
                 range,
                 ..
+            }
+            | StmtKind::ParallelLoop {
+                where_cond,
+                body,
+                range,
+                ..
             } => {
                 *loop_depth += 1;
                 self.scan_expr_usage(range, loop_depth);

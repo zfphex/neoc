@@ -243,7 +243,6 @@ impl MicroReverseRegAlloc {
         let mut free_mask: u16 = (1 << gp_pool.len()) - 1;
         let mut active_vregs: Vec<Option<u8>> = vec![None; mfunc.num_vregs];
         let mut highest_reg_idx_used: usize = 0;
-        let mut next_spill_offset = 8i32;
 
         for op in mfunc.ops.iter().rev() {
             if let Some(dst) = self.get_def(op) {
@@ -273,17 +272,26 @@ impl MicroReverseRegAlloc {
                             active_vregs[vid as usize] = Some(reg_idx as u8);
                             self.virt_to_phys_x86[vid as usize] = Some(gp_pool[reg_idx]);
                             highest_reg_idx_used = highest_reg_idx_used.max(reg_idx + 1);
-                        } else {
-                            self.virt_to_stack[vid as usize] = Some(next_spill_offset);
-                            next_spill_offset += 8;
                         }
                     }
                 }
             });
         }
 
+        let mut next_spill_offset = (highest_reg_idx_used * 8) as i32 + 8;
+        for vid in 0..mfunc.num_vregs {
+            if active_vregs[vid].is_none()
+                && self.virt_to_phys_x86[vid].is_none()
+                && self.virt_to_stack[vid].is_none()
+            {
+                self.virt_to_stack[vid] = Some(next_spill_offset);
+                next_spill_offset += 8;
+            }
+        }
+
         self.max_callee_regs = highest_reg_idx_used as u8;
-        self.total_stack_bytes = (next_spill_offset as u32 + 15) & !15;
+        let total_locals = next_spill_offset.saturating_sub((highest_reg_idx_used * 8) as i32);
+        self.total_stack_bytes = (total_locals as u32 + 15) & !15;
     }
 
     #[inline(always)]
