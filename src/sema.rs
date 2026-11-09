@@ -508,8 +508,18 @@ impl Sema {
 
     pub fn find_scope_binding(&self, type_name: &str) -> Option<&BindDef> {
         self.binds.iter().find(|b| {
-            (b.name == type_name || b.name == format!("&mut {}", type_name))
-                && b.proto_name.eq_ignore_ascii_case("scope")
+            if !b.proto_name.eq_ignore_ascii_case("scope") {
+                return false;
+            }
+            if b.name == type_name {
+                return true;
+            }
+            if let Some(stripped) = b.name.strip_prefix("&mut ") {
+                if stripped == type_name {
+                    return true;
+                }
+            }
+            false
         })
     }
 

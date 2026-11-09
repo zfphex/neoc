@@ -31,6 +31,14 @@ path = "benches/massive_benchmark_runner.rs"
 name = "test_mmap_madvise"
 path = "benches/test_mmap_madvise.rs"
 
+[[bin]]
+name = "workload_runner"
+path = "benches/workload_runner.rs"
+
 [[bench]]
 name = "frontend_benchmarks"
+harness = false
+
+[[bench]]
+name = "workload_benchmarks"
 harness = false

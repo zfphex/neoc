@@ -1,11 +1,14 @@
-use std::path::Path;
-use rustc_hash::{FxHashMap, FxHashSet};
 use crate::ast::*;
 use crate::lexer::Lexer;
+use crate::micro_ir::{
+    MicroCallPayload, MicroCond, MicroFunction, MicroOpKind, MicroReverseRegAlloc, VReg,
+};
 use crate::parser::{Parser, ParserScratch};
-use crate::sema::{Sema, SemType, TableAccessMask};
+use crate::sema::{SemType, Sema, TableAccessMask};
 use crate::token::{SourceMap, Tokens};
 use crate::x86_64::{Assembler, BranchTarget, Cond, Reg, RegAlloc, VarLoc};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dest {
@@ -53,10 +56,14 @@ pub fn build_symbols(
     sys_offsets: &[Option<usize>],
     code_len: usize,
 ) -> Vec<SymbolInfo> {
-    let mut symbols = Vec::new();
+    let mut symbols = Vec::with_capacity(func_offsets.len() + sys_offsets.len());
     for (fid, &off_opt) in func_offsets.iter().enumerate() {
         if let Some(off) = off_opt {
-            let name = sema.functions.get(fid).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn_{}", fid));
+            let name = sema
+                .functions
+                .get(fid)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| format!("fn_{}", fid));
             symbols.push(SymbolInfo {
                 name,
                 offset: off,
@@ -67,7 +74,11 @@ pub fn build_symbols(
     }
     for (sid, &off_opt) in sys_offsets.iter().enumerate() {
         if let Some(off) = off_opt {
-            let name = sema.sys_funcs.get(sid).map(|s| s.name.clone()).unwrap_or_else(|| format!("sys_{}", sid));
+            let name = sema
+                .sys_funcs
+                .get(sid)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| format!("sys_{}", sid));
             symbols.push(SymbolInfo {
                 name,
                 offset: off,
@@ -76,7 +87,7 @@ pub fn build_symbols(
             });
         }
     }
-    symbols.sort_by_key(|s| s.offset);
+    symbols.sort_unstable_by_key(|s| s.offset);
     for i in 0..symbols.len() {
         let next_off = if i + 1 < symbols.len() {
             symbols[i + 1].offset
@@ -113,7 +124,10 @@ impl CompiledModule {
     pub fn exec_entry(&mut self) -> Option<i64> {
         let entry = self.entry_point?;
         if !self.reflection_data.is_empty() {
-            crate::runtime::neolang_set_reflection_data(self.reflection_data.as_ptr(), self.reflection_data.len());
+            crate::runtime::neolang_set_reflection_data(
+                self.reflection_data.as_ptr(),
+                self.reflection_data.len(),
+            );
         }
         let jit = self.get_or_create_jit()?;
         Some(jit.exec_at_offset(entry))
@@ -137,9 +151,7 @@ impl StringArena {
     pub const DEFAULT_CHUNK_SIZE: usize = 4096;
 
     pub fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-        }
+        Self { chunks: Vec::new() }
     }
 
     pub fn alloc_c_str(&mut self, s: &str) -> (*const u8, &'static str) {
@@ -202,7 +214,11 @@ fn fast_var_hash(s: &str) -> u32 {
         val ^ ((len as u32) << 28)
     } else if len <= 8 {
         let n = unsafe { (bytes.as_ptr() as *const u64).read_unaligned() };
-        let mask = if len == 8 { !0u64 } else { (1u64 << (len * 8)) - 1 };
+        let mask = if len == 8 {
+            !0u64
+        } else {
+            (1u64 << (len * 8)) - 1
+        };
         let word = n & mask;
         let h = word.wrapping_mul(0x517cc1b727220a95);
         ((h ^ (h >> 32)) as u32) ^ ((len as u32) << 28)
@@ -289,6 +305,7 @@ pub struct Compiler<'a> {
     pub profiling_enabled: bool,
     pub auto_profile_functions: bool,
     pub record_asm: bool,
+    pub regalloc_mode: crate::compiler_arm64::RegAllocMode,
     current_func_span_id: Option<u32>,
     pub active_field_unrolls: Vec<ActiveFieldUnroll>,
     pub current_func_id: Option<u32>,
@@ -302,8 +319,13 @@ pub struct Compiler<'a> {
     loop_stack: Vec<LoopContext>,
     scope_cleanups: Vec<ScopeExitCleanup>,
     scope_tasks: Vec<i32>,
+    scratch_stack: [Reg; 2],
+    scratch_top: usize,
     scratch_tokens: Tokens,
     lazy_parser: Parser<'a>,
+    var_use_counts: FxHashMap<&'a str, u32>,
+    loop_carried_vars: FxHashSet<&'a str>,
+    reassigned_vars: FxHashSet<&'a str>,
 }
 
 enum SetCallRoot {
@@ -312,6 +334,19 @@ enum SetCallRoot {
 }
 
 #[allow(dead_code)]
+#[inline(always)]
+fn add_unique_name<'a>(names: &mut [&'a str; 16], count: &mut usize, name: &'a str) {
+    for &existing in &names[..*count] {
+        if existing == name {
+            return;
+        }
+    }
+    if *count < 16 {
+        names[*count] = name;
+        *count += 1;
+    }
+}
+
 impl<'a> Compiler<'a> {
     pub fn new(arena: &'a mut AstArena, src: &'a str, sema: &'a Sema) -> Self {
         let arena_mut = arena as *mut AstArena;
@@ -337,6 +372,7 @@ impl<'a> Compiler<'a> {
             profiling_enabled: false,
             auto_profile_functions: false,
             record_asm: false,
+            regalloc_mode: crate::compiler_arm64::RegAllocMode::Adaptive,
             current_func_span_id: None,
             active_field_unrolls: Vec::new(),
             current_func_id: None,
@@ -350,8 +386,13 @@ impl<'a> Compiler<'a> {
             loop_stack: Vec::new(),
             scope_cleanups: Vec::new(),
             scope_tasks: Vec::new(),
+            scratch_stack: [Reg::R11, Reg::R8],
+            scratch_top: 0,
             scratch_tokens: Tokens::with_capacity(256),
             lazy_parser: Parser::new(&[], src),
+            var_use_counts: FxHashMap::default(),
+            loop_carried_vars: FxHashSet::default(),
+            reassigned_vars: FxHashSet::default(),
         }
     }
 
@@ -383,9 +424,17 @@ impl<'a> Compiler<'a> {
         self
     }
 
+    pub fn with_regalloc_mode(mut self, mode: crate::compiler_arm64::RegAllocMode) -> Self {
+        self.regalloc_mode = mode;
+        self
+    }
+
     #[inline(always)]
     pub fn find_active_unroll(&self, name: &str) -> Option<&ActiveFieldUnroll> {
-        self.active_field_unrolls.iter().rev().find(|u| u.var_name == name)
+        self.active_field_unrolls
+            .iter()
+            .rev()
+            .find(|u| u.var_name == name)
     }
 
     #[inline(always)]
@@ -448,7 +497,10 @@ impl<'a> Compiler<'a> {
 
     #[inline(always)]
     fn get_host_symbol(&self, name: &str) -> Option<usize> {
-        self.host_symbols.get(name).copied().or_else(|| crate::runtime::lookup_runtime_symbol(name))
+        self.host_symbols
+            .get(name)
+            .copied()
+            .or_else(|| crate::runtime::lookup_runtime_symbol(name))
     }
 
     fn infer_expr_sem_type(&self, expr_id: ExprId) -> Option<SemType> {
@@ -458,11 +510,11 @@ impl<'a> Compiler<'a> {
         match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::Ident(s, l) => {
                 let name = &self.src[s as usize..s as usize + l as usize];
-                if let Some(unroll) = self.find_active_unroll(name) {
-                    return Some(unroll.field_ty);
-                }
                 if let Some(&ty) = self.var_types.get(name) {
                     return Some(ty);
+                }
+                if let Some(unroll) = self.find_active_unroll(name) {
+                    return Some(unroll.field_ty);
                 }
                 if let Some(&sid) = self.sema.struct_map.get(name) {
                     return Some(SemType::Struct(sid));
@@ -481,13 +533,16 @@ impl<'a> Compiler<'a> {
             ExprKind::Path(spans) => {
                 let slice = self.arena.span_slice(spans);
                 if slice.len() == 1 {
-                    let name = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                    let name =
+                        &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                     if let Some(&ty) = self.var_types.get(name) {
                         return Some(ty);
                     }
                 } else if slice.len() == 2 {
-                    let bname = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                    let fname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                    let bname =
+                        &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                    let fname =
+                        &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
                     if let Some(unroll) = self.find_active_unroll(bname).cloned() {
                         match fname {
                             "name" => return Some(SemType::Str),
@@ -503,7 +558,9 @@ impl<'a> Compiler<'a> {
                             "offset" | "size" => return Some(SemType::I32),
                             "type_id" => return Some(SemType::U32),
                             "value" => {
-                                if (sid as usize) < self.sema.structs.len() && !self.sema.structs[sid as usize].fields.is_empty() {
+                                if (sid as usize) < self.sema.structs.len()
+                                    && !self.sema.structs[sid as usize].fields.is_empty()
+                                {
                                     return Some(self.sema.structs[sid as usize].fields[0].ty);
                                 }
                                 return Some(SemType::I64);
@@ -531,7 +588,11 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     if let Some(SemType::Table(tid)) = self.var_types.get(bname) {
-                        if fname == "count" || fname == "rows" || fname == "capacity" || fname == "len" {
+                        if fname == "count"
+                            || fname == "rows"
+                            || fname == "capacity"
+                            || fname == "len"
+                        {
                             return Some(SemType::I32);
                         }
                         if let Some(tdef) = self.sema.tables.get(*tid as usize) {
@@ -547,7 +608,10 @@ impl<'a> Compiler<'a> {
             ExprKind::Call(callee, args) => {
                 if let ExprKind::Ident(s, l) = self.arena.exprs.get(callee.0 as usize)? {
                     let name = &self.src[*s as usize..*s as usize + *l as usize];
-                    if name == "alloc_bytes" || name == "neolang_alloc_bytes" || name == "neolang_alloc" {
+                    if name == "alloc_bytes"
+                        || name == "neolang_alloc_bytes"
+                        || name == "neolang_alloc"
+                    {
                         return Some(SemType::Slice(crate::sema::TYPE_U8));
                     }
                     if crate::sema::is_len_intrinsic(name) {
@@ -563,7 +627,9 @@ impl<'a> Compiler<'a> {
                         if intrinsic == crate::sema::ReflectIntrinsic::FieldsOf {
                             let actual = self.arena.expr_slice(args);
                             if !actual.is_empty() {
-                                if let Some(SemType::Struct(sid)) = self.resolve_expr_reflect_target(actual[0]) {
+                                if let Some(SemType::Struct(sid)) =
+                                    self.resolve_expr_reflect_target(actual[0])
+                                {
                                     return Some(SemType::FieldRef(sid));
                                 }
                             }
@@ -573,7 +639,9 @@ impl<'a> Compiler<'a> {
                     if name == "alloc_slice" || name == "neolang_alloc_slice" {
                         let actual_args = self.arena.expr_slice(args);
                         if actual_args.len() >= 2 {
-                            if let ExprKind::Ident(ts, tl) = self.arena.exprs[actual_args[0].0 as usize] {
+                            if let ExprKind::Ident(ts, tl) =
+                                self.arena.exprs[actual_args[0].0 as usize]
+                            {
                                 let tname = &self.src[ts as usize..ts as usize + tl as usize];
                                 if let Some(elem_ty) = self.sema.resolve_type_name(tname) {
                                     let tid = self.sema.type_id_of(elem_ty);
@@ -593,7 +661,9 @@ impl<'a> Compiler<'a> {
                         return Some(self.sema.functions[fid as usize].ret_type);
                     }
                 }
-                if let ExprKind::GenericInst(inst_base, _) = self.arena.exprs.get(callee.0 as usize)? {
+                if let ExprKind::GenericInst(inst_base, _) =
+                    self.arena.exprs.get(callee.0 as usize)?
+                {
                     if let ExprKind::Ident(s, l) = self.arena.exprs.get(inst_base.0 as usize)? {
                         let fname = &self.src[*s as usize..*s as usize + *l as usize];
                         if let Some(intrinsic) = crate::sema::match_reflect_intrinsic(fname) {
@@ -601,8 +671,11 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs.get(callee.0 as usize)? {
-                    let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                if let ExprKind::FieldAccess(base, field_span) =
+                    self.arena.exprs.get(callee.0 as usize)?
+                {
+                    let fname = &self.src
+                        [field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                     let bname_opt = match *self.arena.exprs.get(base.0 as usize)? {
                         ExprKind::Ident(bs, bl) => {
                             let (s, l) = (bs as usize, bl as usize);
@@ -611,7 +684,10 @@ impl<'a> Compiler<'a> {
                         ExprKind::Path(spans) => {
                             let sl = self.arena.span_slice(spans);
                             if sl.len() == 1 {
-                                Some(&self.src[sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize])
+                                Some(
+                                    &self.src
+                                        [sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize],
+                                )
                             } else {
                                 None
                             }
@@ -640,7 +716,9 @@ impl<'a> Compiler<'a> {
                         return Some(self.sema.functions[fid as usize].ret_type);
                     }
                 }
-                if let ExprKind::GenericInst(inst_base, _) = self.arena.exprs.get(callee.0 as usize)? {
+                if let ExprKind::GenericInst(inst_base, _) =
+                    self.arena.exprs.get(callee.0 as usize)?
+                {
                     if let ExprKind::Ident(s, l) = self.arena.exprs.get(inst_base.0 as usize)? {
                         let fname = &self.src[*s as usize..*s as usize + *l as usize];
                         if let Some(intrinsic) = crate::sema::match_reflect_intrinsic(fname) {
@@ -648,8 +726,11 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs.get(callee.0 as usize)? {
-                    let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                if let ExprKind::FieldAccess(base, field_span) =
+                    self.arena.exprs.get(callee.0 as usize)?
+                {
+                    let fname = &self.src
+                        [field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                     let bname_opt = match *self.arena.exprs.get(base.0 as usize)? {
                         ExprKind::Ident(bs, bl) => {
                             let (s, l) = (bs as usize, bl as usize);
@@ -658,7 +739,10 @@ impl<'a> Compiler<'a> {
                         ExprKind::Path(spans) => {
                             let sl = self.arena.span_slice(spans);
                             if sl.len() == 1 {
-                                Some(&self.src[sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize])
+                                Some(
+                                    &self.src
+                                        [sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize],
+                                )
                             } else {
                                 None
                             }
@@ -675,14 +759,16 @@ impl<'a> Compiler<'a> {
                 None
             }
             ExprKind::MethodCall(_base, field_span, args) => {
-                let mname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                let mname =
+                    &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                 if mname == "alloc_bytes" {
                     return Some(SemType::Slice(crate::sema::TYPE_U8));
                 }
                 if mname == "alloc_slice" {
                     let actual_args = self.arena.expr_slice(args);
                     if actual_args.len() >= 2 {
-                        if let ExprKind::Ident(ts, tl) = self.arena.exprs[actual_args[0].0 as usize] {
+                        if let ExprKind::Ident(ts, tl) = self.arena.exprs[actual_args[0].0 as usize]
+                        {
                             let tname = &self.src[ts as usize..ts as usize + tl as usize];
                             if let Some(elem_ty) = self.sema.resolve_type_name(tname) {
                                 let tid = self.sema.type_id_of(elem_ty);
@@ -698,7 +784,12 @@ impl<'a> Compiler<'a> {
                 if mname == "destroy" {
                     return Some(SemType::Bool);
                 }
-                if mname == "push" || mname == "len" || mname == "count" || mname == "rows" || mname == "capacity" {
+                if mname == "push"
+                    || mname == "len"
+                    || mname == "count"
+                    || mname == "rows"
+                    || mname == "capacity"
+                {
                     return Some(SemType::I32);
                 }
                 if let Some(_intrinsic) = crate::sema::match_math_intrinsic(mname) {
@@ -706,7 +797,8 @@ impl<'a> Compiler<'a> {
                 }
                 if let Some(intrinsic) = crate::sema::match_reflect_intrinsic(mname) {
                     if intrinsic == crate::sema::ReflectIntrinsic::FieldsOf {
-                        if let Some(SemType::Struct(sid)) = self.resolve_expr_reflect_target(_base) {
+                        if let Some(SemType::Struct(sid)) = self.resolve_expr_reflect_target(_base)
+                        {
                             return Some(SemType::FieldRef(sid));
                         }
                     }
@@ -718,7 +810,8 @@ impl<'a> Compiler<'a> {
                 None
             }
             ExprKind::FieldAccess(base, field_span) => {
-                let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                let fname =
+                    &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                 if let ExprKind::Ident(s, l) = self.arena.exprs[base.0 as usize] {
                     let bname = &self.src[s as usize..s as usize + l as usize];
                     if let Some(unroll) = self.find_active_unroll(bname).cloned() {
@@ -730,23 +823,51 @@ impl<'a> Compiler<'a> {
                             _ => {}
                         }
                     }
-                }
-                if let Some(SemType::FieldRef(sid)) = self.infer_expr_sem_type(base) {
-                    match fname {
-                        "name" => return Some(SemType::Str),
-                        "offset" | "size" => return Some(SemType::I32),
-                        "type_id" => return Some(SemType::U32),
-                        "value" => {
-                            if (sid as usize) < self.sema.structs.len() && !self.sema.structs[sid as usize].fields.is_empty() {
-                                return Some(self.sema.structs[sid as usize].fields[0].ty);
+                    if let Some(&ty) = self.var_types.get(bname) {
+                        match ty {
+                            SemType::Struct(sid) => {
+                                let sdef = self.sema.structs.get(sid as usize)?;
+                                if let Some(f) = sdef.get_field(fname) {
+                                    return Some(f.ty);
+                                }
                             }
-                            return Some(SemType::I64);
+                            SemType::FieldRef(sid) => {
+                                match fname {
+                                    "name" => return Some(SemType::Str),
+                                    "offset" | "size" => return Some(SemType::I32),
+                                    "type_id" => return Some(SemType::U32),
+                                    "value" => {
+                                        if (sid as usize) < self.sema.structs.len()
+                                            && !self.sema.structs[sid as usize].fields.is_empty()
+                                        {
+                                            return Some(self.sema.structs[sid as usize].fields[0].ty);
+                                        }
+                                        return Some(SemType::I64);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            SemType::Slice(_) => {
+                                if fname == "len" {
+                                    return Some(SemType::I32);
+                                } else if fname == "ptr" {
+                                    return Some(SemType::I64);
+                                }
+                            }
+                            SemType::Table(tid) => {
+                                if fname == "count" || fname == "rows" || fname == "capacity" || fname == "len" {
+                                    return Some(SemType::I32);
+                                }
+                                if let Some(tdef) = self.sema.tables.get(tid as usize) {
+                                    if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
+                                        let elem_id = self.sema.type_id_of(col.ty);
+                                        return Some(SemType::Slice(elem_id));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                if let ExprKind::Ident(s, l) = self.arena.exprs[base.0 as usize] {
-                    let bname = &self.src[s as usize..s as usize + l as usize];
                     if let Some(&fid) = self.sema.flag_map.get(bname) {
                         return Some(SemType::Flags(fid));
                     }
@@ -754,35 +875,56 @@ impl<'a> Compiler<'a> {
                         return Some(SemType::Enum(eid));
                     }
                 }
-                if let Some(SemType::Table(tid)) = self.infer_expr_sem_type(base) {
-                    if fname == "count" || fname == "rows" || fname == "capacity" || fname == "len" {
-                        return Some(SemType::I32);
-                    }
-                    if let Some(tdef) = self.sema.tables.get(tid as usize) {
-                        if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
-                            let elem_id = self.sema.type_id_of(col.ty);
-                            return Some(SemType::Slice(elem_id));
+                match self.infer_expr_sem_type(base) {
+                    Some(SemType::Struct(sid)) => {
+                        let sdef = self.sema.structs.get(sid as usize)?;
+                        if let Some(f) = sdef.get_field(fname) {
+                            return Some(f.ty);
                         }
                     }
-                }
-                if let Some(SemType::Slice(_)) = self.infer_expr_sem_type(base) {
-                    if fname == "len" {
-                        return Some(SemType::I32);
-                    } else if fname == "ptr" {
-                        return Some(SemType::I64);
+                    Some(SemType::FieldRef(sid)) => {
+                        match fname {
+                            "name" => return Some(SemType::Str),
+                            "offset" | "size" => return Some(SemType::I32),
+                            "type_id" => return Some(SemType::U32),
+                            "value" => {
+                                if (sid as usize) < self.sema.structs.len()
+                                    && !self.sema.structs[sid as usize].fields.is_empty()
+                                {
+                                    return Some(self.sema.structs[sid as usize].fields[0].ty);
+                                }
+                                return Some(SemType::I64);
+                            }
+                            _ => {}
+                        }
                     }
-                }
-                if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
-                    let sdef = self.sema.structs.get(sid as usize)?;
-                    if let Some(f) = sdef.get_field(fname) {
-                        return Some(f.ty);
+                    Some(SemType::Slice(_)) => {
+                        if fname == "len" {
+                            return Some(SemType::I32);
+                        } else if fname == "ptr" {
+                            return Some(SemType::I64);
+                        }
                     }
+                    Some(SemType::Table(tid)) => {
+                        if fname == "count" || fname == "rows" || fname == "capacity" || fname == "len" {
+                            return Some(SemType::I32);
+                        }
+                        if let Some(tdef) = self.sema.tables.get(tid as usize) {
+                            if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
+                                let elem_id = self.sema.type_id_of(col.ty);
+                                return Some(SemType::Slice(elem_id));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 None
             }
             ExprKind::IndexAccess(base, idx) => {
                 if (idx.0 as usize) < self.arena.exprs.len() {
-                    if let ExprKind::Binary(BinaryOp::Range, _, _) = self.arena.exprs[idx.0 as usize] {
+                    if let ExprKind::Binary(BinaryOp::Range, _, _) =
+                        self.arena.exprs[idx.0 as usize]
+                    {
                         return self.infer_expr_sem_type(base);
                     }
                 }
@@ -795,33 +937,32 @@ impl<'a> Compiler<'a> {
             ExprKind::FloatLit(_) => Some(SemType::F32),
             ExprKind::StringLit(_, _) => Some(SemType::Str),
             ExprKind::BoolLit(_) => Some(SemType::Bool),
-            ExprKind::Binary(op, lhs, rhs) => {
-                match op {
-                    BinaryOp::LogicalAnd | BinaryOp::LogicalOr => Some(SemType::Bool),
-                    BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
-                        Some(SemType::Bool)
-                    }
-                    _ => {
-                        let l_ty = self.infer_expr_sem_type(lhs);
-                        let r_ty = self.infer_expr_sem_type(rhs);
-                        if l_ty == Some(SemType::F64) || r_ty == Some(SemType::F64) {
-                            Some(SemType::F64)
-                        } else if l_ty == Some(SemType::F32) || r_ty == Some(SemType::F32) {
-                            Some(SemType::F32)
-                        } else if l_ty == Some(SemType::I64) || r_ty == Some(SemType::I64) {
-                            Some(SemType::I64)
-                        } else {
-                            l_ty.or(r_ty).or(Some(SemType::I32))
-                        }
+            ExprKind::Binary(op, lhs, rhs) => match op {
+                BinaryOp::LogicalAnd | BinaryOp::LogicalOr => Some(SemType::Bool),
+                BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::Gt
+                | BinaryOp::LtEq
+                | BinaryOp::GtEq => Some(SemType::Bool),
+                _ => {
+                    let l_ty = self.infer_expr_sem_type(lhs);
+                    let r_ty = self.infer_expr_sem_type(rhs);
+                    if l_ty == Some(SemType::F64) || r_ty == Some(SemType::F64) {
+                        Some(SemType::F64)
+                    } else if l_ty == Some(SemType::F32) || r_ty == Some(SemType::F32) {
+                        Some(SemType::F32)
+                    } else if l_ty == Some(SemType::I64) || r_ty == Some(SemType::I64) {
+                        Some(SemType::I64)
+                    } else {
+                        l_ty.or(r_ty).or(Some(SemType::I32))
                     }
                 }
-            }
-            ExprKind::Unary(op, sub) => {
-                match op {
-                    UnaryOp::Not => Some(SemType::Bool),
-                    _ => self.infer_expr_sem_type(sub),
-                }
-            }
+            },
+            ExprKind::Unary(op, sub) => match op {
+                UnaryOp::Not => Some(SemType::Bool),
+                _ => self.infer_expr_sem_type(sub),
+            },
             ExprKind::Cast(_sub, target_ty) => {
                 let to_ty = self.sema.resolve_ast_type(self.arena, self.src, target_ty);
                 if to_ty != SemType::Error {
@@ -857,12 +998,19 @@ impl<'a> Compiler<'a> {
             ExprKind::FieldAccess(base, field_span) => {
                 if let ExprKind::Ident(s, l) = self.arena.exprs[base.0 as usize] {
                     let bname = &self.src[s as usize..s as usize + l as usize];
-                    let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                    let fname = &self.src
+                        [field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                     if let Some(&fid) = self.sema.flag_map.get(bname) {
-                        return self.sema.flags[fid as usize].variant_map.get(fname).copied();
+                        return self.sema.flags[fid as usize]
+                            .variant_map
+                            .get(fname)
+                            .copied();
                     }
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
-                        return self.sema.enums[eid as usize].variant_map.get(fname).map(|d| *d as u64);
+                        return self.sema.enums[eid as usize]
+                            .variant_map
+                            .get(fname)
+                            .map(|d| *d as u64);
                     }
                 }
                 None
@@ -870,13 +1018,21 @@ impl<'a> Compiler<'a> {
             ExprKind::Path(spans) => {
                 let slice = self.arena.span_slice(spans);
                 if slice.len() == 2 {
-                    let bname = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                    let fname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                    let bname =
+                        &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                    let fname =
+                        &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
                     if let Some(&fid) = self.sema.flag_map.get(bname) {
-                        return self.sema.flags[fid as usize].variant_map.get(fname).copied();
+                        return self.sema.flags[fid as usize]
+                            .variant_map
+                            .get(fname)
+                            .copied();
                     }
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
-                        return self.sema.enums[eid as usize].variant_map.get(fname).map(|d| *d as u64);
+                        return self.sema.enums[eid as usize]
+                            .variant_map
+                            .get(fname)
+                            .map(|d| *d as u64);
                     }
                 }
                 None
@@ -911,15 +1067,26 @@ impl<'a> Compiler<'a> {
 
     #[inline(always)]
     pub fn restore(&mut self, cp: &ArenaCheckpoint) {
-        unsafe { (&mut *self.arena_mut).restore(cp); }
+        unsafe {
+            (&mut *self.arena_mut).restore(cp);
+        }
     }
 
-    pub fn compile_project_file(root_path: &Path) -> Result<(CompiledModule, Sema, AstArena, String), String> {
+    pub fn compile_project_file(
+        root_path: &Path,
+    ) -> Result<(CompiledModule, Sema, AstArena, String), String> {
         Self::compile_project_file_for_target(root_path, false, crate::disasm::TargetArch::host())
     }
 
-    pub fn compile_project_file_with_profiling(root_path: &Path, profiling: bool) -> Result<(CompiledModule, Sema, AstArena, String), String> {
-        Self::compile_project_file_for_target(root_path, profiling, crate::disasm::TargetArch::host())
+    pub fn compile_project_file_with_profiling(
+        root_path: &Path,
+        profiling: bool,
+    ) -> Result<(CompiledModule, Sema, AstArena, String), String> {
+        Self::compile_project_file_for_target(
+            root_path,
+            profiling,
+            crate::disasm::TargetArch::host(),
+        )
     }
 
     pub fn compile_project_file_for_target(
@@ -945,8 +1112,11 @@ impl<'a> Compiler<'a> {
             if !visited.insert(path.clone()) {
                 continue;
             }
-            let mmap = crate::mmap::MmapFile::open(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
-            let content = mmap.as_str().map_err(|e| format!("{}: {}", path.display(), e))?;
+            let mmap = crate::mmap::MmapFile::open(&path)
+                .map_err(|e| format!("{}: {}", path.display(), e))?;
+            let content = mmap
+                .as_str()
+                .map_err(|e| format!("{}: {}", path.display(), e))?;
             if combined_src.capacity() == 0 {
                 combined_src.reserve(content.len() + 1);
             }
@@ -964,21 +1134,28 @@ impl<'a> Compiler<'a> {
             } else {
                 path.display().to_string()
             };
-            combined_tokens.source_map.add_file(display_path, base_offset, end_offset);
+            combined_tokens
+                .source_map
+                .add_file(display_path, base_offset, end_offset);
 
             let mut lexer = Lexer::new_with_offset(&content, base_offset);
             let start_tok_idx = combined_tokens.len();
             lexer.lex_append(&mut combined_tokens);
 
-            let mut parser = Parser::new_with_scratch(&combined_tokens, &combined_src, parser_scratch)
-                .with_pos(start_tok_idx)
-                .with_lazy_bodies(true);
+            let mut parser =
+                Parser::new_with_scratch(&combined_tokens, &combined_src, parser_scratch)
+                    .with_pos(start_tok_idx)
+                    .with_lazy_bodies(true);
             let file_decls = parser.parse_program(&mut arena);
             let decl_slice = arena.decl_slice(file_decls);
             parser_scratch = parser.take_scratch();
             if !parser_scratch.scratch_diagnostics.is_empty() {
                 for diag in parser_scratch.scratch_diagnostics.drain(..) {
-                    sema.errors.push(diag.format(&combined_src, &combined_tokens.source_map, path.to_str()));
+                    sema.errors.push(diag.format(
+                        &combined_src,
+                        &combined_tokens.source_map,
+                        path.to_str(),
+                    ));
                 }
             }
 
@@ -997,7 +1174,8 @@ impl<'a> Compiler<'a> {
             let parent_dir = path.parent().unwrap_or(Path::new("."));
 
             for span in use_spans {
-                let use_raw = combined_src[span.0 as usize..span.0 as usize + span.1 as usize].trim();
+                let use_raw =
+                    combined_src[span.0 as usize..span.0 as usize + span.1 as usize].trim();
                 let clean = use_raw.trim_matches('"').trim_end_matches(".*").trim();
                 let target = if clean.ends_with(".neo") {
                     let cand = parent_dir.join(clean);
@@ -1033,15 +1211,23 @@ impl<'a> Compiler<'a> {
                             combined_src.push_str(WINDOW_STD_SRC);
                             let v_end_offset = combined_src.len() as u32;
                             combined_src.push('\n');
-                            combined_tokens.source_map.add_file("window.neo".to_string(), v_base_offset, v_end_offset);
+                            combined_tokens.source_map.add_file(
+                                "window.neo".to_string(),
+                                v_base_offset,
+                                v_end_offset,
+                            );
 
                             let mut v_lexer = Lexer::new_with_offset(WINDOW_STD_SRC, v_base_offset);
                             let v_start_tok = combined_tokens.len();
                             v_lexer.lex_append(&mut combined_tokens);
 
-                            let mut v_parser = Parser::new_with_scratch(&combined_tokens, &combined_src, parser_scratch)
-                                .with_pos(v_start_tok)
-                                .with_lazy_bodies(true);
+                            let mut v_parser = Parser::new_with_scratch(
+                                &combined_tokens,
+                                &combined_src,
+                                parser_scratch,
+                            )
+                            .with_pos(v_start_tok)
+                            .with_lazy_bodies(true);
                             let v_file_decls = v_parser.parse_program(&mut arena);
                             let v_decl_slice = arena.decl_slice(v_file_decls);
                             parser_scratch = v_parser.take_scratch();
@@ -1101,7 +1287,11 @@ impl<'a> Compiler<'a> {
         let start = start_token as usize;
         let count = token_count as usize;
         let slice = unsafe {
-            let actual_len = if start < tok_len { count.min(tok_len - start) } else { 0 };
+            let actual_len = if start < tok_len {
+                count.min(tok_len - start)
+            } else {
+                0
+            };
             std::slice::from_raw_parts(tok_ptr.add(start), actual_len)
         };
         let arena = unsafe { &mut *self.arena_mut };
@@ -1121,10 +1311,20 @@ impl<'a> Compiler<'a> {
         self.compile_program_for_target(decls, crate::disasm::TargetArch::host())
     }
 
-    pub fn compile_program_for_target(&mut self, decls: List<DeclId>, target: crate::disasm::TargetArch) -> CompiledModule {
+    pub fn compile_program_for_target(
+        &mut self,
+        decls: List<DeclId>,
+        target: crate::disasm::TargetArch,
+    ) -> CompiledModule {
         match target {
             crate::disasm::TargetArch::AArch64 => {
-                let mut arm_compiler = crate::compiler_arm64::Arm64Compiler::new(unsafe { &mut *self.arena_mut }, self.src, self.sema).with_asm_recording(self.record_asm);
+                let mut arm_compiler = crate::compiler_arm64::Arm64Compiler::new(
+                    unsafe { &mut *self.arena_mut },
+                    self.src,
+                    self.sema,
+                )
+                .with_asm_recording(self.record_asm)
+                .with_regalloc_mode(self.regalloc_mode);
                 if let Some(toks) = self.tokens {
                     arm_compiler = arm_compiler.with_token_slice(toks);
                 }
@@ -1139,145 +1339,185 @@ impl<'a> Compiler<'a> {
                 arm_compiler.reflection_enabled = self.reflection_enabled;
                 arm_compiler.profiling_enabled = self.profiling_enabled;
                 arm_compiler.auto_profile_functions = self.auto_profile_functions;
+                arm_compiler.direct_jit = self.direct_jit;
                 let module = arm_compiler.compile_program(decls);
                 self.errors = module.errors.clone();
                 module
             }
-            crate::disasm::TargetArch::X86_64 => {
-                self.compile_program_x86_internal(decls)
-            }
+            crate::disasm::TargetArch::X86_64 => self.compile_program_x86_internal(decls),
         }
     }
 
     fn compile_program_x86_internal(&mut self, decls: List<DeclId>) -> CompiledModule {
-            if !self.sema.errors.is_empty() {
-                self.errors.extend(self.sema.errors.clone());
-            }
-            let decl_slice = self.arena.decl_slice(decls);
-            let est_code = (decl_slice.len() * 256).max(4096);
-            if self.asm.code.capacity() < est_code {
-                self.asm.code.reserve(est_code - self.asm.code.capacity());
-            }
+        if !self.sema.errors.is_empty() {
+            self.errors.extend(self.sema.errors.clone());
+        }
+        let decl_slice = self.arena.decl_slice(decls);
+        let est_code = (decl_slice.len() * 256).max(4096);
+        if self.asm.code.capacity() < est_code {
+            self.asm.code.reserve(est_code - self.asm.code.capacity());
+        }
 
-            for (i, _) in self.sema.binds.iter().enumerate() {
-                if let Err(e) = self.sema.check_bind_with_context(i, Some(self.arena), Some(self.src), self.tokens) {
-                    if !self.errors.contains(&e) {
-                        self.errors.push(e);
-                    }
+        for (i, _) in self.sema.binds.iter().enumerate() {
+            if let Err(e) =
+                self.sema
+                    .check_bind_with_context(i, Some(self.arena), Some(self.src), self.tokens)
+            {
+                if !self.errors.contains(&e) {
+                    self.errors.push(e);
                 }
-            }
-
-            let reachable_set = if self.reachability {
-                Some(self.compute_reachable_functions(decls))
-            } else {
-                None
-            };
-
-            let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-            let use_parallel = self.parallel.unwrap_or(decl_slice.len() >= 256);
-            if use_parallel && num_threads > 1 {
-                return self.compile_program_parallel(decls, reachable_set.as_ref());
-            }
-
-            let num_decls = decls.len as usize;
-            let decl_start = decls.start as usize;
-            for i in 0..num_decls {
-                let decl_id = self.arena.decl_list[decl_start + i];
-                match self.arena.decls[decl_id.0 as usize] {
-                    DeclKind::Function { name, params, body, .. } => {
-                        let fname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
-                        let func_id = *self.sema.fn_map.get(fname).unwrap_or(&0);
-                        if let Some(ref r) = reachable_set {
-                            if !r.contains(&func_id) {
-                                continue;
-                            }
-                        }
-                        match body {
-                            crate::ast::FunctionBody::Parsed(stmts) => {
-                                self.validator.validate_function(self.sema, self.arena, self.src, func_id, stmts);
-                                if !self.validator.errors.is_empty() {
-                                    for err in self.validator.errors.drain(..) {
-                                        if !self.errors.contains(&err) {
-                                            self.errors.push(err);
-                                        }
-                                    }
-                                } else {
-                                    self.compile_function(func_id, params, stmts);
-                                }
-                            }
-                            crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
-                                let cp = self.arena.checkpoint();
-                                let body_stmts = self.parse_lazy_tokens(start_token, token_count);
-                                self.validator.validate_function(self.sema, self.arena, self.src, func_id, body_stmts);
-                                if !self.validator.errors.is_empty() {
-                                    for err in self.validator.errors.drain(..) {
-                                        if !self.errors.contains(&err) {
-                                            self.errors.push(err);
-                                        }
-                                    }
-                                } else {
-                                    self.compile_function(func_id, params, body_stmts);
-                                }
-                                unsafe { (&mut *self.arena_mut).restore(&cp); }
-                            }
-                        }
-                    }
-                    DeclKind::Sys { name, params, body } => {
-                        let sname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
-                        let sys_id = *self.sema.sys_map.get(sname).unwrap_or(&0);
-                        let mask = self.sema.get_or_compute_sys_mask(sys_id, self.arena, self.src, self.tokens);
-                        match body {
-                            crate::ast::FunctionBody::Parsed(stmts) => {
-                                self.compile_sys(sys_id, params, stmts, Some(mask));
-                            }
-                            crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
-                                let cp = self.arena.checkpoint();
-                                let body_stmts = self.parse_lazy_tokens(start_token, token_count);
-                                self.compile_sys(sys_id, params, body_stmts, Some(mask));
-                                unsafe { (&mut *self.arena_mut).restore(&cp); }
-                            }
-                        }
-                    }
-                    DeclKind::Pipeline { name, params, body } => {
-                        let pname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
-                        if let Some(&pipe_id) = self.sema.pipeline_map.get(pname) {
-                            let mut batches = self.sema.pipelines[pipe_id as usize].batches.clone();
-                            if batches.is_empty() {
-                                if let crate::ast::FunctionBody::LazyTokens { start_token, token_count } = body {
-                                    let body_stmts = self.parse_lazy_tokens(start_token, token_count);
-                                    batches = self.sema.compute_pipeline_batches(self.arena, self.src, body_stmts);
-                                }
-                            }
-                            self.compile_pipeline(pipe_id, params, &batches);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            self.asm.backpatch(&self.func_offsets);
-            self.asm.backpatch_sys(&self.sys_offsets);
-
-            let entry = self.sema.fn_map.get("main").copied().and_then(|id| self.func_offsets.get(id as usize).copied().flatten());
-
-            let symbols = build_symbols(self.sema, &self.func_offsets, &self.sys_offsets, self.asm.code.len());
-
-            CompiledModule {
-                asm: std::mem::replace(&mut self.asm, Assembler::new()),
-                func_offsets: std::mem::take(&mut self.func_offsets),
-                sys_offsets: std::mem::take(&mut self.sys_offsets),
-                entry_point: entry,
-                errors: std::mem::take(&mut self.errors),
-                jit: None,
-                string_arena: std::mem::take(&mut self.string_arena),
-                reflection_data: if self.reflection_enabled {
-                    crate::reflection::NeoReflBuilder::build_from_sema(self.sema, None)
-                } else {
-                    Vec::new()
-                },
-                symbols,
             }
         }
+
+        let reachable_set = if self.reachability {
+            Some(self.compute_reachable_functions(decls))
+        } else {
+            None
+        };
+
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let use_parallel = self.parallel.unwrap_or(decl_slice.len() >= 256);
+        if use_parallel && num_threads > 1 {
+            return self.compile_program_parallel(decls, reachable_set.as_ref());
+        }
+
+        let num_decls = decls.len as usize;
+        let decl_start = decls.start as usize;
+        for i in 0..num_decls {
+            let decl_id = self.arena.decl_list[decl_start + i];
+            match self.arena.decls[decl_id.0 as usize] {
+                DeclKind::Function {
+                    name, params, body, ..
+                } => {
+                    let fname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    let func_id = *self.sema.fn_map.get(fname).unwrap_or(&0);
+                    if let Some(ref r) = reachable_set {
+                        if !r.contains(&func_id) {
+                            continue;
+                        }
+                    }
+                    match body {
+                        crate::ast::FunctionBody::Parsed(stmts) => {
+                            self.validator
+                                .validate_function(self.sema, self.arena, self.src, func_id, stmts);
+                            if !self.validator.errors.is_empty() {
+                                for err in self.validator.errors.drain(..) {
+                                    if !self.errors.contains(&err) {
+                                        self.errors.push(err);
+                                    }
+                                }
+                            } else {
+                                self.compile_function(func_id, params, stmts);
+                            }
+                        }
+                        crate::ast::FunctionBody::LazyTokens {
+                            start_token,
+                            token_count,
+                        } => {
+                            let cp = self.arena.checkpoint();
+                            let body_stmts = self.parse_lazy_tokens(start_token, token_count);
+                            self.validator.validate_function(
+                                self.sema, self.arena, self.src, func_id, body_stmts,
+                            );
+                            if !self.validator.errors.is_empty() {
+                                for err in self.validator.errors.drain(..) {
+                                    if !self.errors.contains(&err) {
+                                        self.errors.push(err);
+                                    }
+                                }
+                            } else {
+                                self.compile_function(func_id, params, body_stmts);
+                            }
+                            unsafe {
+                                (&mut *self.arena_mut).restore(&cp);
+                            }
+                        }
+                    }
+                }
+                DeclKind::Sys { name, params, body } => {
+                    let sname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    let sys_id = *self.sema.sys_map.get(sname).unwrap_or(&0);
+                    let mask = self.sema.get_or_compute_sys_mask(
+                        sys_id,
+                        self.arena,
+                        self.src,
+                        self.tokens,
+                    );
+                    match body {
+                        crate::ast::FunctionBody::Parsed(stmts) => {
+                            self.compile_sys(sys_id, params, stmts, Some(mask));
+                        }
+                        crate::ast::FunctionBody::LazyTokens {
+                            start_token,
+                            token_count,
+                        } => {
+                            let cp = self.arena.checkpoint();
+                            let body_stmts = self.parse_lazy_tokens(start_token, token_count);
+                            self.compile_sys(sys_id, params, body_stmts, Some(mask));
+                            unsafe {
+                                (&mut *self.arena_mut).restore(&cp);
+                            }
+                        }
+                    }
+                }
+                DeclKind::Pipeline { name, params, body } => {
+                    let pname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    if let Some(&pipe_id) = self.sema.pipeline_map.get(pname) {
+                        let mut batches = self.sema.pipelines[pipe_id as usize].batches.clone();
+                        if batches.is_empty() {
+                            if let crate::ast::FunctionBody::LazyTokens {
+                                start_token,
+                                token_count,
+                            } = body
+                            {
+                                let body_stmts = self.parse_lazy_tokens(start_token, token_count);
+                                batches = self
+                                    .sema
+                                    .compute_pipeline_batches(self.arena, self.src, body_stmts);
+                            }
+                        }
+                        self.compile_pipeline(pipe_id, params, &batches);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.asm.backpatch(&self.func_offsets);
+        self.asm.backpatch_sys(&self.sys_offsets);
+
+        let entry = self
+            .sema
+            .fn_map
+            .get("main")
+            .copied()
+            .and_then(|id| self.func_offsets.get(id as usize).copied().flatten());
+
+        let symbols = build_symbols(
+            self.sema,
+            &self.func_offsets,
+            &self.sys_offsets,
+            self.asm.code.len(),
+        );
+
+        CompiledModule {
+            asm: std::mem::replace(&mut self.asm, Assembler::new()),
+            func_offsets: std::mem::take(&mut self.func_offsets),
+            sys_offsets: std::mem::take(&mut self.sys_offsets),
+            entry_point: entry,
+            errors: std::mem::take(&mut self.errors),
+            jit: None,
+            string_arena: std::mem::take(&mut self.string_arena),
+            reflection_data: if self.reflection_enabled {
+                crate::reflection::NeoReflBuilder::build_from_sema(self.sema, None)
+            } else {
+                Vec::new()
+            },
+            symbols,
+        }
+    }
 
     fn compile_program_parallel(
         &mut self,
@@ -1292,7 +1532,11 @@ impl<'a> Compiler<'a> {
         };
 
         let decl_slice = self.arena.decl_slice(decls);
-        let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(decl_slice.len()).max(1);
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(decl_slice.len())
+            .max(1);
 
         let sema = self.sema;
         let src = self.src;
@@ -1320,7 +1564,9 @@ impl<'a> Compiler<'a> {
         let mut work_items = Vec::with_capacity(decl_slice.len());
         for &did in decl_slice {
             match self.arena.decls[did.0 as usize] {
-                DeclKind::Function { name, params, body, .. } => {
+                DeclKind::Function {
+                    name, params, body, ..
+                } => {
                     let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
                     if let Some(&func_id) = sema.fn_map.get(fname) {
                         if let Some(r) = reachable {
@@ -1329,7 +1575,11 @@ impl<'a> Compiler<'a> {
                                 continue;
                             }
                         }
-                        work_items.push(CodegenWorkItem::Function { func_id, params, body });
+                        work_items.push(CodegenWorkItem::Function {
+                            func_id,
+                            params,
+                            body,
+                        });
                     } else {
                         work_items.push(CodegenWorkItem::Skip);
                     }
@@ -1337,8 +1587,14 @@ impl<'a> Compiler<'a> {
                 DeclKind::Sys { name, params, body } => {
                     let sname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
                     if let Some(&sys_id) = sema.sys_map.get(sname) {
-                        let mask = sema.get_or_compute_sys_mask(sys_id, self.arena, src, Some(tokens));
-                        work_items.push(CodegenWorkItem::Sys { sys_id, params, body, mask });
+                        let mask =
+                            sema.get_or_compute_sys_mask(sys_id, self.arena, src, Some(tokens));
+                        work_items.push(CodegenWorkItem::Sys {
+                            sys_id,
+                            params,
+                            body,
+                            mask,
+                        });
                     } else {
                         work_items.push(CodegenWorkItem::Skip);
                     }
@@ -1348,17 +1604,31 @@ impl<'a> Compiler<'a> {
                     if let Some(&pipe_id) = sema.pipeline_map.get(pname) {
                         let mut batches = sema.pipelines[pipe_id as usize].batches.clone();
                         if batches.is_empty() {
-                            if let crate::ast::FunctionBody::LazyTokens { start_token, token_count } = body {
+                            if let crate::ast::FunctionBody::LazyTokens {
+                                start_token,
+                                token_count,
+                            } = body
+                            {
                                 let mut scratch_arena = AstArena::new();
                                 let start = start_token as usize;
                                 let count = token_count as usize;
-                                let slice = if start + count <= tokens.len() { &tokens[start..start + count] } else { &tokens[start..] };
+                                let slice = if start + count <= tokens.len() {
+                                    &tokens[start..start + count]
+                                } else {
+                                    &tokens[start..]
+                                };
                                 let mut p = Parser::new(slice, src);
-                                let body_stmts = p.parse_block_from_tokens(&mut scratch_arena, slice);
-                                batches = sema.compute_pipeline_batches(&scratch_arena, src, body_stmts);
+                                let body_stmts =
+                                    p.parse_block_from_tokens(&mut scratch_arena, slice);
+                                batches =
+                                    sema.compute_pipeline_batches(&scratch_arena, src, body_stmts);
                             }
                         }
-                        work_items.push(CodegenWorkItem::Pipeline { pipe_id, params, batches });
+                        work_items.push(CodegenWorkItem::Pipeline {
+                            pipe_id,
+                            params,
+                            batches,
+                        });
                     } else {
                         work_items.push(CodegenWorkItem::Skip);
                     }
@@ -1391,7 +1661,9 @@ impl<'a> Compiler<'a> {
             for _ in 0..num_threads {
                 let handle = s.spawn(|| {
                     let mut local_arena = arena_ref.clone_for_body_worker();
-                    let mut local_compiler = Compiler::new(&mut local_arena, src, sema).with_token_slice(tokens).with_asm_recording(self.record_asm);
+                    let mut local_compiler = Compiler::new(&mut local_arena, src, sema)
+                        .with_token_slice(tokens)
+                        .with_asm_recording(self.record_asm);
                     let est_per_thread = work_items_ref.len() / num_threads + 64;
                     local_compiler.asm.code.reserve(est_per_thread * 140);
                     local_compiler.asm.relocs.reserve(est_per_thread * 4);
@@ -1400,7 +1672,8 @@ impl<'a> Compiler<'a> {
                     let mut errors = Vec::new();
 
                     loop {
-                        let start_idx = next_chunk.fetch_add(STEAL_CHUNK, std::sync::atomic::Ordering::Relaxed);
+                        let start_idx =
+                            next_chunk.fetch_add(STEAL_CHUNK, std::sync::atomic::Ordering::Relaxed);
                         if start_idx >= work_items_ref.len() {
                             break;
                         }
@@ -1408,15 +1681,21 @@ impl<'a> Compiler<'a> {
 
                         for i in start_idx..end_idx {
                             match &work_items_ref[i] {
-                                CodegenWorkItem::Function { func_id, params, body } => {
+                                CodegenWorkItem::Function {
+                                    func_id,
+                                    params,
+                                    body,
+                                } => {
                                     let func_id = *func_id;
                                     let params = *params;
                                     let cp = local_compiler.checkpoint();
                                     let body_stmts = match body {
                                         crate::ast::FunctionBody::Parsed(stmts) => *stmts,
-                                        crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
-                                            local_compiler.parse_lazy_tokens(*start_token, *token_count)
-                                        }
+                                        crate::ast::FunctionBody::LazyTokens {
+                                            start_token,
+                                            token_count,
+                                        } => local_compiler
+                                            .parse_lazy_tokens(*start_token, *token_count),
                                     };
 
                                     let func_off = local_compiler.asm.code.len();
@@ -1428,28 +1707,44 @@ impl<'a> Compiler<'a> {
 
                                     local_compiler.restore(&cp);
                                 }
-                                CodegenWorkItem::Sys { sys_id, params, body, mask } => {
+                                CodegenWorkItem::Sys {
+                                    sys_id,
+                                    params,
+                                    body,
+                                    mask,
+                                } => {
                                     let sys_id = *sys_id;
                                     let params = *params;
                                     let mask = *mask;
                                     let cp = local_compiler.checkpoint();
                                     let body_stmts = match body {
                                         crate::ast::FunctionBody::Parsed(stmts) => *stmts,
-                                        crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
-                                            local_compiler.parse_lazy_tokens(*start_token, *token_count)
-                                        }
+                                        crate::ast::FunctionBody::LazyTokens {
+                                            start_token,
+                                            token_count,
+                                        } => local_compiler
+                                            .parse_lazy_tokens(*start_token, *token_count),
                                     };
 
                                     let sys_off = local_compiler.asm.code.len();
                                     sys_offsets.push((sys_id, sys_off));
-                                    local_compiler.compile_sys(sys_id, params, body_stmts, Some(mask));
+                                    local_compiler.compile_sys(
+                                        sys_id,
+                                        params,
+                                        body_stmts,
+                                        Some(mask),
+                                    );
                                     if !local_compiler.errors.is_empty() {
                                         errors.extend(local_compiler.errors.drain(..));
                                     }
 
                                     local_compiler.restore(&cp);
                                 }
-                                CodegenWorkItem::Pipeline { pipe_id, params, batches } => {
+                                CodegenWorkItem::Pipeline {
+                                    pipe_id,
+                                    params,
+                                    batches,
+                                } => {
                                     let pipe_id = *pipe_id;
                                     let params = *params;
                                     let pdef = &sema.pipelines[pipe_id as usize];
@@ -1530,12 +1825,16 @@ impl<'a> Compiler<'a> {
                 let base = base_offsets[i];
                 s.spawn(move || {
                     for r in &out.relocs {
-                        if let Some(&Some(target_off)) = func_offsets_ref.get(r.symbol_id as usize) {
+                        if let Some(&Some(target_off)) = func_offsets_ref.get(r.symbol_id as usize)
+                        {
                             let patch_off = r.patch_offset;
                             let next_ip = base + patch_off + 4;
                             let rel32 = (target_off as i64 - next_ip as i64) as i32;
-                            let insn_ptr = unsafe { out.code.as_mut_ptr().add(patch_off) as *mut i32 };
-                            unsafe { insn_ptr.write_unaligned(rel32.to_le()); }
+                            let insn_ptr =
+                                unsafe { out.code.as_mut_ptr().add(patch_off) as *mut i32 };
+                            unsafe {
+                                insn_ptr.write_unaligned(rel32.to_le());
+                            }
                         }
                     }
                     for r in &out.sys_relocs {
@@ -1543,8 +1842,11 @@ impl<'a> Compiler<'a> {
                             let patch_off = r.patch_offset;
                             let next_ip = base + patch_off + 4;
                             let rel32 = (target_off as i64 - next_ip as i64) as i32;
-                            let insn_ptr = unsafe { out.code.as_mut_ptr().add(patch_off) as *mut i32 };
-                            unsafe { insn_ptr.write_unaligned(rel32.to_le()); }
+                            let insn_ptr =
+                                unsafe { out.code.as_mut_ptr().add(patch_off) as *mut i32 };
+                            unsafe {
+                                insn_ptr.write_unaligned(rel32.to_le());
+                            }
                         }
                     }
                 });
@@ -1559,7 +1861,11 @@ impl<'a> Compiler<'a> {
                 for (i, out) in thread_outputs.into_iter().enumerate() {
                     let base = base_offsets[i];
                     unsafe {
-                        std::ptr::copy_nonoverlapping(out.code.as_ptr(), dst.add(base), out.code.len());
+                        std::ptr::copy_nonoverlapping(
+                            out.code.as_ptr(),
+                            dst.add(base),
+                            out.code.len(),
+                        );
                     }
                 }
                 jit.end_write_and_protect(total_code_len);
@@ -1580,7 +1886,12 @@ impl<'a> Compiler<'a> {
             (total_code, None)
         };
 
-        let entry = self.sema.fn_map.get("main").copied().and_then(|id| func_offsets.get(id as usize).copied().flatten());
+        let entry = self
+            .sema
+            .fn_map
+            .get("main")
+            .copied()
+            .and_then(|id| func_offsets.get(id as usize).copied().flatten());
         let symbols = build_symbols(self.sema, &func_offsets, &sys_offsets, total_code.len());
 
         CompiledModule {
@@ -1639,9 +1950,10 @@ impl<'a> Compiler<'a> {
                 let cp = self.arena.checkpoint();
                 let stmts = match body {
                     FunctionBody::Parsed(s) => s,
-                    FunctionBody::LazyTokens { start_token, token_count } => {
-                        self.parse_lazy_tokens(start_token, token_count)
-                    }
+                    FunctionBody::LazyTokens {
+                        start_token,
+                        token_count,
+                    } => self.parse_lazy_tokens(start_token, token_count),
                 };
                 let mut called_funcs = Vec::new();
                 self.collect_calls_in_stmts(stmts, &mut called_funcs);
@@ -1652,7 +1964,9 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                unsafe { (&mut *self.arena_mut).restore(&cp); }
+                unsafe {
+                    (&mut *self.arena_mut).restore(&cp);
+                }
             }
         }
         reachable
@@ -1682,7 +1996,9 @@ impl<'a> Compiler<'a> {
             StmtKind::Expr(e) => {
                 self.collect_calls_in_expr(e, called);
             }
-            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
+            StmtKind::Scope { body }
+            | StmtKind::Parallel { body }
+            | StmtKind::Profile { body, .. } => {
                 self.collect_calls_in_stmts(body, called);
             }
             StmtKind::With { target, body, .. } => {
@@ -1693,7 +2009,18 @@ impl<'a> Compiler<'a> {
                 }
                 self.collect_calls_in_stmts(body, called);
             }
-            StmtKind::Loop { where_cond, body, range, .. } | StmtKind::ParallelLoop { where_cond, body, range, .. } => {
+            StmtKind::Loop {
+                where_cond,
+                body,
+                range,
+                ..
+            }
+            | StmtKind::ParallelLoop {
+                where_cond,
+                body,
+                range,
+                ..
+            } => {
                 self.collect_calls_in_expr(range, called);
                 if let Some(wc) = where_cond {
                     self.collect_calls_in_expr(wc, called);
@@ -1723,7 +2050,11 @@ impl<'a> Compiler<'a> {
                 self.collect_calls_in_expr(lhs, called);
                 self.collect_calls_in_expr(rhs, called);
             }
-            ExprKind::Unary(_, sub) | ExprKind::Spawn(sub) | ExprKind::FieldAccess(sub, _) | ExprKind::GenericInst(sub, _) | ExprKind::Try(sub) => {
+            ExprKind::Unary(_, sub)
+            | ExprKind::Spawn(sub)
+            | ExprKind::FieldAccess(sub, _)
+            | ExprKind::GenericInst(sub, _)
+            | ExprKind::Try(sub) => {
                 self.collect_calls_in_expr(sub, called);
             }
             ExprKind::IndexAccess(base, idx) => {
@@ -1771,9 +2102,10 @@ impl<'a> Compiler<'a> {
             StmtKind::Assign { value, .. } => self.has_calls_in_expr(value),
             StmtKind::Return(opt_e) => opt_e.map_or(false, |e| self.has_calls_in_expr(e)),
             StmtKind::Expr(e) => self.has_calls_in_expr(e),
-            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
+            StmtKind::Scope { body } | StmtKind::Profile { body, .. } => {
                 self.has_calls_in_stmts(body)
             }
+            StmtKind::Parallel { .. } | StmtKind::ParallelLoop { .. } => true,
             StmtKind::With { target, body, .. } => {
                 if self.has_calls_in_expr(target) {
                     return true;
@@ -1784,7 +2116,12 @@ impl<'a> Compiler<'a> {
                 }
                 self.has_calls_in_stmts(body)
             }
-            StmtKind::Loop { where_cond, body, range, .. } | StmtKind::ParallelLoop { where_cond, body, range, .. } => {
+            StmtKind::Loop {
+                where_cond,
+                body,
+                range,
+                ..
+            } => {
                 if self.has_calls_in_expr(range) {
                     return true;
                 }
@@ -1805,13 +2142,21 @@ impl<'a> Compiler<'a> {
         }
         match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::Call(..) | ExprKind::MethodCall(..) => true,
-            ExprKind::Binary(_, lhs, rhs) => self.has_calls_in_expr(lhs) || self.has_calls_in_expr(rhs),
-            ExprKind::Unary(_, sub) | ExprKind::Spawn(sub) | ExprKind::FieldAccess(sub, _) | ExprKind::GenericInst(sub, _) | ExprKind::Try(sub) => {
-                self.has_calls_in_expr(sub)
+            ExprKind::Binary(_, lhs, rhs) => {
+                self.has_calls_in_expr(lhs) || self.has_calls_in_expr(rhs)
             }
-            ExprKind::IndexAccess(base, idx) => self.has_calls_in_expr(base) || self.has_calls_in_expr(idx),
+            ExprKind::Unary(_, sub)
+            | ExprKind::Spawn(sub)
+            | ExprKind::FieldAccess(sub, _)
+            | ExprKind::GenericInst(sub, _)
+            | ExprKind::Try(sub) => self.has_calls_in_expr(sub),
+            ExprKind::IndexAccess(base, idx) => {
+                self.has_calls_in_expr(base) || self.has_calls_in_expr(idx)
+            }
             ExprKind::If(c, then_b, else_b) | ExprKind::IfLet(_, c, then_b, else_b) => {
-                self.has_calls_in_expr(c) || self.has_calls_in_stmts(then_b) || self.has_calls_in_stmts(else_b)
+                self.has_calls_in_expr(c)
+                    || self.has_calls_in_stmts(then_b)
+                    || self.has_calls_in_stmts(else_b)
             }
             ExprKind::Match(scrutinee, arms) => {
                 if self.has_calls_in_expr(scrutinee) {
@@ -1828,72 +2173,157 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[allow(dead_code)]
     fn count_vars_in_stmts(&self, stmts: List<StmtId>) -> usize {
-        let mut count = 0;
-        for &s in self.arena.stmt_slice(stmts) {
-            count += self.count_vars_in_stmt(s);
-        }
-        count
+        let mut names: [&'a str; 16] = [""; 16];
+        let mut name_count = 0;
+        let mut anon_count = 0;
+        self.collect_vars_in_stmts(stmts, &mut names, &mut name_count, &mut anon_count);
+        name_count + anon_count
     }
 
-    fn count_vars_in_stmt(&self, stmt_id: StmtId) -> usize {
+    fn count_total_vars(
+        &self,
+        params: List<Param>,
+        set_params: &[crate::sema::SetParamDef],
+        body: List<StmtId>,
+    ) -> (usize, usize) {
+        let mut names: [&'a str; 16] = [""; 16];
+        let mut name_count = 0;
+        for p in self.arena.param_slice(params) {
+            let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
+            add_unique_name(&mut names, &mut name_count, pname);
+        }
+        for sp in set_params {
+            let sp_name = &self.src[sp.span.0 as usize..sp.span.0 as usize + sp.span.1 as usize];
+            add_unique_name(&mut names, &mut name_count, sp_name);
+        }
+        let param_count = name_count;
+        let mut anon_count = 0;
+        self.collect_vars_in_stmts(body, &mut names, &mut name_count, &mut anon_count);
+        let total = name_count + anon_count;
+        let vars_in_body = total.saturating_sub(param_count);
+        (vars_in_body, total)
+    }
+
+    fn collect_vars_in_stmts(
+        &self,
+        stmts: List<StmtId>,
+        names: &mut [&'a str; 16],
+        name_count: &mut usize,
+        anon_count: &mut usize,
+    ) {
+        for &s in self.arena.stmt_slice(stmts) {
+            self.collect_vars_in_stmt(s, names, name_count, anon_count);
+        }
+    }
+
+    fn collect_vars_in_stmt(
+        &self,
+        stmt_id: StmtId,
+        names: &mut [&'a str; 16],
+        name_count: &mut usize,
+        anon_count: &mut usize,
+    ) {
         if (stmt_id.0 as usize) >= self.arena.stmts.len() {
-            return 0;
+            return;
         }
         match self.arena.stmts[stmt_id.0 as usize] {
-            StmtKind::VarDecl { .. } => 1,
+            StmtKind::VarDecl { name, .. } => {
+                let vname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                add_unique_name(names, name_count, vname);
+            }
             StmtKind::Assign { target, .. } => {
-                if matches!(self.arena.exprs[target.0 as usize], ExprKind::Ident(..)) {
-                    1
-                } else {
-                    0
+                if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
+                    let vname = &self.src[s as usize..s as usize + l as usize];
+                    add_unique_name(names, name_count, vname);
                 }
             }
-            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
-                self.count_vars_in_stmts(body)
+            StmtKind::Scope { body }
+            | StmtKind::Parallel { body }
+            | StmtKind::Profile { body, .. } => {
+                self.collect_vars_in_stmts(body, names, name_count, anon_count);
             }
             StmtKind::With { body, .. } => {
-                self.count_vars_in_stmts(body)
+                self.collect_vars_in_stmts(body, names, name_count, anon_count);
             }
-            StmtKind::Loop { body, range, .. } | StmtKind::ParallelLoop { body, range, .. } => {
-                let loop_vars = match self.infer_expr_sem_type(range) {
-                    Some(SemType::Slice(_)) => 3,
-                    _ => 2,
-                };
-                loop_vars + self.count_vars_in_stmts(body)
+            StmtKind::Loop {
+                var, body, range, ..
             }
-            StmtKind::Expr(e) => self.count_vars_in_expr(e),
-            _ => 0,
+            | StmtKind::ParallelLoop {
+                var, body, range, ..
+            } => {
+                if var.1 > 0 {
+                    let vname = &self.src[var.0 as usize..var.0 as usize + var.1 as usize];
+                    add_unique_name(names, name_count, vname);
+                    let loop_vars = match self.infer_expr_sem_type(range) {
+                        Some(SemType::Slice(_)) => 3,
+                        _ => 1,
+                    };
+                    *anon_count += loop_vars;
+                }
+                self.collect_vars_in_stmts(body, names, name_count, anon_count);
+            }
+            StmtKind::Expr(e) => self.collect_vars_in_expr(e, names, name_count, anon_count),
+            _ => {}
         }
     }
 
-    fn count_vars_in_expr(&self, expr_id: ExprId) -> usize {
+    fn collect_vars_in_expr(
+        &self,
+        expr_id: ExprId,
+        names: &mut [&'a str; 16],
+        name_count: &mut usize,
+        anon_count: &mut usize,
+    ) {
         if (expr_id.0 as usize) >= self.arena.exprs.len() {
-            return 0;
+            return;
         }
         match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::If(_, then_b, else_b) => {
-                self.count_vars_in_stmts(then_b) + self.count_vars_in_stmts(else_b)
+                self.collect_vars_in_stmts(then_b, names, name_count, anon_count);
+                self.collect_vars_in_stmts(else_b, names, name_count, anon_count);
             }
-            ExprKind::IfLet(_, _, then_b, else_b) => {
-                1 + self.count_vars_in_stmts(then_b) + self.count_vars_in_stmts(else_b)
+            ExprKind::IfLet(pat, _, then_b, else_b) => {
+                if let PatternKind::Ident(span) = self.arena.patterns[pat.0 as usize] {
+                    let iname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
+                    add_unique_name(names, name_count, iname);
+                } else {
+                    *anon_count += 1;
+                }
+                self.collect_vars_in_stmts(then_b, names, name_count, anon_count);
+                self.collect_vars_in_stmts(else_b, names, name_count, anon_count);
             }
             ExprKind::Match(_, arms) => {
-                let mut c = 0;
                 for arm in self.arena.match_arm_slice(arms) {
-                    c += 1 + self.count_vars_in_stmts(arm.body);
+                    if let PatternKind::Ident(span) = self.arena.patterns[arm.pat.0 as usize] {
+                        let iname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
+                        add_unique_name(names, name_count, iname);
+                    } else {
+                        *anon_count += 1;
+                    }
+                    self.collect_vars_in_stmts(arm.body, names, name_count, anon_count);
                 }
-                c
             }
-            _ => 0,
+            _ => {}
         }
     }
 
     fn is_pure_leaf_candidate_rest(&self, func_id: u32, body: List<StmtId>) -> bool {
         if let Some(fdef) = self.sema.functions.get(func_id as usize) {
             match fdef.ret_type {
-                SemType::I32 | SemType::I64 | SemType::U32 | SemType::U64 | SemType::U8 | SemType::I8
-                | SemType::I16 | SemType::U16 | SemType::F32 | SemType::F64 | SemType::Bool | SemType::Void => {}
+                SemType::I32
+                | SemType::I64
+                | SemType::U32
+                | SemType::U64
+                | SemType::U8
+                | SemType::I8
+                | SemType::I16
+                | SemType::U16
+                | SemType::F32
+                | SemType::F64
+                | SemType::Bool
+                | SemType::Void => {}
                 _ => return false,
             }
         } else {
@@ -1930,7 +2360,10 @@ impl<'a> Compiler<'a> {
             return false;
         }
         match self.arena.exprs[expr_id.0 as usize] {
-            ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::Ident(..) => true,
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::Ident(..) => true,
             ExprKind::Binary(op, lhs, rhs) => {
                 if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
                     return false;
@@ -1940,10 +2373,713 @@ impl<'a> Compiler<'a> {
             ExprKind::Unary(_, sub) => self.is_pure_leaf_expr(sub),
             ExprKind::If(c, then_b, else_b) => {
                 self.is_pure_leaf_expr(c)
-                    && self.arena.stmt_slice(then_b).iter().all(|&s| self.is_pure_leaf_stmt(s))
-                    && self.arena.stmt_slice(else_b).iter().all(|&s| self.is_pure_leaf_stmt(s))
+                    && self
+                        .arena
+                        .stmt_slice(then_b)
+                        .iter()
+                        .all(|&s| self.is_pure_leaf_stmt(s))
+                    && self
+                        .arena
+                        .stmt_slice(else_b)
+                        .iter()
+                        .all(|&s| self.is_pure_leaf_stmt(s))
             }
             _ => false,
+        }
+    }
+
+    fn block_terminates(&self, stmts: List<StmtId>) -> bool {
+        let slice = self.arena.stmt_slice(stmts);
+        for &s in slice {
+            match self.arena.stmts[s.0 as usize] {
+                StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
+                StmtKind::Expr(e) => {
+                    if self.expr_terminates(e) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn expr_terminates(&self, expr_id: ExprId) -> bool {
+        if (expr_id.0 as usize) >= self.arena.exprs.len() {
+            return false;
+        }
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::If(_, then_b, else_b) => {
+                let else_slice = self.arena.stmt_slice(else_b);
+                if else_slice.is_empty() {
+                    false
+                } else {
+                    self.block_terminates(then_b) && self.block_terminates(else_b)
+                }
+            }
+            ExprKind::Match(_, arms) => {
+                let arm_slice = self.arena.match_arm_slice(arms);
+                if arm_slice.is_empty() {
+                    return false;
+                }
+                arm_slice.iter().all(|arm| self.block_terminates(arm.body))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_pure_arithmetic_expr(&self, expr_id: ExprId) -> bool {
+        if (expr_id.0 as usize) >= self.arena.exprs.len() {
+            return false;
+        }
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::Ident(..)
+            | ExprKind::IntLit(..)
+            | ExprKind::FloatLit(..)
+            | ExprKind::BoolLit(..) => true,
+            ExprKind::Binary(_, lhs, rhs) => {
+                self.is_pure_arithmetic_expr(lhs) && self.is_pure_arithmetic_expr(rhs)
+            }
+            ExprKind::Unary(_, sub) => self.is_pure_arithmetic_expr(sub),
+            _ => false,
+        }
+    }
+
+    fn analyze_var_usage(&mut self, body: List<StmtId>) {
+        self.var_use_counts.clear();
+        self.loop_carried_vars.clear();
+        self.reassigned_vars.clear();
+        let mut loop_depth = 0;
+        self.scan_stmts_usage(body, &mut loop_depth);
+    }
+
+    fn scan_stmts_usage(&mut self, stmts: List<StmtId>, loop_depth: &mut usize) {
+        for &s in self.arena.stmt_slice(stmts) {
+            self.scan_stmt_usage(s, loop_depth);
+        }
+    }
+
+    fn scan_stmt_usage(&mut self, stmt_id: StmtId, loop_depth: &mut usize) {
+        if (stmt_id.0 as usize) >= self.arena.stmts.len() {
+            return;
+        }
+        match self.arena.stmts[stmt_id.0 as usize] {
+            StmtKind::VarDecl { init, .. } => {
+                if let Some(ie) = init {
+                    self.scan_expr_usage(ie, loop_depth);
+                }
+            }
+            StmtKind::Assign { target, op, value } => {
+                if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
+                    let vname = &self.src[s as usize..s as usize + l as usize];
+                    self.reassigned_vars.insert(vname);
+                    if op.is_some() {
+                        *self.var_use_counts.entry(vname).or_insert(0) += 1;
+                        if *loop_depth > 0 {
+                            self.loop_carried_vars.insert(vname);
+                        }
+                    }
+                } else {
+                    self.scan_expr_usage(target, loop_depth);
+                }
+                self.scan_expr_usage(value, loop_depth);
+            }
+            StmtKind::Return(opt_e) => {
+                if let Some(e) = opt_e {
+                    self.scan_expr_usage(e, loop_depth);
+                }
+            }
+            StmtKind::Expr(e) => {
+                self.scan_expr_usage(e, loop_depth);
+            }
+            StmtKind::Loop {
+                where_cond,
+                body,
+                range,
+                ..
+            } => {
+                *loop_depth += 1;
+                self.scan_expr_usage(range, loop_depth);
+                if let Some(wc) = where_cond {
+                    self.scan_expr_usage(wc, loop_depth);
+                }
+                self.scan_stmts_usage(body, loop_depth);
+                *loop_depth -= 1;
+            }
+            StmtKind::Scope { body }
+            | StmtKind::Parallel { body }
+            | StmtKind::Profile { body, .. } => {
+                self.scan_stmts_usage(body, loop_depth);
+            }
+            StmtKind::With { target, body, .. } => {
+                self.scan_expr_usage(target, loop_depth);
+                let (recv, _) = self.extract_scope_info(target);
+                if let Some(r) = recv {
+                    self.scan_expr_usage(r, loop_depth);
+                }
+                self.scan_stmts_usage(body, loop_depth);
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_expr_usage(&mut self, expr_id: ExprId, loop_depth: &mut usize) {
+        if (expr_id.0 as usize) >= self.arena.exprs.len() {
+            return;
+        }
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::Ident(s, l) => {
+                let vname = &self.src[s as usize..s as usize + l as usize];
+                *self.var_use_counts.entry(vname).or_insert(0) += 1;
+                if *loop_depth > 0 {
+                    self.loop_carried_vars.insert(vname);
+                }
+            }
+            ExprKind::Path(spans) => {
+                let slice = self.arena.span_slice(spans);
+                if !slice.is_empty() {
+                    let s0 = slice[0].0;
+                    let l0 = slice[0].1;
+                    let vname = &self.src[s0 as usize..s0 as usize + l0 as usize];
+                    *self.var_use_counts.entry(vname).or_insert(0) += 1;
+                    if *loop_depth > 0 {
+                        self.loop_carried_vars.insert(vname);
+                    }
+                }
+            }
+            ExprKind::Binary(_, lhs, rhs) => {
+                self.scan_expr_usage(lhs, loop_depth);
+                self.scan_expr_usage(rhs, loop_depth);
+            }
+            ExprKind::Unary(_, sub)
+            | ExprKind::Spawn(sub)
+            | ExprKind::FieldAccess(sub, _)
+            | ExprKind::GenericInst(sub, _)
+            | ExprKind::Try(sub)
+            | ExprKind::Cast(sub, _) => {
+                self.scan_expr_usage(sub, loop_depth);
+            }
+            ExprKind::IndexAccess(base, idx) => {
+                self.scan_expr_usage(base, loop_depth);
+                self.scan_expr_usage(idx, loop_depth);
+            }
+            ExprKind::Call(callee, args) => {
+                self.scan_expr_usage(callee, loop_depth);
+                for &a in self.arena.expr_slice(args) {
+                    self.scan_expr_usage(a, loop_depth);
+                }
+            }
+            ExprKind::NamedCall(callee, named_args) => {
+                self.scan_expr_usage(callee, loop_depth);
+                for na in self.arena.named_arg_slice(named_args) {
+                    self.scan_expr_usage(na.value, loop_depth);
+                }
+            }
+            ExprKind::MethodCall(base, _, args) => {
+                self.scan_expr_usage(base, loop_depth);
+                for &a in self.arena.expr_slice(args) {
+                    self.scan_expr_usage(a, loop_depth);
+                }
+            }
+            ExprKind::If(c, then_b, else_b) | ExprKind::IfLet(_, c, then_b, else_b) => {
+                self.scan_expr_usage(c, loop_depth);
+                self.scan_stmts_usage(then_b, loop_depth);
+                self.scan_stmts_usage(else_b, loop_depth);
+            }
+            ExprKind::Match(scrutinee, arms) => {
+                self.scan_expr_usage(scrutinee, loop_depth);
+                for arm in self.arena.match_arm_slice(arms) {
+                    self.scan_stmts_usage(arm.body, loop_depth);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(always)]
+    fn record_var_read(&mut self, vname: &str, loc: VarLoc) {
+        if self.regalloc_mode == crate::compiler_arm64::RegAllocMode::Baseline {
+            return;
+        }
+        if let Some(cnt) = self.var_use_counts.get_mut(vname) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                if *cnt == 0
+                    && !self.loop_carried_vars.contains(vname)
+                    && !self.reassigned_vars.contains(vname)
+                    && self.scope_cleanups.is_empty()
+                {
+                    self.reg_alloc.free_var(loc);
+                }
+            }
+        }
+    }
+
+    fn can_compile_with_micro_ir(
+        &self,
+        func_id: u32,
+        params: List<Param>,
+        body: List<StmtId>,
+    ) -> bool {
+        if let Some(fdef) = self.sema.functions.get(func_id as usize) {
+            if !fdef.set_params.is_empty() {
+                return false;
+            }
+            if !matches!(
+                fdef.ret_type,
+                SemType::I32
+                    | SemType::I64
+                    | SemType::U32
+                    | SemType::U64
+                    | SemType::Bool
+                    | SemType::Void
+            ) {
+                return false;
+            }
+            if fdef.ret_type != SemType::Void && !self.block_terminates(body) {
+                return false;
+            }
+        }
+        let param_slice = self.arena.param_slice(params);
+        if param_slice.len() > 4 {
+            return false;
+        }
+        for p in param_slice {
+            let resolved = self.sema.resolve_ast_type(self.arena, self.src, p.ty);
+            if !matches!(
+                resolved,
+                SemType::I32 | SemType::I64 | SemType::U32 | SemType::U64 | SemType::Bool
+            ) {
+                return false;
+            }
+        }
+        self.can_stmts_lower_micro(body)
+    }
+
+    fn can_stmts_lower_micro(&self, body: List<StmtId>) -> bool {
+        for &s in self.arena.stmt_slice(body) {
+            if !self.can_stmt_lower_micro(s) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn can_stmt_lower_micro(&self, stmt_id: StmtId) -> bool {
+        if (stmt_id.0 as usize) >= self.arena.stmts.len() {
+            return false;
+        }
+        match self.arena.stmts[stmt_id.0 as usize] {
+            StmtKind::VarDecl { init, ty, .. } => {
+                if let Some(tid) = ty {
+                    let resolved = self.sema.resolve_ast_type(self.arena, self.src, tid);
+                    if !matches!(
+                        resolved,
+                        SemType::I32 | SemType::I64 | SemType::U32 | SemType::U64 | SemType::Bool
+                    ) {
+                        return false;
+                    }
+                }
+                if let Some(ie) = init {
+                    if !self.can_expr_lower_micro(ie) {
+                        return false;
+                    }
+                }
+                true
+            }
+            StmtKind::Assign { target, value, .. } => {
+                if !matches!(self.arena.exprs[target.0 as usize], ExprKind::Ident(..)) {
+                    return false;
+                }
+                self.can_expr_lower_micro(value)
+            }
+            StmtKind::Loop {
+                var, range, body, ..
+            } => {
+                if var.1 > 0 {
+                    return false;
+                }
+                self.can_cond_lower_micro(range) && self.can_stmts_lower_micro(body)
+            }
+            StmtKind::Return(value) => value.map_or(true, |v| self.can_expr_lower_micro(v)),
+            StmtKind::Expr(e) => {
+                if let ExprKind::If(cond, then_b, else_b) = self.arena.exprs[e.0 as usize] {
+                    self.can_cond_lower_micro(cond)
+                        && self.can_stmts_lower_micro(then_b)
+                        && self.can_stmts_lower_micro(else_b)
+                } else if let ExprKind::Call(..) = self.arena.exprs[e.0 as usize] {
+                    self.can_expr_lower_micro(e)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn can_cond_lower_micro(&self, cond_expr: ExprId) -> bool {
+        if (cond_expr.0 as usize) >= self.arena.exprs.len() {
+            return false;
+        }
+        match self.arena.exprs[cond_expr.0 as usize] {
+            ExprKind::Binary(bop, lhs, rhs) => {
+                matches!(
+                    bop,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                ) && self.can_expr_lower_micro(lhs)
+                    && self.can_expr_lower_micro(rhs)
+            }
+            ExprKind::Ident(..) => true,
+            _ => false,
+        }
+    }
+
+    fn can_expr_lower_micro(&self, expr_id: ExprId) -> bool {
+        if (expr_id.0 as usize) >= self.arena.exprs.len() {
+            return false;
+        }
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::IntLit(_) | ExprKind::Ident(..) => true,
+            ExprKind::Binary(op, lhs, rhs) => {
+                matches!(
+                    op,
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::Shl
+                        | BinaryOp::Shr
+                ) && self.can_expr_lower_micro(lhs)
+                    && self.can_expr_lower_micro(rhs)
+            }
+            ExprKind::Call(callee, args) => {
+                if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
+                    let fname = &self.src[s as usize..s as usize + l as usize];
+                    if let Some(&fid) = self.sema.fn_map.get(fname) {
+                        let ret_ty = self.sema.functions[fid as usize].ret_type;
+                        if !matches!(
+                            ret_ty,
+                            SemType::I32
+                                | SemType::I64
+                                | SemType::U32
+                                | SemType::U64
+                                | SemType::Bool
+                                | SemType::Void
+                        ) {
+                            return false;
+                        }
+                        let actual_args = self.arena.expr_slice(args);
+                        if actual_args.len() > 4 {
+                            return false;
+                        }
+                        for (i, &a) in actual_args.iter().enumerate() {
+                            if let Some(param_ty) =
+                                self.sema.functions[fid as usize].params.get(i).map(|p| p.1)
+                            {
+                                if !matches!(
+                                    param_ty,
+                                    SemType::I32
+                                        | SemType::I64
+                                        | SemType::U32
+                                        | SemType::U64
+                                        | SemType::Bool
+                                ) {
+                                    return false;
+                                }
+                            }
+                            if !self.can_expr_lower_micro(a) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn compile_function_via_micro_ir(
+        &mut self,
+        _func_id: u32,
+        params: List<Param>,
+        body: List<StmtId>,
+    ) -> bool {
+        let is_leaf = self.is_function_leaf(body);
+        let mut mfunc = MicroFunction::new(is_leaf);
+        let mut var_map: FxHashMap<&'a str, VReg> = FxHashMap::default();
+
+        let param_slice = self.arena.param_slice(params);
+        let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
+        for (i, p) in param_slice.iter().enumerate() {
+            let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
+            let v = mfunc.alloc_vreg(false);
+            var_map.insert(pname, v);
+            if i < param_regs.len() {
+                mfunc.emit(MicroOpKind::Mov(v, VReg::PhysX86(param_regs[i])));
+            }
+        }
+
+        for &s in self.arena.stmt_slice(body) {
+            self.lower_stmt_to_micro(s, &mut mfunc, &mut var_map);
+        }
+
+        let mut alloc = MicroReverseRegAlloc::new(mfunc.num_vregs);
+        alloc.run_x86_64(&mfunc);
+        alloc.optimize_x86_64(&mut mfunc);
+
+        let is_pure_leaf = mfunc.is_leaf && alloc.max_callee_regs == 0 && !alloc.has_spills();
+        if !is_pure_leaf {
+            let patch_offset = self.asm.prologue_shrink_wrapped(alloc.max_callee_regs);
+            let aligned_stack = (alloc.total_stack_bytes + 15) & !15;
+            self.asm.patch_stack_size(patch_offset, aligned_stack);
+        }
+
+        alloc.emit_x86_64(&mfunc, &mut self.asm);
+
+        if !self.block_terminates(body) {
+            if is_pure_leaf {
+                self.asm.ret();
+            } else {
+                self.asm.epilogue_shrink_wrapped(alloc.max_callee_regs);
+            }
+        }
+
+        true
+    }
+
+    fn lower_stmt_to_micro(
+        &self,
+        stmt_id: StmtId,
+        mfunc: &mut MicroFunction,
+        var_map: &mut FxHashMap<&'a str, VReg>,
+    ) {
+        match self.arena.stmts[stmt_id.0 as usize] {
+            StmtKind::VarDecl { name, init, .. } => {
+                let vname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
+                let v = if let Some(&existing) = var_map.get(vname) {
+                    existing
+                } else {
+                    let new_v = mfunc.alloc_vreg(false);
+                    var_map.insert(vname, new_v);
+                    new_v
+                };
+                if let Some(ie) = init {
+                    if let ExprKind::IntLit(val) = self.arena.exprs[ie.0 as usize] {
+                        mfunc.emit(MicroOpKind::MovImm(v, val as i64));
+                    } else {
+                        let val_v = self.lower_expr_to_micro(ie, mfunc, var_map);
+                        mfunc.emit(MicroOpKind::Mov(v, val_v));
+                    }
+                }
+            }
+            StmtKind::Assign { target, op, value } => {
+                if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
+                    let vname = &self.src[s as usize..s as usize + l as usize];
+                    let tgt_v = if let Some(&v) = var_map.get(vname) {
+                        v
+                    } else {
+                        let v = mfunc.alloc_vreg(false);
+                        var_map.insert(vname, v);
+                        v
+                    };
+                    if let Some(bop) = op {
+                        let val_v = self.lower_expr_to_micro(value, mfunc, var_map);
+                        let op_kind = self.micro_op_from_binop(bop, tgt_v, tgt_v, val_v);
+                        mfunc.emit(op_kind);
+                    } else if let ExprKind::IntLit(val) = self.arena.exprs[value.0 as usize] {
+                        mfunc.emit(MicroOpKind::MovImm(tgt_v, val as i64));
+                    } else {
+                        let val_v = self.lower_expr_to_micro(value, mfunc, var_map);
+                        mfunc.emit(MicroOpKind::Mov(tgt_v, val_v));
+                    }
+                }
+            }
+            StmtKind::Loop { range, body, .. } => {
+                let body_lbl = mfunc.alloc_label();
+                let test_lbl = mfunc.alloc_label();
+                mfunc.emit(MicroOpKind::Jmp(test_lbl));
+                mfunc.emit(MicroOpKind::Label(body_lbl));
+                for &s in self.arena.stmt_slice(body) {
+                    self.lower_stmt_to_micro(s, mfunc, var_map);
+                }
+                mfunc.emit(MicroOpKind::Label(test_lbl));
+                self.lower_cond_to_micro(range, body_lbl, true, mfunc, var_map);
+            }
+            StmtKind::Return(value) => {
+                let ret_v = value.map(|v| self.lower_expr_to_micro(v, mfunc, var_map));
+                mfunc.emit(MicroOpKind::Ret(ret_v));
+            }
+            StmtKind::Expr(e) => {
+                if let ExprKind::If(cond, then_b, else_b) = self.arena.exprs[e.0 as usize] {
+                    let else_lbl = mfunc.alloc_label();
+                    let end_lbl = mfunc.alloc_label();
+                    self.lower_cond_to_micro(cond, else_lbl, false, mfunc, var_map);
+                    for &s in self.arena.stmt_slice(then_b) {
+                        self.lower_stmt_to_micro(s, mfunc, var_map);
+                    }
+                    let else_slice = self.arena.stmt_slice(else_b);
+                    if !else_slice.is_empty() {
+                        mfunc.emit(MicroOpKind::Jmp(end_lbl));
+                        mfunc.emit(MicroOpKind::Label(else_lbl));
+                        for &s in else_slice {
+                            self.lower_stmt_to_micro(s, mfunc, var_map);
+                        }
+                        mfunc.emit(MicroOpKind::Label(end_lbl));
+                    } else {
+                        mfunc.emit(MicroOpKind::Label(else_lbl));
+                    }
+                } else {
+                    let _ = self.lower_expr_to_micro(e, mfunc, var_map);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_cond_to_micro(
+        &self,
+        cond_expr: ExprId,
+        target_lbl: u32,
+        jump_if_true: bool,
+        mfunc: &mut MicroFunction,
+        var_map: &mut FxHashMap<&'a str, VReg>,
+    ) {
+        match self.arena.exprs[cond_expr.0 as usize] {
+            ExprKind::Binary(bop, lhs, rhs) => {
+                let (cond_true, cond_false) = match bop {
+                    BinaryOp::Eq => (MicroCond::Eq, MicroCond::NotEq),
+                    BinaryOp::NotEq => (MicroCond::NotEq, MicroCond::Eq),
+                    BinaryOp::Lt => (MicroCond::Lt, MicroCond::GtEq),
+                    BinaryOp::LtEq => (MicroCond::LtEq, MicroCond::Gt),
+                    BinaryOp::Gt => (MicroCond::Gt, MicroCond::LtEq),
+                    BinaryOp::GtEq => (MicroCond::GtEq, MicroCond::Lt),
+                    _ => return,
+                };
+                let branch_cond = if jump_if_true { cond_true } else { cond_false };
+
+                let l_v = self.lower_expr_to_micro(lhs, mfunc, var_map);
+                if let ExprKind::IntLit(val) = self.arena.exprs[rhs.0 as usize] {
+                    mfunc.emit(MicroOpKind::CmpImm(l_v, val as i64));
+                } else {
+                    let r_v = self.lower_expr_to_micro(rhs, mfunc, var_map);
+                    mfunc.emit(MicroOpKind::Cmp(l_v, r_v));
+                }
+                mfunc.emit(MicroOpKind::Jcc(branch_cond, target_lbl));
+            }
+            ExprKind::Ident(s, l) => {
+                let vname = &self.src[s as usize..s as usize + l as usize];
+                if let Some(&v) = var_map.get(vname) {
+                    mfunc.emit(MicroOpKind::CmpImm(v, 0));
+                    let branch_cond = if jump_if_true {
+                        MicroCond::NotEq
+                    } else {
+                        MicroCond::Eq
+                    };
+                    mfunc.emit(MicroOpKind::Jcc(branch_cond, target_lbl));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_expr_to_micro(
+        &self,
+        expr_id: ExprId,
+        mfunc: &mut MicroFunction,
+        var_map: &mut FxHashMap<&'a str, VReg>,
+    ) -> VReg {
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::IntLit(val) => {
+                let v = mfunc.alloc_vreg(true);
+                mfunc.emit(MicroOpKind::MovImm(v, val as i64));
+                v
+            }
+            ExprKind::Ident(s, l) => {
+                let vname = &self.src[s as usize..s as usize + l as usize];
+                if let Some(&v) = var_map.get(vname) {
+                    v
+                } else {
+                    mfunc.alloc_vreg(true)
+                }
+            }
+            ExprKind::Binary(op, lhs, rhs) => {
+                let l_v = self.lower_expr_to_micro(lhs, mfunc, var_map);
+                if let ExprKind::IntLit(val) = self.arena.exprs[rhs.0 as usize] {
+                    let dst = mfunc.alloc_vreg(true);
+                    match op {
+                        BinaryOp::Add => {
+                            mfunc.emit(MicroOpKind::AddImm(dst, l_v, val as i64));
+                            return dst;
+                        }
+                        BinaryOp::Sub => {
+                            mfunc.emit(MicroOpKind::SubImm(dst, l_v, val as i64));
+                            return dst;
+                        }
+                        BinaryOp::BitAnd => {
+                            mfunc.emit(MicroOpKind::BitAndImm(dst, l_v, val as u64));
+                            return dst;
+                        }
+                        BinaryOp::Shr => {
+                            mfunc.emit(MicroOpKind::LsrImm(dst, l_v, val as u32));
+                            return dst;
+                        }
+                        _ => {}
+                    }
+                }
+                let r_v = self.lower_expr_to_micro(rhs, mfunc, var_map);
+                let dst = mfunc.alloc_vreg(true);
+                let op_kind = self.micro_op_from_binop(op, dst, l_v, r_v);
+                mfunc.emit(op_kind);
+                dst
+            }
+            ExprKind::Call(callee, args) => {
+                if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
+                    let fname = &self.src[s as usize..s as usize + l as usize];
+                    if let Some(&fid) = self.sema.fn_map.get(fname) {
+                        let actual_args = self.arena.expr_slice(args);
+                        let mut arg_vregs = [VReg::Virt(0); 6];
+                        let count = actual_args.len().min(4);
+                        for i in 0..count {
+                            arg_vregs[i] = self.lower_expr_to_micro(actual_args[i], mfunc, var_map);
+                        }
+                        let dst = mfunc.alloc_vreg(true);
+                        mfunc.emit(MicroOpKind::Call(Box::new(MicroCallPayload {
+                            func_id: fid,
+                            args: arg_vregs,
+                            num_args: count as u8,
+                            dst: Some(dst),
+                        })));
+                        return dst;
+                    }
+                }
+                mfunc.alloc_vreg(true)
+            }
+            _ => mfunc.alloc_vreg(true),
+        }
+    }
+
+    fn micro_op_from_binop(&self, op: BinaryOp, dst: VReg, lhs: VReg, rhs: VReg) -> MicroOpKind {
+        match op {
+            BinaryOp::Add => MicroOpKind::Add(dst, lhs, rhs),
+            BinaryOp::Sub => MicroOpKind::Sub(dst, lhs, rhs),
+            BinaryOp::Mul => MicroOpKind::Mul(dst, lhs, rhs),
+            BinaryOp::Div => MicroOpKind::SDiv(dst, lhs, rhs),
+            BinaryOp::BitAnd => MicroOpKind::BitAnd(dst, lhs, rhs),
+            BinaryOp::BitOr => MicroOpKind::BitOr(dst, lhs, rhs),
+            BinaryOp::BitXor => MicroOpKind::BitXor(dst, lhs, rhs),
+            BinaryOp::Shl => MicroOpKind::Lsl(dst, lhs, rhs),
+            BinaryOp::Shr => MicroOpKind::Lsr(dst, lhs, rhs),
+            _ => MicroOpKind::Add(dst, lhs, rhs),
         }
     }
 
@@ -1957,6 +3093,41 @@ impl<'a> Compiler<'a> {
             self.func_offsets[func_id as usize] = Some(offset);
         }
 
+        let param_slice = self.arena.param_slice(params);
+        let set_params = &self.sema.functions[func_id as usize].set_params;
+        let (vars_in_body, total_vars) = self.count_total_vars(params, set_params, body);
+
+        // =========================================================================
+        // ADAPTIVE REGISTER ALLOCATION & BACKEND DISPATCH (x86_64):
+        //
+        // 1. When total_vars <= 6 (GP_REGISTER_POOL.len()):
+        //    Architecture 2 (1.5-Pass Linear Micro-IR & Reverse-Sweep RegAlloc)
+        //    achieves 0 stack spills and minimal code footprint because all variables
+        //    fit in callee-saved registers (Rbx, R12, R13, R14, R15, Rsi).
+        //
+        // 2. When total_vars > 6:
+        //    Architecture 3 (AST Death-Counters & Forward Register Recycling)
+        //    stages expressions in scratch registers (R11, R8) and recycles registers
+        //    as soon as variable death points are reached, avoiding per-op spill reloads.
+        // =========================================================================
+        let should_use_micro_ir = match self.regalloc_mode {
+            crate::compiler_arm64::RegAllocMode::Arch2MicroIR => {
+                self.can_compile_with_micro_ir(func_id, params, body)
+            }
+            crate::compiler_arm64::RegAllocMode::Adaptive => {
+                total_vars > 0
+                    && total_vars <= crate::x86_64::GP_REGISTER_POOL.len()
+                    && self.can_compile_with_micro_ir(func_id, params, body)
+            }
+            _ => false,
+        };
+
+        if should_use_micro_ir {
+            if self.compile_function_via_micro_ir(func_id, params, body) {
+                return;
+            }
+        }
+
         self.var_map.clear();
         self.var_types.clear();
         self.var_states.clear();
@@ -1964,27 +3135,34 @@ impl<'a> Compiler<'a> {
         self.scope_cleanups.clear();
         self.scope_tasks.clear();
         self.reg_alloc.reset();
+        self.scratch_top = 0;
+        self.analyze_var_usage(body);
 
         let func_span_id = if self.profiling_enabled && self.auto_profile_functions {
-            let fname = self.sema.functions.get(func_id as usize).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn_{}", func_id));
-            Some(crate::profiler::GLOBAL_REGISTRY.register(
-                fname,
-                self.file_name.clone().unwrap_or_else(|| "unknown".to_string()),
-                0,
-                0,
-            ))
+            let fname = self
+                .sema
+                .functions
+                .get(func_id as usize)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| format!("fn_{}", func_id));
+            Some(
+                crate::profiler::GLOBAL_REGISTRY.register(
+                    fname,
+                    self.file_name
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    0,
+                    0,
+                ),
+            )
         } else {
             None
         };
         self.current_func_span_id = func_span_id;
 
-        let param_slice = self.arena.param_slice(params);
         let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
-        let set_params = &self.sema.functions[func_id as usize].set_params;
 
         let is_leaf = self.is_function_leaf(body);
-        let vars_in_body = self.count_vars_in_stmts(body);
-        let total_vars = param_slice.len() + set_params.len() + vars_in_body;
 
         let is_pure_leaf = is_leaf
             && param_slice.is_empty()
@@ -2015,7 +3193,8 @@ impl<'a> Compiler<'a> {
                 let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
                 let reg = param_regs[i];
                 self.var_map.insert(pname, VarLoc::Register(reg));
-                self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
+                self.var_states
+                    .insert(pname, (crate::sema::VarState::Init, 0));
                 if let Some(fdef) = self.sema.functions.get(func_id as usize) {
                     if let Some(param_def) = fdef.params.get(i) {
                         self.var_types.insert(pname, param_def.1);
@@ -2027,7 +3206,8 @@ impl<'a> Compiler<'a> {
                 let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
                 let loc = self.reg_alloc.alloc_var();
                 self.var_map.insert(pname, loc);
-                self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
+                self.var_states
+                    .insert(pname, (crate::sema::VarState::Init, 0));
                 if let Some(fdef) = self.sema.functions.get(func_id as usize) {
                     if let Some(param_def) = fdef.params.get(i) {
                         self.var_types.insert(pname, param_def.1);
@@ -2070,7 +3250,8 @@ impl<'a> Compiler<'a> {
                 };
                 for sp in set_params {
                     let loc = self.reg_alloc.alloc_var();
-                    let sp_name = &self.src[sp.span.0 as usize..sp.span.0 as usize + sp.span.1 as usize];
+                    let sp_name =
+                        &self.src[sp.span.0 as usize..sp.span.0 as usize + sp.span.1 as usize];
                     self.var_map.insert(sp_name, loc);
                     match loc {
                         VarLoc::Register(r) => {
@@ -2090,9 +3271,15 @@ impl<'a> Compiler<'a> {
             self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
             self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
             self.asm.mov_reg_imm64(Reg::R11, enter_addr as u64);
-            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+            self.asm.emit_u8(0x48);
+            self.asm.emit_u8(0x83);
+            self.asm.emit_u8(0xEC);
+            self.asm.emit_u8(0x20);
             self.asm.call_reg(Reg::R11);
-            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+            self.asm.emit_u8(0x48);
+            self.asm.emit_u8(0x83);
+            self.asm.emit_u8(0xC4);
+            self.asm.emit_u8(0x20);
         }
 
         let stmts = self.arena.stmt_slice(body);
@@ -2105,7 +3292,10 @@ impl<'a> Compiler<'a> {
         }
 
         if !returned {
-            let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
+            let ret_ty = self
+                .current_func_id
+                .and_then(|fid| self.sema.functions.get(fid as usize))
+                .map(|f| f.ret_type);
             let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
             if is_two_word {
                 self.asm.mov_reg_mem(Reg::Rdx, Reg::Rax, 8);
@@ -2120,9 +3310,15 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
                 self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
                 self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
-                self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                self.asm.emit_u8(0x48);
+                self.asm.emit_u8(0x83);
+                self.asm.emit_u8(0xEC);
+                self.asm.emit_u8(0x20);
                 self.asm.call_reg(Reg::R11);
-                self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                self.asm.emit_u8(0x48);
+                self.asm.emit_u8(0x83);
+                self.asm.emit_u8(0xC4);
+                self.asm.emit_u8(0x20);
                 if is_two_word {
                     self.asm.pop_reg(Reg::Rdx);
                 }
@@ -2141,7 +3337,13 @@ impl<'a> Compiler<'a> {
         self.current_func_span_id = None;
     }
 
-    fn compile_sys(&mut self, sys_id: u32, params: List<Param>, body: List<StmtId>, opt_mask: Option<crate::sema::TableAccessMask>) {
+    fn compile_sys(
+        &mut self,
+        sys_id: u32,
+        params: List<Param>,
+        body: List<StmtId>,
+        opt_mask: Option<crate::sema::TableAccessMask>,
+    ) {
         let offset = self.asm.code.len();
         if self.parallel != Some(true) {
             if (sys_id as usize) >= self.sys_offsets.len() {
@@ -2164,11 +3366,13 @@ impl<'a> Compiler<'a> {
         let scalar_in_regs = [Reg::Rdx, Reg::R8, Reg::R9];
 
         for (i, p) in param_slice.iter().skip(1).enumerate() {
-            let pname = self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+            let pname =
+                self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
             let ymm_idx = (i + 1) as u8;
             let stack_off = 56 + 16 + (i as i32) * 8;
             if i < scalar_in_regs.len() {
-                self.asm.mov_mem_reg(Reg::Rbp, -stack_off, scalar_in_regs[i]);
+                self.asm
+                    .mov_mem_reg(Reg::Rbp, -stack_off, scalar_in_regs[i]);
                 self.asm.vbroadcastss_ymm_mem(ymm_idx, Reg::Rbp, -stack_off);
                 scalar_ymm.insert(pname, ymm_idx);
             }
@@ -2178,9 +3382,13 @@ impl<'a> Compiler<'a> {
 
         let mut loop_count_expr = None;
         for &sid in self.arena.stmt_slice(body) {
-            if let StmtKind::Loop { range, .. } | StmtKind::ParallelLoop { range, .. } = self.arena.stmts[sid.0 as usize] {
+            if let StmtKind::Loop { range, .. } | StmtKind::ParallelLoop { range, .. } =
+                self.arena.stmts[sid.0 as usize]
+            {
                 if (range.0 as usize) < self.arena.exprs.len() {
-                    if let ExprKind::Binary(BinaryOp::Range, _start, end_expr) = self.arena.exprs[range.0 as usize] {
+                    if let ExprKind::Binary(BinaryOp::Range, _start, end_expr) =
+                        self.arena.exprs[range.0 as usize]
+                    {
                         loop_count_expr = Some(end_expr);
                         break;
                     }
@@ -2207,7 +3415,16 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        let gp_pool = [Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::R12, Reg::R14, Reg::R15, Reg::Rbx];
+        let gp_pool = [
+            Reg::R8,
+            Reg::R9,
+            Reg::R10,
+            Reg::R11,
+            Reg::R12,
+            Reg::R14,
+            Reg::R15,
+            Reg::Rbx,
+        ];
         let mut col_reg_map: FxHashMap<u8, Reg> = FxHashMap::default();
         for (i, &col_bit) in used_cols.iter().enumerate() {
             if i < gp_pool.len() {
@@ -2226,10 +3443,26 @@ impl<'a> Compiler<'a> {
         self.asm.jcc_rel32(Cond::GtEq, 0);
 
         for &sid in self.arena.stmt_slice(body) {
-            if let StmtKind::Loop { where_cond, body: lbody, .. } | StmtKind::ParallelLoop { where_cond, body: lbody, .. } = self.arena.stmts[sid.0 as usize] {
+            if let StmtKind::Loop {
+                where_cond,
+                body: lbody,
+                ..
+            }
+            | StmtKind::ParallelLoop {
+                where_cond,
+                body: lbody,
+                ..
+            } = self.arena.stmts[sid.0 as usize]
+            {
                 let mask_ymm = if let Some(wc) = where_cond {
                     let mut y_idx = 2;
-                    let m = self.compile_sys_expr(wc, &sys_def.table_param, &col_reg_map, &scalar_ymm, &mut y_idx);
+                    let m = self.compile_sys_expr(
+                        wc,
+                        &sys_def.table_param,
+                        &col_reg_map,
+                        &scalar_ymm,
+                        &mut y_idx,
+                    );
                     self.asm.vxorps_ymm(0, 0, 0);
                     self.asm.vcmpps_ymm(m, m, 0, 4);
                     Some(m)
@@ -2238,11 +3471,24 @@ impl<'a> Compiler<'a> {
                 };
 
                 for &lsid in self.arena.stmt_slice(lbody) {
-                    if let StmtKind::Assign { target, op, value } = self.arena.stmts[lsid.0 as usize] {
-                        if let Some(tgt_bit) = self.sema.extract_table_column(self.arena, self.src, &sys_def.table_param, target) {
+                    if let StmtKind::Assign { target, op, value } =
+                        self.arena.stmts[lsid.0 as usize]
+                    {
+                        if let Some(tgt_bit) = self.sema.extract_table_column(
+                            self.arena,
+                            self.src,
+                            &sys_def.table_param,
+                            target,
+                        ) {
                             if let Some(&tgt_reg) = col_reg_map.get(&tgt_bit) {
                                 let mut ymm_idx = 3;
-                                let res_ymm = self.compile_sys_expr(value, &sys_def.table_param, &col_reg_map, &scalar_ymm, &mut ymm_idx);
+                                let res_ymm = self.compile_sys_expr(
+                                    value,
+                                    &sys_def.table_param,
+                                    &col_reg_map,
+                                    &scalar_ymm,
+                                    &mut ymm_idx,
+                                );
                                 match op {
                                     Some(BinaryOp::Add) => {
                                         self.asm.vmovups_ymm_sib(7, tgt_reg, Reg::Rsi, 2, 0);
@@ -2283,7 +3529,13 @@ impl<'a> Compiler<'a> {
                                             self.asm.vblendvps_ymm(7, 1, res_ymm, m);
                                             self.asm.vmovups_sib_ymm(tgt_reg, Reg::Rsi, 2, 0, 7);
                                         } else {
-                                            self.asm.vmovups_sib_ymm(tgt_reg, Reg::Rsi, 2, 0, res_ymm);
+                                            self.asm.vmovups_sib_ymm(
+                                                tgt_reg,
+                                                Reg::Rsi,
+                                                2,
+                                                0,
+                                                res_ymm,
+                                            );
                                         }
                                     }
                                     _ => {}
@@ -2318,8 +3570,10 @@ impl<'a> Compiler<'a> {
     ) -> u8 {
         match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::Binary(op, lhs, rhs) => {
-                let l_ymm = self.compile_sys_expr(lhs, table_param, col_reg_map, scalar_ymm, ymm_idx);
-                let r_ymm = self.compile_sys_expr(rhs, table_param, col_reg_map, scalar_ymm, ymm_idx);
+                let l_ymm =
+                    self.compile_sys_expr(lhs, table_param, col_reg_map, scalar_ymm, ymm_idx);
+                let r_ymm =
+                    self.compile_sys_expr(rhs, table_param, col_reg_map, scalar_ymm, ymm_idx);
                 let dst = *ymm_idx;
                 *ymm_idx += 1;
                 if *ymm_idx >= 7 {
@@ -2355,7 +3609,10 @@ impl<'a> Compiler<'a> {
                 dst
             }
             _ => {
-                if let Some(col_bit) = self.sema.extract_table_column(self.arena, self.src, table_param, expr_id) {
+                if let Some(col_bit) =
+                    self.sema
+                        .extract_table_column(self.arena, self.src, table_param, expr_id)
+                {
                     if let Some(&col_reg) = col_reg_map.get(&col_bit) {
                         let dst = *ymm_idx;
                         *ymm_idx += 1;
@@ -2395,7 +3652,8 @@ impl<'a> Compiler<'a> {
                 let vname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
                 let loc = self.reg_alloc.alloc_var();
                 self.var_map.insert(vname, loc);
-                self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
+                self.var_states
+                    .insert(vname, (crate::sema::VarState::Init, 0));
                 let mut expected_ty = None;
                 if let Some(type_id) = ty {
                     let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
@@ -2422,7 +3680,8 @@ impl<'a> Compiler<'a> {
                 if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
                     let vname = &self.src[s as usize..s as usize + l as usize];
                     if !self.var_types.contains_key(vname) {
-                        if let Some(val_ty) = target_ty.or_else(|| self.infer_expr_sem_type(value)) {
+                        if let Some(val_ty) = target_ty.or_else(|| self.infer_expr_sem_type(value))
+                        {
                             self.var_types.insert(vname, val_ty);
                         }
                     }
@@ -2515,12 +3774,19 @@ impl<'a> Compiler<'a> {
                 } else if let ExprKind::Path(spans) = self.arena.exprs[target.0 as usize] {
                     let slice = self.arena.span_slice(spans);
                     if slice.len() == 2 {
-                        let bname = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                        let fname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                        let bname = &self.src
+                            [slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                        let fname = &self.src
+                            [slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
                         let sname = if let Some(SemType::Struct(sid)) = self.var_types.get(bname) {
-                            self.sema.structs.get(*sid as usize).map(|s| s.name.as_str())
+                            self.sema
+                                .structs
+                                .get(*sid as usize)
+                                .map(|s| s.name.as_str())
                         } else {
-                            self.sema.struct_map.get(bname).and_then(|&sid| self.sema.structs.get(sid as usize).map(|s| s.name.as_str()))
+                            self.sema.struct_map.get(bname).and_then(|&sid| {
+                                self.sema.structs.get(sid as usize).map(|s| s.name.as_str())
+                            })
                         };
                         let (offset, size) = self.sema.find_field(sname, fname);
                         let b_reg = if let Some(&loc) = self.var_map.get(bname) {
@@ -2599,90 +3865,193 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
-                } else if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs[target.0 as usize] {
-                    let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                    let (offset, size) = if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
-                        self.sema.find_field_by_id(sid, fname)
-                    } else {
-                        let sname = self.resolve_expr_struct_name(base);
-                        self.sema.find_field(sname, fname)
-                    };
-                    self.asm.push_reg(val_reg);
-                    let b_reg = self.compile_expr(base);
-                    self.asm.pop_reg(Reg::R10);
-                    let is_f64 = target_ty == Some(SemType::F64);
-                    let is_f32 = target_ty == Some(SemType::F32);
-                    match op {
-                        Some(bop) => {
-                            if size == 1 {
-                                self.asm.mov_reg_mem8(Reg::R11, b_reg, offset as i32);
-                            } else if size == 2 {
-                                self.asm.mov_reg_mem16(Reg::R11, b_reg, offset as i32);
-                            } else if size <= 4 {
-                                self.asm.mov_reg_mem32(Reg::R11, b_reg, offset as i32);
-                            } else {
-                                self.asm.mov_reg_mem(Reg::R11, b_reg, offset as i32);
-                            }
-                            if is_f64 {
-                                self.asm.movq_xmm_reg(0, Reg::R11);
-                                self.asm.movq_xmm_reg(1, Reg::R10);
-                                match bop {
-                                    BinaryOp::Add => self.asm.addsd(0, 1),
-                                    BinaryOp::Sub => self.asm.subsd(0, 1),
-                                    BinaryOp::Mul => self.asm.mulsd(0, 1),
-                                    BinaryOp::Div => self.asm.divsd(0, 1),
-                                    _ => {}
+                } else if let ExprKind::FieldAccess(base, field_span) =
+                    self.arena.exprs[target.0 as usize]
+                {
+                    let fname = &self.src
+                        [field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                    let mut handled = false;
+                    if let ExprKind::Ident(bs, bl) = self.arena.exprs[base.0 as usize] {
+                        let bname = &self.src[bs as usize..bs as usize + bl as usize];
+                        if let Some(&SemType::Struct(sid)) = self.var_types.get(bname) {
+                            if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                                if let Some(field) = sdef.get_field(fname) {
+                                    handled = true;
+                                    let b_reg = if let Some(&loc) = self.var_map.get(bname) {
+                                        match loc {
+                                            VarLoc::Register(r) => r,
+                                            VarLoc::Stack(off) => {
+                                                self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -off);
+                                                Reg::R11
+                                            }
+                                        }
+                                    } else {
+                                        Reg::R11
+                                    };
+                                    let size = field.size;
+                                    let offset = field.offset;
+                                    let is_f64 = target_ty == Some(SemType::F64);
+                                    let is_f32 = target_ty == Some(SemType::F32);
+                                    match op {
+                                        Some(bop) => {
+                                            if size == 1 {
+                                                self.asm.mov_reg_mem8(Reg::R10, b_reg, offset as i32);
+                                            } else if size == 2 {
+                                                self.asm.mov_reg_mem16(Reg::R10, b_reg, offset as i32);
+                                            } else if size <= 4 {
+                                                self.asm.mov_reg_mem32(Reg::R10, b_reg, offset as i32);
+                                            } else {
+                                                self.asm.mov_reg_mem(Reg::R10, b_reg, offset as i32);
+                                            }
+                                            if is_f64 {
+                                                self.asm.movq_xmm_reg(0, Reg::R10);
+                                                self.asm.movq_xmm_reg(1, val_reg);
+                                                match bop {
+                                                    BinaryOp::Add => self.asm.addsd(0, 1),
+                                                    BinaryOp::Sub => self.asm.subsd(0, 1),
+                                                    BinaryOp::Mul => self.asm.mulsd(0, 1),
+                                                    BinaryOp::Div => self.asm.divsd(0, 1),
+                                                    _ => {}
+                                                }
+                                                self.asm.movq_reg_xmm(Reg::R10, 0);
+                                                self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
+                                            } else if is_f32 {
+                                                self.asm.movd_xmm_reg(0, Reg::R10);
+                                                self.asm.movd_xmm_reg(1, val_reg);
+                                                match bop {
+                                                    BinaryOp::Add => self.asm.addss(0, 1),
+                                                    BinaryOp::Sub => self.asm.subss(0, 1),
+                                                    BinaryOp::Mul => self.asm.mulss(0, 1),
+                                                    BinaryOp::Div => self.asm.divss(0, 1),
+                                                    _ => {}
+                                                }
+                                                self.asm.movd_reg_xmm(Reg::R10, 0);
+                                                self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R10);
+                                            } else {
+                                                match bop {
+                                                    BinaryOp::Add => self.asm.add_reg_reg(Reg::R10, val_reg),
+                                                    BinaryOp::Sub => self.asm.sub_reg_reg(Reg::R10, val_reg),
+                                                    BinaryOp::Mul => self.asm.imul_reg_reg(Reg::R10, val_reg),
+                                                    _ => {}
+                                                }
+                                                if size == 1 {
+                                                    self.asm.mov_mem_reg8(b_reg, offset as i32, Reg::R10);
+                                                } else if size == 2 {
+                                                    self.asm.mov_mem_reg16(b_reg, offset as i32, Reg::R10);
+                                                } else if size <= 4 {
+                                                    self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R10);
+                                                } else {
+                                                    self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            if size == 16 {
+                                                self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
+                                                self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
+                                                self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
+                                                self.asm.mov_mem_reg(b_reg, (offset + 8) as i32, Reg::R10);
+                                            } else if size == 1 {
+                                                self.asm.mov_mem_reg8(b_reg, offset as i32, val_reg);
+                                            } else if size == 2 {
+                                                self.asm.mov_mem_reg16(b_reg, offset as i32, val_reg);
+                                            } else if size <= 4 {
+                                                self.asm.mov_mem_reg32(b_reg, offset as i32, val_reg);
+                                            } else {
+                                                self.asm.mov_mem_reg(b_reg, offset as i32, val_reg);
+                                            }
+                                        }
+                                    }
                                 }
-                                self.asm.movq_reg_xmm(Reg::R11, 0);
-                                self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R11);
-                            } else if is_f32 {
-                                self.asm.movd_xmm_reg(0, Reg::R11);
-                                self.asm.movd_xmm_reg(1, Reg::R10);
-                                match bop {
-                                    BinaryOp::Add => self.asm.addss(0, 1),
-                                    BinaryOp::Sub => self.asm.subss(0, 1),
-                                    BinaryOp::Mul => self.asm.mulss(0, 1),
-                                    BinaryOp::Div => self.asm.divss(0, 1),
-                                    _ => {}
-                                }
-                                self.asm.movd_reg_xmm(Reg::R11, 0);
-                                self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R11);
-                            } else {
-                                match bop {
-                                    BinaryOp::Add => self.asm.add_reg_reg(Reg::R11, Reg::R10),
-                                    BinaryOp::Sub => self.asm.sub_reg_reg(Reg::R11, Reg::R10),
-                                    BinaryOp::Mul => self.asm.imul_reg_reg(Reg::R11, Reg::R10),
-                                    _ => {}
-                                }
-                                if size == 1 {
-                                    self.asm.mov_mem_reg8(b_reg, offset as i32, Reg::R11);
-                                } else if size == 2 {
-                                    self.asm.mov_mem_reg16(b_reg, offset as i32, Reg::R11);
-                                } else if size <= 4 {
-                                    self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R11);
-                                } else {
-                                    self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R11);
-                                }
-                            }
-                        }
-                        None => {
-                            if size == 16 {
-                                self.asm.mov_reg_mem(Reg::R11, Reg::R10, 0);
-                                self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R11);
-                                self.asm.mov_reg_mem(Reg::R11, Reg::R10, 8);
-                                self.asm.mov_mem_reg(b_reg, (offset + 8) as i32, Reg::R11);
-                            } else if size == 1 {
-                                self.asm.mov_mem_reg8(b_reg, offset as i32, Reg::R10);
-                            } else if size == 2 {
-                                self.asm.mov_mem_reg16(b_reg, offset as i32, Reg::R10);
-                            } else if size <= 4 {
-                                self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R10);
-                            } else {
-                                self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
                             }
                         }
                     }
-                } else if let ExprKind::IndexAccess(base, idx) = self.arena.exprs[target.0 as usize] {
+                    if !handled {
+                        let (offset, size) =
+                            if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
+                                self.sema.find_field_by_id(sid, fname)
+                            } else {
+                                let sname = self.resolve_expr_struct_name(base);
+                                self.sema.find_field(sname, fname)
+                            };
+                        self.asm.push_reg(val_reg);
+                        let b_reg = self.compile_expr(base);
+                        self.asm.pop_reg(Reg::R10);
+                        let is_f64 = target_ty == Some(SemType::F64);
+                        let is_f32 = target_ty == Some(SemType::F32);
+                        match op {
+                            Some(bop) => {
+                                if size == 1 {
+                                    self.asm.mov_reg_mem8(Reg::R11, b_reg, offset as i32);
+                                } else if size == 2 {
+                                    self.asm.mov_reg_mem16(Reg::R11, b_reg, offset as i32);
+                                } else if size <= 4 {
+                                    self.asm.mov_reg_mem32(Reg::R11, b_reg, offset as i32);
+                                } else {
+                                    self.asm.mov_reg_mem(Reg::R11, b_reg, offset as i32);
+                                }
+                                if is_f64 {
+                                    self.asm.movq_xmm_reg(0, Reg::R11);
+                                    self.asm.movq_xmm_reg(1, Reg::R10);
+                                    match bop {
+                                        BinaryOp::Add => self.asm.addsd(0, 1),
+                                        BinaryOp::Sub => self.asm.subsd(0, 1),
+                                        BinaryOp::Mul => self.asm.mulsd(0, 1),
+                                        BinaryOp::Div => self.asm.divsd(0, 1),
+                                        _ => {}
+                                    }
+                                    self.asm.movq_reg_xmm(Reg::R11, 0);
+                                    self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R11);
+                                } else if is_f32 {
+                                    self.asm.movd_xmm_reg(0, Reg::R11);
+                                    self.asm.movd_xmm_reg(1, Reg::R10);
+                                    match bop {
+                                        BinaryOp::Add => self.asm.addss(0, 1),
+                                        BinaryOp::Sub => self.asm.subss(0, 1),
+                                        BinaryOp::Mul => self.asm.mulss(0, 1),
+                                        BinaryOp::Div => self.asm.divss(0, 1),
+                                        _ => {}
+                                    }
+                                    self.asm.movd_reg_xmm(Reg::R11, 0);
+                                    self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R11);
+                                } else {
+                                    match bop {
+                                        BinaryOp::Add => self.asm.add_reg_reg(Reg::R11, Reg::R10),
+                                        BinaryOp::Sub => self.asm.sub_reg_reg(Reg::R11, Reg::R10),
+                                        BinaryOp::Mul => self.asm.imul_reg_reg(Reg::R11, Reg::R10),
+                                        _ => {}
+                                    }
+                                    if size == 1 {
+                                        self.asm.mov_mem_reg8(b_reg, offset as i32, Reg::R11);
+                                    } else if size == 2 {
+                                        self.asm.mov_mem_reg16(b_reg, offset as i32, Reg::R11);
+                                    } else if size <= 4 {
+                                        self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R11);
+                                    } else {
+                                        self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R11);
+                                    }
+                                }
+                            }
+                            None => {
+                                if size == 16 {
+                                    self.asm.mov_reg_mem(Reg::R11, Reg::R10, 0);
+                                    self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R11);
+                                    self.asm.mov_reg_mem(Reg::R11, Reg::R10, 8);
+                                    self.asm.mov_mem_reg(b_reg, (offset + 8) as i32, Reg::R11);
+                                } else if size == 1 {
+                                    self.asm.mov_mem_reg8(b_reg, offset as i32, Reg::R10);
+                                } else if size == 2 {
+                                    self.asm.mov_mem_reg16(b_reg, offset as i32, Reg::R10);
+                                } else if size <= 4 {
+                                    self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R10);
+                                } else {
+                                    self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
+                                }
+                            }
+                        }
+                    }
+                } else if let ExprKind::IndexAccess(base, idx) = self.arena.exprs[target.0 as usize]
+                {
                     self.asm.push_reg(val_reg);
                     let b_reg = self.compile_expr(base);
                     self.asm.push_reg(b_reg);
@@ -2695,35 +4064,42 @@ impl<'a> Compiler<'a> {
                     self.asm.emit_u8(0x72); // jb +2
                     self.asm.emit_u8(0x02);
                     self.asm.ud2();
-                        let elem_size = self.infer_slice_elem_size(base);
-                        self.asm.mov_reg_reg(Reg::Rcx, i_reg);
-                        self.asm.mov_reg_imm64(Reg::R11, elem_size as u64);
-                        self.asm.imul_reg_reg(Reg::Rcx, Reg::R11);
-                        self.asm.add_reg_reg(Reg::R8, Reg::Rcx);
-                        let is_struct_elem = if let Some(SemType::Slice(elem_id)) = self.infer_expr_sem_type(base) {
-                            matches!(self.sema.types.get(elem_id as usize), Some(SemType::Struct(_)))
+                    let elem_size = self.infer_slice_elem_size(base);
+                    self.asm.mov_reg_reg(Reg::Rcx, i_reg);
+                    self.asm.mov_reg_imm64(Reg::R11, elem_size as u64);
+                    self.asm.imul_reg_reg(Reg::Rcx, Reg::R11);
+                    self.asm.add_reg_reg(Reg::R8, Reg::Rcx);
+                    let is_struct_elem =
+                        if let Some(SemType::Slice(elem_id)) = self.infer_expr_sem_type(base) {
+                            matches!(
+                                self.sema.types.get(elem_id as usize),
+                                Some(SemType::Struct(_))
+                            )
                         } else {
                             false
                         };
-                        if is_struct_elem {
-                            let chunks = ((elem_size + 7) / 8) as i32;
-                            for c in 0..chunks {
-                                self.asm.mov_reg_mem(Reg::R11, Reg::R10, c * 8);
-                                self.asm.mov_mem_reg(Reg::R8, c * 8, Reg::R11);
-                            }
-                        } else if elem_size == 1 {
-                            self.asm.mov_mem_reg8(Reg::R8, 0, Reg::R10);
-                        } else if elem_size == 2 {
-                            self.asm.mov_mem_reg16(Reg::R8, 0, Reg::R10);
-                        } else if elem_size <= 4 {
-                            self.asm.mov_mem_reg32(Reg::R8, 0, Reg::R10);
-                        } else {
-                            self.asm.mov_mem_reg(Reg::R8, 0, Reg::R10);
+                    if is_struct_elem {
+                        let chunks = ((elem_size + 7) / 8) as i32;
+                        for c in 0..chunks {
+                            self.asm.mov_reg_mem(Reg::R11, Reg::R10, c * 8);
+                            self.asm.mov_mem_reg(Reg::R8, c * 8, Reg::R11);
                         }
+                    } else if elem_size == 1 {
+                        self.asm.mov_mem_reg8(Reg::R8, 0, Reg::R10);
+                    } else if elem_size == 2 {
+                        self.asm.mov_mem_reg16(Reg::R8, 0, Reg::R10);
+                    } else if elem_size <= 4 {
+                        self.asm.mov_mem_reg32(Reg::R8, 0, Reg::R10);
+                    } else {
+                        self.asm.mov_mem_reg(Reg::R8, 0, Reg::R10);
                     }
                 }
+            }
             StmtKind::Return(opt_expr) => {
-                let ret_ty = self.current_func_id.and_then(|fid| self.sema.functions.get(fid as usize)).map(|f| f.ret_type);
+                let ret_ty = self
+                    .current_func_id
+                    .and_then(|fid| self.sema.functions.get(fid as usize))
+                    .map(|f| f.ret_type);
                 let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
                 if let Some(expr) = opt_expr {
                     if is_two_word {
@@ -2758,9 +4134,15 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
                     self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
                     self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
                     if is_two_word {
                         self.asm.pop_reg(Reg::Rdx);
                     }
@@ -2777,7 +4159,11 @@ impl<'a> Compiler<'a> {
             StmtKind::Break => {
                 if let Some(ctx) = self.loop_stack.last() {
                     if self.scope_cleanups.len() > ctx.scope_cleanup_depth {
-                        for cleanup in self.scope_cleanups[ctx.scope_cleanup_depth..].to_vec().iter().rev() {
+                        for cleanup in self.scope_cleanups[ctx.scope_cleanup_depth..]
+                            .to_vec()
+                            .iter()
+                            .rev()
+                        {
                             self.emit_scope_exit(cleanup);
                         }
                     }
@@ -2791,7 +4177,11 @@ impl<'a> Compiler<'a> {
             StmtKind::Continue => {
                 if let Some(ctx) = self.loop_stack.last() {
                     if self.scope_cleanups.len() > ctx.scope_cleanup_depth {
-                        for cleanup in self.scope_cleanups[ctx.scope_cleanup_depth..].to_vec().iter().rev() {
+                        for cleanup in self.scope_cleanups[ctx.scope_cleanup_depth..]
+                            .to_vec()
+                            .iter()
+                            .rev()
+                        {
                             self.emit_scope_exit(cleanup);
                         }
                     }
@@ -2807,7 +4197,12 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            StmtKind::Loop { var, range, body, where_cond } => {
+            StmtKind::Loop {
+                var,
+                range,
+                body,
+                where_cond,
+            } => {
                 if var.1 == 0 && range.0 == u32::MAX {
                     let loop_start = self.asm.code.len();
                     self.loop_stack.push(LoopContext {
@@ -2835,10 +4230,14 @@ impl<'a> Compiler<'a> {
                     let loop_exit = self.asm.new_label();
                     self.asm.bind_label(loop_start);
 
-                    self.compile_expr_to(range, Dest::Branch {
-                        on_true: BranchTarget::Fallthrough,
-                        on_false: BranchTarget::Jump(loop_exit),
-                    }, Some(SemType::Bool));
+                    self.compile_expr_to(
+                        range,
+                        Dest::Branch {
+                            on_true: BranchTarget::Fallthrough,
+                            on_false: BranchTarget::Jump(loop_exit),
+                        },
+                        Some(SemType::Bool),
+                    );
 
                     let continue_offset = self.asm.code.len();
                     self.loop_stack.push(LoopContext {
@@ -2870,12 +4269,18 @@ impl<'a> Compiler<'a> {
                                 match self.arena.exprs[range.0 as usize] {
                                     ExprKind::Call(_, args) => {
                                         let act = self.arena.expr_slice(args);
-                                        if !act.is_empty() { Some(act[0]) } else { None }
+                                        if !act.is_empty() {
+                                            Some(act[0])
+                                        } else {
+                                            None
+                                        }
                                     }
                                     ExprKind::MethodCall(base, _, _) => Some(base),
                                     _ => None,
                                 }
-                            } else { None };
+                            } else {
+                                None
+                            };
                             Some((sid, opt_tgt))
                         }
                         _ => {
@@ -2884,25 +4289,43 @@ impl<'a> Compiler<'a> {
                                     ExprKind::Call(callee, args) => {
                                         let actual = self.arena.expr_slice(args);
                                         if !actual.is_empty() {
-                                            if let ExprKind::Ident(cs, cl) = self.arena.exprs[callee.0 as usize] {
-                                                let cname = &self.src[cs as usize..cs as usize + cl as usize];
+                                            if let ExprKind::Ident(cs, cl) =
+                                                self.arena.exprs[callee.0 as usize]
+                                            {
+                                                let cname = &self.src
+                                                    [cs as usize..cs as usize + cl as usize];
                                                 if cname == "fields_of" {
-                                                    match self.resolve_expr_reflect_target(actual[0]) {
-                                                        Some(SemType::Struct(sid)) => Some((sid, Some(actual[0]))),
+                                                    match self
+                                                        .resolve_expr_reflect_target(actual[0])
+                                                    {
+                                                        Some(SemType::Struct(sid)) => {
+                                                            Some((sid, Some(actual[0])))
+                                                        }
                                                         _ => None,
                                                     }
-                                                } else { None }
-                                            } else { None }
-                                        } else { None }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
                                     }
                                     ExprKind::MethodCall(base, field_span, _) => {
-                                        let mname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                                        let mname = &self.src[field_span.0 as usize
+                                            ..field_span.0 as usize + field_span.1 as usize];
                                         if mname == "fields_of" {
                                             match self.resolve_expr_reflect_target(base) {
-                                                Some(SemType::Struct(sid)) => Some((sid, Some(base))),
+                                                Some(SemType::Struct(sid)) => {
+                                                    Some((sid, Some(base)))
+                                                }
                                                 _ => None,
                                             }
-                                        } else { None }
+                                        } else {
+                                            None
+                                        }
                                     }
                                     _ => None,
                                 }
@@ -2916,7 +4339,9 @@ impl<'a> Compiler<'a> {
                         if (sid as usize) < self.sema.structs.len() {
                             let base_loc = if let Some(target) = opt_target_expr {
                                 if let Some(SemType::Struct(_)) = self.infer_expr_sem_type(target) {
-                                    if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
+                                    if let ExprKind::Ident(s, l) =
+                                        self.arena.exprs[target.0 as usize]
+                                    {
                                         let tname = &self.src[s as usize..s as usize + l as usize];
                                         if let Some(&loc) = self.var_map.get(tname) {
                                             Some(loc)
@@ -2924,8 +4349,12 @@ impl<'a> Compiler<'a> {
                                             let b_reg = self.compile_expr(target);
                                             let loc = self.reg_alloc.alloc_var();
                                             match loc {
-                                                VarLoc::Register(r) => self.asm.mov_reg_reg(r, b_reg),
-                                                VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, b_reg),
+                                                VarLoc::Register(r) => {
+                                                    self.asm.mov_reg_reg(r, b_reg)
+                                                }
+                                                VarLoc::Stack(off) => {
+                                                    self.asm.mov_mem_reg(Reg::Rbp, -off, b_reg)
+                                                }
                                             }
                                             Some(loc)
                                         }
@@ -2934,7 +4363,9 @@ impl<'a> Compiler<'a> {
                                         let loc = self.reg_alloc.alloc_var();
                                         match loc {
                                             VarLoc::Register(r) => self.asm.mov_reg_reg(r, b_reg),
-                                            VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, b_reg),
+                                            VarLoc::Stack(off) => {
+                                                self.asm.mov_mem_reg(Reg::Rbp, -off, b_reg)
+                                            }
                                         }
                                         Some(loc)
                                     }
@@ -2946,7 +4377,18 @@ impl<'a> Compiler<'a> {
                             };
 
                             let sdef = &self.sema.structs[sid as usize];
-                            let fields: Vec<(String, u32, u32, SemType)> = sdef.fields.iter().map(|f| (f.name.to_string(), f.offset as u32, f.ty.size_bytes(self.sema) as u32, f.ty)).collect();
+                            let fields: Vec<(String, u32, u32, SemType)> = sdef
+                                .fields
+                                .iter()
+                                .map(|f| {
+                                    (
+                                        f.name.to_string(),
+                                        f.offset as u32,
+                                        f.ty.size_bytes(self.sema) as u32,
+                                        f.ty,
+                                    )
+                                })
+                                .collect();
                             for f in &fields {
                                 self.active_field_unrolls.push(ActiveFieldUnroll {
                                     var_name: vname.to_string(),
@@ -2967,15 +4409,23 @@ impl<'a> Compiler<'a> {
 
                     let loc = self.reg_alloc.alloc_var();
                     self.var_map.insert(vname, loc);
-                    self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
+                    self.var_states
+                        .insert(vname, (crate::sema::VarState::Init, 0));
 
                     let opt_slice_elem_ty = match self.infer_expr_sem_type(range) {
-                        Some(SemType::Slice(elem_id)) => {
-                            Some(self.sema.types.get(elem_id as usize).copied().unwrap_or(SemType::I32))
-                        }
+                        Some(SemType::Slice(elem_id)) => Some(
+                            self.sema
+                                .types
+                                .get(elem_id as usize)
+                                .copied()
+                                .unwrap_or(SemType::I32),
+                        ),
                         Some(SemType::Struct(sid)) => {
                             if let Some(sdef) = self.sema.structs.get(sid as usize) {
-                                if sdef.name.contains("Slice") || (sdef.fields.len() == 2 && sdef.fields[0].name.as_ref() == "ptr") {
+                                if sdef.name.contains("Slice")
+                                    || (sdef.fields.len() == 2
+                                        && sdef.fields[0].name.as_ref() == "ptr")
+                                {
                                     Some(SemType::I32)
                                 } else {
                                     None
@@ -2987,7 +4437,9 @@ impl<'a> Compiler<'a> {
                         _ => None,
                     };
 
-                    if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) = self.arena.exprs[range.0 as usize] {
+                    if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) =
+                        self.arena.exprs[range.0 as usize]
+                    {
                         self.var_types.insert(vname, SemType::I32);
                         let start_reg = self.compile_expr(start_expr);
                         match loc {
@@ -3004,7 +4456,9 @@ impl<'a> Compiler<'a> {
 
                         let loop_start = self.asm.code.len();
                         match (loc, end_loc) {
-                            (VarLoc::Register(r), VarLoc::Register(er)) => self.asm.cmp_reg_reg(r, er),
+                            (VarLoc::Register(r), VarLoc::Register(er)) => {
+                                self.asm.cmp_reg_reg(r, er)
+                            }
                             (VarLoc::Register(r), VarLoc::Stack(eoff)) => {
                                 self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -eoff);
                                 self.asm.cmp_reg_reg(r, Reg::R10);
@@ -3059,7 +4513,8 @@ impl<'a> Compiler<'a> {
 
                         let loop_end = self.asm.code.len();
                         let rel = (loop_end as i64 - (jge_offset as i64 + 6)) as i32;
-                        self.asm.code[jge_offset + 2..jge_offset + 6].copy_from_slice(&rel.to_le_bytes());
+                        self.asm.code[jge_offset + 2..jge_offset + 6]
+                            .copy_from_slice(&rel.to_le_bytes());
                         if let Some(ctx) = self.loop_stack.pop() {
                             for p in ctx.break_patches {
                                 let rel = (loop_end as i64 - (p as i64 + 5)) as i32;
@@ -3104,7 +4559,9 @@ impl<'a> Compiler<'a> {
 
                         let loop_start = self.asm.code.len();
                         match (idx_loc, len_loc) {
-                            (VarLoc::Register(ir), VarLoc::Register(lr)) => self.asm.cmp_reg_reg(ir, lr),
+                            (VarLoc::Register(ir), VarLoc::Register(lr)) => {
+                                self.asm.cmp_reg_reg(ir, lr)
+                            }
                             (VarLoc::Register(ir), VarLoc::Stack(loff)) => {
                                 self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -loff);
                                 self.asm.cmp_reg_reg(ir, Reg::R10);
@@ -3139,7 +4596,9 @@ impl<'a> Compiler<'a> {
                         if is_struct_elem {
                             match loc {
                                 VarLoc::Register(r) => self.asm.mov_reg_reg(r, Reg::R11),
-                                VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R11),
+                                VarLoc::Stack(off) => {
+                                    self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R11)
+                                }
                             }
                         } else {
                             if elem_size == 1 {
@@ -3153,7 +4612,9 @@ impl<'a> Compiler<'a> {
                             }
                             match loc {
                                 VarLoc::Register(r) => self.asm.mov_reg_reg(r, Reg::R10),
-                                VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R10),
+                                VarLoc::Stack(off) => {
+                                    self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R10)
+                                }
                             }
                         }
 
@@ -3193,7 +4654,8 @@ impl<'a> Compiler<'a> {
 
                         let loop_end = self.asm.code.len();
                         let rel = (loop_end as i64 - (jge_offset as i64 + 6)) as i32;
-                        self.asm.code[jge_offset + 2..jge_offset + 6].copy_from_slice(&rel.to_le_bytes());
+                        self.asm.code[jge_offset + 2..jge_offset + 6]
+                            .copy_from_slice(&rel.to_le_bytes());
                         if let Some(ctx) = self.loop_stack.pop() {
                             for p in ctx.break_patches {
                                 let rel = (loop_end as i64 - (p as i64 + 5)) as i32;
@@ -3225,7 +4687,9 @@ impl<'a> Compiler<'a> {
 
                         let loop_start = self.asm.code.len();
                         match (loc, end_loc) {
-                            (VarLoc::Register(r), VarLoc::Register(er)) => self.asm.cmp_reg_reg(r, er),
+                            (VarLoc::Register(r), VarLoc::Register(er)) => {
+                                self.asm.cmp_reg_reg(r, er)
+                            }
                             (VarLoc::Register(r), VarLoc::Stack(eoff)) => {
                                 self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -eoff);
                                 self.asm.cmp_reg_reg(r, Reg::R10);
@@ -3280,7 +4744,8 @@ impl<'a> Compiler<'a> {
 
                         let loop_end = self.asm.code.len();
                         let rel = (loop_end as i64 - (jge_offset as i64 + 6)) as i32;
-                        self.asm.code[jge_offset + 2..jge_offset + 6].copy_from_slice(&rel.to_le_bytes());
+                        self.asm.code[jge_offset + 2..jge_offset + 6]
+                            .copy_from_slice(&rel.to_le_bytes());
                         if let Some(ctx) = self.loop_stack.pop() {
                             for p in ctx.break_patches {
                                 let rel = (loop_end as i64 - (p as i64 + 5)) as i32;
@@ -3308,9 +4773,15 @@ impl<'a> Compiler<'a> {
                     let off = self.scope_tasks[i];
                     self.asm.mov_reg_mem(Reg::Rcx, Reg::Rbp, -off);
                     self.asm.mov_reg_imm64(Reg::R11, host_join as u64);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
                 }
                 self.scope_tasks.truncate(prev_tasks);
             }
@@ -3323,7 +4794,9 @@ impl<'a> Compiler<'a> {
                 };
                 let span_id = crate::profiler::GLOBAL_REGISTRY.register(
                     span_name,
-                    self.file_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                    self.file_name
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
                     0,
                     0,
                 );
@@ -3333,9 +4806,15 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
                     self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
                     self.asm.mov_reg_imm64(Reg::R11, enter_addr as u64);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
 
                     for &b in self.arena.stmt_slice(body) {
                         self.compile_stmt(b);
@@ -3345,9 +4824,15 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
                     self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
                     self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
                 } else {
                     for &b in self.arena.stmt_slice(body) {
                         self.compile_stmt(b);
@@ -3357,7 +4842,10 @@ impl<'a> Compiler<'a> {
             StmtKind::Parallel { body } => {
                 for (_, k, (_, bc)) in &self.var_states.entries {
                     if *bc > 0 {
-                        self.errors.push(format!("Active borrow of {} cannot cross suspension point", k));
+                        self.errors.push(format!(
+                            "Active borrow of {} cannot cross suspension point",
+                            k
+                        ));
                         break;
                     }
                 }
@@ -3381,7 +4869,12 @@ impl<'a> Compiler<'a> {
                             if let ExprKind::Ident(cs, cl) = self.arena.exprs[callee.0 as usize] {
                                 let cname = &self.src[cs as usize..cs as usize + cl as usize];
                                 if let Some(&sys_id) = self.sema.sys_map.get(cname) {
-                                    let mask = self.sema.get_or_compute_sys_mask(sys_id, self.arena, self.src, self.tokens);
+                                    let mask = self.sema.get_or_compute_sys_mask(
+                                        sys_id,
+                                        self.arena,
+                                        self.src,
+                                        self.tokens,
+                                    );
                                     dispatched_sys.push((cname, mask));
                                 }
                             }
@@ -3405,7 +4898,9 @@ impl<'a> Compiler<'a> {
                 let stmts = self.arena.stmt_slice(body);
                 for &b in stmts {
                     match self.arena.stmts[b.0 as usize] {
-                        StmtKind::Expr(e) if matches!(self.arena.exprs[e.0 as usize], ExprKind::Call(..)) => {
+                        StmtKind::Expr(e)
+                            if matches!(self.arena.exprs[e.0 as usize], ExprKind::Call(..)) =>
+                        {
                             self.compile_spawn(e);
                         }
                         _ => self.compile_stmt(b),
@@ -3416,16 +4911,26 @@ impl<'a> Compiler<'a> {
                     let off = self.scope_tasks[i];
                     self.asm.mov_reg_mem(Reg::Rcx, Reg::Rbp, -off);
                     self.asm.mov_reg_imm64(Reg::R11, host_join as u64);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
                 }
                 self.scope_tasks.truncate(prev_tasks);
             }
-            StmtKind::ParallelLoop { var, range, body, .. } => {
+            StmtKind::ParallelLoop {
+                var, range, body, ..
+            } => {
                 let vname = &self.src[var.0 as usize..var.0 as usize + var.1 as usize];
 
-                if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) = self.arena.exprs[range.0 as usize] {
+                if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) =
+                    self.arena.exprs[range.0 as usize]
+                {
                     for (_, _k, v) in self.var_map.entries.iter_mut() {
                         if let VarLoc::Register(r) = *v {
                             let off = self.reg_alloc.alloc_stack_bytes(16);
@@ -3447,14 +4952,22 @@ impl<'a> Compiler<'a> {
 
                     self.asm.mov_reg_reg(Reg::R8, Reg::Rbp);
 
-                    self.asm.emit_u8(0x4C); self.asm.emit_u8(0x8D); self.asm.emit_u8(0x0D);
+                    self.asm.emit_u8(0x4C);
+                    self.asm.emit_u8(0x8D);
+                    self.asm.emit_u8(0x0D);
                     let lea_patch = self.asm.code.len();
                     self.asm.emit_u32(0);
 
                     self.asm.mov_reg_imm64(Reg::R11, host_par_for as u64);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
 
                     let jmp_after = self.asm.code.len();
                     self.asm.jmp_rel32(0);
@@ -3507,7 +5020,9 @@ impl<'a> Compiler<'a> {
                     let worker_loop_end = self.asm.code.len();
                     if let Some(ctx) = self.loop_stack.pop() {
                         for p in ctx.break_patches {
-                            let rel = (worker_loop_end as i64 - (p as i64 + if p == exit_jge { 6 } else { 5 })) as i32;
+                            let rel = (worker_loop_end as i64
+                                - (p as i64 + if p == exit_jge { 6 } else { 5 }))
+                                as i32;
                             let off = if p == exit_jge { p + 2 } else { p + 1 };
                             self.asm.code[off..off + 4].copy_from_slice(&rel.to_le_bytes());
                         }
@@ -3529,8 +5044,13 @@ impl<'a> Compiler<'a> {
                     self.asm.code[jmp_after + 1..jmp_after + 5].copy_from_slice(&rel.to_le_bytes());
                 }
             }
-            StmtKind::With { is_mut, target, body } => {
-                let is_bare_ident = matches!(self.arena.exprs[target.0 as usize], ExprKind::Ident(..));
+            StmtKind::With {
+                is_mut,
+                target,
+                body,
+            } => {
+                let is_bare_ident =
+                    matches!(self.arena.exprs[target.0 as usize], ExprKind::Ident(..));
                 let target_name = if is_bare_ident {
                     if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
                         Some(&self.src[s as usize..s as usize + l as usize])
@@ -3543,7 +5063,9 @@ impl<'a> Compiler<'a> {
                 let is_borrow_block = if let Some(tname) = target_name {
                     let var_ty = self.var_types.get(tname).copied();
                     let type_name = var_ty.and_then(|ty| self.sema.type_name_of(ty));
-                    let has_scope = type_name.and_then(|tn| self.sema.find_scope_binding(tn)).is_some();
+                    let has_scope = type_name
+                        .and_then(|tn| self.sema.find_scope_binding(tn))
+                        .is_some();
                     !has_scope
                 } else {
                     false
@@ -3553,7 +5075,8 @@ impl<'a> Compiler<'a> {
                     let tname = target_name.unwrap();
                     if let Some(&(st, bc)) = self.var_states.get(tname) {
                         if is_mut && bc > 0 {
-                            self.errors.push(format!("Active mutable borrow of {} already exists", tname));
+                            self.errors
+                                .push(format!("Active mutable borrow of {} already exists", tname));
                         }
                         self.var_states.insert(tname, (st, bc + 1));
                     }
@@ -3570,7 +5093,9 @@ impl<'a> Compiler<'a> {
                     let (receiver_expr, enter_fname) = self.extract_scope_info(target);
                     let enter_res = self.compile_expr(target);
 
-                    let cleanup = if let Some(exit_fid) = self.resolve_scope_exit(receiver_expr, enter_fname) {
+                    let cleanup = if let Some(exit_fid) =
+                        self.resolve_scope_exit(receiver_expr, enter_fname)
+                    {
                         let recv_expr = receiver_expr.unwrap_or(target);
                         let mut token_stack_offset = None;
                         if self.sema.functions[exit_fid as usize].params.len() >= 2 {
@@ -3605,7 +5130,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn extract_scope_info(&self, expr_id: ExprId) -> (Option<ExprId>, Option<&'a str>) {
-        if matches!(self.arena.exprs[expr_id.0 as usize], ExprKind::MethodCall(..) | ExprKind::Call(..)) {
+        if matches!(
+            self.arena.exprs[expr_id.0 as usize],
+            ExprKind::MethodCall(..) | ExprKind::Call(..)
+        ) {
             if let Some((root, fid, _)) = self.try_unravel_set_call(expr_id) {
                 let fname = self.sema.functions[fid as usize].name.as_str();
                 match root {
@@ -3632,7 +5160,11 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn resolve_scope_exit(&self, receiver_expr: Option<ExprId>, enter_fname: Option<&str>) -> Option<u32> {
+    fn resolve_scope_exit(
+        &self,
+        receiver_expr: Option<ExprId>,
+        enter_fname: Option<&str>,
+    ) -> Option<u32> {
         if let Some(rexpr) = receiver_expr {
             if let Some(ty) = self.infer_expr_sem_type(rexpr) {
                 if let Some(tname) = self.sema.type_name_of(ty) {
@@ -3688,7 +5220,10 @@ impl<'a> Compiler<'a> {
         self.asm.emit_u8(0x20);
     }
 
-    fn try_unravel_set_call(&self, expr_id: ExprId) -> Option<(SetCallRoot, u32, Vec<(&'a str, ExprId)>)> {
+    fn try_unravel_set_call(
+        &self,
+        expr_id: ExprId,
+    ) -> Option<(SetCallRoot, u32, Vec<(&'a str, ExprId)>)> {
         let mut curr = expr_id;
         let mut setters = Vec::new();
 
@@ -3700,7 +5235,9 @@ impl<'a> Compiler<'a> {
                     if let Some(&fid) = self.sema.fn_map.get(mname) {
                         let fdef = &self.sema.functions[fid as usize];
                         if !fdef.set_params.is_empty() {
-                            let all_match = setters.iter().all(|(s, _)| fdef.set_params.iter().any(|p| p.name == *s));
+                            let all_match = setters
+                                .iter()
+                                .all(|(s, _)| fdef.set_params.iter().any(|p| p.name == *s));
                             if all_match {
                                 setters.reverse();
                                 return Some((SetCallRoot::Method(base, margs), fid, setters));
@@ -3722,7 +5259,9 @@ impl<'a> Compiler<'a> {
                         if let Some(&fid) = self.sema.fn_map.get(fname) {
                             let fdef = &self.sema.functions[fid as usize];
                             if !fdef.set_params.is_empty() {
-                                let all_match = setters.iter().all(|(s, _)| fdef.set_params.iter().any(|p| p.name == *s));
+                                let all_match = setters
+                                    .iter()
+                                    .all(|(s, _)| fdef.set_params.iter().any(|p| p.name == *s));
                                 if all_match {
                                     setters.reverse();
                                     return Some((SetCallRoot::Direct(args), fid, setters));
@@ -3813,7 +5352,8 @@ impl<'a> Compiler<'a> {
 
         // 4. Pass config block pointer in register if pos_count < 4
         if pos_count < param_regs.len() {
-            self.asm.lea_reg_mem(param_regs[pos_count], Reg::Rbp, -desc_off);
+            self.asm
+                .lea_reg_mem(param_regs[pos_count], Reg::Rbp, -desc_off);
         }
 
         // 5. Emit call
@@ -3861,7 +5401,12 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    pub fn compile_reflect_intrinsic_for_type(&mut self, intrinsic: crate::sema::ReflectIntrinsic, target_ty: SemType, args: &[ExprId]) -> Reg {
+    pub fn compile_reflect_intrinsic_for_type(
+        &mut self,
+        intrinsic: crate::sema::ReflectIntrinsic,
+        target_ty: SemType,
+        args: &[ExprId],
+    ) -> Reg {
         use crate::sema::ReflectIntrinsic;
         match intrinsic {
             ReflectIntrinsic::TypeName => {
@@ -3919,14 +5464,22 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ReflectIntrinsic::FieldName => {
-                let idx = if args.len() > 1 { self.eval_const_int(args[1]).unwrap_or(0) as usize } else { 0 };
+                let idx = if args.len() > 1 {
+                    self.eval_const_int(args[1]).unwrap_or(0) as usize
+                } else {
+                    0
+                };
                 let fname: &str = match target_ty {
-                    SemType::Struct(sid) => {
-                        self.sema.structs[sid as usize].fields.get(idx).map(|f| f.name.as_ref()).unwrap_or("")
-                    }
-                    SemType::Table(tid) => {
-                        self.sema.tables[tid as usize].columns.get(idx).map(|c| c.name.as_str()).unwrap_or("")
-                    }
+                    SemType::Struct(sid) => self.sema.structs[sid as usize]
+                        .fields
+                        .get(idx)
+                        .map(|f| f.name.as_ref())
+                        .unwrap_or(""),
+                    SemType::Table(tid) => self.sema.tables[tid as usize]
+                        .columns
+                        .get(idx)
+                        .map(|c| c.name.as_str())
+                        .unwrap_or(""),
                     _ => "",
                 };
                 let ptr = self.intern_string_literal(fname);
@@ -3934,22 +5487,34 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ReflectIntrinsic::FieldOffset => {
-                let idx = if args.len() > 1 { self.eval_const_int(args[1]).unwrap_or(0) as usize } else { 0 };
+                let idx = if args.len() > 1 {
+                    self.eval_const_int(args[1]).unwrap_or(0) as usize
+                } else {
+                    0
+                };
                 let off = match target_ty {
-                    SemType::Struct(sid) => {
-                        self.sema.structs[sid as usize].fields.get(idx).map(|f| f.offset).unwrap_or(0)
-                    }
+                    SemType::Struct(sid) => self.sema.structs[sid as usize]
+                        .fields
+                        .get(idx)
+                        .map(|f| f.offset)
+                        .unwrap_or(0),
                     _ => 0,
                 };
                 self.asm.mov_reg_imm64(Reg::Rax, off as u64);
                 Reg::Rax
             }
             ReflectIntrinsic::FieldType => {
-                let idx = if args.len() > 1 { self.eval_const_int(args[1]).unwrap_or(0) as usize } else { 0 };
+                let idx = if args.len() > 1 {
+                    self.eval_const_int(args[1]).unwrap_or(0) as usize
+                } else {
+                    0
+                };
                 let elem_tid = match target_ty {
-                    SemType::Struct(sid) => {
-                        self.sema.structs[sid as usize].fields.get(idx).map(|f| self.sema.type_id_of(f.ty)).unwrap_or(0)
-                    }
+                    SemType::Struct(sid) => self.sema.structs[sid as usize]
+                        .fields
+                        .get(idx)
+                        .map(|f| self.sema.type_id_of(f.ty))
+                        .unwrap_or(0),
                     _ => 0,
                 };
                 self.asm.mov_reg_imm64(Reg::Rax, elem_tid as u64);
@@ -3965,14 +5530,22 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ReflectIntrinsic::VariantName => {
-                let idx = if args.len() > 1 { self.eval_const_int(args[1]).unwrap_or(0) as usize } else { 0 };
+                let idx = if args.len() > 1 {
+                    self.eval_const_int(args[1]).unwrap_or(0) as usize
+                } else {
+                    0
+                };
                 let vname: &str = match target_ty {
-                    SemType::Enum(eid) => {
-                        self.sema.enums[eid as usize].variants.get(idx).map(|v| v.name.as_str()).unwrap_or("")
-                    }
-                    SemType::Flags(fid) => {
-                        self.sema.flags[fid as usize].variants.get(idx).map(|v| v.name.as_str()).unwrap_or("")
-                    }
+                    SemType::Enum(eid) => self.sema.enums[eid as usize]
+                        .variants
+                        .get(idx)
+                        .map(|v| v.name.as_str())
+                        .unwrap_or(""),
+                    SemType::Flags(fid) => self.sema.flags[fid as usize]
+                        .variants
+                        .get(idx)
+                        .map(|v| v.name.as_str())
+                        .unwrap_or(""),
                     _ => "",
                 };
                 let ptr = self.intern_string_literal(vname);
@@ -3980,14 +5553,22 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ReflectIntrinsic::VariantValue => {
-                let idx = if args.len() > 1 { self.eval_const_int(args[1]).unwrap_or(0) as usize } else { 0 };
+                let idx = if args.len() > 1 {
+                    self.eval_const_int(args[1]).unwrap_or(0) as usize
+                } else {
+                    0
+                };
                 let val = match target_ty {
-                    SemType::Enum(eid) => {
-                        self.sema.enums[eid as usize].variants.get(idx).map(|v| v.discriminant as u64).unwrap_or(0)
-                    }
-                    SemType::Flags(fid) => {
-                        self.sema.flags[fid as usize].variants.get(idx).map(|v| v.value).unwrap_or(0)
-                    }
+                    SemType::Enum(eid) => self.sema.enums[eid as usize]
+                        .variants
+                        .get(idx)
+                        .map(|v| v.discriminant as u64)
+                        .unwrap_or(0),
+                    SemType::Flags(fid) => self.sema.flags[fid as usize]
+                        .variants
+                        .get(idx)
+                        .map(|v| v.value)
+                        .unwrap_or(0),
                     _ => 0,
                 };
                 self.asm.mov_reg_imm64(Reg::Rax, val);
@@ -4002,11 +5583,17 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ReflectIntrinsic::ColumnName => {
-                let idx = if args.len() > 1 { self.eval_const_int(args[1]).unwrap_or(0) as usize } else { 0 };
+                let idx = if args.len() > 1 {
+                    self.eval_const_int(args[1]).unwrap_or(0) as usize
+                } else {
+                    0
+                };
                 let cname: &str = match target_ty {
-                    SemType::Table(tid) => {
-                        self.sema.tables[tid as usize].columns.get(idx).map(|c| c.name.as_str()).unwrap_or("")
-                    }
+                    SemType::Table(tid) => self.sema.tables[tid as usize]
+                        .columns
+                        .get(idx)
+                        .map(|c| c.name.as_str())
+                        .unwrap_or(""),
                     _ => "",
                 };
                 let ptr = self.intern_string_literal(cname);
@@ -4014,11 +5601,17 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ReflectIntrinsic::ColumnSize => {
-                let idx = if args.len() > 1 { self.eval_const_int(args[1]).unwrap_or(0) as usize } else { 0 };
+                let idx = if args.len() > 1 {
+                    self.eval_const_int(args[1]).unwrap_or(0) as usize
+                } else {
+                    0
+                };
                 let sz = match target_ty {
-                    SemType::Table(tid) => {
-                        self.sema.tables[tid as usize].columns.get(idx).map(|c| c.ty.size_bytes(self.sema)).unwrap_or(0)
-                    }
+                    SemType::Table(tid) => self.sema.tables[tid as usize]
+                        .columns
+                        .get(idx)
+                        .map(|c| c.ty.size_bytes(self.sema))
+                        .unwrap_or(0),
                     _ => 0,
                 };
                 self.asm.mov_reg_imm64(Reg::Rax, sz as u64);
@@ -4031,20 +5624,33 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    pub fn compile_reflect_intrinsic(&mut self, intrinsic: crate::sema::ReflectIntrinsic, args: &[ExprId]) -> Reg {
+    pub fn compile_reflect_intrinsic(
+        &mut self,
+        intrinsic: crate::sema::ReflectIntrinsic,
+        args: &[ExprId],
+    ) -> Reg {
         if args.is_empty() {
             self.asm.mov_reg_imm64(Reg::Rax, 0);
             return Reg::Rax;
         }
-        let target_ty = self.resolve_expr_reflect_target(args[0]).unwrap_or(SemType::Void);
+        let target_ty = self
+            .resolve_expr_reflect_target(args[0])
+            .unwrap_or(SemType::Void);
         self.compile_reflect_intrinsic_for_type(intrinsic, target_ty, args)
     }
 
-    fn compile_math_intrinsic(&mut self, intrinsic: crate::sema::MathIntrinsic, args: &[ExprId], expected_ty: Option<SemType>) -> Reg {
+    fn compile_math_intrinsic(
+        &mut self,
+        intrinsic: crate::sema::MathIntrinsic,
+        args: &[ExprId],
+        expected_ty: Option<SemType>,
+    ) -> Reg {
         use crate::sema::MathIntrinsic;
         match intrinsic {
             MathIntrinsic::Sqrt => {
-                let op_ty = expected_ty.or_else(|| self.infer_expr_sem_type(args[0])).unwrap_or(SemType::F32);
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .unwrap_or(SemType::F32);
                 let r = self.compile_expr_with_type(args[0], Some(op_ty));
                 if op_ty == SemType::F64 {
                     self.asm.movq_xmm_reg(0, r);
@@ -4101,7 +5707,9 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             MathIntrinsic::Abs => {
-                let op_ty = expected_ty.or_else(|| self.infer_expr_sem_type(args[0])).unwrap_or(SemType::I32);
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .unwrap_or(SemType::I32);
                 let r = self.compile_expr_with_type(args[0], Some(op_ty));
                 if op_ty == SemType::F64 {
                     self.asm.mov_reg_imm64(Reg::R11, 0x7FFFFFFFFFFFFFFF);
@@ -4126,7 +5734,8 @@ impl<'a> Compiler<'a> {
                     .or_else(|| self.infer_expr_sem_type(args[2]))
                     .unwrap_or(SemType::I32);
                 let max_args = [args[0], args[1]];
-                let max_reg = self.compile_math_intrinsic(MathIntrinsic::Max, &max_args, Some(op_ty));
+                let max_reg =
+                    self.compile_math_intrinsic(MathIntrinsic::Max, &max_args, Some(op_ty));
                 self.asm.push_reg(max_reg);
                 let high_reg = self.compile_expr_with_type(args[2], Some(op_ty));
                 self.asm.pop_reg(Reg::R10);
@@ -4162,7 +5771,9 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_reg_reg(Reg::Rcx, b_reg);
                 }
                 self.asm.mov_reg_reg(Reg::Rdi, Reg::Rcx);
-                let host_addr = self.get_host_symbol("neolang_str_len").expect("neolang_str_len found");
+                let host_addr = self
+                    .get_host_symbol("neolang_str_len")
+                    .expect("neolang_str_len found");
                 self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
                 self.asm.sub_rsp_imm(32);
                 self.asm.call_reg(Reg::R11);
@@ -4280,128 +5891,203 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_expr_to(&mut self, expr_id: ExprId, dest: Dest, expected_ty: Option<SemType>) -> Option<Reg> {
+    fn compile_expr_to(
+        &mut self,
+        expr_id: ExprId,
+        dest: Dest,
+        expected_ty: Option<SemType>,
+    ) -> Option<Reg> {
         if (expr_id.0 as usize) >= self.arena.exprs.len() {
             return self.place_in_dest(Reg::Rax, dest);
         }
 
         match self.arena.exprs[expr_id.0 as usize] {
-            ExprKind::BoolLit(b) => {
-                match dest {
-                    Dest::Branch { on_true, on_false } => {
-                        if b {
-                            self.asm.emit_jmp_to(on_true);
-                        } else {
-                            self.asm.emit_jmp_to(on_false);
-                        }
-                        None
+            ExprKind::BoolLit(b) => match dest {
+                Dest::Branch { on_true, on_false } => {
+                    if b {
+                        self.asm.emit_jmp_to(on_true);
+                    } else {
+                        self.asm.emit_jmp_to(on_false);
                     }
-                    _ => {
-                        self.asm.mov_reg_imm64(Reg::Rax, if b { 1 } else { 0 });
-                        self.place_in_dest(Reg::Rax, dest)
-                    }
+                    None
                 }
-            }
-            ExprKind::Binary(BinaryOp::LogicalAnd, lhs, rhs) => {
-                match dest {
-                    Dest::Branch { on_true, on_false } => {
-                        let (lhs_false, else_lbl) = match on_false {
-                            BranchTarget::Jump(_) => (on_false, None),
-                            BranchTarget::Fallthrough => {
-                                let lbl = self.asm.new_label();
-                                (BranchTarget::Jump(lbl), Some(lbl))
-                            }
-                        };
-                        self.compile_expr_to(lhs, Dest::Branch {
+                _ => {
+                    self.asm.mov_reg_imm64(Reg::Rax, if b { 1 } else { 0 });
+                    self.place_in_dest(Reg::Rax, dest)
+                }
+            },
+            ExprKind::Binary(BinaryOp::LogicalAnd, lhs, rhs) => match dest {
+                Dest::Branch { on_true, on_false } => {
+                    let (lhs_false, else_lbl) = match on_false {
+                        BranchTarget::Jump(_) => (on_false, None),
+                        BranchTarget::Fallthrough => {
+                            let lbl = self.asm.new_label();
+                            (BranchTarget::Jump(lbl), Some(lbl))
+                        }
+                    };
+                    self.compile_expr_to(
+                        lhs,
+                        Dest::Branch {
                             on_true: BranchTarget::Fallthrough,
                             on_false: lhs_false,
-                        }, Some(SemType::Bool));
-                        self.compile_expr_to(rhs, Dest::Branch {
-                            on_true,
-                            on_false,
-                        }, Some(SemType::Bool));
-                        if let Some(lbl) = else_lbl {
-                            self.asm.bind_label(lbl);
-                        }
-                        None
+                        },
+                        Some(SemType::Bool),
+                    );
+                    self.compile_expr_to(
+                        rhs,
+                        Dest::Branch { on_true, on_false },
+                        Some(SemType::Bool),
+                    );
+                    if let Some(lbl) = else_lbl {
+                        self.asm.bind_label(lbl);
                     }
-                    _ => {
-                        let true_lbl = self.asm.new_label();
-                        let false_lbl = self.asm.new_label();
-                        let done_lbl = self.asm.new_label();
-                        self.compile_expr_to(expr_id, Dest::Branch {
+                    None
+                }
+                _ => {
+                    let true_lbl = self.asm.new_label();
+                    let false_lbl = self.asm.new_label();
+                    let done_lbl = self.asm.new_label();
+                    self.compile_expr_to(
+                        expr_id,
+                        Dest::Branch {
                             on_true: BranchTarget::Jump(true_lbl),
                             on_false: BranchTarget::Jump(false_lbl),
-                        }, Some(SemType::Bool));
-                        self.asm.bind_label(true_lbl);
-                        let r_target = match dest { Dest::Reg(r) => r, _ => Reg::Rax };
-                        self.asm.mov_reg_imm64(r_target, 1);
-                        self.asm.emit_jmp_to(BranchTarget::Jump(done_lbl));
-                        self.asm.bind_label(false_lbl);
-                        self.asm.mov_reg_imm64(r_target, 0);
-                        self.asm.bind_label(done_lbl);
-                        self.place_in_dest(r_target, dest)
-                    }
+                        },
+                        Some(SemType::Bool),
+                    );
+                    self.asm.bind_label(true_lbl);
+                    let r_target = match dest {
+                        Dest::Reg(r) => r,
+                        _ => Reg::Rax,
+                    };
+                    self.asm.mov_reg_imm64(r_target, 1);
+                    self.asm.emit_jmp_to(BranchTarget::Jump(done_lbl));
+                    self.asm.bind_label(false_lbl);
+                    self.asm.mov_reg_imm64(r_target, 0);
+                    self.asm.bind_label(done_lbl);
+                    self.place_in_dest(r_target, dest)
                 }
-            }
-            ExprKind::Binary(BinaryOp::LogicalOr, lhs, rhs) => {
-                match dest {
-                    Dest::Branch { on_true, on_false } => {
-                        let (lhs_true, then_lbl) = match on_true {
-                            BranchTarget::Jump(_) => (on_true, None),
-                            BranchTarget::Fallthrough => {
-                                let lbl = self.asm.new_label();
-                                (BranchTarget::Jump(lbl), Some(lbl))
-                            }
-                        };
-                        self.compile_expr_to(lhs, Dest::Branch {
+            },
+            ExprKind::Binary(BinaryOp::LogicalOr, lhs, rhs) => match dest {
+                Dest::Branch { on_true, on_false } => {
+                    let (lhs_true, then_lbl) = match on_true {
+                        BranchTarget::Jump(_) => (on_true, None),
+                        BranchTarget::Fallthrough => {
+                            let lbl = self.asm.new_label();
+                            (BranchTarget::Jump(lbl), Some(lbl))
+                        }
+                    };
+                    self.compile_expr_to(
+                        lhs,
+                        Dest::Branch {
                             on_true: lhs_true,
                             on_false: BranchTarget::Fallthrough,
-                        }, Some(SemType::Bool));
-                        self.compile_expr_to(rhs, Dest::Branch {
-                            on_true,
-                            on_false,
-                        }, Some(SemType::Bool));
-                        if let Some(lbl) = then_lbl {
-                            self.asm.bind_label(lbl);
-                        }
-                        None
+                        },
+                        Some(SemType::Bool),
+                    );
+                    self.compile_expr_to(
+                        rhs,
+                        Dest::Branch { on_true, on_false },
+                        Some(SemType::Bool),
+                    );
+                    if let Some(lbl) = then_lbl {
+                        self.asm.bind_label(lbl);
                     }
-                    _ => {
-                        let true_lbl = self.asm.new_label();
-                        let false_lbl = self.asm.new_label();
-                        let done_lbl = self.asm.new_label();
-                        self.compile_expr_to(expr_id, Dest::Branch {
+                    None
+                }
+                _ => {
+                    let true_lbl = self.asm.new_label();
+                    let false_lbl = self.asm.new_label();
+                    let done_lbl = self.asm.new_label();
+                    self.compile_expr_to(
+                        expr_id,
+                        Dest::Branch {
                             on_true: BranchTarget::Jump(true_lbl),
                             on_false: BranchTarget::Jump(false_lbl),
-                        }, Some(SemType::Bool));
-                        self.asm.bind_label(true_lbl);
-                        let r_target = match dest { Dest::Reg(r) => r, _ => Reg::Rax };
-                        self.asm.mov_reg_imm64(r_target, 1);
-                        self.asm.emit_jmp_to(BranchTarget::Jump(done_lbl));
-                        self.asm.bind_label(false_lbl);
-                        self.asm.mov_reg_imm64(r_target, 0);
-                        self.asm.bind_label(done_lbl);
-                        self.place_in_dest(r_target, dest)
+                        },
+                        Some(SemType::Bool),
+                    );
+                    self.asm.bind_label(true_lbl);
+                    let r_target = match dest {
+                        Dest::Reg(r) => r,
+                        _ => Reg::Rax,
+                    };
+                    self.asm.mov_reg_imm64(r_target, 1);
+                    self.asm.emit_jmp_to(BranchTarget::Jump(done_lbl));
+                    self.asm.bind_label(false_lbl);
+                    self.asm.mov_reg_imm64(r_target, 0);
+                    self.asm.bind_label(done_lbl);
+                    self.place_in_dest(r_target, dest)
+                }
+            },
+            ExprKind::Binary(op, lhs, rhs)
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                ) =>
+            {
+                let cond = match op {
+                    BinaryOp::Eq => Cond::Eq,
+                    BinaryOp::NotEq => Cond::NotEq,
+                    BinaryOp::Lt => Cond::Lt,
+                    BinaryOp::LtEq => Cond::LtEq,
+                    BinaryOp::Gt => Cond::Gt,
+                    BinaryOp::GtEq => Cond::GtEq,
+                    _ => Cond::Eq,
+                };
+
+                // Fast path 1: RHS is small integer constant
+                if let ExprKind::IntLit(val) = self.arena.exprs[rhs.0 as usize] {
+                    if val >= i32::MIN as i128 && val <= i32::MAX as i128 && !matches!(self.arena.exprs[lhs.0 as usize], ExprKind::FloatLit(_)) {
+                        let l_reg = self.compile_expr_with_type(lhs, expected_ty);
+                        self.asm.cmp_reg_imm32(l_reg, val as i32);
+                        return self.place_cond_in_dest(cond, dest);
                     }
                 }
-            }
-            ExprKind::Binary(op, lhs, rhs) if matches!(op, BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq) => {
+
+                // Fast path 2: RHS is variable
+                if let ExprKind::Ident(s, l) = self.arena.exprs[rhs.0 as usize] {
+                    let vname = &self.src[s as usize..s as usize + l as usize];
+                    if let Some(&loc) = self.var_map.get(vname) {
+                        let vty = self.var_types.get(vname).copied();
+                        if vty != Some(SemType::F64) && vty != Some(SemType::F32) {
+                            self.record_var_read(vname, loc);
+                            let l_reg = self.compile_expr_with_type(lhs, expected_ty);
+                            match loc {
+                                VarLoc::Register(r) => self.asm.cmp_reg_reg(l_reg, r),
+                                VarLoc::Stack(off) => {
+                                    self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -off);
+                                    self.asm.cmp_reg_reg(l_reg, Reg::R11);
+                                }
+                            }
+                            return self.place_cond_in_dest(cond, dest);
+                        }
+                    }
+                }
+
                 let l_sem_ty = self.infer_expr_sem_type(lhs);
                 let r_sem_ty = self.infer_expr_sem_type(rhs);
                 let is_f64 = expected_ty == Some(SemType::F64)
                     || l_sem_ty == Some(SemType::F64)
                     || r_sem_ty == Some(SemType::F64);
-                let is_f32 = !is_f64 && (
-                    expected_ty == Some(SemType::F32)
-                    || l_sem_ty == Some(SemType::F32)
-                    || r_sem_ty == Some(SemType::F32)
-                    || matches!(self.arena.exprs[lhs.0 as usize], ExprKind::FloatLit(_))
-                    || matches!(self.arena.exprs[rhs.0 as usize], ExprKind::FloatLit(_))
-                );
+                let is_f32 = !is_f64
+                    && (expected_ty == Some(SemType::F32)
+                        || l_sem_ty == Some(SemType::F32)
+                        || r_sem_ty == Some(SemType::F32)
+                        || matches!(self.arena.exprs[lhs.0 as usize], ExprKind::FloatLit(_))
+                        || matches!(self.arena.exprs[rhs.0 as usize], ExprKind::FloatLit(_)));
 
                 if is_f64 || is_f32 {
-                    let operand_ty = if is_f64 { Some(SemType::F64) } else { Some(SemType::F32) };
+                    let operand_ty = if is_f64 {
+                        Some(SemType::F64)
+                    } else {
+                        Some(SemType::F32)
+                    };
                     let l_reg = self.compile_expr_with_type(lhs, operand_ty);
                     self.asm.push_reg(l_reg);
                     let r_reg = self.compile_expr_with_type(rhs, operand_ty);
@@ -4427,47 +6113,31 @@ impl<'a> Compiler<'a> {
                     return self.place_cond_in_dest(float_cond, dest);
                 }
 
-                let cond = match op {
-                    BinaryOp::Eq => Cond::Eq,
-                    BinaryOp::NotEq => Cond::NotEq,
-                    BinaryOp::Lt => Cond::Lt,
-                    BinaryOp::LtEq => Cond::LtEq,
-                    BinaryOp::Gt => Cond::Gt,
-                    BinaryOp::GtEq => Cond::GtEq,
-                    _ => Cond::Eq,
-                };
-
-                // Fast path: RHS is small integer constant
-                if let ExprKind::IntLit(val) = self.arena.exprs[rhs.0 as usize] {
-                    if val >= i32::MIN as i128 && val <= i32::MAX as i128 {
-                        let l_reg = self.compile_expr_with_type(lhs, expected_ty);
-                        self.asm.cmp_reg_imm32(l_reg, val as i32);
-                        return self.place_cond_in_dest(cond, dest);
-                    }
-                }
-
-                // Fast path: RHS is variable
-                if let ExprKind::Ident(s, l) = self.arena.exprs[rhs.0 as usize] {
-                    let vname = &self.src[s as usize..s as usize + l as usize];
-                    if let Some(&loc) = self.var_map.get(vname) {
-                        let l_reg = self.compile_expr_with_type(lhs, expected_ty);
-                        match loc {
-                            VarLoc::Register(r) => self.asm.cmp_reg_reg(l_reg, r),
-                            VarLoc::Stack(off) => {
-                                self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -off);
-                                self.asm.cmp_reg_reg(l_reg, Reg::R11);
-                            }
-                        }
-                        return self.place_cond_in_dest(cond, dest);
-                    }
-                }
-
-                // General binary comparison: push/pop without permanent stack leaks
+                // General binary comparison: register staging or push/pop fallback
                 let l_reg = self.compile_expr_with_type(lhs, expected_ty);
-                self.asm.push_reg(l_reg);
-                let r_reg = self.compile_expr_with_type(rhs, expected_ty);
-                self.asm.pop_reg(Reg::R10);
-                self.asm.cmp_reg_reg(Reg::R10, r_reg);
+                let is_callee_saved = matches!(
+                    l_reg,
+                    Reg::Rbx | Reg::R12 | Reg::R13 | Reg::R14 | Reg::R15 | Reg::Rsi
+                );
+                if is_callee_saved {
+                    let r_reg = self.compile_expr_with_type(rhs, expected_ty);
+                    self.asm.cmp_reg_reg(l_reg, r_reg);
+                } else if self.regalloc_mode != crate::compiler_arm64::RegAllocMode::Baseline
+                    && self.is_pure_arithmetic_expr(rhs)
+                    && self.scratch_top < self.scratch_stack.len()
+                {
+                    let scratch = self.scratch_stack[self.scratch_top];
+                    self.scratch_top += 1;
+                    self.asm.mov_reg_reg(scratch, l_reg);
+                    let r_reg = self.compile_expr_with_type(rhs, expected_ty);
+                    self.scratch_top -= 1;
+                    self.asm.cmp_reg_reg(scratch, r_reg);
+                } else {
+                    self.asm.push_reg(l_reg);
+                    let r_reg = self.compile_expr_with_type(rhs, expected_ty);
+                    self.asm.pop_reg(Reg::R10);
+                    self.asm.cmp_reg_reg(Reg::R10, r_reg);
+                }
                 self.place_cond_in_dest(cond, dest)
             }
             _ => {
@@ -4483,7 +6153,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_expr_with_type(&mut self, expr_id: ExprId, expected_ty: Option<SemType>) -> Reg {
-        if matches!(self.arena.exprs[expr_id.0 as usize], ExprKind::MethodCall(..) | ExprKind::Call(..)) {
+        if matches!(
+            self.arena.exprs[expr_id.0 as usize],
+            ExprKind::MethodCall(..) | ExprKind::Call(..)
+        ) {
             if let Some((root, fid, setters)) = self.try_unravel_set_call(expr_id) {
                 return self.compile_set_call(root, fid, &setters);
             }
@@ -4520,13 +6193,17 @@ impl<'a> Compiler<'a> {
                             VarLoc::Stack(off) => self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -off),
                         }
                         if unroll.field_size == 1 {
-                            self.asm.mov_reg_mem8(Reg::Rax, Reg::R10, unroll.field_offset as i32);
+                            self.asm
+                                .mov_reg_mem8(Reg::Rax, Reg::R10, unroll.field_offset as i32);
                         } else if unroll.field_size == 2 {
-                            self.asm.mov_reg_mem16(Reg::Rax, Reg::R10, unroll.field_offset as i32);
+                            self.asm
+                                .mov_reg_mem16(Reg::Rax, Reg::R10, unroll.field_offset as i32);
                         } else if unroll.field_size <= 4 {
-                            self.asm.mov_reg_mem32(Reg::Rax, Reg::R10, unroll.field_offset as i32);
+                            self.asm
+                                .mov_reg_mem32(Reg::Rax, Reg::R10, unroll.field_offset as i32);
                         } else {
-                            self.asm.mov_reg_mem(Reg::Rax, Reg::R10, unroll.field_offset as i32);
+                            self.asm
+                                .mov_reg_mem(Reg::Rax, Reg::R10, unroll.field_offset as i32);
                         }
                         return Reg::Rax;
                     }
@@ -4535,6 +6212,7 @@ impl<'a> Compiler<'a> {
                     self.errors.push(format!("Use of moved value: {}", vname));
                 }
                 if let Some(&loc) = self.var_map.get(vname) {
+                    self.record_var_read(vname, loc);
                     match loc {
                         VarLoc::Register(r) => r,
                         VarLoc::Stack(off) => {
@@ -4554,6 +6232,7 @@ impl<'a> Compiler<'a> {
                     let l = slice[0].1;
                     let vname = &self.src[s as usize..s as usize + l as usize];
                     if let Some(&loc) = self.var_map.get(vname) {
+                        self.record_var_read(vname, loc);
                         match loc {
                             VarLoc::Register(r) => r,
                             VarLoc::Stack(off) => {
@@ -4566,8 +6245,10 @@ impl<'a> Compiler<'a> {
                         Reg::Rax
                     }
                 } else if slice.len() == 2 {
-                    let ename = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                    let vname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                    let ename =
+                        &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                    let vname =
+                        &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
                     if let Some(unroll) = self.find_active_unroll(ename).cloned() {
                         let fname_copy = unroll.field_name.clone();
                         let foff = unroll.field_offset;
@@ -4580,40 +6261,42 @@ impl<'a> Compiler<'a> {
                                 self.asm.mov_reg_imm64(Reg::Rax, str_ptr as u64);
                                 return Reg::Rax;
                             }
-                                "offset" => {
-                                    self.asm.mov_reg_imm64(Reg::Rax, foff as u64);
-                                    return Reg::Rax;
-                                }
-                                "size" => {
-                                    self.asm.mov_reg_imm64(Reg::Rax, fsz as u64);
-                                    return Reg::Rax;
-                                }
-                                "type_id" => {
-                                    let tid = self.sema.type_id_of(fty);
-                                    self.asm.mov_reg_imm64(Reg::Rax, tid as u64);
-                                    return Reg::Rax;
-                                }
-                                "value" => {
-                                    if let Some(loc) = bloc {
-                                        match loc {
-                                            VarLoc::Register(r) => self.asm.mov_reg_reg(Reg::R10, r),
-                                            VarLoc::Stack(off) => self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -off),
-                                        }
-                                        if fsz == 1 {
-                                            self.asm.mov_reg_mem8(Reg::Rax, Reg::R10, foff as i32);
-                                        } else if fsz == 2 {
-                                            self.asm.mov_reg_mem16(Reg::Rax, Reg::R10, foff as i32);
-                                        } else if fsz <= 4 {
-                                            self.asm.mov_reg_mem32(Reg::Rax, Reg::R10, foff as i32);
-                                        } else {
-                                            self.asm.mov_reg_mem(Reg::Rax, Reg::R10, foff as i32);
-                                        }
-                                        return Reg::Rax;
-                                    }
-                                }
-                                _ => {}
+                            "offset" => {
+                                self.asm.mov_reg_imm64(Reg::Rax, foff as u64);
+                                return Reg::Rax;
                             }
+                            "size" => {
+                                self.asm.mov_reg_imm64(Reg::Rax, fsz as u64);
+                                return Reg::Rax;
+                            }
+                            "type_id" => {
+                                let tid = self.sema.type_id_of(fty);
+                                self.asm.mov_reg_imm64(Reg::Rax, tid as u64);
+                                return Reg::Rax;
+                            }
+                            "value" => {
+                                if let Some(loc) = bloc {
+                                    match loc {
+                                        VarLoc::Register(r) => self.asm.mov_reg_reg(Reg::R10, r),
+                                        VarLoc::Stack(off) => {
+                                            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -off)
+                                        }
+                                    }
+                                    if fsz == 1 {
+                                        self.asm.mov_reg_mem8(Reg::Rax, Reg::R10, foff as i32);
+                                    } else if fsz == 2 {
+                                        self.asm.mov_reg_mem16(Reg::Rax, Reg::R10, foff as i32);
+                                    } else if fsz <= 4 {
+                                        self.asm.mov_reg_mem32(Reg::Rax, Reg::R10, foff as i32);
+                                    } else {
+                                        self.asm.mov_reg_mem(Reg::Rax, Reg::R10, foff as i32);
+                                    }
+                                    return Reg::Rax;
+                                }
+                            }
+                            _ => {}
                         }
+                    }
                     if let Some(&fid) = self.sema.flag_map.get(ename) {
                         let fdef = &self.sema.flags[fid as usize];
                         if let Some(&val) = fdef.variant_map.get(vname) {
@@ -4653,7 +6336,8 @@ impl<'a> Compiler<'a> {
                                 if let Some(col) = tdef.columns.iter().find(|c| c.name == vname) {
                                     let col_bit = col.bit_idx;
                                     self.asm.mov_reg_mem(Reg::R10, b_reg, 32);
-                                    self.asm.mov_reg_mem(Reg::R10, Reg::R10, (col_bit as i32) * 8);
+                                    self.asm
+                                        .mov_reg_mem(Reg::R10, Reg::R10, (col_bit as i32) * 8);
                                     self.asm.mov_reg_mem32(Reg::R11, b_reg, 4);
                                     let off = self.reg_alloc.alloc_stack_bytes(16);
                                     self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -off);
@@ -4674,9 +6358,14 @@ impl<'a> Compiler<'a> {
                             }
                         }
                         let sname = if let Some(SemType::Struct(sid)) = self.var_types.get(ename) {
-                            self.sema.structs.get(*sid as usize).map(|s| s.name.as_str())
+                            self.sema
+                                .structs
+                                .get(*sid as usize)
+                                .map(|s| s.name.as_str())
                         } else {
-                            self.sema.struct_map.get(ename).and_then(|&sid| self.sema.structs.get(sid as usize).map(|s| s.name.as_str()))
+                            self.sema.struct_map.get(ename).and_then(|&sid| {
+                                self.sema.structs.get(sid as usize).map(|s| s.name.as_str())
+                            })
                         };
                         let (offset, size) = self.sema.find_field(sname, vname);
                         if size == 16 {
@@ -4748,22 +6437,66 @@ impl<'a> Compiler<'a> {
                 return Reg::Rax;
             }
             ExprKind::Binary(op, lhs, rhs) => {
-                if let Some(c) = self.eval_const_expr_u64(expr_id) {
-                    self.asm.mov_reg_imm64(Reg::Rax, c);
-                    return Reg::Rax;
-                }
-                let l_sem_ty = self.infer_expr_sem_type(lhs);
-                let r_sem_ty = self.infer_expr_sem_type(rhs);
-                let is_f64 = expected_ty == Some(SemType::F64)
-                    || l_sem_ty == Some(SemType::F64)
-                    || r_sem_ty == Some(SemType::F64);
-                let is_f32 = !is_f64 && (
-                    expected_ty == Some(SemType::F32)
-                    || l_sem_ty == Some(SemType::F32)
-                    || r_sem_ty == Some(SemType::F32)
-                    || matches!(self.arena.exprs[lhs.0 as usize], ExprKind::FloatLit(_))
-                    || matches!(self.arena.exprs[rhs.0 as usize], ExprKind::FloatLit(_))
+                let is_known_int = matches!(
+                    expected_ty,
+                    Some(
+                        SemType::I32
+                            | SemType::I64
+                            | SemType::U32
+                            | SemType::U64
+                            | SemType::I16
+                            | SemType::U16
+                            | SemType::I8
+                            | SemType::U8
+                    )
                 );
+
+                if !is_known_int {
+                    if let Some(c) = self.eval_const_expr_u64(expr_id) {
+                        self.asm.mov_reg_imm64(Reg::Rax, c);
+                        return Reg::Rax;
+                    }
+                }
+
+                // Fast path for immediate integer addition / subtraction / bitwise
+                if let ExprKind::IntLit(val) = self.arena.exprs[rhs.0 as usize] {
+                    if val >= i32::MIN as i128 && val <= i32::MAX as i128 && (is_known_int || !matches!(self.arena.exprs[lhs.0 as usize], ExprKind::FloatLit(_))) {
+                        match op {
+                            BinaryOp::Add => {
+                                let l_reg = self.compile_expr_with_type(lhs, expected_ty);
+                                self.asm.mov_reg_reg(Reg::R10, l_reg);
+                                self.asm.add_reg_imm32(Reg::R10, val as i32);
+                                self.asm.mov_reg_reg(Reg::Rax, Reg::R10);
+                                return Reg::Rax;
+                            }
+                            BinaryOp::Sub => {
+                                let l_reg = self.compile_expr_with_type(lhs, expected_ty);
+                                self.asm.mov_reg_reg(Reg::R10, l_reg);
+                                self.asm.sub_reg_imm32(Reg::R10, val as i32);
+                                self.asm.mov_reg_reg(Reg::Rax, Reg::R10);
+                                return Reg::Rax;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let (is_f64, is_f32) = if is_known_int {
+                    (false, false)
+                } else {
+                    let l_sem_ty = self.infer_expr_sem_type(lhs);
+                    let r_sem_ty = self.infer_expr_sem_type(rhs);
+                    let is_f64 = expected_ty == Some(SemType::F64)
+                        || l_sem_ty == Some(SemType::F64)
+                        || r_sem_ty == Some(SemType::F64);
+                    let is_f32 = !is_f64
+                        && (expected_ty == Some(SemType::F32)
+                            || l_sem_ty == Some(SemType::F32)
+                            || r_sem_ty == Some(SemType::F32)
+                            || matches!(self.arena.exprs[lhs.0 as usize], ExprKind::FloatLit(_))
+                            || matches!(self.arena.exprs[rhs.0 as usize], ExprKind::FloatLit(_)));
+                    (is_f64, is_f32)
+                };
 
                 let operand_ty = if is_f64 {
                     Some(SemType::F64)
@@ -4773,34 +6506,34 @@ impl<'a> Compiler<'a> {
                     expected_ty
                 };
 
-                if !is_f64 && !is_f32 {
-                    if let ExprKind::IntLit(val) = self.arena.exprs[rhs.0 as usize] {
-                        if val >= i32::MIN as i128 && val <= i32::MAX as i128 {
-                            match op {
-                                BinaryOp::Add => {
-                                    let l_reg = self.compile_expr_with_type(lhs, operand_ty);
-                                    self.asm.mov_reg_reg(Reg::R10, l_reg);
-                                    self.asm.add_reg_imm32(Reg::R10, val as i32);
-                                    self.asm.mov_reg_reg(Reg::Rax, Reg::R10);
-                                    return Reg::Rax;
-                                }
-                                BinaryOp::Sub => {
-                                    let l_reg = self.compile_expr_with_type(lhs, operand_ty);
-                                    self.asm.mov_reg_reg(Reg::R10, l_reg);
-                                    self.asm.sub_reg_imm32(Reg::R10, val as i32);
-                                    self.asm.mov_reg_reg(Reg::Rax, Reg::R10);
-                                    return Reg::Rax;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-
                 let l_reg = self.compile_expr_with_type(lhs, operand_ty);
-                self.asm.push_reg(l_reg);
-                let r_reg = self.compile_expr_with_type(rhs, operand_ty);
-                self.asm.pop_reg(Reg::R10);
+                let is_callee_saved = matches!(
+                    l_reg,
+                    Reg::Rbx | Reg::R12 | Reg::R13 | Reg::R14 | Reg::R15 | Reg::Rsi
+                );
+                let (l_op_reg, r_reg) = if is_callee_saved {
+                    let r = self.compile_expr_with_type(rhs, operand_ty);
+                    (l_reg, r)
+                } else if self.regalloc_mode != crate::compiler_arm64::RegAllocMode::Baseline
+                    && self.is_pure_arithmetic_expr(rhs)
+                    && self.scratch_top < self.scratch_stack.len()
+                {
+                    let scratch = self.scratch_stack[self.scratch_top];
+                    self.scratch_top += 1;
+                    self.asm.mov_reg_reg(scratch, l_reg);
+                    let r = self.compile_expr_with_type(rhs, operand_ty);
+                    self.scratch_top -= 1;
+                    (scratch, r)
+                } else {
+                    self.asm.push_reg(l_reg);
+                    let r = self.compile_expr_with_type(rhs, operand_ty);
+                    self.asm.pop_reg(Reg::R10);
+                    (Reg::R10, r)
+                };
+
+                if l_op_reg != Reg::R10 {
+                    self.asm.mov_reg_reg(Reg::R10, l_op_reg);
+                }
 
                 if is_f64 {
                     self.asm.movq_xmm_reg(0, Reg::R10);
@@ -5003,11 +6736,10 @@ impl<'a> Compiler<'a> {
             ExprKind::Unary(op, sub) => {
                 let sub_sem = self.infer_expr_sem_type(sub);
                 let is_f64 = expected_ty == Some(SemType::F64) || sub_sem == Some(SemType::F64);
-                let is_f32 = !is_f64 && (
-                    expected_ty == Some(SemType::F32)
-                    || sub_sem == Some(SemType::F32)
-                    || matches!(self.arena.exprs[sub.0 as usize], ExprKind::FloatLit(_))
-                );
+                let is_f32 = !is_f64
+                    && (expected_ty == Some(SemType::F32)
+                        || sub_sem == Some(SemType::F32)
+                        || matches!(self.arena.exprs[sub.0 as usize], ExprKind::FloatLit(_)));
                 let sub_ty = if is_f64 {
                     Some(SemType::F64)
                 } else if is_f32 {
@@ -5067,10 +6799,14 @@ impl<'a> Compiler<'a> {
                 let else_slice = self.arena.stmt_slice(else_branch);
 
                 if !else_slice.is_empty() {
-                    self.compile_expr_to(cond, Dest::Branch {
-                        on_true: BranchTarget::Fallthrough,
-                        on_false: BranchTarget::Jump(else_lbl),
-                    }, Some(SemType::Bool));
+                    self.compile_expr_to(
+                        cond,
+                        Dest::Branch {
+                            on_true: BranchTarget::Fallthrough,
+                            on_false: BranchTarget::Jump(else_lbl),
+                        },
+                        Some(SemType::Bool),
+                    );
 
                     for &s in self.arena.stmt_slice(then_branch) {
                         self.compile_stmt(s);
@@ -5085,10 +6821,14 @@ impl<'a> Compiler<'a> {
 
                     self.asm.bind_label(end_lbl);
                 } else {
-                    self.compile_expr_to(cond, Dest::Branch {
-                        on_true: BranchTarget::Fallthrough,
-                        on_false: BranchTarget::Jump(end_lbl),
-                    }, Some(SemType::Bool));
+                    self.compile_expr_to(
+                        cond,
+                        Dest::Branch {
+                            on_true: BranchTarget::Fallthrough,
+                            on_false: BranchTarget::Jump(end_lbl),
+                        },
+                        Some(SemType::Bool),
+                    );
 
                     for &s in self.arena.stmt_slice(then_branch) {
                         self.compile_stmt(s);
@@ -5107,7 +6847,8 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_reg_mem(Reg::Rcx, Reg::Rbp, -temp_off);
 
                     self.asm.mov_reg_reg(Reg::Rdx, h_reg);
-                    self.asm.emit_u8(0x89); self.asm.emit_u8(0xD2);
+                    self.asm.emit_u8(0x89);
+                    self.asm.emit_u8(0xD2);
                     self.asm.mov_reg_reg(Reg::R8, h_reg);
                     self.asm.shr_reg_imm8(Reg::R8, 32);
 
@@ -5151,7 +6892,8 @@ impl<'a> Compiler<'a> {
 
                         let end_target = self.asm.code.len();
                         let end_rel = (end_target as i64 - (jmp_off as i64 + 5)) as i32;
-                        self.asm.code[jmp_off + 1..jmp_off + 5].copy_from_slice(&end_rel.to_le_bytes());
+                        self.asm.code[jmp_off + 1..jmp_off + 5]
+                            .copy_from_slice(&end_rel.to_le_bytes());
                     } else {
                         let end_target = self.asm.code.len();
                         let rel = (end_target as i64 - (jne_off as i64 + 6)) as i32;
@@ -5164,10 +6906,14 @@ impl<'a> Compiler<'a> {
 
                     match self.arena.patterns[pat.0 as usize] {
                         PatternKind::Path(first, second) => {
-                            let ename = &self.src[first.0 as usize..first.0 as usize + first.1 as usize];
-                            let vname = &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
+                            let ename =
+                                &self.src[first.0 as usize..first.0 as usize + first.1 as usize];
+                            let vname =
+                                &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
                             if let Some(&eid) = self.sema.enum_map.get(ename) {
-                                if let Some(&d) = self.sema.enums[eid as usize].variant_map.get(vname) {
+                                if let Some(&d) =
+                                    self.sema.enums[eid as usize].variant_map.get(vname)
+                                {
                                     expected_disc = d;
                                 }
                             } else {
@@ -5180,7 +6926,8 @@ impl<'a> Compiler<'a> {
                             }
                         }
                         PatternKind::TupleOrCall(vname_span, sub_pats) => {
-                            let vname = &self.src[vname_span.0 as usize..vname_span.0 as usize + vname_span.1 as usize];
+                            let vname = &self.src[vname_span.0 as usize
+                                ..vname_span.0 as usize + vname_span.1 as usize];
                             for e in &self.sema.enums {
                                 if let Some(&d) = e.variant_map.get(vname) {
                                     expected_disc = d;
@@ -5189,13 +6936,19 @@ impl<'a> Compiler<'a> {
                             }
                             let subs = self.arena.pattern_slice(sub_pats);
                             if !subs.is_empty() {
-                                if let PatternKind::Ident(ispan) = self.arena.patterns[subs[0].0 as usize] {
-                                    bind_var = Some(&self.src[ispan.0 as usize..ispan.0 as usize + ispan.1 as usize]);
+                                if let PatternKind::Ident(ispan) =
+                                    self.arena.patterns[subs[0].0 as usize]
+                                {
+                                    bind_var = Some(
+                                        &self.src
+                                            [ispan.0 as usize..ispan.0 as usize + ispan.1 as usize],
+                                    );
                                 }
                             }
                         }
                         PatternKind::Ident(span) => {
-                            let vname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
+                            let vname =
+                                &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
                             for e in &self.sema.enums {
                                 if let Some(&d) = e.variant_map.get(vname) {
                                     expected_disc = d;
@@ -5240,7 +6993,8 @@ impl<'a> Compiler<'a> {
 
                         let end_target = self.asm.code.len();
                         let end_rel = (end_target as i64 - (jmp_off as i64 + 5)) as i32;
-                        self.asm.code[jmp_off + 1..jmp_off + 5].copy_from_slice(&end_rel.to_le_bytes());
+                        self.asm.code[jmp_off + 1..jmp_off + 5]
+                            .copy_from_slice(&end_rel.to_le_bytes());
                     } else {
                         let end_target = self.asm.code.len();
                         let rel = (end_target as i64 - (jne_off as i64 + 6)) as i32;
@@ -5291,11 +7045,15 @@ impl<'a> Compiler<'a> {
                             arm_skips.push(skip2);
                         }
                         PatternKind::Path(first, second) => {
-                            let ename = &self.src[first.0 as usize..first.0 as usize + first.1 as usize];
-                            let vname = &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
+                            let ename =
+                                &self.src[first.0 as usize..first.0 as usize + first.1 as usize];
+                            let vname =
+                                &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
                             let mut disc = 0u32;
                             if let Some(&eid) = self.sema.enum_map.get(ename) {
-                                if let Some(&d) = self.sema.enums[eid as usize].variant_map.get(vname) {
+                                if let Some(&d) =
+                                    self.sema.enums[eid as usize].variant_map.get(vname)
+                                {
                                     disc = d;
                                 }
                             } else {
@@ -5314,7 +7072,8 @@ impl<'a> Compiler<'a> {
                             arm_skips.push(skip);
                         }
                         PatternKind::TupleOrCall(vname_span, sub_pats) => {
-                            let vname = &self.src[vname_span.0 as usize..vname_span.0 as usize + vname_span.1 as usize];
+                            let vname = &self.src[vname_span.0 as usize
+                                ..vname_span.0 as usize + vname_span.1 as usize];
                             let mut disc = 0u32;
                             for e in &self.sema.enums {
                                 if let Some(&d) = e.variant_map.get(vname) {
@@ -5331,22 +7090,30 @@ impl<'a> Compiler<'a> {
 
                             let subs = self.arena.pattern_slice(sub_pats);
                             for (i, &sub) in subs.iter().enumerate() {
-                                if let PatternKind::Ident(ispan) = self.arena.patterns[sub.0 as usize] {
-                                    let bv = &self.src[ispan.0 as usize..ispan.0 as usize + ispan.1 as usize];
+                                if let PatternKind::Ident(ispan) =
+                                    self.arena.patterns[sub.0 as usize]
+                                {
+                                    let bv = &self.src
+                                        [ispan.0 as usize..ispan.0 as usize + ispan.1 as usize];
                                     if bv != "_" {
                                         self.asm.mov_reg_mem(Reg::Rax, Reg::Rdx, 8 + i as i32 * 8);
                                         let loc = self.reg_alloc.alloc_var();
                                         self.var_map.insert(bv, loc);
                                         match loc {
-                                            VarLoc::Register(r) => self.asm.mov_reg_reg(r, Reg::Rax),
-                                            VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::Rax),
+                                            VarLoc::Register(r) => {
+                                                self.asm.mov_reg_reg(r, Reg::Rax)
+                                            }
+                                            VarLoc::Stack(off) => {
+                                                self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::Rax)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                         PatternKind::Ident(span) => {
-                            let vname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
+                            let vname =
+                                &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
                             if vname == "_" {
                                 // Wildcard
                             } else {
@@ -5370,7 +7137,9 @@ impl<'a> Compiler<'a> {
                                     self.var_map.insert(vname, loc);
                                     match loc {
                                         VarLoc::Register(r) => self.asm.mov_reg_reg(r, Reg::Rax),
-                                        VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::Rax),
+                                        VarLoc::Stack(off) => {
+                                            self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::Rax)
+                                        }
                                     }
                                 }
                             }
@@ -5417,11 +7186,15 @@ impl<'a> Compiler<'a> {
                                         body_jumps.push(j);
                                     }
                                     PatternKind::Path(first, second) => {
-                                        let ename = &self.src[first.0 as usize..first.0 as usize + first.1 as usize];
-                                        let vname = &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
+                                        let ename = &self.src
+                                            [first.0 as usize..first.0 as usize + first.1 as usize];
+                                        let vname = &self.src[second.0 as usize
+                                            ..second.0 as usize + second.1 as usize];
                                         let mut disc = 0u32;
                                         if let Some(&eid) = self.sema.enum_map.get(ename) {
-                                            if let Some(&d) = self.sema.enums[eid as usize].variant_map.get(vname) {
+                                            if let Some(&d) =
+                                                self.sema.enums[eid as usize].variant_map.get(vname)
+                                            {
                                                 disc = d;
                                             }
                                         } else {
@@ -5440,7 +7213,8 @@ impl<'a> Compiler<'a> {
                                         body_jumps.push(j);
                                     }
                                     PatternKind::Ident(span) => {
-                                        let vname = &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
+                                        let vname = &self.src
+                                            [span.0 as usize..span.0 as usize + span.1 as usize];
                                         if vname == "_" {
                                             let j = self.asm.code.len();
                                             self.asm.jmp_rel32(0);
@@ -5448,7 +7222,11 @@ impl<'a> Compiler<'a> {
                                         } else {
                                             for e in &self.sema.enums {
                                                 if let Some(&d) = e.variant_map.get(vname) {
-                                                    self.asm.mov_reg_mem(Reg::Rdx, Reg::Rbp, -temp_off);
+                                                    self.asm.mov_reg_mem(
+                                                        Reg::Rdx,
+                                                        Reg::Rbp,
+                                                        -temp_off,
+                                                    );
                                                     self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, 0);
                                                     self.asm.cmp_reg_imm32(Reg::R10, d as i32);
                                                     let j = self.asm.code.len();
@@ -5544,7 +7322,11 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_reg_imm64(Reg::Rcx, cap);
                         }
 
-                        let col_sizes: Vec<u64> = tdef.columns.iter().map(|c| c.ty.size_bytes(&self.sema) as u64).collect();
+                        let col_sizes: Vec<u64> = tdef
+                            .columns
+                            .iter()
+                            .map(|c| c.ty.size_bytes(&self.sema) as u64)
+                            .collect();
                         let num_cols = col_sizes.len() as u64;
                         let col_bytes = (num_cols as u32) * 8;
                         let stack_off = self.reg_alloc.alloc_stack_bytes(col_bytes.max(8));
@@ -5555,11 +7337,19 @@ impl<'a> Compiler<'a> {
                         }
                         self.asm.mov_reg_imm64(Reg::Rdx, num_cols);
 
-                        let host_addr = self.get_host_symbol("neolang_table_create").expect("neolang_table_create found");
+                        let host_addr = self
+                            .get_host_symbol("neolang_table_create")
+                            .expect("neolang_table_create found");
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xEC);
+                        self.asm.emit_u8(0x20);
                         self.asm.call_reg(Reg::R11);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xC4);
+                        self.asm.emit_u8(0x20);
                         return Reg::Rax;
                     }
 
@@ -5578,7 +7368,8 @@ impl<'a> Compiler<'a> {
                                     self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
                                     self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, Reg::R10);
                                     self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
-                                    self.asm.mov_mem_reg(Reg::Rdx, (f.offset + 8) as i32, Reg::R10);
+                                    self.asm
+                                        .mov_mem_reg(Reg::Rdx, (f.offset + 8) as i32, Reg::R10);
                                 } else if size <= 4 {
                                     self.asm.mov_mem_reg32(Reg::Rdx, f.offset as i32, val_reg);
                                 } else {
@@ -5592,23 +7383,34 @@ impl<'a> Compiler<'a> {
 
                     let arg_slice = self.arena.expr_list.as_slice();
                     let arg_list = args;
-                    let args = &arg_slice[arg_list.start as usize..arg_list.start as usize + arg_list.len as usize];
+                    let args = &arg_slice
+                        [arg_list.start as usize..arg_list.start as usize + arg_list.len as usize];
 
                     if fname == "alloc_slice" || fname == "neolang_alloc_slice" {
                         let (elem_size, align) = if args.len() >= 2 {
                             let type_expr = args[0];
-                            if let ExprKind::Ident(ts, tl) = self.arena.exprs[type_expr.0 as usize] {
+                            if let ExprKind::Ident(ts, tl) = self.arena.exprs[type_expr.0 as usize]
+                            {
                                 let tname = &self.src[ts as usize..ts as usize + tl as usize];
                                 if let Some(elem_ty) = self.sema.resolve_type_name(tname) {
-                                    (elem_ty.size_bytes(self.sema), match elem_ty {
-                                        SemType::I8 | SemType::U8 | SemType::Bool => 1,
-                                        SemType::I16 | SemType::U16 => 2,
-                                        SemType::I32 | SemType::U32 | SemType::F32 => 4,
-                                        _ => 8,
-                                    })
-                                } else { (4, 4) }
-                            } else { (4, 4) }
-                        } else { (4, 4) };
+                                    (
+                                        elem_ty.size_bytes(self.sema),
+                                        match elem_ty {
+                                            SemType::I8 | SemType::U8 | SemType::Bool => 1,
+                                            SemType::I16 | SemType::U16 => 2,
+                                            SemType::I32 | SemType::U32 | SemType::F32 => 4,
+                                            _ => 8,
+                                        },
+                                    )
+                                } else {
+                                    (4, 4)
+                                }
+                            } else {
+                                (4, 4)
+                            }
+                        } else {
+                            (4, 4)
+                        };
 
                         let count_expr = if args.len() >= 2 { args[1] } else { args[0] };
                         let count_reg = self.compile_expr(count_expr);
@@ -5620,9 +7422,15 @@ impl<'a> Compiler<'a> {
 
                         let host_addr = self.get_host_symbol("neolang_alloc_slice").unwrap();
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xEC);
+                        self.asm.emit_u8(0x20);
                         self.asm.call_reg(Reg::R11);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xC4);
+                        self.asm.emit_u8(0x20);
 
                         let copy_size = 16u32;
                         let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
@@ -5635,15 +7443,20 @@ impl<'a> Compiler<'a> {
                         return Reg::Rax;
                     }
 
-                    let param_types: Vec<Option<SemType>> = if let Some(&fid) = self.sema.fn_map.get(fname) {
-                        self.sema.functions[fid as usize].params.iter().map(|p| Some(p.1)).collect()
-                    } else if fname == "print_f64" {
-                        vec![Some(SemType::F64)]
-                    } else if fname == "print_f32" {
-                        vec![Some(SemType::F32)]
-                    } else {
-                        Vec::new()
-                    };
+                    let param_types: Vec<Option<SemType>> =
+                        if let Some(&fid) = self.sema.fn_map.get(fname) {
+                            self.sema.functions[fid as usize]
+                                .params
+                                .iter()
+                                .map(|p| Some(p.1))
+                                .collect()
+                        } else if fname == "print_f64" {
+                            vec![Some(SemType::F64)]
+                        } else if fname == "print_f32" {
+                            vec![Some(SemType::F32)]
+                        } else {
+                            Vec::new()
+                        };
 
                     let param_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
                     let total_args = args.len();
@@ -5674,15 +7487,25 @@ impl<'a> Compiler<'a> {
                         for (i, &arg) in args.iter().enumerate() {
                             if let Some(param) = fdef.params.get(i) {
                                 if param.2 == crate::sema::PassMode::Own {
-                                    if let ExprKind::Ident(aspan, alen) = self.arena.exprs[arg.0 as usize] {
-                                        let aname = &self.src[aspan as usize..aspan as usize + alen as usize];
+                                    if let ExprKind::Ident(aspan, alen) =
+                                        self.arena.exprs[arg.0 as usize]
+                                    {
+                                        let aname = &self.src
+                                            [aspan as usize..aspan as usize + alen as usize];
                                         if let Some(&(st, bc)) = self.var_states.get(aname) {
                                             if st == crate::sema::VarState::Moved {
-                                                self.errors.push(format!("Use of moved value: {}", aname));
+                                                self.errors
+                                                    .push(format!("Use of moved value: {}", aname));
                                             } else if bc > 0 {
-                                                self.errors.push(format!("Cannot move out of borrowed variable '{}'", aname));
+                                                self.errors.push(format!(
+                                                    "Cannot move out of borrowed variable '{}'",
+                                                    aname
+                                                ));
                                             } else {
-                                                self.var_states.insert(aname, (crate::sema::VarState::Moved, 0));
+                                                self.var_states.insert(
+                                                    aname,
+                                                    (crate::sema::VarState::Moved, 0),
+                                                );
                                             }
                                         }
                                     }
@@ -5732,7 +7555,9 @@ impl<'a> Compiler<'a> {
                         if fname == "print" && total_args == 1 {
                             let arg_ty = self.infer_expr_sem_type(args[0]);
                             if arg_ty == Some(SemType::Str) {
-                                if let Some(str_addr) = self.get_host_symbol("neolang_print_str_auto") {
+                                if let Some(str_addr) =
+                                    self.get_host_symbol("neolang_print_str_auto")
+                                {
                                     self.asm.mov_reg_imm64(Reg::R11, str_addr as u64);
                                     self.asm.call_reg(Reg::R11);
                                     self.asm.add_rsp_imm(stack_bytes);
@@ -5751,7 +7576,10 @@ impl<'a> Compiler<'a> {
                         self.asm.call_reg(Reg::R11);
                         self.asm.add_rsp_imm(stack_bytes);
 
-                        if fname == "alloc_bytes" || fname == "neolang_alloc_bytes" || fname == "neolang_alloc" {
+                        if fname == "alloc_bytes"
+                            || fname == "neolang_alloc_bytes"
+                            || fname == "neolang_alloc"
+                        {
                             let copy_size = 16u32;
                             let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
                             self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
@@ -5764,7 +7592,9 @@ impl<'a> Compiler<'a> {
                     } else {
                         self.asm.add_rsp_imm(stack_bytes);
                     }
-                } else if let ExprKind::GenericInst(inst_base, inst_types) = self.arena.exprs[callee.0 as usize] {
+                } else if let ExprKind::GenericInst(inst_base, inst_types) =
+                    self.arena.exprs[callee.0 as usize]
+                {
                     if let ExprKind::Ident(s, l) = self.arena.exprs[inst_base.0 as usize] {
                         let fname = &self.src[s as usize..s as usize + l as usize];
                         if let Some(intrinsic) = crate::sema::match_reflect_intrinsic(fname) {
@@ -5775,19 +7605,29 @@ impl<'a> Compiler<'a> {
                                 SemType::Void
                             };
                             let actual_args = self.arena.expr_slice(args);
-                            return self.compile_reflect_intrinsic_for_type(intrinsic, target_ty, actual_args);
+                            return self.compile_reflect_intrinsic_for_type(
+                                intrinsic,
+                                target_ty,
+                                actual_args,
+                            );
                         }
                         if fname == "alloc_slice" || fname == "neolang_alloc_slice" {
                             let g_slice = self.arena.type_slice(inst_types);
                             let (elem_size, align) = if !g_slice.is_empty() {
-                                let elem_ty = self.sema.resolve_ast_type(self.arena, self.src, g_slice[0]);
-                                (elem_ty.size_bytes(self.sema), match elem_ty {
-                                    SemType::I8 | SemType::U8 | SemType::Bool => 1,
-                                    SemType::I16 | SemType::U16 => 2,
-                                    SemType::I32 | SemType::U32 | SemType::F32 => 4,
-                                    _ => 8,
-                                })
-                            } else { (4, 4) };
+                                let elem_ty =
+                                    self.sema.resolve_ast_type(self.arena, self.src, g_slice[0]);
+                                (
+                                    elem_ty.size_bytes(self.sema),
+                                    match elem_ty {
+                                        SemType::I8 | SemType::U8 | SemType::Bool => 1,
+                                        SemType::I16 | SemType::U16 => 2,
+                                        SemType::I32 | SemType::U32 | SemType::F32 => 4,
+                                        _ => 8,
+                                    },
+                                )
+                            } else {
+                                (4, 4)
+                            };
 
                             let arg_slice = self.arena.expr_slice(args);
                             if !arg_slice.is_empty() {
@@ -5803,9 +7643,15 @@ impl<'a> Compiler<'a> {
 
                             let host_addr = self.get_host_symbol("neolang_alloc_slice").unwrap();
                             self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                            self.asm.emit_u8(0x48);
+                            self.asm.emit_u8(0x83);
+                            self.asm.emit_u8(0xEC);
+                            self.asm.emit_u8(0x20);
                             self.asm.call_reg(Reg::R11);
-                            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                            self.asm.emit_u8(0x48);
+                            self.asm.emit_u8(0x83);
+                            self.asm.emit_u8(0xC4);
+                            self.asm.emit_u8(0x20);
 
                             let copy_size = 16u32;
                             let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
@@ -5822,8 +7668,10 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ExprKind::NamedCall(callee, named_args) => {
-                if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs[callee.0 as usize] {
-                    let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs[callee.0 as usize]
+                {
+                    let fname = &self.src
+                        [field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                     let bname_opt = match self.arena.exprs[base.0 as usize] {
                         ExprKind::Ident(bs, bl) => {
                             let (s, l) = (bs as usize, bl as usize);
@@ -5832,7 +7680,10 @@ impl<'a> Compiler<'a> {
                         ExprKind::Path(spans) => {
                             let sl = self.arena.span_slice(spans);
                             if sl.len() == 1 {
-                                Some(&self.src[sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize])
+                                Some(
+                                    &self.src
+                                        [sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize],
+                                )
                             } else {
                                 None
                             }
@@ -5855,7 +7706,8 @@ impl<'a> Compiler<'a> {
                                 let tdef = &self.sema.tables[tid as usize];
                                 for (col_idx, col) in tdef.columns.iter().enumerate() {
                                     if let Some(def_expr) = col.default_val {
-                                        let val_reg = self.compile_expr_with_type(def_expr, Some(col.ty));
+                                        let val_reg =
+                                            self.compile_expr_with_type(def_expr, Some(col.ty));
                                         let offset = tdef.row_offsets[col_idx] as i32;
                                         let size = col.ty.size_bytes(&self.sema);
                                         self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
@@ -5873,7 +7725,8 @@ impl<'a> Compiler<'a> {
                             }
                             let args = self.arena.named_arg_slice(named_args);
                             for a in args {
-                                let aname = &self.src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
+                                let aname = &self.src
+                                    [a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
                                 if aname.starts_with("..") {
                                     continue;
                                 }
@@ -5885,7 +7738,11 @@ impl<'a> Compiler<'a> {
                                         self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
                                         self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, Reg::R10);
                                         self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
-                                        self.asm.mov_mem_reg(Reg::Rdx, (f.offset + 8) as i32, Reg::R10);
+                                        self.asm.mov_mem_reg(
+                                            Reg::Rdx,
+                                            (f.offset + 8) as i32,
+                                            Reg::R10,
+                                        );
                                     } else if size == 1 {
                                         self.asm.mov_mem_reg8(Reg::Rdx, f.offset as i32, val_reg);
                                     } else if size == 2 {
@@ -5918,7 +7775,11 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_reg_imm64(Reg::Rcx, cap);
                         }
 
-                        let col_sizes: Vec<u64> = tdef.columns.iter().map(|c| c.ty.size_bytes(&self.sema) as u64).collect();
+                        let col_sizes: Vec<u64> = tdef
+                            .columns
+                            .iter()
+                            .map(|c| c.ty.size_bytes(&self.sema) as u64)
+                            .collect();
                         let num_cols = col_sizes.len() as u64;
                         let col_bytes = (num_cols as u32) * 8;
                         let stack_off = self.reg_alloc.alloc_stack_bytes(col_bytes.max(8));
@@ -5929,11 +7790,19 @@ impl<'a> Compiler<'a> {
                         }
                         self.asm.mov_reg_imm64(Reg::Rdx, num_cols);
 
-                        let host_addr = self.get_host_symbol("neolang_table_create").expect("neolang_table_create found");
+                        let host_addr = self
+                            .get_host_symbol("neolang_table_create")
+                            .expect("neolang_table_create found");
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xEC);
+                        self.asm.emit_u8(0x20);
                         self.asm.call_reg(Reg::R11);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xC4);
+                        self.asm.emit_u8(0x20);
                         return Reg::Rax;
                     }
 
@@ -5943,7 +7812,8 @@ impl<'a> Compiler<'a> {
                         let struct_off = self.reg_alloc.alloc_stack_bytes(struct_size);
                         let args = self.arena.named_arg_slice(named_args);
                         for a in args {
-                            let aname = &self.src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
+                            let aname =
+                                &self.src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
                             if aname.starts_with("..") {
                                 continue;
                             }
@@ -5955,7 +7825,8 @@ impl<'a> Compiler<'a> {
                                     self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
                                     self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, Reg::R10);
                                     self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
-                                    self.asm.mov_mem_reg(Reg::Rdx, (f.offset + 8) as i32, Reg::R10);
+                                    self.asm
+                                        .mov_mem_reg(Reg::Rdx, (f.offset + 8) as i32, Reg::R10);
                                 } else if size <= 4 {
                                     self.asm.mov_mem_reg32(Reg::Rdx, f.offset as i32, val_reg);
                                 } else {
@@ -5970,7 +7841,8 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ExprKind::FieldAccess(base, field_span) => {
-                let fname = &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                let fname =
+                    &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                 if let ExprKind::Ident(s, l) = self.arena.exprs[base.0 as usize] {
                     let bname = &self.src[s as usize..s as usize + l as usize];
                     if let Some(unroll) = self.find_active_unroll(bname).cloned() {
@@ -5985,41 +7857,43 @@ impl<'a> Compiler<'a> {
                                 self.asm.mov_reg_imm64(Reg::Rax, str_ptr as u64);
                                 return Reg::Rax;
                             }
-                                "offset" => {
-                                    self.asm.mov_reg_imm64(Reg::Rax, foff as u64);
-                                    return Reg::Rax;
-                                }
-                                "size" => {
-                                    self.asm.mov_reg_imm64(Reg::Rax, fsz as u64);
-                                    return Reg::Rax;
-                                }
-                                "type_id" => {
-                                    let tid = self.sema.type_id_of(fty);
-                                    self.asm.mov_reg_imm64(Reg::Rax, tid as u64);
-                                    return Reg::Rax;
-                                }
-                                "value" => {
-                                    if let Some(loc) = bloc {
-                                        match loc {
-                                            VarLoc::Register(r) => self.asm.mov_reg_reg(Reg::R10, r),
-                                            VarLoc::Stack(off) => self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -off),
-                                        }
-                                        if fsz == 1 {
-                                            self.asm.mov_reg_mem8(Reg::Rax, Reg::R10, foff as i32);
-                                        } else if fsz == 2 {
-                                            self.asm.mov_reg_mem16(Reg::Rax, Reg::R10, foff as i32);
-                                        } else if fsz <= 4 {
-                                            self.asm.mov_reg_mem32(Reg::Rax, Reg::R10, foff as i32);
-                                        } else {
-                                            self.asm.mov_reg_mem(Reg::Rax, Reg::R10, foff as i32);
-                                        }
-                                        return Reg::Rax;
-                                    }
-                                }
-                                _ => {}
+                            "offset" => {
+                                self.asm.mov_reg_imm64(Reg::Rax, foff as u64);
+                                return Reg::Rax;
                             }
+                            "size" => {
+                                self.asm.mov_reg_imm64(Reg::Rax, fsz as u64);
+                                return Reg::Rax;
+                            }
+                            "type_id" => {
+                                let tid = self.sema.type_id_of(fty);
+                                self.asm.mov_reg_imm64(Reg::Rax, tid as u64);
+                                return Reg::Rax;
+                            }
+                            "value" => {
+                                if let Some(loc) = bloc {
+                                    match loc {
+                                        VarLoc::Register(r) => self.asm.mov_reg_reg(Reg::R10, r),
+                                        VarLoc::Stack(off) => {
+                                            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -off)
+                                        }
+                                    }
+                                    if fsz == 1 {
+                                        self.asm.mov_reg_mem8(Reg::Rax, Reg::R10, foff as i32);
+                                    } else if fsz == 2 {
+                                        self.asm.mov_reg_mem16(Reg::Rax, Reg::R10, foff as i32);
+                                    } else if fsz <= 4 {
+                                        self.asm.mov_reg_mem32(Reg::Rax, Reg::R10, foff as i32);
+                                    } else {
+                                        self.asm.mov_reg_mem(Reg::Rax, Reg::R10, foff as i32);
+                                    }
+                                    return Reg::Rax;
+                                }
+                            }
+                            _ => {}
                         }
                     }
+                }
                 if let ExprKind::Ident(s, l) = self.arena.exprs[base.0 as usize] {
                     let bname = &self.src[s as usize..s as usize + l as usize];
                     if let Some(&fid) = self.sema.flag_map.get(bname) {
@@ -6050,7 +7924,8 @@ impl<'a> Compiler<'a> {
                         if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
                             let col_bit = col.bit_idx;
                             self.asm.mov_reg_mem(Reg::R10, b_reg, 32);
-                            self.asm.mov_reg_mem(Reg::R10, Reg::R10, (col_bit as i32) * 8);
+                            self.asm
+                                .mov_reg_mem(Reg::R10, Reg::R10, (col_bit as i32) * 8);
                             self.asm.mov_reg_mem32(Reg::R11, b_reg, 4);
                             let off = self.reg_alloc.alloc_stack_bytes(16);
                             self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -off);
@@ -6071,12 +7946,13 @@ impl<'a> Compiler<'a> {
                         return Reg::Rax;
                     }
                 }
-                let (offset, size) = if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
-                    self.sema.find_field_by_id(sid, fname)
-                } else {
-                    let sname = self.resolve_expr_struct_name(base);
-                    self.sema.find_field(sname, fname)
-                };
+                let (offset, size) =
+                    if let Some(SemType::Struct(sid)) = self.infer_expr_sem_type(base) {
+                        self.sema.find_field_by_id(sid, fname)
+                    } else {
+                        let sname = self.resolve_expr_struct_name(base);
+                        self.sema.find_field(sname, fname)
+                    };
                 let b_reg = self.compile_expr(base);
                 if size == 16 {
                     self.asm.lea_reg_mem(Reg::Rax, b_reg, offset as i32);
@@ -6098,7 +7974,10 @@ impl<'a> Compiler<'a> {
                     ExprKind::Path(spans) => {
                         let slice = self.arena.span_slice(spans);
                         if slice.len() == 1 {
-                            Some(&self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize])
+                            Some(
+                                &self.src[slice[0].0 as usize
+                                    ..slice[0].0 as usize + slice[0].1 as usize],
+                            )
                         } else {
                             None
                         }
@@ -6130,16 +8009,26 @@ impl<'a> Compiler<'a> {
 
                 if mname == "alloc_bytes" {
                     let actual_args = self.arena.expr_slice(args);
-                    let count_expr = if !actual_args.is_empty() { actual_args[0] } else { base };
+                    let count_expr = if !actual_args.is_empty() {
+                        actual_args[0]
+                    } else {
+                        base
+                    };
                     let count_reg = self.compile_expr(count_expr);
                     if count_reg != Reg::Rcx {
                         self.asm.mov_reg_reg(Reg::Rcx, count_reg);
                     }
                     let host_addr = self.get_host_symbol("neolang_alloc_bytes").unwrap();
                     self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
 
                     let copy_size = 16u32;
                     let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
@@ -6159,17 +8048,32 @@ impl<'a> Compiler<'a> {
                         if let ExprKind::Ident(ts, tl) = self.arena.exprs[type_expr.0 as usize] {
                             let tname = &self.src[ts as usize..ts as usize + tl as usize];
                             if let Some(elem_ty) = self.sema.resolve_type_name(tname) {
-                                (elem_ty.size_bytes(self.sema), match elem_ty {
-                                    SemType::I8 | SemType::U8 | SemType::Bool => 1,
-                                    SemType::I16 | SemType::U16 => 2,
-                                    SemType::I32 | SemType::U32 | SemType::F32 => 4,
-                                    _ => 8,
-                                })
-                            } else { (4, 4) }
-                        } else { (4, 4) }
-                    } else { (4, 4) };
+                                (
+                                    elem_ty.size_bytes(self.sema),
+                                    match elem_ty {
+                                        SemType::I8 | SemType::U8 | SemType::Bool => 1,
+                                        SemType::I16 | SemType::U16 => 2,
+                                        SemType::I32 | SemType::U32 | SemType::F32 => 4,
+                                        _ => 8,
+                                    },
+                                )
+                            } else {
+                                (4, 4)
+                            }
+                        } else {
+                            (4, 4)
+                        }
+                    } else {
+                        (4, 4)
+                    };
 
-                    let count_expr = if actual_args.len() >= 2 { actual_args[1] } else if !actual_args.is_empty() { actual_args[0] } else { base };
+                    let count_expr = if actual_args.len() >= 2 {
+                        actual_args[1]
+                    } else if !actual_args.is_empty() {
+                        actual_args[0]
+                    } else {
+                        base
+                    };
                     let count_reg = self.compile_expr(count_expr);
                     if count_reg != Reg::Rcx {
                         self.asm.mov_reg_reg(Reg::Rcx, count_reg);
@@ -6179,9 +8083,15 @@ impl<'a> Compiler<'a> {
 
                     let host_addr = self.get_host_symbol("neolang_alloc_slice").unwrap();
                     self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
 
                     let copy_size = 16u32;
                     let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
@@ -6205,17 +8115,28 @@ impl<'a> Compiler<'a> {
                         if b_reg != Reg::Rcx {
                             self.asm.mov_reg_reg(Reg::Rcx, b_reg);
                         }
-                        let host_addr = self.get_host_symbol("neolang_table_push").expect("neolang_table_push found");
+                        let host_addr = self
+                            .get_host_symbol("neolang_table_push")
+                            .expect("neolang_table_push found");
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xEC);
+                        self.asm.emit_u8(0x20);
                         self.asm.call_reg(Reg::R11);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xC4);
+                        self.asm.emit_u8(0x20);
 
                         // Save returned idx
                         self.asm.mov_mem_reg(Reg::Rbp, -(scratch_off + 8), Reg::Rax);
 
                         // Compile row argument
-                        let row_reg = self.compile_expr_with_type(actual_args[0], Some(SemType::Struct(tdef.row_struct_id)));
+                        let row_reg = self.compile_expr_with_type(
+                            actual_args[0],
+                            Some(SemType::Struct(tdef.row_struct_id)),
+                        );
                         self.asm.mov_mem_reg(Reg::Rbp, -(scratch_off + 16), row_reg);
 
                         // Copy each column into table SoA columns
@@ -6227,12 +8148,14 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_reg_mem(Reg::R8, Reg::R8, 32);
                             self.asm.mov_reg_mem(Reg::R8, Reg::R8, (c as i32) * 8);
 
-                            self.asm.mov_reg_mem32(Reg::Rcx, Reg::Rbp, -(scratch_off + 8));
+                            self.asm
+                                .mov_reg_mem32(Reg::Rcx, Reg::Rbp, -(scratch_off + 8));
                             self.asm.mov_reg_imm64(Reg::R11, elem_size as u64);
                             self.asm.imul_reg_reg(Reg::Rcx, Reg::R11);
                             self.asm.add_reg_reg(Reg::R8, Reg::Rcx);
 
-                            self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -(scratch_off + 16));
+                            self.asm
+                                .mov_reg_mem(Reg::R11, Reg::Rbp, -(scratch_off + 16));
 
                             if elem_size == 1 {
                                 self.asm.mov_reg_mem8(Reg::R10, Reg::R11, row_off);
@@ -6254,7 +8177,8 @@ impl<'a> Compiler<'a> {
                             }
                         }
 
-                        self.asm.mov_reg_mem32(Reg::Rax, Reg::Rbp, -(scratch_off + 8));
+                        self.asm
+                            .mov_reg_mem32(Reg::Rax, Reg::Rbp, -(scratch_off + 8));
                         return Reg::Rax;
                     }
                     if mname == "len" || mname == "count" || mname == "rows" {
@@ -6274,9 +8198,15 @@ impl<'a> Compiler<'a> {
                         }
                         let host_addr = self.get_host_symbol("neolang_table_spawn").unwrap();
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xEC);
+                        self.asm.emit_u8(0x20);
                         self.asm.call_reg(Reg::R11);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xC4);
+                        self.asm.emit_u8(0x20);
                         return Reg::Rax;
                     }
                     if mname == "destroy" {
@@ -6294,9 +8224,15 @@ impl<'a> Compiler<'a> {
                         self.asm.pop_reg(Reg::Rcx);
                         let host_addr = self.get_host_symbol("neolang_table_destroy").unwrap();
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xEC);
+                        self.asm.emit_u8(0x20);
                         self.asm.call_reg(Reg::R11);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xC4);
+                        self.asm.emit_u8(0x20);
                         return Reg::Rax;
                     }
                     if mname == "append_all" || mname == "splice" {
@@ -6314,9 +8250,15 @@ impl<'a> Compiler<'a> {
                         self.asm.pop_reg(Reg::Rcx);
                         let host_addr = self.get_host_symbol("neolang_table_append_all").unwrap();
                         self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xEC);
+                        self.asm.emit_u8(0x20);
                         self.asm.call_reg(Reg::R11);
-                        self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xC4);
+                        self.asm.emit_u8(0x20);
                         return Reg::Rax;
                     }
                 }
@@ -6330,15 +8272,18 @@ impl<'a> Compiler<'a> {
                         ExprKind::Path(spans) => {
                             let slice = self.arena.span_slice(spans);
                             if slice.len() == 2 {
-                                let tname = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                                let cname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                                let tname = &self.src[slice[0].0 as usize
+                                    ..slice[0].0 as usize + slice[0].1 as usize];
+                                let cname = &self.src[slice[1].0 as usize
+                                    ..slice[1].0 as usize + slice[1].1 as usize];
                                 Some((tname, cname))
                             } else {
                                 None
                             }
                         }
                         ExprKind::FieldAccess(tbl_expr, col_span) => {
-                            let cname = &self.src[col_span.0 as usize..col_span.0 as usize + col_span.1 as usize];
+                            let cname = &self.src
+                                [col_span.0 as usize..col_span.0 as usize + col_span.1 as usize];
                             if let ExprKind::Ident(s, l) = self.arena.exprs[tbl_expr.0 as usize] {
                                 let tname = &self.src[s as usize..s as usize + l as usize];
                                 Some((tname, cname))
@@ -6393,7 +8338,8 @@ impl<'a> Compiler<'a> {
 
                                 let end_pos = self.asm.code.len();
                                 let end_rel = (end_pos as i64 - (exit_j as i64 + 6)) as i32;
-                                self.asm.code[exit_j + 2..exit_j + 6].copy_from_slice(&end_rel.to_le_bytes());
+                                self.asm.code[exit_j + 2..exit_j + 6]
+                                    .copy_from_slice(&end_rel.to_le_bytes());
                             }
                             "min" => {
                                 self.asm.mov_reg_imm64(Reg::Rax, 0x7FFFFFFF);
@@ -6410,7 +8356,8 @@ impl<'a> Compiler<'a> {
                                 self.asm.mov_reg_reg(Reg::Rax, Reg::R10);
                                 let skip_target = self.asm.code.len();
                                 let skip_rel = (skip_target as i64 - (skip_j as i64 + 6)) as i32;
-                                self.asm.code[skip_j + 2..skip_j + 6].copy_from_slice(&skip_rel.to_le_bytes());
+                                self.asm.code[skip_j + 2..skip_j + 6]
+                                    .copy_from_slice(&skip_rel.to_le_bytes());
 
                                 self.asm.mov_reg_imm64(Reg::R11, 4);
                                 self.asm.add_reg_reg(Reg::R8, Reg::R11);
@@ -6421,7 +8368,8 @@ impl<'a> Compiler<'a> {
 
                                 let end_pos = self.asm.code.len();
                                 let end_rel = (end_pos as i64 - (exit_j as i64 + 6)) as i32;
-                                self.asm.code[exit_j + 2..exit_j + 6].copy_from_slice(&end_rel.to_le_bytes());
+                                self.asm.code[exit_j + 2..exit_j + 6]
+                                    .copy_from_slice(&end_rel.to_le_bytes());
                             }
                             "max" => {
                                 self.asm.mov_reg_imm64(Reg::Rax, (-2147483648i64) as u64);
@@ -6438,7 +8386,8 @@ impl<'a> Compiler<'a> {
                                 self.asm.mov_reg_reg(Reg::Rax, Reg::R10);
                                 let skip_target = self.asm.code.len();
                                 let skip_rel = (skip_target as i64 - (skip_j as i64 + 6)) as i32;
-                                self.asm.code[skip_j + 2..skip_j + 6].copy_from_slice(&skip_rel.to_le_bytes());
+                                self.asm.code[skip_j + 2..skip_j + 6]
+                                    .copy_from_slice(&skip_rel.to_le_bytes());
 
                                 self.asm.mov_reg_imm64(Reg::R11, 4);
                                 self.asm.add_reg_reg(Reg::R8, Reg::R11);
@@ -6449,7 +8398,8 @@ impl<'a> Compiler<'a> {
 
                                 let end_pos = self.asm.code.len();
                                 let end_rel = (end_pos as i64 - (exit_j as i64 + 6)) as i32;
-                                self.asm.code[exit_j + 2..exit_j + 6].copy_from_slice(&end_rel.to_le_bytes());
+                                self.asm.code[exit_j + 2..exit_j + 6]
+                                    .copy_from_slice(&end_rel.to_le_bytes());
                                 return Reg::Rax;
                             }
                             "any" => {
@@ -6473,12 +8423,14 @@ impl<'a> Compiler<'a> {
 
                                 let found_pos = self.asm.code.len();
                                 let found_rel = (found_pos as i64 - (found_j as i64 + 6)) as i32;
-                                self.asm.code[found_j + 2..found_j + 6].copy_from_slice(&found_rel.to_le_bytes());
+                                self.asm.code[found_j + 2..found_j + 6]
+                                    .copy_from_slice(&found_rel.to_le_bytes());
                                 self.asm.mov_reg_imm64(Reg::Rax, 1);
 
                                 let end_pos = self.asm.code.len();
                                 let end_rel = (end_pos as i64 - (exit_j as i64 + 6)) as i32;
-                                self.asm.code[exit_j + 2..exit_j + 6].copy_from_slice(&end_rel.to_le_bytes());
+                                self.asm.code[exit_j + 2..exit_j + 6]
+                                    .copy_from_slice(&end_rel.to_le_bytes());
                             }
                             _ => {}
                         }
@@ -6487,7 +8439,8 @@ impl<'a> Compiler<'a> {
                 }
 
                 let arg_slice = self.arena.expr_list.as_slice();
-                let actual_args = &arg_slice[args.start as usize..args.start as usize + args.len as usize];
+                let actual_args =
+                    &arg_slice[args.start as usize..args.start as usize + args.len as usize];
 
                 if let Some(intrinsic) = crate::sema::match_math_intrinsic(mname) {
                     let mut all_args = [base; 4];
@@ -6496,7 +8449,11 @@ impl<'a> Compiler<'a> {
                         for (i, &arg) in actual_args.iter().enumerate() {
                             all_args[1 + i] = arg;
                         }
-                        return self.compile_math_intrinsic(intrinsic, &all_args[..total_len], expected_ty);
+                        return self.compile_math_intrinsic(
+                            intrinsic,
+                            &all_args[..total_len],
+                            expected_ty,
+                        );
                     }
                 }
 
@@ -6525,11 +8482,17 @@ impl<'a> Compiler<'a> {
                 arg_slots.push(slot0);
 
                 // Args 1..N: actual_args
-                let param_types: Vec<Option<SemType>> = if let Some(&fid) = self.sema.fn_map.get(mname) {
-                    self.sema.functions[fid as usize].params.iter().skip(1).map(|p| Some(p.1)).collect()
-                } else {
-                    Vec::new()
-                };
+                let param_types: Vec<Option<SemType>> =
+                    if let Some(&fid) = self.sema.fn_map.get(mname) {
+                        self.sema.functions[fid as usize]
+                            .params
+                            .iter()
+                            .skip(1)
+                            .map(|p| Some(p.1))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
 
                 for (i, &arg) in actual_args.iter().enumerate() {
                     let pty = param_types.get(i).copied().flatten();
@@ -6583,7 +8546,10 @@ impl<'a> Compiler<'a> {
                     self.asm.call_reg(Reg::R11);
                     self.asm.add_rsp_imm(stack_bytes);
 
-                    if mname == "alloc_bytes" || mname == "neolang_alloc_bytes" || mname == "neolang_alloc" {
+                    if mname == "alloc_bytes"
+                        || mname == "neolang_alloc_bytes"
+                        || mname == "neolang_alloc"
+                    {
                         let copy_size = 16u32;
                         let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
                         self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
@@ -6599,7 +8565,9 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ExprKind::IndexAccess(base, idx) => {
-                if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) = self.arena.exprs[idx.0 as usize] {
+                if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) =
+                    self.arena.exprs[idx.0 as usize]
+                {
                     let b_reg = self.compile_expr(base);
                     self.asm.push_reg(b_reg);
                     let s_reg = self.compile_expr(start_expr);
@@ -6638,11 +8606,15 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_reg_imm64(Reg::R11, elem_size as u64);
                     self.asm.imul_reg_reg(Reg::R10, Reg::R11);
                     self.asm.add_reg_reg(Reg::R8, Reg::R10);
-                    let is_struct_elem = if let Some(SemType::Slice(elem_id)) = self.infer_expr_sem_type(base) {
-                        matches!(self.sema.types.get(elem_id as usize), Some(SemType::Struct(_)))
-                    } else {
-                        false
-                    };
+                    let is_struct_elem =
+                        if let Some(SemType::Slice(elem_id)) = self.infer_expr_sem_type(base) {
+                            matches!(
+                                self.sema.types.get(elem_id as usize),
+                                Some(SemType::Struct(_))
+                            )
+                        } else {
+                            false
+                        };
                     if is_struct_elem {
                         self.asm.mov_reg_reg(Reg::Rax, Reg::R8);
                         return Reg::Rax;
@@ -6659,12 +8631,8 @@ impl<'a> Compiler<'a> {
                     Reg::Rax
                 }
             }
-            ExprKind::GenericInst(base, _types) => {
-                self.compile_expr(base)
-            }
-            ExprKind::Spawn(call_expr) => {
-                self.compile_spawn(call_expr)
-            }
+            ExprKind::GenericInst(base, _types) => self.compile_expr(base),
+            ExprKind::Spawn(call_expr) => self.compile_spawn(call_expr),
             ExprKind::Cast(sub, target_ty) => {
                 let to_ty = self.sema.resolve_ast_type(self.arena, self.src, target_ty);
                 let from_ty = self.infer_expr_sem_type(sub).unwrap_or(SemType::I32);
@@ -6678,7 +8646,12 @@ impl<'a> Compiler<'a> {
             }
         };
         match self.arena.exprs[expr_id.0 as usize] {
-            ExprKind::Ident(..) | ExprKind::Path(..) | ExprKind::FieldAccess(..) | ExprKind::IndexAccess(..) | ExprKind::Call(..) | ExprKind::MethodCall(..) => {
+            ExprKind::Ident(..)
+            | ExprKind::Path(..)
+            | ExprKind::FieldAccess(..)
+            | ExprKind::IndexAccess(..)
+            | ExprKind::Call(..)
+            | ExprKind::MethodCall(..) => {
                 if let Some(exp) = expected_ty {
                     let act = self.infer_expr_sem_type(expr_id);
                     if act == Some(SemType::F32) && exp == SemType::F64 {
@@ -6725,38 +8698,32 @@ impl<'a> Compiler<'a> {
                 SemType::U32 => {
                     self.asm.mov_reg32_reg32(reg, reg);
                 }
-                SemType::I32 => {
-                    match from {
-                        SemType::I8 => self.asm.movsx_8(reg, reg),
-                        SemType::I16 => self.asm.movsx_16(reg, reg),
-                        SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
-                        SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
-                        SemType::U32 | SemType::I64 | SemType::U64 => self.asm.movsxd(reg, reg),
-                        _ => {}
-                    }
-                }
-                SemType::I64 => {
-                    match from {
-                        SemType::I8 => self.asm.movsx_8(reg, reg),
-                        SemType::I16 => self.asm.movsx_16(reg, reg),
-                        SemType::I32 => self.asm.movsxd(reg, reg),
-                        SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
-                        SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
-                        SemType::U32 => self.asm.mov_reg32_reg32(reg, reg),
-                        _ => {}
-                    }
-                }
-                SemType::U64 => {
-                    match from {
-                        SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
-                        SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
-                        SemType::U32 => self.asm.mov_reg32_reg32(reg, reg),
-                        SemType::I8 => self.asm.movsx_8(reg, reg),
-                        SemType::I16 => self.asm.movsx_16(reg, reg),
-                        SemType::I32 => self.asm.movsxd(reg, reg),
-                        _ => {}
-                    }
-                }
+                SemType::I32 => match from {
+                    SemType::I8 => self.asm.movsx_8(reg, reg),
+                    SemType::I16 => self.asm.movsx_16(reg, reg),
+                    SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
+                    SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
+                    SemType::U32 | SemType::I64 | SemType::U64 => self.asm.movsxd(reg, reg),
+                    _ => {}
+                },
+                SemType::I64 => match from {
+                    SemType::I8 => self.asm.movsx_8(reg, reg),
+                    SemType::I16 => self.asm.movsx_16(reg, reg),
+                    SemType::I32 => self.asm.movsxd(reg, reg),
+                    SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
+                    SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
+                    SemType::U32 => self.asm.mov_reg32_reg32(reg, reg),
+                    _ => {}
+                },
+                SemType::U64 => match from {
+                    SemType::U8 => self.asm.and_reg_imm32(reg, 0xFF),
+                    SemType::U16 => self.asm.and_reg_imm32(reg, 0xFFFF),
+                    SemType::U32 => self.asm.mov_reg32_reg32(reg, reg),
+                    SemType::I8 => self.asm.movsx_8(reg, reg),
+                    SemType::I16 => self.asm.movsx_16(reg, reg),
+                    SemType::I32 => self.asm.movsxd(reg, reg),
+                    _ => {}
+                },
                 _ => {}
             }
             return reg;
@@ -6860,7 +8827,9 @@ impl<'a> Compiler<'a> {
                 ExprKind::Ident(s, l) => Some(&self.src[s as usize..s as usize + l as usize]),
                 ExprKind::Path(spans) => {
                     let slice = self.arena.span_slice(spans);
-                    slice.last().map(|sp| &self.src[sp.0 as usize..sp.0 as usize + sp.1 as usize])
+                    slice
+                        .last()
+                        .map(|sp| &self.src[sp.0 as usize..sp.0 as usize + sp.1 as usize])
                 }
                 _ => None,
             };
@@ -6877,9 +8846,15 @@ impl<'a> Compiler<'a> {
             }
 
             self.asm.mov_reg_imm64(Reg::R11, host_spawn as u64);
-            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+            self.asm.emit_u8(0x48);
+            self.asm.emit_u8(0x83);
+            self.asm.emit_u8(0xEC);
+            self.asm.emit_u8(0x20);
             self.asm.call_reg(Reg::R11);
-            self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+            self.asm.emit_u8(0x48);
+            self.asm.emit_u8(0x83);
+            self.asm.emit_u8(0xC4);
+            self.asm.emit_u8(0x20);
 
             let off = self.reg_alloc.alloc_stack_bytes(8);
             self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::Rax);
@@ -6888,9 +8863,18 @@ impl<'a> Compiler<'a> {
         Reg::Rax
     }
 
-    fn compile_pipeline(&mut self, pipe_id: u32, params: List<Param>, batches: &[crate::sema::PipelineBatch]) {
+    fn compile_pipeline(
+        &mut self,
+        pipe_id: u32,
+        params: List<Param>,
+        batches: &[crate::sema::PipelineBatch],
+    ) {
         let pipe_def = &self.sema.pipelines[pipe_id as usize];
-        let func_id = *self.sema.fn_map.get(&pipe_def.name).expect("Pipeline registered in fn_map");
+        let func_id = *self
+            .sema
+            .fn_map
+            .get(&pipe_def.name)
+            .expect("Pipeline registered in fn_map");
         self.current_func_id = Some(func_id);
 
         let offset = self.asm.code.len();
@@ -6908,16 +8892,26 @@ impl<'a> Compiler<'a> {
         self.scope_cleanups.clear();
         self.scope_tasks.clear();
         self.reg_alloc.reset();
+        self.scratch_top = 0;
         self.asm.prologue(16384);
 
         let func_span_id = if self.profiling_enabled && self.auto_profile_functions {
-            let fname = self.sema.functions.get(func_id as usize).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn_{}", func_id));
-            Some(crate::profiler::GLOBAL_REGISTRY.register(
-                fname,
-                self.file_name.clone().unwrap_or_else(|| "unknown".to_string()),
-                0,
-                0,
-            ))
+            let fname = self
+                .sema
+                .functions
+                .get(func_id as usize)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| format!("fn_{}", func_id));
+            Some(
+                crate::profiler::GLOBAL_REGISTRY.register(
+                    fname,
+                    self.file_name
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    0,
+                    0,
+                ),
+            )
         } else {
             None
         };
@@ -6937,7 +8931,8 @@ impl<'a> Compiler<'a> {
             let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
             let loc = self.reg_alloc.alloc_var();
             self.var_map.insert(pname, loc);
-            self.var_states.insert(pname, (crate::sema::VarState::Init, 0));
+            self.var_states
+                .insert(pname, (crate::sema::VarState::Init, 0));
             if let Some(param_def) = pipe_def.params.get(i) {
                 self.var_types.insert(pname, param_def.1);
             }
@@ -6985,9 +8980,15 @@ impl<'a> Compiler<'a> {
                     let off = self.scope_tasks[i];
                     self.asm.mov_reg_mem(Reg::Rcx, Reg::Rbp, -off);
                     self.asm.mov_reg_imm64(Reg::R11, host_join as u64);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xEC); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
                     self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48); self.asm.emit_u8(0x83); self.asm.emit_u8(0xC4); self.asm.emit_u8(0x20);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
                 }
                 self.scope_tasks.truncate(prev_tasks);
             }

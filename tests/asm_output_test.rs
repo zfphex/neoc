@@ -446,3 +446,79 @@ fn single_var() -> i32:
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_x86_64_micro_ir_and_adaptive_regalloc() {
+    let src = r#"
+fn fib(n: i32) -> i32:
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn poly(x: i32) -> i32:
+    mut a = x * 3
+    mut b = a + 5
+    mut c = b * 2
+    return c + a
+
+fn high_pressure(x: i32) -> i32:
+    v1 = x + 1
+    v2 = v1 + 2
+    v3 = v2 + 3
+    v4 = v3 + 4
+    v5 = v4 + 5
+    v6 = v5 + 6
+    v7 = v6 + 7
+    v8 = v7 + 8
+    v9 = v8 + 9
+    return v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9
+"#;
+    let temp_dir = std::env::temp_dir().join("neolang_test_micro_adaptive_x86");
+    let _ = fs::create_dir_all(&temp_dir);
+    let temp_file = temp_dir.join("test.neo");
+    fs::write(&temp_file, src).expect("write temp source");
+
+    let (module, sema, _arena, combined_src) =
+        Compiler::compile_project_file_for_target(&temp_file, false, TargetArch::X86_64)
+            .expect("compile success");
+
+    assert!(module.errors.is_empty(), "module errors: {:?}", module.errors);
+
+    // 1. fib(n) has 1 param, dispatches to Micro-IR with 0 stack spills
+    let opts_fib = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("fib".to_string()),
+        target: TargetArch::X86_64,
+    };
+    let asm_fib = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts_fib);
+    assert!(asm_fib.contains("call"), "fib should contain recursive calls");
+    assert!(!asm_fib.contains("[rbp -"), "fib compiled via Micro-IR should have 0 stack spills");
+
+    // 2. poly(x) has 4 vars (fits within 6 GP regs), dispatches to Micro-IR
+    let opts_poly = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("poly".to_string()),
+        target: TargetArch::X86_64,
+    };
+    let asm_poly = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts_poly);
+    assert!(asm_poly.contains("add") || asm_poly.contains("imul"), "poly should contain math ops");
+    assert!(!asm_poly.contains("[rbp -"), "poly compiled via Micro-IR should have 0 stack spills");
+
+    // 3. high_pressure has 10 vars (> 6 GP registers), dispatches to Arch 3 (AST Death-Counters)
+    let opts_hp = DisasmOptions {
+        show_bytes: false,
+        show_source: false,
+        no_comments: true,
+        filter_fn: Some("high_pressure".to_string()),
+        target: TargetArch::X86_64,
+    };
+    let asm_hp = disassemble_module(&module, Some(&sema), sema.source_map.as_ref(), Some(&combined_src), &opts_hp);
+    assert!(asm_hp.contains("push     rbx"), "high_pressure should push callee registers");
+    assert!(asm_hp.contains("add"), "high_pressure should contain addition ops");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

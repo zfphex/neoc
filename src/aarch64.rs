@@ -1,4 +1,4 @@
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[repr(u8)]
 pub enum AReg {
     X0 = 0,
@@ -153,7 +153,7 @@ impl AReg {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ArmCond {
     Eq = 0,
     Ne = 1,
@@ -374,6 +374,16 @@ impl Arm64Assembler {
             self.emit_u32(0xA9BF63F7);
             if self.record_asm { self.record(s, "stp", "x23, x24, [sp, #-16]!"); }
         }
+        if num_pairs >= 4 {
+            let s = self.code.len();
+            self.emit_u32(0xA9BF6BF9);
+            if self.record_asm { self.record(s, "stp", "x25, x26, [sp, #-16]!"); }
+        }
+        if num_pairs >= 5 {
+            let s = self.code.len();
+            self.emit_u32(0xA9BF73FB);
+            if self.record_asm { self.record(s, "stp", "x27, x28, [sp, #-16]!"); }
+        }
 
         // Placeholder for stack adjustment (two instructions up to 16MB):
         // 1. sub sp, sp, #0, lsl #12
@@ -410,6 +420,16 @@ impl Arm64Assembler {
             self.emit_u32(0xD1000000 | ((imm & 0xFFF) << 10) | (29 << 5) | 31); // sub sp, fp, #(16 * num_pairs)
             if self.record_asm { self.record(s, "sub", format!("sp, fp, #{}", imm)); }
 
+            if num_pairs >= 5 {
+                let s = self.code.len();
+                self.emit_u32(0xA8C173FB);
+                if self.record_asm { self.record(s, "ldp", "x27, x28, [sp], #16"); }
+            }
+            if num_pairs >= 4 {
+                let s = self.code.len();
+                self.emit_u32(0xA8C16BF9);
+                if self.record_asm { self.record(s, "ldp", "x25, x26, [sp], #16"); }
+            }
             if num_pairs >= 3 {
                 let s = self.code.len();
                 self.emit_u32(0xA8C163F7);
@@ -1963,18 +1983,24 @@ pub enum ArmVarLoc {
     Stack(i32),
 }
 
-pub const ARM64_GP_REGISTER_POOL: [AReg; 6] = [
+pub const ARM64_GP_REGISTER_POOL: [AReg; 10] = [
     AReg::X19,
     AReg::X20,
     AReg::X21,
     AReg::X22,
     AReg::X23,
     AReg::X24,
+    AReg::X25,
+    AReg::X26,
+    AReg::X27,
+    AReg::X28,
 ];
 
 pub struct Arm64RegAlloc {
     var_locations: Vec<ArmVarLoc>,
     next_stack_offset: i32,
+    free_mask: u16,
+    highest_reg_used: usize,
 }
 
 impl Default for Arm64RegAlloc {
@@ -1987,41 +2013,67 @@ impl Arm64RegAlloc {
     pub fn new() -> Self {
         Self {
             var_locations: Vec::with_capacity(32),
-            next_stack_offset: 48,
+            next_stack_offset: 96,
+            free_mask: (1 << ARM64_GP_REGISTER_POOL.len()) - 1,
+            highest_reg_used: 0,
         }
     }
 
     #[inline(always)]
     pub fn reset(&mut self) {
         self.var_locations.clear();
-        self.next_stack_offset = 48;
+        self.next_stack_offset = 96;
+        self.free_mask = (1 << ARM64_GP_REGISTER_POOL.len()) - 1;
+        self.highest_reg_used = 0;
     }
 
     #[inline(always)]
-    pub fn checkpoint(&self) -> (usize, i32) {
-        (self.var_locations.len(), self.next_stack_offset)
+    pub fn checkpoint(&self) -> (usize, i32, u16, usize) {
+        (self.var_locations.len(), self.next_stack_offset, self.free_mask, self.highest_reg_used)
     }
 
     #[inline(always)]
-    pub fn restore(&mut self, cp: (usize, i32)) {
+    pub fn restore(&mut self, cp: (usize, i32, u16, usize)) {
         self.var_locations.truncate(cp.0);
         self.next_stack_offset = cp.1;
+        self.free_mask = cp.2;
+        self.highest_reg_used = cp.3;
     }
 
     pub fn var_count(&self) -> usize {
         self.var_locations.len()
     }
 
+    #[inline(always)]
     pub fn alloc_var(&mut self) -> ArmVarLoc {
-        let idx = self.var_locations.len();
-        let loc = if idx < ARM64_GP_REGISTER_POOL.len() {
-            ArmVarLoc::Register(ARM64_GP_REGISTER_POOL[idx])
+        self.alloc_var_bounded(ARM64_GP_REGISTER_POOL.len())
+    }
+
+    pub fn alloc_var_bounded(&mut self, max_regs: usize) -> ArmVarLoc {
+        let mask = self.free_mask & ((1 << max_regs) - 1);
+        let loc = if mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            self.free_mask &= !(1 << bit);
+            self.highest_reg_used = self.highest_reg_used.max(bit + 1);
+            ArmVarLoc::Register(ARM64_GP_REGISTER_POOL[bit])
         } else {
             self.next_stack_offset += 16;
             ArmVarLoc::Stack(self.next_stack_offset)
         };
         self.var_locations.push(loc);
         loc
+    }
+
+    pub fn free_var(&mut self, loc: ArmVarLoc) {
+        if let ArmVarLoc::Register(reg) = loc {
+            if let Some(pos) = ARM64_GP_REGISTER_POOL.iter().position(|&r| r == reg) {
+                self.free_mask |= 1 << pos;
+            }
+        }
+    }
+
+    pub fn highest_callee_pairs(&self) -> u8 {
+        ((self.highest_reg_used + 1) / 2).min(5) as u8
     }
 
     pub fn alloc_stack_bytes(&mut self, bytes: u32) -> i32 {

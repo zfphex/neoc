@@ -1,4 +1,4 @@
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
 pub enum Reg {
     Rax = 0,
@@ -955,6 +955,17 @@ impl Assembler {
         if self.record_asm { self.record(start, "shr", format!("{}, {}", reg.name(), imm)); }
     }
 
+    pub fn shl_reg_imm8(&mut self, reg: Reg, imm: u8) {
+        let start = self.code.len();
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 1 } else { 0 };
+        self.emit_u8(rex);
+        self.emit_u8(0xC1);
+        self.emit_u8(0xE0 | (r & 7));
+        self.emit_u8(imm);
+        if self.record_asm { self.record(start, "shl", format!("{}, {}", reg.name(), imm)); }
+    }
+
     pub fn and_reg_imm32(&mut self, reg: Reg, imm: u32) {
         let start = self.code.len();
         let r = reg as u8;
@@ -1736,9 +1747,11 @@ impl Assembler {
 pub struct RegAlloc {
     var_locations: Vec<VarLoc>,
     next_stack_offset: i32,
+    free_mask: u16,
+    highest_reg_used: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VarLoc {
     Register(Reg),
     Stack(i32),
@@ -1758,6 +1771,8 @@ impl RegAlloc {
         Self {
             var_locations: Vec::with_capacity(32),
             next_stack_offset: 0,
+            free_mask: (1 << GP_REGISTER_POOL.len()) - 1,
+            highest_reg_used: 0,
         }
     }
 
@@ -1765,18 +1780,38 @@ impl RegAlloc {
     pub fn reset(&mut self) {
         self.var_locations.clear();
         self.next_stack_offset = 0;
+        self.free_mask = (1 << GP_REGISTER_POOL.len()) - 1;
+        self.highest_reg_used = 0;
     }
 
     pub fn alloc_var(&mut self) -> VarLoc {
-        let idx = self.var_locations.len();
-        let loc = if idx < GP_REGISTER_POOL.len() {
-            VarLoc::Register(GP_REGISTER_POOL[idx])
+        let trailing = self.free_mask.trailing_zeros() as usize;
+        let loc = if trailing < GP_REGISTER_POOL.len() {
+            self.free_mask &= !(1 << trailing);
+            if trailing + 1 > self.highest_reg_used {
+                self.highest_reg_used = trailing + 1;
+            }
+            VarLoc::Register(GP_REGISTER_POOL[trailing])
         } else {
             self.next_stack_offset += 8;
             VarLoc::Stack(self.next_stack_offset)
         };
         self.var_locations.push(loc);
         loc
+    }
+
+    #[inline(always)]
+    pub fn free_var(&mut self, loc: VarLoc) {
+        if let VarLoc::Register(reg) = loc {
+            if let Some(pos) = GP_REGISTER_POOL.iter().position(|&r| r == reg) {
+                self.free_mask |= 1 << pos;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn highest_callee_saved_used(&self) -> usize {
+        self.highest_reg_used
     }
 
     pub fn alloc_stack_bytes(&mut self, bytes: u32) -> i32 {

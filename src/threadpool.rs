@@ -69,26 +69,24 @@ impl WorkerThreadPool {
 
             let handle = thread::Builder::new()
                 .name(format!("neolang-worker-{}", id))
-                .spawn(move || {
-                    loop {
-                        let job = {
-                            let mut lock = q.lock().unwrap();
-                            while lock.is_empty() && !sd.load(Ordering::Acquire) {
-                                lock = cv.wait(lock).unwrap();
-                            }
-                            if sd.load(Ordering::Acquire) && lock.is_empty() {
-                                break;
-                            }
-                            let j = lock.pop_front();
-                            if !lock.is_empty() {
-                                cv.notify_one();
-                            }
-                            j
-                        };
-
-                        if let Some(job) = job {
-                            job();
+                .spawn(move || loop {
+                    let job = {
+                        let mut lock = q.lock().unwrap();
+                        while lock.is_empty() && !sd.load(Ordering::Acquire) {
+                            lock = cv.wait(lock).unwrap();
                         }
+                        if sd.load(Ordering::Acquire) && lock.is_empty() {
+                            break;
+                        }
+                        let j = lock.pop_front();
+                        if !lock.is_empty() {
+                            cv.notify_one();
+                        }
+                        j
+                    };
+
+                    if let Some(job) = job {
+                        job();
                     }
                 })
                 .expect("Failed to spawn neolang worker thread");
@@ -137,7 +135,10 @@ impl WorkerThreadPool {
 
 impl Drop for WorkerThreadPool {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        {
+            let _lock = self.queue.lock().unwrap();
+            self.shutdown.store(true, Ordering::Release);
+        }
         self.condvar.notify_all();
         for handle in self.workers.drain(..) {
             let _ = handle.join();
