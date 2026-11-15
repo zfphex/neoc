@@ -36,20 +36,41 @@ fn compile_and_exec(src: &str) -> i64 {
     sema.register_decls(&arena, src, decls);
     assert!(sema.errors.is_empty(), "Sema errors: {:?}", sema.errors);
 
-    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
-    compiler.host_symbols.insert("neolang_track_drop".to_string(), neolang_track_drop as *const () as usize);
-    compiler.host_symbols.insert("neolang_track_consumed".to_string(), neolang_track_consumed as *const () as usize);
-    compiler.host_symbols.insert("neolang_append_digit".to_string(), neolang_append_digit as *const () as usize);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        compiler.host_symbols.insert("neolang_track_drop".to_string(), neolang_track_drop as *const () as usize);
+        compiler.host_symbols.insert("neolang_track_consumed".to_string(), neolang_track_consumed as *const () as usize);
+        compiler.host_symbols.insert("neolang_append_digit".to_string(), neolang_append_digit as *const () as usize);
 
-    let module = compiler.compile_program(decls);
-    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+        let module = compiler.compile_program(decls);
+        assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
 
-    let entry = module.entry_point.expect("main found");
-    let jit = JitEngine::new(&module.asm.code).expect("JIT engine allocation failed");
-    let main_fn: extern "C" fn() -> i64 = unsafe {
-        std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-    };
-    main_fn()
+        let entry = module.entry_point.expect("main found");
+        let jit = JitEngine::new(&module.asm.code).expect("JIT engine allocation failed");
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        main_fn()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        compiler.host_symbols.insert("neolang_track_drop".to_string(), neolang_track_drop as *const () as usize);
+        compiler.host_symbols.insert("neolang_track_consumed".to_string(), neolang_track_consumed as *const () as usize);
+        compiler.host_symbols.insert("neolang_append_digit".to_string(), neolang_append_digit as *const () as usize);
+
+        let module = compiler.compile_program(decls);
+        assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+        let entry = module.entry_point.expect("main found");
+        let jit = JitEngine::new(&module.asm.code).expect("JIT engine allocation failed");
+        let main_fn: extern "C" fn() -> i64 = unsafe {
+            std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+        };
+        main_fn()
+    }
 }
 
 #[test]
@@ -302,4 +323,46 @@ fn run_invalid(take: bool) -> i32:
         "Expected conditionally moved error, got: {:?}",
         sema.errors
     );
+}
+
+#[test]
+fn test_defer_and_drop_combined_lifo() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    DROP_LOG.store(0, Ordering::SeqCst);
+    let src = r#"
+struct FileRes:
+    id: i32
+
+bind FileRes as Drop:
+    drop = free_file
+
+fn free_file(mut f: FileRes):
+    neolang_append_digit(f.id)
+
+fn run():
+    mut f = FileRes(id: 1)
+    defer neolang_append_digit(2)
+
+fn main() -> i32:
+    run()
+    return 0
+"#;
+    compile_and_exec(src);
+    assert_eq!(DROP_LOG.load(Ordering::SeqCst), 21);
+}
+
+#[test]
+fn test_example_24_drop_and_defer() {
+    let example_path = std::path::Path::new("examples/24_drop_and_defer.neo");
+    let (module, sema, _arena, _src) = neolang::compiler::Compiler::compile_project_file(example_path)
+        .expect("Failed to compile examples/24_drop_and_defer.neo");
+    assert!(sema.errors.is_empty(), "Sema errors: {:?}", sema.errors);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    let jit = JitEngine::new(&module.asm.code).expect("JIT engine allocation failed");
+    let main_fn: extern "C" fn() -> i64 = unsafe {
+        std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+    };
+    assert_eq!(main_fn(), 0);
 }

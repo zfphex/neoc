@@ -1,0 +1,120 @@
+# ==============================================================================
+# NeoLang Drop Prototype & Defer Example
+# Demonstrates:
+# 1. 'bind Type as Drop:' protocol for automatic RAII resource cleanup
+# 2. 'defer <expr>' statements executed in LIFO (reverse) order upon exit
+# 3. Ownership transfer ('own' parameters) disarming automatic drop
+# 4. Conditional moves & dynamic runtime drop flags
+# 5. Reassignment re-arming drop flags
+# 6. Combined LIFO interleaving of defer and drop in scopes & loops
+# ==============================================================================
+
+struct FileHandle:
+    fd: i32
+
+bind FileHandle as Drop:
+    drop = close_file
+
+fn close_file(mut f: FileHandle):
+    print("  [Drop] Auto-closing file descriptor:")
+    print(f.fd)
+
+fn inspect_file(f: FileHandle) -> i32:
+    return f.fd
+
+fn consume_file(own f: FileHandle):
+    print("  [Consume] Transferred ownership of fd:")
+    print(f.fd)
+
+# --- 1. Basic RAII Scope Drop ---
+fn demo_basic_drop():
+    print("--- 1. Basic RAII Drop on Scope Exit ---")
+    mut f = FileHandle(fd: 101)
+    print("  File opened with fd:")
+    print(f.fd)
+    # FileHandle(101) is automatically dropped here when exiting demo_basic_drop
+
+# --- 2. Ownership Move Disarms Drop ---
+fn demo_move():
+    print("--- 2. Ownership Move Disarms Drop ---")
+    mut f1 = FileHandle(fd: 201)
+    mut f2 = FileHandle(fd: 202)
+    # f1 is consumed by moving ownership: caller will NOT drop f1
+    consume_file(f1)
+    # f2 is NOT consumed: f2 will be auto-dropped at exit
+    print("  Finished demo_move; only unconsumed fd 202 will drop")
+
+# --- 3. Dynamic Drop Flags on Conditional Moves ---
+fn demo_conditional_move(take: bool):
+    mut f = FileHandle(fd: 301)
+    if take:
+        consume_file(f)
+    # If take == true, f was moved -> no drop
+    # If take == false, f was not moved -> drop f
+
+# --- 4. Reassignment After Move ---
+fn demo_reassignment():
+    print("--- 4. Reassignment Re-Arms Drop Flag ---")
+    mut f = FileHandle(fd: 401)
+    consume_file(f) # f is moved, drop disarmed
+    f = FileHandle(fd: 402) # reassigned, drop re-armed
+    print("  Reassigned f to 402, should drop 402 on exit")
+
+# --- 5. LIFO Defer Execution ---
+fn demo_defer_lifo():
+    print("--- 5. Defer LIFO Execution Order ---")
+    defer print("  [Defer 1] Executed last")
+    defer print("  [Defer 2] Executed second")
+    defer print("  [Defer 3] Executed first")
+    print("  Body of demo_defer_lifo done")
+
+# --- 6. Defer and Early Return ---
+fn demo_defer_early_return(early: bool) -> i32:
+    defer print("  [Defer] Exiting early return demo")
+    if early:
+        return 42
+    defer print("  [Defer] This should not run when early is true")
+    return 100
+
+# --- 7. Defer in Loop Iterations ---
+fn demo_defer_in_loop():
+    print("--- 7. Defer Within Loop Iterations ---")
+    for i in 1..4:
+        defer print(i * 10)
+        print(i)
+
+# --- 8. Unified LIFO Interleaving of Defer and Drop ---
+fn demo_defer_drop_interleaving():
+    print("--- 8. Interleaved Defer & Drop Cleanup ---")
+    mut f = FileHandle(fd: 501)
+    defer print("  [Defer] Flush before closing file")
+    # Cleanups run in LIFO order:
+    # 1. defer flush executes first
+    # 2. f's Drop handler executes second
+
+fn main() -> i32:
+    demo_basic_drop()
+
+    demo_move()
+
+    print("--- 3. Conditional Move Dynamic Drop ---")
+    print("Calling with take = true (ownership moved):")
+    demo_conditional_move(true)
+    print("Calling with take = false (ownership retained):")
+    demo_conditional_move(false)
+
+    demo_reassignment()
+
+    demo_defer_lifo()
+
+    print("--- 6. Defer with Early Return ---")
+    ret = demo_defer_early_return(true)
+    print("  Returned value:")
+    print(ret)
+
+    demo_defer_in_loop()
+
+    demo_defer_drop_interleaving()
+
+    print("--- All Drop and Defer Demos Completed ---")
+    return 0
