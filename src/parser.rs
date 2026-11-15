@@ -1185,7 +1185,7 @@ impl<'a> Parser<'a> {
         match self.peek() {
             TokenKind::Mut | TokenKind::Ref | TokenKind::Borrow | TokenKind::Own => self.parse_var_decl(arena),
             TokenKind::If => self.parse_if(arena),
-            TokenKind::Loop | TokenKind::For => self.parse_loop(arena),
+            TokenKind::Loop => self.parse_loop(arena),
             TokenKind::Match => self.parse_match_stmt(arena),
             TokenKind::Return => self.parse_return(arena),
             TokenKind::Scope => self.parse_scope(arena),
@@ -1357,7 +1357,7 @@ impl<'a> Parser<'a> {
         if !self.match_kind(TokenKind::Parallel) {
             self.expect(TokenKind::Par);
         }
-        if self.peek() == TokenKind::Loop || self.peek() == TokenKind::For {
+        if self.peek() == TokenKind::Loop {
             self.advance();
             let var_span = self.span();
             self.expect(TokenKind::Ident);

@@ -302,7 +302,7 @@ fn main() -> i32:
             ui_left.label("- Pure Single-Pass (0 IDs)")
             ui_left.label("- Subtree append_all Splicing")
             ui_left.label("- Hazard-Free Pipeline SIMD")
-            ui_left.label("- Scanline par for Rasterizer")
+            ui_left.label("- Scanline par loop Rasterizer")
             ui_left.label("- Zero Retained State")
 
         # Branch 2: Content & Telemetry Panel (Thread-local sub-table)

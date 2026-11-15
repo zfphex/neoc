@@ -29,7 +29,7 @@ window.NEOLANG_SEARCH_INDEX = [
   { name: "scope", category: "Keyword", desc: "Structured concurrency scope waiting for all spawned child fibers", url: "lang/concurrency.html#scope" },
   { name: "spawn", category: "Keyword", desc: "Dispatches a function to the runtime worker thread pool", url: "lang/concurrency.html#spawn" },
   { name: "parallel", category: "Keyword", desc: "Dual concurrent task dispatch executed simultaneously across threads", url: "lang/concurrency.html#parallel" },
-  { name: "par for", category: "Keyword", desc: "Work-stealing parallel loop dividing iterations across worker threads", url: "lang/concurrency.html#par-for" },
+  { name: "par loop", category: "Keyword", desc: "Work-stealing parallel loop dividing iterations across worker threads", url: "lang/concurrency.html#par-loop" },
   
   // Metaprogramming & Diagnostics
   { name: "Compile-Time Reflection", category: "Language", desc: "Intrinsics: type_name, size_of, align_of, field_offset, variant_count", url: "lang/reflection.html" },

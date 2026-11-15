@@ -63,7 +63,7 @@ fn main() -> i64:
     print("--- 3. Machine-Code Static Field Unrolling ---")
     # Loop over fields of an instance: unrolled at the assembly level with 0 AST bloat
     mut sum = 0
-    for field in fields_of(t):
+    loop field in fields_of(t):
         print(field.name)
         print(field.value)
         sum += field.value
@@ -72,7 +72,7 @@ fn main() -> i64:
     print(sum)
 
     # Loop over struct type schema:
-    for field in fields_of(Transform):
+    loop field in fields_of(Transform):
         print(field.name)
         print(field.offset)
 

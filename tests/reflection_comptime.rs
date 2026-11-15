@@ -257,7 +257,7 @@ struct Vector3:
 
 fn main() -> i64:
     mut total_offset = 0
-    for field in fields_of(Vector3):
+    loop field in fields_of(Vector3):
         total_offset += field.offset
     # offsets are 0, 4, 8 -> sum is 12
     if total_offset != 12:
@@ -279,7 +279,7 @@ struct Data:
 fn main() -> i64:
     d = Data(a: 10, b: 20, c: 30)
     mut sum = 0
-    for f in fields_of(d):
+    loop f in fields_of(d):
         sum += f.value
     # 10 + 20 + 30 = 60
     if sum != 60:
@@ -301,7 +301,7 @@ struct Transform:
 fn main() -> i64:
     t = Transform(px: 1, py: 2, pz: 3)
     mut sum = 0
-    for f in t.fields_of():
+    loop f in t.fields_of():
         sum += f.value
     return sum
 "#;
@@ -319,7 +319,7 @@ struct Mesh:
 
 fn main() -> i64:
     m = Mesh(vertices: 100, indices: 300, uvs: 200)
-    for f in fields_of(m):
+    loop f in fields_of(m):
         print(f.name)
         print(f.value)
     return 777
@@ -341,8 +341,8 @@ struct Outer:
 
 fn main() -> i64:
     mut count = 0
-    for f1 in fields_of(Outer):
-        for f2 in fields_of(Inner):
+    loop f1 in fields_of(Outer):
+        loop f2 in fields_of(Inner):
             count += 1
     # 2 fields in Outer * 2 fields in Inner = 4
     if count != 4:

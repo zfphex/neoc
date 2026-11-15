@@ -1,12 +1,12 @@
-# 18_par_for.neo - Parallel For Loops with Chunked Work-Stealing
-# Demonstrates 'par for' distributing loop iterations across CPU worker threads.
+# 18_par_for.neo - Parallel Loops with Chunked Work-Stealing
+# Demonstrates 'par loop' distributing loop iterations across CPU worker threads.
 
 fn main() -> i32:
     mut total_processed = 0
 
     # The compiler outlines the loop body into a chunk worker trampoline
     # and invokes neolang_par_for to divide the 10,000 items evenly across threads.
-    par for i in 0..10000:
+    par loop i in 0..10000:
         total_processed += 1
 
     # Print the resulting count (should be 10000)

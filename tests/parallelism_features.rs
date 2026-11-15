@@ -86,12 +86,12 @@ view Moving:
     vel: Vec2
 
 sys step_moving(mut m: Moving, dt: f32):
-    par for m in m:
+    par loop m in m:
         m.pos.x += m.vel.x * dt
         m.pos.y += m.vel.y * dt
 
 sys invalid_access(mut m: Moving):
-    par for m in m:
+    par loop m in m:
         m.mass += 1.0
 
 fn main() -> i32:
@@ -179,7 +179,7 @@ fn test_par_for_jit_execution() {
     let src = r#"
 fn sum_parallel() -> i32:
     mut total = 0
-    par for i in 0..1000:
+    par loop i in 0..1000:
         total += 1
     return total
 
@@ -236,7 +236,7 @@ fn test_worker_thread_pool_persistence_and_rapid_par_for() {
 fn run_rapid_par_for() -> i32:
     mut count = 0
     loop iter in 0..20:
-        par for i in 0..300:
+        par loop i in 0..300:
             count += 1
     return count
 

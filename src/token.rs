@@ -40,7 +40,6 @@ pub enum TokenKind {
     Flags,
     Pipeline,
     Par,
-    For,
     OrReturn,
     OrElse,
     Bang,

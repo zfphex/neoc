@@ -152,7 +152,6 @@ const SYS_U32: u32 = (b's' as u32) | ((b'y' as u32) << 8) | ((b's' as u32) << 16
 const GPU_U32: u32 = (b'g' as u32) | ((b'p' as u32) << 8) | ((b'u' as u32) << 16);
 const SET_U32: u32 = (b's' as u32) | ((b'e' as u32) << 8) | ((b't' as u32) << 16);
 const PAR_U32: u32 = (b'p' as u32) | ((b'a' as u32) << 8) | ((b'r' as u32) << 16);
-const FOR_U32: u32 = (b'f' as u32) | ((b'o' as u32) << 8) | ((b'r' as u32) << 16);
 
 const ELSE_U32: u32 = u32::from_le_bytes(*b"else");
 const LOOP_U32: u32 = u32::from_le_bytes(*b"loop");
@@ -767,7 +766,6 @@ impl<'a> Lexer<'a> {
                     GPU_U32 => TokenKind::Gpu,
                     SET_U32 => TokenKind::Set,
                     PAR_U32 => TokenKind::Par,
-                    FOR_U32 => TokenKind::For,
                     _ => TokenKind::Ident,
                 }
             }
@@ -1049,7 +1047,7 @@ mod tests {
 
     #[test]
     fn test_keyword_swar_recognition() {
-        let src = "fn if in as use mut ref own sys gpu set else loop true enum flags view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel pipeline par for or_else or_return";
+        let src = "fn if in as use mut ref own sys gpu set else loop true enum flags view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel pipeline par or_else or_return";
         let mut tokens = Tokens::new();
         let mut lexer = Lexer::new(src);
         lexer.lex(&mut tokens);
@@ -1059,6 +1057,12 @@ mod tests {
                 assert_ne!(tok.kind(), TokenKind::Ident, "Keyword '{}' was misclassified as an Ident", tok.as_str(src));
             }
         }
+
+        // 'for' keyword was removed from the language; it must now be classified as an Ident
+        let mut for_tokens = Tokens::new();
+        let mut for_lexer = Lexer::new("for");
+        for_lexer.lex(&mut for_tokens);
+        assert_eq!(for_tokens[0].kind(), TokenKind::Ident, "'for' should be recognized as an Ident");
     }
 
     #[test]

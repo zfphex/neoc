@@ -79,7 +79,7 @@ fn demo_defer_early_return(early: bool) -> i32:
 # --- 7. Defer in Loop Iterations ---
 fn demo_defer_in_loop():
     print("--- 7. Defer Within Loop Iterations ---")
-    for i in 1..4:
+    loop i in 1..4:
         defer print(i * 10)
         print(i)
 

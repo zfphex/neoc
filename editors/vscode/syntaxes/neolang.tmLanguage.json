@@ -60,7 +60,7 @@
         },
         {
           "name": "keyword.control.neo",
-          "match": "\\b(if|else|match|loop|for|in|return|break|continue|parallel|par|profile|scope|spawn|gpu|with|where)\\b"
+          "match": "\\b(if|else|match|loop|in|return|break|continue|parallel|par|profile|scope|spawn|gpu|with|where)\\b"
         },
         {
           "name": "keyword.other.neo",

@@ -118,7 +118,7 @@ fn test_defer_in_loop() {
     DROP_LOG.store(0, Ordering::SeqCst);
     let src = r#"
 fn run():
-    for i in 1..4:
+    loop i in 1..4:
         defer neolang_append_digit(i)
 
 fn main() -> i32:

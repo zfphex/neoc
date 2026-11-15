@@ -1566,9 +1566,20 @@ impl<'a> Arm64Compiler<'a> {
                                 let diff =
                                     (target_off as i64) - ((base + patch_off) as i64);
                                 let insn_ptr = dst.add(patch_off) as *mut u32;
-                                let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
-                                let insn = 0x94000000 | imm26;
-                                insn_ptr.write_unaligned(insn.to_le());
+                                let current_insn = u32::from_le(insn_ptr.read_unaligned());
+                                if (current_insn & 0x1F000000) == 0x10000000 {
+                                    let rd = current_insn & 0x1F;
+                                    let imm21 = (diff as u32) & 0x1FFFFF;
+                                    let insn = 0x10000000
+                                        | ((imm21 & 3) << 29)
+                                        | (((imm21 >> 2) & 0x7FFFF) << 5)
+                                        | rd;
+                                    insn_ptr.write_unaligned(insn.to_le());
+                                } else {
+                                    let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
+                                    let insn = 0x94000000 | imm26;
+                                    insn_ptr.write_unaligned(insn.to_le());
+                                }
                             }
                         }
                     }
@@ -1620,9 +1631,20 @@ impl<'a> Arm64Compiler<'a> {
                                 let patch_off = r.patch_offset;
                                 let diff = (target_off as i64) - ((base + patch_off) as i64);
                                 let insn_ptr = dst.add(patch_off) as *mut u32;
-                                let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
-                                let insn = 0x94000000 | imm26;
-                                insn_ptr.write_unaligned(insn.to_le());
+                                let current_insn = u32::from_le(insn_ptr.read_unaligned());
+                                if (current_insn & 0x1F000000) == 0x10000000 {
+                                    let rd = current_insn & 0x1F;
+                                    let imm21 = (diff as u32) & 0x1FFFFF;
+                                    let insn = 0x10000000
+                                        | ((imm21 & 3) << 29)
+                                        | (((imm21 >> 2) & 0x7FFFF) << 5)
+                                        | rd;
+                                    insn_ptr.write_unaligned(insn.to_le());
+                                } else {
+                                    let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
+                                    let insn = 0x94000000 | imm26;
+                                    insn_ptr.write_unaligned(insn.to_le());
+                                }
                             }
                         }
                     });
@@ -3179,7 +3201,7 @@ impl<'a> Arm64Compiler<'a> {
 
         let sys_def = &self.sema.sys_funcs[sys_id as usize];
         let is_int_table = self.sema.tables.get(sys_def.table_id as usize)
-            .map(|t| t.columns.iter().any(|c| matches!(c.ty, SemType::I32 | SemType::U32)))
+            .map(|t| t.columns.iter().all(|c| matches!(c.ty, SemType::I32 | SemType::U32)))
             .unwrap_or(false);
 
         let param_slice = self.arena.param_slice(params);

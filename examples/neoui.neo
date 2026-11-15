@@ -2292,7 +2292,7 @@ fn render_frame_parallel(win: Window, quads: Quad, bg_color: i32, band_height: i
     num_bands = (screen_h + bh - 1) / bh
 
     # Pass 2: Tile / Scanline-Parallel Rasterization
-    par for band in 0..num_bands:
+    par loop band in 0..num_bands:
         band_y0 = (band * bh) as f32
         band_y1 = min(((band + 1) * bh) as f32, screen_h as f32)
 

@@ -1,5 +1,6 @@
 use neolang::ast::AstArena;
 use neolang::compiler::Compiler;
+use neolang::jit::JitEngine;
 use neolang::lexer::Lexer;
 use neolang::parser::Parser;
 use neolang::sema::Sema;
@@ -556,6 +557,48 @@ struct Point:
         "Expected 'Struct Point is already defined' error, got: {:?}",
         errors
     );
+}
+
+#[test]
+fn test_for_keyword_removed_rejected_for_loops() {
+    let src = r#"
+fn main() -> i32:
+    for i in 0..10:
+        print(i)
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error when using 'for' as loop keyword, but got none");
+}
+
+#[test]
+fn test_for_usable_as_identifier() {
+    let src = r#"
+fn main() -> i32:
+    for = 42
+    return for
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+    assert!(parser.diagnostics.is_empty(), "Expected no parser diagnostics: {:?}", parser.diagnostics);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    sema.validate_all_functions(&arena, src, decls);
+    assert!(sema.errors.is_empty(), "Expected no sema errors: {:?}", sema.errors);
+
+    let mut compiler = Compiler::new(&mut arena, src, &sema);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Expected no compiler errors: {:?}", module.errors);
+    let entry = module.entry_point.expect("entry point");
+    let jit = JitEngine::new(&module.asm.code).expect("jit");
+    let code = jit.exec_at_offset(entry);
+    assert_eq!(code, 42, "Expected 'for' identifier to evaluate to 42, got {}", code);
 }
 
 

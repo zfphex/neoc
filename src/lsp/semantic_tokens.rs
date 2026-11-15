@@ -188,7 +188,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
             TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Table |
             TokenKind::View | TokenKind::Proto | TokenKind::Bind | TokenKind::Use |
             TokenKind::Match | TokenKind::If | TokenKind::Else | TokenKind::Loop |
-            TokenKind::For | TokenKind::In | TokenKind::Return | TokenKind::Break |
+            TokenKind::In | TokenKind::Return | TokenKind::Break |
             TokenKind::Continue | TokenKind::Parallel | TokenKind::Scope | TokenKind::Spawn |
             TokenKind::Gpu | TokenKind::Borrow | TokenKind::Own | TokenKind::Ref |
             TokenKind::Mut | TokenKind::Flags | TokenKind::Pipeline | TokenKind::Par |

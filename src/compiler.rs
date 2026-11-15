@@ -3434,7 +3434,7 @@ impl<'a> Compiler<'a> {
 
         let sys_def = &self.sema.sys_funcs[sys_id as usize];
         let is_int_table = self.sema.tables.get(sys_def.table_id as usize)
-            .map(|t| t.columns.iter().any(|c| matches!(c.ty, SemType::I32 | SemType::U32)))
+            .map(|t| t.columns.iter().all(|c| matches!(c.ty, SemType::I32 | SemType::U32)))
             .unwrap_or(false);
 
         let param_slice = self.arena.param_slice(params);
