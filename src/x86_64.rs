@@ -1200,6 +1200,172 @@ impl Assembler {
         if self.record_asm { self.record(start, "vblendvps", format!("ymm{}, ymm{}, ymm{}, mask:{}", dst, src1, src2, mask)); }
     }
 
+    pub fn vpaddd_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let start = self.code.len();
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x04 | 0x01);
+        self.emit_u8(0xFE);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        if self.record_asm { self.record(start, "vpaddd", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+    }
+
+    pub fn vpsubd_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let start = self.code.len();
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x04 | 0x01);
+        self.emit_u8(0xFA);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        if self.record_asm { self.record(start, "vpsubd", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+    }
+
+    pub fn vpmulld_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let start = self.code.len();
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x02);
+        self.emit_u8(vvvv | 0x04 | 0x01);
+        self.emit_u8(0x40);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        if self.record_asm { self.record(start, "vpmulld", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+    }
+
+    pub fn vpbroadcastd_ymm_mem(&mut self, ymm: u8, base: Reg, disp: i32) {
+        let start = self.code.len();
+        let b = base as u8;
+        let r_bit = if ymm >= 8 { 0 } else { 0x80 };
+        let b_bit = if b >= 8 { 0 } else { 0x20 };
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x02);
+        self.emit_u8(0x7D);
+        self.emit_u8(0x58);
+        self.emit_modrm_disp(ymm & 7, b & 7, disp);
+        if self.record_asm { self.record(start, "vpbroadcastd", format!("ymm{}, [{}{:+}]", ymm, base.name(), disp)); }
+    }
+
+    pub fn vmovss_xmm_sib(&mut self, xmm: u8, base: Reg, index: Reg, scale_pow: u8, disp: i32) {
+        let start = self.code.len();
+        let b = base as u8;
+        let idx = index as u8;
+        let r_bit = if xmm >= 8 { 0 } else { 0x80 };
+        let x_bit = if idx >= 8 { 0 } else { 0x40 };
+        let b_bit = if b >= 8 { 0 } else { 0x20 };
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | x_bit | b_bit | 0x01);
+        self.emit_u8(0x7A);
+        self.emit_u8(0x10);
+        self.emit_u8(0x84 | ((xmm & 7) << 3));
+        self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
+        self.emit_u32(disp as u32);
+        if self.record_asm { self.record(start, "vmovss", format!("xmm{}, [{} + {}*{}{:+}]", xmm, base.name(), index.name(), 1 << scale_pow, disp)); }
+    }
+
+    pub fn vmovss_sib_xmm(&mut self, base: Reg, index: Reg, scale_pow: u8, disp: i32, xmm: u8) {
+        let start = self.code.len();
+        let b = base as u8;
+        let idx = index as u8;
+        let r_bit = if xmm >= 8 { 0 } else { 0x80 };
+        let x_bit = if idx >= 8 { 0 } else { 0x40 };
+        let b_bit = if b >= 8 { 0 } else { 0x20 };
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | x_bit | b_bit | 0x01);
+        self.emit_u8(0x7A);
+        self.emit_u8(0x11);
+        self.emit_u8(0x84 | ((xmm & 7) << 3));
+        self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
+        self.emit_u32(disp as u32);
+        if self.record_asm { self.record(start, "vmovss", format!("[{} + {}*{}{:+}, xmm{}]", base.name(), index.name(), 1 << scale_pow, disp, xmm)); }
+    }
+
+    pub fn vaddss_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let start = self.code.len();
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x02);
+        self.emit_u8(0x58);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        if self.record_asm { self.record(start, "vaddss", format!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
+    }
+
+    pub fn vsubss_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let start = self.code.len();
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x02);
+        self.emit_u8(0x5C);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        if self.record_asm { self.record(start, "vsubss", format!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
+    }
+
+    pub fn vmulss_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let start = self.code.len();
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x02);
+        self.emit_u8(0x59);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        if self.record_asm { self.record(start, "vmulss", format!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
+    }
+
+    pub fn vdivss_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        let start = self.code.len();
+        let r_bit = if dst >= 8 { 0 } else { 0x80 };
+        let b_bit = if src2 >= 8 { 0 } else { 0x20 };
+        let vvvv = (!src1 & 0x0F) << 3;
+        self.emit_u8(0xC4);
+        self.emit_u8(r_bit | 0x40 | b_bit | 0x01);
+        self.emit_u8(vvvv | 0x02);
+        self.emit_u8(0x5E);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        if self.record_asm { self.record(start, "vdivss", format!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
+    }
+
+    pub fn mov_reg_sib32(&mut self, dst: Reg, base: Reg, index: Reg, scale_pow: u8, disp: i32) {
+        let start = self.code.len();
+        let d = dst as u8;
+        let b = base as u8;
+        let idx = index as u8;
+        let rex = (if d >= 8 { 4 } else { 0 }) | (if idx >= 8 { 2 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x8B);
+        self.emit_u8(0x84 | ((d & 7) << 3));
+        self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
+        self.emit_u32(disp as u32);
+        if self.record_asm { self.record(start, "mov", format!("{}, [{} + {}*{}{:+}]", dst.name32(), base.name(), index.name(), 1 << scale_pow, disp)); }
+    }
+
+    pub fn mov_sib_reg32(&mut self, base: Reg, index: Reg, scale_pow: u8, disp: i32, src: Reg) {
+        let start = self.code.len();
+        let s = src as u8;
+        let b = base as u8;
+        let idx = index as u8;
+        let rex = (if s >= 8 { 4 } else { 0 }) | (if idx >= 8 { 2 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x89);
+        self.emit_u8(0x84 | ((s & 7) << 3));
+        self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
+        self.emit_u32(disp as u32);
+        if self.record_asm { self.record(start, "mov", format!("[{} + {}*{}{:+}, {}]", base.name(), index.name(), 1 << scale_pow, disp, src.name32())); }
+    }
+
     pub fn xor_reg_reg(&mut self, dst: Reg, src: Reg) {
         let start = self.code.len();
         let d = dst as u8;

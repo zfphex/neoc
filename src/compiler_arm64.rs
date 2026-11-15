@@ -3114,22 +3114,30 @@ impl<'a> Arm64Compiler<'a> {
         self.asm.prologue(512);
 
         let sys_def = &self.sema.sys_funcs[sys_id as usize];
+        let is_int_table = self.sema.tables.get(sys_def.table_id as usize)
+            .map(|t| t.columns.iter().any(|c| matches!(c.ty, SemType::I32 | SemType::U32)))
+            .unwrap_or(false);
+
         let param_slice = self.arena.param_slice(params);
         let mut scalar_neon = FxHashMap::default();
+        let mut scalar_stack_map = FxHashMap::default();
         let scalar_in_regs = [AReg::X1, AReg::X2, AReg::X3, AReg::X4, AReg::X5];
 
         for (i, p) in param_slice.iter().skip(1).enumerate() {
             let pname =
                 self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
             let neon_idx = (i + 1) as u8;
+            let stack_off = 56 + 16 + (i as i32) * 8;
+            scalar_stack_map.insert(pname.clone(), stack_off);
             if i < scalar_in_regs.len() {
+                self.asm.mov_mem_reg(AReg::X29, -stack_off, scalar_in_regs[i]);
                 self.asm.neon_dup_scalar(neon_idx, scalar_in_regs[i]);
                 scalar_neon.insert(pname, neon_idx);
             }
         }
 
-        // Table columns array pointer from X0 (TableHeader.columns at offset 32)
         self.asm.mov_reg_mem(AReg::X1, AReg::X0, 32);
+        self.asm.mov_mem_reg(AReg::X29, -64, AReg::X1);
 
         let mut loop_count_expr = None;
         for &sid in self.arena.stmt_slice(body) {
@@ -3153,7 +3161,6 @@ impl<'a> Arm64Compiler<'a> {
             self.asm.mov_mem_reg(AReg::X29, -56, count_reg);
             self.asm.pop_reg(AReg::X1);
         } else {
-            // Table row count from X0 (TableHeader.count at offset 0)
             self.asm.mov_reg_mem32(AReg::X10, AReg::X0, 0);
             self.asm.mov_mem_reg(AReg::X29, -56, AReg::X10);
         }
@@ -3184,18 +3191,27 @@ impl<'a> Arm64Compiler<'a> {
             }
         }
 
-        // Loop counter in X12 = 0, byte offset in X13 = 0
         self.asm.mov_reg_imm64(AReg::X12, 0);
         self.asm.mov_reg_imm64(AReg::X13, 0);
 
-        let loop_start = self.asm.code.len();
         self.asm.mov_reg_mem(AReg::X10, AReg::X29, -56);
-        self.asm.cmp_reg_reg(AReg::X12, AReg::X10);
-        let bge_offset = self.asm.code.len();
-        self.asm.jcc_rel32(ArmCond::Ge, 0);
+        self.asm.cmp_reg_imm32(AReg::X10, 4);
+        let jb_to_scalar = self.asm.code.len();
+        self.asm.jcc_rel32(ArmCond::Lt, 0);
 
-        let mut stmts = self.arena.stmt_slice(body).to_vec();
-        while let Some(sid) = stmts.pop() {
+        self.asm.sub_reg_imm(AReg::X10, AReg::X10, 4);
+        self.asm.mov_mem_reg(AReg::X29, -40, AReg::X10);
+
+        let vec_loop_start = self.asm.code.len();
+        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -40);
+        self.asm.cmp_reg_reg(AReg::X12, AReg::X10);
+        let ja_to_scalar = self.asm.code.len();
+        self.asm.jcc_rel32(ArmCond::Gt, 0);
+
+        let mut local_neon: FxHashMap<String, u8> = FxHashMap::default();
+        let mut next_local_reg = 8u8;
+
+        for &sid in self.arena.stmt_slice(body) {
             if let StmtKind::Loop {
                 where_cond,
                 body: lbody,
@@ -3207,14 +3223,15 @@ impl<'a> Arm64Compiler<'a> {
                 ..
             } = self.arena.stmts[sid.0 as usize]
             {
-                let mut v_idx = 3u8;
                 let mask_v = if let Some(wc) = where_cond {
                     let m = self.compile_sys_expr(
                         wc,
                         &sys_def.table_param,
                         &col_reg_map,
                         &scalar_neon,
-                        &mut v_idx,
+                        &local_neon,
+                        0,
+                        is_int_table,
                     );
                     self.asm.neon_zero(0);
                     self.asm.neon_fcmgt(31, m, 0);
@@ -3233,65 +3250,107 @@ impl<'a> Arm64Compiler<'a> {
                             &sys_def.table_param,
                             target,
                         ) {
-                            if let Some(&tgt_reg) = col_reg_map.get(&tgt_bit) {
-                                let mut v_calc = 3u8;
-                                let res_v = self.compile_sys_expr(
-                                    value,
-                                    &sys_def.table_param,
-                                    &col_reg_map,
-                                    &scalar_neon,
-                                    &mut v_calc,
-                                );
-                                match op {
-                                    Some(BinaryOp::Add) => {
-                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
+                            let res_v = self.compile_sys_expr(
+                                value,
+                                &sys_def.table_param,
+                                &col_reg_map,
+                                &scalar_neon,
+                                &local_neon,
+                                0,
+                                is_int_table,
+                            );
+                            let tgt_reg = if let Some(&r) = col_reg_map.get(&tgt_bit) {
+                                r
+                            } else {
+                                self.asm.mov_reg_mem(AReg::X1, AReg::X29, -64);
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X1, (tgt_bit as i32) * 8);
+                                AReg::X10
+                            };
+                            match op {
+                                Some(BinaryOp::Add) => {
+                                    self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
+                                    if is_int_table {
+                                        self.asm.neon_add_i32(7, 2, res_v);
+                                    } else {
                                         self.asm.neon_fadd(7, 2, res_v);
-                                        if let Some(mask) = mask_v {
-                                            self.asm.neon_mov(30, mask);
-                                            self.asm.neon_bsl(30, 7, 2);
-                                            self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
-                                        } else {
-                                            self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X13);
-                                        }
                                     }
-                                    Some(BinaryOp::Sub) => {
-                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
-                                        self.asm.neon_fsub(7, 2, res_v);
-                                        if let Some(mask) = mask_v {
-                                            self.asm.neon_mov(30, mask);
-                                            self.asm.neon_bsl(30, 7, 2);
-                                            self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
-                                        } else {
-                                            self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X13);
-                                        }
+                                    if let Some(mask) = mask_v {
+                                        self.asm.neon_mov(30, mask);
+                                        self.asm.neon_bsl(30, 7, 2);
+                                        self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
+                                    } else {
+                                        self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X13);
                                     }
-                                    Some(BinaryOp::Mul) => {
-                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
-                                        self.asm.neon_fmul(7, 2, res_v);
-                                        if let Some(mask) = mask_v {
-                                            self.asm.neon_mov(30, mask);
-                                            self.asm.neon_bsl(30, 7, 2);
-                                            self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
-                                        } else {
-                                            self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X13);
-                                        }
-                                    }
-                                    None => {
-                                        if let Some(mask) = mask_v {
-                                            self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
-                                            self.asm.neon_mov(30, mask);
-                                            self.asm.neon_bsl(30, res_v, 2);
-                                            self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
-                                        } else {
-                                            self.asm.neon_store_128_indexed(
-                                                res_v,
-                                                tgt_reg,
-                                                AReg::X13,
-                                            );
-                                        }
-                                    }
-                                    _ => {}
                                 }
+                                Some(BinaryOp::Sub) => {
+                                    self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
+                                    if is_int_table {
+                                        self.asm.neon_sub_i32(7, 2, res_v);
+                                    } else {
+                                        self.asm.neon_fsub(7, 2, res_v);
+                                    }
+                                    if let Some(mask) = mask_v {
+                                        self.asm.neon_mov(30, mask);
+                                        self.asm.neon_bsl(30, 7, 2);
+                                        self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
+                                    } else {
+                                        self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X13);
+                                    }
+                                }
+                                Some(BinaryOp::Mul) => {
+                                    self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
+                                    if is_int_table {
+                                        self.asm.neon_mul_i32(7, 2, res_v);
+                                    } else {
+                                        self.asm.neon_fmul(7, 2, res_v);
+                                    }
+                                    if let Some(mask) = mask_v {
+                                        self.asm.neon_mov(30, mask);
+                                        self.asm.neon_bsl(30, 7, 2);
+                                        self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
+                                    } else {
+                                        self.asm.neon_store_128_indexed(7, tgt_reg, AReg::X13);
+                                    }
+                                }
+                                None => {
+                                    if let Some(mask) = mask_v {
+                                        self.asm.neon_load_128_indexed(2, tgt_reg, AReg::X13);
+                                        self.asm.neon_mov(30, mask);
+                                        self.asm.neon_bsl(30, res_v, 2);
+                                        self.asm.neon_store_128_indexed(30, tgt_reg, AReg::X13);
+                                    } else {
+                                        self.asm.neon_store_128_indexed(
+                                            res_v,
+                                            tgt_reg,
+                                            AReg::X13,
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
+                            let vname = self.src[s as usize..s as usize + l as usize].to_string();
+                            let res_v = self.compile_sys_expr(
+                                value,
+                                &sys_def.table_param,
+                                &col_reg_map,
+                                &scalar_neon,
+                                &local_neon,
+                                0,
+                                is_int_table,
+                            );
+                            let loc_reg = if let Some(&r) = local_neon.get(&vname) {
+                                r
+                            } else if next_local_reg <= 15 {
+                                let r = next_local_reg;
+                                next_local_reg += 1;
+                                local_neon.insert(vname, r);
+                                r
+                            } else {
+                                res_v
+                            };
+                            if loc_reg != res_v {
+                                self.asm.neon_mov(loc_reg, res_v);
                             }
                         }
                     }
@@ -3299,13 +3358,205 @@ impl<'a> Arm64Compiler<'a> {
             }
         }
 
-        // Advance row counter by 4, byte offset by 16
         self.asm.mov_reg_imm64(AReg::X9, 4);
         self.asm.add_reg_reg(AReg::X12, AReg::X9);
         self.asm.mov_reg_imm64(AReg::X9, 16);
         self.asm.add_reg_reg(AReg::X13, AReg::X9);
 
-        let back_diff = (loop_start as i64) - (self.asm.code.len() as i64);
+        let back_diff = (vec_loop_start as i64) - (self.asm.code.len() as i64);
+        self.asm.jmp_rel32(back_diff as i32);
+
+        let scalar_loop_start = self.asm.code.len();
+        self.asm.patch_b_cond(jb_to_scalar, scalar_loop_start, ArmCond::Lt);
+        self.asm.patch_b_cond(ja_to_scalar, scalar_loop_start, ArmCond::Gt);
+
+        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -56);
+        self.asm.cmp_reg_reg(AReg::X12, AReg::X10);
+        let bge_offset = self.asm.code.len();
+        self.asm.jcc_rel32(ArmCond::Ge, 0);
+
+        let mut local_scalar_map: FxHashMap<String, i32> = FxHashMap::default();
+        let mut next_local_slot = 128i32;
+
+        for &sid in self.arena.stmt_slice(body) {
+            if let StmtKind::Loop {
+                where_cond,
+                body: lbody,
+                ..
+            }
+            | StmtKind::ParallelLoop {
+                where_cond,
+                body: lbody,
+                ..
+            } = self.arena.stmts[sid.0 as usize]
+            {
+                let skip_label = if let Some(wc) = where_cond {
+                    if is_int_table {
+                        let cond_reg = self.compile_sys_scalar_int(
+                            wc,
+                            &sys_def.table_param,
+                            &col_reg_map,
+                            &scalar_stack_map,
+                            &local_scalar_map,
+                            0,
+                        );
+                        self.asm.cmp_reg_imm32(cond_reg, 0);
+                        let skip = self.asm.code.len();
+                        self.asm.jcc_rel32(ArmCond::Eq, 0);
+                        Some(skip)
+                    } else {
+                        let cond_s = self.compile_sys_scalar_float(
+                            wc,
+                            &sys_def.table_param,
+                            &col_reg_map,
+                            &scalar_stack_map,
+                            &local_scalar_map,
+                            0,
+                        );
+                        self.asm.fmov_w_s(AReg::X10, cond_s);
+                        self.asm.cmp_reg_imm32(AReg::X10, 0);
+                        let skip = self.asm.code.len();
+                        self.asm.jcc_rel32(ArmCond::Eq, 0);
+                        Some(skip)
+                    }
+                } else {
+                    None
+                };
+
+                for &lsid in self.arena.stmt_slice(lbody) {
+                    if let StmtKind::Assign { target, op, value } =
+                        self.arena.stmts[lsid.0 as usize]
+                    {
+                        if let Some(tgt_bit) = self.sema.extract_table_column(
+                            self.arena,
+                            self.src,
+                            &sys_def.table_param,
+                            target,
+                        ) {
+                            if is_int_table {
+                                let res_reg = self.compile_sys_scalar_int(
+                                    value,
+                                    &sys_def.table_param,
+                                    &col_reg_map,
+                                    &scalar_stack_map,
+                                    &local_scalar_map,
+                                    0,
+                                );
+                                let tgt_reg = if let Some(&r) = col_reg_map.get(&tgt_bit) {
+                                    r
+                                } else {
+                                    self.asm.mov_reg_mem(AReg::X1, AReg::X29, -64);
+                                    self.asm.mov_reg_mem(AReg::X10, AReg::X1, (tgt_bit as i32) * 8);
+                                    AReg::X10
+                                };
+                                match op {
+                                    Some(BinaryOp::Add) => {
+                                        self.asm.mov_reg_mem32_indexed(AReg::X14, tgt_reg, AReg::X13);
+                                        self.asm.add_reg_reg(AReg::X14, res_reg);
+                                        self.asm.mov_mem32_reg_indexed(tgt_reg, AReg::X13, AReg::X14);
+                                    }
+                                    Some(BinaryOp::Sub) => {
+                                        self.asm.mov_reg_mem32_indexed(AReg::X14, tgt_reg, AReg::X13);
+                                        self.asm.sub_reg_reg(AReg::X14, res_reg);
+                                        self.asm.mov_mem32_reg_indexed(tgt_reg, AReg::X13, AReg::X14);
+                                    }
+                                    Some(BinaryOp::Mul) => {
+                                        self.asm.mov_reg_mem32_indexed(AReg::X14, tgt_reg, AReg::X13);
+                                        self.asm.imul_reg_reg(AReg::X14, res_reg);
+                                        self.asm.mov_mem32_reg_indexed(tgt_reg, AReg::X13, AReg::X14);
+                                    }
+                                    None => {
+                                        self.asm.mov_mem32_reg_indexed(tgt_reg, AReg::X13, res_reg);
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                let res_s = self.compile_sys_scalar_float(
+                                    value,
+                                    &sys_def.table_param,
+                                    &col_reg_map,
+                                    &scalar_stack_map,
+                                    &local_scalar_map,
+                                    0,
+                                );
+                                let tgt_reg = if let Some(&r) = col_reg_map.get(&tgt_bit) {
+                                    r
+                                } else {
+                                    self.asm.mov_reg_mem(AReg::X1, AReg::X29, -64);
+                                    self.asm.mov_reg_mem(AReg::X10, AReg::X1, (tgt_bit as i32) * 8);
+                                    AReg::X10
+                                };
+                                match op {
+                                    Some(BinaryOp::Add) => {
+                                        self.asm.neon_load_32_indexed(1, tgt_reg, AReg::X13);
+                                        self.asm.fadd_s(1, 1, res_s);
+                                        self.asm.neon_store_32_indexed(1, tgt_reg, AReg::X13);
+                                    }
+                                    Some(BinaryOp::Sub) => {
+                                        self.asm.neon_load_32_indexed(1, tgt_reg, AReg::X13);
+                                        self.asm.fsub_s(1, 1, res_s);
+                                        self.asm.neon_store_32_indexed(1, tgt_reg, AReg::X13);
+                                    }
+                                    Some(BinaryOp::Mul) => {
+                                        self.asm.neon_load_32_indexed(1, tgt_reg, AReg::X13);
+                                        self.asm.fmul_s(1, 1, res_s);
+                                        self.asm.neon_store_32_indexed(1, tgt_reg, AReg::X13);
+                                    }
+                                    None => {
+                                        self.asm.neon_store_32_indexed(res_s, tgt_reg, AReg::X13);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
+                            let vname = self.src[s as usize..s as usize + l as usize].to_string();
+                            let slot = if let Some(&sl) = local_scalar_map.get(&vname) {
+                                sl
+                            } else {
+                                let sl = next_local_slot;
+                                next_local_slot += 8;
+                                local_scalar_map.insert(vname, sl);
+                                sl
+                            };
+                            if is_int_table {
+                                let res = self.compile_sys_scalar_int(
+                                    value,
+                                    &sys_def.table_param,
+                                    &col_reg_map,
+                                    &scalar_stack_map,
+                                    &local_scalar_map,
+                                    0,
+                                );
+                                self.asm.mov_mem_reg32(AReg::X29, -slot, res);
+                            } else {
+                                let res = self.compile_sys_scalar_float(
+                                    value,
+                                    &sys_def.table_param,
+                                    &col_reg_map,
+                                    &scalar_stack_map,
+                                    &local_scalar_map,
+                                    0,
+                                );
+                                self.asm.fmov_w_s(AReg::X9, res);
+                                self.asm.mov_mem_reg32(AReg::X29, -slot, AReg::X9);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(skip) = skip_label {
+                    let target = self.asm.code.len();
+                    self.asm.patch_b_cond(skip, target, ArmCond::Eq);
+                }
+            }
+        }
+
+        self.asm.mov_reg_imm64(AReg::X9, 1);
+        self.asm.add_reg_reg(AReg::X12, AReg::X9);
+        self.asm.mov_reg_imm64(AReg::X9, 4);
+        self.asm.add_reg_reg(AReg::X13, AReg::X9);
+
+        let back_diff = (scalar_loop_start as i64) - (self.asm.code.len() as i64);
         self.asm.jmp_rel32(back_diff as i32);
 
         let loop_end = self.asm.code.len();
@@ -3320,42 +3571,54 @@ impl<'a> Arm64Compiler<'a> {
         table_param: &str,
         col_reg_map: &FxHashMap<u8, AReg>,
         scalar_neon: &FxHashMap<String, u8>,
-        v_idx: &mut u8,
+        local_neon: &FxHashMap<String, u8>,
+        depth: u8,
+        is_int: bool,
     ) -> u8 {
+        let curr_reg = 3 + (depth & 3);
         match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::Binary(op, lhs, rhs) => {
-                let l_v = self.compile_sys_expr(lhs, table_param, col_reg_map, scalar_neon, v_idx);
-                let r_v = self.compile_sys_expr(rhs, table_param, col_reg_map, scalar_neon, v_idx);
-                let dst = *v_idx;
-                *v_idx += 1;
-                if *v_idx >= 7 {
-                    *v_idx = 3;
-                }
-                match op {
-                    BinaryOp::Add => self.asm.neon_fadd(dst, l_v, r_v),
-                    BinaryOp::Sub => self.asm.neon_fsub(dst, l_v, r_v),
-                    BinaryOp::Mul => self.asm.neon_fmul(dst, l_v, r_v),
-                    BinaryOp::Div => self.asm.neon_fdiv(dst, l_v, r_v),
-                    _ => {}
+                let l_v = self.compile_sys_expr(lhs, table_param, col_reg_map, scalar_neon, local_neon, depth, is_int);
+                let r_v = self.compile_sys_expr(rhs, table_param, col_reg_map, scalar_neon, local_neon, depth + 1, is_int);
+                let dst = curr_reg;
+                if is_int {
+                    match op {
+                        BinaryOp::Add => self.asm.neon_add_i32(dst, l_v, r_v),
+                        BinaryOp::Sub => self.asm.neon_sub_i32(dst, l_v, r_v),
+                        BinaryOp::Mul => self.asm.neon_mul_i32(dst, l_v, r_v),
+                        _ => {}
+                    }
+                } else {
+                    match op {
+                        BinaryOp::Add => self.asm.neon_fadd(dst, l_v, r_v),
+                        BinaryOp::Sub => self.asm.neon_fsub(dst, l_v, r_v),
+                        BinaryOp::Mul => self.asm.neon_fmul(dst, l_v, r_v),
+                        BinaryOp::Div => self.asm.neon_fdiv(dst, l_v, r_v),
+                        _ => {}
+                    }
                 }
                 dst
             }
             ExprKind::Ident(s, l) => {
                 let name = &self.src[s as usize..s as usize + l as usize];
-                if let Some(&v) = scalar_neon.get(name) {
+                if let Some(&v) = local_neon.get(name) {
+                    v
+                } else if let Some(&v) = scalar_neon.get(name) {
                     v
                 } else {
-                    0
+                    curr_reg
                 }
             }
             ExprKind::FloatLit(f) => {
-                let dst = *v_idx;
-                *v_idx += 1;
-                if *v_idx >= 7 {
-                    *v_idx = 3;
-                }
+                let dst = curr_reg;
                 let bits = (f as f32).to_bits();
                 self.asm.mov_reg_imm64(AReg::X9, bits as u64);
+                self.asm.neon_dup_scalar(dst, AReg::X9);
+                dst
+            }
+            ExprKind::IntLit(n) => {
+                let dst = curr_reg;
+                self.asm.mov_reg_imm64(AReg::X9, n as u64);
                 self.asm.neon_dup_scalar(dst, AReg::X9);
                 dst
             }
@@ -3364,20 +3627,129 @@ impl<'a> Arm64Compiler<'a> {
                     self.sema
                         .extract_table_column(self.arena, self.src, table_param, expr_id)
                 {
-                    if let Some(&col_reg) = col_reg_map.get(&col_bit) {
-                        let dst = *v_idx;
-                        *v_idx += 1;
-                        if *v_idx >= 7 {
-                            *v_idx = 3;
-                        }
-                        self.asm.neon_load_128_indexed(dst, col_reg, AReg::X13);
-                        dst
+                    let col_reg = if let Some(&r) = col_reg_map.get(&col_bit) {
+                        r
                     } else {
-                        0
-                    }
-                } else {
-                    0
+                        self.asm.mov_reg_mem(AReg::X1, AReg::X29, -64);
+                        self.asm.mov_reg_mem(AReg::X10, AReg::X1, (col_bit as i32) * 8);
+                        AReg::X10
+                    };
+                    let dst = curr_reg;
+                    self.asm.neon_load_128_indexed(dst, col_reg, AReg::X13);
+                    return dst;
                 }
+                curr_reg
+            }
+        }
+    }
+
+    fn compile_sys_scalar_float(
+        &mut self,
+        expr_id: ExprId,
+        table_param: &str,
+        col_reg_map: &FxHashMap<u8, AReg>,
+        scalar_stack_map: &FxHashMap<String, i32>,
+        local_scalar_map: &FxHashMap<String, i32>,
+        depth: u8,
+    ) -> u8 {
+        let curr_s = (depth & 7) + 2;
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::Binary(op, lhs, rhs) => {
+                let l = self.compile_sys_scalar_float(lhs, table_param, col_reg_map, scalar_stack_map, local_scalar_map, depth);
+                let r = self.compile_sys_scalar_float(rhs, table_param, col_reg_map, scalar_stack_map, local_scalar_map, depth + 1);
+                match op {
+                    BinaryOp::Add => self.asm.fadd_s(curr_s, l, r),
+                    BinaryOp::Sub => self.asm.fsub_s(curr_s, l, r),
+                    BinaryOp::Mul => self.asm.fmul_s(curr_s, l, r),
+                    BinaryOp::Div => self.asm.fdiv_s(curr_s, l, r),
+                    _ => {}
+                }
+                curr_s
+            }
+            ExprKind::Ident(s, l) => {
+                let name = &self.src[s as usize..s as usize + l as usize];
+                if let Some(&off) = local_scalar_map.get(name) {
+                    self.asm.mov_reg_mem32(AReg::X9, AReg::X29, -off);
+                    self.asm.neon_dup_scalar(curr_s, AReg::X9);
+                } else if let Some(&off) = scalar_stack_map.get(name) {
+                    self.asm.mov_reg_mem32(AReg::X9, AReg::X29, -off);
+                    self.asm.neon_dup_scalar(curr_s, AReg::X9);
+                }
+                curr_s
+            }
+            ExprKind::FloatLit(f) => {
+                let bits = (f as f32).to_bits();
+                self.asm.mov_reg_imm64(AReg::X9, bits as u64);
+                self.asm.neon_dup_scalar(curr_s, AReg::X9);
+                curr_s
+            }
+            _ => {
+                if let Some(col_bit) = self.sema.extract_table_column(self.arena, self.src, table_param, expr_id) {
+                    let col_reg = if let Some(&r) = col_reg_map.get(&col_bit) {
+                        r
+                    } else {
+                        self.asm.mov_reg_mem(AReg::X1, AReg::X29, -64);
+                        self.asm.mov_reg_mem(AReg::X10, AReg::X1, (col_bit as i32) * 8);
+                        AReg::X10
+                    };
+                    self.asm.neon_load_32_indexed(curr_s, col_reg, AReg::X13);
+                    return curr_s;
+                }
+                curr_s
+            }
+        }
+    }
+
+    fn compile_sys_scalar_int(
+        &mut self,
+        expr_id: ExprId,
+        table_param: &str,
+        col_reg_map: &FxHashMap<u8, AReg>,
+        scalar_stack_map: &FxHashMap<String, i32>,
+        local_scalar_map: &FxHashMap<String, i32>,
+        depth: u8,
+    ) -> AReg {
+        let curr_reg = if (depth & 1) == 0 { AReg::X11 } else { AReg::X14 };
+        match self.arena.exprs[expr_id.0 as usize] {
+            ExprKind::Binary(op, lhs, rhs) => {
+                let l = self.compile_sys_scalar_int(lhs, table_param, col_reg_map, scalar_stack_map, local_scalar_map, depth);
+                self.asm.push_reg(l);
+                let r = self.compile_sys_scalar_int(rhs, table_param, col_reg_map, scalar_stack_map, local_scalar_map, depth + 1);
+                self.asm.pop_reg(AReg::X11);
+                match op {
+                    BinaryOp::Add => self.asm.add_reg_reg(AReg::X11, r),
+                    BinaryOp::Sub => self.asm.sub_reg_reg(AReg::X11, r),
+                    BinaryOp::Mul => self.asm.imul_reg_reg(AReg::X11, r),
+                    _ => {}
+                }
+                AReg::X11
+            }
+            ExprKind::Ident(s, l) => {
+                let name = &self.src[s as usize..s as usize + l as usize];
+                if let Some(&off) = local_scalar_map.get(name) {
+                    self.asm.mov_reg_mem32(curr_reg, AReg::X29, -off);
+                } else if let Some(&off) = scalar_stack_map.get(name) {
+                    self.asm.mov_reg_mem32(curr_reg, AReg::X29, -off);
+                }
+                curr_reg
+            }
+            ExprKind::IntLit(n) => {
+                self.asm.mov_reg_imm64(curr_reg, n as u64);
+                curr_reg
+            }
+            _ => {
+                if let Some(col_bit) = self.sema.extract_table_column(self.arena, self.src, table_param, expr_id) {
+                    let col_reg = if let Some(&r) = col_reg_map.get(&col_bit) {
+                        r
+                    } else {
+                        self.asm.mov_reg_mem(AReg::X1, AReg::X29, -64);
+                        self.asm.mov_reg_mem(AReg::X10, AReg::X1, (col_bit as i32) * 8);
+                        AReg::X10
+                    };
+                    self.asm.mov_reg_mem32_indexed(curr_reg, col_reg, AReg::X13);
+                    return curr_reg;
+                }
+                curr_reg
             }
         }
     }

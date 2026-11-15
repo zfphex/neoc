@@ -1975,6 +1975,60 @@ impl Arm64Assembler {
         self.emit_u32(0x3CA06800 | (rm << 16) | (rn << 5) | vd);
         if self.record_asm { self.record(s, "str", format!("q{}, [{}, {}]", vt, base.name(), idx.name())); }
     }
+
+    pub fn neon_sub_i32(&mut self, dst: u8, src1: u8, src2: u8) {
+        let s = self.code.len();
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4EE08400 | (vm << 16) | (vn << 5) | vd);
+        if self.record_asm { self.record(s, "sub", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+    }
+
+    pub fn neon_mul_i32(&mut self, dst: u8, src1: u8, src2: u8) {
+        let s = self.code.len();
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4E209C00 | (vm << 16) | (vn << 5) | vd);
+        if self.record_asm { self.record(s, "mul", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+    }
+
+    pub fn neon_load_32_indexed(&mut self, vt: u8, base: AReg, idx: AReg) {
+        let s = self.code.len();
+        let vd = (vt & 31) as u32;
+        let rn = Self::reg_num(base);
+        let rm = Self::reg_num(idx);
+        self.emit_u32(0xBC606800 | (rm << 16) | (rn << 5) | vd);
+        if self.record_asm { self.record(s, "ldr", format!("s{}, [{}, {}]", vt, base.name(), idx.name())); }
+    }
+
+    pub fn neon_store_32_indexed(&mut self, vt: u8, base: AReg, idx: AReg) {
+        let s = self.code.len();
+        let vd = (vt & 31) as u32;
+        let rn = Self::reg_num(base);
+        let rm = Self::reg_num(idx);
+        self.emit_u32(0xBC206800 | (rm << 16) | (rn << 5) | vd);
+        if self.record_asm { self.record(s, "str", format!("s{}, [{}, {}]", vt, base.name(), idx.name())); }
+    }
+
+    pub fn mov_reg_mem32_indexed(&mut self, dst: AReg, base: AReg, idx: AReg) {
+        let s = self.code.len();
+        let rt = Self::reg_num(dst);
+        let rn = Self::reg_num(base);
+        let rm = Self::reg_num(idx);
+        self.emit_u32(0xB8606800 | (rm << 16) | (rn << 5) | rt);
+        if self.record_asm { self.record(s, "ldr", format!("{}, [{}, {}]", dst.name_w(), base.name(), idx.name())); }
+    }
+
+    pub fn mov_mem32_reg_indexed(&mut self, base: AReg, idx: AReg, src: AReg) {
+        let s = self.code.len();
+        let rt = Self::reg_num(src);
+        let rn = Self::reg_num(base);
+        let rm = Self::reg_num(idx);
+        self.emit_u32(0xB8206800 | (rm << 16) | (rn << 5) | rt);
+        if self.record_asm { self.record(s, "str", format!("{}, [{}, {}]", src.name_w(), base.name(), idx.name())); }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
