@@ -192,7 +192,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
             TokenKind::Continue | TokenKind::Parallel | TokenKind::Scope | TokenKind::Spawn |
             TokenKind::Gpu | TokenKind::Borrow | TokenKind::Own | TokenKind::Ref |
             TokenKind::Mut | TokenKind::Flags | TokenKind::Pipeline | TokenKind::Par |
-            TokenKind::With | TokenKind::As | TokenKind::Where | TokenKind::Reads |
+            TokenKind::With | TokenKind::Defer | TokenKind::As | TokenKind::Where | TokenKind::Reads |
             TokenKind::Writes | TokenKind::From | TokenKind::Set | TokenKind::Profile => Some(0),
 
             TokenKind::StringLit => Some(7),

@@ -1200,6 +1200,11 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Some(arena.alloc_stmt(StmtKind::Continue))
             }
+            TokenKind::Defer => {
+                self.advance();
+                let expr = self.parse_expr(arena, 0)?;
+                Some(arena.alloc_stmt(StmtKind::Defer(expr)))
+            }
             _ => self.parse_expr_or_assign(arena),
         }
     }

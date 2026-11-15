@@ -308,6 +308,7 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
             TokenKind::Borrow => Some("`borrow` blocks take explicit shared or mutable references."),
             TokenKind::Mut => Some("`mut` specifies mutable binding or parameter."),
             TokenKind::With => Some("`with` executes a scoped block with direct or mutable access to a target."),
+            TokenKind::Defer => Some("`defer` executes an expression on scope exit in LIFO order."),
             TokenKind::As => Some("`as` performs explicit type casting or defines an alias."),
             TokenKind::Where => Some("`where` adds a conditional guard filter to loops."),
             TokenKind::Reads => Some("`reads` declares read permission requirements."),

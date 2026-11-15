@@ -32,6 +32,7 @@ pub enum TokenKind {
     Spawn,
     Gpu,
     With,
+    Defer,
     Reads,
     Writes,
     From,

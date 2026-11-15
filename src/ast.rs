@@ -212,6 +212,7 @@ pub enum StmtKind {
     },
     Break,
     Continue,
+    Defer(ExprId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

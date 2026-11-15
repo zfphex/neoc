@@ -173,6 +173,7 @@ const SCOPE_U64: u64 = (u32::from_le_bytes(*b"scop") as u64) | ((b'e' as u64) <<
 const SPAWN_U64: u64 = (u32::from_le_bytes(*b"spaw") as u64) | ((b'n' as u64) << 32);
 const READS_U64: u64 = (u32::from_le_bytes(*b"read") as u64) | ((b's' as u64) << 32);
 const FLAGS_U64: u64 = (u32::from_le_bytes(*b"flag") as u64) | ((b's' as u64) << 32);
+const DEFER_U64: u64 = (u32::from_le_bytes(*b"defe") as u64) | ((b'r' as u64) << 32);
 
 const BORROW_U64: u64 = (u32::from_le_bytes(*b"borr") as u64) | ((u16::from_le_bytes(*b"ow") as u64) << 32);
 const STRUCT_U64: u64 = (u32::from_le_bytes(*b"stru") as u64) | ((u16::from_le_bytes(*b"ct") as u64) << 32);
@@ -796,6 +797,7 @@ impl<'a> Lexer<'a> {
                     SPAWN_U64 => TokenKind::Spawn,
                     READS_U64 => TokenKind::Reads,
                     FLAGS_U64 => TokenKind::Flags,
+                    DEFER_U64 => TokenKind::Defer,
                     _ => TokenKind::Ident,
                 }
             }

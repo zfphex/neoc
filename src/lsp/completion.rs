@@ -33,6 +33,7 @@ const KEYWORDS: &[(&str, &str)] = &[
     ("ref", "Reference pass mode"),
     ("mut", "Mutable modifier"),
     ("with", "Scoped with block"),
+    ("defer", "Deferred cleanup on scope exit"),
     ("as", "Type cast or alias"),
     ("where", "Condition filter"),
     ("reads", "Protocol read permissions"),

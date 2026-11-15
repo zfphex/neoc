@@ -202,6 +202,17 @@ pub struct ScopeExitCleanup {
     pub token_stack_offset: Option<i32>,
 }
 
+#[derive(Clone, Debug)]
+pub enum ScopeCleanup {
+    ScopeWith(ScopeExitCleanup),
+    DropVar {
+        var_name: (u32, u32),
+        drop_fid: u32,
+        flag_offset: i32,
+    },
+    Defer(ExprId),
+}
+
 #[inline(always)]
 fn fast_var_hash(s: &str) -> u32 {
     let bytes = s.as_bytes();
@@ -317,7 +328,8 @@ pub struct Compiler<'a> {
     reg_alloc: RegAlloc,
     current_frame_plan: Option<FunctionFramePlan>,
     loop_stack: Vec<LoopContext>,
-    scope_cleanups: Vec<ScopeExitCleanup>,
+    scope_cleanups: Vec<ScopeCleanup>,
+    drop_flags: FlatVarMap<&'a str, i32>,
     scope_tasks: Vec<i32>,
     par_outer: Option<(i32, Vec<(&'a str, i32)>)>,
     scratch_stack: [Reg; 2],
@@ -386,6 +398,7 @@ impl<'a> Compiler<'a> {
             current_frame_plan: None,
             loop_stack: Vec::new(),
             scope_cleanups: Vec::new(),
+            drop_flags: FlatVarMap::new(),
             scope_tasks: Vec::new(),
             par_outer: None,
             scratch_stack: [Reg::R11, Reg::R8],
@@ -1995,7 +2008,7 @@ impl<'a> Compiler<'a> {
                     self.collect_calls_in_expr(e, called);
                 }
             }
-            StmtKind::Expr(e) => {
+            StmtKind::Expr(e) | StmtKind::Defer(e) => {
                 self.collect_calls_in_expr(e, called);
             }
             StmtKind::Scope { body }
@@ -2103,7 +2116,7 @@ impl<'a> Compiler<'a> {
             StmtKind::VarDecl { init, .. } => init.map_or(false, |ie| self.has_calls_in_expr(ie)),
             StmtKind::Assign { value, .. } => self.has_calls_in_expr(value),
             StmtKind::Return(opt_e) => opt_e.map_or(false, |e| self.has_calls_in_expr(e)),
-            StmtKind::Expr(e) => self.has_calls_in_expr(e),
+            StmtKind::Expr(e) | StmtKind::Defer(e) => self.has_calls_in_expr(e),
             StmtKind::Scope { body } | StmtKind::Profile { body, .. } => {
                 self.has_calls_in_stmts(body)
             }
@@ -2266,7 +2279,7 @@ impl<'a> Compiler<'a> {
                 }
                 self.collect_vars_in_stmts(body, names, name_count, anon_count);
             }
-            StmtKind::Expr(e) => self.collect_vars_in_expr(e, names, name_count, anon_count),
+            StmtKind::Expr(e) | StmtKind::Defer(e) => self.collect_vars_in_expr(e, names, name_count, anon_count),
             _ => {}
         }
     }
@@ -2491,7 +2504,7 @@ impl<'a> Compiler<'a> {
                     self.scan_expr_usage(e, loop_depth);
                 }
             }
-            StmtKind::Expr(e) => {
+            StmtKind::Expr(e) | StmtKind::Defer(e) => {
                 self.scan_expr_usage(e, loop_depth);
             }
             StmtKind::Loop {
@@ -3140,6 +3153,7 @@ impl<'a> Compiler<'a> {
         self.var_states.clear();
         self.loop_stack.clear();
         self.scope_cleanups.clear();
+        self.drop_flags.clear();
         self.scope_tasks.clear();
         self.reg_alloc.reset();
         self.scratch_top = 0;
@@ -3305,6 +3319,19 @@ impl<'a> Compiler<'a> {
                 .and_then(|fid| self.sema.functions.get(fid as usize))
                 .map(|f| f.ret_type);
             let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+            if !self.scope_cleanups.is_empty() {
+                self.asm.push_reg(Reg::Rax);
+                if is_two_word {
+                    self.asm.push_reg(Reg::Rdx);
+                }
+                for cleanup in self.scope_cleanups.clone().iter().rev() {
+                    self.emit_cleanup(cleanup);
+                }
+                if is_two_word {
+                    self.asm.pop_reg(Reg::Rdx);
+                }
+                self.asm.pop_reg(Reg::Rax);
+            }
             if is_two_word {
                 self.asm.mov_reg_mem(Reg::Rdx, Reg::Rax, 8);
                 self.asm.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
@@ -4169,12 +4196,42 @@ impl<'a> Compiler<'a> {
                     };
                     self.compile_expr_to(init_expr, dest, expected_ty);
                 }
+
+                if let Some(ty) = expected_ty {
+                    if let Some(tname) = self.sema.type_name_of(ty) {
+                        if let Some(bind) = self.sema.find_drop_binding(tname) {
+                            if let Some(drop_fn_name) = bind
+                                .resolve_exit_for_method(Some("drop"))
+                                .or_else(|| bind.resolve_exit_for_method(None))
+                            {
+                                if let Some(&drop_fid) = self.sema.fn_map.get(drop_fn_name) {
+                                    let flag_offset = self.reg_alloc.alloc_stack_bytes(8);
+                                    self.drop_flags.insert(vname, flag_offset);
+                                    self.asm.mov_reg_imm64(Reg::R11, 1);
+                                    self.asm.mov_mem_reg(Reg::Rbp, -flag_offset, Reg::R11);
+                                    self.scope_cleanups.push(ScopeCleanup::DropVar {
+                                        var_name: name,
+                                        drop_fid,
+                                        flag_offset,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
             StmtKind::Assign { target, op, value } => {
                 let target_ty = self.infer_expr_sem_type(target);
                 let val_reg = self.compile_expr_with_type(value, target_ty);
                 if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
                     let vname = &self.src[s as usize..s as usize + l as usize];
+                    if op.is_none() {
+                        self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
+                        if let Some(&flag_off) = self.drop_flags.get(vname) {
+                            self.asm.mov_reg_imm64(Reg::R11, 1);
+                            self.asm.mov_mem_reg(Reg::Rbp, -flag_off, Reg::R11);
+                        }
+                    }
                     if !self.var_types.contains_key(vname) {
                         if let Some(val_ty) = target_ty.or_else(|| self.infer_expr_sem_type(value))
                         {
@@ -4626,7 +4683,7 @@ impl<'a> Compiler<'a> {
                         self.asm.push_reg(Reg::Rdx);
                     }
                     for cleanup in self.scope_cleanups.clone().iter().rev() {
-                        self.emit_scope_exit(cleanup);
+                        self.emit_cleanup(cleanup);
                     }
                     if is_two_word {
                         self.asm.pop_reg(Reg::Rdx);
@@ -4672,7 +4729,7 @@ impl<'a> Compiler<'a> {
                             .iter()
                             .rev()
                         {
-                            self.emit_scope_exit(cleanup);
+                            self.emit_cleanup(cleanup);
                         }
                     }
                 }
@@ -4690,7 +4747,7 @@ impl<'a> Compiler<'a> {
                             .iter()
                             .rev()
                         {
-                            self.emit_scope_exit(cleanup);
+                            self.emit_cleanup(cleanup);
                         }
                     }
                 }
@@ -4722,6 +4779,11 @@ impl<'a> Compiler<'a> {
 
                     for &b in self.arena.stmt_slice(body) {
                         self.compile_stmt(b);
+                    }
+
+                    while self.scope_cleanups.len() > self.loop_stack.last().map(|c| c.scope_cleanup_depth).unwrap_or(0) {
+                        let cleanup = self.scope_cleanups.pop().unwrap();
+                        self.emit_cleanup(&cleanup);
                     }
 
                     let back_rel = loop_start as i64 - (self.asm.code.len() as i64 + 5);
@@ -4757,6 +4819,11 @@ impl<'a> Compiler<'a> {
 
                     for &b in self.arena.stmt_slice(body) {
                         self.compile_stmt(b);
+                    }
+
+                    while self.scope_cleanups.len() > self.loop_stack.last().map(|c| c.scope_cleanup_depth).unwrap_or(0) {
+                        let cleanup = self.scope_cleanups.pop().unwrap();
+                        self.emit_cleanup(&cleanup);
                     }
 
                     self.asm.emit_jmp_to(BranchTarget::Jump(loop_start));
@@ -5005,6 +5072,11 @@ impl<'a> Compiler<'a> {
                             self.compile_stmt(b);
                         }
 
+                        while self.scope_cleanups.len() > self.loop_stack.last().map(|c| c.scope_cleanup_depth).unwrap_or(0) {
+                            let cleanup = self.scope_cleanups.pop().unwrap();
+                            self.emit_cleanup(&cleanup);
+                        }
+
                         let cont_target = self.asm.code.len();
                         self.asm.mov_reg_imm64(Reg::R11, 1);
                         match loc {
@@ -5146,6 +5218,11 @@ impl<'a> Compiler<'a> {
                             self.compile_stmt(b);
                         }
 
+                        while self.scope_cleanups.len() > self.loop_stack.last().map(|c| c.scope_cleanup_depth).unwrap_or(0) {
+                            let cleanup = self.scope_cleanups.pop().unwrap();
+                            self.emit_cleanup(&cleanup);
+                        }
+
                         let cont_target = self.asm.code.len();
                         self.asm.mov_reg_imm64(Reg::R11, 1);
                         match idx_loc {
@@ -5236,6 +5313,11 @@ impl<'a> Compiler<'a> {
                             self.compile_stmt(b);
                         }
 
+                        while self.scope_cleanups.len() > self.loop_stack.last().map(|c| c.scope_cleanup_depth).unwrap_or(0) {
+                            let cleanup = self.scope_cleanups.pop().unwrap();
+                            self.emit_cleanup(&cleanup);
+                        }
+
                         let cont_target = self.asm.code.len();
                         self.asm.mov_reg_imm64(Reg::R11, 1);
                         match loc {
@@ -5272,9 +5354,14 @@ impl<'a> Compiler<'a> {
                 }
             }
             StmtKind::Scope { body } => {
+                let prev_cleanups = self.scope_cleanups.len();
                 let prev_tasks = self.scope_tasks.len();
                 for &b in self.arena.stmt_slice(body) {
                     self.compile_stmt(b);
+                }
+                while self.scope_cleanups.len() > prev_cleanups {
+                    let cleanup = self.scope_cleanups.pop().unwrap();
+                    self.emit_cleanup(&cleanup);
                 }
                 let host_join = self.get_host_symbol("neolang_join_task").unwrap_or(0);
                 for i in prev_tasks..self.scope_tasks.len() {
@@ -5558,6 +5645,11 @@ impl<'a> Compiler<'a> {
                         self.compile_stmt(b);
                     }
 
+                    while self.scope_cleanups.len() > self.loop_stack.last().map(|c| c.scope_cleanup_depth).unwrap_or(0) {
+                        let cleanup = self.scope_cleanups.pop().unwrap();
+                        self.emit_cleanup(&cleanup);
+                    }
+
                     self.par_outer = prev_outer;
                     if let Some(ploc) = prev_loc {
                         self.var_map.insert(vname, ploc);
@@ -5666,18 +5758,21 @@ impl<'a> Compiler<'a> {
                     };
 
                     if let Some(ref c) = cleanup {
-                        self.scope_cleanups.push(c.clone());
+                        self.scope_cleanups.push(ScopeCleanup::ScopeWith(c.clone()));
                     }
 
                     for &b in self.arena.stmt_slice(body) {
                         self.compile_stmt(b);
                     }
 
-                    if let Some(c) = cleanup {
-                        self.scope_cleanups.pop();
-                        self.emit_scope_exit(&c);
+                    if let Some(_) = cleanup {
+                        let c = self.scope_cleanups.pop().unwrap();
+                        self.emit_cleanup(&c);
                     }
                 }
+            }
+            StmtKind::Defer(expr) => {
+                self.scope_cleanups.push(ScopeCleanup::Defer(expr));
             }
         }
     }
@@ -5771,6 +5866,44 @@ impl<'a> Compiler<'a> {
         self.asm.emit_u8(0x83);
         self.asm.emit_u8(0xC4);
         self.asm.emit_u8(0x20);
+    }
+
+    fn emit_cleanup(&mut self, cleanup: &ScopeCleanup) {
+        match cleanup {
+            ScopeCleanup::ScopeWith(c) => self.emit_scope_exit(c),
+            ScopeCleanup::DropVar { var_name, drop_fid, flag_offset } => {
+                let skip_lbl = self.asm.new_label();
+                self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -*flag_offset);
+                self.asm.cmp_reg_imm32(Reg::R11, 0);
+                self.asm.emit_jcc_to(Cond::Eq, BranchTarget::Jump(skip_lbl));
+                let vname = &self.src[var_name.0 as usize..var_name.0 as usize + var_name.1 as usize];
+                if let Some(&loc) = self.var_map.get(vname) {
+                    match loc {
+                        VarLoc::Register(r) => {
+                            if r != Reg::Rcx {
+                                self.asm.mov_reg_reg(Reg::Rcx, r);
+                            }
+                        }
+                        VarLoc::Stack(off) => {
+                            self.asm.mov_reg_mem(Reg::Rcx, Reg::Rbp, -off);
+                        }
+                    }
+                }
+                self.asm.emit_u8(0x48);
+                self.asm.emit_u8(0x83);
+                self.asm.emit_u8(0xEC);
+                self.asm.emit_u8(0x20);
+                self.asm.call_rel32(*drop_fid);
+                self.asm.emit_u8(0x48);
+                self.asm.emit_u8(0x83);
+                self.asm.emit_u8(0xC4);
+                self.asm.emit_u8(0x20);
+                self.asm.bind_label(skip_lbl);
+            }
+            ScopeCleanup::Defer(expr) => {
+                self.compile_expr(*expr);
+            }
+        }
     }
 
     fn try_unravel_set_call(
@@ -7374,18 +7507,32 @@ impl<'a> Compiler<'a> {
                         Some(SemType::Bool),
                     );
 
+                    let before_states = self.var_states.clone();
                     for &s in self.arena.stmt_slice(then_branch) {
                         self.compile_stmt(s);
                     }
+                    let then_states = self.var_states.clone();
 
                     self.asm.emit_jmp_to(BranchTarget::Jump(end_lbl));
                     self.asm.bind_label(else_lbl);
 
+                    self.var_states = before_states.clone();
                     for &s in else_slice {
                         self.compile_stmt(s);
                     }
+                    let else_states = self.var_states.clone();
 
                     self.asm.bind_label(end_lbl);
+
+                    self.var_states = before_states;
+                    for (_, k, (tst, _)) in &then_states.entries {
+                        let est = else_states.get(k).map(|(st, _)| *st).unwrap_or(crate::sema::VarState::Init);
+                        if *tst == crate::sema::VarState::Moved && est == crate::sema::VarState::Moved {
+                            self.var_states.insert(k, (crate::sema::VarState::Moved, 0));
+                        } else if *tst == crate::sema::VarState::Moved || *tst == crate::sema::VarState::ConditionallyMoved || est == crate::sema::VarState::Moved || est == crate::sema::VarState::ConditionallyMoved {
+                            self.var_states.insert(k, (crate::sema::VarState::ConditionallyMoved, 0));
+                        }
+                    }
                 } else {
                     self.compile_expr_to(
                         cond,
@@ -7396,11 +7543,20 @@ impl<'a> Compiler<'a> {
                         Some(SemType::Bool),
                     );
 
+                    let before_states = self.var_states.clone();
                     for &s in self.arena.stmt_slice(then_branch) {
                         self.compile_stmt(s);
                     }
+                    let then_states = self.var_states.clone();
 
                     self.asm.bind_label(end_lbl);
+
+                    self.var_states = before_states;
+                    for (_, k, (tst, _)) in &then_states.entries {
+                        if *tst == crate::sema::VarState::Moved || *tst == crate::sema::VarState::ConditionallyMoved {
+                            self.var_states.insert(k, (crate::sema::VarState::ConditionallyMoved, 0));
+                        }
+                    }
                 }
                 Reg::Rax
             }
@@ -8069,6 +8225,9 @@ impl<'a> Compiler<'a> {
                                             if st == crate::sema::VarState::Moved {
                                                 self.errors
                                                     .push(format!("Use of moved value: {}", aname));
+                                            } else if st == crate::sema::VarState::ConditionallyMoved {
+                                                self.errors
+                                                    .push(format!("Use of conditionally moved value: {}", aname));
                                             } else if bc > 0 {
                                                 self.errors.push(format!(
                                                     "Cannot move out of borrowed variable '{}'",
@@ -8079,6 +8238,10 @@ impl<'a> Compiler<'a> {
                                                     aname,
                                                     (crate::sema::VarState::Moved, 0),
                                                 );
+                                                if let Some(&flag_off) = self.drop_flags.get(aname) {
+                                                    self.asm.mov_reg_imm64(Reg::R11, 0);
+                                                    self.asm.mov_mem_reg(Reg::Rbp, -flag_off, Reg::R11);
+                                                }
                                             }
                                         }
                                     }
@@ -9086,6 +9249,19 @@ impl<'a> Compiler<'a> {
                 }
 
                 if let Some(&fid) = self.sema.fn_map.get(mname) {
+                    let fdef = &self.sema.functions[fid as usize];
+                    if let Some(param0) = fdef.params.first() {
+                        if param0.2 == crate::sema::PassMode::Own {
+                            if let ExprKind::Ident(bspan, blen) = self.arena.exprs[base.0 as usize] {
+                                let bname = &self.src[bspan as usize..bspan as usize + blen as usize];
+                                self.var_states.insert(bname, (crate::sema::VarState::Moved, 0));
+                                if let Some(&flag_off) = self.drop_flags.get(bname) {
+                                    self.asm.mov_reg_imm64(Reg::R11, 0);
+                                    self.asm.mov_mem_reg(Reg::Rbp, -flag_off, Reg::R11);
+                                }
+                            }
+                        }
+                    }
                     self.asm.call_rel32(fid);
                     self.asm.add_rsp_imm(stack_bytes);
                     let ret_ty = self.sema.functions[fid as usize].ret_type;
@@ -9459,6 +9635,7 @@ impl<'a> Compiler<'a> {
         self.var_states.clear();
         self.loop_stack.clear();
         self.scope_cleanups.clear();
+        self.drop_flags.clear();
         self.scope_tasks.clear();
         self.reg_alloc.reset();
         self.scratch_top = 0;

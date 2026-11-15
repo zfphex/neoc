@@ -251,6 +251,7 @@ pub const SYNC_STMT: u128 = make_token_mask(&[
     TokenKind::Par,
     TokenKind::Gpu,
     TokenKind::With,
+    TokenKind::Defer,
     TokenKind::Break,
     TokenKind::Continue,
     TokenKind::Dedent,
