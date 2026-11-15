@@ -315,6 +315,8 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
             TokenKind::Writes => Some("`writes` declares write permission requirements."),
             TokenKind::Use => Some("`use` imports declarations from another `.neo` module."),
             TokenKind::Profile => Some("`profile \"tag\":` executes a scoped block with sub-nanosecond hardware cycle profiling. Compiles to zero overhead when profiling is disabled."),
+            TokenKind::OrReturn => Some("`or_return` propagates Result error (or custom override) with early return and scope cleanups."),
+            TokenKind::OrElse => Some("`or_else` unwraps Result on Ok or evaluates fallback expression on Err."),
             _ => None,
         };
         if let Some(doc) = kw_doc {

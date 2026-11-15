@@ -1799,7 +1799,27 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Question => {
                     self.advance();
-                    left = arena.alloc_expr(ExprKind::Try(left));
+                    left = arena.alloc_expr(ExprKind::OrReturn {
+                        expr: left,
+                        error_override: None,
+                    });
+                }
+                TokenKind::OrReturn => {
+                    self.advance();
+                    let err_override = if self.is_expr_start() && !self.at_newline_or_stmt_end() {
+                        Some(self.parse_expr(arena, 0)?)
+                    } else {
+                        None
+                    };
+                    left = arena.alloc_expr(ExprKind::OrReturn {
+                        expr: left,
+                        error_override: err_override,
+                    });
+                }
+                TokenKind::OrElse => {
+                    self.advance();
+                    let fallback = self.parse_expr(arena, 0)?;
+                    left = arena.alloc_expr(ExprKind::OrElse { expr: left, fallback });
                 }
                 TokenKind::As => {
                     self.advance();
@@ -1996,9 +2016,52 @@ impl<'a> Parser<'a> {
             TokenKind::Plus | TokenKind::Minus => 9,
             TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 10,
             TokenKind::As => 11,
-            TokenKind::Question => 12,
+            TokenKind::Question | TokenKind::OrReturn | TokenKind::OrElse => 12,
             TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket => 13,
             _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_expr_start(&self) -> bool {
+        if self.is_at_end() {
+            return false;
+        }
+        match self.peek() {
+            TokenKind::IntLit
+            | TokenKind::FloatLit
+            | TokenKind::StringLit
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Ident
+            | TokenKind::Flags
+            | TokenKind::Minus
+            | TokenKind::Ref
+            | TokenKind::Borrow
+            | TokenKind::Mut
+            | TokenKind::Spawn
+            | TokenKind::Bang
+            | TokenKind::Tilde
+            | TokenKind::LParen => true,
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn at_newline_or_stmt_end(&self) -> bool {
+        if self.is_at_end() {
+            return true;
+        }
+        match self.peek() {
+            TokenKind::Newline
+            | TokenKind::Dedent
+            | TokenKind::Eof
+            | TokenKind::RParen
+            | TokenKind::RBrace
+            | TokenKind::RBracket
+            | TokenKind::Comma
+            | TokenKind::Colon => true,
+            _ => false,
         }
     }
 

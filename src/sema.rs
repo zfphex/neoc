@@ -418,8 +418,8 @@ impl Sema {
         sema.enum_map.insert("Option".to_string(), opt_id);
 
         let res_variants = vec![
-            EnumVariantDef { name: "Ok".to_string(), discriminant: 0, payload_types: Vec::new() },
-            EnumVariantDef { name: "Err".to_string(), discriminant: 1, payload_types: Vec::new() },
+            EnumVariantDef { name: "Ok".to_string(), discriminant: 0, payload_types: vec![SemType::I64] },
+            EnumVariantDef { name: "Err".to_string(), discriminant: 1, payload_types: vec![SemType::I64] },
         ];
         let mut res_map = FxHashMap::default();
         res_map.insert("Ok".to_string(), 0);
@@ -596,6 +596,19 @@ impl Sema {
                     let inner = self.resolve_ast_type(arena, src, arg_slice[0]);
                     let inner_id = self.type_id_of(inner);
                     SemType::Slice(inner_id)
+                } else if name == "Result" && !arg_slice.is_empty() {
+                    let t = self.resolve_ast_type(arena, src, arg_slice[0]);
+                    let e = if arg_slice.len() >= 2 {
+                        self.resolve_ast_type(arena, src, arg_slice[1])
+                    } else {
+                        SemType::I64
+                    };
+                    let key = format!("Result[{:?}, {:?}]", t, e);
+                    if let Some(&eid) = self.enum_map.get(&key) {
+                        SemType::Enum(eid)
+                    } else {
+                        self.resolve_type_name("Result").unwrap_or(SemType::Error)
+                    }
                 } else {
                     self.resolve_type_name(name).unwrap_or(SemType::Error)
                 }
@@ -635,6 +648,48 @@ impl Sema {
 
         let mut func_decls = Vec::with_capacity(n / 2);
         let mut field_interner: FxHashMap<&str, std::sync::Arc<str>> = FxHashMap::default();
+
+        for ty in &arena.types {
+            if let TypeKind::Generic(span, args) = ty {
+                let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+                if name == "Result" {
+                    let arg_slice = arena.type_slice(*args);
+                    if !arg_slice.is_empty() {
+                        let t = self.resolve_ast_type(arena, src, arg_slice[0]);
+                        let e = if arg_slice.len() >= 2 {
+                            self.resolve_ast_type(arena, src, arg_slice[1])
+                        } else {
+                            SemType::I64
+                        };
+                        let type_key = format!("Result[{:?}, {:?}]", t, e);
+                        if !self.enum_map.contains_key(&type_key) {
+                            let eid = self.enums.len() as u32;
+                            let mut vmap = FxHashMap::default();
+                            vmap.insert("Ok".to_string(), 0);
+                            vmap.insert("Err".to_string(), 1);
+                            self.enums.push(EnumDef {
+                                name: type_key.clone(),
+                                variants: vec![
+                                    EnumVariantDef {
+                                        name: "Ok".to_string(),
+                                        discriminant: 0,
+                                        payload_types: vec![t],
+                                    },
+                                    EnumVariantDef {
+                                        name: "Err".to_string(),
+                                        discriminant: 1,
+                                        payload_types: vec![e],
+                                    },
+                                ],
+                                variant_map: vmap,
+                            });
+                            self.enum_map.insert(type_key, eid);
+                            self.types.push(SemType::Enum(eid));
+                        }
+                    }
+                }
+            }
+        }
 
         for &decl_id in decl_slice {
             match arena.decls[decl_id.0 as usize] {
@@ -1617,6 +1672,16 @@ impl Sema {
             ExprKind::FieldAccess(base, _) => {
                 self.walk_expr_for_mask(arena, src, table, table_param, base, mask);
             }
+            ExprKind::OrReturn { expr, error_override } => {
+                self.walk_expr_for_mask(arena, src, table, table_param, expr, mask);
+                if let Some(oe) = error_override {
+                    self.walk_expr_for_mask(arena, src, table, table_param, oe, mask);
+                }
+            }
+            ExprKind::OrElse { expr, fallback } => {
+                self.walk_expr_for_mask(arena, src, table, table_param, expr, mask);
+                self.walk_expr_for_mask(arena, src, table, table_param, fallback, mask);
+            }
             _ => {}
         }
     }
@@ -1966,6 +2031,7 @@ pub struct FunctionValidator {
     pub errors: Vec<String>,
     pub file_name: Option<String>,
     pub source_map: Option<crate::token::SourceMap>,
+    pub current_ret_type: Option<SemType>,
 }
 
 impl FunctionValidator {
@@ -1975,6 +2041,7 @@ impl FunctionValidator {
             errors: Vec::new(),
             file_name: None,
             source_map: None,
+            current_ret_type: None,
         }
     }
 
@@ -2108,7 +2175,20 @@ impl FunctionValidator {
                 }
             }
             ExprKind::Cast(sub, _) => self.expr_span(arena, sub),
-            ExprKind::Try(sub) => self.expr_span(arena, sub),
+            ExprKind::OrReturn { expr, error_override } => {
+                let start = self.expr_span(arena, expr);
+                if let Some(err_e) = error_override {
+                    let end = self.expr_span(arena, err_e);
+                    (start.0, (end.0 + end.1).saturating_sub(start.0))
+                } else {
+                    start
+                }
+            }
+            ExprKind::OrElse { expr, fallback } => {
+                let start = self.expr_span(arena, expr);
+                let end = self.expr_span(arena, fallback);
+                (start.0, (end.0 + end.1).saturating_sub(start.0))
+            }
             ExprKind::GenericInst(base, _) => self.expr_span(arena, base),
             ExprKind::Spawn(sub) => self.expr_span(arena, sub),
             ExprKind::If(cond, _, _) => self.expr_span(arena, cond),
@@ -2363,6 +2443,25 @@ impl FunctionValidator {
                         top += 1;
                     }
                 }
+                ExprKind::OrReturn { expr, error_override } => {
+                    if top < stack.len() {
+                        stack[top] = expr;
+                        top += 1;
+                    }
+                    if let Some(oe) = error_override {
+                        if top < stack.len() {
+                            stack[top] = oe;
+                            top += 1;
+                        }
+                    }
+                }
+                ExprKind::OrElse { expr, fallback } => {
+                    if top + 1 < stack.len() {
+                        stack[top] = expr;
+                        stack[top + 1] = fallback;
+                        top += 2;
+                    }
+                }
                 ExprKind::IndexAccess(base, idx) => {
                     if top + 1 < stack.len() {
                         stack[top] = base;
@@ -2515,6 +2614,32 @@ impl FunctionValidator {
                         tdef.columns.iter().any(|c| &c.name == vfname || c.name.starts_with(&format!("{}.", vfname)))
                     });
                     if all_matched {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let (SemType::Enum(e1), SemType::Enum(e2)) = (actual, expected) {
+            if (e1 as usize) < sema.enums.len() && (e2 as usize) < sema.enums.len() {
+                let edef1 = &sema.enums[e1 as usize];
+                let edef2 = &sema.enums[e2 as usize];
+                if (edef1.name == "Result" || edef1.name.starts_with("Result["))
+                    && (edef2.name == "Result" || edef2.name.starts_with("Result["))
+                {
+                    let ok1 = edef1.variant_map.get("Ok").and_then(|&i| edef1.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
+                    let ok2 = edef2.variant_map.get("Ok").and_then(|&i| edef2.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
+                    let err1 = edef1.variant_map.get("Err").and_then(|&i| edef1.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
+                    let err2 = edef2.variant_map.get("Err").and_then(|&i| edef2.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
+
+                    let ok_compat = match (ok1, ok2) {
+                        (Some(t1), Some(t2)) => self.types_compatible(sema, t1, t2),
+                        _ => true,
+                    };
+                    let err_compat = match (err1, err2) {
+                        (Some(t1), Some(t2)) => self.types_compatible(sema, t1, t2),
+                        _ => true,
+                    };
+                    if ok_compat && err_compat {
                         return true;
                     }
                 }
@@ -3748,13 +3873,102 @@ impl FunctionValidator {
                 self.push_error_at(src, field_span, format!("Unknown method '{}' on type {:?}", mname, base_ty));
                 SemType::Error
             }
-            ExprKind::Try(base) => {
-                let bty = self.infer_expr_type(sema, arena, src, base);
-                if bty == SemType::Error {
-                    SemType::Error
-                } else {
-                    bty
+            ExprKind::OrReturn { expr, error_override } => {
+                let expr_ty = self.infer_expr_type(sema, arena, src, expr);
+                if expr_ty == SemType::Error {
+                    return SemType::Error;
                 }
+                let (ok_ty, err_ty) = match expr_ty {
+                    SemType::Enum(eid) if (eid as usize) < sema.enums.len() => {
+                        let edef = &sema.enums[eid as usize];
+                        if edef.name == "Result" || edef.name.starts_with("Result[") {
+                            let ok_t = edef.variant_map.get("Ok")
+                                .and_then(|&idx| edef.variants.get(idx as usize))
+                                .and_then(|v| v.payload_types.first().copied())
+                                .unwrap_or(SemType::I64);
+                            let err_e = edef.variant_map.get("Err")
+                                .and_then(|&idx| edef.variants.get(idx as usize))
+                                .and_then(|v| v.payload_types.first().copied())
+                                .unwrap_or(SemType::I64);
+                            (ok_t, err_e)
+                        } else {
+                            self.push_error_at(src, self.expr_span(arena, expr), format!("'or_return' expects a Result type, found enum '{}'", edef.name));
+                            return SemType::Error;
+                        }
+                    }
+                    other => {
+                        self.push_error_at(src, self.expr_span(arena, expr), format!("'or_return' expects a Result type, found {:?}", other));
+                        return SemType::Error;
+                    }
+                };
+
+                if let Some(caller_ret) = self.current_ret_type {
+                    if caller_ret != SemType::Error {
+                        let caller_err_ty = match caller_ret {
+                            SemType::Enum(ret_eid) if (ret_eid as usize) < sema.enums.len() => {
+                                let ret_edef = &sema.enums[ret_eid as usize];
+                                if ret_edef.name == "Result" || ret_edef.name.starts_with("Result[") {
+                                    ret_edef.variant_map.get("Err")
+                                        .and_then(|&idx| ret_edef.variants.get(idx as usize))
+                                        .and_then(|v| v.payload_types.first().copied())
+                                        .unwrap_or(SemType::I64)
+                                } else {
+                                    self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot use 'or_return' in function returning non-Result type {:?}", caller_ret));
+                                    return SemType::Error;
+                                }
+                            }
+                            other => {
+                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot use 'or_return' in function returning non-Result type {:?}", other));
+                                return SemType::Error;
+                            }
+                        };
+
+                        if let Some(override_e) = error_override {
+                            let override_ty = self.infer_expr_type(sema, arena, src, override_e);
+                            if override_ty != SemType::Error && !self.types_compatible(sema, override_ty, caller_err_ty) {
+                                self.push_error_at(src, self.expr_span(arena, override_e), format!("Error override type {:?} is incompatible with function error return type {:?}", override_ty, caller_err_ty));
+                            }
+                        } else if !self.types_compatible(sema, err_ty, caller_err_ty) {
+                            self.push_error_at(src, self.expr_span(arena, expr), format!("Result error type {:?} is incompatible with function error return type {:?}", err_ty, caller_err_ty));
+                        }
+                    }
+                } else {
+                    self.push_error_at(src, self.expr_span(arena, expr_id), "Cannot use 'or_return' outside of a function returning Result".to_string());
+                    return SemType::Error;
+                }
+
+                ok_ty
+            }
+            ExprKind::OrElse { expr, fallback } => {
+                let expr_ty = self.infer_expr_type(sema, arena, src, expr);
+                if expr_ty == SemType::Error {
+                    return SemType::Error;
+                }
+                let ok_ty = match expr_ty {
+                    SemType::Enum(eid) if (eid as usize) < sema.enums.len() => {
+                        let edef = &sema.enums[eid as usize];
+                        if edef.name == "Result" || edef.name.starts_with("Result[") {
+                            edef.variant_map.get("Ok")
+                                .and_then(|&idx| edef.variants.get(idx as usize))
+                                .and_then(|v| v.payload_types.first().copied())
+                                .unwrap_or(SemType::I64)
+                        } else {
+                            self.push_error_at(src, self.expr_span(arena, expr), format!("'or_else' expects a Result type, found enum '{}'", edef.name));
+                            return SemType::Error;
+                        }
+                    }
+                    other => {
+                        self.push_error_at(src, self.expr_span(arena, expr), format!("'or_else' expects a Result type, found {:?}", other));
+                        return SemType::Error;
+                    }
+                };
+
+                let fallback_ty = self.infer_expr_type(sema, arena, src, fallback);
+                if fallback_ty != SemType::Error && !self.types_compatible(sema, fallback_ty, ok_ty) {
+                    self.push_error_at(src, self.expr_span(arena, fallback), format!("Fallback expression of type {:?} is incompatible with Result Ok type {:?}", fallback_ty, ok_ty));
+                }
+
+                ok_ty
             }
             ExprKind::If(cond, then_body, else_body) => {
                 let cond_ty = self.infer_expr_type(sema, arena, src, cond);
@@ -3986,8 +4200,10 @@ impl FunctionValidator {
         let ret_type = fdef.ret_type;
         let fname = fdef.name.as_ref();
         let name_span = fdef.name_span;
+        self.current_ret_type = Some(ret_type);
 
         let flow_status = self.check_stmts(sema, arena, src, body, ret_type, from_source, true, fname);
+        self.current_ret_type = None;
         if ret_type != SemType::Void && flow_status != FlowStatus::Returns && flow_status != FlowStatus::Diverges {
             self.push_error_at(
                 src,

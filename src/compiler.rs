@@ -986,6 +986,19 @@ impl<'a> Compiler<'a> {
                     None
                 }
             }
+            ExprKind::OrReturn { expr, .. } => {
+                if let Some(SemType::Enum(eid)) = self.infer_expr_sem_type(expr) {
+                    let edef = &self.sema.enums[eid as usize];
+                    edef.variant_map
+                        .get("Ok")
+                        .and_then(|&idx| edef.variants.get(idx as usize))
+                        .and_then(|v| v.payload_types.first().copied())
+                        .or(Some(SemType::I64))
+                } else {
+                    Some(SemType::I64)
+                }
+            }
+            ExprKind::OrElse { fallback, .. } => self.infer_expr_sem_type(fallback),
             _ => None,
         }
     }
@@ -2068,9 +2081,18 @@ impl<'a> Compiler<'a> {
             ExprKind::Unary(_, sub)
             | ExprKind::Spawn(sub)
             | ExprKind::FieldAccess(sub, _)
-            | ExprKind::GenericInst(sub, _)
-            | ExprKind::Try(sub) => {
+            | ExprKind::GenericInst(sub, _) => {
                 self.collect_calls_in_expr(sub, called);
+            }
+            ExprKind::OrReturn { expr, error_override } => {
+                self.collect_calls_in_expr(expr, called);
+                if let Some(oe) = error_override {
+                    self.collect_calls_in_expr(oe, called);
+                }
+            }
+            ExprKind::OrElse { expr, fallback } => {
+                self.collect_calls_in_expr(expr, called);
+                self.collect_calls_in_expr(fallback, called);
             }
             ExprKind::IndexAccess(base, idx) => {
                 self.collect_calls_in_expr(base, called);
@@ -2163,8 +2185,14 @@ impl<'a> Compiler<'a> {
             ExprKind::Unary(_, sub)
             | ExprKind::Spawn(sub)
             | ExprKind::FieldAccess(sub, _)
-            | ExprKind::GenericInst(sub, _)
-            | ExprKind::Try(sub) => self.has_calls_in_expr(sub),
+            | ExprKind::GenericInst(sub, _) => self.has_calls_in_expr(sub),
+            ExprKind::OrReturn { expr, error_override } => {
+                self.has_calls_in_expr(expr)
+                    || error_override.map_or(false, |oe| self.has_calls_in_expr(oe))
+            }
+            ExprKind::OrElse { expr, fallback } => {
+                self.has_calls_in_expr(expr) || self.has_calls_in_expr(fallback)
+            }
             ExprKind::IndexAccess(base, idx) => {
                 self.has_calls_in_expr(base) || self.has_calls_in_expr(idx)
             }
@@ -2576,9 +2604,18 @@ impl<'a> Compiler<'a> {
             | ExprKind::Spawn(sub)
             | ExprKind::FieldAccess(sub, _)
             | ExprKind::GenericInst(sub, _)
-            | ExprKind::Try(sub)
             | ExprKind::Cast(sub, _) => {
                 self.scan_expr_usage(sub, loop_depth);
+            }
+            ExprKind::OrReturn { expr, error_override } => {
+                self.scan_expr_usage(expr, loop_depth);
+                if let Some(oe) = error_override {
+                    self.scan_expr_usage(oe, loop_depth);
+                }
+            }
+            ExprKind::OrElse { expr, fallback } => {
+                self.scan_expr_usage(expr, loop_depth);
+                self.scan_expr_usage(fallback, loop_depth);
             }
             ExprKind::IndexAccess(base, idx) => {
                 self.scan_expr_usage(base, loop_depth);
@@ -7465,31 +7502,94 @@ impl<'a> Compiler<'a> {
                     _ => r,
                 }
             }
-            ExprKind::Try(sub) => {
-                let r = self.compile_expr(sub);
+            ExprKind::OrReturn { expr, error_override } => {
+                let ok_lbl = self.asm.new_label();
+                let r = self.compile_expr(expr);
                 self.asm.mov_reg_mem(Reg::R10, r, 0);
                 self.asm.test_reg_reg(Reg::R10, Reg::R10);
-                let ok_jcc = self.asm.code.len();
-                self.asm.jcc_rel32(Cond::Eq, 0);
+                self.asm.emit_jcc_to(Cond::Eq, BranchTarget::Jump(ok_lbl));
 
                 let ret_ty = self
                     .current_func_id
                     .and_then(|fid| self.sema.functions.get(fid as usize))
                     .map(|f| f.ret_type);
                 let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+
                 if is_two_word {
-                    self.asm.mov_reg_mem(Reg::Rdx, r, 8);
-                    self.asm.mov_reg_mem(Reg::Rax, r, 0);
+                    if let Some(override_expr) = error_override {
+                        let err_reg = self.compile_expr(override_expr);
+                        if err_reg != Reg::Rdx {
+                            self.asm.mov_reg_reg(Reg::Rdx, err_reg);
+                        }
+                        self.asm.mov_reg_imm64(Reg::Rax, 1);
+                    } else {
+                        self.asm.mov_reg_mem(Reg::Rdx, r, 8);
+                        self.asm.mov_reg_mem(Reg::Rax, r, 0);
+                    }
                 } else {
                     self.asm.mov_reg_reg(Reg::Rax, r);
                 }
+
+                if !self.scope_cleanups.is_empty() {
+                    self.asm.push_reg(Reg::Rax);
+                    if is_two_word {
+                        self.asm.push_reg(Reg::Rdx);
+                    }
+                    for cleanup in self.scope_cleanups.clone().iter().rev() {
+                        self.emit_cleanup(cleanup);
+                    }
+                    if is_two_word {
+                        self.asm.pop_reg(Reg::Rdx);
+                    }
+                    self.asm.pop_reg(Reg::Rax);
+                }
+                if let Some(span_id) = self.current_func_span_id {
+                    let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                    self.asm.push_reg(Reg::Rax);
+                    if is_two_word {
+                        self.asm.push_reg(Reg::Rdx);
+                    }
+                    self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
+                    self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
+                    self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xEC);
+                    self.asm.emit_u8(0x20);
+                    self.asm.call_reg(Reg::R11);
+                    self.asm.emit_u8(0x48);
+                    self.asm.emit_u8(0x83);
+                    self.asm.emit_u8(0xC4);
+                    self.asm.emit_u8(0x20);
+                    if is_two_word {
+                        self.asm.pop_reg(Reg::Rdx);
+                    }
+                    self.asm.pop_reg(Reg::Rax);
+                }
                 self.emit_epilogue();
 
-                let ok_target = self.asm.code.len();
-                let rel = (ok_target as i64 - (ok_jcc as i64 + 6)) as i32;
-                self.asm.code[ok_jcc + 2..ok_jcc + 6].copy_from_slice(&rel.to_le_bytes());
-
+                self.asm.bind_label(ok_lbl);
                 self.asm.mov_reg_mem(Reg::Rax, r, 8);
+                Reg::Rax
+            }
+            ExprKind::OrElse { expr, fallback } => {
+                let ok_lbl = self.asm.new_label();
+                let done_lbl = self.asm.new_label();
+                let r = self.compile_expr(expr);
+                self.asm.mov_reg_mem(Reg::R10, r, 0);
+                self.asm.test_reg_reg(Reg::R10, Reg::R10);
+                self.asm.emit_jcc_to(Cond::Eq, BranchTarget::Jump(ok_lbl));
+
+                let fb_reg = self.compile_expr(fallback);
+                if fb_reg != Reg::Rax {
+                    self.asm.mov_reg_reg(Reg::Rax, fb_reg);
+                }
+                self.asm.emit_jmp_to(BranchTarget::Jump(done_lbl));
+
+                self.asm.bind_label(ok_lbl);
+                self.asm.mov_reg_mem(Reg::Rax, r, 8);
+
+                self.asm.bind_label(done_lbl);
                 Reg::Rax
             }
             ExprKind::If(cond, then_branch, else_branch) => {

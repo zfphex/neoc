@@ -41,6 +41,8 @@ pub enum TokenKind {
     Pipeline,
     Par,
     For,
+    OrReturn,
+    OrElse,
     Bang,
     Ident,
     IntLit,

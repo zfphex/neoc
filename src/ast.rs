@@ -156,7 +156,14 @@ pub enum ExprKind {
     NamedCall(ExprId, List<NamedArg>),
     FieldAccess(ExprId, (u32, u32)),
     IndexAccess(ExprId, ExprId),
-    Try(ExprId),
+    OrReturn {
+        expr: ExprId,
+        error_override: Option<ExprId>,
+    },
+    OrElse {
+        expr: ExprId,
+        fallback: ExprId,
+    },
     MethodCall(ExprId, (u32, u32), List<ExprId>),
     If(ExprId, List<StmtId>, List<StmtId>),
     IfLet(PatternId, ExprId, List<StmtId>, List<StmtId>),
