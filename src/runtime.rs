@@ -114,38 +114,218 @@ pub extern "C" fn neolang_reflect_set_field_i64(base: *mut u8, type_id: u32, fie
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn neolang_print_reflected(base: *const u8, type_id: u32) {
-    if base.is_null() {
-        println!("<null>");
+pub fn format_debug_value_recursive(
+    base: *const u8,
+    type_id: u32,
+    is_scalar: bool,
+    out: &mut String,
+    depth: usize,
+) {
+    if depth > 16 {
+        out.push_str("<recursion limit>");
         return;
     }
-    if let Some(view) = get_runtime_refl_view() {
-        if let Some(t) = view.get_type(type_id) {
-            let tname = view.get_string(t.name_str_off, t.name_str_len).unwrap_or("struct");
-            print!("{} {{ ", tname);
-            for i in 0..t.child_count {
-                if let Some(f) = view.get_field(t, i) {
-                    let fname = view.get_string(f.name_str_off, f.name_str_len).unwrap_or("field");
-                    let ptr = unsafe { base.add(f.offset as usize) };
-                    let val_str = match f.size {
-                        1 => format!("{}", unsafe { *ptr }),
-                        2 => format!("{}", unsafe { *(ptr as *const i16) }),
-                        4 => format!("{}", unsafe { *(ptr as *const i32) }),
-                        8 => format!("{}", unsafe { *(ptr as *const i64) }),
-                        _ => format!("<{} bytes>", f.size),
-                    };
-                    if i > 0 {
-                        print!(", ");
+    if base.is_null() {
+        out.push_str("<null>");
+        return;
+    }
+
+    match type_id {
+        0 => out.push_str("void"),
+        1 => {
+            let v = if is_scalar {
+                base as usize != 0
+            } else {
+                unsafe { *base != 0 }
+            };
+            out.push_str(if v { "true" } else { "false" });
+        }
+        2 => {
+            let v = if is_scalar { base as usize as i8 } else { unsafe { *(base as *const i8) } };
+            out.push_str(&format!("{}", v));
+        }
+        3 => {
+            let v = if is_scalar { base as usize as i16 } else { unsafe { *(base as *const i16) } };
+            out.push_str(&format!("{}", v));
+        }
+        4 => {
+            let v = if is_scalar { base as usize as i32 } else { unsafe { *(base as *const i32) } };
+            out.push_str(&format!("{}", v));
+        }
+        5 => {
+            let v = if is_scalar { base as usize as i64 } else { unsafe { *(base as *const i64) } };
+            out.push_str(&format!("{}", v));
+        }
+        6 => {
+            let v = if is_scalar { base as usize as u8 } else { unsafe { *base } };
+            out.push_str(&format!("{}", v));
+        }
+        7 => {
+            let v = if is_scalar { base as usize as u16 } else { unsafe { *(base as *const u16) } };
+            out.push_str(&format!("{}", v));
+        }
+        8 => {
+            let v = if is_scalar { base as usize as u32 } else { unsafe { *(base as *const u32) } };
+            out.push_str(&format!("{}", v));
+        }
+        9 => {
+            let v = if is_scalar { base as usize as u64 } else { unsafe { *(base as *const u64) } };
+            out.push_str(&format!("{}", v));
+        }
+        10 => {
+            let v = if is_scalar {
+                f32::from_bits(base as usize as u32)
+            } else {
+                unsafe { *(base as *const f32) }
+            };
+            out.push_str(&format!("{}", v));
+        }
+        11 => {
+            let v = if is_scalar {
+                f64::from_bits(base as usize as u64)
+            } else {
+                unsafe { *(base as *const f64) }
+            };
+            out.push_str(&format!("{}", v));
+        }
+        12 => {
+            let p = if is_scalar {
+                base
+            } else {
+                unsafe { *(base as *const *const u8) }
+            };
+            if p.is_null() {
+                out.push_str("\"\"");
+            } else {
+                unsafe {
+                    let actual_p = if *p == b'"' { p.add(1) } else { p };
+                    let mut len = 0usize;
+                    while *actual_p.add(len) != 0 && *actual_p.add(len) != b'"' {
+                        len += 1;
                     }
-                    print!("{}: {}", fname, val_str);
+                    let s = String::from_utf8_lossy(std::slice::from_raw_parts(actual_p, len));
+                    out.push_str(&format!("{:?}", s));
                 }
             }
-            println!(" }}");
-            return;
+        }
+        _ => {
+            if let Some(view) = get_runtime_refl_view() {
+                if let Some(t) = view.get_type(type_id) {
+                    match t.kind {
+                        crate::reflection::TYPE_KIND_STRUCT => {
+                            let tname = view
+                                .get_string(t.name_str_off, t.name_str_len)
+                                .unwrap_or("struct");
+                            out.push_str(tname);
+                            out.push_str(" { ");
+                            for i in 0..t.child_count {
+                                if let Some(f) = view.get_field(t, i) {
+                                    let fname = view
+                                        .get_string(f.name_str_off, f.name_str_len)
+                                        .unwrap_or("field");
+                                    let ptr = unsafe { base.add(f.offset as usize) };
+                                    if i > 0 {
+                                        out.push_str(", ");
+                                    }
+                                    out.push_str(fname);
+                                    out.push_str(": ");
+                                    format_debug_value_recursive(ptr, f.type_id, false, out, depth + 1);
+                                }
+                            }
+                            out.push_str(" }");
+                            return;
+                        }
+                        crate::reflection::TYPE_KIND_ENUM => {
+                            let ename = view
+                                .get_string(t.name_str_off, t.name_str_len)
+                                .unwrap_or("Enum");
+                            let disc = unsafe { *(base as *const u32) };
+                            let mut found_variant = false;
+                            for i in 0..t.child_count {
+                                if let Some(v) = view.get_variant(t, i) {
+                                    if v.discriminant == disc {
+                                        found_variant = true;
+                                        let vname = view
+                                            .get_string(v.name_str_off, v.name_str_len)
+                                            .unwrap_or("Variant");
+                                        out.push_str(&format!("{}.{}", ename, vname));
+                                        if v.payload_type_id != 0 {
+                                            out.push('(');
+                                            let payload_ptr = unsafe { base.add(8) };
+                                            format_debug_value_recursive(
+                                                payload_ptr,
+                                                v.payload_type_id,
+                                                false,
+                                                out,
+                                                depth + 1,
+                                            );
+                                            out.push(')');
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            if !found_variant {
+                                out.push_str(&format!("{}.<unknown discriminant {}>", ename, disc));
+                            }
+                            return;
+                        }
+                        crate::reflection::TYPE_KIND_SLICE => {
+                            let slice_repr = unsafe { *(base as *const SliceRepr) };
+                            out.push('[');
+                            let elem_size = view
+                                .get_type(t.child_offset)
+                                .map(|et| et.size_bytes.max(1) as usize)
+                                .unwrap_or(8);
+                            let max_show = slice_repr.len.min(32);
+                            for j in 0..max_show {
+                                if j > 0 {
+                                    out.push_str(", ");
+                                }
+                                let elem_ptr = unsafe { slice_repr.ptr.add(j * elem_size) };
+                                format_debug_value_recursive(
+                                    elem_ptr,
+                                    t.child_offset,
+                                    false,
+                                    out,
+                                    depth + 1,
+                                );
+                            }
+                            if slice_repr.len > max_show {
+                                out.push_str(", ...");
+                            }
+                            out.push(']');
+                            return;
+                        }
+                        crate::reflection::TYPE_KIND_FLAGS => {
+                            let fname = view
+                                .get_string(t.name_str_off, t.name_str_len)
+                                .unwrap_or("Flags");
+                            let val = unsafe { *(base as *const i64) };
+                            out.push_str(&format!("{}(0x{:x})", fname, val));
+                            return;
+                        }
+                        crate::reflection::TYPE_KIND_TABLE => {
+                            let tname = view
+                                .get_string(t.name_str_off, t.name_str_len)
+                                .unwrap_or("Table");
+                            out.push_str(&format!("Table({})", tname));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push_str(&format!("<unreflected type_id {}>", type_id));
         }
     }
-    println!("<unreflected type_id {}>", type_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_reflected(base: *const u8, type_id: u32) {
+    let mut out = String::with_capacity(128);
+    format_debug_value_recursive(base, type_id, false, &mut out, 0);
+    println!("{}", out);
 }
 
 #[unsafe(no_mangle)]
@@ -225,6 +405,179 @@ pub extern "C" fn neolang_profile_dump_flamegraph(path_ptr: *const u8, path_len:
 #[unsafe(no_mangle)]
 pub extern "C" fn neolang_profile_is_active() -> i32 {
     if crate::profiler::is_active() { 1 } else { 0 }
+}
+
+pub const PRINT_FLAG_SPACE: u32 = 0x1;
+pub const PRINT_FLAG_NEWLINE: u32 = 0x2;
+pub const PRINT_FLAG_HEX: u32 = 0x4;
+pub const PRINT_FLAG_HEX_UPPER: u32 = 0x8;
+pub const PRINT_FLAG_BINARY: u32 = 0x10;
+pub const PRINT_FLAG_ZERO_PAD: u32 = 0x20;
+pub const PRINT_FLAG_ALIGN_LEFT: u32 = 0x40;
+
+pub const TYPE_TAG_I64: u32 = 0;
+pub const TYPE_TAG_U64: u32 = 1;
+pub const TYPE_TAG_F64: u32 = 2;
+pub const TYPE_TAG_F32: u32 = 3;
+pub const TYPE_TAG_BOOL: u32 = 4;
+pub const TYPE_TAG_STR: u32 = 5;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_scalar(val: u64, type_tag: u32, flags: u32) {
+    if (flags & PRINT_FLAG_SPACE) != 0 {
+        print!(" ");
+    }
+    let width = ((flags >> 8) & 0xFF) as usize;
+    let precision = ((flags >> 16) & 0xFF) as usize;
+    let is_zero_pad = (flags & PRINT_FLAG_ZERO_PAD) != 0;
+    let is_align_left = (flags & PRINT_FLAG_ALIGN_LEFT) != 0;
+    let is_hex_upper = (flags & PRINT_FLAG_HEX_UPPER) != 0;
+    let is_hex = (flags & PRINT_FLAG_HEX) != 0 || is_hex_upper;
+    let is_binary = (flags & PRINT_FLAG_BINARY) != 0;
+
+    let s = match type_tag {
+        TYPE_TAG_I64 => {
+            let iv = val as i64;
+            if is_hex {
+                if is_hex_upper {
+                    if is_zero_pad && width > 0 {
+                        format!("{:0width$X}", iv, width = width)
+                    } else {
+                        format!("{:X}", iv)
+                    }
+                } else if is_zero_pad && width > 0 {
+                    format!("{:0width$x}", iv, width = width)
+                } else {
+                    format!("{:x}", iv)
+                }
+            } else if is_binary {
+                if is_zero_pad && width > 0 {
+                    format!("{:0width$b}", iv, width = width)
+                } else {
+                    format!("{:b}", iv)
+                }
+            } else if is_zero_pad && width > 0 {
+                format!("{:0width$}", iv, width = width)
+            } else {
+                format!("{}", iv)
+            }
+        }
+        TYPE_TAG_U64 => {
+            if is_hex {
+                if is_hex_upper {
+                    if is_zero_pad && width > 0 {
+                        format!("{:0width$X}", val, width = width)
+                    } else {
+                        format!("{:X}", val)
+                    }
+                } else if is_zero_pad && width > 0 {
+                    format!("{:0width$x}", val, width = width)
+                } else {
+                    format!("{:x}", val)
+                }
+            } else if is_binary {
+                if is_zero_pad && width > 0 {
+                    format!("{:0width$b}", val, width = width)
+                } else {
+                    format!("{:b}", val)
+                }
+            } else if is_zero_pad && width > 0 {
+                format!("{:0width$}", val, width = width)
+            } else {
+                format!("{}", val)
+            }
+        }
+        TYPE_TAG_F64 => {
+            let f = f64::from_bits(val);
+            if precision > 0 {
+                format!("{:.prec$}", f, prec = precision)
+            } else {
+                format!("{}", f)
+            }
+        }
+        TYPE_TAG_F32 => {
+            let f = f32::from_bits(val as u32);
+            if precision > 0 {
+                format!("{:.prec$}", f, prec = precision)
+            } else {
+                format!("{}", f)
+            }
+        }
+        TYPE_TAG_BOOL => {
+            if val != 0 {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        TYPE_TAG_STR => {
+            let ptr = val as *const u8;
+            if ptr.is_null() {
+                String::new()
+            } else {
+                unsafe {
+                    let p = if *ptr == b'"' { ptr.add(1) } else { ptr };
+                    let mut len = 0usize;
+                    while *p.add(len) != 0 && *p.add(len) != b'"' {
+                        len += 1;
+                    }
+                    String::from_utf8_lossy(std::slice::from_raw_parts(p, len)).to_string()
+                }
+            }
+        }
+        _ => format!("{}", val as i64),
+    };
+
+    if width > 0 && !is_zero_pad {
+        if is_align_left {
+            print!("{:<width$}", s, width = width);
+        } else {
+            print!("{:>width$}", s, width = width);
+        }
+    } else {
+        print!("{}", s);
+    }
+
+    if (flags & PRINT_FLAG_NEWLINE) != 0 {
+        println!();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_print_str_chunk(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let s = String::from_utf8_lossy(slice);
+    print!("{}", s);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_format_debug_part(ptr: *const u8, type_id: u32, is_scalar: i32) {
+    let mut out = String::with_capacity(64);
+    format_debug_value_recursive(ptr, type_id, is_scalar != 0, &mut out, 0);
+    print!("{}", out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_debug_value(
+    base: *const u8,
+    type_id: u32,
+    is_scalar: i32,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+) {
+    if !file_ptr.is_null() && file_len > 0 {
+        let fslice = unsafe { std::slice::from_raw_parts(file_ptr, file_len) };
+        let fname = String::from_utf8_lossy(fslice);
+        eprint!("[{}:{}:{}] ", fname, line, col);
+    }
+    let mut out = String::with_capacity(128);
+    format_debug_value_recursive(base, type_id, is_scalar != 0, &mut out, 0);
+    eprintln!("{}", out);
 }
 
 #[unsafe(no_mangle)]
@@ -642,6 +995,10 @@ pub extern "C" fn neolang_parallel_dispatch(f1: usize, a1: usize, f2: usize, a2:
 pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
     match name {
         "neolang_print_newline" => Some(neolang_print_newline as *const () as usize),
+        "neolang_print_scalar" | "write" => Some(neolang_print_scalar as *const () as usize),
+        "neolang_print_str_chunk" => Some(neolang_print_str_chunk as *const () as usize),
+        "neolang_format_debug_part" => Some(neolang_format_debug_part as *const () as usize),
+        "neolang_debug_value" | "debug" => Some(neolang_debug_value as *const () as usize),
         "print" | "print_i64" => Some(neolang_print_i64 as *const () as usize),
         "print_f64" => Some(neolang_print_f64 as *const () as usize),
         "print_f32" => Some(neolang_print_f32 as *const () as usize),
@@ -745,6 +1102,12 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
 pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     let mut map = FxHashMap::default();
     map.insert("neolang_print_newline".to_string(), neolang_print_newline as *const () as usize);
+    map.insert("neolang_print_scalar".to_string(), neolang_print_scalar as *const () as usize);
+    map.insert("write".to_string(), neolang_print_scalar as *const () as usize);
+    map.insert("neolang_print_str_chunk".to_string(), neolang_print_str_chunk as *const () as usize);
+    map.insert("neolang_format_debug_part".to_string(), neolang_format_debug_part as *const () as usize);
+    map.insert("neolang_debug_value".to_string(), neolang_debug_value as *const () as usize);
+    map.insert("debug".to_string(), neolang_debug_value as *const () as usize);
     map.insert("print".to_string(), neolang_print_i64 as *const () as usize);
     map.insert("print_i64".to_string(), neolang_print_i64 as *const () as usize);
     map.insert("print_f64".to_string(), neolang_print_f64 as *const () as usize);

@@ -642,6 +642,32 @@ impl<'a> Arm64Compiler<'a> {
             ExprKind::MethodCall(_base, field_span, args) => {
                 let mname =
                     &self.src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                let bname_opt = match self.arena.exprs[_base.0 as usize] {
+                    ExprKind::Ident(bs, bl) => {
+                        let (s, l) = (bs as usize, bl as usize);
+                        Some(&self.src[s..s + l])
+                    }
+                    ExprKind::Path(spans) => {
+                        let sl = self.arena.span_slice(spans);
+                        if sl.len() == 1 {
+                            Some(
+                                &self.src
+                                    [sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize],
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(bname) = bname_opt {
+                    if let Some(&eid) = self.sema.enum_map.get(bname) {
+                        let edef = &self.sema.enums[eid as usize];
+                        if edef.variant_map.contains_key(mname) {
+                            return Some(SemType::Enum(eid));
+                        }
+                    }
+                }
                 if mname == "alloc_bytes" {
                     return Some(SemType::Slice(crate::sema::TYPE_U8));
                 }
@@ -1209,7 +1235,7 @@ impl<'a> Arm64Compiler<'a> {
             errors: std::mem::take(&mut self.errors),
             jit: None,
             string_arena: std::mem::take(&mut self.string_arena),
-            reflection_data: if self.reflection_enabled {
+            reflection_data: if self.reflection_enabled || self.sema.has_debug_calls {
                 crate::reflection::NeoReflBuilder::build_from_sema(self.sema, None)
             } else {
                 Vec::new()
@@ -1692,7 +1718,7 @@ impl<'a> Arm64Compiler<'a> {
             errors: total_errors,
             jit,
             string_arena: total_string_arena,
-            reflection_data: if self.reflection_enabled {
+            reflection_data: if self.reflection_enabled || self.sema.has_debug_calls {
                 crate::reflection::NeoReflBuilder::build_from_sema(self.sema, None)
             } else {
                 Vec::new()
@@ -5892,6 +5918,251 @@ impl<'a> Arm64Compiler<'a> {
         self.compile_reflect_intrinsic_for_type(intrinsic, target_ty, args)
     }
 
+    fn compile_print_or_write(&mut self, args: &[ExprId], is_print: bool) -> AReg {
+        if args.is_empty() {
+            if is_print {
+                if let Some(nl_addr) = self.get_host_symbol("neolang_print_newline") {
+                    self.asm.mov_reg_imm64(AReg::X11, nl_addr as u64);
+                    self.asm.call_reg(AReg::X11);
+                }
+            }
+            return AReg::X0;
+        }
+
+        // Check if args[0] is a StringLit with % placeholders
+        let (is_format_template, raw_str) = if let ExprKind::StringLit(start, len) = self.arena.exprs[args[0].0 as usize] {
+            let raw = &self.src[start as usize..start as usize + len as usize];
+            let inner = if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+                &raw[1..raw.len() - 1]
+            } else {
+                raw
+            };
+            let parts = crate::sema::parse_format_parts(inner);
+            let phs = crate::sema::format_placeholders(&parts);
+            (!phs.is_empty(), inner)
+        } else {
+            (false, "")
+        };
+
+        if is_format_template {
+            let parts = crate::sema::parse_format_parts(raw_str);
+            let mut arg_idx = 1;
+            for part in parts {
+                match part {
+                    crate::sema::FormatPart::Literal(chunk) => {
+                        if !chunk.is_empty() {
+                            let chunk_ptr = self.intern_string_literal(&chunk);
+                            let chunk_len = chunk.len();
+                            if let Some(chunk_addr) = self.get_host_symbol("neolang_print_str_chunk") {
+                                self.asm.mov_reg_imm64(AReg::X0, chunk_ptr);
+                                self.asm.mov_reg_imm64(AReg::X1, chunk_len as u64);
+                                self.asm.mov_reg_imm64(AReg::X11, chunk_addr as u64);
+                                self.asm.call_reg(AReg::X11);
+                            }
+                        }
+                    }
+                    crate::sema::FormatPart::Placeholder(spec) => {
+                        if arg_idx < args.len() {
+                            let arg = args[arg_idx];
+                            arg_idx += 1;
+                            let arg_ty = self.infer_expr_sem_type(arg).unwrap_or(SemType::I64);
+                            if spec == crate::sema::FormatSpec::Debug {
+                                let is_scalar = match arg_ty {
+                                    SemType::Struct(_)
+                                    | SemType::Enum(_)
+                                    | SemType::Slice(_)
+                                    | SemType::Flags(_)
+                                    | SemType::Table(_) => 0,
+                                    _ => 1,
+                                };
+                                let type_id = self.sema.type_id_of(arg_ty);
+                                let val_reg = self.compile_expr(arg);
+                                if let Some(dbg_addr) = self.get_host_symbol("neolang_format_debug_part") {
+                                    if val_reg != AReg::X0 {
+                                        self.asm.mov_reg_reg(AReg::X0, val_reg);
+                                    }
+                                    self.asm.mov_reg_imm64(AReg::X1, type_id as u64);
+                                    self.asm.mov_reg_imm64(AReg::X2, is_scalar as u64);
+                                    self.asm.mov_reg_imm64(AReg::X11, dbg_addr as u64);
+                                    self.asm.call_reg(AReg::X11);
+                                }
+                            } else {
+                                let mut flags = 0u32;
+                                match spec {
+                                    crate::sema::FormatSpec::HexLower => {
+                                        flags |= crate::runtime::PRINT_FLAG_HEX;
+                                    }
+                                    crate::sema::FormatSpec::HexUpper => {
+                                        flags |= crate::runtime::PRINT_FLAG_HEX_UPPER;
+                                    }
+                                    crate::sema::FormatSpec::Binary => {
+                                        flags |= crate::runtime::PRINT_FLAG_BINARY;
+                                    }
+                                    crate::sema::FormatSpec::Float { precision } => {
+                                        flags |= ((precision as u32) & 0xFF) << 16;
+                                    }
+                                    crate::sema::FormatSpec::ZeroPad { width, is_hex } => {
+                                        flags |= crate::runtime::PRINT_FLAG_ZERO_PAD;
+                                        flags |= ((width as u32) & 0xFF) << 8;
+                                        if is_hex {
+                                            flags |= crate::runtime::PRINT_FLAG_HEX;
+                                        }
+                                    }
+                                    crate::sema::FormatSpec::Align { width, left } => {
+                                        flags |= ((width as u32) & 0xFF) << 8;
+                                        if left {
+                                            flags |= crate::runtime::PRINT_FLAG_ALIGN_LEFT;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+
+                                let type_tag = match arg_ty {
+                                    SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 => {
+                                        crate::runtime::TYPE_TAG_I64
+                                    }
+                                    SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 => {
+                                        crate::runtime::TYPE_TAG_U64
+                                    }
+                                    SemType::F64 => crate::runtime::TYPE_TAG_F64,
+                                    SemType::F32 => crate::runtime::TYPE_TAG_F32,
+                                    SemType::Bool => crate::runtime::TYPE_TAG_BOOL,
+                                    SemType::Str => crate::runtime::TYPE_TAG_STR,
+                                    _ => crate::runtime::TYPE_TAG_I64,
+                                };
+
+                                let val_reg = self.compile_expr(arg);
+                                if let Some(print_addr) = self.get_host_symbol("neolang_print_scalar") {
+                                    if val_reg != AReg::X0 {
+                                        self.asm.mov_reg_reg(AReg::X0, val_reg);
+                                    }
+                                    self.asm.mov_reg_imm64(AReg::X1, type_tag as u64);
+                                    self.asm.mov_reg_imm64(AReg::X2, flags as u64);
+                                    self.asm.mov_reg_imm64(AReg::X11, print_addr as u64);
+                                    self.asm.call_reg(AReg::X11);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if is_print {
+                if let Some(nl_addr) = self.get_host_symbol("neolang_print_newline") {
+                    self.asm.mov_reg_imm64(AReg::X11, nl_addr as u64);
+                    self.asm.call_reg(AReg::X11);
+                }
+            }
+        } else {
+            // Sequential mode
+            for (i, &arg) in args.iter().enumerate() {
+                let arg_ty = self.infer_expr_sem_type(arg).unwrap_or(SemType::I64);
+                let type_tag = match arg_ty {
+                    SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 => {
+                        crate::runtime::TYPE_TAG_I64
+                    }
+                    SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 => {
+                        crate::runtime::TYPE_TAG_U64
+                    }
+                    SemType::F64 => crate::runtime::TYPE_TAG_F64,
+                    SemType::F32 => crate::runtime::TYPE_TAG_F32,
+                    SemType::Bool => crate::runtime::TYPE_TAG_BOOL,
+                    SemType::Str => crate::runtime::TYPE_TAG_STR,
+                    _ => crate::runtime::TYPE_TAG_I64,
+                };
+
+                let mut flags = 0u32;
+                if i > 0 {
+                    flags |= crate::runtime::PRINT_FLAG_SPACE;
+                }
+                if is_print && i == args.len() - 1 {
+                    flags |= crate::runtime::PRINT_FLAG_NEWLINE;
+                }
+
+                let val_reg = self.compile_expr(arg);
+                if let Some(print_addr) = self.get_host_symbol("neolang_print_scalar") {
+                    if val_reg != AReg::X0 {
+                        self.asm.mov_reg_reg(AReg::X0, val_reg);
+                    }
+                    self.asm.mov_reg_imm64(AReg::X1, type_tag as u64);
+                    self.asm.mov_reg_imm64(AReg::X2, flags as u64);
+                    self.asm.mov_reg_imm64(AReg::X11, print_addr as u64);
+                    self.asm.call_reg(AReg::X11);
+                }
+            }
+        }
+
+        AReg::X0
+    }
+
+    fn compile_debug(&mut self, arg: ExprId, byte_offset: u32) -> AReg {
+        let arg_ty = self.infer_expr_sem_type(arg).unwrap_or(SemType::I64);
+        let is_scalar = match arg_ty {
+            SemType::Struct(_)
+            | SemType::Enum(_)
+            | SemType::Slice(_)
+            | SemType::Flags(_)
+            | SemType::Table(_) => 0,
+            _ => 1,
+        };
+        let type_id = self.sema.type_id_of(arg_ty);
+
+        // 1. Evaluate the expression
+        let val_reg = self.compile_expr(arg);
+
+        // 2. Save the expression result to a stack slot
+        let saved_slot = self.reg_alloc.alloc_stack_bytes(16);
+        self.asm.mov_mem_reg(AReg::X29, -saved_slot, val_reg);
+
+        // 3. Resolve location
+        let (file_ptr, file_len, line, col) = {
+            let offset = byte_offset;
+            let (fname, line, col) = if let Some(sm) = self.source_map {
+                let loc = sm.lookup(self.src, offset);
+                let fname = self
+                    .file_name
+                    .as_deref()
+                    .or_else(|| sm.lookup_file(offset))
+                    .unwrap_or("main.neo")
+                    .to_string();
+                (fname, loc.line as u32, loc.col as u32)
+            } else {
+                let true_start = self.src[..offset.min(self.src.len() as u32) as usize]
+                    .rfind('\n')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let line = self.src[..true_start]
+                    .chars()
+                    .filter(|&c| c == '\n')
+                    .count()
+                    + 1;
+                let col = (offset as usize).saturating_sub(true_start) + 1;
+                let fname = self.file_name.as_deref().unwrap_or("main.neo").to_string();
+                (fname, line as u32, col as u32)
+            };
+            let flen = fname.len();
+            let fptr = self.intern_string_literal(&fname);
+            (fptr, flen, line, col)
+        };
+
+        // 4. Call neolang_debug_value
+        self.asm.mov_reg_mem(AReg::X0, AReg::X29, -saved_slot);
+        self.asm.mov_reg_imm64(AReg::X1, type_id as u64);
+        self.asm.mov_reg_imm64(AReg::X2, is_scalar as u64);
+        self.asm.mov_reg_imm64(AReg::X3, file_ptr);
+        self.asm.mov_reg_imm64(AReg::X4, file_len as u64);
+        self.asm.mov_reg_imm64(AReg::X5, line as u64);
+        self.asm.mov_reg_imm64(AReg::X6, col as u64);
+
+        if let Some(host_addr) = self.get_host_symbol("neolang_debug_value") {
+            self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
+            self.asm.call_reg(AReg::X11);
+        }
+
+        // 5. Restore saved value into X0
+        self.asm.mov_reg_mem(AReg::X0, AReg::X29, -saved_slot);
+        AReg::X0
+    }
+
     fn compile_math_intrinsic(
         &mut self,
         intrinsic: crate::sema::MathIntrinsic,
@@ -8594,6 +8865,17 @@ impl<'a> Arm64Compiler<'a> {
                         return self.compile_reflect_intrinsic(intrinsic, &all_args[..total_len]);
                     }
                 }
+
+                if (mname == "print" || mname == "write") && !self.sema.fn_map.contains_key(mname) {
+                    let mut all_args = Vec::with_capacity(1 + actual_args.len());
+                    all_args.push(base);
+                    all_args.extend_from_slice(actual_args);
+                    return self.compile_print_or_write(&all_args, mname == "print");
+                }
+
+                if mname == "debug" && !self.sema.fn_map.contains_key(mname) {
+                    return self.compile_debug(base, method_span.0);
+                }
                 let total_args = 1 + actual_args.len();
                 let param_regs = [
                     AReg::X0,
@@ -8737,6 +9019,17 @@ impl<'a> Arm64Compiler<'a> {
                     if let Some(intrinsic) = crate::sema::match_reflect_intrinsic(fname) {
                         let actual_args = self.arena.expr_slice(args);
                         return self.compile_reflect_intrinsic(intrinsic, actual_args);
+                    }
+
+                    if (fname == "print" || fname == "write") && !self.sema.fn_map.contains_key(fname) {
+                        let actual_args = self.arena.expr_slice(args);
+                        return self.compile_print_or_write(actual_args, fname == "print");
+                    }
+
+                    if fname == "debug" && !self.sema.fn_map.contains_key(fname) {
+                        let actual_args = self.arena.expr_slice(args);
+                        let callee_span = self.validator.expr_span(self.arena, callee);
+                        return self.compile_debug(actual_args[0], callee_span.0);
                     }
 
                     if let Some(&tid) = self.sema.table_map.get(fname) {

@@ -359,6 +359,7 @@ pub struct Sema {
     pub errors: Vec<String>,
     pub file_name: Option<String>,
     pub source_map: Option<crate::token::SourceMap>,
+    pub has_debug_calls: bool,
 }
 
 impl Sema {
@@ -390,6 +391,7 @@ impl Sema {
             errors: Vec::new(),
             file_name: None,
             source_map: None,
+            has_debug_calls: false,
         };
 
         sema.types.push(SemType::Void);
@@ -579,6 +581,49 @@ impl Sema {
         }
     }
 
+    pub fn type_display_name(&self, ty: SemType) -> String {
+        match ty {
+            SemType::Void => "void".to_string(),
+            SemType::Bool => "bool".to_string(),
+            SemType::I8 => "i8".to_string(),
+            SemType::I16 => "i16".to_string(),
+            SemType::I32 => "i32".to_string(),
+            SemType::I64 => "i64".to_string(),
+            SemType::U8 => "u8".to_string(),
+            SemType::U16 => "u16".to_string(),
+            SemType::U32 => "u32".to_string(),
+            SemType::U64 => "u64".to_string(),
+            SemType::F32 => "f32".to_string(),
+            SemType::F64 => "f64".to_string(),
+            SemType::Str => "str".to_string(),
+            SemType::Slice(elem_id) => {
+                if let Some(&elem_ty) = self.types.get(elem_id as usize) {
+                    format!("[{}]", self.type_display_name(elem_ty))
+                } else {
+                    "[]".to_string()
+                }
+            }
+            SemType::Handle(_) => "Handle".to_string(),
+            SemType::Struct(sid) => {
+                self.structs.get(sid as usize).map(|s| s.name.clone()).unwrap_or_else(|| "struct".to_string())
+            }
+            SemType::Enum(eid) => {
+                self.enums.get(eid as usize).map(|e| e.name.clone()).unwrap_or_else(|| "enum".to_string())
+            }
+            SemType::Table(tid) => {
+                self.tables.get(tid as usize).map(|t| t.name.clone()).unwrap_or_else(|| "table".to_string())
+            }
+            SemType::View(vid) => {
+                self.views.get(vid as usize).map(|v| v.name.clone()).unwrap_or_else(|| "view".to_string())
+            }
+            SemType::Flags(fid) => {
+                self.flags.get(fid as usize).map(|f| f.name.clone()).unwrap_or_else(|| "flags".to_string())
+            }
+            SemType::FieldRef(_) => "FieldRef".to_string(),
+            SemType::Error => "<error>".to_string(),
+        }
+    }
+
     pub fn resolve_ast_type(&self, arena: &AstArena, src: &str, ty_id: TypeId) -> SemType {
         match arena.types[ty_id.0 as usize] {
             TypeKind::Named(span) => {
@@ -642,45 +687,72 @@ impl Sema {
     }
 
     pub fn register_generic_types(&mut self, arena: &AstArena, src: &str) {
+        // Pre-register common primitive slices so they have stable reflection IDs
+        for prim_tid in 1..=12 {
+            let slice_ty = SemType::Slice(prim_tid);
+            if !self.types.contains(&slice_ty) {
+                self.types.push(slice_ty);
+            }
+        }
+
         for ty in &arena.types {
-            if let TypeKind::Generic(span, args) = ty {
-                let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                if name == "Result" {
-                    let arg_slice = arena.type_slice(*args);
-                    if !arg_slice.is_empty() {
-                        let t = self.resolve_ast_type(arena, src, arg_slice[0]);
-                        let e = if arg_slice.len() >= 2 {
-                            self.resolve_ast_type(arena, src, arg_slice[1])
-                        } else {
-                            SemType::I64
-                        };
-                        let type_key = format!("Result[{:?}, {:?}]", t, e);
-                        if !self.enum_map.contains_key(&type_key) {
-                            let eid = self.enums.len() as u32;
-                            let mut vmap = FxHashMap::default();
-                            vmap.insert("Ok".to_string(), 0);
-                            vmap.insert("Err".to_string(), 1);
-                            self.enums.push(EnumDef {
-                                name: type_key.clone(),
-                                variants: vec![
-                                    EnumVariantDef {
-                                        name: "Ok".to_string(),
-                                        discriminant: 0,
-                                        payload_types: vec![t],
-                                    },
-                                    EnumVariantDef {
-                                        name: "Err".to_string(),
-                                        discriminant: 1,
-                                        payload_types: vec![e],
-                                    },
-                                ],
-                                variant_map: vmap,
-                            });
-                            self.enum_map.insert(type_key, eid);
-                            self.types.push(SemType::Enum(eid));
+            match ty {
+                TypeKind::Slice(inner_id) => {
+                    let inner = self.resolve_ast_type(arena, src, *inner_id);
+                    let inner_tid = self.type_id_of(inner);
+                    let slice_ty = SemType::Slice(inner_tid);
+                    if !self.types.contains(&slice_ty) {
+                        self.types.push(slice_ty);
+                    }
+                }
+                TypeKind::Generic(span, args) => {
+                    let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
+                    if (name == "Slice" || name == "Vec") && !args.is_empty() {
+                        let arg_slice = arena.type_slice(*args);
+                        let inner = self.resolve_ast_type(arena, src, arg_slice[0]);
+                        let inner_tid = self.type_id_of(inner);
+                        let slice_ty = SemType::Slice(inner_tid);
+                        if !self.types.contains(&slice_ty) {
+                            self.types.push(slice_ty);
+                        }
+                    } else if name == "Result" {
+                        let arg_slice = arena.type_slice(*args);
+                        if !arg_slice.is_empty() {
+                            let t = self.resolve_ast_type(arena, src, arg_slice[0]);
+                            let e = if arg_slice.len() >= 2 {
+                                self.resolve_ast_type(arena, src, arg_slice[1])
+                            } else {
+                                SemType::I64
+                            };
+                            let type_key = format!("Result[{:?}, {:?}]", t, e);
+                            if !self.enum_map.contains_key(&type_key) {
+                                let eid = self.enums.len() as u32;
+                                let mut vmap = FxHashMap::default();
+                                vmap.insert("Ok".to_string(), 0);
+                                vmap.insert("Err".to_string(), 1);
+                                self.enums.push(EnumDef {
+                                    name: type_key.clone(),
+                                    variants: vec![
+                                        EnumVariantDef {
+                                            name: "Ok".to_string(),
+                                            discriminant: 0,
+                                            payload_types: vec![t],
+                                        },
+                                        EnumVariantDef {
+                                            name: "Err".to_string(),
+                                            discriminant: 1,
+                                            payload_types: vec![e],
+                                        },
+                                    ],
+                                    variant_map: vmap,
+                                });
+                                self.enum_map.insert(type_key, eid);
+                                self.types.push(SemType::Enum(eid));
+                            }
                         }
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -1569,6 +1641,7 @@ impl Sema {
                 _ => {}
             }
         }
+        self.has_debug_calls |= validator.has_debug_calls;
         self.errors.extend(validator.errors);
     }
 
@@ -1583,6 +1656,7 @@ impl Sema {
         validator.file_name = self.file_name.clone();
         validator.source_map = self.source_map.clone();
         validator.validate_function(self, arena, src, fn_id, body);
+        self.has_debug_calls |= validator.has_debug_calls;
         self.errors.extend(validator.errors);
     }
 
@@ -2054,11 +2128,116 @@ pub fn reflect_intrinsic_return_type(intrinsic: ReflectIntrinsic) -> SemType {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatSpec {
+    Default,                             // %
+    Debug,                               // %?
+    HexLower,                            // %x
+    HexUpper,                            // %X
+    Binary,                              // %b
+    Float { precision: u8 },             // %.2 or %.2f
+    ZeroPad { width: u8, is_hex: bool }, // %04 or %08x
+    Align { width: u8, left: bool },     // %<10 or %>10
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormatPart {
+    Literal(String),
+    Placeholder(FormatSpec),
+}
+
+pub fn parse_format_parts(s: &str) -> Vec<FormatPart> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut current_lit = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+            current_lit.push('%');
+            i += 2;
+        } else if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+            current_lit.push('%');
+            i += 2;
+        } else if bytes[i] == b'%' {
+            if !current_lit.is_empty() {
+                parts.push(FormatPart::Literal(std::mem::take(&mut current_lit)));
+            }
+            i += 1;
+            let spec = if i < bytes.len() && bytes[i] == b'?' {
+                i += 1;
+                FormatSpec::Debug
+            } else if i < bytes.len() && (bytes[i] == b'x' || bytes[i] == b'X') {
+                let is_upper = bytes[i] == b'X';
+                i += 1;
+                if is_upper { FormatSpec::HexUpper } else { FormatSpec::HexLower }
+            } else if i < bytes.len() && bytes[i] == b'b' {
+                i += 1;
+                FormatSpec::Binary
+            } else if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                let mut prec = 0u8;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    prec = prec.saturating_mul(10).saturating_add(bytes[i] - b'0');
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'f' || bytes[i] == b'F') {
+                    i += 1;
+                }
+                FormatSpec::Float { precision: prec }
+            } else if i < bytes.len() && bytes[i] == b'0' {
+                i += 1;
+                let mut width = 0u8;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    width = width.saturating_mul(10).saturating_add(bytes[i] - b'0');
+                    i += 1;
+                }
+                let mut is_hex = false;
+                if i < bytes.len() && (bytes[i] == b'x' || bytes[i] == b'X') {
+                    is_hex = true;
+                    i += 1;
+                }
+                FormatSpec::ZeroPad { width, is_hex }
+            } else if i < bytes.len() && (bytes[i] == b'<' || bytes[i] == b'>') {
+                let left = bytes[i] == b'<';
+                i += 1;
+                let mut width = 0u8;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    width = width.saturating_mul(10).saturating_add(bytes[i] - b'0');
+                    i += 1;
+                }
+                FormatSpec::Align { width, left }
+            } else {
+                FormatSpec::Default
+            };
+            parts.push(FormatPart::Placeholder(spec));
+        } else {
+            current_lit.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    if !current_lit.is_empty() {
+        parts.push(FormatPart::Literal(current_lit));
+    }
+    parts
+}
+
+pub fn format_placeholders(parts: &[FormatPart]) -> Vec<FormatSpec> {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            FormatPart::Placeholder(spec) => Some(*spec),
+            FormatPart::Literal(_) => None,
+        })
+        .collect()
+}
+
 pub fn is_runtime_builtin(name: &str) -> bool {
     name.starts_with("neolang_")
         || matches!(
             name,
             "print"
+                | "write"
+                | "debug"
                 | "print_i64"
                 | "print_f64"
                 | "print_f32"
@@ -2142,6 +2321,7 @@ pub struct FunctionValidator {
     pub file_name: Option<String>,
     pub source_map: Option<crate::token::SourceMap>,
     pub current_ret_type: Option<SemType>,
+    pub has_debug_calls: bool,
 }
 
 impl FunctionValidator {
@@ -2152,6 +2332,7 @@ impl FunctionValidator {
             file_name: None,
             source_map: None,
             current_ret_type: None,
+            has_debug_calls: false,
         }
     }
 
@@ -2393,6 +2574,269 @@ impl FunctionValidator {
             StmtKind::Defer(e) => self.expr_span(arena, e),
             StmtKind::Profile { name, .. } => if name.1 > 0 { name } else { (0, 0) },
             _ => (0, 0),
+        }
+    }
+
+    pub fn validate_printable_type(
+        &mut self,
+        sema: &Sema,
+        src: &str,
+        span: (u32, u32),
+        ty: SemType,
+        fn_name: &str,
+    ) -> bool {
+        match ty {
+            SemType::Str
+            | SemType::Bool
+            | SemType::I8
+            | SemType::I16
+            | SemType::I32
+            | SemType::I64
+            | SemType::U8
+            | SemType::U16
+            | SemType::U32
+            | SemType::U64
+            | SemType::F32
+            | SemType::F64
+            | SemType::Flags(_) => true,
+            SemType::Struct(sid) => {
+                let sname = sema
+                    .structs
+                    .get(sid as usize)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("struct");
+                self.push_error_at(
+                    src,
+                    span,
+                    format!(
+                        "Cannot print struct '{}' with '{}'. Use 'debug()' to inspect complex types, or format with '%?'.",
+                        sname, fn_name
+                    ),
+                );
+                false
+            }
+            SemType::Slice(elem_id) => {
+                let elem_name = sema
+                    .types
+                    .get(elem_id as usize)
+                    .map(|&t| sema.type_display_name(t))
+                    .unwrap_or_else(|| "element".into());
+                self.push_error_at(
+                    src,
+                    span,
+                    format!(
+                        "Cannot print slice '[{}]' with '{}'. Use 'debug()' to inspect slices, or loop over its elements.",
+                        elem_name, fn_name
+                    ),
+                );
+                false
+            }
+            SemType::Enum(eid) => {
+                let ename = sema
+                    .enums
+                    .get(eid as usize)
+                    .map(|e| e.name.as_str())
+                    .unwrap_or("enum");
+                self.push_error_at(
+                    src,
+                    span,
+                    format!(
+                        "Cannot print enum '{}' with '{}'. Use 'debug()' to inspect enum variants, or match on variants.",
+                        ename, fn_name
+                    ),
+                );
+                false
+            }
+            SemType::Table(tid) => {
+                let tname = sema
+                    .tables
+                    .get(tid as usize)
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("table");
+                self.push_error_at(
+                    src,
+                    span,
+                    format!(
+                        "Cannot print table '{}' with '{}'. Use 'debug()' to inspect tables.",
+                        tname, fn_name
+                    ),
+                );
+                false
+            }
+            SemType::Handle(_) => {
+                self.push_error_at(
+                    src,
+                    span,
+                    format!(
+                        "Cannot print entity handle with '{}'. Use 'debug()' to inspect handles.",
+                        fn_name
+                    ),
+                );
+                false
+            }
+            SemType::View(vid) => {
+                let vname = sema
+                    .views
+                    .get(vid as usize)
+                    .map(|v| v.name.as_str())
+                    .unwrap_or("view");
+                self.push_error_at(
+                    src,
+                    span,
+                    format!(
+                        "Cannot print view '{}' with '{}'. Use 'debug()' to inspect views.",
+                        vname, fn_name
+                    ),
+                );
+                false
+            }
+            SemType::Void => {
+                self.push_error_at(src, span, "Cannot print void expression.".to_string());
+                false
+            }
+            SemType::Error => false,
+            SemType::FieldRef(_) => {
+                self.push_error_at(
+                    src,
+                    span,
+                    "Internal field reference cannot be printed.".to_string(),
+                );
+                false
+            }
+        }
+    }
+
+    pub fn validate_format_arg(
+        &mut self,
+        sema: &Sema,
+        src: &str,
+        span: (u32, u32),
+        ty: SemType,
+        spec: FormatSpec,
+    ) -> bool {
+        match spec {
+            FormatSpec::Debug => {
+                self.has_debug_calls = true;
+                if ty == SemType::Void {
+                    self.push_error_at(src, span, "Cannot debug void expression.".to_string());
+                    false
+                } else {
+                    true
+                }
+            }
+            FormatSpec::HexLower | FormatSpec::HexUpper | FormatSpec::Binary => {
+                if ty.is_integer() || matches!(ty, SemType::Flags(_)) {
+                    true
+                } else {
+                    let spec_name = match spec {
+                        FormatSpec::HexLower => "x",
+                        FormatSpec::HexUpper => "X",
+                        FormatSpec::Binary => "b",
+                        _ => "",
+                    };
+                    self.push_error_at(
+                        src,
+                        span,
+                        format!(
+                            "Format specifier '%{}' requires an integer or flags type, found '{}'",
+                            spec_name,
+                            sema.type_display_name(ty)
+                        ),
+                    );
+                    false
+                }
+            }
+            FormatSpec::Float { .. } => {
+                if ty.is_float() {
+                    true
+                } else {
+                    self.push_error_at(
+                        src,
+                        span,
+                        format!(
+                            "Float precision modifier requires a float type, found '{}'",
+                            sema.type_display_name(ty)
+                        ),
+                    );
+                    false
+                }
+            }
+            FormatSpec::ZeroPad { .. } => {
+                if ty.is_integer() || matches!(ty, SemType::Flags(_)) {
+                    true
+                } else {
+                    self.push_error_at(
+                        src,
+                        span,
+                        format!(
+                            "Zero-padding specifier requires an integer type, found '{}'",
+                            sema.type_display_name(ty)
+                        ),
+                    );
+                    false
+                }
+            }
+            FormatSpec::Align { .. } => self.validate_printable_type(sema, src, span, ty, "print"),
+            FormatSpec::Default => match ty {
+                SemType::Struct(sid) => {
+                    let sname = sema
+                        .structs
+                        .get(sid as usize)
+                        .map(|s| s.name.as_str())
+                        .unwrap_or("struct");
+                    self.push_error_at(
+                        src,
+                        span,
+                        format!(
+                            "Cannot format struct '{}' with '%'. Use '%?' to format complex data structures.",
+                            sname
+                        ),
+                    );
+                    false
+                }
+                SemType::Slice(_) => {
+                    self.push_error_at(
+                        src,
+                        span,
+                        "Cannot format slice with '%'. Use '%?' to format complex data structures."
+                            .to_string(),
+                    );
+                    false
+                }
+                SemType::Enum(eid) => {
+                    let ename = sema
+                        .enums
+                        .get(eid as usize)
+                        .map(|e| e.name.as_str())
+                        .unwrap_or("enum");
+                    self.push_error_at(
+                        src,
+                        span,
+                        format!(
+                            "Cannot format enum '{}' with '%'. Use '%?' to format complex data structures.",
+                            ename
+                        ),
+                    );
+                    false
+                }
+                SemType::Table(tid) => {
+                    let tname = sema
+                        .tables
+                        .get(tid as usize)
+                        .map(|t| t.name.as_str())
+                        .unwrap_or("table");
+                    self.push_error_at(
+                        src,
+                        span,
+                        format!(
+                            "Cannot format table '{}' with '%'. Use '%?' to format complex data structures.",
+                            tname
+                        ),
+                    );
+                    false
+                }
+                _ => self.validate_printable_type(sema, src, span, ty, "print"),
+            },
         }
     }
 
@@ -3684,6 +4128,85 @@ impl FunctionValidator {
                         };
                         return self.infer_reflect_intrinsic(sema, arena, src, intrinsic, (cs, cl), arg_slice);
                     } else if is_runtime_builtin(cname) {
+                        if cname == "println" {
+                            let span = self.expr_span(arena, expr_id);
+                            self.push_error_at(
+                                src,
+                                span,
+                                "'println' has been removed; use 'print' (which appends a newline) or 'write' (no newline)",
+                            );
+                            if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
+                                for &arg in arena.expr_slice(args) {
+                                    self.infer_expr_type(sema, arena, src, arg);
+                                }
+                            }
+                            return SemType::Void;
+                        }
+                        if cname == "debug" {
+                            self.has_debug_calls = true;
+                            if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
+                                let arg_slice = arena.expr_slice(args);
+                                if arg_slice.len() != 1 {
+                                    let span = self.expr_span(arena, expr_id);
+                                    self.push_error_at(
+                                        src,
+                                        span,
+                                        format!("debug() expects exactly 1 argument, found {}", arg_slice.len()),
+                                    );
+                                    return SemType::Error;
+                                }
+                                return self.infer_expr_type(sema, arena, src, arg_slice[0]);
+                            }
+                            return SemType::Void;
+                        }
+                        if cname == "print" || cname == "write" {
+                            if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
+                                let arg_slice = arena.expr_slice(args);
+                                if !arg_slice.is_empty() {
+                                    if let ExprKind::StringLit(s_start, s_len) = arena.exprs[arg_slice[0].0 as usize] {
+                                        let raw_str = &src[s_start as usize..s_start as usize + s_len as usize];
+                                        let inner_str = if raw_str.starts_with('"') && raw_str.ends_with('"') && raw_str.len() >= 2 {
+                                            &raw_str[1..raw_str.len() - 1]
+                                        } else {
+                                            raw_str
+                                        };
+                                        let parts = crate::sema::parse_format_parts(inner_str);
+                                        let placeholders = crate::sema::format_placeholders(&parts);
+                                        if !placeholders.is_empty() {
+                                            let trailing_args = &arg_slice[1..];
+                                            if trailing_args.len() != placeholders.len() {
+                                                let span = self.expr_span(arena, expr_id);
+                                                self.push_error_at(
+                                                    src,
+                                                    span,
+                                                    format!(
+                                                        "Format string expects {} argument{}, but {} {} provided",
+                                                        placeholders.len(),
+                                                        if placeholders.len() == 1 { "" } else { "s" },
+                                                        trailing_args.len(),
+                                                        if trailing_args.len() == 1 { "was" } else { "were" }
+                                                    ),
+                                                );
+                                            }
+                                            for (i, &t_arg) in trailing_args.iter().enumerate() {
+                                                let arg_ty = self.infer_expr_type(sema, arena, src, t_arg);
+                                                if let Some(&spec) = placeholders.get(i) {
+                                                    let arg_span = self.expr_span(arena, t_arg);
+                                                    self.validate_format_arg(sema, src, arg_span, arg_ty, spec);
+                                                }
+                                            }
+                                            return SemType::Void;
+                                        }
+                                    }
+                                }
+                                for &arg in arg_slice {
+                                    let arg_ty = self.infer_expr_type(sema, arena, src, arg);
+                                    let arg_span = self.expr_span(arena, arg);
+                                    self.validate_printable_type(sema, src, arg_span, arg_ty, cname);
+                                }
+                            }
+                            return SemType::Void;
+                        }
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
                             let arg_slice = arena.expr_slice(args);
                             if cname == "alloc_slice" || cname == "neolang_alloc_slice" {
@@ -4082,7 +4605,21 @@ impl FunctionValidator {
                     return SemType::Slice(TYPE_I32);
                 }
                 if is_runtime_builtin(mname) {
-                    let _ = self.infer_expr_type(sema, arena, src, base);
+                    let base_ty = self.infer_expr_type(sema, arena, src, base);
+                    if mname == "debug" {
+                        self.has_debug_calls = true;
+                        return base_ty;
+                    }
+                    if mname == "print" || mname == "write" {
+                        let base_span = self.expr_span(arena, base);
+                        self.validate_printable_type(sema, src, base_span, base_ty, mname);
+                        for &a in arena.expr_slice(args) {
+                            let arg_ty = self.infer_expr_type(sema, arena, src, a);
+                            let arg_span = self.expr_span(arena, a);
+                            self.validate_printable_type(sema, src, arg_span, arg_ty, mname);
+                        }
+                        return SemType::Void;
+                    }
                     for &a in arena.expr_slice(args) {
                         self.infer_expr_type(sema, arena, src, a);
                     }

@@ -252,7 +252,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                         } else if crate::sema::is_runtime_builtin(text)
                             || crate::sema::match_reflect_intrinsic(text).is_some()
                             || crate::sema::match_math_intrinsic(text).is_some()
-                            || matches!(text, "alloc_slice" | "alloc_bytes" | "print" | "println" | "assert_eq" | "len" | "assert" | "str_len" | "str_byte") {
+                            || matches!(text, "alloc_slice" | "alloc_bytes" | "print" | "write" | "debug" | "assert_eq" | "len" | "assert" | "str_len" | "str_byte") {
                             Some(2) // builtin function
                         } else if analysis.sema.struct_map.contains_key(text) {
                             Some(3) // struct

@@ -1,4 +1,5 @@
 use rustc_hash::FxHashMap;
+use crate::sema::SemType;
 
 pub const TYPE_KIND_PRIMITIVE: u8 = 0;
 pub const TYPE_KIND_STRUCT: u8 = 1;
@@ -124,176 +125,350 @@ impl<'a> NeoReflBuilder<'a> {
         idx
     }
 
-    pub fn build_from_sema(sema: &'a crate::sema::Sema, filter: Option<&rustc_hash::FxHashSet<u32>>) -> Vec<u8> {
+    pub fn build_from_sema(sema: &'a crate::sema::Sema, _filter: Option<&rustc_hash::FxHashSet<u32>>) -> Vec<u8> {
         let mut builder = Self::new();
 
-        // 1. Primitive types
-        let primitives = [
-            ("void", 0, 1),
-            ("bool", 1, 1),
-            ("i8", 1, 1),
-            ("i16", 2, 2),
-            ("i32", 4, 4),
-            ("i64", 8, 8),
-            ("u8", 1, 1),
-            ("u16", 2, 2),
-            ("u32", 4, 4),
-            ("u64", 8, 8),
-            ("f32", 4, 4),
-            ("f64", 8, 8),
-            ("str", 8, 8),
-        ];
+        for &ty in &sema.types {
+            match ty {
+                SemType::Void => {
+                    let (str_off, str_len) = builder.intern_string("void");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 1,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 0,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::Bool => {
+                    let (str_off, str_len) = builder.intern_string("bool");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 1,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 1,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::I8 => {
+                    let (str_off, str_len) = builder.intern_string("i8");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 1,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 1,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::I16 => {
+                    let (str_off, str_len) = builder.intern_string("i16");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 2,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 2,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::I32 => {
+                    let (str_off, str_len) = builder.intern_string("i32");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 4,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 4,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::I64 => {
+                    let (str_off, str_len) = builder.intern_string("i64");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 8,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::U8 => {
+                    let (str_off, str_len) = builder.intern_string("u8");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 1,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 1,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::U16 => {
+                    let (str_off, str_len) = builder.intern_string("u16");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 2,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 2,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::U32 => {
+                    let (str_off, str_len) = builder.intern_string("u32");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 4,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 4,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::U64 => {
+                    let (str_off, str_len) = builder.intern_string("u64");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 8,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::F32 => {
+                    let (str_off, str_len) = builder.intern_string("f32");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 4,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 4,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::F64 => {
+                    let (str_off, str_len) = builder.intern_string("f64");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 8,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::Str => {
+                    let (str_off, str_len) = builder.intern_string("str");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: str_off,
+                        name_str_len: str_len,
+                        _pad: 0,
+                        size_bytes: 8,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
+                }
+                SemType::Struct(sid) => {
+                    let sdef = &sema.structs[sid as usize];
+                    let (sname_off, sname_len) = builder.intern_string(&sdef.name);
+                    let child_off = builder.fields.len() as u32;
+                    let child_cnt = sdef.fields.len() as u32;
 
-        for (pname, psize, palign) in primitives {
-            let (str_off, str_len) = builder.intern_string(pname);
-            builder.add_type(TypeDescriptor {
-                kind: TYPE_KIND_PRIMITIVE,
-                flags: 0,
-                align: palign,
-                name_str_off: str_off,
-                name_str_len: str_len,
-                _pad: 0,
-                size_bytes: psize,
-                child_offset: 0,
-                child_count: 0,
-            });
-        }
+                    for f in &sdef.fields {
+                        let (fname_off, fname_len) = builder.intern_string(&f.name);
+                        let f_elem_id = sema.type_id_of(f.ty);
+                        let f_size = f.ty.size_bytes(sema) as u32;
+                        builder.add_field(FieldDescriptor {
+                            name_str_off: fname_off,
+                            name_str_len: fname_len,
+                            _pad: 0,
+                            type_id: f_elem_id,
+                            offset: f.offset as u32,
+                            size: f_size,
+                            flags: 0,
+                        });
+                    }
 
-        // 2. Structs
-        for (sid, sdef) in sema.structs.iter().enumerate() {
-            if let Some(f) = filter {
-                if !f.contains(&(sid as u32)) {
-                    continue;
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_STRUCT,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: sname_off,
+                        name_str_len: sname_len,
+                        _pad: 0,
+                        size_bytes: sdef.total_size as u32,
+                        child_offset: child_off,
+                        child_count: child_cnt,
+                    });
+                }
+                SemType::Enum(eid) => {
+                    let edef = &sema.enums[eid as usize];
+                    let (ename_off, ename_len) = builder.intern_string(&edef.name);
+                    let child_off = builder.variants.len() as u32;
+                    let child_cnt = edef.variants.len() as u32;
+
+                    for v in &edef.variants {
+                        let (vname_off, vname_len) = builder.intern_string(&v.name);
+                        let payload_id = if let Some(&p_ty) = v.payload_types.first() {
+                            sema.type_id_of(p_ty)
+                        } else {
+                            0
+                        };
+                        builder.add_variant(EnumVariantDescriptor {
+                            name_str_off: vname_off,
+                            name_str_len: vname_len,
+                            _pad: 0,
+                            discriminant: v.discriminant,
+                            payload_type_id: payload_id,
+                        });
+                    }
+
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_ENUM,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: ename_off,
+                        name_str_len: ename_len,
+                        _pad: 0,
+                        size_bytes: 16,
+                        child_offset: child_off,
+                        child_count: child_cnt,
+                    });
+                }
+                SemType::Flags(fid) => {
+                    let fdef = &sema.flags[fid as usize];
+                    let (fname_off, fname_len) = builder.intern_string(&fdef.name);
+                    let child_off = builder.variants.len() as u32;
+                    let child_cnt = fdef.variants.len() as u32;
+
+                    for v in &fdef.variants {
+                        let (vname_off, vname_len) = builder.intern_string(&v.name);
+                        builder.add_variant(EnumVariantDescriptor {
+                            name_str_off: vname_off,
+                            name_str_len: vname_len,
+                            _pad: 0,
+                            discriminant: v.value as u32,
+                            payload_type_id: 0,
+                        });
+                    }
+
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_FLAGS,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: fname_off,
+                        name_str_len: fname_len,
+                        _pad: 0,
+                        size_bytes: fdef.underlying_ty.size_bytes(sema) as u32,
+                        child_offset: child_off,
+                        child_count: child_cnt,
+                    });
+                }
+                SemType::Table(tid) => {
+                    let tdef = &sema.tables[tid as usize];
+                    let (tname_off, tname_len) = builder.intern_string(&tdef.name);
+                    let child_off = builder.columns.len() as u32;
+                    let child_cnt = tdef.columns.len() as u32;
+
+                    for col in &tdef.columns {
+                        let (cname_off, cname_len) = builder.intern_string(&col.name);
+                        let elem_id = sema.type_id_of(col.ty);
+                        let elem_size = col.ty.size_bytes(sema) as u32;
+                        builder.add_column(TableColumnDescriptor {
+                            name_str_off: cname_off,
+                            name_str_len: cname_len,
+                            bit_idx: col.bit_idx,
+                            _pad: 0,
+                            elem_type_id: elem_id,
+                            elem_size,
+                        });
+                    }
+
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_TABLE,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: tname_off,
+                        name_str_len: tname_len,
+                        _pad: 0,
+                        size_bytes: 8,
+                        child_offset: child_off,
+                        child_count: child_cnt,
+                    });
+                }
+                SemType::Slice(elem_tid) => {
+                    let (sname_off, sname_len) = builder.intern_string("slice");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_SLICE,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: sname_off,
+                        name_str_len: sname_len,
+                        _pad: 0,
+                        size_bytes: 16,
+                        child_offset: elem_tid,
+                        child_count: 0,
+                    });
+                }
+                _ => {
+                    let (name_off, name_len) = builder.intern_string("unknown");
+                    builder.add_type(TypeDescriptor {
+                        kind: TYPE_KIND_PRIMITIVE,
+                        flags: 0,
+                        align: 8,
+                        name_str_off: name_off,
+                        name_str_len: name_len,
+                        _pad: 0,
+                        size_bytes: 8,
+                        child_offset: 0,
+                        child_count: 0,
+                    });
                 }
             }
-            let (sname_off, sname_len) = builder.intern_string(&sdef.name);
-            let child_off = builder.fields.len() as u32;
-            let child_cnt = sdef.fields.len() as u32;
-
-            for f in &sdef.fields {
-                let (fname_off, fname_len) = builder.intern_string(&f.name);
-                let f_elem_id = sema.type_id_of(f.ty);
-                let f_size = f.ty.size_bytes(sema) as u32;
-                builder.add_field(FieldDescriptor {
-                    name_str_off: fname_off,
-                    name_str_len: fname_len,
-                    _pad: 0,
-                    type_id: f_elem_id,
-                    offset: f.offset as u32,
-                    size: f_size,
-                    flags: 0,
-                });
-            }
-
-            builder.add_type(TypeDescriptor {
-                kind: TYPE_KIND_STRUCT,
-                flags: 0,
-                align: 8,
-                name_str_off: sname_off,
-                name_str_len: sname_len,
-                _pad: 0,
-                size_bytes: sdef.total_size as u32,
-                child_offset: child_off,
-                child_count: child_cnt,
-            });
-        }
-
-        // 3. Enums
-        for edef in &sema.enums {
-            let (ename_off, ename_len) = builder.intern_string(&edef.name);
-            let child_off = builder.variants.len() as u32;
-            let child_cnt = edef.variants.len() as u32;
-
-            for v in &edef.variants {
-                let (vname_off, vname_len) = builder.intern_string(&v.name);
-                let payload_id = if let Some(&p_ty) = v.payload_types.first() {
-                    sema.type_id_of(p_ty)
-                } else {
-                    0
-                };
-                builder.add_variant(EnumVariantDescriptor {
-                    name_str_off: vname_off,
-                    name_str_len: vname_len,
-                    _pad: 0,
-                    discriminant: v.discriminant,
-                    payload_type_id: payload_id,
-                });
-            }
-
-            builder.add_type(TypeDescriptor {
-                kind: TYPE_KIND_ENUM,
-                flags: 0,
-                align: 8,
-                name_str_off: ename_off,
-                name_str_len: ename_len,
-                _pad: 0,
-                size_bytes: 16,
-                child_offset: child_off,
-                child_count: child_cnt,
-            });
-        }
-
-        // 4. Flags
-        for fdef in &sema.flags {
-            let (fname_off, fname_len) = builder.intern_string(&fdef.name);
-            let child_off = builder.variants.len() as u32;
-            let child_cnt = fdef.variants.len() as u32;
-
-            for v in &fdef.variants {
-                let (vname_off, vname_len) = builder.intern_string(&v.name);
-                builder.add_variant(EnumVariantDescriptor {
-                    name_str_off: vname_off,
-                    name_str_len: vname_len,
-                    _pad: 0,
-                    discriminant: v.value as u32,
-                    payload_type_id: 0,
-                });
-            }
-
-            builder.add_type(TypeDescriptor {
-                kind: TYPE_KIND_FLAGS,
-                flags: 0,
-                align: 8,
-                name_str_off: fname_off,
-                name_str_len: fname_len,
-                _pad: 0,
-                size_bytes: fdef.underlying_ty.size_bytes(sema) as u32,
-                child_offset: child_off,
-                child_count: child_cnt,
-            });
-        }
-
-        // 5. Tables
-        for tdef in &sema.tables {
-            let (tname_off, tname_len) = builder.intern_string(&tdef.name);
-            let child_off = builder.columns.len() as u32;
-            let child_cnt = tdef.columns.len() as u32;
-
-            for col in &tdef.columns {
-                let (cname_off, cname_len) = builder.intern_string(&col.name);
-                let elem_id = sema.type_id_of(col.ty);
-                let elem_size = col.ty.size_bytes(sema) as u32;
-                builder.add_column(TableColumnDescriptor {
-                    name_str_off: cname_off,
-                    name_str_len: cname_len,
-                    bit_idx: col.bit_idx,
-                    _pad: 0,
-                    elem_type_id: elem_id,
-                    elem_size,
-                });
-            }
-
-            builder.add_type(TypeDescriptor {
-                kind: TYPE_KIND_TABLE,
-                flags: 0,
-                align: 8,
-                name_str_off: tname_off,
-                name_str_len: tname_len,
-                _pad: 0,
-                size_bytes: 8, // Handle/pointer representation
-                child_offset: child_off,
-                child_count: child_cnt,
-            });
         }
 
         builder.finish()

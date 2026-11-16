@@ -242,8 +242,9 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
             match ident {
                 "alloc_slice" => markdown.push_str("```neolang\nfn alloc_slice(T: type, count: usize) -> [T]\n```\nAllocates a contiguous slice of `count` elements of type `T` on the heap or region."),
                 "alloc_bytes" => markdown.push_str("```neolang\nfn alloc_bytes(size: usize) -> [u8]\n```\nAllocates a raw byte buffer of `size` bytes."),
-                "print" => markdown.push_str("```neolang\nfn print(val: any) -> void\n```\nPrints value to standard output."),
-                "println" => markdown.push_str("```neolang\nfn println(val: any) -> void\n```\nPrints value followed by a newline to standard output."),
+                "print" => markdown.push_str("```neolang\nfn print(args: ...) -> void\n```\nPrints values or formatted template to standard output, followed by a newline."),
+                "write" => markdown.push_str("```neolang\nfn write(args: ...) -> void\n```\nPrints values or formatted template to standard output without a trailing newline."),
+                "debug" => markdown.push_str("```neolang\nfn debug<T>(val: T) -> T\n```\nPrints value to standard error with source location diagnostics and returns the value."),
                 "assert" => markdown.push_str("```neolang\nfn assert(condition: bool) -> void\n```\nAsserts condition is true; panics otherwise."),
                 "assert_eq" => markdown.push_str("```neolang\nfn assert_eq(a: any, b: any) -> void\n```\nAsserts two values are equal; panics with debug information otherwise."),
                 "len" => markdown.push_str("```neolang\nfn len(container: any) -> i32\n```\nReturns element count of slice, table, string, or collection."),

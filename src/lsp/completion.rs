@@ -64,8 +64,9 @@ const TYPES: &[(&str, &str)] = &[
 const BUILTINS: &[(&str, &str)] = &[
     ("alloc_slice", "fn alloc_slice(T: type, count: usize) -> [T]"),
     ("alloc_bytes", "fn alloc_bytes(size: usize) -> [u8]"),
-    ("print", "fn print(val: any) -> void"),
-    ("println", "fn println(val: any) -> void"),
+    ("print", "fn print(args: ...) -> void"),
+    ("write", "fn write(args: ...) -> void"),
+    ("debug", "fn debug<T>(val: T) -> T"),
     ("assert", "fn assert(condition: bool) -> void"),
     ("assert_eq", "fn assert_eq(a: any, b: any) -> void"),
     ("len", "fn len(val: any) -> i32"),
