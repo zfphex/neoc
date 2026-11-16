@@ -99,7 +99,7 @@ fn test_field_access_quadratic_lookup() {
     let mut arena = AstArena::new();
     let mut all_decls = Vec::new();
     let mut combined_src = String::new();
-    let mut tokens = Tokens::with_capacity(4096);
+    let mut tokens = Tokens::with_capacity(sources.len() * 4096);
     let mut parser_scratch = ParserScratch::new();
     for src in sources.iter() {
         let base_offset = combined_src.len() as u32;
@@ -107,9 +107,12 @@ fn test_field_access_quadratic_lookup() {
         combined_src.push('\n');
 
         let mut lexer = Lexer::new_with_offset(src, base_offset);
-        lexer.lex(&mut tokens);
+        let start_tok_idx = tokens.len();
+        lexer.lex_append(&mut tokens);
 
-        let mut parser = Parser::new_with_scratch(&tokens, &combined_src, parser_scratch);
+        let mut parser = Parser::new_with_scratch(&tokens, &combined_src, parser_scratch)
+            .with_pos(start_tok_idx)
+            .with_lazy_bodies(true);
         let decls = parser.parse_program(&mut arena);
         all_decls.extend_from_slice(arena.decl_slice(decls));
         parser_scratch = parser.take_scratch();
@@ -117,7 +120,7 @@ fn test_field_access_quadratic_lookup() {
     let decl_list = arena.alloc_decl_list(all_decls);
 
     let mut sema = Sema::new();
-    sema.register_decls(&arena, &combined_src, decl_list);
+    sema.register_signatures(&arena, &combined_src, decl_list);
 
     // Now test compiling a function accessing a field in the FIRST struct vs LAST struct
     let test_src_first = r#"

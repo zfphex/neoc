@@ -598,3 +598,8 @@ fn compute_149_31(d: Data_149_1, st: State_149_1) -> i64:
         State_149_1.Done:
             return acc * 2
 
+
+fn main() -> i64:
+    d = Data_149_0(id = 10, val_0 = 20, tag = "test")
+    st = State_149_0.Active(d)
+    return compute_149_0(d, st)

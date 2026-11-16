@@ -598,3 +598,8 @@ fn compute_123_31(d: Data_123_1, st: State_123_1) -> i64:
         State_123_1.Done:
             return acc * 2
 
+
+fn main() -> i64:
+    d = Data_123_0(id = 10, val_0 = 20, tag = "test")
+    st = State_123_0.Active(d)
+    return compute_123_0(d, st)

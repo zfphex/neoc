@@ -470,3 +470,51 @@ fn main() -> i32:
 "#;
     check_sema_error(src, "Non-exhaustive match: variant 'Color.Red' not covered");
 }
+
+#[test]
+fn test_match_enum_with_struct_payload() {
+    let src = r#"
+struct Point:
+    x: i64
+    y: i64
+
+enum Action:
+    Stop
+    Move(Point)
+
+fn get_coordinate(a: Action) -> i64:
+    match a:
+        Action.Stop:
+            return 0
+        Action.Move(pt):
+            return pt.x + pt.y
+
+fn main() -> i64:
+    p = Point(x = 100, y = 25)
+    act = Action.Move(p)
+    return get_coordinate(act)
+"#;
+    assert_eq!(run_code(src), 125);
+}
+
+#[test]
+fn test_if_let_enum_with_struct_payload() {
+    let src = r#"
+struct Point:
+    x: i64
+    y: i64
+
+enum Action:
+    Stop
+    Move(Point)
+
+fn main() -> i64:
+    p = Point(x = 50, y = 30)
+    act = Action.Move(p)
+    if let Action.Move(pt) = act:
+        return pt.x * pt.y
+    else:
+        return 0
+"#;
+    assert_eq!(run_code(src), 1500);
+}

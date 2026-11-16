@@ -4309,7 +4309,7 @@ impl FunctionValidator {
                     self.infer_expr_type(sema, arena, src, expr)
                 };
                 let var_mark = self.vars.len();
-                self.register_pattern_vars(sema, arena, src, pat);
+                self.register_pattern_vars(sema, arena, src, pat, expr_ty);
                 self.check_pattern_type(sema, arena, src, pat, expr_ty);
                 let then_ty = self.infer_block_type(sema, arena, src, then_body);
                 self.vars.truncate(var_mark);
@@ -4337,7 +4337,7 @@ impl FunctionValidator {
                 let mut expected_ty = None;
                 for arm in arm_slice {
                     let var_mark = self.vars.len();
-                    self.register_pattern_vars(sema, arena, src, arm.pat);
+                    self.register_pattern_vars(sema, arena, src, arm.pat, expr_ty);
                     self.check_pattern_type(sema, arena, src, arm.pat, expr_ty);
                     if let Some(guard) = arm.guard {
                         let guard_ty = self.infer_expr_type(sema, arena, src, guard);
@@ -4441,6 +4441,10 @@ impl FunctionValidator {
                         let subs = arena.pattern_slice(sub_pats);
                         if subs.len() != vdef.payload_types.len() {
                             self.push_error_at(src, vspan, format!("Enum variant '{}.{}' expects {} pattern argument(s), found {}", edef.name, vname, vdef.payload_types.len(), subs.len()));
+                        } else {
+                            for (i, &sub) in subs.iter().enumerate() {
+                                self.check_pattern_type(sema, arena, src, sub, vdef.payload_types[i]);
+                            }
                         }
                     } else {
                         self.push_error_at(src, vspan, format!("Enum '{}' has no variant '{}'", edef.name, vname));
@@ -4557,7 +4561,14 @@ impl FunctionValidator {
         }
     }
 
-    fn register_pattern_vars(&mut self, sema: &Sema, arena: &AstArena, src: &str, pat_id: PatternId) {
+    fn register_pattern_vars(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        pat_id: PatternId,
+        expected_ty: SemType,
+    ) {
         if (pat_id.0 as usize) >= arena.patterns.len() {
             return;
         }
@@ -4569,16 +4580,55 @@ impl FunctionValidator {
             | PatternKind::Range(_, _) => {}
             PatternKind::Ident(span) => {
                 let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                if name != "_" {
-                    self.vars.push(VarInfo::new(src, span, SemType::I32, PassMode::Own));
+                if name == "_" {
+                    return;
                 }
+                if let SemType::Enum(eid) = expected_ty {
+                    if (eid as usize) < sema.enums.len() {
+                        let edef = &sema.enums[eid as usize];
+                        if edef.variant_map.contains_key(name) {
+                            return;
+                        }
+                    }
+                }
+                let var_ty = if expected_ty != SemType::Error && expected_ty != SemType::Void {
+                    expected_ty
+                } else {
+                    SemType::I32
+                };
+                self.vars.push(VarInfo::new(src, span, var_ty, PassMode::Own));
             }
-            PatternKind::Path(_, span) => {
-                self.vars.push(VarInfo::new(src, span, SemType::I32, PassMode::Own));
-            }
-            PatternKind::TupleOrCall(_, sub_pats) => {
-                for &sub in arena.pattern_slice(sub_pats) {
-                    self.register_pattern_vars(sema, arena, src, sub);
+            PatternKind::Path(_, _) => {}
+            PatternKind::TupleOrCall(vspan, sub_pats) => {
+                let subs = arena.pattern_slice(sub_pats);
+                let raw = &src[vspan.0 as usize..vspan.0 as usize + vspan.1 as usize];
+                let vname = if let Some(dot_idx) = raw.rfind('.') {
+                    &raw[dot_idx + 1..]
+                } else {
+                    raw
+                };
+                let mut payload_types: Option<&Vec<SemType>> = None;
+                if let SemType::Enum(eid) = expected_ty {
+                    if (eid as usize) < sema.enums.len() {
+                        let edef = &sema.enums[eid as usize];
+                        if let Some(&vidx) = edef.variant_map.get(vname) {
+                            payload_types = Some(&edef.variants[vidx as usize].payload_types);
+                        }
+                    }
+                }
+                if payload_types.is_none() {
+                    for e in &sema.enums {
+                        if let Some(&vidx) = e.variant_map.get(vname) {
+                            payload_types = Some(&e.variants[vidx as usize].payload_types);
+                            break;
+                        }
+                    }
+                }
+                for (i, &sub) in subs.iter().enumerate() {
+                    let sub_ty = payload_types
+                        .and_then(|pt| pt.get(i).copied())
+                        .unwrap_or(SemType::I32);
+                    self.register_pattern_vars(sema, arena, src, sub, sub_ty);
                 }
             }
             PatternKind::Typed(span, ty_id) => {
@@ -4588,7 +4638,7 @@ impl FunctionValidator {
             PatternKind::Or(sub_pats) => {
                 let subs = arena.pattern_slice(sub_pats);
                 if !subs.is_empty() {
-                    self.register_pattern_vars(sema, arena, src, subs[0]);
+                    self.register_pattern_vars(sema, arena, src, subs[0], expected_ty);
                 }
             }
         }
@@ -5034,7 +5084,7 @@ impl FunctionValidator {
                                 self.infer_expr_type(sema, arena, src, expr)
                             };
                             let var_mark = self.vars.len();
-                            self.register_pattern_vars(sema, arena, src, pat);
+                            self.register_pattern_vars(sema, arena, src, pat, expr_ty);
                             self.check_pattern_type(sema, arena, src, pat, expr_ty);
                             let then_status = self.check_stmts(sema, arena, src, then_body, ret_type, from_source, is_last, fname);
                             self.vars.truncate(var_mark);
@@ -5058,7 +5108,7 @@ impl FunctionValidator {
                             let mut all_return = !arm_slice.is_empty();
                             for arm in arm_slice {
                                 let var_mark = self.vars.len();
-                                self.register_pattern_vars(sema, arena, src, arm.pat);
+                                self.register_pattern_vars(sema, arena, src, arm.pat, expr_ty);
                                 self.check_pattern_type(sema, arena, src, arm.pat, expr_ty);
                                 if let Some(guard) = arm.guard {
                                     let guard_ty = self.infer_expr_type(sema, arena, src, guard);

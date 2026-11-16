@@ -7732,9 +7732,11 @@ impl<'a> Compiler<'a> {
                         self.asm.code[jne_off + 2..jne_off + 6].copy_from_slice(&rel.to_le_bytes());
                     }
                 } else {
+                    let expr_ty = self.infer_expr_sem_type(expr);
                     let val_reg = self.compile_expr(expr);
                     let mut expected_disc = 0u32;
                     let mut bind_var = None;
+                    let mut bind_ty = None;
 
                     match self.arena.patterns[pat.0 as usize] {
                         PatternKind::Path(first, second) => {
@@ -7758,12 +7760,29 @@ impl<'a> Compiler<'a> {
                             }
                         }
                         PatternKind::TupleOrCall(vname_span, sub_pats) => {
-                            let vname = &self.src[vname_span.0 as usize
+                            let raw = &self.src[vname_span.0 as usize
                                 ..vname_span.0 as usize + vname_span.1 as usize];
-                            for e in &self.sema.enums {
-                                if let Some(&d) = e.variant_map.get(vname) {
-                                    expected_disc = d;
-                                    break;
+                            let vname = if let Some(dot_idx) = raw.rfind('.') {
+                                &raw[dot_idx + 1..]
+                            } else {
+                                raw
+                            };
+                            if let Some(SemType::Enum(eid)) = expr_ty {
+                                if (eid as usize) < self.sema.enums.len() {
+                                    let edef = &self.sema.enums[eid as usize];
+                                    if let Some(&d) = edef.variant_map.get(vname) {
+                                        expected_disc = d;
+                                        bind_ty = edef.variants[d as usize].payload_types.first().copied();
+                                    }
+                                }
+                            }
+                            if bind_ty.is_none() {
+                                for e in &self.sema.enums {
+                                    if let Some(&d) = e.variant_map.get(vname) {
+                                        expected_disc = d;
+                                        bind_ty = e.variants[d as usize].payload_types.first().copied();
+                                        break;
+                                    }
                                 }
                             }
                             let subs = self.arena.pattern_slice(sub_pats);
@@ -7800,6 +7819,9 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_reg_mem(Reg::Rax, val_reg, 8);
                         let loc = self.reg_alloc.alloc_var();
                         self.var_map.insert(bv, loc);
+                        if let Some(ty) = bind_ty {
+                            self.var_types.insert(bv, ty);
+                        }
                         match loc {
                             VarLoc::Register(r) => self.asm.mov_reg_reg(r, Reg::Rax),
                             VarLoc::Stack(off) => self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::Rax),
@@ -7836,6 +7858,7 @@ impl<'a> Compiler<'a> {
                 Reg::Rax
             }
             ExprKind::Match(expr, arms) => {
+                let match_expr_ty = self.infer_expr_sem_type(expr);
                 let val_reg = self.compile_expr(expr);
                 let temp_off = self.reg_alloc.alloc_stack_bytes(8);
                 self.asm.mov_mem_reg(Reg::Rbp, -temp_off, val_reg);
@@ -7904,13 +7927,31 @@ impl<'a> Compiler<'a> {
                             arm_skips.push(skip);
                         }
                         PatternKind::TupleOrCall(vname_span, sub_pats) => {
-                            let vname = &self.src[vname_span.0 as usize
+                            let raw = &self.src[vname_span.0 as usize
                                 ..vname_span.0 as usize + vname_span.1 as usize];
+                            let vname = if let Some(dot_idx) = raw.rfind('.') {
+                                &raw[dot_idx + 1..]
+                            } else {
+                                raw
+                            };
                             let mut disc = 0u32;
-                            for e in &self.sema.enums {
-                                if let Some(&d) = e.variant_map.get(vname) {
-                                    disc = d;
-                                    break;
+                            let mut payload_tys: Option<&Vec<SemType>> = None;
+                            if let Some(SemType::Enum(eid)) = match_expr_ty {
+                                if (eid as usize) < self.sema.enums.len() {
+                                    let edef = &self.sema.enums[eid as usize];
+                                    if let Some(&d) = edef.variant_map.get(vname) {
+                                        disc = d;
+                                        payload_tys = Some(&edef.variants[d as usize].payload_types);
+                                    }
+                                }
+                            }
+                            if payload_tys.is_none() {
+                                for e in &self.sema.enums {
+                                    if let Some(&d) = e.variant_map.get(vname) {
+                                        disc = d;
+                                        payload_tys = Some(&e.variants[d as usize].payload_types);
+                                        break;
+                                    }
                                 }
                             }
                             self.asm.mov_reg_mem(Reg::Rdx, Reg::Rbp, -temp_off);
@@ -7931,6 +7972,9 @@ impl<'a> Compiler<'a> {
                                         self.asm.mov_reg_mem(Reg::Rax, Reg::Rdx, 8 + i as i32 * 8);
                                         let loc = self.reg_alloc.alloc_var();
                                         self.var_map.insert(bv, loc);
+                                        if let Some(pty) = payload_tys.and_then(|pts| pts.get(i).copied()) {
+                                            self.var_types.insert(bv, pty);
+                                        }
                                         match loc {
                                             VarLoc::Register(r) => {
                                                 self.asm.mov_reg_reg(r, Reg::Rax)
@@ -7967,6 +8011,9 @@ impl<'a> Compiler<'a> {
                                     self.asm.mov_reg_mem(Reg::Rax, Reg::Rbp, -temp_off);
                                     let loc = self.reg_alloc.alloc_var();
                                     self.var_map.insert(vname, loc);
+                                    if let Some(ty) = match_expr_ty {
+                                        self.var_types.insert(vname, ty);
+                                    }
                                     match loc {
                                         VarLoc::Register(r) => self.asm.mov_reg_reg(r, Reg::Rax),
                                         VarLoc::Stack(off) => {

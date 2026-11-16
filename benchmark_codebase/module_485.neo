@@ -598,3 +598,8 @@ fn compute_485_31(d: Data_485_1, st: State_485_1) -> i64:
         State_485_1.Done:
             return acc * 2
 
+
+fn main() -> i64:
+    d = Data_485_0(id = 10, val_0 = 20, tag = "test")
+    st = State_485_0.Active(d)
+    return compute_485_0(d, st)
