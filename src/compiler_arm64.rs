@@ -3179,6 +3179,8 @@ impl<'a> Arm64Compiler<'a> {
             if is_two_word {
                 self.asm.mov_reg_mem(AReg::X1, AReg::X0, 8);
                 self.asm.mov_reg_mem(AReg::X0, AReg::X0, 0);
+            } else if ret_ty == Some(SemType::Void) || ret_ty.is_none() {
+                self.asm.mov_reg_imm64(AReg::X0, 0);
             }
             if let Some(span_id) = self.current_func_span_id {
                 let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
@@ -7759,6 +7761,14 @@ impl<'a> Arm64Compiler<'a> {
 
                         if let Some(bv) = bind_var {
                             self.asm.mov_reg_mem(AReg::X0, val_reg, 8);
+                            if let Some(SemType::Enum(_)) = bind_ty {
+                                let e_slot = self.reg_alloc.alloc_stack_bytes(16);
+                                self.asm.lea_reg_mem(AReg::X1, AReg::X29, -e_slot);
+                                self.asm.mov_mem_reg(AReg::X1, 0, AReg::X0);
+                                self.asm.mov_reg_imm64(AReg::X11, 0);
+                                self.asm.mov_mem_reg(AReg::X1, 8, AReg::X11);
+                                self.asm.mov_reg_reg(AReg::X0, AReg::X1);
+                            }
                             let loc = self.alloc_var();
                             self.var_map.insert(bv, loc);
                             if let Some(ty) = bind_ty {
@@ -7913,9 +7923,18 @@ impl<'a> Arm64Compiler<'a> {
                                         [ispan.0 as usize..ispan.0 as usize + ispan.1 as usize];
                                     if iname != "_" {
                                         self.asm.mov_reg_mem(AReg::X0, AReg::X10, 8 + i as i32 * 8);
+                                        let pty_opt = payload_tys.and_then(|pts| pts.get(i).copied());
+                                        if let Some(SemType::Enum(_)) = pty_opt {
+                                            let e_slot = self.reg_alloc.alloc_stack_bytes(16);
+                                            self.asm.lea_reg_mem(AReg::X1, AReg::X29, -e_slot);
+                                            self.asm.mov_mem_reg(AReg::X1, 0, AReg::X0);
+                                            self.asm.mov_reg_imm64(AReg::X11, 0);
+                                            self.asm.mov_mem_reg(AReg::X1, 8, AReg::X11);
+                                            self.asm.mov_reg_reg(AReg::X0, AReg::X1);
+                                        }
                                         let loc = self.alloc_var();
                                         self.var_map.insert(iname, loc);
-                                        if let Some(pty) = payload_tys.and_then(|pts| pts.get(i).copied()) {
+                                        if let Some(pty) = pty_opt {
                                             self.var_types.insert(iname, pty);
                                         }
                                         match loc {
@@ -8186,7 +8205,13 @@ impl<'a> Arm64Compiler<'a> {
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         let edef = &self.sema.enums[eid as usize];
                         if let Some(&disc) = edef.variant_map.get(fname) {
-                            self.asm.mov_reg_imm64(AReg::X0, disc as u64);
+                            let off = self.reg_alloc.alloc_stack_bytes(16);
+                            self.asm.mov_reg_imm64(AReg::X10, disc as u64);
+                            self.asm.lea_reg_mem(AReg::X1, AReg::X29, -off);
+                            self.asm.mov_mem_reg(AReg::X1, 0, AReg::X10);
+                            self.asm.mov_reg_imm64(AReg::X10, 0);
+                            self.asm.mov_mem_reg(AReg::X1, 8, AReg::X10);
+                            self.asm.mov_reg_reg(AReg::X0, AReg::X1);
                             return AReg::X0;
                         }
                     }
@@ -8359,7 +8384,16 @@ impl<'a> Arm64Compiler<'a> {
                             self.asm.mov_reg_imm64(AReg::X10, disc as u64);
                             self.asm.lea_reg_mem(AReg::X1, AReg::X29, -off);
                             self.asm.mov_mem_reg(AReg::X1, 0, AReg::X10);
-                            self.asm.mov_mem_reg(AReg::X1, 8, payload_reg);
+                            let is_enum_payload = !actual_args.is_empty() && matches!(
+                                self.infer_expr_sem_type(actual_args[0]),
+                                Some(SemType::Enum(_))
+                            );
+                            if is_enum_payload {
+                                self.asm.mov_reg_mem(AReg::X10, payload_reg, 0);
+                                self.asm.mov_mem_reg(AReg::X1, 8, AReg::X10);
+                            } else {
+                                self.asm.mov_mem_reg(AReg::X1, 8, payload_reg);
+                            }
                             self.asm.mov_reg_reg(AReg::X0, AReg::X1);
                             return AReg::X0;
                         } else {

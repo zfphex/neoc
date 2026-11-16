@@ -239,6 +239,11 @@ pub fn format_debug_value_recursive(
                             let ename = view
                                 .get_string(t.name_str_off, t.name_str_len)
                                 .unwrap_or("Enum");
+                            let display_ename = if let Some(bracket_idx) = ename.find('[') {
+                                &ename[..bracket_idx]
+                            } else {
+                                ename
+                            };
                             let disc = unsafe { *(base as *const u32) };
                             let mut found_variant = false;
                             for i in 0..t.child_count {
@@ -248,7 +253,7 @@ pub fn format_debug_value_recursive(
                                         let vname = view
                                             .get_string(v.name_str_off, v.name_str_len)
                                             .unwrap_or("Variant");
-                                        out.push_str(&format!("{}.{}", ename, vname));
+                                        out.push_str(&format!("{}.{}", display_ename, vname));
                                         if v.payload_type_id != 0 {
                                             out.push('(');
                                             let payload_ptr = unsafe { base.add(8) };
@@ -266,7 +271,7 @@ pub fn format_debug_value_recursive(
                                 }
                             }
                             if !found_variant {
-                                out.push_str(&format!("{}.<unknown discriminant {}>", ename, disc));
+                                out.push_str(&format!("{}.<unknown discriminant {}>", display_ename, disc));
                             }
                             return;
                         }

@@ -10,9 +10,9 @@ fn open_connection() -> Result[f32, Error]:
 
 fn main():
     result = open_connection()
-    # TODO: Incorrect output plus no debug for Result[T, T]
+    debug(result)
     match result:
         Result.Ok(v):
             print(v)
         Result.Err(e):
-            print(e)
+            debug(e)

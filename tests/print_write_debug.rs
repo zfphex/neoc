@@ -33,7 +33,10 @@ fn collect_all_errors(src: &str) -> Vec<String> {
     errors
 }
 
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run_jit(src: &str) -> i64 {
+    let _guard = TEST_LOCK.lock().unwrap();
     let mut tokens = Tokens::new();
     let mut lexer = Lexer::new(src);
     lexer.lex(&mut tokens);
@@ -48,11 +51,48 @@ fn run_jit(src: &str) -> i64 {
     assert!(sema.errors.is_empty(), "Sema errors: {:?}", sema.errors);
 
     let mut compiler = Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
-    let mut module = compiler.compile_program(decls);
+    let x86_module = compiler.compile_program(decls);
 
-    assert!(module.errors.is_empty(), "Compile errors: {:?}", module.errors);
+    assert!(x86_module.errors.is_empty(), "Compile errors: {:?}", x86_module.errors);
 
-    module.exec_entry().expect("exec_entry succeeded")
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !x86_module.reflection_data.is_empty() {
+            neolang::runtime::neolang_set_reflection_data(
+                x86_module.reflection_data.as_ptr(),
+                x86_module.reflection_data.len(),
+            );
+        }
+        let entry = x86_module.entry_point.expect("main function found");
+        let jit = neolang::jit::JitEngine::new(&x86_module.asm.code).expect("JIT engine allocation succeeded");
+        return jit.exec_at_offset(entry);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut arm_compiler =
+            neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let arm_module = arm_compiler.compile_program(decls);
+        assert!(
+            arm_module.errors.is_empty(),
+            "AArch64 module errors: {:?}",
+            arm_module.errors
+        );
+        if !arm_module.reflection_data.is_empty() {
+            neolang::runtime::neolang_set_reflection_data(
+                arm_module.reflection_data.as_ptr(),
+                arm_module.reflection_data.len(),
+            );
+        }
+        let entry = arm_module.entry_point.expect("main function found");
+        let jit = neolang::jit::JitEngine::new(&arm_module.asm.code).expect("JIT engine allocation succeeded");
+        return jit.exec_at_offset(entry);
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        0
+    }
 }
 
 #[test]
@@ -328,4 +368,68 @@ fn main() -> i32:
 "#;
     let result = run_jit(src);
     assert_eq!(result, 400);
+}
+
+#[test]
+fn test_result_enum_payload_debug_jit() {
+    let src = r#"
+enum Error:
+    A
+    B
+
+fn open_connection() -> Result[f32, Error]:
+    if 1 > 2:
+        Result.Ok(32.2)
+    else:
+        Result.Err(Error.A)
+
+fn main() -> i64:
+    result = open_connection()
+    debug(result)
+    match result:
+        Result.Ok(v):
+            return 1
+        Result.Err(e):
+            debug(e)
+            return 0
+    return 2
+"#;
+    let result = run_jit(src);
+    assert_eq!(result, 0);
+}
+
+#[test]
+fn test_debug_result_same_type_jit() {
+    let src = r#"
+fn main() -> i64:
+    ok: Result[i64, i64] = Result.Ok(123)
+    err: Result[i64, i64] = Result.Err(456)
+    debug(ok)
+    debug(err)
+    return 0
+"#;
+    let result = run_jit(src);
+    assert_eq!(result, 0);
+}
+
+#[test]
+fn test_void_main_exit_code_zero() {
+    let src = r#"
+enum Error:
+    A
+    B
+
+fn open_connection() -> Result[f32, Error]:
+    return Result.Err(Error.A)
+
+fn main():
+    result = open_connection()
+    match result:
+        Result.Ok(v):
+            print(v)
+        Result.Err(e):
+            debug(e)
+"#;
+    let result = run_jit(src);
+    assert_eq!(result, 0);
 }

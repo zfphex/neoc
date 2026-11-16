@@ -725,7 +725,7 @@ impl Sema {
                                 SemType::I64
                             };
                             let type_key = format!("Result[{:?}, {:?}]", t, e);
-                            if !self.enum_map.contains_key(&type_key) {
+                            if t != SemType::Error && e != SemType::Error && !self.enum_map.contains_key(&type_key) {
                                 let eid = self.enums.len() as u32;
                                 let mut vmap = FxHashMap::default();
                                 vmap.insert("Ok".to_string(), 0);
@@ -770,8 +770,6 @@ impl Sema {
 
         let mut func_decls = Vec::with_capacity(n / 2);
         let mut field_interner: FxHashMap<&str, std::sync::Arc<str>> = FxHashMap::default();
-
-        self.register_generic_types(arena, src);
 
         for &decl_id in decl_slice {
             match arena.decls[decl_id.0 as usize] {
