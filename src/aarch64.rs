@@ -188,6 +188,24 @@ impl ArmCond {
         }
     }
 
+    #[inline(always)]
+    pub fn b_cond_name(self) -> &'static str {
+        match self {
+            ArmCond::Eq => "b.eq",
+            ArmCond::Ne => "b.ne",
+            ArmCond::Hs => "b.hs",
+            ArmCond::Lo => "b.lo",
+            ArmCond::Mi => "b.mi",
+            ArmCond::Pl => "b.pl",
+            ArmCond::Hi => "b.hi",
+            ArmCond::Ls => "b.ls",
+            ArmCond::Ge => "b.ge",
+            ArmCond::Lt => "b.lt",
+            ArmCond::Gt => "b.gt",
+            ArmCond::Le => "b.le",
+        }
+    }
+
     pub fn invert(self) -> Self {
         match self {
             ArmCond::Eq => ArmCond::Ne,
@@ -234,6 +252,7 @@ pub struct Arm64Assembler {
     pub sys_relocs: Vec<ArmReloc>,
     pub labels: Vec<ArmLabelData>,
     pub asm_entries: Vec<crate::disasm::AsmEntry>,
+    pub asm_text: String,
     pub record_asm: bool,
 }
 
@@ -255,32 +274,78 @@ impl Arm64Assembler {
             sys_relocs: Vec::with_capacity(reloc_cap),
             labels: Vec::with_capacity(64),
             asm_entries: Vec::new(),
+            asm_text: String::new(),
             record_asm: false,
         }
     }
 
     #[inline(always)]
-    pub fn record(&mut self, start: usize, mnemonic: impl Into<String>, operands: impl Into<String>) {
+    pub fn record(&mut self, start: usize, mnemonic: &'static str, operands: impl core::fmt::Display) {
+        let len = self.code.len() - start;
+        let operands_start = self.asm_text.len() as u32;
+        use std::fmt::Write;
+        let _ = write!(&mut self.asm_text, "{}", operands);
+        let operands_len = self.asm_text.len() as u32 - operands_start;
         self.asm_entries.push(crate::disasm::AsmEntry {
             offset: start,
-            len: self.code.len() - start,
-            bytes: Vec::new(),
-            mnemonic: mnemonic.into(),
-            operands: operands.into(),
-            comment: None,
+            len,
+            mnemonic,
+            operands_offset: operands_start,
+            operands_len,
+            comment_offset: 0,
+            comment_len: 0,
         });
     }
 
     #[inline(always)]
-    pub fn record_with_comment(&mut self, start: usize, mnemonic: impl Into<String>, operands: impl Into<String>, comment: impl Into<String>) {
+    pub fn record_with_comment(
+        &mut self,
+        start: usize,
+        mnemonic: &'static str,
+        operands: impl core::fmt::Display,
+        comment: impl core::fmt::Display,
+    ) {
+        let len = self.code.len() - start;
+        let operands_start = self.asm_text.len() as u32;
+        use std::fmt::Write;
+        let _ = write!(&mut self.asm_text, "{}", operands);
+        let operands_len = self.asm_text.len() as u32 - operands_start;
+
+        let comment_start = self.asm_text.len() as u32;
+        let _ = write!(&mut self.asm_text, "{}", comment);
+        let comment_len = self.asm_text.len() as u32 - comment_start;
+
         self.asm_entries.push(crate::disasm::AsmEntry {
             offset: start,
-            len: self.code.len() - start,
-            bytes: Vec::new(),
-            mnemonic: mnemonic.into(),
-            operands: operands.into(),
-            comment: Some(comment.into()),
+            len,
+            mnemonic,
+            operands_offset: operands_start,
+            operands_len,
+            comment_offset: comment_start,
+            comment_len,
         });
+    }
+
+    #[inline(always)]
+    pub fn update_entry_operands(&mut self, offset: usize, operands: impl core::fmt::Display) {
+        if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == offset) {
+            use std::fmt::Write;
+            let op_start = self.asm_text.len() as u32;
+            let _ = write!(&mut self.asm_text, "{}", operands);
+            entry.operands_offset = op_start;
+            entry.operands_len = self.asm_text.len() as u32 - op_start;
+        }
+    }
+
+    #[inline(always)]
+    pub fn update_last_entry_comment(&mut self, comment: impl core::fmt::Display) {
+        if let Some(entry) = self.asm_entries.last_mut() {
+            use std::fmt::Write;
+            let c_start = self.asm_text.len() as u32;
+            let _ = write!(&mut self.asm_text, "{}", comment);
+            entry.comment_offset = c_start;
+            entry.comment_len = self.asm_text.len() as u32 - c_start;
+        }
     }
 
     #[inline(always)]
@@ -418,7 +483,7 @@ impl Arm64Assembler {
             let s = self.code.len();
             let imm = (num_pairs as u32) * 16;
             self.emit_u32(0xD1000000 | ((imm & 0xFFF) << 10) | (29 << 5) | 31); // sub sp, fp, #(16 * num_pairs)
-            if self.record_asm { self.record(s, "sub", format!("sp, fp, #{}", imm)); }
+            if self.record_asm { self.record(s, "sub", format_args!("sp, fp, #{}", imm)); }
 
             if num_pairs >= 5 {
                 let s = self.code.len();
@@ -475,7 +540,7 @@ impl Arm64Assembler {
         let s = self.code.len();
         let r = Self::reg_num(reg);
         self.emit_u32(0xD53BE040 | (r & 0x1F));
-        if self.record_asm { self.record(s, "mrs", format!("{}, cntvct_el0", reg.name())); }
+        if self.record_asm { self.record(s, "mrs", format_args!("{}, cntvct_el0", reg.name())); }
     }
 
     #[inline(always)]
@@ -483,7 +548,7 @@ impl Arm64Assembler {
         let s = self.code.len();
         let r = Self::reg_num(reg);
         self.emit_u32(0xD53BE000 | (r & 0x1F));
-        if self.record_asm { self.record(s, "mrs", format!("{}, cntfrq_el0", reg.name())); }
+        if self.record_asm { self.record(s, "mrs", format_args!("{}, cntfrq_el0", reg.name())); }
     }
 
     pub fn sub_sp_imm(&mut self, mut imm: u32) {
@@ -497,7 +562,7 @@ impl Arm64Assembler {
             let aligned = (imm + 15) & !15;
             let s = self.code.len();
             self.emit_u32(0xD1000000 | ((aligned & 0xFFF) << 10) | (31 << 5) | 31);
-            if self.record_asm { self.record(s, "sub", format!("sp, sp, #{}", aligned)); }
+            if self.record_asm { self.record(s, "sub", format_args!("sp, sp, #{}", aligned)); }
         }
     }
 
@@ -512,7 +577,7 @@ impl Arm64Assembler {
             let aligned = (imm + 15) & !15;
             let s = self.code.len();
             self.emit_u32(0x91000000 | ((aligned & 0xFFF) << 10) | (31 << 5) | 31);
-            if self.record_asm { self.record(s, "add", format!("sp, sp, #{}", aligned)); }
+            if self.record_asm { self.record(s, "add", format_args!("sp, sp, #{}", aligned)); }
         }
     }
 
@@ -520,14 +585,14 @@ impl Arm64Assembler {
         let s = self.code.len();
         let r = Self::reg_num(reg);
         self.emit_u32(0xF81F0FE0 | r);
-        if self.record_asm { self.record(s, "str", format!("{}, [sp, #-16]!", reg.name())); }
+        if self.record_asm { self.record(s, "str", format_args!("{}, [sp, #-16]!", reg.name())); }
     }
 
     pub fn pop_reg(&mut self, reg: AReg) {
         let s = self.code.len();
         let r = Self::reg_num(reg);
         self.emit_u32(0xF84107E0 | r);
-        if self.record_asm { self.record(s, "ldr", format!("{}, [sp], #16", reg.name())); }
+        if self.record_asm { self.record(s, "ldr", format_args!("{}, [sp], #16", reg.name())); }
     }
 
     pub fn mov_reg_imm64(&mut self, reg: AReg, imm: u64) {
@@ -535,7 +600,7 @@ impl Arm64Assembler {
         if imm == 0 {
             let s = self.code.len();
             self.emit_u32(0xD2800000 | rd);
-            if self.record_asm { self.record(s, "mov", format!("{}, #0", reg.name())); }
+            if self.record_asm { self.record(s, "mov", format_args!("{}, #0", reg.name())); }
             return;
         }
 
@@ -546,11 +611,11 @@ impl Arm64Assembler {
                 let s = self.code.len();
                 if first {
                     self.emit_u32(0xD2800000 | (i << 21) | (chunk << 5) | rd);
-                    if self.record_asm { self.record(s, "movz", format!("{}, #0x{:x}, lsl #{}", reg.name(), chunk, i * 16)); }
+                    if self.record_asm { self.record(s, "movz", format_args!("{}, #0x{:x}, lsl #{}", reg.name(), chunk, i * 16)); }
                     first = false;
                 } else {
                     self.emit_u32(0xF2800000 | (i << 21) | (chunk << 5) | rd);
-                    if self.record_asm { self.record(s, "movk", format!("{}, #0x{:x}, lsl #{}", reg.name(), chunk, i * 16)); }
+                    if self.record_asm { self.record(s, "movk", format_args!("{}, #0x{:x}, lsl #{}", reg.name(), chunk, i * 16)); }
                 }
             }
         }
@@ -564,7 +629,7 @@ impl Arm64Assembler {
         let rd = Self::reg_num(dst);
         let rm = Self::reg_num(src);
         self.emit_u32(0xAA0003E0 | (rm << 16) | rd);
-        if self.record_asm { self.record(s, "mov", format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(s, "mov", format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn add_reg_reg(&mut self, dst: AReg, src: AReg) {
@@ -577,7 +642,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0x8B000000 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "add", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "add", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn sub_reg_reg(&mut self, dst: AReg, src: AReg) {
@@ -590,7 +655,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0xCB000000 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "sub", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "sub", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn add_reg_imm(&mut self, dst: AReg, src: AReg, imm: u32) {
@@ -599,7 +664,7 @@ impl Arm64Assembler {
             let rd = Self::reg_num(dst);
             let rn = Self::reg_num(src);
             self.emit_u32(0x91000000 | ((imm & 0xFFF) << 10) | (rn << 5) | rd);
-            if self.record_asm { self.record(s, "add", format!("{}, {}, #{}", dst.name(), src.name(), imm)); }
+            if self.record_asm { self.record(s, "add", format_args!("{}, {}, #{}", dst.name(), src.name(), imm)); }
         } else {
             self.mov_reg_imm64(AReg::X11, imm as u64);
             self.add_reg_reg_3(dst, src, AReg::X11);
@@ -612,7 +677,7 @@ impl Arm64Assembler {
             let rd = Self::reg_num(dst);
             let rn = Self::reg_num(src);
             self.emit_u32(0xD1000000 | ((imm & 0xFFF) << 10) | (rn << 5) | rd);
-            if self.record_asm { self.record(s, "sub", format!("{}, {}, #{}", dst.name(), src.name(), imm)); }
+            if self.record_asm { self.record(s, "sub", format_args!("{}, {}, #{}", dst.name(), src.name(), imm)); }
         } else {
             self.mov_reg_imm64(AReg::X11, imm as u64);
             self.sub_reg_reg_3(dst, src, AReg::X11);
@@ -629,7 +694,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0x9B007C00 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "mul", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "mul", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn sdiv_reg_reg(&mut self, dst: AReg, a: AReg, b: AReg) {
@@ -638,7 +703,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0x9AC00C00 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "sdiv", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "sdiv", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn udiv_reg_reg(&mut self, dst: AReg, a: AReg, b: AReg) {
@@ -647,7 +712,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0x9AC00800 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "udiv", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "udiv", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn msub_reg_reg(&mut self, dst: AReg, a: AReg, b: AReg, c: AReg) {
@@ -657,7 +722,7 @@ impl Arm64Assembler {
         let rm = Self::reg_num(b);
         let ra = Self::reg_num(c);
         self.emit_u32(0x9B008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "msub", format!("{}, {}, {}, {}", dst.name(), a.name(), b.name(), c.name())); }
+        if self.record_asm { self.record(s, "msub", format_args!("{}, {}, {}, {}", dst.name(), a.name(), b.name(), c.name())); }
     }
 
     pub fn and_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
@@ -666,7 +731,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0x8A000000 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "and", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "and", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn and_reg_reg(&mut self, dst: AReg, src: AReg) {
@@ -679,7 +744,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0xAA000000 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "orr", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "orr", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn orr_reg_reg(&mut self, dst: AReg, src: AReg) {
@@ -692,7 +757,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0xCA000000 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "eor", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "eor", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn eor_reg_reg(&mut self, dst: AReg, src: AReg) {
@@ -704,7 +769,7 @@ impl Arm64Assembler {
         let rd = Self::reg_num(dst);
         let rm = Self::reg_num(src);
         self.emit_u32(0xAA2003E0 | (rm << 16) | rd);
-        if self.record_asm { self.record(s, "mvn", format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(s, "mvn", format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn lslv_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
@@ -713,7 +778,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0x9AC02000 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "lsl", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "lsl", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn lsrv_reg_reg_3(&mut self, dst: AReg, a: AReg, b: AReg) {
@@ -722,7 +787,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0x9AC02400 | (rm << 16) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "lsr", format!("{}, {}, {}", dst.name(), a.name(), b.name())); }
+        if self.record_asm { self.record(s, "lsr", format_args!("{}, {}, {}", dst.name(), a.name(), b.name())); }
     }
 
     pub fn cmp_reg_reg(&mut self, a: AReg, b: AReg) {
@@ -730,7 +795,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0xEB00001F | (rm << 16) | (rn << 5));
-        if self.record_asm { self.record(s, "cmp", format!("{}, {}", a.name(), b.name())); }
+        if self.record_asm { self.record(s, "cmp", format_args!("{}, {}", a.name(), b.name())); }
     }
 
     pub fn cmp_reg_imm32(&mut self, a: AReg, imm: i32) {
@@ -738,7 +803,7 @@ impl Arm64Assembler {
             let s = self.code.len();
             let rn = Self::reg_num(a);
             self.emit_u32(0xF100001F | ((imm as u32) << 10) | (rn << 5));
-            if self.record_asm { self.record(s, "cmp", format!("{}, #{}", a.name(), imm)); }
+            if self.record_asm { self.record(s, "cmp", format_args!("{}, #{}", a.name(), imm)); }
         } else {
             self.mov_reg_imm64(AReg::X9, imm as u64);
             self.cmp_reg_reg(a, AReg::X9);
@@ -750,7 +815,7 @@ impl Arm64Assembler {
             let s = self.code.len();
             let rn = Self::reg_num(a);
             self.emit_u32(0xF100001F | ((imm as u32) << 10) | (rn << 5));
-            if self.record_asm { self.record(s, "cmp", format!("{}, #{}", a.name(), imm)); }
+            if self.record_asm { self.record(s, "cmp", format_args!("{}, #{}", a.name(), imm)); }
         } else {
             self.mov_reg_imm64(AReg::X9, imm);
             self.cmp_reg_reg(a, AReg::X9);
@@ -762,7 +827,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(a);
         let rm = Self::reg_num(b);
         self.emit_u32(0xEA00001F | (rm << 16) | (rn << 5));
-        if self.record_asm { self.record(s, "tst", format!("{}, {}", a.name(), b.name())); }
+        if self.record_asm { self.record(s, "tst", format_args!("{}, {}", a.name(), b.name())); }
     }
 
     pub fn cset_reg(&mut self, dst: AReg, cond: ArmCond) {
@@ -770,7 +835,7 @@ impl Arm64Assembler {
         let rd = Self::reg_num(dst);
         let inv = (cond as u32) ^ 1;
         self.emit_u32(0x9A9F07E0 | (inv << 12) | rd);
-        if self.record_asm { self.record(s, "cset", format!("{}, {}", dst.name(), cond.name())); }
+        if self.record_asm { self.record(s, "cset", format_args!("{}, {}", dst.name(), cond.name())); }
     }
 
     pub fn csel_reg(&mut self, dst: AReg, src1: AReg, src2: AReg, cond: ArmCond) {
@@ -779,21 +844,21 @@ impl Arm64Assembler {
         let rn = Self::reg_num(src1);
         let rm = Self::reg_num(src2);
         self.emit_u32(0x9A800000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "csel", format!("{}, {}, {}, {}", dst.name(), src1.name(), src2.name(), cond.name())); }
+        if self.record_asm { self.record(s, "csel", format_args!("{}, {}, {}, {}", dst.name(), src1.name(), src2.name(), cond.name())); }
     }
 
     pub fn neg_reg(&mut self, reg: AReg) {
         let s = self.code.len();
         let rd = Self::reg_num(reg);
         self.emit_u32(0xCB0003E0 | (rd << 16) | rd);
-        if self.record_asm { self.record(s, "neg", format!("{}, {}", reg.name(), reg.name())); }
+        if self.record_asm { self.record(s, "neg", format_args!("{}, {}", reg.name(), reg.name())); }
     }
 
     pub fn not_reg(&mut self, reg: AReg) {
         let s = self.code.len();
         let rd = Self::reg_num(reg);
         self.emit_u32(0xAA2003E0 | (rd << 16) | rd);
-        if self.record_asm { self.record(s, "mvn", format!("{}, {}", reg.name(), reg.name())); }
+        if self.record_asm { self.record(s, "mvn", format_args!("{}, {}", reg.name(), reg.name())); }
     }
 
     pub fn shr_reg_imm8(&mut self, reg: AReg, imm: u8) {
@@ -801,7 +866,7 @@ impl Arm64Assembler {
         let rd = Self::reg_num(reg);
         let shift = (imm & 63) as u32;
         self.emit_u32(0xD3400000 | (shift << 16) | (63 << 10) | (rd << 5) | rd);
-        if self.record_asm { self.record(s, "lsr", format!("{}, {}, #{}", reg.name(), reg.name(), shift)); }
+        if self.record_asm { self.record(s, "lsr", format_args!("{}, {}, #{}", reg.name(), reg.name(), shift)); }
     }
 
     pub fn and_reg_imm32(&mut self, reg: AReg, imm: u32) {
@@ -809,7 +874,7 @@ impl Arm64Assembler {
         let rd = Self::reg_num(reg);
         let s = self.code.len();
         self.emit_u32(0x8A000000 | (9 << 16) | (rd << 5) | rd);
-        if self.record_asm { self.record(s, "and", format!("{}, {}, x9", reg.name(), reg.name())); }
+        if self.record_asm { self.record(s, "and", format_args!("{}, {}, x9", reg.name(), reg.name())); }
     }
 
     pub fn lea_reg_mem(&mut self, dst: AReg, base: AReg, offset: i32) {
@@ -818,12 +883,12 @@ impl Arm64Assembler {
         if offset >= 0 && offset <= 4095 {
             let s = self.code.len();
             self.emit_u32(0x91000000 | ((offset as u32) << 10) | (rn << 5) | rd);
-            if self.record_asm { self.record(s, "add", format!("{}, {}, #{}", dst.name(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "add", format_args!("{}, {}, #{}", dst.name(), base.name(), offset)); }
         } else if offset < 0 && (-offset) <= 4095 {
             let s = self.code.len();
             let abs_off = (-offset) as u32;
             self.emit_u32(0xD1000000 | (abs_off << 10) | (rn << 5) | rd);
-            if self.record_asm { self.record(s, "sub", format!("{}, {}, #{}", dst.name(), base.name(), abs_off)); }
+            if self.record_asm { self.record(s, "sub", format_args!("{}, {}, #{}", dst.name(), base.name(), abs_off)); }
         } else {
             let scratch = if base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             self.mov_reg_imm64(scratch, offset.unsigned_abs() as u64);
@@ -842,19 +907,19 @@ impl Arm64Assembler {
             let s = self.code.len();
             let pimm = (offset / 8) as u32;
             self.emit_u32(0xF9400000 | (pimm << 10) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "ldr", format!("{}, [{}, #{}]", dst.name(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "ldr", format_args!("{}, [{}, #{}]", dst.name(), base.name(), offset)); }
         } else if offset >= -256 && offset <= 255 {
             let s = self.code.len();
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0xF8400000 | (simm << 12) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "ldur", format!("{}, [{}, #{}]", dst.name(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "ldur", format_args!("{}, [{}, #{}]", dst.name(), base.name(), offset)); }
         } else {
             let scratch = if dst == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0xF9400000 | (s_num << 5) | rt);
-            if self.record_asm { self.record(s, "ldr", format!("{}, [{}]", dst.name(), scratch.name())); }
+            if self.record_asm { self.record(s, "ldr", format_args!("{}, [{}]", dst.name(), scratch.name())); }
         }
     }
 
@@ -865,19 +930,19 @@ impl Arm64Assembler {
             let s = self.code.len();
             let pimm = (offset / 4) as u32;
             self.emit_u32(0xB9400000 | (pimm << 10) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "ldr", format!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "ldr", format_args!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
         } else if offset >= -256 && offset <= 255 {
             let s = self.code.len();
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0xB8400000 | (simm << 12) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "ldur", format!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "ldur", format_args!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
         } else {
             let scratch = if dst == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0xB9400000 | (s_num << 5) | rt);
-            if self.record_asm { self.record(s, "ldr", format!("{}, [{}]", dst.name_w(), scratch.name())); }
+            if self.record_asm { self.record(s, "ldr", format_args!("{}, [{}]", dst.name_w(), scratch.name())); }
         }
     }
 
@@ -888,19 +953,19 @@ impl Arm64Assembler {
             let s = self.code.len();
             let pimm = (offset / 2) as u32;
             self.emit_u32(0x79400000 | (pimm << 10) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "ldrh", format!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "ldrh", format_args!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
         } else if offset >= -256 && offset <= 255 {
             let s = self.code.len();
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0x78400000 | (simm << 12) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "ldurh", format!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "ldurh", format_args!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
         } else {
             let scratch = if dst == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0x79400000 | (s_num << 5) | rt);
-            if self.record_asm { self.record(s, "ldrh", format!("{}, [{}]", dst.name_w(), scratch.name())); }
+            if self.record_asm { self.record(s, "ldrh", format_args!("{}, [{}]", dst.name_w(), scratch.name())); }
         }
     }
 
@@ -910,19 +975,19 @@ impl Arm64Assembler {
         if offset >= 0 && offset < 4096 {
             let s = self.code.len();
             self.emit_u32(0x39400000 | ((offset as u32) << 10) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "ldrb", format!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "ldrb", format_args!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
         } else if offset >= -256 && offset <= 255 {
             let s = self.code.len();
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0x38400000 | (simm << 12) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "ldurb", format!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "ldurb", format_args!("{}, [{}, #{}]", dst.name_w(), base.name(), offset)); }
         } else {
             let scratch = if dst == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0x39400000 | (s_num << 5) | rt);
-            if self.record_asm { self.record(s, "ldrb", format!("{}, [{}]", dst.name_w(), scratch.name())); }
+            if self.record_asm { self.record(s, "ldrb", format_args!("{}, [{}]", dst.name_w(), scratch.name())); }
         }
     }
 
@@ -933,19 +998,19 @@ impl Arm64Assembler {
             let s = self.code.len();
             let pimm = (offset / 8) as u32;
             self.emit_u32(0xF9000000 | (pimm << 10) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "str", format!("{}, [{}, #{}]", src.name(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "str", format_args!("{}, [{}, #{}]", src.name(), base.name(), offset)); }
         } else if offset >= -256 && offset <= 255 {
             let s = self.code.len();
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0xF8000000 | (simm << 12) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "stur", format!("{}, [{}, #{}]", src.name(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "stur", format_args!("{}, [{}, #{}]", src.name(), base.name(), offset)); }
         } else {
             let scratch = if src == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0xF9000000 | (s_num << 5) | rt);
-            if self.record_asm { self.record(s, "str", format!("{}, [{}]", src.name(), scratch.name())); }
+            if self.record_asm { self.record(s, "str", format_args!("{}, [{}]", src.name(), scratch.name())); }
         }
     }
 
@@ -956,19 +1021,19 @@ impl Arm64Assembler {
             let s = self.code.len();
             let pimm = (offset / 4) as u32;
             self.emit_u32(0xB9000000 | (pimm << 10) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "str", format!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "str", format_args!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
         } else if offset >= -256 && offset <= 255 {
             let s = self.code.len();
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0xB8000000 | (simm << 12) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "stur", format!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "stur", format_args!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
         } else {
             let scratch = if src == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0xB9000000 | (s_num << 5) | rt);
-            if self.record_asm { self.record(s, "str", format!("{}, [{}]", src.name_w(), scratch.name())); }
+            if self.record_asm { self.record(s, "str", format_args!("{}, [{}]", src.name_w(), scratch.name())); }
         }
     }
 
@@ -979,19 +1044,19 @@ impl Arm64Assembler {
             let s = self.code.len();
             let pimm = (offset / 2) as u32;
             self.emit_u32(0x79000000 | (pimm << 10) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "strh", format!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "strh", format_args!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
         } else if offset >= -256 && offset <= 255 {
             let s = self.code.len();
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0x78000000 | (simm << 12) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "sturh", format!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "sturh", format_args!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
         } else {
             let scratch = if src == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0x79000000 | (s_num << 5) | rt);
-            if self.record_asm { self.record(s, "strh", format!("{}, [{}]", src.name_w(), scratch.name())); }
+            if self.record_asm { self.record(s, "strh", format_args!("{}, [{}]", src.name_w(), scratch.name())); }
         }
     }
 
@@ -1001,19 +1066,19 @@ impl Arm64Assembler {
         if offset >= 0 && offset < 4096 {
             let s = self.code.len();
             self.emit_u32(0x39000000 | ((offset as u32) << 10) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "strb", format!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "strb", format_args!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
         } else if offset >= -256 && offset <= 255 {
             let s = self.code.len();
             let simm = (offset as u32) & 0x1FF;
             self.emit_u32(0x38000000 | (simm << 12) | (rn << 5) | rt);
-            if self.record_asm { self.record(s, "sturb", format!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
+            if self.record_asm { self.record(s, "sturb", format_args!("{}, [{}, #{}]", src.name_w(), base.name(), offset)); }
         } else {
             let scratch = if src == AReg::X9 || base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0x39000000 | (s_num << 5) | rt);
-            if self.record_asm { self.record(s, "strb", format!("{}, [{}]", src.name_w(), scratch.name())); }
+            if self.record_asm { self.record(s, "strb", format_args!("{}, [{}]", src.name_w(), scratch.name())); }
         }
     }
 
@@ -1021,7 +1086,7 @@ impl Arm64Assembler {
         let s = self.code.len();
         let imm26 = ((rel_bytes / 4) as u32) & 0x03FFFFFF;
         self.emit_u32(0x14000000 | imm26);
-        if self.record_asm { self.record(s, "b", format!(". + {}", rel_bytes)); }
+        if self.record_asm { self.record(s, "b", format_args!(". + {}", rel_bytes)); }
     }
 
     pub fn jcc_rel32(&mut self, cond: ArmCond, rel_bytes: i32) {
@@ -1029,7 +1094,7 @@ impl Arm64Assembler {
         let imm19 = ((rel_bytes / 4) as u32) & 0x7FFFF;
         let c = cond as u32;
         self.emit_u32(0x54000000 | (imm19 << 5) | c);
-        if self.record_asm { self.record(s, format!("b.{}", cond.name()), format!(". + {}", rel_bytes)); }
+        if self.record_asm { self.record(s, cond.b_cond_name(), format_args!(". + {}", rel_bytes)); }
     }
 
     pub fn call_rel32(&mut self, symbol_id: u32) {
@@ -1063,7 +1128,7 @@ impl Arm64Assembler {
             symbol_id,
             patch_offset,
         });
-        if self.record_asm { self.record(s, "adr", format!("{}, 0x0", reg.name())); }
+        if self.record_asm { self.record(s, "adr", format_args!("{}, 0x0", reg.name())); }
     }
 
     pub fn adr_reg_rel21_sys(&mut self, reg: AReg, symbol_id: u32) {
@@ -1075,21 +1140,17 @@ impl Arm64Assembler {
             symbol_id,
             patch_offset,
         });
-        if self.record_asm { self.record(s, "adr", format!("{}, 0x0", reg.name())); }
+        if self.record_asm { self.record(s, "adr", format_args!("{}, 0x0", reg.name())); }
     }
 
     pub fn adr_reg_rel21_named(&mut self, reg: AReg, symbol_id: u32, sym_name: &str) {
         self.adr_reg_rel21(reg, symbol_id);
-        if let Some(entry) = self.asm_entries.last_mut() {
-            entry.comment = Some(format!("target: {}", sym_name));
-        }
+        self.update_last_entry_comment(format_args!("target: {}", sym_name));
     }
 
     pub fn adr_reg_rel21_sys_named(&mut self, reg: AReg, sys_id: u32, sym_name: &str) {
         self.adr_reg_rel21_sys(reg, sys_id);
-        if let Some(entry) = self.asm_entries.last_mut() {
-            entry.comment = Some(format!("target: {}", sym_name));
-        }
+        self.update_last_entry_comment(format_args!("target: {}", sym_name));
     }
 
     pub fn call_reg(&mut self, reg: AReg) {
@@ -1104,9 +1165,7 @@ impl Arm64Assembler {
         let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
         let insn = 0x14000000 | imm26;
         self.code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
-        if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == offset) {
-            entry.operands = format!("0x{:x}", target);
-        }
+        self.update_entry_operands(offset, format_args!("0x{:x}", target));
     }
 
     pub fn patch_b_cond(&mut self, offset: usize, target: usize, cond: ArmCond) {
@@ -1115,9 +1174,7 @@ impl Arm64Assembler {
         let c = cond as u32;
         let insn = 0x54000000 | (imm19 << 5) | c;
         self.code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
-        if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == offset) {
-            entry.operands = format!("0x{:x}", target);
-        }
+        self.update_entry_operands(offset, format_args!("0x{:x}", target));
     }
 
     pub fn patch_bl(&mut self, offset: usize, target: usize) {
@@ -1125,9 +1182,7 @@ impl Arm64Assembler {
         let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
         let insn = 0x94000000 | imm26;
         self.code[offset..offset + 4].copy_from_slice(&insn.to_le_bytes());
-        if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == offset) {
-            entry.operands = format!("0x{:x}", target);
-        }
+        self.update_entry_operands(offset, format_args!("0x{:x}", target));
     }
 
     #[inline(always)]
@@ -1202,17 +1257,18 @@ impl Arm64Assembler {
         let imm19 = (word_offset as u32) & 0x7FFFF;
         let c = cond as u32;
         self.emit_u32(0x54000000 | (imm19 << 5) | c);
-        if self.record_asm { self.record(s, format!("b.{}", cond.name()), format!(". + {}", word_offset * 4)); }
+        if self.record_asm { self.record(s, cond.b_cond_name(), format_args!(". + {}", word_offset * 4)); }
     }
 
     pub fn brk(&mut self, imm16: u16) {
         let s = self.code.len();
         self.emit_u32(0xD4200000 | ((imm16 as u32) << 5));
-        if self.record_asm { self.record(s, "brk", format!("#{}", imm16)); }
+        if self.record_asm { self.record(s, "brk", format_args!("#{}", imm16)); }
     }
 
     pub fn backpatch(&mut self, symbol_offsets: &[Option<usize>]) {
-        for reloc in &self.relocs {
+        for i in 0..self.relocs.len() {
+            let reloc = self.relocs[i];
             if let Some(Some(target_off)) = symbol_offsets.get(reloc.symbol_id as usize) {
                 let diff = (*target_off as i64) - (reloc.patch_offset as i64);
                 let current_insn = u32::from_le_bytes(
@@ -1227,24 +1283,27 @@ impl Arm64Assembler {
                         0x10000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd;
                     self.code[reloc.patch_offset..reloc.patch_offset + 4]
                         .copy_from_slice(&insn.to_le_bytes());
-                    if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == reloc.patch_offset) {
-                        entry.operands = format!("{}, 0x{:x}", AReg::from_num(rd as u8).map_or("x0", |r| r.name()), *target_off);
-                    }
+                    self.update_entry_operands(
+                        reloc.patch_offset,
+                        format_args!("{}, 0x{:x}", AReg::from_num(rd as u8).map_or("x0", |r| r.name()), *target_off),
+                    );
                 } else {
                     let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
                     let insn = 0x94000000 | imm26;
                     self.code[reloc.patch_offset..reloc.patch_offset + 4]
                         .copy_from_slice(&insn.to_le_bytes());
-                    if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == reloc.patch_offset) {
-                        entry.operands = format!("0x{:x}", *target_off);
-                    }
+                    self.update_entry_operands(
+                        reloc.patch_offset,
+                        format_args!("0x{:x}", *target_off),
+                    );
                 }
             }
         }
     }
 
     pub fn backpatch_sys(&mut self, sys_offsets: &[Option<usize>]) {
-        for reloc in &self.sys_relocs {
+        for i in 0..self.sys_relocs.len() {
+            let reloc = self.sys_relocs[i];
             if let Some(Some(target_off)) = sys_offsets.get(reloc.symbol_id as usize) {
                 let diff = (*target_off as i64) - (reloc.patch_offset as i64);
                 let current_insn = u32::from_le_bytes(
@@ -1259,17 +1318,19 @@ impl Arm64Assembler {
                         0x10000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd;
                     self.code[reloc.patch_offset..reloc.patch_offset + 4]
                         .copy_from_slice(&insn.to_le_bytes());
-                    if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == reloc.patch_offset) {
-                        entry.operands = format!("{}, 0x{:x}", AReg::from_num(rd as u8).map_or("x0", |r| r.name()), *target_off);
-                    }
+                    self.update_entry_operands(
+                        reloc.patch_offset,
+                        format_args!("{}, 0x{:x}", AReg::from_num(rd as u8).map_or("x0", |r| r.name()), *target_off),
+                    );
                 } else {
                     let imm26 = ((diff / 4) as u32) & 0x03FFFFFF;
                     let insn = 0x94000000 | imm26;
                     self.code[reloc.patch_offset..reloc.patch_offset + 4]
                         .copy_from_slice(&insn.to_le_bytes());
-                    if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == reloc.patch_offset) {
-                        entry.operands = format!("0x{:x}", *target_off);
-                    }
+                    self.update_entry_operands(
+                        reloc.patch_offset,
+                        format_args!("0x{:x}", *target_off),
+                    );
                 }
             }
         }
@@ -1399,7 +1460,7 @@ impl Arm64Assembler {
         let vd = (dst_fp & 31) as u32;
         let wn = Self::reg_num(src_gp);
         self.emit_u32(0x1E270000 | (wn << 5) | vd);
-        if self.record_asm { self.record(s, "fmov", format!("s{}, {}", dst_fp, src_gp.name_w())); }
+        if self.record_asm { self.record(s, "fmov", format_args!("s{}, {}", dst_fp, src_gp.name_w())); }
     }
 
     pub fn fmov_w_s(&mut self, dst_gp: AReg, src_fp: u8) {
@@ -1407,7 +1468,7 @@ impl Arm64Assembler {
         let wn = Self::reg_num(dst_gp);
         let vd = (src_fp & 31) as u32;
         self.emit_u32(0x1E260000 | (vd << 5) | wn);
-        if self.record_asm { self.record(s, "fmov", format!("{}, s{}", dst_gp.name_w(), src_fp)); }
+        if self.record_asm { self.record(s, "fmov", format_args!("{}, s{}", dst_gp.name_w(), src_fp)); }
     }
 
     pub fn fmov_d_x(&mut self, dst_fp: u8, src_gp: AReg) {
@@ -1415,7 +1476,7 @@ impl Arm64Assembler {
         let vd = (dst_fp & 31) as u32;
         let xn = Self::reg_num(src_gp);
         self.emit_u32(0x9E670000 | (xn << 5) | vd);
-        if self.record_asm { self.record(s, "fmov", format!("d{}, {}", dst_fp, src_gp.name())); }
+        if self.record_asm { self.record(s, "fmov", format_args!("d{}, {}", dst_fp, src_gp.name())); }
     }
 
     pub fn fmov_x_d(&mut self, dst_gp: AReg, src_fp: u8) {
@@ -1423,7 +1484,7 @@ impl Arm64Assembler {
         let xn = Self::reg_num(dst_gp);
         let vd = (src_fp & 31) as u32;
         self.emit_u32(0x9E660000 | (vd << 5) | xn);
-        if self.record_asm { self.record(s, "fmov", format!("{}, d{}", dst_gp.name(), src_fp)); }
+        if self.record_asm { self.record(s, "fmov", format_args!("{}, d{}", dst_gp.name(), src_fp)); }
     }
 
     pub fn fadd_s(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1432,7 +1493,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E202800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fadd", format!("s{}, s{}, s{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fadd", format_args!("s{}, s{}, s{}", dst, src1, src2)); }
     }
 
     pub fn fsub_s(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1441,7 +1502,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E203800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fsub", format!("s{}, s{}, s{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fsub", format_args!("s{}, s{}, s{}", dst, src1, src2)); }
     }
 
     pub fn fmul_s(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1450,7 +1511,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E200800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fmul", format!("s{}, s{}, s{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fmul", format_args!("s{}, s{}, s{}", dst, src1, src2)); }
     }
 
     pub fn fdiv_s(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1459,7 +1520,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E201800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fdiv", format!("s{}, s{}, s{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fdiv", format_args!("s{}, s{}, s{}", dst, src1, src2)); }
     }
 
     pub fn fneg_s(&mut self, dst: u8, src: u8) {
@@ -1467,7 +1528,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x1E214000 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fneg", format!("s{}, s{}", dst, src)); }
+        if self.record_asm { self.record(s, "fneg", format_args!("s{}, s{}", dst, src)); }
     }
 
     pub fn fcmp_s(&mut self, src1: u8, src2: u8) {
@@ -1475,7 +1536,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E202000 | (vm << 16) | (vn << 5));
-        if self.record_asm { self.record(s, "fcmp", format!("s{}, s{}", src1, src2)); }
+        if self.record_asm { self.record(s, "fcmp", format_args!("s{}, s{}", src1, src2)); }
     }
 
     pub fn fadd_d(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1484,7 +1545,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E602800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fadd", format!("d{}, d{}, d{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fadd", format_args!("d{}, d{}, d{}", dst, src1, src2)); }
     }
 
     pub fn fsub_d(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1493,7 +1554,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E603800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fsub", format!("d{}, d{}, d{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fsub", format_args!("d{}, d{}, d{}", dst, src1, src2)); }
     }
 
     pub fn fmul_d(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1502,7 +1563,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E600800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fmul", format!("d{}, d{}, d{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fmul", format_args!("d{}, d{}, d{}", dst, src1, src2)); }
     }
 
     pub fn fdiv_d(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1511,7 +1572,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E601800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fdiv", format!("d{}, d{}, d{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fdiv", format_args!("d{}, d{}, d{}", dst, src1, src2)); }
     }
 
     pub fn fneg_d(&mut self, dst: u8, src: u8) {
@@ -1519,7 +1580,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x1E614000 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fneg", format!("d{}, d{}", dst, src)); }
+        if self.record_asm { self.record(s, "fneg", format_args!("d{}, d{}", dst, src)); }
     }
 
     pub fn fcmp_d(&mut self, src1: u8, src2: u8) {
@@ -1527,7 +1588,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E602000 | (vm << 16) | (vn << 5));
-        if self.record_asm { self.record(s, "fcmp", format!("d{}, d{}", src1, src2)); }
+        if self.record_asm { self.record(s, "fcmp", format_args!("d{}, d{}", src1, src2)); }
     }
 
     pub fn fsqrt_s(&mut self, dst: u8, src: u8) {
@@ -1535,7 +1596,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x1E21C000 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fsqrt", format!("s{}, s{}", dst, src)); }
+        if self.record_asm { self.record(s, "fsqrt", format_args!("s{}, s{}", dst, src)); }
     }
 
     pub fn fsqrt_d(&mut self, dst: u8, src: u8) {
@@ -1543,7 +1604,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x1E61C000 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fsqrt", format!("d{}, d{}", dst, src)); }
+        if self.record_asm { self.record(s, "fsqrt", format_args!("d{}, d{}", dst, src)); }
     }
 
     pub fn fmin_s(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1552,7 +1613,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E205800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fmin", format!("s{}, s{}, s{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fmin", format_args!("s{}, s{}, s{}", dst, src1, src2)); }
     }
 
     pub fn fmin_d(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1561,7 +1622,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E605800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fmin", format!("d{}, d{}, d{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fmin", format_args!("d{}, d{}, d{}", dst, src1, src2)); }
     }
 
     pub fn fmax_s(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1570,7 +1631,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E204800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fmax", format!("s{}, s{}, s{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fmax", format_args!("s{}, s{}, s{}", dst, src1, src2)); }
     }
 
     pub fn fmax_d(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1579,7 +1640,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x1E604800 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fmax", format!("d{}, d{}, d{}", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fmax", format_args!("d{}, d{}, d{}", dst, src1, src2)); }
     }
 
     pub fn fabs_s(&mut self, dst: u8, src: u8) {
@@ -1587,7 +1648,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x1E20C000 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fabs", format!("s{}, s{}", dst, src)); }
+        if self.record_asm { self.record(s, "fabs", format_args!("s{}, s{}", dst, src)); }
     }
 
     pub fn fabs_d(&mut self, dst: u8, src: u8) {
@@ -1595,7 +1656,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x1E60C000 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fabs", format!("d{}, d{}", dst, src)); }
+        if self.record_asm { self.record(s, "fabs", format_args!("d{}, d{}", dst, src)); }
     }
 
     pub fn fcvt_d_s(&mut self, dst_d: u8, src_s: u8) {
@@ -1603,7 +1664,7 @@ impl Arm64Assembler {
         let vd = (dst_d & 31) as u32;
         let vn = (src_s & 31) as u32;
         self.emit_u32(0x1E22C000 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fcvt", format!("d{}, s{}", dst_d, src_s)); }
+        if self.record_asm { self.record(s, "fcvt", format_args!("d{}, s{}", dst_d, src_s)); }
     }
 
     pub fn fcvt_s_d(&mut self, dst_s: u8, src_d: u8) {
@@ -1611,7 +1672,7 @@ impl Arm64Assembler {
         let vd = (dst_s & 31) as u32;
         let vn = (src_d & 31) as u32;
         self.emit_u32(0x1E624000 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fcvt", format!("s{}, d{}", dst_s, src_d)); }
+        if self.record_asm { self.record(s, "fcvt", format_args!("s{}, d{}", dst_s, src_d)); }
     }
 
     pub fn scvtf_s_w(&mut self, dst_s: u8, src_w: AReg) {
@@ -1619,7 +1680,7 @@ impl Arm64Assembler {
         let vd = (dst_s & 31) as u32;
         let wn = Self::reg_num(src_w);
         self.emit_u32(0x1E220000 | (wn << 5) | vd);
-        if self.record_asm { self.record(s, "scvtf", format!("s{}, {}", dst_s, src_w.name_w())); }
+        if self.record_asm { self.record(s, "scvtf", format_args!("s{}, {}", dst_s, src_w.name_w())); }
     }
 
     pub fn scvtf_s_x(&mut self, dst_s: u8, src_x: AReg) {
@@ -1627,7 +1688,7 @@ impl Arm64Assembler {
         let vd = (dst_s & 31) as u32;
         let xn = Self::reg_num(src_x);
         self.emit_u32(0x9E220000 | (xn << 5) | vd);
-        if self.record_asm { self.record(s, "scvtf", format!("s{}, {}", dst_s, src_x.name())); }
+        if self.record_asm { self.record(s, "scvtf", format_args!("s{}, {}", dst_s, src_x.name())); }
     }
 
     pub fn scvtf_d_w(&mut self, dst_d: u8, src_w: AReg) {
@@ -1635,7 +1696,7 @@ impl Arm64Assembler {
         let vd = (dst_d & 31) as u32;
         let wn = Self::reg_num(src_w);
         self.emit_u32(0x1E620000 | (wn << 5) | vd);
-        if self.record_asm { self.record(s, "scvtf", format!("d{}, {}", dst_d, src_w.name_w())); }
+        if self.record_asm { self.record(s, "scvtf", format_args!("d{}, {}", dst_d, src_w.name_w())); }
     }
 
     pub fn scvtf_d_x(&mut self, dst_d: u8, src_x: AReg) {
@@ -1643,7 +1704,7 @@ impl Arm64Assembler {
         let vd = (dst_d & 31) as u32;
         let xn = Self::reg_num(src_x);
         self.emit_u32(0x9E620000 | (xn << 5) | vd);
-        if self.record_asm { self.record(s, "scvtf", format!("d{}, {}", dst_d, src_x.name())); }
+        if self.record_asm { self.record(s, "scvtf", format_args!("d{}, {}", dst_d, src_x.name())); }
     }
 
     pub fn ucvtf_s_w(&mut self, dst_s: u8, src_w: AReg) {
@@ -1651,7 +1712,7 @@ impl Arm64Assembler {
         let vd = (dst_s & 31) as u32;
         let wn = Self::reg_num(src_w);
         self.emit_u32(0x1E230000 | (wn << 5) | vd);
-        if self.record_asm { self.record(s, "ucvtf", format!("s{}, {}", dst_s, src_w.name_w())); }
+        if self.record_asm { self.record(s, "ucvtf", format_args!("s{}, {}", dst_s, src_w.name_w())); }
     }
 
     pub fn ucvtf_s_x(&mut self, dst_s: u8, src_x: AReg) {
@@ -1659,7 +1720,7 @@ impl Arm64Assembler {
         let vd = (dst_s & 31) as u32;
         let xn = Self::reg_num(src_x);
         self.emit_u32(0x9E230000 | (xn << 5) | vd);
-        if self.record_asm { self.record(s, "ucvtf", format!("s{}, {}", dst_s, src_x.name())); }
+        if self.record_asm { self.record(s, "ucvtf", format_args!("s{}, {}", dst_s, src_x.name())); }
     }
 
     pub fn ucvtf_d_w(&mut self, dst_d: u8, src_w: AReg) {
@@ -1667,7 +1728,7 @@ impl Arm64Assembler {
         let vd = (dst_d & 31) as u32;
         let wn = Self::reg_num(src_w);
         self.emit_u32(0x1E630000 | (wn << 5) | vd);
-        if self.record_asm { self.record(s, "ucvtf", format!("d{}, {}", dst_d, src_w.name_w())); }
+        if self.record_asm { self.record(s, "ucvtf", format_args!("d{}, {}", dst_d, src_w.name_w())); }
     }
 
     pub fn ucvtf_d_x(&mut self, dst_d: u8, src_x: AReg) {
@@ -1675,7 +1736,7 @@ impl Arm64Assembler {
         let vd = (dst_d & 31) as u32;
         let xn = Self::reg_num(src_x);
         self.emit_u32(0x9E630000 | (xn << 5) | vd);
-        if self.record_asm { self.record(s, "ucvtf", format!("d{}, {}", dst_d, src_x.name())); }
+        if self.record_asm { self.record(s, "ucvtf", format_args!("d{}, {}", dst_d, src_x.name())); }
     }
 
     pub fn fcvtzs_w_s(&mut self, dst_w: AReg, src_s: u8) {
@@ -1683,7 +1744,7 @@ impl Arm64Assembler {
         let wd = Self::reg_num(dst_w);
         let vn = (src_s & 31) as u32;
         self.emit_u32(0x1E380000 | (vn << 5) | wd);
-        if self.record_asm { self.record(s, "fcvtzs", format!("{}, s{}", dst_w.name_w(), src_s)); }
+        if self.record_asm { self.record(s, "fcvtzs", format_args!("{}, s{}", dst_w.name_w(), src_s)); }
     }
 
     pub fn fcvtzs_x_s(&mut self, dst_x: AReg, src_s: u8) {
@@ -1691,7 +1752,7 @@ impl Arm64Assembler {
         let xd = Self::reg_num(dst_x);
         let vn = (src_s & 31) as u32;
         self.emit_u32(0x9E380000 | (vn << 5) | xd);
-        if self.record_asm { self.record(s, "fcvtzs", format!("{}, s{}", dst_x.name(), src_s)); }
+        if self.record_asm { self.record(s, "fcvtzs", format_args!("{}, s{}", dst_x.name(), src_s)); }
     }
 
     pub fn fcvtzs_w_d(&mut self, dst_w: AReg, src_d: u8) {
@@ -1699,7 +1760,7 @@ impl Arm64Assembler {
         let wd = Self::reg_num(dst_w);
         let vn = (src_d & 31) as u32;
         self.emit_u32(0x1E780000 | (vn << 5) | wd);
-        if self.record_asm { self.record(s, "fcvtzs", format!("{}, d{}", dst_w.name_w(), src_d)); }
+        if self.record_asm { self.record(s, "fcvtzs", format_args!("{}, d{}", dst_w.name_w(), src_d)); }
     }
 
     pub fn fcvtzs_x_d(&mut self, dst_x: AReg, src_d: u8) {
@@ -1707,7 +1768,7 @@ impl Arm64Assembler {
         let xd = Self::reg_num(dst_x);
         let vn = (src_d & 31) as u32;
         self.emit_u32(0x9E780000 | (vn << 5) | xd);
-        if self.record_asm { self.record(s, "fcvtzs", format!("{}, d{}", dst_x.name(), src_d)); }
+        if self.record_asm { self.record(s, "fcvtzs", format_args!("{}, d{}", dst_x.name(), src_d)); }
     }
 
     pub fn fcvtzu_w_s(&mut self, dst_w: AReg, src_s: u8) {
@@ -1715,7 +1776,7 @@ impl Arm64Assembler {
         let wd = Self::reg_num(dst_w);
         let vn = (src_s & 31) as u32;
         self.emit_u32(0x1E390000 | (vn << 5) | wd);
-        if self.record_asm { self.record(s, "fcvtzu", format!("{}, s{}", dst_w.name_w(), src_s)); }
+        if self.record_asm { self.record(s, "fcvtzu", format_args!("{}, s{}", dst_w.name_w(), src_s)); }
     }
 
     pub fn fcvtzu_x_s(&mut self, dst_x: AReg, src_s: u8) {
@@ -1723,7 +1784,7 @@ impl Arm64Assembler {
         let xd = Self::reg_num(dst_x);
         let vn = (src_s & 31) as u32;
         self.emit_u32(0x9E390000 | (vn << 5) | xd);
-        if self.record_asm { self.record(s, "fcvtzu", format!("{}, s{}", dst_x.name(), src_s)); }
+        if self.record_asm { self.record(s, "fcvtzu", format_args!("{}, s{}", dst_x.name(), src_s)); }
     }
 
     pub fn fcvtzu_w_d(&mut self, dst_w: AReg, src_d: u8) {
@@ -1731,7 +1792,7 @@ impl Arm64Assembler {
         let wd = Self::reg_num(dst_w);
         let vn = (src_d & 31) as u32;
         self.emit_u32(0x1E790000 | (vn << 5) | wd);
-        if self.record_asm { self.record(s, "fcvtzu", format!("{}, d{}", dst_w.name_w(), src_d)); }
+        if self.record_asm { self.record(s, "fcvtzu", format_args!("{}, d{}", dst_w.name_w(), src_d)); }
     }
 
     pub fn fcvtzu_x_d(&mut self, dst_x: AReg, src_d: u8) {
@@ -1739,7 +1800,7 @@ impl Arm64Assembler {
         let xd = Self::reg_num(dst_x);
         let vn = (src_d & 31) as u32;
         self.emit_u32(0x9E790000 | (vn << 5) | xd);
-        if self.record_asm { self.record(s, "fcvtzu", format!("{}, d{}", dst_x.name(), src_d)); }
+        if self.record_asm { self.record(s, "fcvtzu", format_args!("{}, d{}", dst_x.name(), src_d)); }
     }
 
     pub fn sxtb(&mut self, dst: AReg, src: AReg) {
@@ -1747,7 +1808,7 @@ impl Arm64Assembler {
         let rd = Self::reg_num(dst);
         let rn = Self::reg_num(src);
         self.emit_u32(0x93401C00 | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "sxtb", format!("{}, {}", dst.name(), src.name_w())); }
+        if self.record_asm { self.record(s, "sxtb", format_args!("{}, {}", dst.name(), src.name_w())); }
     }
 
     pub fn sxth(&mut self, dst: AReg, src: AReg) {
@@ -1755,7 +1816,7 @@ impl Arm64Assembler {
         let rd = Self::reg_num(dst);
         let rn = Self::reg_num(src);
         self.emit_u32(0x93403C00 | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "sxth", format!("{}, {}", dst.name(), src.name_w())); }
+        if self.record_asm { self.record(s, "sxth", format_args!("{}, {}", dst.name(), src.name_w())); }
     }
 
     pub fn sxtw(&mut self, dst: AReg, src: AReg) {
@@ -1763,7 +1824,7 @@ impl Arm64Assembler {
         let rd = Self::reg_num(dst);
         let rn = Self::reg_num(src);
         self.emit_u32(0x93407C00 | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "sxtw", format!("{}, {}", dst.name(), src.name_w())); }
+        if self.record_asm { self.record(s, "sxtw", format_args!("{}, {}", dst.name(), src.name_w())); }
     }
 
     pub fn uxtw(&mut self, dst: AReg, src: AReg) {
@@ -1771,7 +1832,7 @@ impl Arm64Assembler {
         let rd = Self::reg_num(dst);
         let rn = Self::reg_num(src);
         self.emit_u32(0xD3407C00 | (rn << 5) | rd);
-        if self.record_asm { self.record(s, "uxtw", format!("{}, {}", dst.name_w(), src.name_w())); }
+        if self.record_asm { self.record(s, "uxtw", format_args!("{}, {}", dst.name_w(), src.name_w())); }
     }
 
     // --- NEON Vector Instructions (128-bit) ---
@@ -1782,7 +1843,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4E20D400 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fadd", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fadd", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_fsub(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1791,7 +1852,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4EA0D400 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fsub", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fsub", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_fmul(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1800,7 +1861,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4E20DC00 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fmul", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fmul", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_fdiv(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1809,7 +1870,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4E20FC00 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fdiv", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fdiv", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_mov(&mut self, dst: u8, src: u8) {
@@ -1817,7 +1878,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x4EA01C00 | (vn << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "mov", format!("v{}.16b, v{}.16b", dst, src)); }
+        if self.record_asm { self.record(s, "mov", format_args!("v{}.16b, v{}.16b", dst, src)); }
     }
 
     pub fn neon_dup_scalar(&mut self, dst: u8, src_gp: AReg) {
@@ -1825,7 +1886,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let wn = Self::reg_num(src_gp);
         self.emit_u32(0x4E040C00 | (wn << 5) | vd);
-        if self.record_asm { self.record(s, "dup", format!("v{}.4s, {}", dst, src_gp.name_w())); }
+        if self.record_asm { self.record(s, "dup", format_args!("v{}.4s, {}", dst, src_gp.name_w())); }
     }
 
     pub fn neon_bsl(&mut self, dst: u8, src_true: u8, src_false: u8) {
@@ -1834,14 +1895,14 @@ impl Arm64Assembler {
         let vn = (src_true & 31) as u32;
         let vm = (src_false & 31) as u32;
         self.emit_u32(0x6E601C00 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "bsl", format!("v{}.16b, v{}.16b, v{}.16b", dst, src_true, src_false)); }
+        if self.record_asm { self.record(s, "bsl", format_args!("v{}.16b, v{}.16b, v{}.16b", dst, src_true, src_false)); }
     }
 
     pub fn neon_zero(&mut self, dst: u8) {
         let s = self.code.len();
         let vd = (dst & 31) as u32;
         self.emit_u32(0x6E201C00 | (vd << 16) | (vd << 5) | vd);
-        if self.record_asm { self.record(s, "eor", format!("v{}.16b, v{}.16b, v{}.16b", dst, dst, dst)); }
+        if self.record_asm { self.record(s, "eor", format_args!("v{}.16b, v{}.16b, v{}.16b", dst, dst, dst)); }
     }
 
     pub fn neon_add_i32(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1850,7 +1911,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4EA08400 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "add", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "add", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_smin_i32(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1859,7 +1920,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4EA06C00 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "smin", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "smin", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_smax_i32(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1868,7 +1929,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4EA06400 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "smax", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "smax", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_addv_i32(&mut self, dst_s: u8, src: u8) {
@@ -1876,7 +1937,7 @@ impl Arm64Assembler {
         let vd = (dst_s & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x4EB1B800 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "addv", format!("s{}, v{}.4s", dst_s, src)); }
+        if self.record_asm { self.record(s, "addv", format_args!("s{}, v{}.4s", dst_s, src)); }
     }
 
     pub fn neon_sminv_i32(&mut self, dst_s: u8, src: u8) {
@@ -1884,7 +1945,7 @@ impl Arm64Assembler {
         let vd = (dst_s & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x4EB1A800 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "sminv", format!("s{}, v{}.4s", dst_s, src)); }
+        if self.record_asm { self.record(s, "sminv", format_args!("s{}, v{}.4s", dst_s, src)); }
     }
 
     pub fn neon_smaxv_i32(&mut self, dst_s: u8, src: u8) {
@@ -1892,7 +1953,7 @@ impl Arm64Assembler {
         let vd = (dst_s & 31) as u32;
         let vn = (src & 31) as u32;
         self.emit_u32(0x4EB0A800 | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "smaxv", format!("s{}, v{}.4s", dst_s, src)); }
+        if self.record_asm { self.record(s, "smaxv", format_args!("s{}, v{}.4s", dst_s, src)); }
     }
 
     pub fn neon_umov_w(&mut self, dst_w: AReg, src: u8, lane: u8) {
@@ -1901,7 +1962,7 @@ impl Arm64Assembler {
         let vn = (src & 31) as u32;
         let l = (lane & 3) as u32;
         self.emit_u32(0x0E043C00 | (l << 19) | (vn << 5) | wd);
-        if self.record_asm { self.record(s, "umov", format!("{}, v{}.s[{}]", dst_w.name_w(), src, lane)); }
+        if self.record_asm { self.record(s, "umov", format_args!("{}, v{}.s[{}]", dst_w.name_w(), src, lane)); }
     }
 
     pub fn neon_fcmeq(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1910,7 +1971,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4E20E400 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fcmeq", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fcmeq", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_fcmgt(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1919,7 +1980,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x6EA0E400 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "fcmgt", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "fcmgt", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_load_128_offset(&mut self, vt: u8, base: AReg, offset: i32) {
@@ -1929,14 +1990,14 @@ impl Arm64Assembler {
             let s = self.code.len();
             let pimm = (offset / 16) as u32;
             self.emit_u32(0x3DC00000 | (pimm << 10) | (rn << 5) | vd);
-            if self.record_asm { self.record(s, "ldr", format!("q{}, [{}, #{}]", vt, base.name(), offset)); }
+            if self.record_asm { self.record(s, "ldr", format_args!("q{}, [{}, #{}]", vt, base.name(), offset)); }
         } else {
             let scratch = if base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0x3DC00000 | (s_num << 5) | vd);
-            if self.record_asm { self.record(s, "ldr", format!("q{}, [{}]", vt, scratch.name())); }
+            if self.record_asm { self.record(s, "ldr", format_args!("q{}, [{}]", vt, scratch.name())); }
         }
     }
 
@@ -1947,14 +2008,14 @@ impl Arm64Assembler {
             let s = self.code.len();
             let pimm = (offset / 16) as u32;
             self.emit_u32(0x3D800000 | (pimm << 10) | (rn << 5) | vd);
-            if self.record_asm { self.record(s, "str", format!("q{}, [{}, #{}]", vt, base.name(), offset)); }
+            if self.record_asm { self.record(s, "str", format_args!("q{}, [{}, #{}]", vt, base.name(), offset)); }
         } else {
             let scratch = if base == AReg::X9 { AReg::X10 } else { AReg::X9 };
             let s_num = Self::reg_num(scratch);
             self.lea_reg_mem(scratch, base, offset);
             let s = self.code.len();
             self.emit_u32(0x3D800000 | (s_num << 5) | vd);
-            if self.record_asm { self.record(s, "str", format!("q{}, [{}]", vt, scratch.name())); }
+            if self.record_asm { self.record(s, "str", format_args!("q{}, [{}]", vt, scratch.name())); }
         }
     }
 
@@ -1964,7 +2025,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(base);
         let rm = Self::reg_num(idx);
         self.emit_u32(0x3CE06800 | (rm << 16) | (rn << 5) | vd);
-        if self.record_asm { self.record(s, "ldr", format!("q{}, [{}, {}]", vt, base.name(), idx.name())); }
+        if self.record_asm { self.record(s, "ldr", format_args!("q{}, [{}, {}]", vt, base.name(), idx.name())); }
     }
 
     pub fn neon_store_128_indexed(&mut self, vt: u8, base: AReg, idx: AReg) {
@@ -1973,7 +2034,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(base);
         let rm = Self::reg_num(idx);
         self.emit_u32(0x3CA06800 | (rm << 16) | (rn << 5) | vd);
-        if self.record_asm { self.record(s, "str", format!("q{}, [{}, {}]", vt, base.name(), idx.name())); }
+        if self.record_asm { self.record(s, "str", format_args!("q{}, [{}, {}]", vt, base.name(), idx.name())); }
     }
 
     pub fn neon_sub_i32(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1982,7 +2043,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4EE08400 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "sub", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "sub", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_mul_i32(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1991,7 +2052,7 @@ impl Arm64Assembler {
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
         self.emit_u32(0x4E209C00 | (vm << 16) | (vn << 5) | vd);
-        if self.record_asm { self.record(s, "mul", format!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+        if self.record_asm { self.record(s, "mul", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_load_32_indexed(&mut self, vt: u8, base: AReg, idx: AReg) {
@@ -2000,7 +2061,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(base);
         let rm = Self::reg_num(idx);
         self.emit_u32(0xBC606800 | (rm << 16) | (rn << 5) | vd);
-        if self.record_asm { self.record(s, "ldr", format!("s{}, [{}, {}]", vt, base.name(), idx.name())); }
+        if self.record_asm { self.record(s, "ldr", format_args!("s{}, [{}, {}]", vt, base.name(), idx.name())); }
     }
 
     pub fn neon_store_32_indexed(&mut self, vt: u8, base: AReg, idx: AReg) {
@@ -2009,7 +2070,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(base);
         let rm = Self::reg_num(idx);
         self.emit_u32(0xBC206800 | (rm << 16) | (rn << 5) | vd);
-        if self.record_asm { self.record(s, "str", format!("s{}, [{}, {}]", vt, base.name(), idx.name())); }
+        if self.record_asm { self.record(s, "str", format_args!("s{}, [{}, {}]", vt, base.name(), idx.name())); }
     }
 
     pub fn mov_reg_mem32_indexed(&mut self, dst: AReg, base: AReg, idx: AReg) {
@@ -2018,7 +2079,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(base);
         let rm = Self::reg_num(idx);
         self.emit_u32(0xB8606800 | (rm << 16) | (rn << 5) | rt);
-        if self.record_asm { self.record(s, "ldr", format!("{}, [{}, {}]", dst.name_w(), base.name(), idx.name())); }
+        if self.record_asm { self.record(s, "ldr", format_args!("{}, [{}, {}]", dst.name_w(), base.name(), idx.name())); }
     }
 
     pub fn mov_mem32_reg_indexed(&mut self, base: AReg, idx: AReg, src: AReg) {
@@ -2027,7 +2088,7 @@ impl Arm64Assembler {
         let rn = Self::reg_num(base);
         let rm = Self::reg_num(idx);
         self.emit_u32(0xB8206800 | (rm << 16) | (rn << 5) | rt);
-        if self.record_asm { self.record(s, "str", format!("{}, [{}, {}]", src.name_w(), base.name(), idx.name())); }
+        if self.record_asm { self.record(s, "str", format_args!("{}, [{}, {}]", src.name_w(), base.name(), idx.name())); }
     }
 }
 

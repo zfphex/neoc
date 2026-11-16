@@ -209,6 +209,7 @@ pub struct Assembler {
     pub sys_relocs: Vec<Reloc>,
     pub labels: Vec<LabelData>,
     pub asm_entries: Vec<crate::disasm::AsmEntry>,
+    pub asm_text: String,
     pub record_asm: bool,
 }
 
@@ -230,6 +231,7 @@ impl Assembler {
             sys_relocs: Vec::with_capacity(reloc_cap),
             labels: Vec::with_capacity(64),
             asm_entries: Vec::new(),
+            asm_text: String::new(),
             record_asm: false,
         }
     }
@@ -267,15 +269,20 @@ impl Assembler {
     }
 
     #[inline(always)]
-    pub fn record(&mut self, start: usize, mnemonic: &'static str, operands: impl Into<String>) {
+    pub fn record(&mut self, start: usize, mnemonic: &'static str, operands: impl core::fmt::Display) {
         let len = self.code.len() - start;
+        let operands_start = self.asm_text.len() as u32;
+        use std::fmt::Write;
+        let _ = write!(&mut self.asm_text, "{}", operands);
+        let operands_len = self.asm_text.len() as u32 - operands_start;
         self.asm_entries.push(crate::disasm::AsmEntry {
             offset: start,
             len,
-            bytes: Vec::new(),
-            mnemonic: mnemonic.to_string(),
-            operands: operands.into(),
-            comment: None,
+            mnemonic,
+            operands_offset: operands_start,
+            operands_len,
+            comment_offset: 0,
+            comment_len: 0,
         });
     }
 
@@ -284,18 +291,60 @@ impl Assembler {
         &mut self,
         start: usize,
         mnemonic: &'static str,
-        operands: impl Into<String>,
-        comment: impl Into<String>,
+        operands: impl core::fmt::Display,
+        comment: impl core::fmt::Display,
     ) {
         let len = self.code.len() - start;
+        let operands_start = self.asm_text.len() as u32;
+        use std::fmt::Write;
+        let _ = write!(&mut self.asm_text, "{}", operands);
+        let operands_len = self.asm_text.len() as u32 - operands_start;
+
+        let comment_start = self.asm_text.len() as u32;
+        let _ = write!(&mut self.asm_text, "{}", comment);
+        let comment_len = self.asm_text.len() as u32 - comment_start;
+
         self.asm_entries.push(crate::disasm::AsmEntry {
             offset: start,
             len,
-            bytes: Vec::new(),
-            mnemonic: mnemonic.to_string(),
-            operands: operands.into(),
-            comment: Some(comment.into()),
+            mnemonic,
+            operands_offset: operands_start,
+            operands_len,
+            comment_offset: comment_start,
+            comment_len,
         });
+    }
+
+    #[inline(always)]
+    pub fn update_entry_operands_and_comment(
+        &mut self,
+        offset: usize,
+        operands: impl core::fmt::Display,
+        comment: impl core::fmt::Display,
+    ) {
+        if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == offset) {
+            use std::fmt::Write;
+            let op_start = self.asm_text.len() as u32;
+            let _ = write!(&mut self.asm_text, "{}", operands);
+            entry.operands_offset = op_start;
+            entry.operands_len = self.asm_text.len() as u32 - op_start;
+
+            let c_start = self.asm_text.len() as u32;
+            let _ = write!(&mut self.asm_text, "{}", comment);
+            entry.comment_offset = c_start;
+            entry.comment_len = self.asm_text.len() as u32 - c_start;
+        }
+    }
+
+    #[inline(always)]
+    pub fn update_last_entry_comment(&mut self, comment: impl core::fmt::Display) {
+        if let Some(entry) = self.asm_entries.last_mut() {
+            use std::fmt::Write;
+            let c_start = self.asm_text.len() as u32;
+            let _ = write!(&mut self.asm_text, "{}", comment);
+            entry.comment_offset = c_start;
+            entry.comment_len = self.asm_text.len() as u32 - c_start;
+        }
     }
 
     pub fn push_reg(&mut self, reg: Reg) {
@@ -343,7 +392,7 @@ impl Assembler {
             self.emit_u8(0x81);
             self.emit_u8(0xEC);
             self.emit_u32(aligned);
-            if self.record_asm { self.record(start, "sub", format!("rsp, {}", aligned)); }
+            if self.record_asm { self.record(start, "sub", format_args!("rsp, {}", aligned)); }
         }
     }
 
@@ -355,7 +404,7 @@ impl Assembler {
             self.emit_u8(0x81);
             self.emit_u8(0xC4);
             self.emit_u32(aligned);
-            if self.record_asm { self.record(start, "add", format!("rsp, {}", aligned)); }
+            if self.record_asm { self.record(start, "add", format_args!("rsp, {}", aligned)); }
         }
     }
 
@@ -452,7 +501,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0xB8 + (r & 7));
         self.emit_u64(imm);
-        if self.record_asm { self.record(start, "mov", format!("{}, {}", reg.name(), imm)); }
+        if self.record_asm { self.record(start, "mov", format_args!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn mov_reg_reg(&mut self, dst: Reg, src: Reg) {
@@ -466,7 +515,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x89);
         self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
-        if self.record_asm { self.record(start, "mov", format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(start, "mov", format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn mov_mem_reg(&mut self, base: Reg, offset: i32, src: Reg) {
@@ -477,7 +526,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x89);
         self.emit_modrm_disp(s & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "mov", format!("[{}{:+}], {}", base.name(), offset, src.name())); }
+        if self.record_asm { self.record(start, "mov", format_args!("[{}{:+}], {}", base.name(), offset, src.name())); }
     }
 
     pub fn mov_mem_reg32(&mut self, base: Reg, offset: i32, src: Reg) {
@@ -490,7 +539,7 @@ impl Assembler {
         }
         self.emit_u8(0x89);
         self.emit_modrm_disp(s & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "mov", format!("[{}{:+}], {}", base.name(), offset, src.name32())); }
+        if self.record_asm { self.record(start, "mov", format_args!("[{}{:+}], {}", base.name(), offset, src.name32())); }
     }
 
     pub fn mov_mem_reg16(&mut self, base: Reg, offset: i32, src: Reg) {
@@ -504,7 +553,7 @@ impl Assembler {
         }
         self.emit_u8(0x89);
         self.emit_modrm_disp(s & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "mov", format!("[{}{:+}], {}", base.name(), offset, src.name16())); }
+        if self.record_asm { self.record(start, "mov", format_args!("[{}{:+}], {}", base.name(), offset, src.name16())); }
     }
 
     pub fn mov_mem_reg8(&mut self, base: Reg, offset: i32, src: Reg) {
@@ -517,7 +566,7 @@ impl Assembler {
         }
         self.emit_u8(0x88);
         self.emit_modrm_disp(s & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "mov", format!("[{}{:+}], {}", base.name(), offset, src.name8())); }
+        if self.record_asm { self.record(start, "mov", format_args!("[{}{:+}], {}", base.name(), offset, src.name8())); }
     }
 
     pub fn mov_reg_mem(&mut self, dst: Reg, base: Reg, offset: i32) {
@@ -528,7 +577,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x8B);
         self.emit_modrm_disp(d & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "mov", format!("{}, [{}{:+}]", dst.name(), base.name(), offset)); }
+        if self.record_asm { self.record(start, "mov", format_args!("{}, [{}{:+}]", dst.name(), base.name(), offset)); }
     }
 
     pub fn mov_reg_mem32(&mut self, dst: Reg, base: Reg, offset: i32) {
@@ -541,7 +590,7 @@ impl Assembler {
         }
         self.emit_u8(0x8B);
         self.emit_modrm_disp(d & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "mov", format!("{}, [{}{:+}]", dst.name32(), base.name(), offset)); }
+        if self.record_asm { self.record(start, "mov", format_args!("{}, [{}{:+}]", dst.name32(), base.name(), offset)); }
     }
 
     pub fn mov_reg_mem16(&mut self, dst: Reg, base: Reg, offset: i32) {
@@ -555,7 +604,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0xB7);
         self.emit_modrm_disp(d & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "movzx", format!("{}, [{}{:+}]", dst.name(), base.name(), offset)); }
+        if self.record_asm { self.record(start, "movzx", format_args!("{}, [{}{:+}]", dst.name(), base.name(), offset)); }
     }
 
     pub fn mov_reg_mem8(&mut self, dst: Reg, base: Reg, offset: i32) {
@@ -569,7 +618,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0xB6);
         self.emit_modrm_disp(d & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "movzx", format!("{}, [{}{:+}]", dst.name(), base.name(), offset)); }
+        if self.record_asm { self.record(start, "movzx", format_args!("{}, [{}{:+}]", dst.name(), base.name(), offset)); }
     }
 
     pub fn add_reg_reg(&mut self, dst: Reg, src: Reg) {
@@ -580,7 +629,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x01);
         self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
-        if self.record_asm { self.record(start, "add", format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(start, "add", format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn sub_reg_reg(&mut self, dst: Reg, src: Reg) {
@@ -591,7 +640,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x29);
         self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
-        if self.record_asm { self.record(start, "sub", format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(start, "sub", format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn imul_reg_reg(&mut self, dst: Reg, src: Reg) {
@@ -603,7 +652,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0xAF);
         self.emit_u8(0xC0 | ((d & 7) << 3) | (s & 7));
-        if self.record_asm { self.record(start, "imul", format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(start, "imul", format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn cmp_reg_reg(&mut self, a: Reg, b: Reg) {
@@ -614,14 +663,14 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x39);
         self.emit_u8(0xC0 | ((rb & 7) << 3) | (ra & 7));
-        if self.record_asm { self.record(start, "cmp", format!("{}, {}", a.name(), b.name())); }
+        if self.record_asm { self.record(start, "cmp", format_args!("{}, {}", a.name(), b.name())); }
     }
 
     pub fn jmp_rel32(&mut self, rel32: i32) {
         let start = self.code.len();
         self.emit_u8(0xE9);
         self.emit_u32(rel32 as u32);
-        if self.record_asm { self.record(start, "jmp", format!("0x{:x}", (self.code.len() as i32 + rel32) as usize)); }
+        if self.record_asm { self.record(start, "jmp", format_args!("0x{:x}", (self.code.len() as i32 + rel32) as usize)); }
     }
 
     pub fn jcc_rel32(&mut self, cond: Cond, rel32: i32) {
@@ -641,7 +690,7 @@ impl Assembler {
         };
         self.emit_u8(op);
         self.emit_u32(rel32 as u32);
-        if self.record_asm { self.record(start, cond.jcc_name(), format!("0x{:x}", (self.code.len() as i32 + rel32) as usize)); }
+        if self.record_asm { self.record(start, cond.jcc_name(), format_args!("0x{:x}", (self.code.len() as i32 + rel32) as usize)); }
     }
 
     pub fn cmov_reg_reg(&mut self, cond: Cond, dst: Reg, src: Reg) {
@@ -665,25 +714,27 @@ impl Assembler {
         };
         self.emit_u8(op);
         self.emit_u8(0xC0 | ((rd & 7) << 3) | (rs & 7));
-        if self.record_asm { self.record(start, cond.cmov_name(), format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(start, cond.cmov_name(), format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn patch_jcc(&mut self, offset: usize, target: usize) {
         let rel = (target as i64 - (offset as i64 + 6)) as i32;
         self.code[offset + 2..offset + 6].copy_from_slice(&rel.to_le_bytes());
-        if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == offset) {
-            entry.operands = format!("0x{:x}", target);
-            entry.comment = Some(format!("target: 0x{:x}", target));
-        }
+        self.update_entry_operands_and_comment(
+            offset,
+            format_args!("0x{:x}", target),
+            format_args!("target: 0x{:x}", target),
+        );
     }
 
     pub fn patch_jmp(&mut self, offset: usize, target: usize) {
         let rel = (target as i64 - (offset as i64 + 5)) as i32;
         self.code[offset + 1..offset + 5].copy_from_slice(&rel.to_le_bytes());
-        if let Some(entry) = self.asm_entries.iter_mut().find(|e| e.offset == offset) {
-            entry.operands = format!("0x{:x}", target);
-            entry.comment = Some(format!("target: 0x{:x}", target));
-        }
+        self.update_entry_operands_and_comment(
+            offset,
+            format_args!("0x{:x}", target),
+            format_args!("target: 0x{:x}", target),
+        );
     }
 
     #[inline(always)]
@@ -796,7 +847,7 @@ impl Assembler {
             symbol_id,
             patch_offset,
         });
-        if self.record_asm { self.record(start, "lea", format!("{}, [rip + 0x0]", reg.name())); }
+        if self.record_asm { self.record(start, "lea", format_args!("{}, [rip + 0x0]", reg.name())); }
     }
 
     pub fn lea_reg_rip_rel32_sys(&mut self, reg: Reg, sys_id: u32) {
@@ -812,7 +863,7 @@ impl Assembler {
             symbol_id: sys_id,
             patch_offset,
         });
-        if self.record_asm { self.record(start, "lea", format!("{}, [rip + 0x0]", reg.name())); }
+        if self.record_asm { self.record(start, "lea", format_args!("{}, [rip + 0x0]", reg.name())); }
     }
 
     pub fn call_reg(&mut self, reg: Reg) {
@@ -837,7 +888,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x85);
         self.emit_u8(0xC0 | ((b & 7) << 3) | (a & 7));
-        if self.record_asm { self.record(start, "test", format!("{}, {}", r1.name(), r2.name())); }
+        if self.record_asm { self.record(start, "test", format_args!("{}, {}", r1.name(), r2.name())); }
     }
 
     pub fn cmp_reg_imm32(&mut self, reg: Reg, imm: i32) {
@@ -848,7 +899,7 @@ impl Assembler {
         self.emit_u8(0x81);
         self.emit_u8(0xF8 | (r & 7));
         self.emit_u32(imm as u32);
-        if self.record_asm { self.record(start, "cmp", format!("{}, {}", reg.name(), imm)); }
+        if self.record_asm { self.record(start, "cmp", format_args!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn add_reg_imm32(&mut self, reg: Reg, imm: i32) {
@@ -859,7 +910,7 @@ impl Assembler {
         self.emit_u8(0x81);
         self.emit_u8(0xC0 | (r & 7));
         self.emit_u32(imm as u32);
-        if self.record_asm { self.record(start, "add", format!("{}, {}", reg.name(), imm)); }
+        if self.record_asm { self.record(start, "add", format_args!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn sub_reg_imm32(&mut self, reg: Reg, imm: i32) {
@@ -870,7 +921,7 @@ impl Assembler {
         self.emit_u8(0x81);
         self.emit_u8(0xE8 | (r & 7));
         self.emit_u32(imm as u32);
-        if self.record_asm { self.record(start, "sub", format!("{}, {}", reg.name(), imm)); }
+        if self.record_asm { self.record(start, "sub", format_args!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn setcc_al(&mut self, cond: Cond) {
@@ -947,7 +998,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x8D);
         self.emit_modrm_disp(d & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "lea", format!("{}, [{}{:+}]", dst.name(), base.name(), offset)); }
+        if self.record_asm { self.record(start, "lea", format_args!("{}, [{}{:+}]", dst.name(), base.name(), offset)); }
     }
 
     pub fn lock_add_mem_reg(&mut self, base: Reg, offset: i32, src: Reg) {
@@ -958,7 +1009,7 @@ impl Assembler {
         self.emit_u8(0x48 | (if s >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 }));
         self.emit_u8(0x01);
         self.emit_modrm_disp(s & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "lock add", format!("[{}{:+}], {}", base.name(), offset, src.name())); }
+        if self.record_asm { self.record(start, "lock add", format_args!("[{}{:+}], {}", base.name(), offset, src.name())); }
     }
 
     pub fn lock_cmpxchg_mem_reg(&mut self, base: Reg, offset: i32, src: Reg) {
@@ -970,7 +1021,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0xB1);
         self.emit_modrm_disp(s & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "lock cmpxchg", format!("[{}{:+}], {}", base.name(), offset, src.name())); }
+        if self.record_asm { self.record(start, "lock cmpxchg", format_args!("[{}{:+}], {}", base.name(), offset, src.name())); }
     }
 
     pub fn rep_movsq(&mut self) {
@@ -988,7 +1039,7 @@ impl Assembler {
         self.emit_u8(0x83);
         self.emit_u8(0xE0 | (r & 7));
         self.emit_u8(imm as u8);
-        if self.record_asm { self.record(start, "and", format!("{}, {}", reg.name(), imm)); }
+        if self.record_asm { self.record(start, "and", format_args!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn add_reg_imm8(&mut self, reg: Reg, imm: i8) {
@@ -998,7 +1049,7 @@ impl Assembler {
         self.emit_u8(0x83);
         self.emit_u8(0xC0 | (r & 7));
         self.emit_u8(imm as u8);
-        if self.record_asm { self.record(start, "add", format!("{}, {}", reg.name(), imm)); }
+        if self.record_asm { self.record(start, "add", format_args!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn shr_reg_imm8(&mut self, reg: Reg, imm: u8) {
@@ -1009,7 +1060,7 @@ impl Assembler {
         self.emit_u8(0xC1);
         self.emit_u8(0xE8 | (r & 7));
         self.emit_u8(imm);
-        if self.record_asm { self.record(start, "shr", format!("{}, {}", reg.name(), imm)); }
+        if self.record_asm { self.record(start, "shr", format_args!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn shl_reg_imm8(&mut self, reg: Reg, imm: u8) {
@@ -1020,7 +1071,7 @@ impl Assembler {
         self.emit_u8(0xC1);
         self.emit_u8(0xE0 | (r & 7));
         self.emit_u8(imm);
-        if self.record_asm { self.record(start, "shl", format!("{}, {}", reg.name(), imm)); }
+        if self.record_asm { self.record(start, "shl", format_args!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn and_reg_imm32(&mut self, reg: Reg, imm: u32) {
@@ -1031,7 +1082,7 @@ impl Assembler {
         self.emit_u8(0x81);
         self.emit_u8(0xE0 | (r & 7));
         self.emit_u32(imm);
-        if self.record_asm { self.record(start, "and", format!("{}, {}", reg.name(), imm)); }
+        if self.record_asm { self.record(start, "and", format_args!("{}, {}", reg.name(), imm)); }
     }
 
     pub fn vcmpps_ymm(&mut self, dst: u8, src1: u8, src2: u8, imm: u8) {
@@ -1045,7 +1096,7 @@ impl Assembler {
         self.emit_u8(0xC2);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
         self.emit_u8(imm);
-        if self.record_asm { self.record(start, "vcmpps", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vcmpps", format_args!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
     }
 
     pub fn vxorps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1058,7 +1109,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x04);
         self.emit_u8(0x57);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vxorps", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vxorps", format_args!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
     }
 
     pub fn vmovups_ymm_mem(&mut self, ymm: u8, base: Reg, offset: i32) {
@@ -1071,7 +1122,7 @@ impl Assembler {
         self.emit_u8(0x7C);
         self.emit_u8(0x10);
         self.emit_modrm_disp(ymm & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "vmovups", format!("ymm{}, [{}{:+}]", ymm, base.name(), offset)); }
+        if self.record_asm { self.record(start, "vmovups", format_args!("ymm{}, [{}{:+}]", ymm, base.name(), offset)); }
     }
 
     pub fn vmovups_mem_ymm(&mut self, base: Reg, offset: i32, ymm: u8) {
@@ -1084,7 +1135,7 @@ impl Assembler {
         self.emit_u8(0x7C);
         self.emit_u8(0x11);
         self.emit_modrm_disp(ymm & 7, b & 7, offset);
-        if self.record_asm { self.record(start, "vmovups", format!("[{}{:+}], ymm{}", base.name(), offset, ymm)); }
+        if self.record_asm { self.record(start, "vmovups", format_args!("[{}{:+}], ymm{}", base.name(), offset, ymm)); }
     }
 
     pub fn vaddps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1097,7 +1148,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x04);
         self.emit_u8(0x58);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vaddps", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vaddps", format_args!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
     }
 
     pub fn vmulps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1110,7 +1161,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x04);
         self.emit_u8(0x59);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vmulps", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vmulps", format_args!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
     }
 
     pub fn vsubps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1123,7 +1174,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x04);
         self.emit_u8(0x5C);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vsubps", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vsubps", format_args!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
     }
 
     pub fn vdivps_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1136,7 +1187,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x04);
         self.emit_u8(0x5E);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vdivps", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vdivps", format_args!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
     }
 
     pub fn vmovups_ymm_sib(&mut self, ymm: u8, base: Reg, index: Reg, scale_pow: u8, disp: i32) {
@@ -1153,7 +1204,7 @@ impl Assembler {
         self.emit_u8(0x84 | ((ymm & 7) << 3));
         self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
         self.emit_u32(disp as u32);
-        if self.record_asm { self.record(start, "vmovups", format!("ymm{}, [{} + {}*{}{:+}]", ymm, base.name(), index.name(), 1 << scale_pow, disp)); }
+        if self.record_asm { self.record(start, "vmovups", format_args!("ymm{}, [{} + {}*{}{:+}]", ymm, base.name(), index.name(), 1 << scale_pow, disp)); }
     }
 
     pub fn vmovups_sib_ymm(&mut self, base: Reg, index: Reg, scale_pow: u8, disp: i32, ymm: u8) {
@@ -1170,7 +1221,7 @@ impl Assembler {
         self.emit_u8(0x84 | ((ymm & 7) << 3));
         self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
         self.emit_u32(disp as u32);
-        if self.record_asm { self.record(start, "vmovups", format!("[{} + {}*{}{:+}], ymm{}", base.name(), index.name(), 1 << scale_pow, disp, ymm)); }
+        if self.record_asm { self.record(start, "vmovups", format_args!("[{} + {}*{}{:+}], ymm{}", base.name(), index.name(), 1 << scale_pow, disp, ymm)); }
     }
 
     pub fn vbroadcastss_ymm_mem(&mut self, ymm: u8, base: Reg, disp: i32) {
@@ -1183,7 +1234,7 @@ impl Assembler {
         self.emit_u8(0x7D);
         self.emit_u8(0x18);
         self.emit_modrm_disp(ymm & 7, b & 7, disp);
-        if self.record_asm { self.record(start, "vbroadcastss", format!("ymm{}, [{}{:+}]", ymm, base.name(), disp)); }
+        if self.record_asm { self.record(start, "vbroadcastss", format_args!("ymm{}, [{}{:+}]", ymm, base.name(), disp)); }
     }
 
     pub fn vblendvps_ymm(&mut self, dst: u8, src1: u8, src2: u8, mask: u8) {
@@ -1197,7 +1248,7 @@ impl Assembler {
         self.emit_u8(0x4A);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
         self.emit_u8((mask & 0x0F) << 4);
-        if self.record_asm { self.record(start, "vblendvps", format!("ymm{}, ymm{}, ymm{}, mask:{}", dst, src1, src2, mask)); }
+        if self.record_asm { self.record(start, "vblendvps", format_args!("ymm{}, ymm{}, ymm{}, mask:{}", dst, src1, src2, mask)); }
     }
 
     pub fn vpaddd_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1210,7 +1261,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x04 | 0x01);
         self.emit_u8(0xFE);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vpaddd", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vpaddd", format_args!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
     }
 
     pub fn vpsubd_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1223,7 +1274,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x04 | 0x01);
         self.emit_u8(0xFA);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vpsubd", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vpsubd", format_args!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
     }
 
     pub fn vpmulld_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1236,7 +1287,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x04 | 0x01);
         self.emit_u8(0x40);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vpmulld", format!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vpmulld", format_args!("ymm{}, ymm{}, ymm{}", dst, src1, src2)); }
     }
 
     pub fn vpbroadcastd_ymm_mem(&mut self, ymm: u8, base: Reg, disp: i32) {
@@ -1249,7 +1300,7 @@ impl Assembler {
         self.emit_u8(0x7D);
         self.emit_u8(0x58);
         self.emit_modrm_disp(ymm & 7, b & 7, disp);
-        if self.record_asm { self.record(start, "vpbroadcastd", format!("ymm{}, [{}{:+}]", ymm, base.name(), disp)); }
+        if self.record_asm { self.record(start, "vpbroadcastd", format_args!("ymm{}, [{}{:+}]", ymm, base.name(), disp)); }
     }
 
     pub fn vmovss_xmm_sib(&mut self, xmm: u8, base: Reg, index: Reg, scale_pow: u8, disp: i32) {
@@ -1266,7 +1317,7 @@ impl Assembler {
         self.emit_u8(0x84 | ((xmm & 7) << 3));
         self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
         self.emit_u32(disp as u32);
-        if self.record_asm { self.record(start, "vmovss", format!("xmm{}, [{} + {}*{}{:+}]", xmm, base.name(), index.name(), 1 << scale_pow, disp)); }
+        if self.record_asm { self.record(start, "vmovss", format_args!("xmm{}, [{} + {}*{}{:+}]", xmm, base.name(), index.name(), 1 << scale_pow, disp)); }
     }
 
     pub fn vmovss_sib_xmm(&mut self, base: Reg, index: Reg, scale_pow: u8, disp: i32, xmm: u8) {
@@ -1283,7 +1334,7 @@ impl Assembler {
         self.emit_u8(0x84 | ((xmm & 7) << 3));
         self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
         self.emit_u32(disp as u32);
-        if self.record_asm { self.record(start, "vmovss", format!("[{} + {}*{}{:+}, xmm{}]", base.name(), index.name(), 1 << scale_pow, disp, xmm)); }
+        if self.record_asm { self.record(start, "vmovss", format_args!("[{} + {}*{}{:+}, xmm{}]", base.name(), index.name(), 1 << scale_pow, disp, xmm)); }
     }
 
     pub fn vaddss_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1296,7 +1347,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x02);
         self.emit_u8(0x58);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vaddss", format!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vaddss", format_args!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
     }
 
     pub fn vsubss_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1309,7 +1360,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x02);
         self.emit_u8(0x5C);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vsubss", format!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vsubss", format_args!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
     }
 
     pub fn vmulss_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1322,7 +1373,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x02);
         self.emit_u8(0x59);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vmulss", format!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vmulss", format_args!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
     }
 
     pub fn vdivss_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
@@ -1335,7 +1386,7 @@ impl Assembler {
         self.emit_u8(vvvv | 0x02);
         self.emit_u8(0x5E);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src2 & 7));
-        if self.record_asm { self.record(start, "vdivss", format!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
+        if self.record_asm { self.record(start, "vdivss", format_args!("xmm{}, xmm{}, xmm{}", dst, src1, src2)); }
     }
 
     pub fn mov_reg_sib32(&mut self, dst: Reg, base: Reg, index: Reg, scale_pow: u8, disp: i32) {
@@ -1349,7 +1400,7 @@ impl Assembler {
         self.emit_u8(0x84 | ((d & 7) << 3));
         self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
         self.emit_u32(disp as u32);
-        if self.record_asm { self.record(start, "mov", format!("{}, [{} + {}*{}{:+}]", dst.name32(), base.name(), index.name(), 1 << scale_pow, disp)); }
+        if self.record_asm { self.record(start, "mov", format_args!("{}, [{} + {}*{}{:+}]", dst.name32(), base.name(), index.name(), 1 << scale_pow, disp)); }
     }
 
     pub fn mov_sib_reg32(&mut self, base: Reg, index: Reg, scale_pow: u8, disp: i32, src: Reg) {
@@ -1363,7 +1414,7 @@ impl Assembler {
         self.emit_u8(0x84 | ((s & 7) << 3));
         self.emit_u8(((scale_pow & 3) << 6) | ((idx & 7) << 3) | (b & 7));
         self.emit_u32(disp as u32);
-        if self.record_asm { self.record(start, "mov", format!("[{} + {}*{}{:+}, {}]", base.name(), index.name(), 1 << scale_pow, disp, src.name32())); }
+        if self.record_asm { self.record(start, "mov", format_args!("[{} + {}*{}{:+}, {}]", base.name(), index.name(), 1 << scale_pow, disp, src.name32())); }
     }
 
     pub fn xor_reg_reg(&mut self, dst: Reg, src: Reg) {
@@ -1374,7 +1425,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x31);
         self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
-        if self.record_asm { self.record(start, "xor", format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(start, "xor", format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn or_reg_reg(&mut self, dst: Reg, src: Reg) {
@@ -1385,7 +1436,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x09);
         self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
-        if self.record_asm { self.record(start, "or", format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(start, "or", format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn and_reg_reg(&mut self, dst: Reg, src: Reg) {
@@ -1396,7 +1447,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x21);
         self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
-        if self.record_asm { self.record(start, "and", format!("{}, {}", dst.name(), src.name())); }
+        if self.record_asm { self.record(start, "and", format_args!("{}, {}", dst.name(), src.name())); }
     }
 
     pub fn shl_reg_cl(&mut self, reg: Reg) {
@@ -1406,7 +1457,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0xD3);
         self.emit_u8(0xE0 | (r & 7));
-        if self.record_asm { self.record(start, "shl", format!("{}, cl", reg.name())); }
+        if self.record_asm { self.record(start, "shl", format_args!("{}, cl", reg.name())); }
     }
 
     pub fn shr_reg_cl(&mut self, reg: Reg) {
@@ -1416,7 +1467,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0xD3);
         self.emit_u8(0xE8 | (r & 7));
-        if self.record_asm { self.record(start, "shr", format!("{}, cl", reg.name())); }
+        if self.record_asm { self.record(start, "shr", format_args!("{}, cl", reg.name())); }
     }
 
     // --- Scalar Floating-Point Instructions ---
@@ -1432,7 +1483,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x6E);
         self.emit_u8(0xC0 | ((xmm & 7) << 3) | (r & 7));
-        if self.record_asm { self.record(start, "movd", format!("xmm{}, {}", xmm, reg.name32())); }
+        if self.record_asm { self.record(start, "movd", format_args!("xmm{}, {}", xmm, reg.name32())); }
     }
 
     pub fn movd_reg_xmm(&mut self, reg: Reg, xmm: u8) {
@@ -1446,7 +1497,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x7E);
         self.emit_u8(0xC0 | ((xmm & 7) << 3) | (r & 7));
-        if self.record_asm { self.record(start, "movd", format!("{}, xmm{}", reg.name32(), xmm)); }
+        if self.record_asm { self.record(start, "movd", format_args!("{}, xmm{}", reg.name32(), xmm)); }
     }
 
     pub fn movq_xmm_reg(&mut self, xmm: u8, reg: Reg) {
@@ -1458,7 +1509,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x6E);
         self.emit_u8(0xC0 | ((xmm & 7) << 3) | (r & 7));
-        if self.record_asm { self.record(start, "movq", format!("xmm{}, {}", xmm, reg.name())); }
+        if self.record_asm { self.record(start, "movq", format_args!("xmm{}, {}", xmm, reg.name())); }
     }
 
     pub fn movq_reg_xmm(&mut self, reg: Reg, xmm: u8) {
@@ -1470,7 +1521,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x7E);
         self.emit_u8(0xC0 | ((xmm & 7) << 3) | (r & 7));
-        if self.record_asm { self.record(start, "movq", format!("{}, xmm{}", reg.name(), xmm)); }
+        if self.record_asm { self.record(start, "movq", format_args!("{}, xmm{}", reg.name(), xmm)); }
     }
 
     pub fn addss(&mut self, dst: u8, src: u8) {
@@ -1483,7 +1534,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x58);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "addss", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "addss", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn subss(&mut self, dst: u8, src: u8) {
@@ -1496,7 +1547,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5C);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "subss", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "subss", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn mulss(&mut self, dst: u8, src: u8) {
@@ -1509,7 +1560,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x59);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "mulss", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "mulss", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn divss(&mut self, dst: u8, src: u8) {
@@ -1522,7 +1573,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5E);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "divss", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "divss", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn ucomiss(&mut self, dst: u8, src: u8) {
@@ -1534,7 +1585,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2E);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "ucomiss", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "ucomiss", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn addsd(&mut self, dst: u8, src: u8) {
@@ -1547,7 +1598,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x58);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "addsd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "addsd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn subsd(&mut self, dst: u8, src: u8) {
@@ -1560,7 +1611,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5C);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "subsd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "subsd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn mulsd(&mut self, dst: u8, src: u8) {
@@ -1573,7 +1624,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x59);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "mulsd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "mulsd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn divsd(&mut self, dst: u8, src: u8) {
@@ -1586,7 +1637,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5E);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "divsd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "divsd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn ucomisd(&mut self, dst: u8, src: u8) {
@@ -1599,7 +1650,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2E);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "ucomisd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "ucomisd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn cvtss2sd(&mut self, dst: u8, src: u8) {
@@ -1612,7 +1663,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5A);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "cvtss2sd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "cvtss2sd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn sqrtss(&mut self, dst: u8, src: u8) {
@@ -1625,7 +1676,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x51);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "sqrtss", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "sqrtss", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn sqrtsd(&mut self, dst: u8, src: u8) {
@@ -1638,7 +1689,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x51);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "sqrtsd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "sqrtsd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn minss(&mut self, dst: u8, src: u8) {
@@ -1651,7 +1702,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5D);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "minss", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "minss", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn minsd(&mut self, dst: u8, src: u8) {
@@ -1664,7 +1715,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5D);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "minsd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "minsd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn maxss(&mut self, dst: u8, src: u8) {
@@ -1677,7 +1728,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5F);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "maxss", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "maxss", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn maxsd(&mut self, dst: u8, src: u8) {
@@ -1690,7 +1741,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5F);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "maxsd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "maxsd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn cvtsd2ss(&mut self, dst: u8, src: u8) {
@@ -1703,7 +1754,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x5A);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "cvtsd2ss", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "cvtsd2ss", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn cvtsi2ss(&mut self, dst_xmm: u8, src_reg: Reg) {
@@ -1717,7 +1768,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2A);
         self.emit_u8(0xC0 | ((dst_xmm & 7) << 3) | (r & 7));
-        if self.record_asm { self.record(start, "cvtsi2ss", format!("xmm{}, {}", dst_xmm, src_reg.name32())); }
+        if self.record_asm { self.record(start, "cvtsi2ss", format_args!("xmm{}, {}", dst_xmm, src_reg.name32())); }
     }
 
     pub fn cvtsi2ss_64(&mut self, dst_xmm: u8, src_reg: Reg) {
@@ -1729,7 +1780,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2A);
         self.emit_u8(0xC0 | ((dst_xmm & 7) << 3) | (r & 7));
-        if self.record_asm { self.record(start, "cvtsi2ss", format!("xmm{}, {}", dst_xmm, src_reg.name())); }
+        if self.record_asm { self.record(start, "cvtsi2ss", format_args!("xmm{}, {}", dst_xmm, src_reg.name())); }
     }
 
     pub fn cvtsi2sd(&mut self, dst_xmm: u8, src_reg: Reg) {
@@ -1743,7 +1794,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2A);
         self.emit_u8(0xC0 | ((dst_xmm & 7) << 3) | (r & 7));
-        if self.record_asm { self.record(start, "cvtsi2sd", format!("xmm{}, {}", dst_xmm, src_reg.name32())); }
+        if self.record_asm { self.record(start, "cvtsi2sd", format_args!("xmm{}, {}", dst_xmm, src_reg.name32())); }
     }
 
     pub fn cvtsi2sd_64(&mut self, dst_xmm: u8, src_reg: Reg) {
@@ -1755,7 +1806,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2A);
         self.emit_u8(0xC0 | ((dst_xmm & 7) << 3) | (r & 7));
-        if self.record_asm { self.record(start, "cvtsi2sd", format!("xmm{}, {}", dst_xmm, src_reg.name())); }
+        if self.record_asm { self.record(start, "cvtsi2sd", format_args!("xmm{}, {}", dst_xmm, src_reg.name())); }
     }
 
     pub fn cvttss2si(&mut self, dst_reg: Reg, src_xmm: u8) {
@@ -1769,7 +1820,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2C);
         self.emit_u8(0xC0 | ((r & 7) << 3) | (src_xmm & 7));
-        if self.record_asm { self.record(start, "cvttss2si", format!("{}, xmm{}", dst_reg.name32(), src_xmm)); }
+        if self.record_asm { self.record(start, "cvttss2si", format_args!("{}, xmm{}", dst_reg.name32(), src_xmm)); }
     }
 
     pub fn cvttss2si_64(&mut self, dst_reg: Reg, src_xmm: u8) {
@@ -1781,7 +1832,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2C);
         self.emit_u8(0xC0 | ((r & 7) << 3) | (src_xmm & 7));
-        if self.record_asm { self.record(start, "cvttss2si", format!("{}, xmm{}", dst_reg.name(), src_xmm)); }
+        if self.record_asm { self.record(start, "cvttss2si", format_args!("{}, xmm{}", dst_reg.name(), src_xmm)); }
     }
 
     pub fn cvttsd2si(&mut self, dst_reg: Reg, src_xmm: u8) {
@@ -1795,7 +1846,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2C);
         self.emit_u8(0xC0 | ((r & 7) << 3) | (src_xmm & 7));
-        if self.record_asm { self.record(start, "cvttsd2si", format!("{}, xmm{}", dst_reg.name32(), src_xmm)); }
+        if self.record_asm { self.record(start, "cvttsd2si", format_args!("{}, xmm{}", dst_reg.name32(), src_xmm)); }
     }
 
     pub fn cvttsd2si_64(&mut self, dst_reg: Reg, src_xmm: u8) {
@@ -1807,7 +1858,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x2C);
         self.emit_u8(0xC0 | ((r & 7) << 3) | (src_xmm & 7));
-        if self.record_asm { self.record(start, "cvttsd2si", format!("{}, xmm{}", dst_reg.name(), src_xmm)); }
+        if self.record_asm { self.record(start, "cvttsd2si", format_args!("{}, xmm{}", dst_reg.name(), src_xmm)); }
     }
 
     pub fn movsxd(&mut self, dst: Reg, src: Reg) {
@@ -1818,7 +1869,7 @@ impl Assembler {
         self.emit_u8(rex);
         self.emit_u8(0x63);
         self.emit_u8(0xC0 | ((d & 7) << 3) | (s & 7));
-        if self.record_asm { self.record(start, "movsxd", format!("{}, {}", dst.name(), src.name32())); }
+        if self.record_asm { self.record(start, "movsxd", format_args!("{}, {}", dst.name(), src.name32())); }
     }
 
     pub fn movsx_8(&mut self, dst: Reg, src: Reg) {
@@ -1830,7 +1881,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0xBE);
         self.emit_u8(0xC0 | ((d & 7) << 3) | (s & 7));
-        if self.record_asm { self.record(start, "movsx", format!("{}, {}", dst.name(), src.name8())); }
+        if self.record_asm { self.record(start, "movsx", format_args!("{}, {}", dst.name(), src.name8())); }
     }
 
     pub fn movsx_16(&mut self, dst: Reg, src: Reg) {
@@ -1842,7 +1893,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0xBF);
         self.emit_u8(0xC0 | ((d & 7) << 3) | (s & 7));
-        if self.record_asm { self.record(start, "movsx", format!("{}, {}", dst.name(), src.name16())); }
+        if self.record_asm { self.record(start, "movsx", format_args!("{}, {}", dst.name(), src.name16())); }
     }
 
     pub fn mov_reg32_reg32(&mut self, dst: Reg, src: Reg) {
@@ -1855,7 +1906,7 @@ impl Assembler {
         }
         self.emit_u8(0x89);
         self.emit_u8(0xC0 | ((s & 7) << 3) | (d & 7));
-        if self.record_asm { self.record(start, "mov", format!("{}, {}", dst.name32(), src.name32())); }
+        if self.record_asm { self.record(start, "mov", format_args!("{}, {}", dst.name32(), src.name32())); }
     }
 
     pub fn xorps(&mut self, dst: u8, src: u8) {
@@ -1867,7 +1918,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x57);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "xorps", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "xorps", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn xorpd(&mut self, dst: u8, src: u8) {
@@ -1880,7 +1931,7 @@ impl Assembler {
         self.emit_u8(0x0F);
         self.emit_u8(0x57);
         self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
-        if self.record_asm { self.record(start, "xorpd", format!("xmm{}, xmm{}", dst, src)); }
+        if self.record_asm { self.record(start, "xorpd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
     pub fn setcc_al_float_lt(&mut self) {
@@ -1933,16 +1984,12 @@ impl Assembler {
 
     pub fn lea_reg_rip_rel32_named(&mut self, reg: Reg, symbol_id: u32, sym_name: &str) {
         self.lea_reg_rip_rel32(reg, symbol_id);
-        if let Some(entry) = self.asm_entries.last_mut() {
-            entry.comment = Some(format!("target: {}", sym_name));
-        }
+        self.update_last_entry_comment(format_args!("target: {}", sym_name));
     }
 
     pub fn lea_reg_rip_rel32_sys_named(&mut self, reg: Reg, sys_id: u32, sym_name: &str) {
         self.lea_reg_rip_rel32_sys(reg, sys_id);
-        if let Some(entry) = self.asm_entries.last_mut() {
-            entry.comment = Some(format!("target: {}", sym_name));
-        }
+        self.update_last_entry_comment(format_args!("target: {}", sym_name));
     }
     pub fn backpatch(&mut self, symbol_offsets: &[Option<usize>]) {
         for r in &self.relocs {

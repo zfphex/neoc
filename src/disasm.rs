@@ -51,17 +51,46 @@ pub struct AsmStats {
     pub call_count: usize,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct DecodedInst {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AsmEntry {
     pub offset: usize,
     pub len: usize,
-    pub bytes: Vec<u8>,
-    pub mnemonic: String,
-    pub operands: String,
-    pub comment: Option<String>,
+    pub mnemonic: &'static str,
+    pub operands_offset: u32,
+    pub operands_len: u32,
+    pub comment_offset: u32,
+    pub comment_len: u32,
 }
 
-pub type AsmEntry = DecodedInst;
+impl AsmEntry {
+    #[inline(always)]
+    pub fn operands<'a>(&self, text: &'a str) -> &'a str {
+        let start = self.operands_offset as usize;
+        let end = start + self.operands_len as usize;
+        if start <= text.len() && end <= text.len() {
+            &text[start..end]
+        } else {
+            ""
+        }
+    }
+
+    #[inline(always)]
+    pub fn comment<'a>(&self, text: &'a str) -> Option<&'a str> {
+        if self.comment_len == 0 {
+            None
+        } else {
+            let start = self.comment_offset as usize;
+            let end = start + self.comment_len as usize;
+            if start <= text.len() && end <= text.len() {
+                Some(&text[start..end])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub type DecodedInst = AsmEntry;
 
 /// Disassemble a compiled module using sidecar assembler instruction records.
 pub fn disassemble_module(
@@ -75,13 +104,14 @@ pub fn disassemble_module(
     let code = &module.asm.code;
     let symbols = &module.symbols;
     let entries = &module.asm.asm_entries;
+    let text = &module.asm.asm_text;
 
     if code.is_empty() {
         return "; Empty module (0 bytes of code)\n".to_string();
     }
 
     if symbols.is_empty() {
-        disassemble_range(code, entries, 0, code.len(), "code", symbols, options, &mut out);
+        disassemble_range(code, entries, text, 0, code.len(), "code", symbols, options, &mut out);
         return out;
     }
 
@@ -103,7 +133,7 @@ pub fn disassemble_module(
             continue;
         }
 
-        disassemble_range(code, entries, start, end, &sym.name, symbols, options, &mut out);
+        disassemble_range(code, entries, text, start, end, &sym.name, symbols, options, &mut out);
     }
 
     out
@@ -112,6 +142,7 @@ pub fn disassemble_module(
 fn disassemble_range(
     code: &[u8],
     entries: &[AsmEntry],
+    text: &str,
     start: usize,
     end: usize,
     name: &str,
@@ -138,6 +169,7 @@ fn disassemble_range(
 
     for inst in matching {
         let inst_len = inst.len.max(1);
+        let operands = inst.operands(text);
         if options.show_bytes {
             let mut byte_str = String::new();
             let slice_end = (inst.offset + inst_len).min(code.len());
@@ -146,13 +178,13 @@ fn disassemble_range(
                     byte_str.push_str(&format!("{:02x} ", b));
                 }
             }
-            out.push_str(&format!("  {:08x}:  {:<20} {:<8} {}", inst.offset, byte_str, inst.mnemonic, inst.operands));
+            out.push_str(&format!("  {:08x}:  {:<20} {:<8} {}", inst.offset, byte_str, inst.mnemonic, operands));
         } else {
-            out.push_str(&format!("    {:<8} {}", inst.mnemonic, inst.operands));
+            out.push_str(&format!("    {:<8} {}", inst.mnemonic, operands));
         }
 
         if !options.no_comments {
-            if let Some(ref c) = inst.comment {
+            if let Some(c) = inst.comment(text) {
                 out.push_str(&format!("  ; {}", c));
             }
         }
@@ -160,14 +192,15 @@ fn disassemble_range(
     }
 }
 
-pub fn decode_arm64(word: u32, offset: usize, _symbols: &[SymbolInfo]) -> DecodedInst {
+pub fn decode_arm64(_word: u32, offset: usize, _symbols: &[SymbolInfo]) -> DecodedInst {
     DecodedInst {
         offset,
         len: 4,
-        bytes: word.to_le_bytes().to_vec(),
-        mnemonic: "inst".to_string(),
-        operands: format!("0x{:08x}", word),
-        comment: None,
+        mnemonic: "inst",
+        operands_offset: 0,
+        operands_len: 0,
+        comment_offset: 0,
+        comment_len: 0,
     }
 }
 
@@ -176,9 +209,10 @@ pub fn decode_x86_64(slice: &[u8], offset: usize, _symbols: &[SymbolInfo]) -> De
     DecodedInst {
         offset,
         len,
-        bytes: slice[..len].to_vec(),
-        mnemonic: "inst".to_string(),
-        operands: String::new(),
-        comment: None,
+        mnemonic: "inst",
+        operands_offset: 0,
+        operands_len: 0,
+        comment_offset: 0,
+        comment_len: 0,
     }
 }

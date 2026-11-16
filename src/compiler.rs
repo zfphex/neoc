@@ -1677,6 +1677,7 @@ impl<'a> Compiler<'a> {
             errors: Vec<String>,
             string_arena: StringArena,
             asm_entries: Vec<crate::disasm::AsmEntry>,
+            asm_text: String,
         }
 
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
@@ -1798,6 +1799,7 @@ impl<'a> Compiler<'a> {
                         errors,
                         string_arena: local_compiler.string_arena,
                         asm_entries: local_compiler.asm.asm_entries,
+                        asm_text: local_compiler.asm.asm_text,
                     }
                 });
                 handles.push(handle);
@@ -1824,9 +1826,11 @@ impl<'a> Compiler<'a> {
         let mut total_errors = std::mem::take(&mut self.errors);
         let mut total_string_arena = std::mem::take(&mut self.string_arena);
         let mut total_asm_entries = Vec::new();
+        let mut total_asm_text = String::new();
 
         for (i, out) in thread_outputs.iter_mut().enumerate() {
             let base_offset = base_offsets[i];
+            let base_text_len = total_asm_text.len() as u32;
             for &(fid, off) in &out.func_offsets {
                 if (fid as usize) < func_offsets.len() {
                     func_offsets[fid as usize] = Some(base_offset + off);
@@ -1839,8 +1843,13 @@ impl<'a> Compiler<'a> {
             }
             for mut entry in out.asm_entries.drain(..) {
                 entry.offset += base_offset;
+                entry.operands_offset += base_text_len;
+                if entry.comment_len > 0 {
+                    entry.comment_offset += base_text_len;
+                }
                 total_asm_entries.push(entry);
             }
+            total_asm_text.push_str(&out.asm_text);
             total_errors.extend(out.errors.clone());
             total_string_arena.merge(std::mem::take(&mut out.string_arena));
         }
@@ -1929,6 +1938,7 @@ impl<'a> Compiler<'a> {
                 sys_relocs: Vec::new(),
                 labels: Vec::new(),
                 asm_entries: total_asm_entries,
+                asm_text: total_asm_text,
                 record_asm: self.record_asm,
             },
             func_offsets,
