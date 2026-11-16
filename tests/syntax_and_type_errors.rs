@@ -601,4 +601,52 @@ fn main() -> i32:
     assert_eq!(code, 42, "Expected 'for' identifier to evaluate to 42, got {}", code);
 }
 
+#[test]
+fn test_sema_error_enum_unknown_variant_method() {
+    let src = "enum Error:\n    A\n    B\nfn open_connection() -> Result[f32, Error]:\n    return Result.Error(Error.A)\nfn main():\n    open_connection()\n";
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    sema.validate_all_functions(&arena, src, decls);
+    assert!(!sema.errors.is_empty(), "Expected sema error for unknown enum variant 'Error' on 'Result'");
+    assert!(sema.errors.iter().any(|e| e.contains("Enum 'Result' has no variant 'Error'")));
+}
+
+#[test]
+fn test_sema_error_enum_unknown_variant_field() {
+    let src = "enum Color:\n    Red\n    Green\nfn main() -> i32:\n    c = Color.Blue\n    return 0\n";
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    sema.validate_all_functions(&arena, src, decls);
+    assert!(!sema.errors.is_empty(), "Expected sema error for unknown enum variant 'Blue' on 'Color'");
+    assert!(sema.errors.iter().any(|e| e.contains("Enum 'Color' has no variant 'Blue'")));
+}
+
+#[test]
+fn test_sema_valid_result_with_custom_enum() {
+    let src = "enum Error:\n    A\n    B\nfn open_connection() -> Result[f32, Error]:\n    return Result.Err(Error.A)\nfn main() -> i32:\n    open_connection()\n    return 0\n";
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    sema.validate_all_functions(&arena, src, decls);
+    assert!(sema.errors.is_empty(), "Unexpected sema errors: {:?}", sema.errors);
+}
+
+
 

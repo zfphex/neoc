@@ -1,0 +1,18 @@
+enum Error:
+    A
+    B
+
+fn open_connection() -> Result[f32, Error]:
+    if 1 > 2:
+        Result.Ok(32.2)
+    else:
+        Result.Err(Error.A)
+
+fn main():
+    result = open_connection()
+    # TODO: Incorrect output plus no debug for Result[T, T]
+    match result:
+        Result.Ok(v):
+            print(v)
+        Result.Err(e):
+            print(e)

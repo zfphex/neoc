@@ -8769,6 +8769,14 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R11);
                             self.asm.mov_reg_reg(Reg::Rax, Reg::Rdx);
                             return Reg::Rax;
+                        } else {
+                            let off = self.reg_alloc.alloc_stack_bytes(16);
+                            self.asm.mov_reg_imm64(Reg::R10, 0);
+                            self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -off);
+                            self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
+                            self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
+                            self.asm.mov_reg_reg(Reg::Rax, Reg::Rdx);
+                            return Reg::Rax;
                         }
                     }
                 }
@@ -8837,6 +8845,14 @@ impl<'a> Compiler<'a> {
                             self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -off);
                             self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
                             self.asm.mov_mem_reg(Reg::Rdx, 8, payload_reg);
+                            self.asm.mov_reg_reg(Reg::Rax, Reg::Rdx);
+                            return Reg::Rax;
+                        } else {
+                            let off = self.reg_alloc.alloc_stack_bytes(16);
+                            self.asm.mov_reg_imm64(Reg::R10, 0);
+                            self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -off);
+                            self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
+                            self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
                             self.asm.mov_reg_reg(Reg::Rax, Reg::Rdx);
                             return Reg::Rax;
                         }

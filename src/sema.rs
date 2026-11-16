@@ -635,20 +635,7 @@ impl Sema {
         self.validate_all_functions(arena, src, decls);
     }
 
-    pub fn register_signatures(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
-        let decl_slice = arena.decl_slice(decls);
-        let n = decl_slice.len();
-        self.structs.reserve(n / 4);
-        self.struct_map.reserve(n / 4);
-        self.enums.reserve(n / 4);
-        self.enum_map.reserve(n / 4);
-        self.functions.reserve(n / 2);
-        self.fn_map.reserve(n / 2);
-        self.field_map.reserve(n);
-
-        let mut func_decls = Vec::with_capacity(n / 2);
-        let mut field_interner: FxHashMap<&str, std::sync::Arc<str>> = FxHashMap::default();
-
+    pub fn register_generic_types(&mut self, arena: &AstArena, src: &str) {
         for ty in &arena.types {
             if let TypeKind::Generic(span, args) = ty {
                 let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
@@ -690,6 +677,23 @@ impl Sema {
                 }
             }
         }
+    }
+
+    pub fn register_signatures(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
+        let decl_slice = arena.decl_slice(decls);
+        let n = decl_slice.len();
+        self.structs.reserve(n / 4);
+        self.struct_map.reserve(n / 4);
+        self.enums.reserve(n / 4);
+        self.enum_map.reserve(n / 4);
+        self.functions.reserve(n / 2);
+        self.fn_map.reserve(n / 2);
+        self.field_map.reserve(n);
+
+        let mut func_decls = Vec::with_capacity(n / 2);
+        let mut field_interner: FxHashMap<&str, std::sync::Arc<str>> = FxHashMap::default();
+
+        self.register_generic_types(arena, src);
 
         for &decl_id in decl_slice {
             match arena.decls[decl_id.0 as usize] {
@@ -1143,6 +1147,8 @@ impl Sema {
                 _ => {}
             }
         }
+
+        self.register_generic_types(arena, src);
 
         // Pass 1B: Function Signatures (Parallel across worker threads when large)
         let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(func_decls.len()).max(1);
@@ -2626,6 +2632,9 @@ impl FunctionValidator {
                 if (edef1.name == "Result" || edef1.name.starts_with("Result["))
                     && (edef2.name == "Result" || edef2.name.starts_with("Result["))
                 {
+                    if edef1.name == "Result" || edef2.name == "Result" {
+                        return true;
+                    }
                     let ok1 = edef1.variant_map.get("Ok").and_then(|&i| edef1.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
                     let ok2 = edef2.variant_map.get("Ok").and_then(|&i| edef2.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
                     let err1 = edef1.variant_map.get("Err").and_then(|&i| edef1.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
@@ -3263,7 +3272,14 @@ impl FunctionValidator {
                 }
                 if let ExprKind::FieldAccess(base, field_span) = arena.exprs[callee.0 as usize] {
                     if let Some(eid) = self.get_enum_id(sema, arena, src, base) {
-                        return SemType::Enum(eid);
+                        let edef = &sema.enums[eid as usize];
+                        let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                        if edef.variant_map.contains_key(fname) {
+                            return SemType::Enum(eid);
+                        } else {
+                            self.push_error_at(src, field_span, format!("Enum '{}' has no variant '{}'", edef.name, fname));
+                            return SemType::Error;
+                        }
                     }
                     let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                     let bname_opt = match arena.exprs[base.0 as usize] {
@@ -3546,6 +3562,19 @@ impl FunctionValidator {
                     return self.infer_expr_type(sema, arena, src, g_base);
                 } else if let ExprKind::Path(spans) = arena.exprs[callee.0 as usize] {
                     let slice = arena.span_slice(spans);
+                    if slice.len() == 2 {
+                        let ename = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                        let vname = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                        if let Some(&eid) = sema.enum_map.get(ename) {
+                            let edef = &sema.enums[eid as usize];
+                            if edef.variant_map.contains_key(vname) {
+                                return SemType::Enum(eid);
+                            } else {
+                                self.push_error_at(src, slice[1], format!("Enum '{}' has no variant '{}'", ename, vname));
+                                return SemType::Error;
+                            }
+                        }
+                    }
                     if let Some(last) = slice.last() {
                         let cname = &src[last.0 as usize..last.0 as usize + last.1 as usize];
                         if let Some(&fid) = sema.fn_map.get(cname) {
@@ -3612,7 +3641,14 @@ impl FunctionValidator {
             }
             ExprKind::FieldAccess(base, field_span) => {
                 if let Some(eid) = self.get_enum_id(sema, arena, src, base) {
-                    return SemType::Enum(eid);
+                    let edef = &sema.enums[eid as usize];
+                    let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                    if edef.variant_map.contains_key(fname) {
+                        return SemType::Enum(eid);
+                    } else {
+                        self.push_error_at(src, field_span, format!("Enum '{}' has no variant '{}'", edef.name, fname));
+                        return SemType::Error;
+                    }
                 }
                 if let Some(fid) = self.get_flags_id(sema, arena, src, base) {
                     let fdef = &sema.flags[fid as usize];
@@ -3710,7 +3746,18 @@ impl FunctionValidator {
             }
             ExprKind::MethodCall(base, field_span, args) => {
                 if let Some(eid) = self.get_enum_id(sema, arena, src, base) {
-                    return SemType::Enum(eid);
+                    let edef = &sema.enums[eid as usize];
+                    let mname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                    if let Some(&_vidx) = edef.variant_map.get(mname) {
+                        let actual_args = arena.expr_slice(args);
+                        for &a in actual_args {
+                            self.infer_expr_type(sema, arena, src, a);
+                        }
+                        return SemType::Enum(eid);
+                    } else {
+                        self.push_error_at(src, field_span, format!("Enum '{}' has no variant '{}'", edef.name, mname));
+                        return SemType::Error;
+                    }
                 }
                 let mname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
                 let base_ty = self.infer_expr_type(sema, arena, src, base);
@@ -4099,8 +4146,30 @@ impl FunctionValidator {
                     }
                 }
             }
-            PatternKind::Path(_, _) | PatternKind::TupleOrCall(_, _) => {
-                if !matches!(expr_ty, SemType::Enum(_)) {
+            PatternKind::Path(_s1, s2) => {
+                if let SemType::Enum(eid) = expr_ty {
+                    let edef = &sema.enums[eid as usize];
+                    let vname = &src[s2.0 as usize..s2.0 as usize + s2.1 as usize];
+                    if !edef.variant_map.contains_key(vname) {
+                        self.push_error_at(src, s2, format!("Enum '{}' has no variant '{}'", edef.name, vname));
+                    }
+                } else {
+                    self.push_error_at(src, pspan, format!("Enum pattern cannot match expression of type {:?}", expr_ty));
+                }
+            }
+            PatternKind::TupleOrCall(vspan, _) => {
+                if let SemType::Enum(eid) = expr_ty {
+                    let edef = &sema.enums[eid as usize];
+                    let raw = &src[vspan.0 as usize..vspan.0 as usize + vspan.1 as usize];
+                    let vname = if let Some(dot_idx) = raw.rfind('.') {
+                        &raw[dot_idx + 1..]
+                    } else {
+                        raw
+                    };
+                    if !edef.variant_map.contains_key(vname) {
+                        self.push_error_at(src, vspan, format!("Enum '{}' has no variant '{}'", edef.name, vname));
+                    }
+                } else {
                     self.push_error_at(src, pspan, format!("Enum pattern cannot match expression of type {:?}", expr_ty));
                 }
             }
