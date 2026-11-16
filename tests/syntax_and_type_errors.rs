@@ -21,8 +21,7 @@ fn collect_all_errors(src: &str) -> Vec<String> {
     }
 
     let mut sema = Sema::new();
-    sema.register_signatures(&arena, src, decls);
-    sema.validate_all_functions(&arena, src, decls);
+    sema.register_decls(&arena, src, decls);
     errors.extend(sema.errors.clone());
 
     let mut compiler = Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
@@ -614,7 +613,7 @@ fn test_sema_error_enum_unknown_variant_method() {
     sema.register_decls(&arena, src, decls);
     sema.validate_all_functions(&arena, src, decls);
     assert!(!sema.errors.is_empty(), "Expected sema error for unknown enum variant 'Error' on 'Result'");
-    assert!(sema.errors.iter().any(|e| e.contains("Enum 'Result' has no variant 'Error'")));
+    assert!(sema.errors.iter().any(|e| e.contains("has no variant 'Error'")));
 }
 
 #[test]
@@ -646,6 +645,311 @@ fn test_sema_valid_result_with_custom_enum() {
     sema.register_decls(&arena, src, decls);
     sema.validate_all_functions(&arena, src, decls);
     assert!(sema.errors.is_empty(), "Unexpected sema errors: {:?}", sema.errors);
+}
+
+// =========================================================================
+// Semantic Analyzer Validation Tests (The 17 Validation Fixes)
+// =========================================================================
+
+#[test]
+fn test_sema_error_invalid_index_scalar() {
+    let src = r#"
+fn main() -> i32:
+    x: i32 = 10
+    return x[0]
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error when indexing scalar");
+    assert!(errors.iter().any(|e| e.contains("Cannot index expression of type I32")));
+}
+
+#[test]
+fn test_sema_error_invalid_index_not_integer() {
+    let src = r#"
+struct S:
+    ptr: i64
+    len: i64
+
+fn main() -> i32:
+    s = S(ptr: 0, len: 10)
+    return s["zero"]
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error when index is non-integer");
+    assert!(errors.iter().any(|e| e.contains("Index must be an integer")));
+}
+
+#[test]
+fn test_sema_error_non_exhaustive_expr_match() {
+    let src = r#"
+enum Color:
+    Red
+    Green
+    Blue
+
+fn get_code(c: Color) -> i32:
+    return match c:
+        Color.Red => 1
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for non-exhaustive match expression");
+    assert!(errors.iter().any(|e| e.contains("Non-exhaustive match")));
+}
+
+#[test]
+fn test_sema_error_if_let_variant_payload_count() {
+    let src = r#"
+fn check(opt: Option) -> i32:
+    if let Option.Some(a, b) = opt:
+        return a + b
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for wrong pattern argument count");
+    assert!(errors.iter().any(|e| e.contains("expects 1 pattern argument(s), found 2")));
+}
+
+#[test]
+fn test_sema_error_ufcs_receiver_type_mismatch() {
+    let src = r#"
+fn double_val(x: i32) -> i32:
+    return x * 2
+
+fn main() -> i32:
+    s: str = "hello"
+    return s.double_val()
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for UFCS receiver type mismatch");
+    assert!(errors.iter().any(|e| e.contains("Receiver for method 'double_val' has type Str, expected I32")));
+}
+
+#[test]
+fn test_sema_error_enum_variant_arg_count() {
+    let src = r#"
+fn main() -> Result[i32, i32]:
+    return Result.Ok(1, 2)
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for variant argument count mismatch");
+    assert!(errors.iter().any(|e| e.contains("expects 1 argument(s), found 2") || e.contains("expects 1 arguments, found 2")));
+}
+
+#[test]
+fn test_sema_error_enum_variant_arg_type() {
+    let src = r#"
+fn main() -> Option:
+    return Option.Some("string_not_int")
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for variant argument type mismatch");
+    assert!(errors.iter().any(|e| e.contains("expects type I64, found Str") || e.contains("has type Str, expected I64") || e.contains("expected I64")));
+}
+
+#[test]
+fn test_sema_error_direct_enum_call() {
+    let src = r#"
+enum Color:
+    Red
+    Green
+
+fn main() -> i32:
+    c = Color()
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for direct enum call");
+    assert!(errors.iter().any(|e| e.contains("is not callable; construct a variant via")));
+}
+
+#[test]
+fn test_sema_error_unvalidated_statement_in_block() {
+    let src = r#"
+fn main() -> i32:
+    x = 1 + "str"
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for invalid binary operation in non-terminal statement");
+    assert!(errors.iter().any(|e| e.contains("Mismatched operand types for 'Add'")));
+}
+
+#[test]
+fn test_sema_error_scope_isolation_in_if() {
+    let src = r#"
+fn main() -> i32:
+    if true:
+        scoped_var = 42
+    return scoped_var
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for variable leaking from if branch");
+    assert!(errors.iter().any(|e| e.contains("Cannot find value 'scoped_var' in this scope")));
+}
+
+#[test]
+fn test_sema_error_invalid_assign_target() {
+    let src = r#"
+fn main() -> i32:
+    10 = 20
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for invalid assignment target");
+    assert!(errors.iter().any(|e| e.contains("Invalid assignment target")));
+}
+
+#[test]
+fn test_sema_error_invalid_field_access_on_non_struct() {
+    let src = r#"
+fn main() -> i32:
+    x: i32 = 10
+    return x.non_existent_field
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error accessing field on primitive type");
+    assert!(errors.iter().any(|e| e.contains("Cannot access field 'non_existent_field'")));
+}
+
+#[test]
+fn test_sema_error_bare_function_as_value() {
+    let src = r#"
+fn helper() -> i32:
+    return 42
+
+fn main() -> i32:
+    f = helper
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error using bare function name as value");
+    assert!(errors.iter().any(|e| e.contains("Function 'helper' cannot be used as a value")));
+}
+
+#[test]
+fn test_sema_error_bare_struct_as_value() {
+    let src = r#"
+struct Point:
+    x: i32
+    y: i32
+
+fn main() -> i32:
+    p = Point
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error using bare struct name as value");
+    assert!(errors.iter().any(|e| e.contains("Struct 'Point' cannot be used as a value")));
+}
+
+#[test]
+fn test_sema_error_loop_non_bool_condition() {
+    let src = r#"
+fn main() -> i32:
+    loop 42:
+        break
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for non-bool loop condition");
+    assert!(errors.iter().any(|e| e.contains("Loop condition must be a bool")));
+}
+
+#[test]
+fn test_sema_error_loop_non_iterable_range() {
+    let src = r#"
+fn main() -> i32:
+    loop x in true:
+        break
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error iterating over non-iterable type");
+    assert!(errors.iter().any(|e| e.contains("Cannot iterate over expression of type Bool")));
+}
+
+#[test]
+fn test_sema_error_struct_unknown_field_type() {
+    let src = r#"
+struct BadStruct:
+    field: NonExistentType
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for struct field with unknown type");
+    assert!(errors.iter().any(|e| e.contains("Struct 'BadStruct' field 'field' has unknown type")));
+}
+
+#[test]
+fn test_sema_error_enum_unknown_payload_type() {
+    let src = r#"
+enum BadEnum:
+    Item(NonExistentType)
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for enum variant with unknown payload type");
+    assert!(errors.iter().any(|e| e.contains("Enum 'BadEnum' variant 'Item' payload has unknown type")));
+}
+
+#[test]
+fn test_sema_error_duplicate_struct_field() {
+    let src = r#"
+struct DupeStruct:
+    x: i32
+    x: f32
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for duplicate struct field");
+    assert!(errors.iter().any(|e| e.contains("Duplicate field 'x' in struct 'DupeStruct'")));
+}
+
+#[test]
+fn test_sema_error_duplicate_enum_variant() {
+    let src = r#"
+enum DupeEnum:
+    Alpha
+    Alpha
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for duplicate enum variant");
+    assert!(errors.iter().any(|e| e.contains("Duplicate variant 'Alpha' in enum 'DupeEnum'")));
+}
+
+#[test]
+fn test_sema_error_table_column_default_value_mismatch() {
+    let src = r#"
+table BadTable(cap = 10):
+    val: i32 = "wrong_type"
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for column default value type mismatch");
+    assert!(errors.iter().any(|e| e.contains("Default value for column 'val' has type Str, expected I32")));
+}
+
+#[test]
+fn test_sema_error_duplicate_table_column() {
+    let src = r#"
+table DupeTable(cap = 10):
+    col: i32
+    col: f32
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for duplicate column in table");
+    assert!(errors.iter().any(|e| e.contains("Duplicate column 'col' in table 'DupeTable'")));
+}
+
+#[test]
+fn test_sema_error_void_assigned_to_non_void() {
+    let src = r#"
+fn do_nothing():
+    return
+
+fn main() -> i32:
+    x: i32 = do_nothing()
+    return x
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error assigning void return to i32 variable");
+    assert!(errors.iter().any(|e| e.contains("Cannot assign Void to variable 'x' of type I32") || e.contains("Type mismatch")));
 }
 
 
