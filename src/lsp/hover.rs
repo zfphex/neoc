@@ -78,17 +78,76 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
                 markdown.push_str(&format!("(set parameter) {}.{}: {}\n", target.fn_name, target.param_name, target.ty_str));
                 markdown.push_str("```\n");
             } else {
-                for s in &analysis.sema.structs {
-                    for field in &s.fields {
-                        if field.name.as_ref() == ident {
-                            markdown.push_str("```neolang\n");
-                            markdown.push_str(&format!("(field) {}.{}: {}\n", s.name, field.name, format_sem_type(&analysis.sema, field.ty)));
-                            markdown.push_str("```\n");
-                            break;
+                let mut found_field = false;
+                if tok_idx >= 2 && analysis.tokens.get(tok_idx - 1).kind() == TokenKind::Dot {
+                    let obj_tok = analysis.tokens.get(tok_idx - 2);
+                    if obj_tok.kind() == TokenKind::Ident {
+                        let obj_name = &analysis.combined_src[obj_tok.start() as usize..obj_tok.start() as usize + obj_tok.len() as usize];
+                        if let Some(scope_items) = super::state::find_enclosing_function_scope(analysis, obj_tok.start()) {
+                            if let Some(item) = scope_items.iter().find(|it| it.name == obj_name) {
+                                for s in &analysis.sema.structs {
+                                    if s.name == item.ty_str {
+                                        for field in &s.fields {
+                                            if field.name.as_ref() == ident {
+                                                markdown.push_str("```neolang\n");
+                                                markdown.push_str(&format!("(field) {}.{}: {}\n", s.name, field.name, format_sem_type(&analysis.sema, field.ty)));
+                                                markdown.push_str("```\n");
+                                                found_field = true;
+                                                break;
+                                            }
+                                        }
+                                        if found_field { break; }
+                                    }
+                                }
+                                if !found_field {
+                                    for t in &analysis.sema.tables {
+                                        if t.name == item.ty_str {
+                                            for col in &t.columns {
+                                                if col.name == ident {
+                                                    markdown.push_str("```neolang\n");
+                                                    markdown.push_str(&format!("(column) {}.{}: {}\n", t.name, col.name, format_sem_type(&analysis.sema, col.ty)));
+                                                    markdown.push_str("```\n");
+                                                    found_field = true;
+                                                    break;
+                                                }
+                                            }
+                                            if found_field { break; }
+                                        }
+                                    }
+                                }
+                                if !found_field {
+                                    for v in &analysis.sema.views {
+                                        if v.name == item.ty_str {
+                                            for field in &v.fields {
+                                                if field.0 == ident {
+                                                    markdown.push_str("```neolang\n");
+                                                    markdown.push_str(&format!("(view field) {}.{}: {}\n", v.name, field.0, format_sem_type(&analysis.sema, field.1)));
+                                                    markdown.push_str("```\n");
+                                                    found_field = true;
+                                                    break;
+                                                }
+                                            }
+                                            if found_field { break; }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    if !markdown.is_empty() {
-                        break;
+                }
+                if !found_field {
+                    for s in &analysis.sema.structs {
+                        for field in &s.fields {
+                            if field.name.as_ref() == ident {
+                                markdown.push_str("```neolang\n");
+                                markdown.push_str(&format!("(field) {}.{}: {}\n", s.name, field.name, format_sem_type(&analysis.sema, field.ty)));
+                                markdown.push_str("```\n");
+                                break;
+                            }
+                        }
+                        if !markdown.is_empty() {
+                            break;
+                        }
                     }
                 }
             }
@@ -101,10 +160,11 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
                 for item in &scope_items {
                     if item.name == ident && item.is_param {
                         markdown.push_str("```neolang\n");
+                        let mut_prefix = if item.is_mut { "mut " } else { "" };
                         if !item.ty_str.is_empty() {
-                            markdown.push_str(&format!("({}) {}: {}\n", item.kind_label, item.name, item.ty_str));
+                            markdown.push_str(&format!("({}) {}{}: {}\n", item.kind_label, mut_prefix, item.name, item.ty_str));
                         } else {
-                            markdown.push_str(&format!("({}) {}\n", item.kind_label, item.name));
+                            markdown.push_str(&format!("({}) {}{}\n", item.kind_label, mut_prefix, item.name));
                         }
                         markdown.push_str("```\n");
                         break;
@@ -134,10 +194,11 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
                 for item in &scope_items {
                     if item.name == ident {
                         markdown.push_str("```neolang\n");
+                        let mut_prefix = if item.is_mut { "mut " } else { "" };
                         if !item.ty_str.is_empty() {
-                            markdown.push_str(&format!("({}) {}: {}\n", item.kind_label, item.name, item.ty_str));
+                            markdown.push_str(&format!("({}) {}{}: {}\n", item.kind_label, mut_prefix, item.name, item.ty_str));
                         } else {
-                            markdown.push_str(&format!("({}) {}\n", item.kind_label, item.name));
+                            markdown.push_str(&format!("({}) {}{}\n", item.kind_label, mut_prefix, item.name));
                         }
                         markdown.push_str("```\n");
                         break;
@@ -187,14 +248,19 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
             }
         }
 
-        // 8. Enum or Enum Variant
+        // 8. Enum, Flags, or Variants
         if markdown.is_empty() {
             for e in &analysis.sema.enums {
                 if e.name == ident {
                     markdown.push_str("```neolang\n");
                     markdown.push_str(&format!("enum {}:\n", e.name));
                     for v in &e.variants {
-                        markdown.push_str(&format!("    {}\n", v.name));
+                        if !v.payload_types.is_empty() {
+                            let payloads: Vec<String> = v.payload_types.iter().map(|p| format_sem_type(&analysis.sema, *p)).collect();
+                            markdown.push_str(&format!("    {}({})\n", v.name, payloads.join(", ")));
+                        } else {
+                            markdown.push_str(&format!("    {}\n", v.name));
+                        }
                     }
                     markdown.push_str("```\n");
                     break;
@@ -202,13 +268,42 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
                 for v in &e.variants {
                     if v.name == ident {
                         markdown.push_str("```neolang\n");
-                        markdown.push_str(&format!("(variant) {}.{}\n", e.name, v.name));
+                        if !v.payload_types.is_empty() {
+                            let payloads: Vec<String> = v.payload_types.iter().map(|p| format_sem_type(&analysis.sema, *p)).collect();
+                            markdown.push_str(&format!("(variant) {}.{}({})\n", e.name, v.name, payloads.join(", ")));
+                        } else {
+                            markdown.push_str(&format!("(variant) {}.{}\n", e.name, v.name));
+                        }
                         markdown.push_str("```\n");
                         break;
                     }
                 }
                 if !markdown.is_empty() {
                     break;
+                }
+            }
+            if markdown.is_empty() {
+                for f in &analysis.sema.flags {
+                    if f.name == ident {
+                        markdown.push_str("```neolang\n");
+                        markdown.push_str(&format!("flags {}:\n", f.name));
+                        for v in &f.variants {
+                            markdown.push_str(&format!("    {} = {}\n", v.name, v.value));
+                        }
+                        markdown.push_str("```\n");
+                        break;
+                    }
+                    for v in &f.variants {
+                        if v.name == ident {
+                            markdown.push_str("```neolang\n");
+                            markdown.push_str(&format!("(flag) {}.{} = {}\n", f.name, v.name, v.value));
+                            markdown.push_str("```\n");
+                            break;
+                        }
+                    }
+                    if !markdown.is_empty() {
+                        break;
+                    }
                 }
             }
         }
@@ -377,5 +472,181 @@ fn main() -> i64:
         // Line 10: `        v = reflect_get(p, 0, 0)` (reflect_get is at col 15)
         let h_rg = get_hover(&mut state, uri, 10, 15).expect("must find hover for reflect_get");
         assert!(h_rg.contains("reflect_get"), "hover must contain reflect_get: {}", h_rg);
+    }
+
+    #[test]
+    fn test_hover_local_variable_type_hints() {
+        let mut state = ServerState::new();
+        let uri = "file:///types_test.neo";
+        let src = r#"struct Point:
+    x: f32
+    y: f32
+
+flags WindowFlags:
+    Resizable = 1
+    Fullscreen = 2
+
+fn compute(count: i32, mut ctx: Point) -> i32:
+    val = 42
+    rate: f32 = 3.14
+    mut pt = Point(x: 1.0, y: 2.0)
+    buf = alloc_slice(u8, 64)
+    px = pt.x
+    loop i in 0..10:
+        step = i * 2
+    return val
+"#;
+        state.set_document(uri, src.to_string());
+
+        // Parameter `count`: line 8, col 12
+        let h_param = get_hover(&mut state, uri, 8, 12).expect("parameter count hover");
+        assert!(h_param.contains("(parameter) count: i32"), "got: {}", h_param);
+
+        // Parameter `mut ctx`: line 8, col 29
+        let h_param_mut = get_hover(&mut state, uri, 8, 29).expect("parameter mut ctx hover");
+        assert!(h_param_mut.contains("(parameter) mut ctx: Point"), "got: {}", h_param_mut);
+
+        // Inferred local variable `val`: line 9, col 5
+        let h_val = get_hover(&mut state, uri, 9, 5).expect("local variable val hover");
+        assert!(h_val.contains("(local variable) val: i32"), "got: {}", h_val);
+
+        // Explicit declared variable `rate`: line 10, col 5
+        let h_rate = get_hover(&mut state, uri, 10, 5).expect("local variable rate hover");
+        assert!(h_rate.contains("(local variable) rate: f32"), "got: {}", h_rate);
+
+        // Mutable struct instance `mut pt`: line 11, col 9
+        let h_pt = get_hover(&mut state, uri, 11, 9).expect("local variable pt hover");
+        assert!(h_pt.contains("(local variable) mut pt: Point"), "got: {}", h_pt);
+
+        // Slice allocation `buf`: line 12, col 5
+        let h_buf = get_hover(&mut state, uri, 12, 5).expect("local variable buf hover");
+        assert!(h_buf.contains("(local variable) buf: [u8]"), "got: {}", h_buf);
+
+        // Type-aware member access `pt.x`: line 13, col 12
+        let h_px = get_hover(&mut state, uri, 13, 12).expect("member access x hover");
+        assert!(h_px.contains("(field) Point.x: f32"), "got: {}", h_px);
+
+        // Loop variable `i`: line 14, col 9
+        let h_loop = get_hover(&mut state, uri, 14, 9).expect("loop variable i hover");
+        assert!(h_loop.contains("(loop variable) i: i32"), "got: {}", h_loop);
+
+        // Loop body variable `step`: line 15, col 9
+        let h_step = get_hover(&mut state, uri, 15, 9).expect("loop body variable step hover");
+        assert!(h_step.contains("(local variable) step: i32"), "got: {}", h_step);
+
+        // Flags hover: line 4, col 6
+        let h_flags = get_hover(&mut state, uri, 4, 6).expect("flags hover");
+        assert!(h_flags.contains("flags WindowFlags:"), "got: {}", h_flags);
+
+        // Flag variant hover: line 5, col 6
+        let h_flag_var = get_hover(&mut state, uri, 5, 6).expect("flag variant hover");
+        assert!(h_flag_var.contains("(flag) WindowFlags.Resizable = 1"), "got: {}", h_flag_var);
+    }
+
+    #[test]
+    fn test_hover_shadowing_and_scoping() {
+        let mut state = ServerState::new();
+        let uri = "file:///scope_test.neo";
+        let src = r#"fn test(cond: bool) -> i32:
+    x = 10
+    if cond:
+        x: str = "inner_shadow"
+        y = x
+    else:
+        z = x
+    return x
+"#;
+        state.set_document(uri, src.to_string());
+
+        // Line 1: `    x = 10`: outer x at col 5 -> i32
+        let h_outer = get_hover(&mut state, uri, 1, 5).expect("outer x hover");
+        assert!(h_outer.contains("(local variable) x: i32"), "got: {}", h_outer);
+
+        // Line 3: `        x: str = "inner_shadow"`: inner x at col 8 -> str
+        let h_inner = get_hover(&mut state, uri, 3, 8).expect("inner x hover");
+        assert!(h_inner.contains("(local variable) x: str"), "got: {}", h_inner);
+
+        // Line 4: `        y = x`: usage of inner x at col 12 -> str
+        let h_inner_use = get_hover(&mut state, uri, 4, 12).expect("inner x usage hover");
+        assert!(h_inner_use.contains("(local variable) x: str"), "got: {}", h_inner_use);
+
+        // Line 6: `        z = x`: usage in else branch where inner x is not in scope -> i32
+        let h_else_use = get_hover(&mut state, uri, 6, 12).expect("else x usage hover");
+        assert!(h_else_use.contains("(local variable) x: i32"), "got: {}", h_else_use);
+
+        // Line 7: `    return x`: usage outside if-else -> i32
+        let h_final_use = get_hover(&mut state, uri, 7, 11).expect("final x usage hover");
+        assert!(h_final_use.contains("(local variable) x: i32"), "got: {}", h_final_use);
+    }
+
+    #[test]
+    fn test_hover_generic_result_enum_name() {
+        let mut state = ServerState::new();
+        let uri = "file:///error.neo";
+        let src = r#"enum Error:
+    A
+    B
+
+fn open_connection() -> Result[f32, Error]:
+    if 1 > 2:
+        Result.Ok(32.2)
+    else:
+        Result.Err(Error.A)
+
+fn main():
+    result = open_connection()
+    debug(result)
+"#;
+        state.set_document(uri, src.to_string());
+
+        // Line 11: `    result = open_connection()`: hovering over `result` at col 5
+        let h_res = get_hover(&mut state, uri, 11, 5).expect("hover on result");
+        assert!(
+            h_res.contains("(local variable) result: Result[f32, Error]"),
+            "expected 'Result[f32, Error]', got: {}",
+            h_res
+        );
+
+        // Line 12: `    debug(result)`: hovering over `result` at col 11
+        let h_res_use = get_hover(&mut state, uri, 12, 11).expect("hover on result usage");
+        assert!(
+            h_res_use.contains("(local variable) result: Result[f32, Error]"),
+            "expected 'Result[f32, Error]', got: {}",
+            h_res_use
+        );
+
+        // Line 4: `fn open_connection() -> Result[f32, Error]:`: hovering over function name `open_connection` at col 4
+        let h_fn = get_hover(&mut state, uri, 4, 4).expect("hover on open_connection fn");
+        assert!(
+            h_fn.contains("fn open_connection() -> Result[f32, Error]"),
+            "expected 'fn open_connection() -> Result[f32, Error]', got: {}",
+            h_fn
+        );
+
+        // Also verify generic Result with struct payload: Result[Test, Error]
+        let uri2 = "file:///error_struct.neo";
+        let src2 = r#"struct Test:
+    a: f32
+
+enum Error:
+    A
+    B
+
+fn open_connection() -> Result[Test, Error]:
+    if true:
+        Result.Ok(Test(a: 32.2))
+    else:
+        Result.Err(Error.A)
+
+fn main():
+    result = open_connection()
+"#;
+        state.set_document(uri2, src2.to_string());
+        let h_res2 = get_hover(&mut state, uri2, 14, 5).expect("hover on result with struct payload");
+        assert!(
+            h_res2.contains("(local variable) result: Result[Test, Error]"),
+            "expected 'Result[Test, Error]', got: {}",
+            h_res2
+        );
     }
 }

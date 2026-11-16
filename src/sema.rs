@@ -332,6 +332,37 @@ impl VarInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSymbolKind {
+    Parameter,
+    SetParameter,
+    Variable,
+    LoopVariable,
+    PatternBinding,
+}
+
+impl LocalSymbolKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LocalSymbolKind::Parameter => "parameter",
+            LocalSymbolKind::SetParameter => "set parameter",
+            LocalSymbolKind::Variable => "local variable",
+            LocalSymbolKind::LoopVariable => "loop variable",
+            LocalSymbolKind::PatternBinding => "pattern variable",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalSymbol {
+    pub name: String,
+    pub def_span: (u32, u32),
+    pub scope_range: (u32, u32),
+    pub ty: SemType,
+    pub mode: PassMode,
+    pub kind: LocalSymbolKind,
+}
+
 pub struct Sema {
     pub types: Vec<SemType>,
     pub structs: Vec<StructDef>,
@@ -603,7 +634,13 @@ impl Sema {
                     "[]".to_string()
                 }
             }
-            SemType::Handle(_) => "Handle".to_string(),
+            SemType::Handle(inner_id) => {
+                if let Some(&inner_ty) = self.types.get(inner_id as usize) {
+                    format!("Handle[{}]", self.type_display_name(inner_ty))
+                } else {
+                    "Handle".to_string()
+                }
+            }
             SemType::Struct(sid) => {
                 self.structs.get(sid as usize).map(|s| s.name.clone()).unwrap_or_else(|| "struct".to_string())
             }
@@ -619,7 +656,13 @@ impl Sema {
             SemType::Flags(fid) => {
                 self.flags.get(fid as usize).map(|f| f.name.clone()).unwrap_or_else(|| "flags".to_string())
             }
-            SemType::FieldRef(_) => "FieldRef".to_string(),
+            SemType::FieldRef(sid) => {
+                if let Some(sdef) = self.structs.get(sid as usize) {
+                    format!("FieldRef[{}]", sdef.name)
+                } else {
+                    "FieldRef".to_string()
+                }
+            }
             SemType::Error => "<error>".to_string(),
         }
     }
@@ -648,7 +691,7 @@ impl Sema {
                     } else {
                         SemType::I64
                     };
-                    let key = format!("Result[{:?}, {:?}]", t, e);
+                    let key = format!("Result[{}, {}]", self.type_display_name(t), self.type_display_name(e));
                     if let Some(&eid) = self.enum_map.get(&key) {
                         SemType::Enum(eid)
                     } else {
@@ -724,7 +767,7 @@ impl Sema {
                             } else {
                                 SemType::I64
                             };
-                            let type_key = format!("Result[{:?}, {:?}]", t, e);
+                            let type_key = format!("Result[{}, {}]", self.type_display_name(t), self.type_display_name(e));
                             if t != SemType::Error && e != SemType::Error && !self.enum_map.contains_key(&type_key) {
                                 let eid = self.enums.len() as u32;
                                 let mut vmap = FxHashMap::default();
@@ -2320,6 +2363,9 @@ pub struct FunctionValidator {
     pub source_map: Option<crate::token::SourceMap>,
     pub current_ret_type: Option<SemType>,
     pub has_debug_calls: bool,
+    pub record_symbols: bool,
+    pub collected_symbols: Vec<LocalSymbol>,
+    pub scope_stack: Vec<u32>,
 }
 
 impl FunctionValidator {
@@ -2331,6 +2377,50 @@ impl FunctionValidator {
             source_map: None,
             current_ret_type: None,
             has_debug_calls: false,
+            record_symbols: false,
+            collected_symbols: Vec::new(),
+            scope_stack: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn push_symbol(
+        &mut self,
+        name: impl Into<String>,
+        def_span: (u32, u32),
+        scope_range: (u32, u32),
+        ty: SemType,
+        mode: PassMode,
+        kind: LocalSymbolKind,
+    ) {
+        if self.record_symbols {
+            self.collected_symbols.push(LocalSymbol {
+                name: name.into(),
+                def_span,
+                scope_range,
+                ty,
+                mode,
+                kind,
+            });
+        }
+    }
+
+    #[inline]
+    pub fn current_scope_end(&self, fallback: u32) -> u32 {
+        self.scope_stack.last().copied().unwrap_or(fallback)
+    }
+
+    pub fn block_end_offset(&self, arena: &AstArena, stmts: List<StmtId>, fallback: u32) -> u32 {
+        let slice = arena.stmt_slice(stmts);
+        if let Some(&last_s) = slice.last() {
+            let sp = self.stmt_span(arena, last_s);
+            if sp.1 > 0 {
+                sp.0 + sp.1
+            } else {
+                fallback
+            }
+        } else {
+            fallback
         }
     }
 
@@ -2480,9 +2570,46 @@ impl FunctionValidator {
             }
             ExprKind::GenericInst(base, _) => self.expr_span(arena, base),
             ExprKind::Spawn(sub) => self.expr_span(arena, sub),
-            ExprKind::If(cond, _, _) => self.expr_span(arena, cond),
-            ExprKind::IfLet(_, expr, _, _) => self.expr_span(arena, expr),
-            ExprKind::Match(expr, _) => self.expr_span(arena, expr),
+            ExprKind::If(cond, then_body, else_body) => {
+                let c_span = self.expr_span(arena, cond);
+                let target_body = if !else_body.is_empty() { else_body } else { then_body };
+                let b_slice = arena.stmt_slice(target_body);
+                let b_end = if let Some(&last_b) = b_slice.last() {
+                    let sp = self.stmt_span(arena, last_b);
+                    sp.0 + sp.1
+                } else {
+                    c_span.0 + c_span.1
+                };
+                (c_span.0, b_end.saturating_sub(c_span.0).max(c_span.1))
+            }
+            ExprKind::IfLet(pat, _expr, then_body, else_body) => {
+                let p_span = self.pattern_span(arena, pat);
+                let target_body = if !else_body.is_empty() { else_body } else { then_body };
+                let b_slice = arena.stmt_slice(target_body);
+                let b_end = if let Some(&last_b) = b_slice.last() {
+                    let sp = self.stmt_span(arena, last_b);
+                    sp.0 + sp.1
+                } else {
+                    p_span.0 + p_span.1
+                };
+                (p_span.0, b_end.saturating_sub(p_span.0).max(p_span.1))
+            }
+            ExprKind::Match(expr, arms) => {
+                let e_span = self.expr_span(arena, expr);
+                let a_slice = arena.match_arm_slice(arms);
+                let a_end = if let Some(last_arm) = a_slice.last() {
+                    let b_slice = arena.stmt_slice(last_arm.body);
+                    if let Some(&last_b) = b_slice.last() {
+                        let sp = self.stmt_span(arena, last_b);
+                        sp.0 + sp.1
+                    } else {
+                        e_span.0 + e_span.1
+                    }
+                } else {
+                    e_span.0 + e_span.1
+                };
+                (e_span.0, a_end.saturating_sub(e_span.0).max(e_span.1))
+            }
             ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) => (0, 0),
         }
     }
@@ -2558,19 +2685,65 @@ impl FunctionValidator {
             StmtKind::Expr(e) => self.expr_span(arena, e),
             StmtKind::Return(Some(e)) => self.expr_span(arena, e),
             StmtKind::Return(None) => (0, 0),
-            StmtKind::Loop { var, range, .. } | StmtKind::ParallelLoop { var, range, .. } => {
+            StmtKind::Loop { var, range, body, .. } | StmtKind::ParallelLoop { var, range, body, .. } => {
                 let rspan = self.expr_span(arena, range);
-                if rspan.1 > 0 {
-                    let start = var.0;
-                    let end = rspan.0 + rspan.1;
-                    (start, end.saturating_sub(start).max(var.1))
+                let body_slice = arena.stmt_slice(body);
+                let body_end = if let Some(&last_b) = body_slice.last() {
+                    let sp = self.stmt_span(arena, last_b);
+                    sp.0 + sp.1
+                } else if rspan.1 > 0 {
+                    rspan.0 + rspan.1
                 } else {
-                    var
+                    var.0 + var.1
+                };
+                (var.0, body_end.saturating_sub(var.0).max(var.1))
+            }
+            StmtKind::Scope { body } => {
+                let slice = arena.stmt_slice(body);
+                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
+                    let f_sp = self.stmt_span(arena, first);
+                    let l_sp = self.stmt_span(arena, last);
+                    (f_sp.0, (l_sp.0 + l_sp.1).saturating_sub(f_sp.0).max(1))
+                } else {
+                    (0, 0)
                 }
             }
-            StmtKind::With { target, .. } => self.expr_span(arena, target),
+            StmtKind::Parallel { body } => {
+                let slice = arena.stmt_slice(body);
+                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
+                    let f_sp = self.stmt_span(arena, first);
+                    let l_sp = self.stmt_span(arena, last);
+                    (f_sp.0, (l_sp.0 + l_sp.1).saturating_sub(f_sp.0).max(1))
+                } else {
+                    (0, 0)
+                }
+            }
+            StmtKind::With { target, body, .. } => {
+                let t_sp = self.expr_span(arena, target);
+                let slice = arena.stmt_slice(body);
+                let b_end = if let Some(&last) = slice.last() {
+                    let sp = self.stmt_span(arena, last);
+                    sp.0 + sp.1
+                } else {
+                    t_sp.0 + t_sp.1
+                };
+                (t_sp.0, b_end.saturating_sub(t_sp.0).max(t_sp.1))
+            }
             StmtKind::Defer(e) => self.expr_span(arena, e),
-            StmtKind::Profile { name, .. } => if name.1 > 0 { name } else { (0, 0) },
+            StmtKind::Profile { name, body } => {
+                let slice = arena.stmt_slice(body);
+                let b_end = if let Some(&last) = slice.last() {
+                    let sp = self.stmt_span(arena, last);
+                    sp.0 + sp.1
+                } else {
+                    name.0 + name.1
+                };
+                if name.1 > 0 {
+                    (name.0, b_end.saturating_sub(name.0).max(name.1))
+                } else {
+                    (0, 0)
+                }
+            }
             _ => (0, 0),
         }
     }
@@ -4811,12 +4984,19 @@ impl FunctionValidator {
                 if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
                     self.push_error_at(src, self.expr_span(arena, cond), "If condition must be a bool".to_string());
                 }
+                let cur_end = self.current_scope_end(0);
+                let then_end = self.block_end_offset(arena, then_body, cur_end);
                 let var_mark = self.vars.len();
+                self.scope_stack.push(then_end);
                 let then_ty = self.infer_block_type(sema, arena, src, then_body);
+                self.scope_stack.pop();
                 self.vars.truncate(var_mark);
                 if !else_body.is_empty() {
+                    let else_end = self.block_end_offset(arena, else_body, cur_end);
                     let else_mark = self.vars.len();
+                    self.scope_stack.push(else_end);
                     let else_ty = self.infer_block_type(sema, arena, src, else_body);
+                    self.scope_stack.pop();
                     self.vars.truncate(else_mark);
                     if !self.types_compatible(sema, then_ty, else_ty) {
                         self.push_error_at(src, self.expr_span(arena, expr_id), format!("If-else branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
@@ -4843,14 +5023,21 @@ impl FunctionValidator {
                 } else {
                     self.infer_expr_type(sema, arena, src, expr)
                 };
+                let cur_end = self.current_scope_end(0);
+                let then_end = self.block_end_offset(arena, then_body, cur_end);
                 let var_mark = self.vars.len();
+                self.scope_stack.push(then_end);
                 self.register_pattern_vars(sema, arena, src, pat, expr_ty);
                 self.check_pattern_type(sema, arena, src, pat, expr_ty);
                 let then_ty = self.infer_block_type(sema, arena, src, then_body);
+                self.scope_stack.pop();
                 self.vars.truncate(var_mark);
                 if !else_body.is_empty() {
+                    let else_end = self.block_end_offset(arena, else_body, cur_end);
                     let else_mark = self.vars.len();
+                    self.scope_stack.push(else_end);
                     let else_ty = self.infer_block_type(sema, arena, src, else_body);
+                    self.scope_stack.pop();
                     self.vars.truncate(else_mark);
                     if !self.types_compatible(sema, then_ty, else_ty) {
                         self.push_error_at(src, self.expr_span(arena, expr_id), format!("If-let branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
@@ -4870,8 +5057,11 @@ impl FunctionValidator {
                     return SemType::Error;
                 }
                 let mut expected_ty = None;
+                let cur_end = self.current_scope_end(0);
                 for arm in arm_slice {
+                    let arm_end = self.block_end_offset(arena, arm.body, cur_end);
                     let var_mark = self.vars.len();
+                    self.scope_stack.push(arm_end);
                     self.register_pattern_vars(sema, arena, src, arm.pat, expr_ty);
                     self.check_pattern_type(sema, arena, src, arm.pat, expr_ty);
                     if let Some(guard) = arm.guard {
@@ -4881,6 +5071,7 @@ impl FunctionValidator {
                         }
                     }
                     let arm_ty = self.infer_block_type(sema, arena, src, arm.body);
+                    self.scope_stack.pop();
                     self.vars.truncate(var_mark);
                     if let Some(exp) = expected_ty {
                         if !self.types_compatible(sema, arm_ty, exp) {
@@ -5132,6 +5323,8 @@ impl FunctionValidator {
                     SemType::I32
                 };
                 self.vars.push(VarInfo::new(src, span, var_ty, PassMode::Own));
+                let scope_end = self.current_scope_end(span.0 + span.1);
+                self.push_symbol(name.to_string(), span, (span.0, scope_end), var_ty, PassMode::Own, LocalSymbolKind::PatternBinding);
             }
             PatternKind::Path(_, _) => {}
             PatternKind::TupleOrCall(vspan, sub_pats) => {
@@ -5179,7 +5372,7 @@ impl FunctionValidator {
         }
     }
 
-    fn check_stmts(
+    pub fn check_stmts(
         &mut self,
         sema: &Sema,
         arena: &AstArena,
@@ -5214,24 +5407,31 @@ impl FunctionValidator {
         let from_source = from_source_span.map(|sp| &src[sp.0 as usize..sp.0 as usize + sp.1 as usize]);
         self.vars.clear();
 
-        {
-            let fdef = &sema.functions[fn_id as usize];
-            for (pspan, pty, mode) in &fdef.params {
-                self.vars.push(VarInfo::new(src, *pspan, *pty, *mode));
-            }
+        let fdef = &sema.functions[fn_id as usize];
+        let func_end = self.scope_stack.last().copied().unwrap_or_else(|| {
+            self.block_end_offset(arena, body, fdef.name_span.0 + fdef.name_span.1)
+        });
 
-            for sp in &fdef.set_params {
-                self.vars.push(VarInfo::new(src, sp.span, sp.ty, PassMode::Borrow));
-            }
+        for (pspan, pty, mode) in &fdef.params {
+            self.vars.push(VarInfo::new(src, *pspan, *pty, *mode));
+            let pname = src[pspan.0 as usize..pspan.0 as usize + pspan.1 as usize].to_string();
+            self.push_symbol(pname, *pspan, (fdef.name_span.0, func_end), *pty, *mode, LocalSymbolKind::Parameter);
         }
 
-        let fdef = &sema.functions[fn_id as usize];
+        for sp in &fdef.set_params {
+            self.vars.push(VarInfo::new(src, sp.span, sp.ty, PassMode::Borrow));
+            let spname = sp.name.clone();
+            self.push_symbol(spname, sp.span, (fdef.name_span.0, func_end), sp.ty, PassMode::Borrow, LocalSymbolKind::SetParameter);
+        }
+
         let ret_type = fdef.ret_type;
         let fname = fdef.name.as_ref();
         let name_span = fdef.name_span;
         self.current_ret_type = Some(ret_type);
 
+        self.scope_stack.push(func_end);
         let flow_status = self.check_stmts(sema, arena, src, body, ret_type, from_source, true, fname);
+        self.scope_stack.pop();
         self.current_ret_type = None;
         if ret_type != SemType::Void && flow_status != FlowStatus::Returns && flow_status != FlowStatus::Diverges {
             self.push_error_at(
@@ -5282,6 +5482,9 @@ impl FunctionValidator {
                     PassMode::Own
                 };
                 self.vars.push(VarInfo::new(src, name, actual_ty, mode));
+                let vname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                let scope_end = self.current_scope_end(name.0 + name.1);
+                self.push_symbol(vname, name, (name.0, scope_end), actual_ty, mode, LocalSymbolKind::Variable);
                 FlowStatus::Fallthrough
             }
             StmtKind::Assign { target, op, value } => {
@@ -5298,6 +5501,8 @@ impl FunctionValidator {
                         self.vars[idx].state = VarState::Init;
                     } else {
                         self.vars.push(VarInfo::new(src, (s, l), val_ty, PassMode::Own));
+                        let scope_end = self.current_scope_end(s + l);
+                        self.push_symbol(name.to_string(), (s, l), (s, scope_end), val_ty, PassMode::Own, LocalSymbolKind::Variable);
                     }
                 } else if let ExprKind::FieldAccess(_base, field_span) = arena.exprs[target.0 as usize] {
                     let target_ty = self.infer_expr_type(sema, arena, src, target);
@@ -5444,17 +5649,28 @@ impl FunctionValidator {
                         self.push_error_at(src, (0, 0), e);
                     }
                 }
-                self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname)
+                let cur_end = self.current_scope_end(0);
+                let b_end = self.block_end_offset(arena, body, cur_end);
+                self.scope_stack.push(b_end);
+                let st = self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
+                self.scope_stack.pop();
+                st
             }
             StmtKind::Loop { var, where_cond, body, range, .. } | StmtKind::ParallelLoop { var, where_cond, body, range, .. } => {
+                let cur_end = self.current_scope_end(0);
+                let loop_body_end = self.block_end_offset(arena, body, cur_end);
                 if var.1 == 0 && range.0 != u32::MAX {
                     let cond_ty = self.infer_expr_type(sema, arena, src, range);
                     if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
                         self.push_error_at(src, self.expr_span(arena, range), format!("Loop condition must be a bool, found {:?}", cond_ty));
                     }
+                    self.scope_stack.push(loop_body_end);
                     self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
+                    self.scope_stack.pop();
                 } else if var.1 == 0 && range.0 == u32::MAX {
+                    self.scope_stack.push(loop_body_end);
                     self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
+                    self.scope_stack.pop();
                 } else {
                     let range_ty = self.infer_expr_type(sema, arena, src, range);
                     let is_int_range = matches!(range_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64);
@@ -5487,6 +5703,9 @@ impl FunctionValidator {
                     };
                     let var_mark = self.vars.len();
                     self.vars.push(VarInfo::new(src, var, loop_var_ty, PassMode::Own));
+                    let vname = src[var.0 as usize..var.0 as usize + var.1 as usize].to_string();
+                    self.push_symbol(vname, var, (var.0, loop_body_end), loop_var_ty, PassMode::Own, LocalSymbolKind::LoopVariable);
+                    self.scope_stack.push(loop_body_end);
                     if let Some(wc) = where_cond {
                         let cond_ty = self.infer_expr_type(sema, arena, src, wc);
                         if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
@@ -5494,6 +5713,7 @@ impl FunctionValidator {
                         }
                     }
                     self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
+                    self.scope_stack.pop();
                     self.vars.truncate(var_mark);
                 }
                 FlowStatus::Fallthrough
@@ -5534,6 +5754,8 @@ impl FunctionValidator {
                             if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
                                 self.push_error_at(src, self.expr_span(arena, cond), "If condition must be a bool".to_string());
                             }
+                            let cur_end = self.current_scope_end(0);
+                            let then_end = self.block_end_offset(arena, then_body, cur_end);
                             let var_mark = self.vars.len();
                             let mut saved_states = [VarState::Init; 64];
                             let use_stack = var_mark <= 64;
@@ -5543,7 +5765,9 @@ impl FunctionValidator {
                                     saved_states[i] = self.vars[i].state;
                                 }
                             }
+                            self.scope_stack.push(then_end);
                             let then_status = self.check_stmts(sema, arena, src, then_body, ret_type, from_source, is_last, fname);
+                            self.scope_stack.pop();
                             self.vars.truncate(var_mark);
                             let mut then_states = [VarState::Init; 64];
                             let then_vec = if !use_stack { self.vars.clone() } else { Vec::new() };
@@ -5556,7 +5780,10 @@ impl FunctionValidator {
                                 self.vars = saved_vec.clone();
                             }
                             let else_status = if !else_body.is_empty() {
+                                let else_end = self.block_end_offset(arena, else_body, cur_end);
+                                self.scope_stack.push(else_end);
                                 let st = self.check_stmts(sema, arena, src, else_body, ret_type, from_source, is_last, fname);
+                                self.scope_stack.pop();
                                 self.vars.truncate(var_mark);
                                 st
                             } else {
@@ -5618,14 +5845,21 @@ impl FunctionValidator {
                             } else {
                                 self.infer_expr_type(sema, arena, src, expr)
                             };
+                            let cur_end = self.current_scope_end(0);
+                            let then_end = self.block_end_offset(arena, then_body, cur_end);
                             let var_mark = self.vars.len();
+                            self.scope_stack.push(then_end);
                             self.register_pattern_vars(sema, arena, src, pat, expr_ty);
                             self.check_pattern_type(sema, arena, src, pat, expr_ty);
                             let then_status = self.check_stmts(sema, arena, src, then_body, ret_type, from_source, is_last, fname);
+                            self.scope_stack.pop();
                             self.vars.truncate(var_mark);
                             let else_status = if !else_body.is_empty() {
+                                let else_end = self.block_end_offset(arena, else_body, cur_end);
                                 let else_mark = self.vars.len();
+                                self.scope_stack.push(else_end);
                                 let st = self.check_stmts(sema, arena, src, else_body, ret_type, from_source, is_last, fname);
+                                self.scope_stack.pop();
                                 self.vars.truncate(else_mark);
                                 st
                             } else {
@@ -5641,8 +5875,11 @@ impl FunctionValidator {
                             let expr_ty = self.infer_expr_type(sema, arena, src, expr);
                             let arm_slice = arena.match_arm_slice(arms);
                             let mut all_return = !arm_slice.is_empty();
+                            let cur_end = self.current_scope_end(0);
                             for arm in arm_slice {
+                                let arm_end = self.block_end_offset(arena, arm.body, cur_end);
                                 let var_mark = self.vars.len();
+                                self.scope_stack.push(arm_end);
                                 self.register_pattern_vars(sema, arena, src, arm.pat, expr_ty);
                                 self.check_pattern_type(sema, arena, src, arm.pat, expr_ty);
                                 if let Some(guard) = arm.guard {
@@ -5652,6 +5889,7 @@ impl FunctionValidator {
                                     }
                                 }
                                 let arm_status = self.check_stmts(sema, arena, src, arm.body, ret_type, from_source, is_last, fname);
+                                self.scope_stack.pop();
                                 self.vars.truncate(var_mark);
                                 if arm_status != FlowStatus::Returns && arm_status != FlowStatus::Diverges {
                                     all_return = false;

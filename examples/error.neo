@@ -1,10 +1,13 @@
+struct Test:
+    a: f32
+
 enum Error:
     A
     B
 
-fn open_connection() -> Result[f32, Error]:
-    if 1 > 2:
-        Result.Ok(32.2)
+fn open_connection() -> Result[Test, Error]:
+    if true:
+        Result.Ok(Test(a: 32.2))
     else:
         Result.Err(Error.A)
 
@@ -13,6 +16,7 @@ fn main():
     debug(result)
     match result:
         Result.Ok(v):
-            print(v)
+            # printing garbage values?
+            debug(v)
         Result.Err(e):
             debug(e)

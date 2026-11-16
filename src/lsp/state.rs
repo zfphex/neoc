@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::ast::*;
 use crate::lexer::Lexer;
 use crate::parser::{Parser, ParserScratch};
-use crate::sema::{SemType, Sema};
+use crate::sema::{FunctionValidator, LocalSymbolKind, PassMode, SemType, Sema, VarInfo};
 use crate::token::{TokenKind, Tokens};
 use super::protocol::{diagnostic_severity, path_to_uri, uri_to_path};
 
@@ -92,6 +92,8 @@ pub struct LocalScopeItem {
     pub ty_str: String,
     pub span: (u32, u32),
     pub is_param: bool,
+    pub is_mut: bool,
+    pub scope_range: (u32, u32),
 }
 
 pub fn find_enclosing_function_scope(
@@ -148,80 +150,76 @@ pub fn find_enclosing_function_scope(
 
     let did = enclosing_did?;
     let (func_start, func_end) = func_range?;
-    let mut items = Vec::new();
+
+    let mut validator = FunctionValidator::new();
+    validator.record_symbols = true;
+    validator.scope_stack.push(func_end);
+    validator.file_name = analysis.sema.file_name.clone();
+    validator.source_map = analysis.sema.source_map.clone();
 
     let decl = &analysis.arena.decls[did.0 as usize];
     match decl {
-        DeclKind::Function { params, set_params, .. } => {
-            for p in analysis.arena.param_slice(*params) {
-                let p_name = analysis.combined_src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
-                let sem_ty = analysis.sema.resolve_ast_type(&analysis.arena, &analysis.combined_src, p.ty);
-                let ty_str = format_sem_type(&analysis.sema, sem_ty);
-                let full_ty = if p.is_mut {
-                    format!("mut {}", ty_str)
-                } else if p.is_own {
-                    format!("own {}", ty_str)
-                } else {
-                    ty_str
-                };
-                items.push(LocalScopeItem {
-                    name: p_name,
-                    kind_label: "parameter",
-                    ty_str: full_ty,
-                    span: p.name,
-                    is_param: true,
-                });
-            }
-            for sp in analysis.arena.set_param_slice(*set_params) {
-                let sp_name = analysis.combined_src[sp.name.0 as usize..sp.name.0 as usize + sp.name.1 as usize].to_string();
-                let sem_ty = analysis.sema.resolve_ast_type(&analysis.arena, &analysis.combined_src, sp.ty);
-                let ty_str = format_sem_type(&analysis.sema, sem_ty);
-                items.push(LocalScopeItem {
-                    name: sp_name,
-                    kind_label: "set parameter",
-                    ty_str,
-                    span: sp.name,
-                    is_param: true,
-                });
+        DeclKind::Function { name, body, .. } => {
+            if let Some(stmts) = body.as_parsed() {
+                let fname = &analysis.combined_src[name.0 as usize..name.0 as usize + name.1 as usize];
+                if let Some(&fid) = analysis.sema.fn_map.get(fname) {
+                    validator.validate_function(&analysis.sema, &analysis.arena, &analysis.combined_src, fid, stmts);
+                }
             }
         }
-        DeclKind::Sys { params, .. } | DeclKind::Pipeline { params, .. } => {
-            for p in analysis.arena.param_slice(*params) {
-                let p_name = analysis.combined_src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
-                let sem_ty = analysis.sema.resolve_ast_type(&analysis.arena, &analysis.combined_src, p.ty);
-                let ty_str = format_sem_type(&analysis.sema, sem_ty);
-                items.push(LocalScopeItem {
-                    name: p_name,
-                    kind_label: "parameter",
-                    ty_str,
-                    span: p.name,
-                    is_param: true,
-                });
+        DeclKind::Sys { name, params, body } => {
+            if let Some(stmts) = body.as_parsed() {
+                let sys_name = &analysis.combined_src[name.0 as usize..name.0 as usize + name.1 as usize];
+                for p in analysis.arena.param_slice(*params) {
+                    let pname = analysis.combined_src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
+                    let sem_ty = analysis.sema.resolve_ast_type(&analysis.arena, &analysis.combined_src, p.ty);
+                    let mode = if p.is_own { PassMode::Own } else if p.is_mut { PassMode::BorrowMut } else { PassMode::Borrow };
+                    validator.vars.push(VarInfo::new(&analysis.combined_src, p.name, sem_ty, mode));
+                    validator.push_symbol(pname, p.name, (func_start, func_end), sem_ty, mode, LocalSymbolKind::Parameter);
+                }
+                validator.current_ret_type = Some(SemType::Void);
+                let _ = validator.check_stmts(&analysis.sema, &analysis.arena, &analysis.combined_src, stmts, SemType::Void, None, false, sys_name);
+            }
+        }
+        DeclKind::Pipeline { name, body, .. } => {
+            if let Some(stmts) = body.as_parsed() {
+                let pipe_name = &analysis.combined_src[name.0 as usize..name.0 as usize + name.1 as usize];
+                if let Some(&fid) = analysis.sema.fn_map.get(pipe_name) {
+                    validator.validate_function(&analysis.sema, &analysis.arena, &analysis.combined_src, fid, stmts);
+                }
             }
         }
         _ => return None,
     }
 
-    for (idx, tok) in analysis.tokens.as_slice().iter().enumerate() {
-        let s = tok.start();
-        if s >= func_start && s <= func_end {
-            if tok.kind() == TokenKind::Ident && idx + 1 < analysis.tokens.len() {
-                let next = analysis.tokens.get(idx + 1);
-                if next.kind() == TokenKind::Eq {
-                    let var_name = analysis.combined_src[s as usize..s as usize + tok.len() as usize].to_string();
-                    if !items.iter().any(|it| it.name == var_name) {
-                        items.push(LocalScopeItem {
-                            name: var_name,
-                            kind_label: "local variable",
-                            ty_str: String::new(),
-                            span: (s, tok.len()),
-                            is_param: false,
-                        });
-                    }
-                }
-            }
+    let mut matched_symbols = Vec::new();
+    for sym in validator.collected_symbols {
+        if offset >= sym.scope_range.0 && offset <= sym.scope_range.1 {
+            matched_symbols.push(sym);
         }
     }
+
+    // Sort so innermost scope comes first (smallest scope range length), with later definitions preferred on equal scope
+    matched_symbols.sort_by(|a, b| {
+        let len_a = a.scope_range.1.saturating_sub(a.scope_range.0);
+        let len_b = b.scope_range.1.saturating_sub(b.scope_range.0);
+        len_a.cmp(&len_b).then_with(|| b.def_span.0.cmp(&a.def_span.0))
+    });
+
+    let items: Vec<LocalScopeItem> = matched_symbols.into_iter().map(|sym| {
+        let is_mut = sym.mode == PassMode::BorrowMut;
+        let is_param = sym.kind == LocalSymbolKind::Parameter || sym.kind == LocalSymbolKind::SetParameter;
+        let ty_str = format_sem_type(&analysis.sema, sym.ty);
+        LocalScopeItem {
+            name: sym.name,
+            kind_label: sym.kind.label(),
+            ty_str,
+            span: sym.def_span,
+            is_param,
+            is_mut,
+            scope_range: sym.scope_range,
+        }
+    }).collect();
 
     Some(items)
 }
