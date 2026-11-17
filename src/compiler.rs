@@ -8692,6 +8692,30 @@ impl<'a> Compiler<'a> {
                         self.asm.add_rsp_imm(stack_bytes);
                         let ret_ty = self.sema.functions[fid as usize].ret_type;
                         if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+                            if let SemType::Enum(eid) = ret_ty {
+                                if (eid as usize) < self.sema.enums.len() {
+                                    let edef = &self.sema.enums[eid as usize];
+                                    for v in &edef.variants {
+                                        if let Some(SemType::Struct(sid)) = v.payload_types.first() {
+                                            let sdef = &self.sema.structs[*sid as usize];
+                                            let copy_size = ((sdef.total_size.max(8) + 15) as u32) & !15;
+                                            let next_lbl = self.asm.new_label();
+                                            self.asm.cmp_reg_imm32(Reg::Rax, v.discriminant as i32);
+                                            self.asm.emit_jcc_to(Cond::NotEq, BranchTarget::Jump(next_lbl));
+
+                                            let payload_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                                            self.asm.lea_reg_mem(Reg::R11, Reg::Rbp, -payload_off);
+                                            let chunks = (copy_size / 8) as i32;
+                                            for c in 0..chunks {
+                                                self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, c * 8);
+                                                self.asm.mov_mem_reg(Reg::R11, c * 8, Reg::R10);
+                                            }
+                                            self.asm.mov_reg_reg(Reg::Rdx, Reg::R11);
+                                            self.asm.bind_label(next_lbl);
+                                        }
+                                    }
+                                }
+                            }
                             let struct_off = self.reg_alloc.alloc_stack_bytes(16);
                             self.asm.lea_reg_mem(Reg::R8, Reg::Rbp, -struct_off);
                             self.asm.mov_mem_reg(Reg::R8, 0, Reg::Rax);
@@ -9727,6 +9751,30 @@ impl<'a> Compiler<'a> {
                     self.asm.add_rsp_imm(stack_bytes);
                     let ret_ty = self.sema.functions[fid as usize].ret_type;
                     if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+                        if let SemType::Enum(eid) = ret_ty {
+                            if (eid as usize) < self.sema.enums.len() {
+                                let edef = &self.sema.enums[eid as usize];
+                                for v in &edef.variants {
+                                    if let Some(SemType::Struct(sid)) = v.payload_types.first() {
+                                        let sdef = &self.sema.structs[*sid as usize];
+                                        let copy_size = ((sdef.total_size.max(8) + 15) as u32) & !15;
+                                        let next_lbl = self.asm.new_label();
+                                        self.asm.cmp_reg_imm32(Reg::Rax, v.discriminant as i32);
+                                        self.asm.emit_jcc_to(Cond::NotEq, BranchTarget::Jump(next_lbl));
+
+                                        let payload_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                                        self.asm.lea_reg_mem(Reg::R11, Reg::Rbp, -payload_off);
+                                        let chunks = (copy_size / 8) as i32;
+                                        for c in 0..chunks {
+                                            self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, c * 8);
+                                            self.asm.mov_mem_reg(Reg::R11, c * 8, Reg::R10);
+                                        }
+                                        self.asm.mov_reg_reg(Reg::Rdx, Reg::R11);
+                                        self.asm.bind_label(next_lbl);
+                                    }
+                                }
+                            }
+                        }
                         let struct_off = self.reg_alloc.alloc_stack_bytes(16);
                         self.asm.lea_reg_mem(Reg::R8, Reg::Rbp, -struct_off);
                         self.asm.mov_mem_reg(Reg::R8, 0, Reg::Rax);

@@ -433,3 +433,37 @@ fn main():
     let result = run_jit(src);
     assert_eq!(result, 0);
 }
+
+#[test]
+fn test_result_with_struct_payload_debug_jit() {
+    let src = r#"
+struct Test:
+    a: f32
+
+enum Error:
+    A
+    B
+
+fn open_connection() -> Result[Test, Error]:
+    if true:
+        Result.Ok(Test(a: 32.2))
+    else:
+        Result.Err(Error.A)
+
+fn main() -> i64:
+    result = open_connection()
+    debug(result)
+    match result:
+        Result.Ok(v):
+            debug(v)
+            if v.a > 32.0:
+                return 42
+            return 1
+        Result.Err(e):
+            debug(e)
+            return 0
+    return 2
+"#;
+    let result = run_jit(src);
+    assert_eq!(result, 42);
+}

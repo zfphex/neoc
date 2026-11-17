@@ -234,6 +234,42 @@ fn main() -> i32:
 }
 
 #[test]
+fn test_enum_return_with_struct_payload_abi_and_stack_preservation() {
+    let src = r#"
+struct Test:
+    a: f32
+
+enum Error:
+    A
+    B
+
+fn open_connection() -> Result[Test, Error]:
+    if true:
+        return Result.Ok(Test(a: 32.2))
+    else:
+        return Result.Err(Error.A)
+
+fn clobber_stack(a: i32, b: i32, c: i32, d: i32) -> i32:
+    return a + b + c + d
+
+fn main() -> i32:
+    result = open_connection()
+    _ = clobber_stack(99, 88, 77, 66)
+    match result:
+        Result.Ok(v):
+            if v.a > 32.0:
+                return 42
+            return 1
+        Result.Err(e):
+            return 0
+    return 2
+"#;
+    let (code, errors) = run_source(src);
+    assert!(errors.is_empty(), "Errors: {:?}", errors);
+    assert_eq!(code, 42);
+}
+
+#[test]
 fn test_slice_return_abi_and_stack_preservation() {
     let src = r#"
 struct Buffer:

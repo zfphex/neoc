@@ -256,7 +256,15 @@ pub fn format_debug_value_recursive(
                                         out.push_str(&format!("{}.{}", display_ename, vname));
                                         if v.payload_type_id != 0 {
                                             out.push('(');
-                                            let payload_ptr = unsafe { base.add(8) };
+                                            let is_struct_payload = view
+                                                .get_type(v.payload_type_id)
+                                                .map(|pt| pt.kind == crate::reflection::TYPE_KIND_STRUCT)
+                                                .unwrap_or(false);
+                                            let payload_ptr = if is_struct_payload {
+                                                unsafe { *(base.add(8) as *const *const u8) }
+                                            } else {
+                                                unsafe { base.add(8) }
+                                            };
                                             format_debug_value_recursive(
                                                 payload_ptr,
                                                 v.payload_type_id,
