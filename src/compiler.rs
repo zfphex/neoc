@@ -10,6 +10,8 @@ use crate::x86_64::{Assembler, BranchTarget, Cond, Reg, RegAlloc, VarLoc};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 
+pub const RET_REGS_X86: [Reg; 4] = [Reg::Rax, Reg::Rdx, Reg::R8, Reg::R9];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dest {
     Reg(Reg),
@@ -320,6 +322,8 @@ pub struct Compiler<'a> {
     current_func_span_id: Option<u32>,
     pub active_field_unrolls: Vec<ActiveFieldUnroll>,
     pub current_func_id: Option<u32>,
+    sret_slot: Option<i32>,
+    current_sret_buffer: Option<i32>,
     pub string_arena: StringArena,
     pub string_map: FxHashMap<&'static str, *const u8>,
     var_map: FlatVarMap<&'a str, VarLoc>,
@@ -389,6 +393,8 @@ impl<'a> Compiler<'a> {
             current_func_span_id: None,
             active_field_unrolls: Vec::new(),
             current_func_id: None,
+            sret_slot: None,
+            current_sret_buffer: None,
             string_arena: StringArena::new(),
             string_map: FxHashMap::default(),
             var_map: FlatVarMap::new(),
@@ -2049,11 +2055,11 @@ impl<'a> Compiler<'a> {
                     self.collect_calls_in_expr(ie, called);
                 }
             }
-            StmtKind::Assign { value, .. } => {
+            StmtKind::Assign { value, .. } | StmtKind::MultiAssign { value, .. } => {
                 self.collect_calls_in_expr(value, called);
             }
-            StmtKind::Return(opt_e) => {
-                if let Some(e) = opt_e {
+            StmtKind::Return(expr_list) => {
+                for &e in self.arena.expr_slice(expr_list) {
                     self.collect_calls_in_expr(e, called);
                 }
             }
@@ -2172,8 +2178,12 @@ impl<'a> Compiler<'a> {
         }
         match self.arena.stmts[stmt_id.0 as usize] {
             StmtKind::VarDecl { init, .. } => init.map_or(false, |ie| self.has_calls_in_expr(ie)),
-            StmtKind::Assign { value, .. } => self.has_calls_in_expr(value),
-            StmtKind::Return(opt_e) => opt_e.map_or(false, |e| self.has_calls_in_expr(e)),
+            StmtKind::Assign { value, .. } | StmtKind::MultiAssign { value, .. } => {
+                self.has_calls_in_expr(value)
+            }
+            StmtKind::Return(expr_list) => {
+                self.arena.expr_slice(expr_list).iter().any(|&e| self.has_calls_in_expr(e))
+            }
             StmtKind::Expr(e) | StmtKind::Defer(e) => self.has_calls_in_expr(e),
             StmtKind::Scope { body } | StmtKind::Profile { body, .. } => {
                 self.has_calls_in_stmts(body)
@@ -2318,6 +2328,15 @@ impl<'a> Compiler<'a> {
                     add_unique_name(names, name_count, vname);
                 }
             }
+            StmtKind::MultiAssign { targets, value } => {
+                for target in self.arena.multi_target_slice(targets) {
+                    if !target.is_wildcard && target.name.1 > 0 {
+                        let vname = &self.src[target.name.0 as usize..target.name.0 as usize + target.name.1 as usize];
+                        add_unique_name(names, name_count, vname);
+                    }
+                }
+                self.collect_vars_in_expr(value, names, name_count, anon_count);
+            }
             StmtKind::Scope { body }
             | StmtKind::Parallel { body }
             | StmtKind::Profile { body, .. } => {
@@ -2422,12 +2441,9 @@ impl<'a> Compiler<'a> {
             return false;
         }
         match self.arena.stmts[stmt_id.0 as usize] {
-            StmtKind::Return(opt_e) => {
-                if let Some(e) = opt_e {
-                    self.is_pure_leaf_expr(e)
-                } else {
-                    true
-                }
+            StmtKind::Return(expr_list) => {
+                let slice = self.arena.expr_slice(expr_list);
+                slice.len() <= 1 && slice.iter().all(|&e| self.is_pure_leaf_expr(e))
             }
             StmtKind::Expr(e) => self.is_pure_leaf_expr(e),
             _ => false,
@@ -2563,8 +2579,17 @@ impl<'a> Compiler<'a> {
                 }
                 self.scan_expr_usage(value, loop_depth);
             }
-            StmtKind::Return(opt_e) => {
-                if let Some(e) = opt_e {
+            StmtKind::MultiAssign { targets, value } => {
+                for target in self.arena.multi_target_slice(targets) {
+                    if !target.is_wildcard && target.name.1 > 0 {
+                        let vname = &self.src[target.name.0 as usize..target.name.0 as usize + target.name.1 as usize];
+                        self.reassigned_vars.insert(vname);
+                    }
+                }
+                self.scan_expr_usage(value, loop_depth);
+            }
+            StmtKind::Return(expr_list) => {
+                for &e in self.arena.expr_slice(expr_list) {
                     self.scan_expr_usage(e, loop_depth);
                 }
             }
@@ -2795,7 +2820,10 @@ impl<'a> Compiler<'a> {
                 }
                 self.can_cond_lower_micro(range) && self.can_stmts_lower_micro(body)
             }
-            StmtKind::Return(value) => value.map_or(true, |v| self.can_expr_lower_micro(v)),
+            StmtKind::Return(value) => {
+                let slice = self.arena.expr_slice(value);
+                slice.len() <= 1 && slice.iter().all(|&v| self.can_expr_lower_micro(v))
+            }
             StmtKind::Expr(e) => {
                 if let ExprKind::If(cond, then_b, else_b) = self.arena.exprs[e.0 as usize] {
                     self.can_cond_lower_micro(cond)
@@ -3009,7 +3037,8 @@ impl<'a> Compiler<'a> {
                 self.lower_cond_to_micro(range, body_lbl, true, mfunc, var_map);
             }
             StmtKind::Return(value) => {
-                let ret_v = value.map(|v| self.lower_expr_to_micro(v, mfunc, var_map));
+                let slice = self.arena.expr_slice(value);
+                let ret_v = slice.first().map(|&v| self.lower_expr_to_micro(v, mfunc, var_map));
                 mfunc.emit(MicroOpKind::Ret(ret_v));
             }
             StmtKind::Expr(e) => {
@@ -3230,6 +3259,8 @@ impl<'a> Compiler<'a> {
         self.scope_tasks.clear();
         self.reg_alloc.reset();
         self.scratch_top = 0;
+        self.sret_slot = None;
+        self.current_sret_buffer = None;
         self.analyze_var_usage(body);
 
         let func_span_id = if self.profiling_enabled && self.auto_profile_functions {
@@ -3282,6 +3313,16 @@ impl<'a> Compiler<'a> {
             }
         };
         self.current_frame_plan = Some(plan);
+
+        if !is_pure_leaf {
+            if let Some(fdef) = self.sema.functions.get(func_id as usize) {
+                if fdef.ret_types.len() > 4 {
+                    let slot = self.reg_alloc.alloc_stack_bytes(8);
+                    self.asm.mov_mem_reg(Reg::Rbp, -slot, Reg::R10);
+                    self.sret_slot = Some(slot);
+                }
+            }
+        }
 
         if is_pure_leaf {
             for (i, p) in param_slice.iter().enumerate() {
@@ -4969,60 +5010,291 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            StmtKind::Return(opt_expr) => {
-                let ret_ty = self
+            StmtKind::Return(expr_list) => {
+                let ret_exprs = self.arena.expr_slice(expr_list);
+                let fdef = self
                     .current_func_id
-                    .and_then(|fid| self.sema.functions.get(fid as usize))
-                    .map(|f| f.ret_type);
-                let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
-                if let Some(expr) = opt_expr {
-                    if is_two_word {
-                        let res_reg = self.compile_expr_with_type(expr, ret_ty);
-                        self.asm.mov_reg_mem(Reg::Rdx, res_reg, 8);
-                        self.asm.mov_reg_mem(Reg::Rax, res_reg, 0);
+                    .and_then(|fid| self.sema.functions.get(fid as usize));
+                let is_multi = fdef.map_or(false, |f| f.ret_types.len() > 1);
+
+                if is_multi {
+                    let n = ret_exprs.len();
+                    let mut temp_slots = Vec::with_capacity(n);
+                    for (i, &e) in ret_exprs.iter().enumerate() {
+                        let expected_ty = fdef.and_then(|f| f.ret_types.get(i).copied());
+                        let r = self.compile_expr_with_type(e, expected_ty);
+                        let slot = self.reg_alloc.alloc_stack_bytes(8);
+                        self.asm.mov_mem_reg(Reg::Rbp, -slot, r);
+                        temp_slots.push(slot);
+                    }
+                    if n <= 4 {
+                        for (i, &slot) in temp_slots.iter().enumerate() {
+                            self.asm.mov_reg_mem(RET_REGS_X86[i], Reg::Rbp, -slot);
+                        }
+                        if !self.scope_cleanups.is_empty() {
+                            for i in 0..n {
+                                self.asm.push_reg(RET_REGS_X86[i]);
+                            }
+                            for cleanup in self.scope_cleanups.clone().iter().rev() {
+                                self.emit_cleanup(cleanup);
+                            }
+                            for i in (0..n).rev() {
+                                self.asm.pop_reg(RET_REGS_X86[i]);
+                            }
+                        }
+                        if let Some(span_id) = self.current_func_span_id {
+                            let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                            for i in 0..n {
+                                self.asm.push_reg(RET_REGS_X86[i]);
+                            }
+                            self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
+                            self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
+                            self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
+                            self.asm.emit_u8(0x48);
+                            self.asm.emit_u8(0x83);
+                            self.asm.emit_u8(0xEC);
+                            self.asm.emit_u8(0x20);
+                            self.asm.call_reg(Reg::R11);
+                            self.asm.emit_u8(0x48);
+                            self.asm.emit_u8(0x83);
+                            self.asm.emit_u8(0xC4);
+                            self.asm.emit_u8(0x20);
+                            for i in (0..n).rev() {
+                                self.asm.pop_reg(RET_REGS_X86[i]);
+                            }
+                        }
                     } else {
-                        self.compile_expr_to(expr, Dest::Return, ret_ty);
+                        // Sret mode: pointer is in sret_slot
+                        if let Some(slot) = self.sret_slot {
+                            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -slot);
+                            for (i, &tslot) in temp_slots.iter().enumerate() {
+                                self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -tslot);
+                                self.asm.mov_mem_reg(Reg::R10, (i as i32) * 8, Reg::R11);
+                            }
+                        }
+                        if !self.scope_cleanups.is_empty() {
+                            for cleanup in self.scope_cleanups.clone().iter().rev() {
+                                self.emit_cleanup(cleanup);
+                            }
+                        }
+                        if let Some(span_id) = self.current_func_span_id {
+                            let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                            self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
+                            self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
+                            self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
+                            self.asm.emit_u8(0x48);
+                            self.asm.emit_u8(0x83);
+                            self.asm.emit_u8(0xEC);
+                            self.asm.emit_u8(0x20);
+                            self.asm.call_reg(Reg::R11);
+                            self.asm.emit_u8(0x48);
+                            self.asm.emit_u8(0x83);
+                            self.asm.emit_u8(0xC4);
+                            self.asm.emit_u8(0x20);
+                        }
                     }
                 } else {
-                    self.asm.mov_reg_imm64(Reg::Rax, 0);
-                }
-                if !self.scope_cleanups.is_empty() {
-                    self.asm.push_reg(Reg::Rax);
-                    if is_two_word {
-                        self.asm.push_reg(Reg::Rdx);
+                    let ret_ty = fdef.map(|f| f.ret_type);
+                    let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+                    if let Some(&expr) = ret_exprs.first() {
+                        if is_two_word {
+                            let res_reg = self.compile_expr_with_type(expr, ret_ty);
+                            self.asm.mov_reg_mem(Reg::Rdx, res_reg, 8);
+                            self.asm.mov_reg_mem(Reg::Rax, res_reg, 0);
+                        } else {
+                            self.compile_expr_to(expr, Dest::Return, ret_ty);
+                        }
+                    } else {
+                        self.asm.mov_reg_imm64(Reg::Rax, 0);
                     }
-                    for cleanup in self.scope_cleanups.clone().iter().rev() {
-                        self.emit_cleanup(cleanup);
+                    if !self.scope_cleanups.is_empty() {
+                        self.asm.push_reg(Reg::Rax);
+                        if is_two_word {
+                            self.asm.push_reg(Reg::Rdx);
+                        }
+                        for cleanup in self.scope_cleanups.clone().iter().rev() {
+                            self.emit_cleanup(cleanup);
+                        }
+                        if is_two_word {
+                            self.asm.pop_reg(Reg::Rdx);
+                        }
+                        self.asm.pop_reg(Reg::Rax);
                     }
-                    if is_two_word {
-                        self.asm.pop_reg(Reg::Rdx);
+                    if let Some(span_id) = self.current_func_span_id {
+                        let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
+                        self.asm.push_reg(Reg::Rax);
+                        if is_two_word {
+                            self.asm.push_reg(Reg::Rdx);
+                        }
+                        self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
+                        self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
+                        self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xEC);
+                        self.asm.emit_u8(0x20);
+                        self.asm.call_reg(Reg::R11);
+                        self.asm.emit_u8(0x48);
+                        self.asm.emit_u8(0x83);
+                        self.asm.emit_u8(0xC4);
+                        self.asm.emit_u8(0x20);
+                        if is_two_word {
+                            self.asm.pop_reg(Reg::Rdx);
+                        }
+                        self.asm.pop_reg(Reg::Rax);
                     }
-                    self.asm.pop_reg(Reg::Rax);
-                }
-                if let Some(span_id) = self.current_func_span_id {
-                    let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
-                    self.asm.push_reg(Reg::Rax);
-                    if is_two_word {
-                        self.asm.push_reg(Reg::Rdx);
-                    }
-                    self.asm.mov_reg_imm64(Reg::Rdi, span_id as u64);
-                    self.asm.mov_reg_imm64(Reg::Rcx, span_id as u64);
-                    self.asm.mov_reg_imm64(Reg::R11, exit_addr as u64);
-                    self.asm.emit_u8(0x48);
-                    self.asm.emit_u8(0x83);
-                    self.asm.emit_u8(0xEC);
-                    self.asm.emit_u8(0x20);
-                    self.asm.call_reg(Reg::R11);
-                    self.asm.emit_u8(0x48);
-                    self.asm.emit_u8(0x83);
-                    self.asm.emit_u8(0xC4);
-                    self.asm.emit_u8(0x20);
-                    if is_two_word {
-                        self.asm.pop_reg(Reg::Rdx);
-                    }
-                    self.asm.pop_reg(Reg::Rax);
                 }
                 self.emit_epilogue();
+            }
+            StmtKind::MultiAssign { targets, value } => {
+                let targets_slice = self.arena.multi_target_slice(targets);
+                let n = targets_slice.len();
+
+                let rhs_ty = self.infer_expr_sem_type(value);
+                let ret_types: Vec<SemType> = match rhs_ty {
+                    Some(SemType::Multi(fid)) => {
+                        self.sema.functions.get(fid as usize).map(|f| f.ret_types.clone()).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+
+                if n <= 4 {
+                    self.compile_expr(value);
+
+                    for (i, target) in targets_slice.iter().enumerate() {
+                        if target.is_wildcard || target.name.1 == 0 {
+                            continue;
+                        }
+                        let vname = &self.src[target.name.0 as usize..target.name.0 as usize + target.name.1 as usize];
+                        if vname == "_" {
+                            continue;
+                        }
+
+                        let loc = if let Some(&loc) = self.var_map.get(vname) {
+                            loc
+                        } else {
+                            let l = self.reg_alloc.alloc_var();
+                            self.var_map.insert(vname, l);
+                            l
+                        };
+
+                        self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
+                        let expected_ty = if let Some(&ty) = ret_types.get(i) {
+                            self.var_types.insert(vname, ty);
+                            Some(ty)
+                        } else if let Some(type_id) = target.ty {
+                            let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
+                            self.var_types.insert(vname, resolved);
+                            Some(resolved)
+                        } else {
+                            None
+                        };
+
+                        let ret_reg = RET_REGS_X86[i];
+                        match loc {
+                            VarLoc::Register(r) => {
+                                if r != ret_reg {
+                                    self.asm.mov_reg_reg(r, ret_reg);
+                                }
+                            }
+                            VarLoc::Stack(off) => {
+                                self.asm.mov_mem_reg(Reg::Rbp, -off, ret_reg);
+                            }
+                        }
+
+                        if let Some(ty) = expected_ty {
+                            if let Some(tname) = self.sema.type_name_of(ty) {
+                                if let Some(bind) = self.sema.find_drop_binding(tname) {
+                                    if let Some(drop_fn_name) = bind
+                                        .resolve_exit_for_method(Some("drop"))
+                                        .or_else(|| bind.resolve_exit_for_method(None))
+                                    {
+                                        if let Some(&drop_fid) = self.sema.fn_map.get(drop_fn_name) {
+                                            let flag_offset = self.reg_alloc.alloc_stack_bytes(8);
+                                            self.drop_flags.insert(vname, flag_offset);
+                                            self.asm.mov_reg_imm64(Reg::R11, 1);
+                                            self.asm.mov_mem_reg(Reg::Rbp, -flag_offset, Reg::R11);
+                                            self.scope_cleanups.push(ScopeCleanup::DropVar {
+                                                var_name: target.name,
+                                                drop_fid,
+                                                flag_offset,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let buf_bytes = (n as u32) * 8;
+                    let buf_off = self.reg_alloc.alloc_stack_bytes(buf_bytes);
+                    self.current_sret_buffer = Some(buf_off);
+
+                    self.compile_expr(value);
+
+                    for (i, target) in targets_slice.iter().enumerate() {
+                        if target.is_wildcard || target.name.1 == 0 {
+                            continue;
+                        }
+                        let vname = &self.src[target.name.0 as usize..target.name.0 as usize + target.name.1 as usize];
+                        if vname == "_" {
+                            continue;
+                        }
+
+                        let loc = if let Some(&loc) = self.var_map.get(vname) {
+                            loc
+                        } else {
+                            let l = self.reg_alloc.alloc_var();
+                            self.var_map.insert(vname, l);
+                            l
+                        };
+
+                        self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
+                        let expected_ty = if let Some(&ty) = ret_types.get(i) {
+                            self.var_types.insert(vname, ty);
+                            Some(ty)
+                        } else if let Some(type_id) = target.ty {
+                            let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
+                            self.var_types.insert(vname, resolved);
+                            Some(resolved)
+                        } else {
+                            None
+                        };
+
+                        self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -buf_off + (i as i32) * 8);
+                        match loc {
+                            VarLoc::Register(r) => {
+                                self.asm.mov_reg_reg(r, Reg::R11);
+                            }
+                            VarLoc::Stack(off) => {
+                                self.asm.mov_mem_reg(Reg::Rbp, -off, Reg::R11);
+                            }
+                        }
+
+                        if let Some(ty) = expected_ty {
+                            if let Some(tname) = self.sema.type_name_of(ty) {
+                                if let Some(bind) = self.sema.find_drop_binding(tname) {
+                                    if let Some(drop_fn_name) = bind
+                                        .resolve_exit_for_method(Some("drop"))
+                                        .or_else(|| bind.resolve_exit_for_method(None))
+                                    {
+                                        if let Some(&drop_fid) = self.sema.fn_map.get(drop_fn_name) {
+                                            let flag_offset = self.reg_alloc.alloc_stack_bytes(8);
+                                            self.drop_flags.insert(vname, flag_offset);
+                                            self.asm.mov_reg_imm64(Reg::R11, 1);
+                                            self.asm.mov_mem_reg(Reg::Rbp, -flag_offset, Reg::R11);
+                                            self.scope_cleanups.push(ScopeCleanup::DropVar {
+                                                var_name: target.name,
+                                                drop_fid,
+                                                flag_offset,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             StmtKind::Expr(expr_id) => {
                 let r = self.compile_expr(expr_id);
@@ -6349,6 +6621,10 @@ impl<'a> Compiler<'a> {
         if pos_count < param_regs.len() {
             self.asm
                 .lea_reg_mem(param_regs[pos_count], Reg::Rbp, -desc_off);
+        }
+
+        if let Some(buf_off) = self.current_sret_buffer.take() {
+            self.asm.lea_reg_mem(Reg::R10, Reg::Rbp, -buf_off);
         }
 
         // 5. Emit call
@@ -8688,7 +8964,13 @@ impl<'a> Compiler<'a> {
                                 }
                             }
                         }
-                        self.asm.call_rel32(fid);
+                        if let Some(buf_off) = self.current_sret_buffer.take() {
+                            self.asm.lea_reg_mem(Reg::R10, Reg::Rbp, -buf_off);
+                        }
+                        if let Some(buf_off) = self.current_sret_buffer.take() {
+                        self.asm.lea_reg_mem(Reg::R10, Reg::Rbp, -buf_off);
+                    }
+                    self.asm.call_rel32(fid);
                         self.asm.add_rsp_imm(stack_bytes);
                         let ret_ty = self.sema.functions[fid as usize].ret_type;
                         if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
@@ -9747,6 +10029,9 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
+                    if let Some(buf_off) = self.current_sret_buffer.take() {
+                        self.asm.lea_reg_mem(Reg::R10, Reg::Rbp, -buf_off);
+                    }
                     self.asm.call_rel32(fid);
                     self.asm.add_rsp_imm(stack_bytes);
                     let ret_ty = self.sema.functions[fid as usize].ret_type;
@@ -10148,6 +10433,8 @@ impl<'a> Compiler<'a> {
         self.scope_tasks.clear();
         self.reg_alloc.reset();
         self.scratch_top = 0;
+        self.sret_slot = None;
+        self.current_sret_buffer = None;
         self.asm.prologue(16384);
 
         let func_span_id = if self.profiling_enabled && self.auto_profile_functions {

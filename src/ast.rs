@@ -174,6 +174,15 @@ pub enum ExprKind {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct MultiTarget {
+    pub name: (u32, u32),
+    pub is_wildcard: bool,
+    pub is_mut: bool,
+    pub is_ref: bool,
+    pub ty: Option<TypeId>,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub enum StmtKind {
     VarDecl {
         is_mut: bool,
@@ -187,8 +196,12 @@ pub enum StmtKind {
         op: Option<BinaryOp>,
         value: ExprId,
     },
+    MultiAssign {
+        targets: List<MultiTarget>,
+        value: ExprId,
+    },
     Expr(ExprId),
-    Return(Option<ExprId>),
+    Return(List<ExprId>),
     Loop {
         var: (u32, u32),
         range: ExprId,
@@ -273,7 +286,7 @@ pub enum DeclKind {
     Function {
         name: (u32, u32),
         params: List<Param>,
-        return_type: Option<TypeId>,
+        return_types: List<TypeId>,
         from_source: Option<(u32, u32)>,
         set_params: List<SetParam>,
         body: FunctionBody,
@@ -351,6 +364,7 @@ pub struct AstArena {
     pub proto_slots: Vec<ProtoSlot>,
     pub bind_mappings: Vec<BindMapping>,
     pub table_fields: Vec<TableField>,
+    pub multi_targets: Vec<MultiTarget>,
 }
 
 fn alloc_list<T>(buf: &mut Vec<T>, items: impl IntoIterator<Item = T>) -> List<T> {
@@ -377,6 +391,7 @@ pub struct ArenaCheckpoint {
     pub span_list: usize,
     pub named_args: usize,
     pub match_arms: usize,
+    pub multi_targets: usize,
 }
 
 impl AstArena {
@@ -394,6 +409,7 @@ impl AstArena {
             span_list: self.span_list.len(),
             named_args: self.named_args.len(),
             match_arms: self.match_arms.len(),
+            multi_targets: self.multi_targets.len(),
         }
     }
 
@@ -410,6 +426,7 @@ impl AstArena {
         self.span_list.truncate(cp.span_list);
         self.named_args.truncate(cp.named_args);
         self.match_arms.truncate(cp.match_arms);
+        self.multi_targets.truncate(cp.multi_targets);
     }
 
     pub fn merge(&mut self, local: AstArena) -> (u32, u32) {
@@ -448,11 +465,9 @@ impl AstArena {
                         uty.0 += base_types;
                     }
                 }
-                DeclKind::Function { params, return_type, set_params, body, .. } => {
+                DeclKind::Function { params, return_types, set_params, body, .. } => {
                     params.start += base_params;
-                    if let Some(rty) = return_type {
-                        rty.0 += base_types;
-                    }
+                    return_types.start += base_type_list;
                     set_params.start += base_set_params;
                     if base_token_offset > 0 {
                         if let FunctionBody::LazyTokens { start_token, .. } = body {
@@ -570,6 +585,7 @@ impl AstArena {
         self.pattern_list.append(&mut local.pattern_list);
         self.named_args.append(&mut local.named_args);
         self.match_arms.append(&mut local.match_arms);
+        self.multi_targets.append(&mut local.multi_targets);
 
         (base_decls, local_decls_count)
     }
@@ -596,6 +612,7 @@ impl AstArena {
             proto_slots: Vec::with_capacity(32),
             bind_mappings: Vec::with_capacity(32),
             table_fields: Vec::with_capacity(32),
+            multi_targets: Vec::with_capacity(32),
         }
     }
 
@@ -622,6 +639,7 @@ impl AstArena {
             proto_slots: Vec::new(),
             bind_mappings: Vec::new(),
             table_fields: Vec::new(),
+            multi_targets: Vec::new(),
         }
     }
 
@@ -647,6 +665,7 @@ impl AstArena {
             proto_slots: self.proto_slots.clone(),
             bind_mappings: self.bind_mappings.clone(),
             table_fields: self.table_fields.clone(),
+            multi_targets: self.multi_targets.clone(),
         }
     }
 
@@ -904,6 +923,21 @@ impl AstArena {
         list_slice(&self.bind_mappings, list)
     }
 
+    pub fn alloc_multi_targets(
+        &mut self,
+        items: impl IntoIterator<Item = MultiTarget>,
+    ) -> List<MultiTarget> {
+        alloc_list(&mut self.multi_targets, items)
+    }
+
+    pub fn alloc_multi_target_slice(&mut self, items: &[MultiTarget]) -> List<MultiTarget> {
+        self.alloc_multi_targets(items.iter().copied())
+    }
+
+    pub fn multi_target_slice(&self, list: List<MultiTarget>) -> &[MultiTarget] {
+        list_slice(&self.multi_targets, list)
+    }
+
     pub fn clear(&mut self) {
         self.exprs.clear();
         self.stmts.clear();
@@ -924,5 +958,7 @@ impl AstArena {
         self.match_arms.clear();
         self.proto_slots.clear();
         self.bind_mappings.clear();
+        self.table_fields.clear();
+        self.multi_targets.clear();
     }
 }

@@ -81,6 +81,14 @@ pub fn format_sem_type(sema: &Sema, ty: SemType) -> String {
                 "FieldRef".to_string()
             }
         }
+        SemType::Multi(fid) => {
+            if let Some(fdef) = sema.functions.get(fid as usize) {
+                let parts: Vec<_> = fdef.ret_types.iter().map(|&t| format_sem_type(sema, t)).collect();
+                format!("({})", parts.join(", "))
+            } else {
+                "(...)".to_string()
+            }
+        }
         SemType::Error => "unknown".to_string(),
     }
 }

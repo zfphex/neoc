@@ -124,14 +124,14 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                     span_types.insert(v.name, 6); // property
                 }
             }
-            DeclKind::Function { name, params, return_type, set_params, .. } => {
+            DeclKind::Function { name, params, return_types, set_params, .. } => {
                 span_types.insert(*name, 2); // function
                 for p in analysis.arena.param_slice(*params) {
                     span_types.insert(p.name, 4); // parameter
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, p.ty, &mut span_types);
                 }
-                if let Some(rty) = return_type {
-                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, *rty, &mut span_types);
+                for &rty in analysis.arena.type_slice(*return_types) {
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, rty, &mut span_types);
                 }
                 for sp in analysis.arena.set_param_slice(*set_params) {
                     span_types.insert(sp.name, 4); // set parameter (e.g. from frames:)

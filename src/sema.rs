@@ -38,6 +38,7 @@ pub enum SemType {
     View(u32),
     Flags(u32),
     FieldRef(u32),
+    Multi(u32),
     Error,
 }
 
@@ -61,6 +62,13 @@ impl SemType {
             SemType::Flags(fid) => {
                 let f = &sema.flags[fid as usize];
                 f.underlying_ty.size_bytes(sema)
+            }
+            SemType::Multi(fid) => {
+                if let Some(f) = sema.functions.get(fid as usize) {
+                    f.ret_types.iter().map(|t| t.size_bytes(sema)).sum()
+                } else {
+                    0
+                }
             }
         }
     }
@@ -278,6 +286,7 @@ pub struct FnDef {
     pub name_span: (u32, u32),
     pub params: Vec<((u32, u32), SemType, PassMode)>,
     pub ret_type: SemType,
+    pub ret_types: Vec<SemType>,
     pub from_source: Option<(u32, u32)>,
     pub set_params: Vec<SetParamDef>,
     pub set_block_size: u32,
@@ -661,6 +670,14 @@ impl Sema {
                     format!("FieldRef[{}]", sdef.name)
                 } else {
                     "FieldRef".to_string()
+                }
+            }
+            SemType::Multi(fid) => {
+                if let Some(fdef) = self.functions.get(fid as usize) {
+                    let parts: Vec<_> = fdef.ret_types.iter().map(|&t| self.type_display_name(t)).collect();
+                    format!("({})", parts.join(", "))
+                } else {
+                    "(...)".to_string()
                 }
             }
             SemType::Error => "<error>".to_string(),
@@ -1299,6 +1316,7 @@ impl Sema {
                         name_span: name,
                         params: fparams,
                         ret_type: SemType::Void,
+                        ret_types: vec![SemType::Void],
                         from_source: None,
                         set_params: Vec::new(),
                         set_block_size: 16,
@@ -1342,7 +1360,7 @@ impl Sema {
 
                             for idx in start_idx..end_idx {
                                 let decl_id = func_decls_ref[idx];
-                                if let DeclKind::Function { name, params, return_type, from_source, set_params, body: _ } = arena.decls[decl_id.0 as usize] {
+                                if let DeclKind::Function { name, params, return_types, from_source, set_params, body: _ } = arena.decls[decl_id.0 as usize] {
                                     let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
                                     let param_slice = arena.param_slice(params);
                                     let mut fparams = Vec::with_capacity(param_slice.len());
@@ -1364,13 +1382,25 @@ impl Sema {
                                         }
                                         fparams.push((p.name, pty, mode));
                                     }
-                                    let ret_ty = return_type.map(|t| sema_ref.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
-                                    if ret_ty == SemType::Error {
-                                        let diag = crate::diagnostic::Diagnostic::error(format!("Function {} has unknown return type", fname), name);
-                                        let default_sm = crate::token::SourceMap::new();
-                                        let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
-                                        local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
+                                    let ret_types_slice = arena.type_slice(return_types);
+                                    let mut f_ret_types = Vec::with_capacity(ret_types_slice.len());
+                                    for &rt in ret_types_slice {
+                                        let ty = sema_ref.resolve_ast_type(arena, src, rt);
+                                        if ty == SemType::Error {
+                                            let diag = crate::diagnostic::Diagnostic::error(format!("Function {} has unknown return type", fname), name);
+                                            let default_sm = crate::token::SourceMap::new();
+                                            let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
+                                            local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
+                                        }
+                                        f_ret_types.push(ty);
                                     }
+                                    let ret_ty = if f_ret_types.is_empty() {
+                                        SemType::Void
+                                    } else if f_ret_types.len() == 1 {
+                                        f_ret_types[0]
+                                    } else {
+                                        SemType::Multi(0)
+                                    };
                                     let from_src = from_source;
                                     let has_slice_return = match ret_ty {
                                         SemType::Slice(_) => true,
@@ -1436,6 +1466,7 @@ impl Sema {
                                         name_span: name,
                                         params: fparams,
                                         ret_type: ret_ty,
+                                        ret_types: f_ret_types,
                                         from_source: from_src,
                                         set_params: fset_params,
                                         set_block_size,
@@ -1468,19 +1499,22 @@ impl Sema {
             }
 
             for opt in sorted_funcs {
-                if let Some(fdef) = opt {
+                if let Some(mut fdef) = opt {
                     if let Some(&_prev_fid) = self.fn_map.get(&fdef.name) {
                         self.push_error_at(src, fdef.name_span, format!("Function '{}' is already defined", fdef.name));
                         continue;
                     }
                     let fid = self.functions.len() as u32;
+                    if fdef.ret_types.len() > 1 {
+                        fdef.ret_type = SemType::Multi(fid);
+                    }
                     self.fn_map.insert(fdef.name.clone(), fid);
                     self.functions.push(fdef);
                 }
             }
         } else {
             for &decl_id in &func_decls {
-                if let DeclKind::Function { name, params, return_type, from_source, set_params, body: _ } = arena.decls[decl_id.0 as usize] {
+                if let DeclKind::Function { name, params, return_types, from_source, set_params, body: _ } = arena.decls[decl_id.0 as usize] {
                     let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
                     if let Some(&_prev_fid) = self.fn_map.get(&fname) {
                         self.push_error_at(src, name, format!("Function '{}' is already defined", fname));
@@ -1503,10 +1537,23 @@ impl Sema {
                         }
                         fparams.push((p.name, pty, mode));
                     }
-                    let ret_ty = return_type.map(|t| self.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
-                    if ret_ty == SemType::Error {
-                        self.push_error_at(src, name, format!("Function {} has unknown return type", fname));
+                    let ret_types_slice = arena.type_slice(return_types);
+                    let mut f_ret_types = Vec::with_capacity(ret_types_slice.len());
+                    for &rt in ret_types_slice {
+                        let ty = self.resolve_ast_type(arena, src, rt);
+                        if ty == SemType::Error {
+                            self.push_error_at(src, name, format!("Function {} has unknown return type", fname));
+                        }
+                        f_ret_types.push(ty);
                     }
+                    let fid = self.functions.len() as u32;
+                    let ret_ty = if f_ret_types.is_empty() {
+                        SemType::Void
+                    } else if f_ret_types.len() == 1 {
+                        f_ret_types[0]
+                    } else {
+                        SemType::Multi(fid)
+                    };
                     let from_src = from_source;
                     let has_slice_return = match ret_ty {
                         SemType::Slice(_) => true,
@@ -1564,12 +1611,12 @@ impl Sema {
                         );
                     }
 
-                    let fid = self.functions.len() as u32;
                     self.functions.push(FnDef {
                         name: fname.clone(),
                         name_span: name,
                         params: fparams,
                         ret_type: ret_ty,
+                        ret_types: f_ret_types,
                         from_source: from_src,
                         set_params: fset_params,
                         set_block_size,
@@ -2683,8 +2730,17 @@ impl FunctionValidator {
                 }
             }
             StmtKind::Expr(e) => self.expr_span(arena, e),
-            StmtKind::Return(Some(e)) => self.expr_span(arena, e),
-            StmtKind::Return(None) => (0, 0),
+            StmtKind::Return(expr_list) => {
+                let slice = arena.expr_slice(expr_list);
+                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
+                    let sp1 = self.expr_span(arena, first);
+                    let sp2 = self.expr_span(arena, last);
+                    (sp1.0, (sp2.0 + sp2.1).saturating_sub(sp1.0).max(1))
+                } else {
+                    (0, 0)
+                }
+            }
+            StmtKind::MultiAssign { value, .. } => self.expr_span(arena, value),
             StmtKind::Loop { var, range, body, .. } | StmtKind::ParallelLoop { var, range, body, .. } => {
                 let rspan = self.expr_span(arena, range);
                 let body_slice = arena.stmt_slice(body);
@@ -2871,6 +2927,14 @@ impl FunctionValidator {
                     src,
                     span,
                     "Internal field reference cannot be printed.".to_string(),
+                );
+                false
+            }
+            SemType::Multi(_) => {
+                self.push_error_at(
+                    src,
+                    span,
+                    "Cannot print multiple return values directly. Unpack them into variables first.".to_string(),
                 );
                 false
             }
@@ -3425,11 +3489,15 @@ impl FunctionValidator {
             let is_last = i + 1 == stmt_slice.len();
             if (s.0 as usize) < arena.stmts.len() {
                 match arena.stmts[s.0 as usize] {
-                    StmtKind::Return(Some(ret_e)) => {
-                        return self.infer_expr_type(sema, arena, src, ret_e);
-                    }
-                    StmtKind::Return(None) => {
-                        return SemType::Void;
+                    StmtKind::Return(expr_list) => {
+                        let slice = arena.expr_slice(expr_list);
+                        if slice.is_empty() {
+                            return SemType::Void;
+                        } else if slice.len() == 1 {
+                            return self.infer_expr_type(sema, arena, src, slice[0]);
+                        } else {
+                            return self.current_ret_type.unwrap_or(SemType::Void);
+                        }
                     }
                     StmtKind::Expr(e) if is_last => {
                         last_ty = self.infer_expr_type(sema, arena, src, e);
@@ -5722,8 +5790,24 @@ impl FunctionValidator {
                 let _ = self.infer_expr_type(sema, arena, src, e);
                 FlowStatus::Fallthrough
             }
-            StmtKind::Return(opt_expr) => {
-                if let Some(ret_e) = opt_expr {
+            StmtKind::Return(expr_list) => {
+                let slice = arena.expr_slice(expr_list);
+                if let SemType::Multi(fid) = ret_type {
+                    let expected_types = &sema.functions[fid as usize].ret_types;
+                    if slice.is_empty() {
+                        self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Function '{}' declared to return {} values requires return expressions", fname, expected_types.len()));
+                    } else if slice.len() != expected_types.len() {
+                        self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Function '{}' returns {} values, expected {}", fname, slice.len(), expected_types.len()));
+                    } else {
+                        for (i, &ret_e) in slice.iter().enumerate() {
+                            let ret_ty_actual = self.infer_expr_type(sema, arena, src, ret_e);
+                            let rspan = self.expr_span(arena, ret_e);
+                            if !self.types_compatible(sema, ret_ty_actual, expected_types[i]) {
+                                self.push_error_at(src, rspan, format!("Function '{}' return value {} type mismatch: expected {:?}, found {:?}", fname, i + 1, expected_types[i], ret_ty_actual));
+                            }
+                        }
+                    }
+                } else if let Some(&ret_e) = slice.first() {
                     let ret_ty_actual = self.infer_expr_type(sema, arena, src, ret_e);
                     let rspan = self.expr_span(arena, ret_e);
                     if let Some(source_name) = from_source {
@@ -5743,6 +5827,67 @@ impl FunctionValidator {
                     self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Function '{}' declared to return {:?} requires a return expression", fname, ret_type));
                 }
                 FlowStatus::Returns
+            }
+            StmtKind::MultiAssign { targets, value } => {
+                let val_ty = self.infer_expr_type(sema, arena, src, value);
+                let target_slice = arena.multi_target_slice(targets);
+                match val_ty {
+                    SemType::Multi(fid) => {
+                        let fdef = &sema.functions[fid as usize];
+                        if target_slice.len() != fdef.ret_types.len() {
+                            self.push_error_at(
+                                src,
+                                self.expr_span(arena, value),
+                                format!(
+                                    "Assignment mismatch: {} variables but function '{}' returns {} values",
+                                    target_slice.len(),
+                                    fdef.name,
+                                    fdef.ret_types.len()
+                                ),
+                            );
+                        } else {
+                            for (i, target) in target_slice.iter().enumerate() {
+                                let ret_elem_ty = fdef.ret_types[i];
+                                if target.is_wildcard {
+                                    continue;
+                                }
+                                let vname = &src[target.name.0 as usize..target.name.0 as usize + target.name.1 as usize];
+                                let declared_ty = target.ty.map(|t| sema.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
+                                if declared_ty != SemType::Void && !self.types_compatible(sema, ret_elem_ty, declared_ty) && declared_ty != SemType::Error {
+                                    self.push_error_at(src, target.name, format!("Cannot assign {:?} to variable '{}' declared as {:?}", ret_elem_ty, vname, declared_ty));
+                                }
+                                let actual_ty = if declared_ty != SemType::Void { declared_ty } else { ret_elem_ty };
+                                if let Some(idx) = self.find_var(src, vname) {
+                                    let target_ty = self.vars[idx].ty;
+                                    if target_ty != SemType::Void && !self.types_compatible(sema, actual_ty, target_ty) {
+                                        self.push_error_at(src, target.name, format!("Cannot assign {:?} to variable '{}' of type {:?}", actual_ty, vname, target_ty));
+                                    }
+                                    self.vars[idx].state = VarState::Init;
+                                } else {
+                                    let mode = if target.is_mut {
+                                        PassMode::BorrowMut
+                                    } else if target.is_ref {
+                                        PassMode::Borrow
+                                    } else {
+                                        PassMode::Own
+                                    };
+                                    self.vars.push(VarInfo::new(src, target.name, actual_ty, mode));
+                                    let scope_end = self.current_scope_end(target.name.0 + target.name.1);
+                                    self.push_symbol(vname.to_string(), target.name, (target.name.0, scope_end), actual_ty, mode, LocalSymbolKind::Variable);
+                                }
+                            }
+                        }
+                    }
+                    _ if val_ty != SemType::Error => {
+                        self.push_error_at(
+                            src,
+                            self.expr_span(arena, value),
+                            format!("Cannot unpack non-multiple return value of type {:?} into multiple variables", val_ty),
+                        );
+                    }
+                    _ => {}
+                }
+                FlowStatus::Fallthrough
             }
             StmtKind::Break | StmtKind::Continue => FlowStatus::Diverges,
             StmtKind::Expr(e) => {
