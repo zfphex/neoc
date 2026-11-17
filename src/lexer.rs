@@ -163,6 +163,7 @@ const WITH_U32: u32 = u32::from_le_bytes(*b"with");
 const FROM_U32: u32 = u32::from_le_bytes(*b"from");
 
 const BREAK_U64: u64 = (u32::from_le_bytes(*b"brea") as u64) | ((b'k' as u64) << 32);
+const CONST_U64: u64 = (u32::from_le_bytes(*b"cons") as u64) | ((b't' as u64) << 32);
 const MATCH_U64: u64 = (u32::from_le_bytes(*b"matc") as u64) | ((b'h' as u64) << 32);
 const FALSE_U64: u64 = (u32::from_le_bytes(*b"fals") as u64) | ((b'e' as u64) << 32);
 const TABLE_U64: u64 = (u32::from_le_bytes(*b"tabl") as u64) | ((b'e' as u64) << 32);
@@ -788,6 +789,7 @@ impl<'a> Lexer<'a> {
                 let w = (w4 as u64) | ((word[4] as u64) << 32);
                 match w {
                     BREAK_U64 => TokenKind::Break,
+                    CONST_U64 => TokenKind::Const,
                     MATCH_U64 => TokenKind::Match,
                     FALSE_U64 => TokenKind::False,
                     TABLE_U64 => TokenKind::Table,
@@ -1047,7 +1049,7 @@ mod tests {
 
     #[test]
     fn test_keyword_swar_recognition() {
-        let src = "fn if in as use mut ref own sys gpu set else loop true enum flags view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel pipeline par or_else or_return";
+        let src = "fn const if in as use mut ref own sys gpu set else loop true enum flags view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel pipeline par or_else or_return";
         let mut tokens = Tokens::new();
         let mut lexer = Lexer::new(src);
         lexer.lex(&mut tokens);

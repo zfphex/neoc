@@ -151,6 +151,13 @@ pub fn find_definition(state: &mut ServerState, uri: &str, line: u32, col: u32) 
         for &did in &analysis.decls {
         let decl = &analysis.arena.decls[did.0 as usize];
         match decl {
+            DeclKind::Const { name, .. } => {
+                let c_name = &analysis.combined_src[name.0 as usize..name.0 as usize + name.1 as usize];
+                if c_name == ident {
+                    target_span = Some(*name);
+                    break;
+                }
+            }
             DeclKind::Function { name, params, .. } => {
                 let fn_name = &analysis.combined_src[name.0 as usize..name.0 as usize + name.1 as usize];
                 if fn_name == ident {

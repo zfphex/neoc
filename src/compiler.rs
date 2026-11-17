@@ -549,6 +549,9 @@ impl<'a> Compiler<'a> {
                 if let Some(&tid) = self.sema.table_map.get(name) {
                     return Some(SemType::Table(tid));
                 }
+                if let Some(&cid) = self.sema.const_map.get(name) {
+                    return Some(self.sema.constants[cid as usize].ty);
+                }
                 None
             }
             ExprKind::Path(spans) => {
@@ -558,6 +561,9 @@ impl<'a> Compiler<'a> {
                         &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                     if let Some(&ty) = self.var_types.get(name) {
                         return Some(ty);
+                    }
+                    if let Some(&cid) = self.sema.const_map.get(name) {
+                        return Some(self.sema.constants[cid as usize].ty);
                     }
                 } else if slice.len() == 2 {
                     let bname =
@@ -7659,6 +7665,32 @@ impl<'a> Compiler<'a> {
                             Reg::Rax
                         }
                     }
+                } else if let Some(&cid) = self.sema.const_map.get(vname) {
+                    let cdef = &self.sema.constants[cid as usize];
+                    match &cdef.val {
+                        crate::sema::ConstValue::Int(val) => {
+                            self.asm.mov_reg_imm64(Reg::Rax, *val as u64);
+                            Reg::Rax
+                        }
+                        crate::sema::ConstValue::Float(f) => {
+                            let bits = if cdef.ty == SemType::F64 || expected_ty == Some(SemType::F64) {
+                                (*f as f64).to_bits()
+                            } else {
+                                (*f as f32).to_bits() as u64
+                            };
+                            self.asm.mov_reg_imm64(Reg::Rax, bits);
+                            Reg::Rax
+                        }
+                        crate::sema::ConstValue::Bool(b) => {
+                            self.asm.mov_reg_imm64(Reg::Rax, if *b { 1 } else { 0 });
+                            Reg::Rax
+                        }
+                        crate::sema::ConstValue::Str(_) => {
+                            let ptr = (self.src.as_ptr() as usize + cdef.span.0 as usize) as u64;
+                            self.asm.mov_reg_imm64(Reg::Rax, ptr);
+                            Reg::Rax
+                        }
+                    }
                 } else {
                     self.asm.mov_reg_imm64(Reg::Rax, 0);
                     Reg::Rax
@@ -7676,6 +7708,32 @@ impl<'a> Compiler<'a> {
                             VarLoc::Register(r) => r,
                             VarLoc::Stack(off) => {
                                 self.asm.mov_reg_mem(Reg::Rax, Reg::Rbp, -off);
+                                Reg::Rax
+                            }
+                        }
+                    } else if let Some(&cid) = self.sema.const_map.get(vname) {
+                        let cdef = &self.sema.constants[cid as usize];
+                        match &cdef.val {
+                            crate::sema::ConstValue::Int(val) => {
+                                self.asm.mov_reg_imm64(Reg::Rax, *val as u64);
+                                Reg::Rax
+                            }
+                            crate::sema::ConstValue::Float(f) => {
+                                let bits = if cdef.ty == SemType::F64 || expected_ty == Some(SemType::F64) {
+                                    (*f as f64).to_bits()
+                                } else {
+                                    (*f as f32).to_bits() as u64
+                                };
+                                self.asm.mov_reg_imm64(Reg::Rax, bits);
+                                Reg::Rax
+                            }
+                            crate::sema::ConstValue::Bool(b) => {
+                                self.asm.mov_reg_imm64(Reg::Rax, if *b { 1 } else { 0 });
+                                Reg::Rax
+                            }
+                            crate::sema::ConstValue::Str(_) => {
+                                let ptr = (self.src.as_ptr() as usize + cdef.span.0 as usize) as u64;
+                                self.asm.mov_reg_imm64(Reg::Rax, ptr);
                                 Reg::Rax
                             }
                         }

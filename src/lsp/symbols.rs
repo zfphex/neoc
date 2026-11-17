@@ -26,6 +26,7 @@ pub fn get_document_symbols(state: &mut ServerState, uri: &str) -> String {
         let decl = &analysis.arena.decls[did.0 as usize];
         let (name_span, kind_id) = match decl {
             DeclKind::Function { name, .. } => (*name, symbol_kind::FUNCTION),
+            DeclKind::Const { name, .. } => (*name, symbol_kind::CONSTANT),
             DeclKind::Struct { name, .. } => (*name, symbol_kind::STRUCT),
             DeclKind::Enum { name, .. } => (*name, symbol_kind::ENUM),
             DeclKind::Flags { name, .. } => (*name, symbol_kind::ENUM),

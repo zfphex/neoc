@@ -320,6 +320,7 @@ impl<'a> Parser<'a> {
     fn parse_decl(&mut self, arena: &mut AstArena) -> Option<DeclId> {
         match self.peek() {
             TokenKind::Use => self.parse_use(arena),
+            TokenKind::Const => self.parse_const_decl(arena),
             TokenKind::Struct => self.parse_struct(arena),
             TokenKind::Enum => self.parse_enum(arena),
             TokenKind::Flags => self.parse_flags(arena),
@@ -344,6 +345,27 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         Some(arena.alloc_decl(DeclKind::Use((start, len))))
+    }
+
+    fn parse_const_decl(&mut self, arena: &mut AstArena) -> Option<DeclId> {
+        self.advance();
+        let name_span = self.span();
+        if !self.expect_member_name() {
+            return None;
+        }
+        let mut ty = None;
+        if self.match_kind(TokenKind::Colon) {
+            ty = self.parse_type(arena);
+        }
+        if !self.expect(TokenKind::Eq) {
+            return None;
+        }
+        let value = self.parse_expr(arena, 0)?;
+        Some(arena.alloc_decl(DeclKind::Const {
+            name: name_span,
+            ty,
+            value,
+        }))
     }
 
     fn parse_struct(&mut self, arena: &mut AstArena) -> Option<DeclId> {
@@ -1216,6 +1238,26 @@ impl<'a> Parser<'a> {
     fn parse_stmt(&mut self, arena: &mut AstArena) -> Option<StmtId> {
         match self.peek() {
             TokenKind::Mut | TokenKind::Ref | TokenKind::Borrow | TokenKind::Own => self.parse_var_decl(arena),
+            TokenKind::Const => {
+                self.advance();
+                let name_span = self.span();
+                if !self.expect_member_name() {
+                    return None;
+                }
+                let mut ty = None;
+                if self.match_kind(TokenKind::Colon) {
+                    ty = self.parse_type(arena);
+                }
+                self.expect(TokenKind::Eq);
+                let init = self.parse_expr(arena, 0);
+                Some(arena.alloc_stmt(StmtKind::VarDecl {
+                    is_mut: false,
+                    is_ref: false,
+                    name: name_span,
+                    ty,
+                    init,
+                }))
+            }
             TokenKind::If => self.parse_if(arena),
             TokenKind::Loop => self.parse_loop(arena),
             TokenKind::Match => self.parse_match_stmt(arena),
@@ -2384,6 +2426,7 @@ pub fn is_top_level_decl_boundary(tokens: &[Token], src: &str, i: usize) -> bool
     let is_decl_starter = matches!(
         tok.kind(),
         TokenKind::Fn
+            | TokenKind::Const
             | TokenKind::Struct
             | TokenKind::Enum
             | TokenKind::Table

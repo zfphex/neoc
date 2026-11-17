@@ -6,7 +6,7 @@ fn main():
     # 1. Constants & Angle Conversion
     deg = 45.0
     rad = to_radians(deg)
-    print("Angle: % degrees = % radians (PI = %)", deg, rad, pi())
+    print("Angle: % degrees = % radians (PI = %)", deg, rad, PI)
 
     # 2. Core Trigonometric Functions (Free & UFCS Method Syntax)
     s = sin(rad)

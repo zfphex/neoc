@@ -41,6 +41,16 @@
         "title": "NeoLang: Restart Language Server"
       }
     ],
+    "semanticTokenScopes": [
+      {
+        "language": "neolang",
+        "scopes": {
+          "variable.readonly": [
+            "variable.other.constant"
+          ]
+        }
+      }
+    ],
     "configuration": {
       "title": "NeoLang",
       "properties": {

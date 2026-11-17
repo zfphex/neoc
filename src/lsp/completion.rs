@@ -8,6 +8,7 @@ use crate::sema::{PassMode, SemType};
 
 const KEYWORDS: &[(&str, &str)] = &[
     ("fn", "Function declaration"),
+    ("const", "Compile-time constant declaration"),
     ("struct", "Struct declaration"),
     ("enum", "Enum declaration"),
     ("flags", "Flags bitfield declaration"),
@@ -298,6 +299,16 @@ pub fn get_completions(state: &mut ServerState, uri: &str, line: u32, col: u32) 
                 escape_json(&t.name),
                 completion_item_kind::STRUCT,
                 escape_json(&t.name)
+            ));
+        }
+
+        for c in &analysis.sema.constants {
+            items.push(format!(
+                r#"{{"label":"{}","kind":{},"detail":"const {}: {}"}}"#,
+                escape_json(&c.name),
+                completion_item_kind::CONSTANT,
+                escape_json(&c.name),
+                escape_json(&format_sem_type(&analysis.sema, c.ty))
             ));
         }
     }

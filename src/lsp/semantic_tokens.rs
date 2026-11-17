@@ -16,12 +16,29 @@ pub const LEGEND_TYPES: &[&str] = &[
     "operator",   // 9
 ];
 
+pub const LEGEND_MODIFIERS: &[&str] = &[
+    "readonly",   // bit 0 (1 << 0 = 1) -> variable.readonly in VS Code (#4FC1FF, Rust blue)
+    "static",     // bit 1 (1 << 1 = 2)
+];
+
+fn is_screaming_snake_case(s: &str) -> bool {
+    let mut has_upper = false;
+    for c in s.chars() {
+        if c.is_ascii_uppercase() {
+            has_upper = true;
+        } else if !c.is_ascii_digit() && c != '_' {
+            return false;
+        }
+    }
+    has_upper
+}
+
 fn add_type_spans(
     arena: &crate::ast::AstArena,
     sema: &crate::sema::Sema,
     src: &str,
     ty_id: crate::ast::TypeId,
-    span_types: &mut FxHashMap<(u32, u32), u32>,
+    span_types: &mut FxHashMap<(u32, u32), (u32, u32)>,
 ) {
     if (ty_id.0 as usize) >= arena.types.len() {
         return;
@@ -37,7 +54,7 @@ fn add_type_spans(
                 } else {
                     1 // type
                 };
-                span_types.insert(span, token_type);
+                span_types.insert(span, (token_type, 0));
             }
         }
         crate::ast::TypeKind::Generic(span, args) => {
@@ -50,7 +67,7 @@ fn add_type_spans(
                 } else {
                     1 // type
                 };
-                span_types.insert(span, token_type);
+                span_types.insert(span, (token_type, 0));
             }
             for &arg in arena.type_slice(args) {
                 add_type_spans(arena, sema, src, arg, span_types);
@@ -78,36 +95,50 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
         }
     }
 
-    // Pre-collect exact declaration spans from AST
-    let mut span_types: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+    // Pre-collect exact declaration spans from AST: (token_type, modifier_flags)
+    let mut span_types: FxHashMap<(u32, u32), (u32, u32)> = FxHashMap::default();
     for &did in &analysis.decls {
         let decl = &analysis.arena.decls[did.0 as usize];
         match decl {
+            DeclKind::Const { name, ty, .. } => {
+                let start = name.0 as usize;
+                let len = name.1 as usize;
+                let is_cap = if start + len <= analysis.combined_src.len() {
+                    is_screaming_snake_case(&analysis.combined_src[start..start + len])
+                } else {
+                    false
+                };
+                let mod_flags = if is_cap { 1 } else { 0 }; // 1 = readonly (#4FC1FF, Rust blue)
+                span_types.insert(*name, (5, mod_flags)); // 5: variable
+                if let Some(t) = ty {
+                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, *t, &mut span_types);
+                }
+            }
             DeclKind::Struct { name, fields } => {
-                span_types.insert(*name, 3); // struct
+                span_types.insert(*name, (3, 0)); // struct
                 for f in analysis.arena.param_slice(*fields) {
-                    span_types.insert(f.name, 6); // property / struct field
+                    span_types.insert(f.name, (6, 0)); // property / struct field
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, f.ty, &mut span_types);
                 }
             }
             DeclKind::Table { name, fields, .. } => {
-                span_types.insert(*name, 3); // struct / table
+                span_types.insert(*name, (3, 0)); // struct / table
                 for f in analysis.arena.table_field_slice(*fields) {
-                    span_types.insert(f.name, 6); // property
+                    span_types.insert(f.name, (6, 0)); // property
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, f.ty, &mut span_types);
                 }
             }
             DeclKind::View { name, fields } => {
-                span_types.insert(*name, 3); // struct / view
+                span_types.insert(*name, (3, 0)); // struct / view
                 for f in analysis.arena.param_slice(*fields) {
-                    span_types.insert(f.name, 6); // property
+                    span_types.insert(f.name, (6, 0)); // property
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, f.ty, &mut span_types);
                 }
             }
             DeclKind::Enum { name, variants } => {
-                span_types.insert(*name, 1); // type
+                span_types.insert(*name, (1, 0)); // type
                 for v in analysis.arena.variant_slice(*variants) {
-                    span_types.insert(v.name, 6); // property / variant
+                    span_types.insert(v.name, (6, 0)); // property / variant
                     if let Some(payload_list) = v.payload {
                         for &ty_id in analysis.arena.type_slice(payload_list) {
                             add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, ty_id, &mut span_types);
@@ -116,34 +147,34 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                 }
             }
             DeclKind::Flags { name, underlying_type, variants } => {
-                span_types.insert(*name, 1); // type
+                span_types.insert(*name, (1, 0)); // type
                 if let Some(uty) = underlying_type {
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, *uty, &mut span_types);
                 }
                 for v in analysis.arena.flag_variant_slice(*variants) {
-                    span_types.insert(v.name, 6); // property
+                    span_types.insert(v.name, (6, 0)); // property
                 }
             }
             DeclKind::Function { name, params, return_types, set_params, .. } => {
-                span_types.insert(*name, 2); // function
+                span_types.insert(*name, (2, 0)); // function
                 for p in analysis.arena.param_slice(*params) {
-                    span_types.insert(p.name, 4); // parameter
+                    span_types.insert(p.name, (4, 0)); // parameter
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, p.ty, &mut span_types);
                 }
                 for &rty in analysis.arena.type_slice(*return_types) {
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, rty, &mut span_types);
                 }
                 for sp in analysis.arena.set_param_slice(*set_params) {
-                    span_types.insert(sp.name, 4); // set parameter (e.g. from frames:)
+                    span_types.insert(sp.name, (4, 0)); // set parameter (e.g. from frames:)
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, sp.ty, &mut span_types);
                 }
             }
             DeclKind::Proto { name, slots } => {
-                span_types.insert(*name, 1); // type
+                span_types.insert(*name, (1, 0)); // type
                 for s in analysis.arena.proto_slot_slice(*slots) {
-                    span_types.insert(s.name, 2); // slot function
+                    span_types.insert(s.name, (2, 0)); // slot function
                     for p in analysis.arena.param_slice(s.params) {
-                        span_types.insert(p.name, 4); // parameter
+                        span_types.insert(p.name, (4, 0)); // parameter
                         add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, p.ty, &mut span_types);
                     }
                     if let Some(rty) = s.return_type {
@@ -152,15 +183,15 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                 }
             }
             DeclKind::Sys { name, params, .. } | DeclKind::Pipeline { name, params, .. } => {
-                span_types.insert(*name, 2); // function
+                span_types.insert(*name, (2, 0)); // function
                 for p in analysis.arena.param_slice(*params) {
-                    span_types.insert(p.name, 4); // parameter
+                    span_types.insert(p.name, (4, 0)); // parameter
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, p.ty, &mut span_types);
                 }
             }
             DeclKind::Bind { name, proto, .. } => {
-                span_types.insert(*name, 3);
-                span_types.insert(*proto, 1);
+                span_types.insert(*name, (3, 0));
+                span_types.insert(*proto, (1, 0));
             }
             DeclKind::Use(_) => {}
         }
@@ -185,7 +216,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
         }
 
         let type_idx = match kind {
-            TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Table |
+            TokenKind::Fn | TokenKind::Const | TokenKind::Struct | TokenKind::Enum | TokenKind::Table |
             TokenKind::View | TokenKind::Proto | TokenKind::Bind | TokenKind::Use |
             TokenKind::Match | TokenKind::If | TokenKind::Else | TokenKind::Loop |
             TokenKind::In | TokenKind::Return | TokenKind::Break |
@@ -194,16 +225,16 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
             TokenKind::Mut | TokenKind::Flags | TokenKind::Pipeline | TokenKind::Par |
             TokenKind::With | TokenKind::Defer | TokenKind::As | TokenKind::Where | TokenKind::Reads |
             TokenKind::Writes | TokenKind::From | TokenKind::Set | TokenKind::Profile |
-            TokenKind::OrReturn | TokenKind::OrElse => Some(0),
+            TokenKind::OrReturn | TokenKind::OrElse => Some((0, 0)),
 
-            TokenKind::StringLit => Some(7),
-            TokenKind::IntLit | TokenKind::FloatLit => Some(8),
+            TokenKind::StringLit => Some((7, 0)),
+            TokenKind::IntLit | TokenKind::FloatLit => Some((8, 0)),
 
             TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash |
             TokenKind::Percent | TokenKind::Eq | TokenKind::EqEq | TokenKind::NotEq |
             TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq | TokenKind::GtEq |
             TokenKind::Arrow | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq |
-            TokenKind::SlashEq | TokenKind::Amp | TokenKind::Pipe | TokenKind::Caret => Some(9),
+            TokenKind::SlashEq | TokenKind::Amp | TokenKind::Pipe | TokenKind::Caret => Some((9, 0)),
 
             TokenKind::Ident => {
                 let span = (start, len);
@@ -214,7 +245,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                     let next_tok = if i + 1 < tokens_slice.len() { Some(tokens_slice[i + 1]) } else { None };
 
                     let is_decl_or_arrow = prev_tok.map(|t| matches!(t.kind(),
-                        TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Flags |
+                        TokenKind::Fn | TokenKind::Const | TokenKind::Struct | TokenKind::Enum | TokenKind::Flags |
                         TokenKind::Table | TokenKind::View | TokenKind::Proto | TokenKind::Bind |
                         TokenKind::Arrow | TokenKind::Mut | TokenKind::Ref | TokenKind::Borrow | TokenKind::Own
                     )).unwrap_or(false);
@@ -225,78 +256,93 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
 
                     if next_tok.map(|t| t.kind()) == Some(TokenKind::Colon) && prev_is_call_arg_delim && !is_decl_or_arrow {
                         // Named argument position in call/struct constructor: e.g. foo(mouse_x: mx) or Point(x: 10)
-                        Some(6) // property
+                        Some((6, 0)) // property
                     } else if prev_tok.map(|t| t.kind()) == Some(TokenKind::Dot) {
                         // Member access: obj.field or obj.method()
                         if next_tok.map(|t| t.kind()) == Some(TokenKind::LParen) {
-                            Some(2) // method function call
+                            Some((2, 0)) // method function call
                         } else {
-                            Some(6) // property
+                            Some((6, 0)) // property
                         }
                     } else if next_tok.map(|t| t.kind()) == Some(TokenKind::LParen) {
                         // Function or struct call: foo(...) or Ui(...)
                         let text = &analysis.combined_src[start as usize..(start + len) as usize];
                         if analysis.sema.struct_map.contains_key(text) {
-                            Some(3) // struct constructor
+                            Some((3, 0)) // struct constructor
                         } else if analysis.sema.enum_map.contains_key(text) {
-                            Some(1) // type
+                            Some((1, 0)) // type
                         } else {
-                            Some(2) // function call (includes alloc_slice, etc.)
+                            Some((2, 0)) // function call (includes alloc_slice, etc.)
                         }
                     } else {
                         let text = &analysis.combined_src[start as usize..(start + len) as usize];
                         if prev_tok.map(|t| t.kind()) == Some(TokenKind::Fn) {
-                            Some(2) // function declaration
+                            Some((2, 0)) // function declaration
+                        } else if prev_tok.map(|t| t.kind()) == Some(TokenKind::Const) {
+                            let mod_flags = if is_screaming_snake_case(text) { 1 } else { 0 };
+                            Some((5, mod_flags)) // capital const: (5, 1) Rust blue; lowercase: (5, 0) light blue
                         } else if prev_tok.map(|t| t.kind()) == Some(TokenKind::Arrow) {
                             if analysis.sema.struct_map.contains_key(text) {
-                                Some(3) // struct
+                                Some((3, 0)) // struct
                             } else {
-                                Some(1) // type
+                                Some((1, 0)) // type
                             }
                         } else if prev_tok.map(|t| matches!(t.kind(), TokenKind::Mut | TokenKind::Ref | TokenKind::Borrow | TokenKind::Own)).unwrap_or(false) {
-                            Some(5) // variable declaration
+                            Some((5, 0)) // variable declaration (light blue)
                         } else if let Some(scope_items) = super::state::find_enclosing_function_scope(analysis, start) {
                             if let Some(item) = scope_items.iter().find(|it| it.name == text) {
                                 if item.is_param {
-                                    Some(4) // parameter
+                                    Some((4, 0)) // parameter (light blue)
+                                } else if is_screaming_snake_case(text) {
+                                    Some((5, 1)) // uppercase local constant (Rust blue)
                                 } else {
-                                    Some(5) // variable
+                                    Some((5, 0)) // local variable (light blue)
                                 }
                             } else if crate::sema::is_runtime_builtin(text)
                                 || crate::sema::match_reflect_intrinsic(text).is_some()
                                 || crate::sema::match_math_intrinsic(text).is_some()
                                 || matches!(text, "alloc_slice" | "alloc_bytes" | "print" | "write" | "debug" | "assert_eq" | "len" | "assert" | "str_len" | "str_byte") {
-                                Some(2) // builtin function
+                                Some((2, 0)) // builtin function
+                            } else if analysis.sema.const_map.contains_key(text) {
+                                let mod_flags = if is_screaming_snake_case(text) { 1 } else { 0 };
+                                Some((5, mod_flags)) // capital const: (5, 1) Rust blue; lowercase: (5, 0) light blue
                             } else if analysis.sema.struct_map.contains_key(text) {
-                                Some(3) // struct
+                                Some((3, 0)) // struct
                             } else if analysis.sema.enum_map.contains_key(text) || analysis.sema.flag_map.contains_key(text) {
-                                Some(1) // type / enum
+                                Some((1, 0)) // type / enum
                             } else if matches!(text, "i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|"f32"|"f64"|"bool"|"str"|"void") {
-                                Some(1) // primitive type
+                                Some((1, 0)) // primitive type
+                            } else if is_screaming_snake_case(text) {
+                                Some((5, 1)) // uppercase constant (Rust blue)
                             } else if text.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
-                                Some(1) // PascalCase type
+                                Some((1, 0)) // PascalCase type (teal/green)
                             } else if analysis.sema.fn_map.contains_key(text) {
-                                Some(2) // function name
+                                Some((2, 0)) // function name
                             } else {
-                                Some(5) // variable
+                                Some((5, 0)) // variable (light blue)
                             }
                         } else if crate::sema::is_runtime_builtin(text)
                             || crate::sema::match_reflect_intrinsic(text).is_some()
                             || crate::sema::match_math_intrinsic(text).is_some()
                             || matches!(text, "alloc_slice" | "alloc_bytes" | "print" | "write" | "debug" | "assert_eq" | "len" | "assert" | "str_len" | "str_byte") {
-                            Some(2) // builtin function
+                            Some((2, 0)) // builtin function
+                        } else if analysis.sema.const_map.contains_key(text) {
+                            let mod_flags = if is_screaming_snake_case(text) { 1 } else { 0 };
+                            Some((5, mod_flags)) // capital const: (5, 1) Rust blue; lowercase: (5, 0) light blue
                         } else if analysis.sema.struct_map.contains_key(text) {
-                            Some(3) // struct
+                            Some((3, 0)) // struct
                         } else if analysis.sema.enum_map.contains_key(text) || analysis.sema.flag_map.contains_key(text) {
-                            Some(1) // type / enum
+                            Some((1, 0)) // type / enum
                         } else if matches!(text, "i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|"f32"|"f64"|"bool"|"str"|"void") {
-                            Some(1) // primitive type
+                            Some((1, 0)) // primitive type
+                        } else if is_screaming_snake_case(text) {
+                            Some((5, 1)) // uppercase constant (Rust blue)
                         } else if text.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
-                            Some(1) // PascalCase type
+                            Some((1, 0)) // PascalCase type (teal/green)
                         } else if analysis.sema.fn_map.contains_key(text) {
-                            Some(2) // function name
+                            Some((2, 0)) // function name
                         } else {
-                            Some(5) // variable
+                            Some((5, 0)) // variable (light blue)
                         }
                     }
                 }
@@ -304,7 +350,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
             _ => None,
         };
 
-        if let Some(t_idx) = type_idx {
+        if let Some((t_idx, m_idx)) = type_idx {
             let (_, line, col) = match super::state::position_for_offset(analysis, start) {
                 Some(p) => p,
                 None => continue,
@@ -321,7 +367,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
             data.push(delta_col);
             data.push(len);
             data.push(t_idx);
-            data.push(0); // modifier flags
+            data.push(m_idx); // modifier flags (1 for readonly)
 
             prev_line = line;
             prev_col = col;
@@ -477,6 +523,71 @@ fn main() -> i64:
         assert_eq!(tokens_found.len(), 12, "Should find 12 occurrences of min/max");
         for (line, name, tok_type) in &tokens_found {
             assert_eq!(*tok_type, 5, "Token '{}' on line {} should be classified as variable (5), found {}", name, line, tok_type);
+        }
+    }
+
+    #[test]
+    fn test_constant_semantic_tokens() {
+        let mut state = ServerState::new();
+        let uri = "file:///test_const_tokens.neo";
+        let src = "const pi: f64 = 3.14\nconst PI: f64 = 3.14\nfn foo(deg: f64) -> f64:\n    return deg * (pi / PI)\n";
+        state.set_document(uri, src.to_string());
+        let res = get_semantic_tokens(&mut state, uri);
+        let prefix = r#"{"data":["#;
+        let suffix = r#"]}"#;
+        let inner = &res[prefix.len()..res.len() - suffix.len()];
+        let numbers: Vec<u32> = inner.split(',').filter_map(|s| s.parse().ok()).collect();
+        let mut cur_line = 0;
+        let mut cur_col = 0;
+        let mut tokens_found = Vec::new();
+        for chunk in numbers.chunks_exact(5) {
+            if chunk[0] > 0 {
+                cur_line += chunk[0];
+                cur_col = chunk[1];
+            } else {
+                cur_col += chunk[1];
+            }
+            let len = chunk[2];
+            let tok_type = chunk[3];
+            let tok_mod = chunk[4];
+            let line_text = src.lines().nth(cur_line as usize).unwrap_or("");
+            let tok_text = if (cur_col as usize) + (len as usize) <= line_text.len() {
+                &line_text[cur_col as usize..(cur_col + len) as usize]
+            } else {
+                "?"
+            };
+            tokens_found.push((cur_line + 1, tok_text.to_string(), tok_type, tok_mod));
+        }
+
+        // Verify `const` on line 1 and 2 is keyword (0)
+        let const_tokens: Vec<_> = tokens_found.iter().filter(|t| t.1 == "const").collect();
+        assert_eq!(const_tokens.len(), 2);
+        for t in const_tokens {
+            assert_eq!(t.2, 0, "const must be classified as keyword (0)");
+        }
+
+        // Verify `pi` is classified as variable (5) with modifier 0 (light blue)
+        let pi_tokens: Vec<_> = tokens_found.iter().filter(|t| t.1 == "pi").collect();
+        assert_eq!(pi_tokens.len(), 2, "Should find 2 occurrences of pi");
+        for t in pi_tokens {
+            assert_eq!(t.2, 5, "pi must be classified as variable (5)");
+            assert_eq!(t.3, 0, "pi must have modifier 0 (light blue)");
+        }
+
+        // Verify uppercase `PI` is classified as variable (5) with modifier 1 (readonly -> Rust blue #4FC1FF)
+        let cap_pi_tokens: Vec<_> = tokens_found.iter().filter(|t| t.1 == "PI").collect();
+        assert_eq!(cap_pi_tokens.len(), 2, "Should find 2 occurrences of uppercase PI");
+        for t in cap_pi_tokens {
+            assert_eq!(t.2, 5, "PI must be classified as variable (5)");
+            assert_eq!(t.3, 1, "PI must have readonly modifier (1 -> #4FC1FF)");
+        }
+
+        // Verify `deg` is parameter (4) with modifier 0
+        let deg_tokens: Vec<_> = tokens_found.iter().filter(|t| t.1 == "deg").collect();
+        assert_eq!(deg_tokens.len(), 2, "Should find 2 occurrences of deg");
+        for t in deg_tokens {
+            assert_eq!(t.2, 4, "deg must be classified as parameter (4)");
+            assert_eq!(t.3, 0, "deg must have modifier 0");
         }
     }
 }

@@ -3,7 +3,7 @@ use super::completion::get_completions;
 use super::definition::find_definition;
 use super::hover::get_hover;
 use super::json::{escape_json, JsonParser};
-use super::semantic_tokens::{get_semantic_tokens, LEGEND_TYPES};
+use super::semantic_tokens::{get_semantic_tokens, LEGEND_MODIFIERS, LEGEND_TYPES};
 use super::state::{DiagnosticItem, ServerState};
 use super::symbols::get_document_symbols;
 use super::transport::Transport;
@@ -42,9 +42,11 @@ impl LspServer {
                     }
 
                     let types_json: Vec<String> = LEGEND_TYPES.iter().map(|t| format!("\"{}\"", t)).collect();
+                    let modifiers_json: Vec<String> = LEGEND_MODIFIERS.iter().map(|m| format!("\"{}\"", m)).collect();
                     let caps = format!(
-                        r#"{{"capabilities":{{"textDocumentSync":1,"definitionProvider":true,"completionProvider":{{"triggerCharacters":[".",":"," "]}},"hoverProvider":true,"documentSymbolProvider":true,"semanticTokensProvider":{{"legend":{{"tokenTypes":[{}],"tokenModifiers":[]}},"full":true}}}}}}"#,
-                        types_json.join(",")
+                        r#"{{"capabilities":{{"textDocumentSync":1,"definitionProvider":true,"completionProvider":{{"triggerCharacters":[".",":"," "]}},"hoverProvider":true,"documentSymbolProvider":true,"semanticTokensProvider":{{"legend":{{"tokenTypes":[{}],"tokenModifiers":[{}]}},"full":true}}}}}}"#,
+                        types_json.join(","),
+                        modifiers_json.join(",")
                     );
 
                     let res = format!(

@@ -179,6 +179,23 @@ pub struct FlagDef {
     pub variant_map: FxHashMap<String, u64>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstValue {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstDef {
+    pub name: String,
+    pub span: (u32, u32),
+    pub ty: SemType,
+    pub val: ConstValue,
+    pub value_expr: ExprId,
+}
+
 pub struct TableColumn {
     pub name: String,
     pub ty: SemType,
@@ -396,6 +413,8 @@ pub struct Sema {
     pub pipeline_map: FxHashMap<String, u32>,
     pub functions: Vec<FnDef>,
     pub fn_map: FxHashMap<String, u32>,
+    pub constants: Vec<ConstDef>,
+    pub const_map: FxHashMap<String, u32>,
     pub field_map: FxHashMap<String, (usize, usize)>,
     pub table_column_map: FxHashMap<String, u8>,
     pub errors: Vec<String>,
@@ -428,6 +447,8 @@ impl Sema {
             pipeline_map: FxHashMap::default(),
             functions: Vec::with_capacity(64),
             fn_map: FxHashMap::default(),
+            constants: Vec::with_capacity(32),
+            const_map: FxHashMap::default(),
             field_map: FxHashMap::default(),
             table_column_map: FxHashMap::default(),
             errors: Vec::new(),
@@ -819,6 +840,156 @@ impl Sema {
         }
     }
 
+    pub fn eval_const_expr(
+        &self,
+        arena: &AstArena,
+        src: &str,
+        expr_id: ExprId,
+    ) -> Result<ConstValue, String> {
+        if (expr_id.0 as usize) >= arena.exprs.len() {
+            return Err("Invalid expression ID in constant".to_string());
+        }
+        match arena.exprs[expr_id.0 as usize] {
+            ExprKind::IntLit(val) => Ok(ConstValue::Int(val)),
+            ExprKind::FloatLit(f) => Ok(ConstValue::Float(f)),
+            ExprKind::BoolLit(b) => Ok(ConstValue::Bool(b)),
+            ExprKind::StringLit(s, l) => {
+                let raw = &src[s as usize..s as usize + l as usize];
+                let clean = raw.trim_matches('"');
+                Ok(ConstValue::Str(clean.to_string()))
+            }
+            ExprKind::Ident(s, l) => {
+                let name = &src[s as usize..s as usize + l as usize];
+                if let Some(&cid) = self.const_map.get(name) {
+                    Ok(self.constants[cid as usize].val.clone())
+                } else {
+                    Err(format!("Unknown or unresolvable identifier '{}' in constant expression", name))
+                }
+            }
+            ExprKind::Unary(op, sub) => {
+                let sub_val = self.eval_const_expr(arena, src, sub)?;
+                match (op, sub_val) {
+                    (crate::ast::UnaryOp::Neg, ConstValue::Int(i)) => Ok(ConstValue::Int(-i)),
+                    (crate::ast::UnaryOp::Neg, ConstValue::Float(f)) => Ok(ConstValue::Float(-f)),
+                    (crate::ast::UnaryOp::Not, ConstValue::Bool(b)) => Ok(ConstValue::Bool(!b)),
+                    (crate::ast::UnaryOp::BitNot, ConstValue::Int(i)) => Ok(ConstValue::Int(!i)),
+                    _ => Err("Invalid unary operator on constant value".to_string()),
+                }
+            }
+            ExprKind::Binary(op, lhs, rhs) => {
+                let l_val = self.eval_const_expr(arena, src, lhs)?;
+                let r_val = self.eval_const_expr(arena, src, rhs)?;
+                use crate::ast::BinaryOp;
+                match (l_val, r_val) {
+                    (ConstValue::Int(a), ConstValue::Int(b)) => match op {
+                        BinaryOp::Add => Ok(ConstValue::Int(a + b)),
+                        BinaryOp::Sub => Ok(ConstValue::Int(a - b)),
+                        BinaryOp::Mul => Ok(ConstValue::Int(a * b)),
+                        BinaryOp::Div => {
+                            if b == 0 {
+                                Err("Division by zero in constant expression".to_string())
+                            } else {
+                                Ok(ConstValue::Int(a / b))
+                            }
+                        }
+                        BinaryOp::Mod => {
+                            if b == 0 {
+                                Err("Division by zero in constant expression".to_string())
+                            } else {
+                                Ok(ConstValue::Int(a % b))
+                            }
+                        }
+                        BinaryOp::BitAnd => Ok(ConstValue::Int(a & b)),
+                        BinaryOp::BitOr => Ok(ConstValue::Int(a | b)),
+                        BinaryOp::BitXor => Ok(ConstValue::Int(a ^ b)),
+                        BinaryOp::Shl => Ok(ConstValue::Int(a << (b as u32))),
+                        BinaryOp::Shr => Ok(ConstValue::Int(a >> (b as u32))),
+                        BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                        BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
+                        BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
+                        BinaryOp::LtEq => Ok(ConstValue::Bool(a <= b)),
+                        BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
+                        BinaryOp::GtEq => Ok(ConstValue::Bool(a >= b)),
+                        _ => Err(format!("Unsupported binary operator {:?} on constant integers", op)),
+                    },
+                    (ConstValue::Float(a), ConstValue::Float(b)) => match op {
+                        BinaryOp::Add => Ok(ConstValue::Float(a + b)),
+                        BinaryOp::Sub => Ok(ConstValue::Float(a - b)),
+                        BinaryOp::Mul => Ok(ConstValue::Float(a * b)),
+                        BinaryOp::Div => Ok(ConstValue::Float(a / b)),
+                        BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                        BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
+                        BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
+                        BinaryOp::LtEq => Ok(ConstValue::Bool(a <= b)),
+                        BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
+                        BinaryOp::GtEq => Ok(ConstValue::Bool(a >= b)),
+                        _ => Err(format!("Unsupported binary operator {:?} on constant floats", op)),
+                    },
+                    (ConstValue::Int(a), ConstValue::Float(b)) => {
+                        let a = a as f64;
+                        match op {
+                            BinaryOp::Add => Ok(ConstValue::Float(a + b)),
+                            BinaryOp::Sub => Ok(ConstValue::Float(a - b)),
+                            BinaryOp::Mul => Ok(ConstValue::Float(a * b)),
+                            BinaryOp::Div => Ok(ConstValue::Float(a / b)),
+                            BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                            BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
+                            BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
+                            BinaryOp::LtEq => Ok(ConstValue::Bool(a <= b)),
+                            BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
+                            BinaryOp::GtEq => Ok(ConstValue::Bool(a >= b)),
+                            _ => Err(format!("Unsupported binary operator {:?} on mixed constant numbers", op)),
+                        }
+                    }
+                    (ConstValue::Float(a), ConstValue::Int(b)) => {
+                        let b = b as f64;
+                        match op {
+                            BinaryOp::Add => Ok(ConstValue::Float(a + b)),
+                            BinaryOp::Sub => Ok(ConstValue::Float(a - b)),
+                            BinaryOp::Mul => Ok(ConstValue::Float(a * b)),
+                            BinaryOp::Div => Ok(ConstValue::Float(a / b)),
+                            BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                            BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
+                            BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
+                            BinaryOp::LtEq => Ok(ConstValue::Bool(a <= b)),
+                            BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
+                            BinaryOp::GtEq => Ok(ConstValue::Bool(a >= b)),
+                            _ => Err(format!("Unsupported binary operator {:?} on mixed constant numbers", op)),
+                        }
+                    }
+                    (ConstValue::Bool(a), ConstValue::Bool(b)) => match op {
+                        BinaryOp::LogicalAnd => Ok(ConstValue::Bool(a && b)),
+                        BinaryOp::LogicalOr => Ok(ConstValue::Bool(a || b)),
+                        BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                        BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
+                        _ => Err(format!("Unsupported binary operator {:?} on constant booleans", op)),
+                    },
+                    (ConstValue::Str(a), ConstValue::Str(b)) => match op {
+                        BinaryOp::Add => Ok(ConstValue::Str(format!("{}{}", a, b))),
+                        BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                        BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
+                        _ => Err(format!("Unsupported binary operator {:?} on constant strings", op)),
+                    },
+                    _ => Err("Incompatible operand types in constant expression".to_string()),
+                }
+            }
+            ExprKind::Cast(sub, target_type_id) => {
+                let sub_val = self.eval_const_expr(arena, src, sub)?;
+                let target_ty = self.resolve_ast_type(arena, src, target_type_id);
+                match (sub_val, target_ty) {
+                    (ConstValue::Int(i), SemType::F32 | SemType::F64) => Ok(ConstValue::Float(i as f64)),
+                    (ConstValue::Float(f), t) if t.is_integer() => Ok(ConstValue::Int(f as i128)),
+                    (ConstValue::Float(f), SemType::F32 | SemType::F64) => Ok(ConstValue::Float(f)),
+                    (ConstValue::Int(i), t) if t.is_integer() => Ok(ConstValue::Int(i)),
+                    (ConstValue::Int(i), SemType::Bool) => Ok(ConstValue::Bool(i != 0)),
+                    (ConstValue::Bool(b), t) if t.is_integer() => Ok(ConstValue::Int(if b { 1 } else { 0 })),
+                    _ => Err(format!("Unsupported cast to {:?} in constant expression", target_ty)),
+                }
+            }
+            _ => Err("Constant expression must be evaluatable at compile time".to_string()),
+        }
+    }
+
     pub fn register_signatures(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
         let decl_slice = arena.decl_slice(decls);
         let n = decl_slice.len();
@@ -831,10 +1002,14 @@ impl Sema {
         self.field_map.reserve(n);
 
         let mut func_decls = Vec::with_capacity(n / 2);
+        let mut const_decls = Vec::new();
         let mut field_interner: FxHashMap<&str, std::sync::Arc<str>> = FxHashMap::default();
 
         for &decl_id in decl_slice {
             match arena.decls[decl_id.0 as usize] {
+                DeclKind::Const { name, ty, value } => {
+                    const_decls.push((name, ty, value));
+                }
                 DeclKind::Function { .. } => {
                     func_decls.push(decl_id);
                 }
@@ -1344,6 +1519,76 @@ impl Sema {
         }
 
         self.register_generic_types(arena, src);
+
+        // Resolve constant declarations
+        let mut pending = const_decls;
+        let mut made_progress = true;
+        let mut last_error_map: FxHashMap<String, String> = FxHashMap::default();
+
+        while !pending.is_empty() && made_progress {
+            made_progress = false;
+            let mut still_pending = Vec::new();
+            for (name, ty, value) in pending {
+                let cname_str = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                if self.const_map.contains_key(cname_str) {
+                    self.push_error_at(src, name, format!("Constant '{}' is already defined", cname_str));
+                    continue;
+                }
+                match self.eval_const_expr(arena, src, value) {
+                    Ok(cval) => {
+                        let inferred_ty = match &cval {
+                            ConstValue::Int(_) => SemType::I32,
+                            ConstValue::Float(_) => SemType::F64,
+                            ConstValue::Bool(_) => SemType::Bool,
+                            ConstValue::Str(_) => SemType::Str,
+                        };
+                        let final_ty = if let Some(annotated_ty_id) = ty {
+                            let annot_ty = self.resolve_ast_type(arena, src, annotated_ty_id);
+                            if annot_ty == SemType::Error {
+                                self.push_error_at(src, name, format!("Constant '{}' has unknown type", cname_str));
+                                annot_ty
+                            } else {
+                                let is_compat = match (&cval, annot_ty) {
+                                    (ConstValue::Float(_), t) if t.is_float() => true,
+                                    (ConstValue::Int(_), t) if t.is_integer() => true,
+                                    (ConstValue::Bool(_), SemType::Bool) => true,
+                                    (ConstValue::Str(_), SemType::Str) => true,
+                                    _ => false,
+                                };
+                                if !is_compat {
+                                    self.push_error_at(src, name, format!("Type mismatch in constant '{}': declared as {:?}, but value is {:?}", cname_str, annot_ty, inferred_ty));
+                                }
+                                annot_ty
+                            }
+                        } else {
+                            inferred_ty
+                        };
+
+                        let cid = self.constants.len() as u32;
+                        self.constants.push(ConstDef {
+                            name: cname_str.to_string(),
+                            span: name,
+                            ty: final_ty,
+                            val: cval,
+                            value_expr: value,
+                        });
+                        self.const_map.insert(cname_str.to_string(), cid);
+                        made_progress = true;
+                    }
+                    Err(e) => {
+                        last_error_map.insert(cname_str.to_string(), e);
+                        still_pending.push((name, ty, value));
+                    }
+                }
+            }
+            pending = still_pending;
+        }
+
+        for (name, _, _) in pending {
+            let cname_str = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+            let err = last_error_map.get(cname_str).cloned().unwrap_or_else(|| "Cycle or unresolvable expression in constant definition".to_string());
+            self.push_error_at(src, name, format!("Failed to evaluate constant '{}': {}", cname_str, err));
+        }
 
         // Pass 1B: Function Signatures (Parallel across worker threads when large)
         let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(func_decls.len()).max(1);
@@ -3939,6 +4184,8 @@ impl FunctionValidator {
                         self.push_error_at(src, (s, l), format!("Use of conditionally moved value: {}", name));
                     }
                     self.vars[idx].ty
+                } else if let Some(&cid) = sema.const_map.get(name) {
+                    sema.constants[cid as usize].ty
                 } else if let Some(&_fid) = sema.fn_map.get(name) {
                     self.push_error_at(src, (s, l), format!("Function '{}' cannot be used as a value without calling it", name));
                     SemType::Error
@@ -4188,6 +4435,13 @@ impl FunctionValidator {
                 }
             }
             ExprKind::Call(callee, _) | ExprKind::NamedCall(callee, _) => {
+                if let ExprKind::Ident(s, l) = arena.exprs[callee.0 as usize] {
+                    let name = &src[s as usize..s as usize + l as usize];
+                    if sema.const_map.contains_key(name) {
+                        self.push_error_at(src, (s, l), format!("Cannot call constant '{}' as a function", name));
+                        return SemType::Error;
+                    }
+                }
                 if let Some(eid) = self.get_enum_id(sema, arena, src, callee) {
                     self.push_error_at(src, self.expr_span(arena, callee), format!("Enum '{}' is not callable; construct a variant via '{}.<variant>(...)'", sema.enums[eid as usize].name, sema.enums[eid as usize].name));
                     return SemType::Error;
@@ -5709,6 +5963,8 @@ impl FunctionValidator {
                             }
                         }
                         self.vars[idx].state = VarState::Init;
+                    } else if sema.const_map.contains_key(name) {
+                        self.push_error_at(src, (s, l), format!("Cannot assign to constant '{}'", name));
                     } else {
                         self.vars.push(VarInfo::new(src, (s, l), val_ty, PassMode::Own));
                         let scope_end = self.current_scope_end(s + l);

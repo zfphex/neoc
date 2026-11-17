@@ -225,6 +225,7 @@ pub const fn make_token_mask(kinds: &[TokenKind]) -> u128 {
 
 pub const SYNC_DECL: u128 = make_token_mask(&[
     TokenKind::Fn,
+    TokenKind::Const,
     TokenKind::Struct,
     TokenKind::Enum,
     TokenKind::Table,
@@ -246,6 +247,7 @@ pub const SYNC_STMT: u128 = make_token_mask(&[
     TokenKind::Ref,
     TokenKind::Borrow,
     TokenKind::Own,
+    TokenKind::Const,
     TokenKind::Scope,
     TokenKind::Parallel,
     TokenKind::Par,

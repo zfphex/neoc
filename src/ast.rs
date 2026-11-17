@@ -271,6 +271,11 @@ impl FunctionBody {
 #[derive(Debug, Clone, Copy)]
 pub enum DeclKind {
     Use((u32, u32)),
+    Const {
+        name: (u32, u32),
+        ty: Option<TypeId>,
+        value: ExprId,
+    },
     Struct {
         name: (u32, u32),
         fields: List<Param>,
@@ -454,6 +459,12 @@ impl AstArena {
         for d in &mut local.decls {
             match d {
                 DeclKind::Use(_) => {}
+                DeclKind::Const { ty, value, .. } => {
+                    if let Some(t) = ty {
+                        t.0 += base_types;
+                    }
+                    value.0 += base_exprs;
+                }
                 DeclKind::Struct { fields, .. } => {
                     fields.start += base_params;
                 }

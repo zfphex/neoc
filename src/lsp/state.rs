@@ -117,6 +117,7 @@ pub fn find_enclosing_function_scope(
         let decl = &analysis.arena.decls[did.0 as usize];
         let (name_span, is_func) = match decl {
             DeclKind::Function { name, .. } => (*name, true),
+            DeclKind::Const { name, .. } => (*name, false),
             DeclKind::Sys { name, .. } => (*name, true),
             DeclKind::Pipeline { name, .. } => (*name, true),
             DeclKind::Struct { name, .. } => (*name, false),

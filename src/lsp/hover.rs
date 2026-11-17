@@ -398,10 +398,26 @@ pub fn get_hover(state: &mut ServerState, uri: &str, line: u32, col: u32) -> Opt
                 _ => {}
             }
         }
+
+        if markdown.is_empty() {
+            if let Some(&cid) = analysis.sema.const_map.get(ident) {
+                let cdef = &analysis.sema.constants[cid as usize];
+                markdown.push_str("```neolang\n");
+                let val_str = match &cdef.val {
+                    crate::sema::ConstValue::Int(i) => format!("{}", i),
+                    crate::sema::ConstValue::Float(f) => format!("{}", f),
+                    crate::sema::ConstValue::Bool(b) => format!("{}", b),
+                    crate::sema::ConstValue::Str(s) => format!("\"{}\"", s),
+                };
+                markdown.push_str(&format!("const {}: {} = {}\n", cdef.name, format_sem_type(&analysis.sema, cdef.ty), val_str));
+                markdown.push_str("```\n");
+            }
+        }
     } else {
         // Keyword hover hints
         let kw_doc = match kind {
             TokenKind::Fn => Some("`fn` declares a function with typed parameters and optional return type (`-> T`)."),
+            TokenKind::Const => Some("`const` declares a compile-time constant with zero runtime overhead."),
             TokenKind::Struct => Some("`struct` declares a product type with named fields."),
             TokenKind::Enum => Some("`enum` declares a sum type with distinct variants."),
             TokenKind::Table => Some("`table` declares a Struct-of-Arrays (SoA) contiguous memory container."),

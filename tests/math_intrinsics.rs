@@ -431,24 +431,24 @@ use math
 
 fn main() -> i32:
     # Check constants
-    pi_val = pi()
-    tau_val = tau()
-    half_pi = half_pi()
+    pi_val = PI
+    tau_val = TAU
+    half_pi_val = HALF_PI
 
     if pi_val < 3.14 || pi_val > 3.15:
         return 1
     if tau_val < 6.28 || tau_val > 6.29:
         return 2
-    if half_pi < 1.57 || half_pi > 1.58:
+    if half_pi_val < 1.57 || half_pi_val > 1.58:
         return 3
 
     # Check to_radians: 180 deg -> pi
     rad = to_radians(180.0)
-    if (rad - pi()).abs() > 0.0001:
+    if (rad - pi).abs() > 0.0001:
         return 4
 
     # Check to_degrees: pi rad -> 180 deg
-    deg = to_degrees(pi())
+    deg = to_degrees(pi)
     if (deg - 180.0).abs() > 0.0001:
         return 5
 

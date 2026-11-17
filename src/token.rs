@@ -3,6 +3,7 @@
 pub enum TokenKind {
     Use,
     Fn,
+    Const,
     Struct,
     Enum,
     Match,

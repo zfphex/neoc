@@ -289,7 +289,7 @@ function activate(context) {
   // Semantic Tokens Provider
   const legend = new vscode.SemanticTokensLegend([
     'keyword', 'type', 'function', 'struct', 'parameter', 'variable', 'property', 'string', 'number', 'operator'
-  ], []);
+  ], ['readonly', 'static']);
 
   context.subscriptions.push(
     vscode.languages.registerDocumentSemanticTokensProvider('neolang', {
