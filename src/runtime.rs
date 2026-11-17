@@ -1004,6 +1004,96 @@ pub extern "C" fn neolang_parallel_dispatch(f1: usize, a1: usize, f2: usize, a2:
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_sin_f64(x: f64) -> f64 {
+    x.sin()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_sin_f32(x: f32) -> f32 {
+    x.sin()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_cos_f64(x: f64) -> f64 {
+    x.cos()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_cos_f32(x: f32) -> f32 {
+    x.cos()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_tan_f64(x: f64) -> f64 {
+    x.tan()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_tan_f32(x: f32) -> f32 {
+    x.tan()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_asin_f64(x: f64) -> f64 {
+    x.asin()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_asin_f32(x: f32) -> f32 {
+    x.asin()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_acos_f64(x: f64) -> f64 {
+    x.acos()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_acos_f32(x: f32) -> f32 {
+    x.acos()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_atan_f64(x: f64) -> f64 {
+    x.atan()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_atan_f32(x: f32) -> f32 {
+    x.atan()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_atan2_f64(y: f64, x: f64) -> f64 {
+    y.atan2(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_atan2_f32(y: f32, x: f32) -> f32 {
+    y.atan2(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_sincos_f64(x: f64, out_cos: *mut f64) -> f64 {
+    if !out_cos.is_null() {
+        unsafe {
+            *out_cos = x.cos();
+        }
+    }
+    x.sin()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_sincos_f32(x: f32, out_cos: *mut f32) -> f32 {
+    if !out_cos.is_null() {
+        unsafe {
+            *out_cos = x.cos();
+        }
+    }
+    x.sin()
+}
+
 #[inline(always)]
 pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
     match name {
@@ -1058,6 +1148,22 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_profile_dump_chrome_trace" | "profile_dump_chrome_trace" => Some(neolang_profile_dump_chrome_trace as *const () as usize),
         "neolang_profile_dump_flamegraph" | "profile_dump_flamegraph" => Some(neolang_profile_dump_flamegraph as *const () as usize),
         "neolang_profile_is_active" | "profile_is_active" => Some(neolang_profile_is_active as *const () as usize),
+        "neolang_sin_f64" => Some(neolang_sin_f64 as *const () as usize),
+        "neolang_sin_f32" => Some(neolang_sin_f32 as *const () as usize),
+        "neolang_cos_f64" => Some(neolang_cos_f64 as *const () as usize),
+        "neolang_cos_f32" => Some(neolang_cos_f32 as *const () as usize),
+        "neolang_tan_f64" => Some(neolang_tan_f64 as *const () as usize),
+        "neolang_tan_f32" => Some(neolang_tan_f32 as *const () as usize),
+        "neolang_asin_f64" => Some(neolang_asin_f64 as *const () as usize),
+        "neolang_asin_f32" => Some(neolang_asin_f32 as *const () as usize),
+        "neolang_acos_f64" => Some(neolang_acos_f64 as *const () as usize),
+        "neolang_acos_f32" => Some(neolang_acos_f32 as *const () as usize),
+        "neolang_atan_f64" => Some(neolang_atan_f64 as *const () as usize),
+        "neolang_atan_f32" => Some(neolang_atan_f32 as *const () as usize),
+        "neolang_atan2_f64" => Some(neolang_atan2_f64 as *const () as usize),
+        "neolang_atan2_f32" => Some(neolang_atan2_f32 as *const () as usize),
+        "neolang_sincos_f64" => Some(neolang_sincos_f64 as *const () as usize),
+        "neolang_sincos_f32" => Some(neolang_sincos_f32 as *const () as usize),
 
         #[cfg(feature = "window")]
         "neolang_window_create" => Some(crate::runtime_window::neolang_window_create as *const () as usize),
@@ -1187,6 +1293,22 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("neolang_profile_dump_flamegraph".to_string(), neolang_profile_dump_flamegraph as *const () as usize);
     map.insert("profile_dump_flamegraph".to_string(), neolang_profile_dump_flamegraph as *const () as usize);
     map.insert("neolang_profile_is_active".to_string(), neolang_profile_is_active as *const () as usize);
+    map.insert("neolang_sin_f64".to_string(), neolang_sin_f64 as *const () as usize);
+    map.insert("neolang_sin_f32".to_string(), neolang_sin_f32 as *const () as usize);
+    map.insert("neolang_cos_f64".to_string(), neolang_cos_f64 as *const () as usize);
+    map.insert("neolang_cos_f32".to_string(), neolang_cos_f32 as *const () as usize);
+    map.insert("neolang_tan_f64".to_string(), neolang_tan_f64 as *const () as usize);
+    map.insert("neolang_tan_f32".to_string(), neolang_tan_f32 as *const () as usize);
+    map.insert("neolang_asin_f64".to_string(), neolang_asin_f64 as *const () as usize);
+    map.insert("neolang_asin_f32".to_string(), neolang_asin_f32 as *const () as usize);
+    map.insert("neolang_acos_f64".to_string(), neolang_acos_f64 as *const () as usize);
+    map.insert("neolang_acos_f32".to_string(), neolang_acos_f32 as *const () as usize);
+    map.insert("neolang_atan_f64".to_string(), neolang_atan_f64 as *const () as usize);
+    map.insert("neolang_atan_f32".to_string(), neolang_atan_f32 as *const () as usize);
+    map.insert("neolang_atan2_f64".to_string(), neolang_atan2_f64 as *const () as usize);
+    map.insert("neolang_atan2_f32".to_string(), neolang_atan2_f32 as *const () as usize);
+    map.insert("neolang_sincos_f64".to_string(), neolang_sincos_f64 as *const () as usize);
+    map.insert("neolang_sincos_f32".to_string(), neolang_sincos_f32 as *const () as usize);
     map.insert("profile_is_active".to_string(), neolang_profile_is_active as *const () as usize);
 
     #[cfg(feature = "window")]

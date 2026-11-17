@@ -262,3 +262,209 @@ fn main() -> i32:
     assert_eq!(compile_and_exec_program(src), 4000);
 }
 
+#[test]
+fn test_trig_intrinsics_basic_values() {
+    let src = r#"
+fn main() -> i32:
+    z = 0.0
+    s0 = sin(z)
+    c0 = cos(z)
+    t0 = tan(z)
+
+    # UFCS methods
+    s0_m = z.sin()
+    c0_m = z.cos()
+    t0_m = z.tan()
+
+    # c0 should be 1.0, s0 and t0 should be 0.0
+    # 0 + 1 + 0 + 0 + 1 + 0 = 2.0 -> 2
+    total = s0 + c0 + t0 + s0_m + c0_m + t0_m
+    return total as i32
+"#;
+    assert_eq!(compile_and_exec_program(src), 2);
+}
+
+#[test]
+fn test_trig_intrinsics_inverse() {
+    let src = r#"
+fn main() -> i32:
+    as0 = asin(0.0)
+    ac1 = acos(1.0)
+    at0 = atan(0.0)
+    at2_0 = atan2(0.0, 1.0)
+
+    # All should be 0.0
+    sum_zeros = as0 + ac1 + at0 + at2_0
+    if sum_zeros > 0.0001 || sum_zeros < -0.0001:
+        return 1
+
+    # UFCS checks
+    as0_m = (0.0).asin()
+    ac1_m = (1.0).acos()
+    at0_m = (0.0).atan()
+    at2_m = (0.0).atan2(1.0)
+
+    sum_m = as0_m + ac1_m + at0_m + at2_m
+    if sum_m > 0.0001 || sum_m < -0.0001:
+        return 2
+
+    # atan2(5.0, 5.0) is pi/4 ~= 0.785398, multiplied by 4 is pi ~= 3.14159 -> cast to i32 is 3
+    pi_approx = atan2(5.0, 5.0) * 4.0
+    return pi_approx as i32
+"#;
+    assert_eq!(compile_and_exec_program(src), 3);
+}
+
+#[test]
+fn test_trig_intrinsics_pythagorean_identity() {
+    let src = r#"
+fn main() -> i32:
+    theta = 1.2345
+    s = theta.sin()
+    c = theta.cos()
+    # sin^2(x) + cos^2(x) == 1.0
+    ident = s * s + c * c
+    diff = ident - 1.0
+    if diff.abs() > 0.000001:
+        return 0
+    return 100
+"#;
+    assert_eq!(compile_and_exec_program(src), 100);
+}
+
+#[test]
+fn test_trig_intrinsics_sincos_multi_return() {
+    let src = r#"
+fn main() -> i32:
+    theta = 0.7853981633974483 # pi / 4
+    s, c = sincos(theta)
+    # At pi/4, sin == cos ~= 0.70710678
+    diff = s - c
+    if diff.abs() > 0.0001:
+        return 1
+
+    # UFCS method call
+    s_m, c_m = theta.sincos()
+    diff_m = s_m - c_m
+    if diff_m.abs() > 0.0001:
+        return 2
+
+    # Verify Pythagorean identity on sincos output
+    ident = s * s + c * c
+    if (ident - 1.0).abs() > 0.000001:
+        return 3
+
+    return 42
+"#;
+    assert_eq!(compile_and_exec_program(src), 42);
+}
+
+#[test]
+fn test_trig_intrinsics_f32() {
+    let src = r#"
+fn main() -> i32:
+    val: f32 = 0.0
+    s: f32 = val.sin()
+    c: f32 = val.cos()
+    t: f32 = val.tan()
+    as_val: f32 = val.asin()
+    ac_val: f32 = (1.0 as f32).acos()
+    at_val: f32 = val.atan()
+    at2_val: f32 = val.atan2(1.0 as f32)
+
+    total = s + c + t + as_val + ac_val + at_val + at2_val
+    return total as i32
+"#;
+    assert_eq!(compile_and_exec_program(src), 1);
+}
+
+#[test]
+fn test_trig_intrinsics_type_validation_errors() {
+    // 1. sin on integer must fail
+    let src1 = r#"
+fn main() -> i32:
+    return sin(0)
+"#;
+    let errs1 = collect_sema_errors(src1);
+    assert!(errs1.iter().any(|e| e.contains("sin expects f32 or f64")));
+
+    // 2. cos on integer must fail
+    let src2 = r#"
+fn main() -> i32:
+    return cos(0)
+"#;
+    let errs2 = collect_sema_errors(src2);
+    assert!(errs2.iter().any(|e| e.contains("cos expects f32 or f64")));
+
+    // 3. atan2 operand must be float
+    let src3 = r#"
+fn main() -> i32:
+    return atan2(1, 2)
+"#;
+    let errs3 = collect_sema_errors(src3);
+    assert!(errs3.iter().any(|e| e.contains("atan2 operand must be f32 or f64")));
+
+    // 4. atan2 type mismatch
+    let src4 = r#"
+fn main() -> i32:
+    y: f32 = 1.0
+    x: f64 = 2.0
+    return atan2(y, x) as i32
+"#;
+    let errs4 = collect_sema_errors(src4);
+    assert!(errs4.iter().any(|e| e.contains("Type mismatch in atan2")));
+
+    // 5. wrong arity
+    let src5 = r#"
+fn main() -> i32:
+    return sin(1.0, 2.0)
+"#;
+    let errs5 = collect_sema_errors(src5);
+    assert!(errs5.iter().any(|e| e.contains("sin expects 1 argument")));
+}
+
+#[test]
+fn test_std_math_module() {
+    let tmp_path = std::env::temp_dir().join("test_neolang_std_math.neo");
+    std::fs::write(&tmp_path, r#"
+use math
+
+fn main() -> i32:
+    # Check constants
+    pi_val = pi()
+    tau_val = tau()
+    half_pi = half_pi()
+
+    if pi_val < 3.14 || pi_val > 3.15:
+        return 1
+    if tau_val < 6.28 || tau_val > 6.29:
+        return 2
+    if half_pi < 1.57 || half_pi > 1.58:
+        return 3
+
+    # Check to_radians: 180 deg -> pi
+    rad = to_radians(180.0)
+    if (rad - pi()).abs() > 0.0001:
+        return 4
+
+    # Check to_degrees: pi rad -> 180 deg
+    deg = to_degrees(pi())
+    if (deg - 180.0).abs() > 0.0001:
+        return 5
+
+    return 42
+"#).unwrap();
+
+    let (module, sema, _arena, _src) = neolang::compiler::Compiler::compile_project_file(&tmp_path).expect("compilation succeeds");
+    assert!(sema.errors.is_empty(), "Expected 0 sema errors: {:?}", sema.errors);
+
+    let entry = module.entry_point.expect("main entry point found");
+    let jit = JitEngine::new(&module.asm.code).expect("JIT engine allocation succeeded");
+    let result = jit.exec_at_offset(entry);
+    assert_eq!(result, 42);
+
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+
+

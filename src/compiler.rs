@@ -1158,7 +1158,6 @@ impl<'a> Compiler<'a> {
         let mut sema = Sema::new();
         let mut combined_src = String::new();
         let mut visited = FxHashSet::default();
-        #[cfg(feature = "window")]
         let mut loaded_virtual_modules: FxHashSet<String> = FxHashSet::default();
         let mut queue = std::collections::VecDeque::new();
         let mut all_decls = Vec::new();
@@ -1260,6 +1259,38 @@ impl<'a> Compiler<'a> {
                     if let Ok(c) = tp.canonicalize() {
                         if !visited.contains(&c) {
                             queue.push_back(c);
+                        }
+                    }
+                } else if clean == "math" {
+                    if loaded_virtual_modules.insert("math".to_string()) {
+                        static MATH_STD_SRC: &str = include_str!("../std/math.neo");
+                        let v_base_offset = combined_src.len() as u32;
+                        combined_src.push_str(MATH_STD_SRC);
+                        let v_end_offset = combined_src.len() as u32;
+                        combined_src.push('\n');
+                        combined_tokens.source_map.add_file(
+                            "math.neo".to_string(),
+                            v_base_offset,
+                            v_end_offset,
+                        );
+
+                        let mut v_lexer = Lexer::new_with_offset(MATH_STD_SRC, v_base_offset);
+                        let v_start_tok = combined_tokens.len();
+                        v_lexer.lex_append(&mut combined_tokens);
+
+                        let mut v_parser = Parser::new_with_scratch(
+                            &combined_tokens,
+                            &combined_src,
+                            parser_scratch,
+                        )
+                        .with_pos(v_start_tok)
+                        .with_lazy_bodies(true);
+                        let v_file_decls = v_parser.parse_program(&mut arena);
+                        let v_decl_slice = arena.decl_slice(v_file_decls);
+                        parser_scratch = v_parser.take_scratch();
+
+                        for &v_did in v_decl_slice {
+                            all_decls.push(v_did);
                         }
                     }
                 } else if clean == "window" {
@@ -5151,9 +5182,30 @@ impl<'a> Compiler<'a> {
                 let n = targets_slice.len();
 
                 let rhs_ty = self.infer_expr_sem_type(value);
+                let is_sincos = if (value.0 as usize) < self.arena.exprs.len() {
+                    match self.arena.exprs[value.0 as usize] {
+                        ExprKind::Call(callee, _) => {
+                            if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
+                                &self.src[s as usize..s as usize + l as usize] == "sincos"
+                            } else {
+                                false
+                            }
+                        }
+                        ExprKind::MethodCall(_, mspan, _) => {
+                            &self.src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize] == "sincos"
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
                 let ret_types: Vec<SemType> = match rhs_ty {
                     Some(SemType::Multi(fid)) => {
                         self.sema.functions.get(fid as usize).map(|f| f.ret_types.clone()).unwrap_or_default()
+                    }
+                    _ if is_sincos => {
+                        let ty = rhs_ty.unwrap_or(SemType::F64);
+                        vec![ty, ty]
                     }
                     _ => Vec::new(),
                 };
@@ -7028,6 +7080,120 @@ impl<'a> Compiler<'a> {
                     self.asm.cmov_reg_reg(cond, Reg::R10, high_reg);
                     self.asm.mov_reg_reg(Reg::Rax, Reg::R10);
                 }
+                Reg::Rax
+            }
+            MathIntrinsic::Sin
+            | MathIntrinsic::Cos
+            | MathIntrinsic::Tan
+            | MathIntrinsic::Asin
+            | MathIntrinsic::Acos
+            | MathIntrinsic::Atan => {
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .unwrap_or(SemType::F64);
+                let is_f64 = op_ty == SemType::F64;
+                let sym_name = match (intrinsic, is_f64) {
+                    (MathIntrinsic::Sin, true) => "neolang_sin_f64",
+                    (MathIntrinsic::Sin, false) => "neolang_sin_f32",
+                    (MathIntrinsic::Cos, true) => "neolang_cos_f64",
+                    (MathIntrinsic::Cos, false) => "neolang_cos_f32",
+                    (MathIntrinsic::Tan, true) => "neolang_tan_f64",
+                    (MathIntrinsic::Tan, false) => "neolang_tan_f32",
+                    (MathIntrinsic::Asin, true) => "neolang_asin_f64",
+                    (MathIntrinsic::Asin, false) => "neolang_asin_f32",
+                    (MathIntrinsic::Acos, true) => "neolang_acos_f64",
+                    (MathIntrinsic::Acos, false) => "neolang_acos_f32",
+                    (MathIntrinsic::Atan, true) => "neolang_atan_f64",
+                    (MathIntrinsic::Atan, false) => "neolang_atan_f32",
+                    _ => unreachable!(),
+                };
+                let host_addr = self.get_host_symbol(sym_name).expect("trig symbol registered");
+                let r = self.compile_expr_with_type(args[0], Some(op_ty));
+                if is_f64 {
+                    self.asm.movq_xmm_reg(0, r);
+                    self.asm.mov_reg_reg(Reg::Rdi, r);
+                    self.asm.mov_reg_reg(Reg::Rcx, r);
+                } else {
+                    self.asm.movd_xmm_reg(0, r);
+                    self.asm.mov_reg_reg(Reg::Rdi, r);
+                    self.asm.mov_reg_reg(Reg::Rcx, r);
+                }
+                self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                self.asm.sub_rsp_imm(32);
+                self.asm.call_reg(Reg::R11);
+                self.asm.add_rsp_imm(32);
+                if is_f64 {
+                    self.asm.movq_reg_xmm(Reg::Rax, 0);
+                } else {
+                    self.asm.movd_reg_xmm(Reg::Rax, 0);
+                }
+                Reg::Rax
+            }
+            MathIntrinsic::Atan2 => {
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .or_else(|| self.infer_expr_sem_type(args[1]))
+                    .unwrap_or(SemType::F64);
+                let is_f64 = op_ty == SemType::F64;
+                let sym_name = if is_f64 { "neolang_atan2_f64" } else { "neolang_atan2_f32" };
+                let host_addr = self.get_host_symbol(sym_name).expect("atan2 symbol registered");
+                let r0 = self.compile_expr_with_type(args[0], Some(op_ty));
+                self.asm.push_reg(r0);
+                let r1 = self.compile_expr_with_type(args[1], Some(op_ty));
+                self.asm.pop_reg(Reg::R10);
+                if is_f64 {
+                    self.asm.movq_xmm_reg(0, Reg::R10);
+                    self.asm.movq_xmm_reg(1, r1);
+                    self.asm.mov_reg_reg(Reg::Rdi, Reg::R10);
+                    self.asm.mov_reg_reg(Reg::Rsi, r1);
+                    self.asm.mov_reg_reg(Reg::Rcx, Reg::R10);
+                    self.asm.mov_reg_reg(Reg::Rdx, r1);
+                } else {
+                    self.asm.movd_xmm_reg(0, Reg::R10);
+                    self.asm.movd_xmm_reg(1, r1);
+                    self.asm.mov_reg_reg(Reg::Rdi, Reg::R10);
+                    self.asm.mov_reg_reg(Reg::Rsi, r1);
+                    self.asm.mov_reg_reg(Reg::Rcx, Reg::R10);
+                    self.asm.mov_reg_reg(Reg::Rdx, r1);
+                }
+                self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                self.asm.sub_rsp_imm(32);
+                self.asm.call_reg(Reg::R11);
+                self.asm.add_rsp_imm(32);
+                if is_f64 {
+                    self.asm.movq_reg_xmm(Reg::Rax, 0);
+                } else {
+                    self.asm.movd_reg_xmm(Reg::Rax, 0);
+                }
+                Reg::Rax
+            }
+            MathIntrinsic::SinCos => {
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .unwrap_or(SemType::F64);
+                let is_f64 = op_ty == SemType::F64;
+                let sym_name = if is_f64 { "neolang_sincos_f64" } else { "neolang_sincos_f32" };
+                let host_addr = self.get_host_symbol(sym_name).expect("sincos symbol registered");
+                let r = self.compile_expr_with_type(args[0], Some(op_ty));
+                if is_f64 {
+                    self.asm.movq_xmm_reg(0, r);
+                } else {
+                    self.asm.movd_xmm_reg(0, r);
+                }
+                self.asm.sub_rsp_imm(32);
+                self.asm.lea_reg_mem(Reg::Rdi, Reg::Rsp, 16);
+                self.asm.mov_reg_reg(Reg::Rsi, Reg::Rdi);
+                self.asm.mov_reg_reg(Reg::Rdx, Reg::Rdi);
+                self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
+                self.asm.call_reg(Reg::R11);
+                if is_f64 {
+                    self.asm.movq_reg_xmm(Reg::Rax, 0);
+                    self.asm.mov_reg_mem(Reg::Rdx, Reg::Rsp, 16);
+                } else {
+                    self.asm.movd_reg_xmm(Reg::Rax, 0);
+                    self.asm.mov_reg_mem32(Reg::Rdx, Reg::Rsp, 16);
+                }
+                self.asm.add_rsp_imm(32);
                 Reg::Rax
             }
         }

@@ -1111,8 +1111,7 @@ fn ease_out_cubic(t: f32) -> f32:
 fn ease_in_out_sine(t: f32) -> f32:
     tc = t.clamp(0.0, 1.0)
     angle = 3.14159265 * tc
-    a2 = angle * angle
-    cos_val = 1.0 - (a2 * 0.5) + (a2 * a2 * 0.041666667)
+    cos_val = angle.cos()
     return 0.5 * (1.0 - cos_val)
 
 fn ease_out_back(t: f32) -> f32:

@@ -1,0 +1,33 @@
+use math
+
+fn main():
+    print("=== NeoLang Trigonometric Intrinsics & Math Module ===")
+
+    # 1. Constants & Angle Conversion
+    deg = 45.0
+    rad = to_radians(deg)
+    print("Angle: % degrees = % radians (PI = %)", deg, rad, pi())
+
+    # 2. Core Trigonometric Functions (Free & UFCS Method Syntax)
+    s = sin(rad)
+    c = rad.cos()
+    t = rad.tan()
+    print("sin(45 deg) = %, cos(45 deg) = %, tan(45 deg) = %", s, c, t)
+
+    # 3. Pythagorean Identity (sin^2 + cos^2 == 1)
+    ident = s * s + c * c
+    print("sin^2(x) + cos^2(x) = %", ident)
+
+    # 4. sincos Simultaneous Optimization
+    angle = to_radians(30.0)
+    s30, c30 = sincos(angle)
+    print("sincos(30 deg): sin = %, cos = %", s30, c30)
+
+    # 5. Inverse Trigonometric Functions & atan2
+    inv_sin = s.asin()
+    deg_back = to_degrees(inv_sin)
+    print("asin(sin(45 deg)) = % radians (% deg)", inv_sin, deg_back)
+
+    # Four-quadrant arc tangent
+    heading = (10.0).atan2(10.0)
+    print("atan2(10, 10) = % radians (% degrees)", heading, to_degrees(heading))

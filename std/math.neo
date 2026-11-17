@@ -1,0 +1,25 @@
+# Standard Mathematical Constants and Utility Functions
+
+fn pi() -> f64:
+    return 3.14159265358979323846
+
+fn PI() -> f64:
+    return 3.14159265358979323846
+
+fn tau() -> f64:
+    return 6.28318530717958647692
+
+fn TAU() -> f64:
+    return 6.28318530717958647692
+
+fn half_pi() -> f64:
+    return 1.57079632679489661923
+
+fn HALF_PI() -> f64:
+    return 1.57079632679489661923
+
+fn to_radians(deg: f64) -> f64:
+    return deg * (3.14159265358979323846 / 180.0)
+
+fn to_degrees(rad: f64) -> f64:
+    return rad * (180.0 / 3.14159265358979323846)

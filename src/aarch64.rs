@@ -625,6 +625,10 @@ impl Arm64Assembler {
         if dst == src {
             return;
         }
+        if src == AReg::Sp || dst == AReg::Sp {
+            self.add_reg_imm(dst, src, 0);
+            return;
+        }
         let s = self.code.len();
         let rd = Self::reg_num(dst);
         let rm = Self::reg_num(src);

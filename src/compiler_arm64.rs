@@ -4536,9 +4536,30 @@ impl<'a> Arm64Compiler<'a> {
                 let n = targets_slice.len();
 
                 let rhs_ty = self.infer_expr_sem_type(value);
+                let is_sincos = if (value.0 as usize) < self.arena.exprs.len() {
+                    match self.arena.exprs[value.0 as usize] {
+                        ExprKind::Call(callee, _) => {
+                            if let ExprKind::Ident(s, l) = self.arena.exprs[callee.0 as usize] {
+                                &self.src[s as usize..s as usize + l as usize] == "sincos"
+                            } else {
+                                false
+                            }
+                        }
+                        ExprKind::MethodCall(_, mspan, _) => {
+                            &self.src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize] == "sincos"
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
                 let ret_types: Vec<SemType> = match rhs_ty {
                     Some(SemType::Multi(fid)) => {
                         self.sema.functions.get(fid as usize).map(|f| f.ret_types.clone()).unwrap_or_default()
+                    }
+                    _ if is_sincos => {
+                        let ty = rhs_ty.unwrap_or(SemType::F64);
+                        vec![ty, ty]
                     }
                     _ => Vec::new(),
                 };
@@ -6547,6 +6568,102 @@ impl<'a> Arm64Compiler<'a> {
                     let cond = if is_signed { ArmCond::Le } else { ArmCond::Ls };
                     self.asm.csel_reg(AReg::X0, AReg::X10, high_reg, cond);
                 }
+                AReg::X0
+            }
+            MathIntrinsic::Sin
+            | MathIntrinsic::Cos
+            | MathIntrinsic::Tan
+            | MathIntrinsic::Asin
+            | MathIntrinsic::Acos
+            | MathIntrinsic::Atan => {
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .unwrap_or(SemType::F64);
+                let is_f64 = op_ty == SemType::F64;
+                let sym_name = match (intrinsic, is_f64) {
+                    (MathIntrinsic::Sin, true) => "neolang_sin_f64",
+                    (MathIntrinsic::Sin, false) => "neolang_sin_f32",
+                    (MathIntrinsic::Cos, true) => "neolang_cos_f64",
+                    (MathIntrinsic::Cos, false) => "neolang_cos_f32",
+                    (MathIntrinsic::Tan, true) => "neolang_tan_f64",
+                    (MathIntrinsic::Tan, false) => "neolang_tan_f32",
+                    (MathIntrinsic::Asin, true) => "neolang_asin_f64",
+                    (MathIntrinsic::Asin, false) => "neolang_asin_f32",
+                    (MathIntrinsic::Acos, true) => "neolang_acos_f64",
+                    (MathIntrinsic::Acos, false) => "neolang_acos_f32",
+                    (MathIntrinsic::Atan, true) => "neolang_atan_f64",
+                    (MathIntrinsic::Atan, false) => "neolang_atan_f32",
+                    _ => unreachable!(),
+                };
+                let host_addr = self.get_host_symbol(sym_name).expect("trig symbol registered");
+                let r = self.compile_expr_with_type(args[0], Some(op_ty));
+                if is_f64 {
+                    self.asm.fmov_d_x(0, r);
+                } else {
+                    self.asm.fmov_s_w(0, r);
+                }
+                self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
+                self.asm.call_reg(AReg::X11);
+                if is_f64 {
+                    self.asm.fmov_x_d(AReg::X0, 0);
+                } else {
+                    self.asm.fmov_w_s(AReg::X0, 0);
+                }
+                AReg::X0
+            }
+            MathIntrinsic::Atan2 => {
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .or_else(|| self.infer_expr_sem_type(args[1]))
+                    .unwrap_or(SemType::F64);
+                let is_f64 = op_ty == SemType::F64;
+                let sym_name = if is_f64 { "neolang_atan2_f64" } else { "neolang_atan2_f32" };
+                let host_addr = self.get_host_symbol(sym_name).expect("atan2 symbol registered");
+                let r0 = self.compile_expr_with_type(args[0], Some(op_ty));
+                self.asm.push_reg(r0);
+                let r1 = self.compile_expr_with_type(args[1], Some(op_ty));
+                self.asm.pop_reg(AReg::X10);
+                if is_f64 {
+                    self.asm.fmov_d_x(0, AReg::X10);
+                    self.asm.fmov_d_x(1, r1);
+                } else {
+                    self.asm.fmov_s_w(0, AReg::X10);
+                    self.asm.fmov_s_w(1, r1);
+                }
+                self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
+                self.asm.call_reg(AReg::X11);
+                if is_f64 {
+                    self.asm.fmov_x_d(AReg::X0, 0);
+                } else {
+                    self.asm.fmov_w_s(AReg::X0, 0);
+                }
+                AReg::X0
+            }
+            MathIntrinsic::SinCos => {
+                let op_ty = expected_ty
+                    .or_else(|| self.infer_expr_sem_type(args[0]))
+                    .unwrap_or(SemType::F64);
+                let is_f64 = op_ty == SemType::F64;
+                let sym_name = if is_f64 { "neolang_sincos_f64" } else { "neolang_sincos_f32" };
+                let host_addr = self.get_host_symbol(sym_name).expect("sincos symbol registered");
+                let r = self.compile_expr_with_type(args[0], Some(op_ty));
+                if is_f64 {
+                    self.asm.fmov_d_x(0, r);
+                } else {
+                    self.asm.fmov_s_w(0, r);
+                }
+                self.asm.sub_sp_imm(16);
+                self.asm.mov_reg_reg(AReg::X0, AReg::Sp);
+                self.asm.mov_reg_imm64(AReg::X11, host_addr as u64);
+                self.asm.call_reg(AReg::X11);
+                if is_f64 {
+                    self.asm.fmov_x_d(AReg::X0, 0);
+                    self.asm.mov_reg_mem(AReg::X1, AReg::Sp, 0);
+                } else {
+                    self.asm.fmov_w_s(AReg::X0, 0);
+                    self.asm.mov_reg_mem32(AReg::X1, AReg::Sp, 0);
+                }
+                self.asm.add_sp_imm(16);
                 AReg::X0
             }
         }

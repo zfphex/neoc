@@ -2159,6 +2159,14 @@ pub enum MathIntrinsic {
     Max,
     Abs,
     Clamp,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    SinCos,
 }
 
 #[inline(always)]
@@ -2169,6 +2177,14 @@ pub fn match_math_intrinsic(name: &str) -> Option<MathIntrinsic> {
         "max" => Some(MathIntrinsic::Max),
         "abs" => Some(MathIntrinsic::Abs),
         "clamp" => Some(MathIntrinsic::Clamp),
+        "sin" => Some(MathIntrinsic::Sin),
+        "cos" => Some(MathIntrinsic::Cos),
+        "tan" => Some(MathIntrinsic::Tan),
+        "asin" => Some(MathIntrinsic::Asin),
+        "acos" => Some(MathIntrinsic::Acos),
+        "atan" => Some(MathIntrinsic::Atan),
+        "atan2" => Some(MathIntrinsic::Atan2),
+        "sincos" => Some(MathIntrinsic::SinCos),
         _ => None,
     }
 }
@@ -3615,6 +3631,72 @@ impl FunctionValidator {
                     return SemType::Error;
                 }
                 ty0
+            }
+            MathIntrinsic::Sin
+            | MathIntrinsic::Cos
+            | MathIntrinsic::Tan
+            | MathIntrinsic::Asin
+            | MathIntrinsic::Acos
+            | MathIntrinsic::Atan => {
+                let name = match intrinsic {
+                    MathIntrinsic::Sin => "sin",
+                    MathIntrinsic::Cos => "cos",
+                    MathIntrinsic::Tan => "tan",
+                    MathIntrinsic::Asin => "asin",
+                    MathIntrinsic::Acos => "acos",
+                    MathIntrinsic::Atan => "atan",
+                    _ => unreachable!(),
+                };
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("{} expects 1 argument, found {}", name, args.len()));
+                    return SemType::Error;
+                }
+                let ty = self.infer_expr_type(sema, arena, src, args[0]);
+                if ty == SemType::Error {
+                    return SemType::Error;
+                }
+                if ty.is_float() {
+                    ty
+                } else {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects f32 or f64, found {:?}", name, ty));
+                    SemType::Error
+                }
+            }
+            MathIntrinsic::Atan2 => {
+                if args.len() != 2 {
+                    self.push_error_at(src, span, format!("atan2 expects 2 arguments (y, x), found {}", args.len()));
+                    return SemType::Error;
+                }
+                let ty0 = self.infer_expr_type(sema, arena, src, args[0]);
+                let ty1 = self.infer_expr_type(sema, arena, src, args[1]);
+                if ty0 == SemType::Error || ty1 == SemType::Error {
+                    return SemType::Error;
+                }
+                if !ty0.is_float() {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("atan2 operand must be f32 or f64, found {:?}", ty0));
+                    return SemType::Error;
+                }
+                if ty0 != ty1 {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in atan2: expected {:?}, found {:?}", ty0, ty1));
+                    return SemType::Error;
+                }
+                ty0
+            }
+            MathIntrinsic::SinCos => {
+                if args.len() != 1 {
+                    self.push_error_at(src, span, format!("sincos expects 1 argument, found {}", args.len()));
+                    return SemType::Error;
+                }
+                let ty = self.infer_expr_type(sema, arena, src, args[0]);
+                if ty == SemType::Error {
+                    return SemType::Error;
+                }
+                if ty.is_float() {
+                    ty
+                } else {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("sincos expects f32 or f64, found {:?}", ty));
+                    SemType::Error
+                }
             }
         }
     }
@@ -5891,23 +5973,52 @@ impl FunctionValidator {
             StmtKind::MultiAssign { targets, value } => {
                 let val_ty = self.infer_expr_type(sema, arena, src, value);
                 let target_slice = arena.multi_target_slice(targets);
-                match val_ty {
+                let multi_info = match val_ty {
                     SemType::Multi(fid) => {
                         let fdef = &sema.functions[fid as usize];
-                        if target_slice.len() != fdef.ret_types.len() {
+                        Some((fdef.name.clone(), fdef.ret_types.clone()))
+                    }
+                    _ => {
+                        let is_sincos = if (value.0 as usize) < arena.exprs.len() {
+                            match arena.exprs[value.0 as usize] {
+                                ExprKind::Call(callee, _) => {
+                                    if let ExprKind::Ident(s, l) = arena.exprs[callee.0 as usize] {
+                                        &src[s as usize..s as usize + l as usize] == "sincos"
+                                    } else {
+                                        false
+                                    }
+                                }
+                                ExprKind::MethodCall(_, mspan, _) => {
+                                    &src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize] == "sincos"
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if is_sincos && val_ty.is_float() {
+                            Some(("sincos".to_string(), vec![val_ty, val_ty]))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match multi_info {
+                    Some((name, ret_types)) => {
+                        if target_slice.len() != ret_types.len() {
                             self.push_error_at(
                                 src,
                                 self.expr_span(arena, value),
                                 format!(
                                     "Assignment mismatch: {} variables but function '{}' returns {} values",
                                     target_slice.len(),
-                                    fdef.name,
-                                    fdef.ret_types.len()
+                                    name,
+                                    ret_types.len()
                                 ),
                             );
                         } else {
                             for (i, target) in target_slice.iter().enumerate() {
-                                let ret_elem_ty = fdef.ret_types[i];
+                                let ret_elem_ty = ret_types[i];
                                 if target.is_wildcard {
                                     continue;
                                 }
@@ -5938,14 +6049,14 @@ impl FunctionValidator {
                             }
                         }
                     }
-                    _ if val_ty != SemType::Error => {
+                    None if val_ty != SemType::Error => {
                         self.push_error_at(
                             src,
                             self.expr_span(arena, value),
                             format!("Cannot unpack non-multiple return value of type {:?} into multiple variables", val_ty),
                         );
                     }
-                    _ => {}
+                    None => {}
                 }
                 FlowStatus::Fallthrough
             }
