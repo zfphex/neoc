@@ -7,8 +7,7 @@ use neolang::parser::{Parser, ParserScratch};
 use neolang::sema::Sema;
 use neolang::token::Tokens;
 
-#[test]
-fn test_measure_scaling_and_bottlenecks() {
+fn measure_scaling_and_bottlenecks() {
     println!("\n=== NEOLANG COMPILER PERFORMANCE & SCALING PROFILE ===");
 
     let counts = [1, 10, 50, 100, 500];
@@ -88,8 +87,7 @@ fn test_measure_scaling_and_bottlenecks() {
     }
 }
 
-#[test]
-fn test_field_access_quadratic_lookup() {
+fn measure_field_access_quadratic_lookup() {
     let mut sources = Vec::new();
     for i in 0..500 {
         let p = format!("benchmark_codebase/module_{:03}.neo", i);
@@ -173,5 +171,7 @@ fn bench_last(d: Data_499_14) -> u32:
     println!("Slowdown ratio: {:.1}x", t_last.as_nanos() as f64 / t_first.as_nanos().max(1) as f64);
 }
 
-
-
+fn main() {
+    measure_scaling_and_bottlenecks();
+    measure_field_access_quadratic_lookup();
+}
