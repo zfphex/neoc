@@ -216,11 +216,15 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                     let is_decl_or_arrow = prev_tok.map(|t| matches!(t.kind(),
                         TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Flags |
                         TokenKind::Table | TokenKind::View | TokenKind::Proto | TokenKind::Bind |
-                        TokenKind::Arrow
+                        TokenKind::Arrow | TokenKind::Mut | TokenKind::Ref | TokenKind::Borrow | TokenKind::Own
                     )).unwrap_or(false);
 
-                    if next_tok.map(|t| t.kind()) == Some(TokenKind::Colon) && !is_decl_or_arrow {
-                        // Named argument or field position: e.g. mouse_x: mx
+                    let prev_is_call_arg_delim = prev_tok.map(|t| matches!(t.kind(),
+                        TokenKind::LParen | TokenKind::Comma
+                    )).unwrap_or(false);
+
+                    if next_tok.map(|t| t.kind()) == Some(TokenKind::Colon) && prev_is_call_arg_delim && !is_decl_or_arrow {
+                        // Named argument position in call/struct constructor: e.g. foo(mouse_x: mx) or Point(x: 10)
                         Some(6) // property
                     } else if prev_tok.map(|t| t.kind()) == Some(TokenKind::Dot) {
                         // Member access: obj.field or obj.method()
@@ -249,6 +253,33 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                             } else {
                                 Some(1) // type
                             }
+                        } else if prev_tok.map(|t| matches!(t.kind(), TokenKind::Mut | TokenKind::Ref | TokenKind::Borrow | TokenKind::Own)).unwrap_or(false) {
+                            Some(5) // variable declaration
+                        } else if let Some(scope_items) = super::state::find_enclosing_function_scope(analysis, start) {
+                            if let Some(item) = scope_items.iter().find(|it| it.name == text) {
+                                if item.is_param {
+                                    Some(4) // parameter
+                                } else {
+                                    Some(5) // variable
+                                }
+                            } else if crate::sema::is_runtime_builtin(text)
+                                || crate::sema::match_reflect_intrinsic(text).is_some()
+                                || crate::sema::match_math_intrinsic(text).is_some()
+                                || matches!(text, "alloc_slice" | "alloc_bytes" | "print" | "write" | "debug" | "assert_eq" | "len" | "assert" | "str_len" | "str_byte") {
+                                Some(2) // builtin function
+                            } else if analysis.sema.struct_map.contains_key(text) {
+                                Some(3) // struct
+                            } else if analysis.sema.enum_map.contains_key(text) || analysis.sema.flag_map.contains_key(text) {
+                                Some(1) // type / enum
+                            } else if matches!(text, "i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|"f32"|"f64"|"bool"|"str"|"void") {
+                                Some(1) // primitive type
+                            } else if text.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                                Some(1) // PascalCase type
+                            } else if analysis.sema.fn_map.contains_key(text) {
+                                Some(2) // function name
+                            } else {
+                                Some(5) // variable
+                            }
                         } else if crate::sema::is_runtime_builtin(text)
                             || crate::sema::match_reflect_intrinsic(text).is_some()
                             || crate::sema::match_math_intrinsic(text).is_some()
@@ -262,12 +293,8 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                             Some(1) // primitive type
                         } else if text.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
                             Some(1) // PascalCase type
-                        } else if let Some(scope_items) = super::state::find_enclosing_function_scope(analysis, start) {
-                            if scope_items.iter().any(|it| it.name == text && it.is_param) {
-                                Some(4) // parameter
-                            } else {
-                                Some(5) // variable
-                            }
+                        } else if analysis.sema.fn_map.contains_key(text) {
+                            Some(2) // function name
                         } else {
                             Some(5) // variable
                         }
@@ -394,5 +421,62 @@ fn main() -> i64:
         assert!(found_profile_kw, "profile keyword must be classified as keyword (0)");
         assert!(found_clock_fn, "clock_cycles must be classified as function (2)");
         assert!(found_type_name_fn, "type_name must be classified as function (2)");
+    }
+
+    #[test]
+    fn test_local_var_named_max() {
+        let mut state = ServerState::new();
+        let uri = "file:///test_max.neo";
+        let src = r#"fn summary_stats(a: i32, b: i32, c: i32) -> (i32, i32, i32, i32, i32):
+    sum = a + b + c
+    count = 3
+    avg = sum / count
+    mut min = a
+    if b < min:
+        min = b
+    if c < min:
+        min = c
+    mut max = a
+    if b > max:
+        max = b
+    if c > max:
+        max = c
+    return min, max, sum, count, avg
+"#;
+        state.set_document(uri, src.to_string());
+        let res = get_semantic_tokens(&mut state, uri);
+        
+        let prefix = r#"{"data":["#;
+        let suffix = r#"]}"#;
+        let inner = &res[prefix.len()..res.len() - suffix.len()];
+        let numbers: Vec<u32> = inner.split(',').filter_map(|s| s.parse().ok()).collect();
+        let mut cur_line = 0;
+        let mut cur_col = 0;
+        let mut tokens_found = Vec::new();
+        for chunk in numbers.chunks_exact(5) {
+            if chunk[0] > 0 {
+                cur_line += chunk[0];
+                cur_col = chunk[1];
+            } else {
+                cur_col += chunk[1];
+            }
+            let len = chunk[2];
+            let tok_type = chunk[3];
+            let line_text = src.lines().nth(cur_line as usize).unwrap_or("");
+            let tok_text = if (cur_col as usize) + (len as usize) <= line_text.len() {
+                &line_text[cur_col as usize..(cur_col + len) as usize]
+            } else {
+                "?"
+            };
+            println!("Line {:2}, col {:2}, len {:2}, type {:2} ({}): '{}'", cur_line + 1, cur_col, len, tok_type, LEGEND_TYPES.get(tok_type as usize).unwrap_or(&"?"), tok_text);
+            if tok_text == "max" || tok_text == "min" {
+                tokens_found.push((cur_line + 1, tok_text.to_string(), tok_type));
+            }
+        }
+
+        assert_eq!(tokens_found.len(), 12, "Should find 12 occurrences of min/max");
+        for (line, name, tok_type) in &tokens_found {
+            assert_eq!(*tok_type, 5, "Token '{}' on line {} should be classified as variable (5), found {}", name, line, tok_type);
+        }
     }
 }
