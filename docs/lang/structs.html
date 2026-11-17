@@ -32,6 +32,7 @@
         <ul class="sidebar-links in-page-toc">
           <li><a href="#declaration">Declaration</a></li>
           <li><a href="#instantiation">Named & Positional Init</a></li>
+          <li><a href="#defaults">Defaults & ..default</a></li>
           <li><a href="#mutation">Field Mutation</a></li>
           <li><a href="#memory-layout">Memory Layout & ABI</a></li>
           <li><a href="#ufcs">Methods via UFCS</a></li>
@@ -140,6 +141,41 @@
     <span class="field">v2</span> = <span class="ty">Vec2</span>(<span class="num">30</span>, <span class="num">40</span>)
 
     <span class="kw">return</span> <span class="field">v1</span>.<span class="field">x</span> + <span class="field">v2</span>.<span class="field">y</span></code></pre>
+        </div>
+      </div>
+
+      <div class="doc-section">
+        <h2 class="section-heading" id="defaults">
+          Default Values & Spread (..default)
+          <a class="anchor" href="#defaults">#</a>
+        </h2>
+        <p>
+          Struct fields may declare default initializers using <code>= expr</code>. When constructing instances, the spread modifier <code>..default</code> (or <code>..</code>) instructs the compiler to populate any unmentioned fields using their declared default values, falling back to zero-initialization for fields without defaults:
+        </p>
+        <div class="example-wrap">
+          <pre class="code-block"><code class="language-neo"><span class="kw">struct</span> <span class="ty">Config</span>:
+    <span class="field">width</span>: <span class="ty">i32</span> = <span class="num">800</span>
+    <span class="field">height</span>: <span class="ty">i32</span> = <span class="num">600</span>
+    <span class="field">fps</span>: <span class="ty">i32</span> = <span class="num">60</span>
+    <span class="field">fullscreen</span>: <span class="ty">bool</span> = <span class="kw">true</span>
+
+<span class="kw">fn</span> <span class="fn">main</span>() -> <span class="ty">i32</span>:
+    <span class="com"># Use declared defaults for all fields</span>
+    <span class="field">c1</span> = <span class="ty">Config</span>(..<span class="field">default</span>)
+
+    <span class="com"># Override selected fields, remaining fields use defaults</span>
+    <span class="field">c2</span> = <span class="ty">Config</span>(<span class="field">width</span>: <span class="num">1920</span>, <span class="field">height</span>: <span class="num">1080</span>, ..<span class="field">default</span>)
+
+    <span class="com"># Positional arguments combined with ..default</span>
+    <span class="field">c3</span> = <span class="ty">Config</span>(<span class="num">1280</span>, <span class="num">720</span>, ..<span class="field">default</span>)
+
+    <span class="com"># Zero-initialization fallback for fields without default values</span>
+    <span class="kw">struct</span> <span class="ty">Point</span>:
+        <span class="field">x</span>: <span class="ty">i32</span>
+        <span class="field">y</span>: <span class="ty">i32</span>
+    <span class="field">p</span> = <span class="ty">Point</span>(<span class="field">x</span>: <span class="num">42</span>, ..<span class="field">default</span>) <span class="com"># p.y is zero-initialized to 0</span>
+
+    <span class="kw">return</span> <span class="field">c2</span>.<span class="field">width</span></code></pre>
         </div>
       </div>
 

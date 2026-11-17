@@ -9830,7 +9830,35 @@ impl<'a> Arm64Compiler<'a> {
                                 }
                             }
                             let args = self.arena.named_arg_slice(named_args);
+                            let mut pos_idx = 0usize;
                             for a in args {
+                                if a.name.1 == 0 {
+                                    if let Some(f) = sdef.fields.get(pos_idx) {
+                                        let size = f.ty.size_bytes(&self.sema);
+                                        let val_reg = self.compile_expr_with_type(a.value, Some(f.ty));
+                                        self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
+                                        if size == 16 {
+                                            self.asm.mov_reg_mem(AReg::X10, val_reg, 0);
+                                            self.asm.mov_mem_reg(AReg::X1, f.offset as i32, AReg::X10);
+                                            self.asm.mov_reg_mem(AReg::X10, val_reg, 8);
+                                            self.asm.mov_mem_reg(
+                                                AReg::X1,
+                                                (f.offset + 8) as i32,
+                                                AReg::X10,
+                                            );
+                                        } else if size == 1 {
+                                            self.asm.mov_mem_reg8(AReg::X1, f.offset as i32, val_reg);
+                                        } else if size == 2 {
+                                            self.asm.mov_mem_reg16(AReg::X1, f.offset as i32, val_reg);
+                                        } else if size <= 4 {
+                                            self.asm.mov_mem_reg32(AReg::X1, f.offset as i32, val_reg);
+                                        } else {
+                                            self.asm.mov_mem_reg(AReg::X1, f.offset as i32, val_reg);
+                                        }
+                                    }
+                                    pos_idx += 1;
+                                    continue;
+                                }
                                 let aname = &self.src
                                     [a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
                                 if aname.starts_with("..") {
@@ -9908,8 +9936,59 @@ impl<'a> Arm64Compiler<'a> {
                         let sdef = &self.sema.structs[sid as usize];
                         let struct_size = (sdef.total_size.max(8) + 15) as u32;
                         let struct_off = self.reg_alloc.alloc_stack_bytes(struct_size);
+                        self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
+                        self.asm.mov_reg_imm64(AReg::X10, 0);
+                        let chunks = (struct_size / 8) as i32;
+                        for c in 0..chunks {
+                            self.asm.mov_mem_reg(AReg::X1, c * 8, AReg::X10);
+                        }
+                        for f in &sdef.fields {
+                            if let Some(def_expr) = f.default_val {
+                                let val_reg = self.compile_expr_with_type(def_expr, Some(f.ty));
+                                let offset = f.offset as i32;
+                                let size = f.ty.size_bytes(&self.sema);
+                                self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
+                                if size == 1 {
+                                    self.asm.mov_mem_reg8(AReg::X1, offset, val_reg);
+                                } else if size == 2 {
+                                    self.asm.mov_mem_reg16(AReg::X1, offset, val_reg);
+                                } else if size <= 4 {
+                                    self.asm.mov_mem_reg32(AReg::X1, offset, val_reg);
+                                } else if size == 8 {
+                                    self.asm.mov_mem_reg(AReg::X1, offset, val_reg);
+                                }
+                            }
+                        }
                         let args = self.arena.named_arg_slice(named_args);
+                        let mut pos_idx = 0usize;
                         for a in args {
+                            if a.name.1 == 0 {
+                                if let Some(f) = sdef.fields.get(pos_idx) {
+                                    let size = f.ty.size_bytes(&self.sema);
+                                    let val_reg = self.compile_expr_with_type(a.value, Some(f.ty));
+                                    self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
+                                    if size == 16 {
+                                        self.asm.mov_reg_mem(AReg::X10, val_reg, 0);
+                                        self.asm.mov_mem_reg(AReg::X1, f.offset as i32, AReg::X10);
+                                        self.asm.mov_reg_mem(AReg::X10, val_reg, 8);
+                                        self.asm.mov_mem_reg(
+                                            AReg::X1,
+                                            (f.offset + 8) as i32,
+                                            AReg::X10,
+                                        );
+                                    } else if size == 1 {
+                                        self.asm.mov_mem_reg8(AReg::X1, f.offset as i32, val_reg);
+                                    } else if size == 2 {
+                                        self.asm.mov_mem_reg16(AReg::X1, f.offset as i32, val_reg);
+                                    } else if size <= 4 {
+                                        self.asm.mov_mem_reg32(AReg::X1, f.offset as i32, val_reg);
+                                    } else {
+                                        self.asm.mov_mem_reg(AReg::X1, f.offset as i32, val_reg);
+                                    }
+                                }
+                                pos_idx += 1;
+                                continue;
+                            }
                             let aname =
                                 &self.src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
                             if aname.starts_with("..") {
@@ -9928,6 +10007,10 @@ impl<'a> Arm64Compiler<'a> {
                                         (f.offset + 8) as i32,
                                         AReg::X10,
                                     );
+                                } else if size == 1 {
+                                    self.asm.mov_mem_reg8(AReg::X1, f.offset as i32, val_reg);
+                                } else if size == 2 {
+                                    self.asm.mov_mem_reg16(AReg::X1, f.offset as i32, val_reg);
                                 } else if size <= 4 {
                                     self.asm.mov_mem_reg32(AReg::X1, f.offset as i32, val_reg);
                                 } else {

@@ -86,6 +86,7 @@ pub struct Param {
     pub is_own: bool,
     pub name: (u32, u32),
     pub ty: TypeId,
+    pub default_val: Option<ExprId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -515,6 +516,9 @@ impl AstArena {
 
         for p in &mut local.params {
             p.ty.0 += base_types;
+            if let Some(dv) = &mut p.default_val {
+                dv.0 += base_exprs;
+            }
         }
 
         for sp in &mut local.set_params {

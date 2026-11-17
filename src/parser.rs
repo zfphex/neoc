@@ -369,12 +369,17 @@ impl<'a> Parser<'a> {
                 if self.expect_member_name() {
                     self.expect(TokenKind::Colon);
                     let ty = self.parse_type(arena)?;
+                    let mut default_val = None;
+                    if self.match_kind(TokenKind::Eq) {
+                        default_val = self.parse_expr(arena, 0);
+                    }
                     self.scratch_params.push(Param {
                         is_ref,
                         is_mut,
                         is_own,
                         name: fname_span,
                         ty,
+                        default_val,
                     });
                 } else {
                     self.advance();
@@ -563,6 +568,7 @@ impl<'a> Parser<'a> {
                         is_own,
                         name: pname,
                         ty,
+                        default_val: None,
                     });
                 }
             }
@@ -778,6 +784,7 @@ impl<'a> Parser<'a> {
                         is_own,
                         name: pname,
                         ty,
+                        default_val: None,
                     });
                 }
             }
@@ -826,6 +833,7 @@ impl<'a> Parser<'a> {
                         is_own,
                         name: pname,
                         ty,
+                        default_val: None,
                     });
                 }
             }
@@ -877,6 +885,7 @@ impl<'a> Parser<'a> {
                         is_own: false,
                         name: fname_span,
                         ty,
+                        default_val: None,
                     });
                 } else {
                     self.advance();
@@ -936,6 +945,7 @@ impl<'a> Parser<'a> {
                                         is_own,
                                         name: pname,
                                         ty,
+                                        default_val: None,
                                     });
                                 }
                             }
@@ -1966,6 +1976,13 @@ impl<'a> Parser<'a> {
                     self.expect(TokenKind::RParen);
 
                     if is_named {
+                        if self.scratch_exprs.len() > start_args {
+                            let pos_args: Vec<_> = self.scratch_exprs[start_args..]
+                                .iter()
+                                .map(|&arg| NamedArg { name: (0, 0), value: arg })
+                                .collect();
+                            self.scratch_named_args.splice(start_named..start_named, pos_args);
+                        }
                         let named_args = arena.alloc_named_arg_slice(&self.scratch_named_args[start_named..]);
                         self.scratch_named_args.truncate(start_named);
                         self.scratch_exprs.truncate(start_args);
@@ -2180,6 +2197,13 @@ impl<'a> Parser<'a> {
                         self.expect(TokenKind::RParen);
 
                         if is_named {
+                            if self.scratch_exprs.len() > start_args {
+                                let pos_args: Vec<_> = self.scratch_exprs[start_args..]
+                                    .iter()
+                                    .map(|&arg| NamedArg { name: (0, 0), value: arg })
+                                    .collect();
+                                self.scratch_named_args.splice(start_named..start_named, pos_args);
+                            }
                             let named_args = arena.alloc_named_arg_slice(&self.scratch_named_args[start_named..]);
                             self.scratch_named_args.truncate(start_named);
                             self.scratch_exprs.truncate(start_args);

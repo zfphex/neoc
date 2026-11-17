@@ -129,12 +129,14 @@ pub struct StructFieldInfo {
     pub offset: usize,
     pub size: usize,
     pub ty: SemType,
+    pub default_val: Option<ExprId>,
 }
 
 pub struct StructField {
     pub name: std::sync::Arc<str>,
     pub ty: SemType,
     pub offset: usize,
+    pub default_val: Option<ExprId>,
 }
 
 pub struct StructDef {
@@ -858,6 +860,16 @@ impl Sema {
                             self.push_error_at(src, p.name, format!("Struct '{}' field '{}' has unknown type", sname_str, fname_str));
                         }
                         let size = fty.size_bytes(self);
+                        if let Some(def_e) = p.default_val {
+                            let mut val = FunctionValidator::new();
+                            val.file_name = self.file_name.clone();
+                            val.source_map = self.source_map.clone();
+                            let dty = val.infer_expr_type(self, arena, src, def_e);
+                            if dty != SemType::Error && !val.types_compatible(self, dty, fty) {
+                                self.push_error_at(src, val.expr_span(arena, def_e), format!("Default value for field '{}' has type {:?}, expected {:?}", fname_str, dty, fty));
+                            }
+                            self.errors.extend(val.errors);
+                        }
                         let align = match fty {
                             SemType::I8 | SemType::U8 | SemType::Bool => 1,
                             SemType::I16 | SemType::U16 => 2,
@@ -880,6 +892,7 @@ impl Sema {
                             name: fname_arc,
                             ty: fty,
                             offset,
+                            default_val: p.default_val,
                         });
                         offset += size;
                     }
@@ -893,6 +906,7 @@ impl Sema {
                             offset: sf.offset,
                             size: sz,
                             ty: sf.ty,
+                            default_val: sf.default_val,
                         });
                     }
                     self.structs.push(StructDef {
@@ -1085,11 +1099,13 @@ impl Sema {
                             name: std::sync::Arc::from(col.name.as_str()),
                             ty: col.ty,
                             offset,
+                            default_val: col.default_val,
                         });
                         sfield_map.insert(col.name.clone(), StructFieldInfo {
                             offset,
                             size,
                             ty: col.ty,
+                            default_val: col.default_val,
                         });
                     }
                     let row_struct_name = format!("{}.Row", tname);
@@ -2563,7 +2579,11 @@ impl FunctionValidator {
                 let c_span = self.expr_span(arena, callee);
                 let arg_slice = arena.named_arg_slice(args);
                 if let Some(last) = arg_slice.last() {
-                    let last_span = self.expr_span(arena, last.value);
+                    let last_span = if last.name.1 > 0 && self.expr_span(arena, last.value).1 == 0 {
+                        last.name
+                    } else {
+                        self.expr_span(arena, last.value)
+                    };
                     if c_span.1 > 0 && last_span.1 > 0 {
                         let start = c_span.0;
                         let end = last_span.0 + last_span.1;
@@ -4135,11 +4155,31 @@ impl FunctionValidator {
                             let sdef = &sema.structs[sid as usize];
                             if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
                                 let named_slice = arena.named_arg_slice(named_args);
-                                let has_default = named_slice.iter().any(|a| src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize].starts_with(".."));
+                                let has_default = named_slice.iter().any(|a| a.name.1 > 0 && src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize].starts_with(".."));
                                 let mut provided_mask = 0u64;
+                                let mut pos_idx = 0usize;
                                 for a in named_slice {
+                                    if a.name.1 == 0 {
+                                        if let Some(f) = sdef.fields.get(pos_idx) {
+                                            let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                                            if !self.types_compatible(sema, val_ty, f.ty) {
+                                                self.push_error_at(src, self.expr_span(arena, a.value), format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, val_ty));
+                                            }
+                                            if pos_idx < 64 {
+                                                provided_mask |= 1u64 << pos_idx;
+                                            }
+                                        } else {
+                                            self.push_error_at(src, self.expr_span(arena, a.value), format!("Too many positional arguments for struct '{}'", sdef.name));
+                                        }
+                                        pos_idx += 1;
+                                        continue;
+                                    }
                                     let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
                                     if aname.starts_with("..") {
+                                        let trimmed = aname.trim();
+                                        if trimmed != ".." && trimmed != "..default" {
+                                            self.push_error_at(src, a.name, format!("Unknown spread modifier '{}' in struct constructor (expected '..default' or '..')", trimmed));
+                                        }
                                         continue;
                                     }
                                     if let Some(f) = sdef.get_field(aname) {
@@ -4266,11 +4306,31 @@ impl FunctionValidator {
                             }
                         } else if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
                             let named_slice = arena.named_arg_slice(named_args);
-                            let has_default = named_slice.iter().any(|a| src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize].starts_with(".."));
+                            let has_default = named_slice.iter().any(|a| a.name.1 > 0 && src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize].starts_with(".."));
                             let mut provided_mask = 0u64;
+                            let mut pos_idx = 0usize;
                             for a in named_slice {
+                                if a.name.1 == 0 {
+                                    if let Some(f) = sdef.fields.get(pos_idx) {
+                                        let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                                        if !self.types_compatible(sema, val_ty, f.ty) {
+                                            self.push_error_at(src, self.expr_span(arena, a.value), format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, val_ty));
+                                        }
+                                        if pos_idx < 64 {
+                                            provided_mask |= 1u64 << pos_idx;
+                                        }
+                                    } else {
+                                        self.push_error_at(src, self.expr_span(arena, a.value), format!("Too many positional arguments for struct '{}'", sdef.name));
+                                    }
+                                    pos_idx += 1;
+                                    continue;
+                                }
                                 let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
                                 if aname.starts_with("..") {
+                                    let trimmed = aname.trim();
+                                    if trimmed != ".." && trimmed != "..default" {
+                                        self.push_error_at(src, a.name, format!("Unknown spread modifier '{}' in struct constructor (expected '..default' or '..')", trimmed));
+                                    }
                                     continue;
                                 }
                                 if let Some(f) = sdef.get_field(aname) {

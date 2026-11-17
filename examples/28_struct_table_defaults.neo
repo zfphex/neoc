@@ -1,0 +1,60 @@
+# ------------------------------------------------------------------------------
+# Default Arguments in Structs and Tables
+# ------------------------------------------------------------------------------
+
+# 1. Struct with field defaults
+struct Config:
+    width: i32 = 800
+    height: i32 = 600
+    fps: i32 = 60
+    fullscreen: bool = true
+
+# Struct without declared defaults (fields zero-initialize with ..default)
+struct Point:
+    x: i32
+    y: i32
+
+# 2. Table with column defaults
+table Particle(cap = 16):
+    x: f32 = 0.0
+    y: f32 = 0.0
+    vx: f32 = 1.0
+    vy: f32 = 1.0
+    active: bool = true
+
+fn main() -> i32:
+    # --- Structs ---
+
+    # All defaults: width=800, height=600, fps=60, fullscreen=true
+    c1 = Config(..default)
+
+    # Override named fields, rest take defaults: width=1920, height=1080
+    c2 = Config(width: 1920, height: 1080, ..default)
+
+    # Positional args + ..default: width=1280, height=720, fps=60, fullscreen=true
+    c3 = Config(1280, 720, ..default)
+
+    # Zero-initialization fallback: x=42, y=0
+    p = Point(x: 42, ..default)
+
+    print("--- Struct Defaults ---")
+    print(c1.width)
+    print(c2.width)
+    print(c3.width)
+    print(p.y)
+
+    # --- Tables ---
+    particles = Particle()
+
+    # Push row using all column defaults: x=0.0, y=0.0, vx=1.0, vy=1.0, active=true
+    particles.push(Particle.Row(..default))
+
+    # Push row overriding select columns: x=10.0, y=20.0, rest take defaults
+    particles.push(Particle.Row(x: 10.0, y: 20.0, ..default))
+
+    print("--- Table Defaults ---")
+    print(particles.vx[0])
+    print(particles.x[1])
+    print(particles.y[1])
+
+    return 0
