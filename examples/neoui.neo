@@ -63,13 +63,8 @@ fn rect_contains(r: Rect, px: f32, py: f32) -> bool:
 struct State:
     clicked: bool
     pressed: bool
-    released: bool
     hovered: bool
     bounds: Rect
-    double_clicked: bool
-    dragged: bool
-    drag_pct_x: f32
-    drag_pct_y: f32
 
 struct Frame:
     quad_idx: i32
@@ -88,7 +83,6 @@ struct Frame:
     clip_h: f32
     frame_align: i32
     scroll_y: f32
-    pad_unused: f32
     is_scroll: i32
 
 # ------------------------------------------------------------------------------
@@ -153,13 +147,6 @@ view CullingView:
     rect_x: f32
     alpha: f32
 
-view SpringPhysicsView:
-    anim_progress: f32
-    anim_vel: f32
-
-view TintView:
-    alpha: f32
-
 # ------------------------------------------------------------------------------
 # 3. Damage Tracker (Dirty Repainting & Interaction State)
 # ------------------------------------------------------------------------------
@@ -171,11 +158,6 @@ struct DamageTracker:
     prev_pressed: bool
     prev_scroll_y: i32
     force_redraw: bool
-    dirty_count: i32
-    clean_count: i32
-    last_click_x: f32
-    last_click_y: f32
-    double_clicked: bool
 
 fn damage_tracker_create() -> DamageTracker:
     return DamageTracker(
@@ -184,50 +166,17 @@ fn damage_tracker_create() -> DamageTracker:
         prev_down: false,
         prev_pressed: false,
         prev_scroll_y: 0,
-        force_redraw: true,
-        dirty_count: 0,
-        clean_count: 0,
-        last_click_x: -100.0,
-        last_click_y: -100.0,
-        double_clicked: false
+        force_redraw: true
     )
 
 fn check_damage(mut tracker: DamageTracker, mx: f32, my: f32, m_down: bool, m_pressed: bool, scroll_y: i32) -> bool:
-    mut is_dirty = false
-    if tracker.force_redraw:
-        is_dirty = true
-        tracker.force_redraw = false
-    else if mx != tracker.prev_mx || my != tracker.prev_my:
-        is_dirty = true
-    else if m_down != tracker.prev_down || m_pressed != tracker.prev_pressed:
-        is_dirty = true
-    else if scroll_y != tracker.prev_scroll_y:
-        is_dirty = true
-
-    # Check double click
-    tracker.double_clicked = false
-    if m_pressed:
-        dx = mx - tracker.last_click_x
-        dy = my - tracker.last_click_y
-        if (dx * dx + dy * dy) < 25.0:
-            tracker.double_clicked = true
-            tracker.last_click_x = -100.0
-            tracker.last_click_y = -100.0
-        else:
-            tracker.last_click_x = mx
-            tracker.last_click_y = my
-
+    is_dirty = tracker.force_redraw || mx != tracker.prev_mx || my != tracker.prev_my || m_down != tracker.prev_down || m_pressed != tracker.prev_pressed || scroll_y != tracker.prev_scroll_y
+    tracker.force_redraw = false
     tracker.prev_mx = mx
     tracker.prev_my = my
     tracker.prev_down = m_down
     tracker.prev_pressed = m_pressed
     tracker.prev_scroll_y = scroll_y
-
-    if is_dirty:
-        tracker.dirty_count += 1
-    else:
-        tracker.clean_count += 1
-
     return is_dirty
 
 fn request_repaint(mut tracker: DamageTracker):
@@ -324,27 +273,23 @@ fn pop(mut ui: Ui):
 
             if ui.depth > 0:
                 p_depth = ui.depth - 1
-                if ui.frames[p_depth].flow == FlowDirection.Down:
-                    step_y = final_h + ui.frames[p_depth].gap
-                    ui.frames[p_depth].cursor_y += step_y
+                p_flow = ui.frames[p_depth].flow
+                p_gap = ui.frames[p_depth].gap
+                if p_flow == FlowDirection.Down || p_flow == FlowDirection.Up:
+                    step_y = final_h + p_gap
+                    if p_flow == FlowDirection.Down:
+                        ui.frames[p_depth].cursor_y += step_y
+                    else:
+                        ui.frames[p_depth].cursor_y -= step_y
                     if final_w > ui.frames[p_depth].max_child_w:
                         ui.frames[p_depth].max_child_w = final_w
                     ui.frames[p_depth].max_child_h += step_y
-                else if ui.frames[p_depth].flow == FlowDirection.Up:
-                    step_y = final_h + ui.frames[p_depth].gap
-                    ui.frames[p_depth].cursor_y -= step_y
-                    if final_w > ui.frames[p_depth].max_child_w:
-                        ui.frames[p_depth].max_child_w = final_w
-                    ui.frames[p_depth].max_child_h += step_y
-                else if ui.frames[p_depth].flow == FlowDirection.Right:
-                    step_x = final_w + ui.frames[p_depth].gap
-                    ui.frames[p_depth].cursor_x += step_x
-                    ui.frames[p_depth].max_child_w += step_x
-                    if final_h > ui.frames[p_depth].max_child_h:
-                        ui.frames[p_depth].max_child_h = final_h
-                else: # Left
-                    step_x = final_w + ui.frames[p_depth].gap
-                    ui.frames[p_depth].cursor_x -= step_x
+                else:
+                    step_x = final_w + p_gap
+                    if p_flow == FlowDirection.Right:
+                        ui.frames[p_depth].cursor_x += step_x
+                    else:
+                        ui.frames[p_depth].cursor_x -= step_x
                     ui.frames[p_depth].max_child_w += step_x
                     if final_h > ui.frames[p_depth].max_child_h:
                         ui.frames[p_depth].max_child_h = final_h
@@ -361,6 +306,8 @@ bind Ui as Scope:
 fn emit_quad(mut ui: Ui, w: f32, h: f32, color: i32, corner_radius: f32) -> i32:
     mut rx: f32 = 0.0
     mut ry: f32 = 0.0
+    mut child_w = w
+    mut child_h = h
     mut cx: f32 = 0.0
     mut cy: f32 = 0.0
     mut cw: f32 = 10000.0
@@ -377,9 +324,8 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: i32, corner_radius: f32) -> i32:
         frame_gap = f.gap
         frame_align = f.frame_align
 
-        if f.flow == FlowDirection.Down:
+        if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
             avail_w = cw - frame_pad * 2.0
-            mut child_w = w
             if frame_align == 1:
                 rx = f.x + frame_pad + max(0.0, (avail_w - w) * 0.5)
             else if frame_align == 2:
@@ -390,60 +336,18 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: i32, corner_radius: f32) -> i32:
             else:
                 rx = f.x + frame_pad
 
-            ry = f.cursor_y
-            ui.frames[cur_depth].cursor_y += h + frame_gap
-            if child_w > f.max_child_w:
-                ui.frames[cur_depth].max_child_w = child_w
-            ui.frames[cur_depth].max_child_h += h + frame_gap
-
-            return ui.quads.push(Quad.Row(
-                rect_x: rx,
-                rect_y: ry,
-                rect_w: child_w,
-                rect_h: h,
-                color: color as u32,
-                corner_radius: corner_radius,
-                clip_x: cx,
-                clip_y: cy,
-                clip_w: cw,
-                clip_h: ch,
-                ..default
-            ))
-        else if f.flow == FlowDirection.Up:
-            avail_w = cw - frame_pad * 2.0
-            mut child_w = w
-            if frame_align == 1:
-                rx = f.x + frame_pad + max(0.0, (avail_w - w) * 0.5)
-            else if frame_align == 2:
-                rx = f.x + frame_pad + max(0.0, avail_w - w)
-            else if frame_align == 3:
-                rx = f.x + frame_pad
-                child_w = avail_w
+            if f.flow == FlowDirection.Down:
+                ry = f.cursor_y
+                ui.frames[cur_depth].cursor_y += h + frame_gap
             else:
-                rx = f.x + frame_pad
+                ui.frames[cur_depth].cursor_y -= h + frame_gap
+                ry = ui.frames[cur_depth].cursor_y
 
-            ui.frames[cur_depth].cursor_y -= h + frame_gap
-            ry = ui.frames[cur_depth].cursor_y
             if child_w > f.max_child_w:
                 ui.frames[cur_depth].max_child_w = child_w
             ui.frames[cur_depth].max_child_h += h + frame_gap
-
-            return ui.quads.push(Quad.Row(
-                rect_x: rx,
-                rect_y: ry,
-                rect_w: child_w,
-                rect_h: h,
-                color: color as u32,
-                corner_radius: corner_radius,
-                clip_x: cx,
-                clip_y: cy,
-                clip_w: cw,
-                clip_h: ch,
-                ..default
-            ))
-        else if f.flow == FlowDirection.Right:
+        else: # Right or Left
             avail_h = ch - frame_pad * 2.0
-            mut child_h = h
             if frame_align == 1:
                 ry = f.y + frame_pad + max(0.0, (avail_h - h) * 0.5)
             else if frame_align == 3:
@@ -452,61 +356,22 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: i32, corner_radius: f32) -> i32:
             else:
                 ry = f.y + frame_pad
 
-            rx = f.cursor_x
-            ui.frames[cur_depth].cursor_x += w + frame_gap
-            ui.frames[cur_depth].max_child_w += w + frame_gap
-            if child_h > f.max_child_h:
-                ui.frames[cur_depth].max_child_h = child_h
-
-            return ui.quads.push(Quad.Row(
-                rect_x: rx,
-                rect_y: ry,
-                rect_w: w,
-                rect_h: child_h,
-                color: color as u32,
-                corner_radius: corner_radius,
-                clip_x: cx,
-                clip_y: cy,
-                clip_w: cw,
-                clip_h: ch,
-                ..default
-            ))
-        else: # Left
-            avail_h = ch - frame_pad * 2.0
-            mut child_h = h
-            if frame_align == 1:
-                ry = f.y + frame_pad + max(0.0, (avail_h - h) * 0.5)
-            else if frame_align == 3:
-                ry = f.y + frame_pad
-                child_h = avail_h
+            if f.flow == FlowDirection.Right:
+                rx = f.cursor_x
+                ui.frames[cur_depth].cursor_x += w + frame_gap
             else:
-                ry = f.y + frame_pad
+                ui.frames[cur_depth].cursor_x -= w + frame_gap
+                rx = ui.frames[cur_depth].cursor_x
 
-            ui.frames[cur_depth].cursor_x -= w + frame_gap
-            rx = ui.frames[cur_depth].cursor_x
             ui.frames[cur_depth].max_child_w += w + frame_gap
             if child_h > f.max_child_h:
                 ui.frames[cur_depth].max_child_h = child_h
-
-            return ui.quads.push(Quad.Row(
-                rect_x: rx,
-                rect_y: ry,
-                rect_w: w,
-                rect_h: child_h,
-                color: color as u32,
-                corner_radius: corner_radius,
-                clip_x: cx,
-                clip_y: cy,
-                clip_w: cw,
-                clip_h: ch,
-                ..default
-            ))
 
     return ui.quads.push(Quad.Row(
         rect_x: rx,
         rect_y: ry,
-        rect_w: w,
-        rect_h: h,
+        rect_w: child_w,
+        rect_h: child_h,
         color: color as u32,
         corner_radius: corner_radius,
         clip_x: cx,
@@ -547,102 +412,55 @@ fn inset_rect(r: Rect, dx: f32, dy: f32) -> Rect:
         h: max(0.0, r.h - dy * 2.0)
     )
 
-fn align_rect_box(parent: Rect, child_w: f32, child_h: f32, align_h: i32, align_v: i32) -> Rect:
-    mut ax = parent.x
-    if align_h == 1:
-        ax = parent.x + max(0.0, (parent.w - child_w) * 0.5)
-    else if align_h == 2:
-        ax = parent.x + max(0.0, parent.w - child_w)
-
-    mut ay = parent.y
-    if align_v == 1:
-        ay = parent.y + max(0.0, (parent.h - child_h) * 0.5)
-    else if align_v == 2:
-        ay = parent.y + max(0.0, parent.h - child_h)
-
-    return Rect(x: ax, y: ay, w: child_w, h: child_h)
-
 # ------------------------------------------------------------------------------
 # 6. Scoped Containers (Panel, Row, ScrollFrame, Card, FlowDown, FlowRight, FlowUp, FlowLeft)
 # ------------------------------------------------------------------------------
 
-fn panel(mut ui: Ui) -> i32:
-    set x: f32 = 0.0
-    set y: f32 = 0.0
-    set width: f32 = 320.0
-    set height: f32 = 400.0
-    set pad: f32 = 12.0
-    set gap: f32 = 8.0
-    set color: i32 = 0x24273A
-    set align: i32 = 0
+fn push_container(mut ui: Ui, flow: i32, x: f32, y: f32, width: f32, height: f32, pad: f32, gap: f32, align: i32, color: i32, rad: f32, b_thick: f32, b_col: i32) -> i32:
+    mut rx = x
+    mut ry = y
+    mut cx = x
+    mut cy = y
+    mut cw = width
+    mut ch = height
 
-    idx = ui.quads.push(Quad.Row(
-        rect_x: x,
-        rect_y: y,
-        rect_w: width,
-        rect_h: height,
-        color: color as u32,
-        corner_radius: 8.0,
-        clip_x: x,
-        clip_y: y,
-        clip_w: width,
-        clip_h: height,
-        ..default
-    ))
+    if ui.depth > 0:
+        cur_d = ui.depth - 1
+        cx = ui.frames[cur_d].clip_x
+        cy = ui.frames[cur_d].clip_y
+        if width == 0.0:
+            cw = ui.frames[cur_d].clip_w
+        if height == 0.0:
+            ch = ui.frames[cur_d].clip_h
 
-    ui.frames[ui.depth] = Frame(
-        quad_idx: idx,
-        flow: FlowDirection.Down,
-        x: x,
-        y: y,
-        cursor_x: x + pad,
-        cursor_y: y + pad,
-        pad: pad,
-        gap: gap,
-        max_child_w: 0.0,
-        max_child_h: 0.0,
-        clip_x: x,
-        clip_y: y,
-        clip_w: width,
-        clip_h: height,
-        frame_align: align,
-        scroll_y: 0.0,
-        pad_unused: 0.0,
-        is_scroll: 0
-    )
-    ui.depth += 1
-    return idx
-
-fn row(mut ui: Ui) -> i32:
-    set pad: f32 = 4.0
-    set gap: f32 = 8.0
-    set align: i32 = 0
-
-    cur_d = ui.depth - 1
-    rx = ui.frames[cur_d].x + ui.frames[cur_d].pad
-    ry = ui.frames[cur_d].cursor_y
-    cx = ui.frames[cur_d].clip_x
-    cy = ui.frames[cur_d].clip_y
-    cw = ui.frames[cur_d].clip_w
-    ch = ui.frames[cur_d].clip_h
+        if x == 0.0 && y == 0.0:
+            if ui.frames[cur_d].flow == FlowDirection.Right || ui.frames[cur_d].flow == FlowDirection.Left:
+                rx = ui.frames[cur_d].cursor_x
+                ry = ui.frames[cur_d].y + ui.frames[cur_d].pad
+            else:
+                rx = ui.frames[cur_d].x + ui.frames[cur_d].pad
+                ry = ui.frames[cur_d].cursor_y
 
     idx = ui.quads.push(Quad.Row(
         rect_x: rx,
         rect_y: ry,
-        rect_w: 0.0,
-        rect_h: 0.0,
-        color: 0 as u32,
-        corner_radius: 0.0,
+        rect_w: width,
+        rect_h: height,
+        color: color as u32,
+        corner_radius: rad,
         clip_x: cx,
         clip_y: cy,
         clip_w: cw,
         clip_h: ch,
+        border_thickness: b_thick,
+        border_color: b_col as u32,
+        border_sides: 15,
         ..default
     ))
 
     ui.frames[ui.depth] = Frame(
         quad_idx: idx,
-        flow: FlowDirection.Right,
+        flow: flow,
         x: rx,
         y: ry,
         cursor_x: rx + pad,
@@ -657,11 +475,27 @@ fn row(mut ui: Ui) -> i32:
         clip_h: ch,
         frame_align: align,
         scroll_y: 0.0,
-        pad_unused: 0.0,
         is_scroll: 0
     )
     ui.depth += 1
     return idx
+
+fn panel(mut ui: Ui) -> i32:
+    set x: f32 = 0.0
+    set y: f32 = 0.0
+    set width: f32 = 320.0
+    set height: f32 = 400.0
+    set pad: f32 = 12.0
+    set gap: f32 = 8.0
+    set color: i32 = 0x24273A
+    set align: i32 = 0
+    return push_container(ui, FlowDirection.Down as i32, x, y, width, height, pad, gap, align, color, 8.0, 0.0, 0)
+
+fn row(mut ui: Ui) -> i32:
+    set pad: f32 = 4.0
+    set gap: f32 = 8.0
+    set align: i32 = 0
+    return push_container(ui, FlowDirection.Right as i32, 0.0, 0.0, 0.0, 0.0, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn card(mut ui: Ui) -> i32:
     set x: f32 = 0.0
@@ -675,70 +509,7 @@ fn card(mut ui: Ui) -> i32:
     set border_thickness: f32 = 1.0
     set border_color: i32 = 0x313244
     set corner_radius: f32 = 8.0
-
-    mut rx = x
-    mut ry = y
-    mut cx = x
-    mut cy = y
-    mut cw = width
-    mut ch = height
-
-    if ui.depth > 0:
-        cur_d = ui.depth - 1
-        cx = ui.frames[cur_d].clip_x
-        cy = ui.frames[cur_d].clip_y
-        if width == 0.0:
-            cw = ui.frames[cur_d].clip_w
-        if height == 0.0:
-            ch = ui.frames[cur_d].clip_h
-
-        if x == 0.0 && y == 0.0:
-            if ui.frames[cur_d].flow == FlowDirection.Down:
-                rx = ui.frames[cur_d].x + ui.frames[cur_d].pad
-                ry = ui.frames[cur_d].cursor_y
-            else if ui.frames[cur_d].flow == FlowDirection.Right:
-                rx = ui.frames[cur_d].cursor_x
-                ry = ui.frames[cur_d].y + ui.frames[cur_d].pad
-
-    idx = ui.quads.push(Quad.Row(
-        rect_x: rx,
-        rect_y: ry,
-        rect_w: width,
-        rect_h: height,
-        color: color as u32,
-        corner_radius: corner_radius,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        border_thickness: border_thickness,
-        border_color: border_color as u32,
-        border_sides: 15,
-        ..default
-    ))
-
-    ui.frames[ui.depth] = Frame(
-        quad_idx: idx,
-        flow: FlowDirection.Down,
-        x: rx,
-        y: ry,
-        cursor_x: rx + pad,
-        cursor_y: ry + pad,
-        pad: pad,
-        gap: gap,
-        max_child_w: 0.0,
-        max_child_h: 0.0,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        frame_align: align,
-        scroll_y: 0.0,
-        pad_unused: 0.0,
-        is_scroll: 0
-    )
-    ui.depth += 1
-    return idx
+    return push_container(ui, FlowDirection.Down as i32, x, y, width, height, pad, gap, align, color, corner_radius, border_thickness, border_color)
 
 fn flow_down(mut ui: Ui) -> i32:
     set x: f32 = 0.0
@@ -748,67 +519,7 @@ fn flow_down(mut ui: Ui) -> i32:
     set pad: f32 = 4.0
     set gap: f32 = 6.0
     set align: i32 = 0
-
-    mut rx = x
-    mut ry = y
-    mut cx = x
-    mut cy = y
-    mut cw = width
-    mut ch = height
-
-    if ui.depth > 0:
-        cur_d = ui.depth - 1
-        cx = ui.frames[cur_d].clip_x
-        cy = ui.frames[cur_d].clip_y
-        if width == 0.0:
-            cw = ui.frames[cur_d].clip_w
-        if height == 0.0:
-            ch = ui.frames[cur_d].clip_h
-
-        if x == 0.0 && y == 0.0:
-            if ui.frames[cur_d].flow == FlowDirection.Down:
-                rx = ui.frames[cur_d].x + ui.frames[cur_d].pad
-                ry = ui.frames[cur_d].cursor_y
-            else if ui.frames[cur_d].flow == FlowDirection.Right:
-                rx = ui.frames[cur_d].cursor_x
-                ry = ui.frames[cur_d].y + ui.frames[cur_d].pad
-
-    idx = ui.quads.push(Quad.Row(
-        rect_x: rx,
-        rect_y: ry,
-        rect_w: width,
-        rect_h: height,
-        color: 0 as u32,
-        corner_radius: 0.0,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        ..default
-    ))
-
-    ui.frames[ui.depth] = Frame(
-        quad_idx: idx,
-        flow: FlowDirection.Down,
-        x: rx,
-        y: ry,
-        cursor_x: rx + pad,
-        cursor_y: ry + pad,
-        pad: pad,
-        gap: gap,
-        max_child_w: 0.0,
-        max_child_h: 0.0,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        frame_align: align,
-        scroll_y: 0.0,
-        pad_unused: 0.0,
-        is_scroll: 0
-    )
-    ui.depth += 1
-    return idx
+    return push_container(ui, FlowDirection.Down as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn flow_right(mut ui: Ui) -> i32:
     set x: f32 = 0.0
@@ -818,67 +529,7 @@ fn flow_right(mut ui: Ui) -> i32:
     set pad: f32 = 4.0
     set gap: f32 = 6.0
     set align: i32 = 0
-
-    mut rx = x
-    mut ry = y
-    mut cx = x
-    mut cy = y
-    mut cw = width
-    mut ch = height
-
-    if ui.depth > 0:
-        cur_d = ui.depth - 1
-        cx = ui.frames[cur_d].clip_x
-        cy = ui.frames[cur_d].clip_y
-        if width == 0.0:
-            cw = ui.frames[cur_d].clip_w
-        if height == 0.0:
-            ch = ui.frames[cur_d].clip_h
-
-        if x == 0.0 && y == 0.0:
-            if ui.frames[cur_d].flow == FlowDirection.Down:
-                rx = ui.frames[cur_d].x + ui.frames[cur_d].pad
-                ry = ui.frames[cur_d].cursor_y
-            else if ui.frames[cur_d].flow == FlowDirection.Right:
-                rx = ui.frames[cur_d].cursor_x
-                ry = ui.frames[cur_d].y + ui.frames[cur_d].pad
-
-    idx = ui.quads.push(Quad.Row(
-        rect_x: rx,
-        rect_y: ry,
-        rect_w: width,
-        rect_h: height,
-        color: 0 as u32,
-        corner_radius: 0.0,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        ..default
-    ))
-
-    ui.frames[ui.depth] = Frame(
-        quad_idx: idx,
-        flow: FlowDirection.Right,
-        x: rx,
-        y: ry,
-        cursor_x: rx + pad,
-        cursor_y: ry + pad,
-        pad: pad,
-        gap: gap,
-        max_child_w: 0.0,
-        max_child_h: 0.0,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        frame_align: align,
-        scroll_y: 0.0,
-        pad_unused: 0.0,
-        is_scroll: 0
-    )
-    ui.depth += 1
-    return idx
+    return push_container(ui, FlowDirection.Right as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn flow_up(mut ui: Ui) -> i32:
     set x: f32 = 0.0
@@ -888,63 +539,7 @@ fn flow_up(mut ui: Ui) -> i32:
     set pad: f32 = 4.0
     set gap: f32 = 6.0
     set align: i32 = 0
-
-    mut rx = x
-    mut ry = y
-    mut cx = x
-    mut cy = y
-    mut cw = width
-    mut ch = height
-
-    if ui.depth > 0:
-        cur_d = ui.depth - 1
-        cx = ui.frames[cur_d].clip_x
-        cy = ui.frames[cur_d].clip_y
-        if width == 0.0:
-            cw = ui.frames[cur_d].clip_w
-        if height == 0.0:
-            ch = ui.frames[cur_d].clip_h
-
-        if x == 0.0 && y == 0.0:
-            rx = ui.frames[cur_d].x + ui.frames[cur_d].pad
-            ry = ui.frames[cur_d].cursor_y
-
-    idx = ui.quads.push(Quad.Row(
-        rect_x: rx,
-        rect_y: ry,
-        rect_w: width,
-        rect_h: height,
-        color: 0 as u32,
-        corner_radius: 0.0,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        ..default
-    ))
-
-    ui.frames[ui.depth] = Frame(
-        quad_idx: idx,
-        flow: FlowDirection.Up,
-        x: rx,
-        y: ry,
-        cursor_x: rx + pad,
-        cursor_y: ry + pad,
-        pad: pad,
-        gap: gap,
-        max_child_w: 0.0,
-        max_child_h: 0.0,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        frame_align: align,
-        scroll_y: 0.0,
-        pad_unused: 0.0,
-        is_scroll: 0
-    )
-    ui.depth += 1
-    return idx
+    return push_container(ui, FlowDirection.Up as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn flow_left(mut ui: Ui) -> i32:
     set x: f32 = 0.0
@@ -954,63 +549,7 @@ fn flow_left(mut ui: Ui) -> i32:
     set pad: f32 = 4.0
     set gap: f32 = 6.0
     set align: i32 = 0
-
-    mut rx = x
-    mut ry = y
-    mut cx = x
-    mut cy = y
-    mut cw = width
-    mut ch = height
-
-    if ui.depth > 0:
-        cur_d = ui.depth - 1
-        cx = ui.frames[cur_d].clip_x
-        cy = ui.frames[cur_d].clip_y
-        if width == 0.0:
-            cw = ui.frames[cur_d].clip_w
-        if height == 0.0:
-            ch = ui.frames[cur_d].clip_h
-
-        if x == 0.0 && y == 0.0:
-            rx = ui.frames[cur_d].cursor_x
-            ry = ui.frames[cur_d].y + ui.frames[cur_d].pad
-
-    idx = ui.quads.push(Quad.Row(
-        rect_x: rx,
-        rect_y: ry,
-        rect_w: width,
-        rect_h: height,
-        color: 0 as u32,
-        corner_radius: 0.0,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        ..default
-    ))
-
-    ui.frames[ui.depth] = Frame(
-        quad_idx: idx,
-        flow: FlowDirection.Left,
-        x: rx,
-        y: ry,
-        cursor_x: rx + pad,
-        cursor_y: ry + pad,
-        pad: pad,
-        gap: gap,
-        max_child_w: 0.0,
-        max_child_h: 0.0,
-        clip_x: cx,
-        clip_y: cy,
-        clip_w: cw,
-        clip_h: ch,
-        frame_align: align,
-        scroll_y: 0.0,
-        pad_unused: 0.0,
-        is_scroll: 0
-    )
-    ui.depth += 1
-    return idx
+    return push_container(ui, FlowDirection.Left as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn scroll_frame(mut ui: Ui, scroll_y: f32) -> i32:
     set x: f32 = 0.0
@@ -1103,51 +642,10 @@ fn scroll_frame(mut ui: Ui, scroll_y: f32) -> i32:
         clip_h: sc_h,
         frame_align: align,
         scroll_y: scroll_y,
-        pad_unused: 0.0,
         is_scroll: 1
     )
     ui.depth += 1
     return idx
-
-# Fluent setters for container builders
-fn x(mut ui: Ui, val: f32) -> Ui from ui:
-    cur_d = ui.depth - 1
-    q_idx = ui.frames[cur_d].quad_idx
-    tbl = ui.quads
-    tbl.rect_x[q_idx] = val
-    tbl.clip_x[q_idx] = val
-    ui.frames[cur_d].x = val
-    ui.frames[cur_d].cursor_x = val + ui.frames[cur_d].pad
-    ui.frames[cur_d].clip_x = val
-    return ui
-
-fn y(mut ui: Ui, val: f32) -> Ui from ui:
-    cur_d = ui.depth - 1
-    q_idx = ui.frames[cur_d].quad_idx
-    tbl = ui.quads
-    tbl.rect_y[q_idx] = val
-    tbl.clip_y[q_idx] = val
-    ui.frames[cur_d].y = val
-    ui.frames[cur_d].cursor_y = val + ui.frames[cur_d].pad
-    ui.frames[cur_d].clip_y = val
-    return ui
-
-fn size(mut ui: Ui, w: f32, h: f32) -> Ui from ui:
-    cur_d = ui.depth - 1
-    q_idx = ui.frames[cur_d].quad_idx
-    tbl = ui.quads
-    tbl.rect_w[q_idx] = w
-    tbl.rect_h[q_idx] = h
-    tbl.clip_w[q_idx] = w
-    tbl.clip_h[q_idx] = h
-    ui.frames[cur_d].clip_w = w
-    ui.frames[cur_d].clip_h = h
-    return ui
-
-fn align(mut ui: Ui, val: i32) -> Ui from ui:
-    cur_d = ui.depth - 1
-    ui.frames[cur_d].frame_align = val
-    return ui
 
 # ------------------------------------------------------------------------------
 # 7. Immediate Mode Widgets (Buttons, Labels, Checkboxes, Sliders, Toggles,
@@ -1182,24 +680,7 @@ fn button(mut ui: Ui, label: str) -> State:
     else if hovered:
         tbl.color[idx] = 0x494D64
 
-    mut pct_x: f32 = 0.0
-    mut pct_y: f32 = 0.0
-    if bounds.w > 0.0:
-        pct_x = ((ui.mouse_x - bounds.x) / bounds.w).clamp(0.0, 1.0)
-    if bounds.h > 0.0:
-        pct_y = ((ui.mouse_y - bounds.y) / bounds.h).clamp(0.0, 1.0)
-
-    return State(
-        clicked: clicked,
-        pressed: pressed,
-        released: false,
-        hovered: hovered,
-        bounds: bounds,
-        double_clicked: false,
-        dragged: pressed,
-        drag_pct_x: pct_x,
-        drag_pct_y: pct_y
-    )
+    return State(clicked: clicked, pressed: pressed, hovered: hovered, bounds: bounds)
 
 fn label(mut ui: Ui, text: str) -> State:
     set font_scale: i32 = 1
@@ -1218,17 +699,7 @@ fn label(mut ui: Ui, text: str) -> State:
     bounds = Rect(x: tbl.rect_x[idx], y: tbl.rect_y[idx], w: tbl.rect_w[idx], h: tbl.rect_h[idx])
     hovered = rect_contains(bounds, ui.mouse_x, ui.mouse_y)
 
-    return State(
-        clicked: false,
-        pressed: false,
-        released: false,
-        hovered: hovered,
-        bounds: bounds,
-        double_clicked: false,
-        dragged: false,
-        drag_pct_x: 0.0,
-        drag_pct_y: 0.0
-    )
+    return State(clicked: false, pressed: false, hovered: hovered, bounds: bounds)
 
 fn checkbox(mut ui: Ui, label: str, checked: bool) -> bool:
     set size: f32 = 20.0
@@ -1485,17 +956,7 @@ fn progress_bar(mut ui: Ui, progress: f32) -> State:
         ))
 
     hovered = rect_contains(bounds, ui.mouse_x, ui.mouse_y)
-    return State(
-        clicked: false,
-        pressed: false,
-        released: false,
-        hovered: hovered,
-        bounds: bounds,
-        double_clicked: false,
-        dragged: false,
-        drag_pct_x: progress.clamp(0.0, 1.0),
-        drag_pct_y: 0.0
-    )
+    return State(clicked: false, pressed: false, hovered: hovered, bounds: bounds)
 
 # Separator / Divider Line
 fn separator(mut ui: Ui) -> i32:
@@ -1532,17 +993,7 @@ fn badge(mut ui: Ui, label: str) -> State:
     bounds = Rect(x: tbl.rect_x[idx], y: tbl.rect_y[idx], w: w, h: h)
     hovered = rect_contains(bounds, ui.mouse_x, ui.mouse_y)
 
-    return State(
-        clicked: hovered && ui.mouse_pressed,
-        pressed: hovered && ui.mouse_down,
-        released: false,
-        hovered: hovered,
-        bounds: bounds,
-        double_clicked: false,
-        dragged: false,
-        drag_pct_x: 0.0,
-        drag_pct_y: 0.0
-    )
+    return State(clicked: hovered && ui.mouse_pressed, pressed: hovered && ui.mouse_down, hovered: hovered, bounds: bounds)
 
 # Antialiased Circle Primitive (Ported from neoui circle_sdf)
 fn circle(mut ui: Ui, radius: f32) -> State:
@@ -1565,23 +1016,7 @@ fn circle(mut ui: Ui, radius: f32) -> State:
     pressed = hovered && ui.mouse_down
     clicked = hovered && ui.mouse_pressed
 
-    mut pct_x: f32 = 0.0
-    mut pct_y: f32 = 0.0
-    if diam > 0.0:
-        pct_x = ((ui.mouse_x - bounds.x) / diam).clamp(0.0, 1.0)
-        pct_y = ((ui.mouse_y - bounds.y) / diam).clamp(0.0, 1.0)
-
-    return State(
-        clicked: clicked,
-        pressed: pressed,
-        released: false,
-        hovered: hovered,
-        bounds: bounds,
-        double_clicked: false,
-        dragged: pressed,
-        drag_pct_x: pct_x,
-        drag_pct_y: pct_y
-    )
+    return State(clicked: clicked, pressed: pressed, hovered: hovered, bounds: bounds)
 
 # Antialiased Triangle Primitive (Ported from neoui draw_triangle_sdf)
 fn triangle(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> State:
@@ -1609,17 +1044,7 @@ fn triangle(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) ->
     pressed = hovered && ui.mouse_down
     clicked = hovered && ui.mouse_pressed
 
-    return State(
-        clicked: clicked,
-        pressed: pressed,
-        released: false,
-        hovered: hovered,
-        bounds: bounds,
-        double_clicked: false,
-        dragged: pressed,
-        drag_pct_x: 0.0,
-        drag_pct_y: 0.0
-    )
+    return State(clicked: clicked, pressed: pressed, hovered: hovered, bounds: bounds)
 
 # Linear Gradient Quad (Ported from neoui draw_linear_gradient)
 fn gradient(mut ui: Ui, width: f32, height: f32, start_col: i32, end_col: i32) -> State:
@@ -1637,24 +1062,7 @@ fn gradient(mut ui: Ui, width: f32, height: f32, start_col: i32, end_col: i32) -
     pressed = hovered && ui.mouse_down
     clicked = hovered && ui.mouse_pressed
 
-    mut pct_x: f32 = 0.0
-    mut pct_y: f32 = 0.0
-    if width > 0.0:
-        pct_x = ((ui.mouse_x - bounds.x) / width).clamp(0.0, 1.0)
-    if height > 0.0:
-        pct_y = ((ui.mouse_y - bounds.y) / height).clamp(0.0, 1.0)
-
-    return State(
-        clicked: clicked,
-        pressed: pressed,
-        released: false,
-        hovered: hovered,
-        bounds: bounds,
-        double_clicked: false,
-        dragged: pressed,
-        drag_pct_x: pct_x,
-        drag_pct_y: pct_y
-    )
+    return State(clicked: clicked, pressed: pressed, hovered: hovered, bounds: bounds)
 
 # Border Stroke Quad (Ported from neoui draw_rect_stroke)
 fn rect_stroke(mut ui: Ui, width: f32, height: f32, stroke_color: i32, thickness: f32) -> State:
@@ -1670,17 +1078,7 @@ fn rect_stroke(mut ui: Ui, width: f32, height: f32, stroke_color: i32, thickness
     bounds = Rect(x: tbl.rect_x[idx], y: tbl.rect_y[idx], w: width, h: height)
     hovered = rect_contains(bounds, ui.mouse_x, ui.mouse_y)
 
-    return State(
-        clicked: hovered && ui.mouse_pressed,
-        pressed: hovered && ui.mouse_down,
-        released: false,
-        hovered: hovered,
-        bounds: bounds,
-        double_clicked: false,
-        dragged: false,
-        drag_pct_x: 0.0,
-        drag_pct_y: 0.0
-    )
+    return State(clicked: hovered && ui.mouse_pressed, pressed: hovered && ui.mouse_down, hovered: hovered, bounds: bounds)
 
 fn gap(mut ui: Ui, size: f32):
     if ui.depth > 0:
@@ -1710,16 +1108,12 @@ fn ease_out_cubic(t: f32) -> f32:
     inv = 1.0 - tc
     return 1.0 - (inv * inv * inv)
 
-fn cos_approx(x: f32) -> f32:
-    # Taylor approximation for cos(x) around 0
-    x2 = x * x
-    x4 = x2 * x2
-    return 1.0 - (x2 * 0.5) + (x4 * 0.041666667)
-
 fn ease_in_out_sine(t: f32) -> f32:
     tc = t.clamp(0.0, 1.0)
     angle = 3.14159265 * tc
-    return 0.5 * (1.0 - cos_approx(angle))
+    a2 = angle * angle
+    cos_val = 1.0 - (a2 * 0.5) + (a2 * a2 * 0.041666667)
+    return 0.5 * (1.0 - cos_val)
 
 fn ease_out_back(t: f32) -> f32:
     tc = t.clamp(0.0, 1.0)
@@ -1761,16 +1155,12 @@ sys sys_update_animations(mut anim: AnimationView, dt: f32):
     loop i in anim.rows:
         anim.anim_progress[i] += anim.anim_vel[i] * dt
 
-sys sys_spring_step(mut spring: SpringPhysicsView, dt: f32):
+sys sys_spring_step(mut spring: AnimationView, dt: f32):
     loop i in spring.rows:
         disp = spring.anim_progress[i] - 1.0
         force = 0.0 - (120.0 * disp) - (12.0 * spring.anim_vel[i])
         spring.anim_vel[i] += force * dt
         spring.anim_progress[i] += spring.anim_vel[i] * dt
-
-sys sys_tint_quads(mut quads: TintView, factor: f32):
-    loop i in quads.rows:
-        quads.alpha[i] = quads.alpha[i] * factor
 
 # Backward-compatible 3-pass hazard-free pipeline
 pipeline prepare_ui_frame(quads: Quad, mx: f32, my: f32, dt: f32, screen_w: f32):
@@ -2157,63 +1547,10 @@ fn render_frame(win: Window, quads: Quad, bg_color: i32):
     # Pass 1: SIMD Culling
     sys_cull_quads(quads, win.width() as f32)
 
-    # Pass 2: Rasterization
+    # Pass 2: Rasterization via band rendering
     loop i in 0..quads.count:
         if quads.alpha[i] >= 0.0:
-            rx = quads.rect_x[i]
-            ry = quads.rect_y[i]
-            rw = quads.rect_w[i]
-            rh = quads.rect_h[i]
-
-            cx = quads.clip_x[i]
-            cy = quads.clip_y[i]
-            cw = quads.clip_w[i]
-            ch = quads.clip_h[i]
-            clip = Rect(x: cx, y: cy, w: cw, h: ch)
-
-            col = quads.color[i] as i32
-            rad = quads.corner_radius[i]
-            stype = quads.shape_type[i]
-            bounds = Rect(x: rx, y: ry, w: rw, h: rh)
-
-            if stype == 1:
-                # Circle
-                if col != 0:
-                    render_circle(win, bounds, col, bg_color, clip)
-            else if stype == 2:
-                # Triangle
-                if col != 0:
-                    render_triangle(win, quads.p_ax[i], quads.p_ay[i], quads.p_bx[i], quads.p_by[i], quads.p_cx[i], quads.p_cy[i], col, bg_color, clip)
-            else if stype == 3:
-                # Linear Gradient
-                g_col2 = quads.grad_color2[i] as i32
-                g_angle = quads.grad_angle[i]
-                render_linear_gradient(win, bounds, col, g_col2, g_angle, rad, bg_color, clip)
-            else:
-                # Rect / Rounded Rect
-                if col != 0:
-                    render_rounded_rect(win, bounds, rad, col, bg_color, clip)
-                b_thick = quads.border_thickness[i]
-                b_col = quads.border_color[i] as i32
-                b_sides = quads.border_sides[i]
-                if b_thick > 0.0 && b_col != 0:
-                    render_border_stroke(win, bounds, b_thick, b_col, b_sides, clip)
-
-            # Text rendering
-            t = quads.text[i]
-            tlen = str_len(t)
-            if tlen > 0:
-                f_scale = quads.font_scale[i]
-                t_w = (tlen * 8 * f_scale) as f32
-                t_h = (8 * f_scale) as f32
-
-                mut tx = rx
-                mut ty = ry
-                if col != 0:
-                    tx = rx + max(0.0, (rw - t_w) * 0.5)
-                    ty = ry + max(0.0, (rh - t_h) * 0.5)
-
-                render_text(win, t, tx, ty, f_scale, quads.text_color[i] as i32, clip)
+            render_quad_band(win, quads, i, -10000.0, 100000.0, bg_color)
 
 fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32, bg_color: i32):
     rx = quads.rect_x[i]
