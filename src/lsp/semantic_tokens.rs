@@ -172,7 +172,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                         }
                         SetParam::StructSpread { name, overrides } => {
                             span_types.insert(*name, (1, 0)); // struct type
-                            for ov in analysis.arena.set_override_slice(*overrides) {
+                            for ov in analysis.arena.named_arg_slice(*overrides) {
                                 span_types.insert(ov.name, (4, 0)); // property/parameter
                             }
                         }
