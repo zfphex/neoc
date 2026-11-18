@@ -257,6 +257,30 @@ fn main() -> i32:
     render_frame(Window(handle: 0), quads_shapes, 0x1E1E2E)
     render_frame_parallel(Window(handle: 0), quads_shapes, 0x1E1E2E, 32)
 
+    # --------------------------------------------------------------------------
+    # 15. Unified Scissor & Clipping Engine Verification
+    # --------------------------------------------------------------------------
+    test_clip_rect = Rect(x: 10.0, y: 20.0, w: 100.0, h: 50.0)
+    sc = scissor_from_rect(test_clip_rect, 2.0)
+    if sc.x0 != 20 || sc.y0 != 40 || sc.x1 != 220 || sc.y1 != 140:
+        return 39
+
+    # Partially overlapping rectangle: [10, 30, 100, 50] -> x: [10..110], y: [30..80]
+    # Intersects sc [20..220, 40..140] -> [20..110, 40..80]
+    svx0, svy0, svx1, svy1 = scissor_intersect(sc, 10, 30, 100, 50)
+    if svx0 != 20 || svy0 != 40 || svx1 != 110 || svy1 != 80:
+        return 40
+
+    # Non-overlapping rectangle: completely outside to the right
+    ovx0, ovy0, ovx1, ovy1 = scissor_intersect(sc, 300, 400, 50, 50)
+    if ovx1 > ovx0 && ovy1 > ovy0:
+        return 41
+
+    # Headless window draw calls with Scissor
+    win_h0 = Window(handle: 0)
+    scissor_fill_rect(win_h0, sc, 10, 30, 100, 50, 0xFF0000)
+    scissor_set_pixel(win_h0, sc, 25, 45, 0x00FF00)
+
     msg = "ALL GOAL DELIVERABLES & PARALLEL EXTENSIONS VERIFIED!"
     print_str(msg, str_len(msg))
     return 0

@@ -1206,41 +1206,69 @@ fn animate_color(current: u32, target: u32, dt: f32, speed: f32) -> u32:
     return blend_color(target as i32, current as i32, factor) as u32
 
 # ------------------------------------------------------------------------------
-# 10. Software Rasterizer (SDF Rounded Corners, Borders, Circles, Triangles, Gradients, Text)
+# 10. Software Rasterizer & Scissoring Engine
 # ------------------------------------------------------------------------------
 
-fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: i32, color: i32, clip: Rect):
+struct Scissor:
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+
+# Pre-project logical clip rectangle to physical pixels
+fn scissor_from_rect(r: Rect, scale: f32) -> Scissor:
+    return Scissor(
+        x0: (r.x * scale) as i32,
+        y0: (r.y * scale) as i32,
+        x1: ((r.x + r.w) * scale) as i32,
+        y1: ((r.y + r.h) * scale) as i32,
+    )
+
+# Compute 4-way intersection directly in registers
+fn scissor_intersect(sc: Scissor, rx: i32, ry: i32, rw: i32, rh: i32) -> (i32, i32, i32, i32):
+    return max(rx, sc.x0), max(ry, sc.y0), min(rx + rw, sc.x1), min(ry + rh, sc.y1)
+
+# Scissored rectangle fill
+fn scissor_fill_rect(win: Window, sc: Scissor, rx: i32, ry: i32, rw: i32, rh: i32, color: i32):
+    vx0, vy0, vx1, vy1 = scissor_intersect(sc, rx, ry, rw, rh)
+    if vx1 > vx0 && vy1 > vy0:
+        win.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, color)
+
+# Scissored single pixel plot
+fn scissor_set_pixel(win: Window, sc: Scissor, x: i32, y: i32, color: i32):
+    if x >= sc.x0 && x < sc.x1 && y >= sc.y0 && y < sc.y1:
+        win.set_pixel(x, y, color)
+
+fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: i32, color: i32, sc: Scissor):
     tlen = str_len(text)
     if tlen <= 0:
         return
 
     win_scale = win.scale_factor()
     eff_scale = font_scale * win_scale
-
-    cx0 = clip.x
-    cy0 = clip.y
-    cx1 = clip.x + clip.w
-    cy1 = clip.y + clip.h
+    w_scale_f = win_scale as f32
 
     loop i in 0..tlen:
         c = str_byte(text, i)
         glyph = font_glyph(c)
         if glyph != 0:
             char_x = start_x + (i * 8 * font_scale) as f32
-            loop r in 0..8:
-                row_y = start_y + (r * font_scale) as f32
-                if row_y >= cy0 && (row_y + (font_scale as f32)) <= cy1:
-                    row_byte = (glyph >> (r * 8)) & 255
-                    if row_byte != 0:
-                        loop col in 0..8:
-                            if ((row_byte >> (7 - col)) & 1) != 0:
-                                lx = char_x + (col * font_scale) as f32
-                                if lx >= cx0 && (lx + (font_scale as f32)) <= cx1:
-                                    sx = (lx * (win_scale as f32)) as i32
-                                    sy = (row_y * (win_scale as f32)) as i32
-                                    win.fill_rect(sx, sy, eff_scale, eff_scale, color)
+            char_px0 = (char_x * w_scale_f) as i32
+            char_pw = 8 * eff_scale
+            if char_px0 + char_pw > sc.x0 && char_px0 < sc.x1:
+                loop r in 0..8:
+                    row_y = start_y + (r * font_scale) as f32
+                    row_sy = (row_y * w_scale_f) as i32
+                    if row_sy + eff_scale > sc.y0 && row_sy < sc.y1:
+                        row_byte = (glyph >> (r * 8)) & 255
+                        if row_byte != 0:
+                            loop col in 0..8:
+                                if ((row_byte >> (7 - col)) & 1) != 0:
+                                    lx = char_x + (col * font_scale) as f32
+                                    sx = (lx * w_scale_f) as i32
+                                    scissor_fill_rect(win, sc, sx, row_sy, eff_scale, eff_scale, color)
 
-fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_color: i32, clip: Rect):
+fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_color: i32, sc: Scissor):
     s = win.scale_factor() as f32
     max_rad = min(bounds.w * 0.5, bounds.h * 0.5)
     rad = min(radius, max_rad)
@@ -1252,56 +1280,18 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_co
     ph = (bounds.h * s) as i32
     pr = (rad * s) as i32
 
-    # Physical clipping
-    cx0 = (clip.x * s) as i32
-    cy0 = (clip.y * s) as i32
-    cx1 = ((clip.x + clip.w) * s) as i32
-    cy1 = ((clip.y + clip.h) * s) as i32
-
     if pr <= 1:
-        vx0 = max(px0, cx0)
-        vy0 = max(py0, cy0)
-        vx1 = min(px0 + pw, cx1)
-        vy1 = min(py0 + ph, cy1)
-        if vx1 > vx0 && vy1 > vy0:
-            win.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, color)
+        scissor_fill_rect(win, sc, px0, py0, pw, ph, color)
         return
 
     # 1. Middle body
-    by0 = py0 + pr
-    by1 = py0 + ph - pr
-    bx0 = px0
-    bx1 = px0 + pw
-    v_by0 = max(by0, cy0)
-    v_by1 = min(by1, cy1)
-    v_bx0 = max(bx0, cx0)
-    v_bx1 = min(bx1, cx1)
-    if v_bx1 > v_bx0 && v_by1 > v_by0:
-        win.fill_rect(v_bx0, v_by0, v_bx1 - v_bx0, v_by1 - v_by0, color)
+    scissor_fill_rect(win, sc, px0, py0 + pr, pw, ph - pr * 2, color)
 
     # 2. Top bar
-    ty0 = py0
-    ty1 = py0 + pr
-    tx0 = px0 + pr
-    tx1 = px0 + pw - pr
-    v_ty0 = max(ty0, cy0)
-    v_ty1 = min(ty1, cy1)
-    v_tx0 = max(tx0, cx0)
-    v_tx1 = min(tx1, cx1)
-    if v_tx1 > v_tx0 && v_ty1 > v_ty0:
-        win.fill_rect(v_tx0, v_ty0, v_tx1 - v_tx0, v_ty1 - v_ty0, color)
+    scissor_fill_rect(win, sc, px0 + pr, py0, pw - pr * 2, pr, color)
 
     # 3. Bottom bar
-    ly0 = py0 + ph - pr
-    ly1 = py0 + ph
-    lx0 = px0 + pr
-    lx1 = px0 + pw - pr
-    v_ly0 = max(ly0, cy0)
-    v_ly1 = min(ly1, cy1)
-    v_lx0 = max(lx0, cx0)
-    v_lx1 = min(lx1, cx1)
-    if v_lx1 > v_lx0 && v_ly1 > v_ly0:
-        win.fill_rect(v_lx0, v_ly0, v_lx1 - v_lx0, v_ly1 - v_ly0, color)
+    scissor_fill_rect(win, sc, px0 + pr, py0 + ph - pr, pw - pr * 2, pr, color)
 
     # 4. Antialiased SDF Corners
     loop cy in 0..pr:
@@ -1317,31 +1307,19 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_co
                     c = blend_color(color, bg_color, cov)
 
                 # Top-Left
-                x_tl = px0 + cx
-                y_tl = py0 + cy
-                if x_tl >= cx0 && x_tl < cx1 && y_tl >= cy0 && y_tl < cy1:
-                    win.fill_rect(x_tl, y_tl, 1, 1, c)
+                scissor_set_pixel(win, sc, px0 + cx, py0 + cy, c)
 
                 # Top-Right
-                x_tr = px0 + pw - pr + (pr - 1 - cx)
-                y_tr = py0 + cy
-                if x_tr >= cx0 && x_tr < cx1 && y_tr >= cy0 && y_tr < cy1:
-                    win.fill_rect(x_tr, y_tr, 1, 1, c)
+                scissor_set_pixel(win, sc, px0 + pw - pr + (pr - 1 - cx), py0 + cy, c)
 
                 # Bottom-Left
-                x_bl = px0 + cx
-                y_bl = py0 + ph - pr + (pr - 1 - cy)
-                if x_bl >= cx0 && x_bl < cx1 && y_bl >= cy0 && y_bl < cy1:
-                    win.fill_rect(x_bl, y_bl, 1, 1, c)
+                scissor_set_pixel(win, sc, px0 + cx, py0 + ph - pr + (pr - 1 - cy), c)
 
                 # Bottom-Right
-                x_br = px0 + pw - pr + (pr - 1 - cx)
-                y_br = py0 + ph - pr + (pr - 1 - cy)
-                if x_br >= cx0 && x_br < cx1 && y_br >= cy0 && y_br < cy1:
-                    win.fill_rect(x_br, y_br, 1, 1, c)
+                scissor_set_pixel(win, sc, px0 + pw - pr + (pr - 1 - cx), py0 + ph - pr + (pr - 1 - cy), c)
 
 # Border Stroke Rasterizer (Ported from neoui draw_rect_stroke)
-fn render_border_stroke(win: Window, bounds: Rect, thickness: f32, color: i32, sides: i32, clip: Rect):
+fn render_border_stroke(win: Window, bounds: Rect, thickness: f32, color: i32, sides: i32, sc: Scissor):
     s = win.scale_factor() as f32
     pt = max(1, (thickness * s) as i32)
     px0 = (bounds.x * s) as i32
@@ -1349,49 +1327,24 @@ fn render_border_stroke(win: Window, bounds: Rect, thickness: f32, color: i32, s
     pw = (bounds.w * s) as i32
     ph = (bounds.h * s) as i32
 
-    cx0 = (clip.x * s) as i32
-    cy0 = (clip.y * s) as i32
-    cx1 = ((clip.x + clip.w) * s) as i32
-    cy1 = ((clip.y + clip.h) * s) as i32
-
     # Top border (side & 1)
     if (sides & 1) != 0:
-        bx0 = max(px0, cx0)
-        by0 = max(py0, cy0)
-        bx1 = min(px0 + pw, cx1)
-        by1 = min(py0 + pt, cy1)
-        if bx1 > bx0 && by1 > by0:
-            win.fill_rect(bx0, by0, bx1 - bx0, by1 - by0, color)
+        scissor_fill_rect(win, sc, px0, py0, pw, pt, color)
 
     # Bottom border (side & 2)
     if (sides & 2) != 0:
-        bx0 = max(px0, cx0)
-        by0 = max(py0 + ph - pt, cy0)
-        bx1 = min(px0 + pw, cx1)
-        by1 = min(py0 + ph, cy1)
-        if bx1 > bx0 && by1 > by0:
-            win.fill_rect(bx0, by0, bx1 - bx0, by1 - by0, color)
+        scissor_fill_rect(win, sc, px0, py0 + ph - pt, pw, pt, color)
 
     # Left border (side & 4)
     if (sides & 4) != 0:
-        bx0 = max(px0, cx0)
-        by0 = max(py0, cy0)
-        bx1 = min(px0 + pt, cx1)
-        by1 = min(py0 + ph, cy1)
-        if bx1 > bx0 && by1 > by0:
-            win.fill_rect(bx0, by0, bx1 - bx0, by1 - by0, color)
+        scissor_fill_rect(win, sc, px0, py0, pt, ph, color)
 
     # Right border (side & 8)
     if (sides & 8) != 0:
-        bx0 = max(px0 + pw - pt, cx0)
-        by0 = max(py0, cy0)
-        bx1 = min(px0 + pw, cx1)
-        by1 = min(py0 + ph, cy1)
-        if bx1 > bx0 && by1 > by0:
-            win.fill_rect(bx0, by0, bx1 - bx0, by1 - by0, color)
+        scissor_fill_rect(win, sc, px0 + pw - pt, py0, pt, ph, color)
 
 # Antialiased Circle SDF Rasterizer (Ported from neoui draw_circle_sdf)
-fn render_circle(win: Window, bounds: Rect, color: i32, bg_color: i32, clip: Rect):
+fn render_circle(win: Window, bounds: Rect, color: i32, bg_color: i32, sc: Scissor):
     s = win.scale_factor() as f32
     rad = min(bounds.w, bounds.h) * 0.5
     if rad <= 0.0:
@@ -1403,15 +1356,7 @@ fn render_circle(win: Window, bounds: Rect, color: i32, bg_color: i32, clip: Rec
     ph = (bounds.h * s) as i32
     pr = rad * s
 
-    cx0 = (clip.x * s) as i32
-    cy0 = (clip.y * s) as i32
-    cx1 = ((clip.x + clip.w) * s) as i32
-    cy1 = ((clip.y + clip.h) * s) as i32
-
-    vx0 = max(px0, cx0)
-    vy0 = max(py0, cy0)
-    vx1 = min(px0 + pw, cx1)
-    vy1 = min(py0 + ph, cy1)
+    vx0, vy0, vx1, vy1 = scissor_intersect(sc, px0, py0, pw, ph)
     if vx0 >= vx1 || vy0 >= vy1:
         return
 
@@ -1431,10 +1376,10 @@ fn render_circle(win: Window, bounds: Rect, color: i32, bg_color: i32, clip: Rec
                     mut c = color
                     if cov < 1.0:
                         c = blend_color(color, bg_color, cov)
-                    win.fill_rect(x, y, 1, 1, c)
+                    win.set_pixel(x, y, c)
 
 # Antialiased Triangle SDF Rasterizer (Ported from neoui draw_triangle_sdf)
-fn render_triangle(win: Window, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: i32, bg_color: i32, clip: Rect):
+fn render_triangle(win: Window, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: i32, bg_color: i32, sc: Scissor):
     s = win.scale_factor() as f32
     p_ax = ax * s
     p_ay = ay * s
@@ -1473,15 +1418,7 @@ fn render_triangle(win: Window, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy:
     min_y = min(p_ay, min(p_by, p_cy)) as i32
     max_y = (max(p_ay, max(p_by, p_cy)) + 1.0) as i32
 
-    cx0 = (clip.x * s) as i32
-    cy0 = (clip.y * s) as i32
-    cx1 = ((clip.x + clip.w) * s) as i32
-    cy1 = ((clip.y + clip.h) * s) as i32
-
-    vx0 = max(min_x, cx0)
-    vy0 = max(min_y, cy0)
-    vx1 = min(max_x, cx1)
-    vy1 = min(max_y, cy1)
+    vx0, vy0, vx1, vy1 = scissor_intersect(sc, min_x, min_y, max_x - min_x, max_y - min_y)
     if vx0 >= vx1 || vy0 >= vy1:
         return
 
@@ -1502,25 +1439,17 @@ fn render_triangle(win: Window, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy:
                 mut c = color
                 if cov < 1.0:
                     c = blend_color(color, bg_color, cov)
-                win.fill_rect(x, y, 1, 1, c)
+                win.set_pixel(x, y, c)
 
 # Antialiased Linear Gradient Rasterizer (Ported from neoui draw_linear_gradient)
-fn render_linear_gradient(win: Window, bounds: Rect, col0: i32, col1: i32, angle: f32, radius: f32, bg_color: i32, clip: Rect):
+fn render_linear_gradient(win: Window, bounds: Rect, col0: i32, col1: i32, angle: f32, radius: f32, bg_color: i32, sc: Scissor):
     s = win.scale_factor() as f32
     px0 = (bounds.x * s) as i32
     py0 = (bounds.y * s) as i32
     pw = (bounds.w * s) as i32
     ph = (bounds.h * s) as i32
 
-    cx0 = (clip.x * s) as i32
-    cy0 = (clip.y * s) as i32
-    cx1 = ((clip.x + clip.w) * s) as i32
-    cy1 = ((clip.y + clip.h) * s) as i32
-
-    vx0 = max(px0, cx0)
-    vy0 = max(py0, cy0)
-    vx1 = min(px0 + pw, cx1)
-    vy1 = min(py0 + ph, cy1)
+    vx0, vy0, vx1, vy1 = scissor_intersect(sc, px0, py0, pw, ph)
     if vx0 >= vx1 || vy0 >= vy1:
         return
 
@@ -1572,7 +1501,13 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
     if band_cy1 <= band_cy0:
         return
 
-    clip = Rect(x: cx, y: band_cy0, w: cw, h: band_cy1 - band_cy0)
+    s = win.scale_factor() as f32
+    sc = Scissor(
+        x0: (cx * s) as i32,
+        y0: (band_cy0 * s) as i32,
+        x1: ((cx + cw) * s) as i32,
+        y1: (band_cy1 * s) as i32,
+    )
     col = quads.color[i] as i32
     rad = quads.corner_radius[i]
     stype = quads.shape_type[i]
@@ -1581,25 +1516,25 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
     if stype == 1:
         # Circle
         if col != 0:
-            render_circle(win, bounds, col, bg_color, clip)
+            render_circle(win, bounds, col, bg_color, sc)
     else if stype == 2:
         # Triangle
         if col != 0:
-            render_triangle(win, quads.p_ax[i], quads.p_ay[i], quads.p_bx[i], quads.p_by[i], quads.p_cx[i], quads.p_cy[i], col, bg_color, clip)
+            render_triangle(win, quads.p_ax[i], quads.p_ay[i], quads.p_bx[i], quads.p_by[i], quads.p_cx[i], quads.p_cy[i], col, bg_color, sc)
     else if stype == 3:
         # Linear Gradient
         g_col2 = quads.grad_color2[i] as i32
         g_angle = quads.grad_angle[i]
-        render_linear_gradient(win, bounds, col, g_col2, g_angle, rad, bg_color, clip)
+        render_linear_gradient(win, bounds, col, g_col2, g_angle, rad, bg_color, sc)
     else:
         # Rect / Rounded Rect
         if col != 0:
-            render_rounded_rect(win, bounds, rad, col, bg_color, clip)
+            render_rounded_rect(win, bounds, rad, col, bg_color, sc)
         b_thick = quads.border_thickness[i]
         b_col = quads.border_color[i] as i32
         b_sides = quads.border_sides[i]
         if b_thick > 0.0 && b_col != 0:
-            render_border_stroke(win, bounds, b_thick, b_col, b_sides, clip)
+            render_border_stroke(win, bounds, b_thick, b_col, b_sides, sc)
 
     # Text rendering clipped to band
     t = quads.text[i]
@@ -1615,7 +1550,7 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
             tx = rx + max(0.0, (rw - t_w) * 0.5)
             ty = ry + max(0.0, (rh - t_h) * 0.5)
 
-        render_text(win, t, tx, ty, f_scale, quads.text_color[i] as i32, clip)
+        render_text(win, t, tx, ty, f_scale, quads.text_color[i] as i32, sc)
 
 fn render_frame_parallel(win: Window, quads: Quad, bg_color: i32, band_height: i32):
     # Pass 1: Pipeline Culling & System passes
