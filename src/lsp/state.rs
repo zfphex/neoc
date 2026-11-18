@@ -672,7 +672,7 @@ mod tests {
             let (target_uri, _target_line, target_col) = position_for_offset(&analysis, target.span.0).expect("must find target position");
             let norm_target = target_uri.replace('\\', "/");
             assert!(norm_target.ends_with("examples/neoui.neo"));
-            assert_eq!(target_col, 8);
+            assert_eq!(target_col, 4);
         } else {
             panic!("token at position not found");
         }

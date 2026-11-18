@@ -453,31 +453,33 @@ fn push_container(mut ui: Ui, flow: i32, x: f32, y: f32, width: f32, height: f32
     ui.depth += 1
     return idx
 
+struct LayoutProps:
+    x: f32 = 0.0
+    y: f32 = 0.0
+    width: f32 = 0.0
+    height: f32 = 0.0
+    pad: f32 = 4.0
+    gap: f32 = 6.0
+    align: i32 = 0
+
 fn panel(mut ui: Ui) -> i32:
-    set x: f32 = 0.0
-    set y: f32 = 0.0
-    set width: f32 = 320.0
-    set height: f32 = 400.0
-    set pad: f32 = 12.0
-    set gap: f32 = 8.0
+    set LayoutProps:
+        width = 320.0
+        height = 400.0
+        pad = 12.0
+        gap = 8.0
     set color: i32 = 0x24273A
-    set align: i32 = 0
     return push_container(ui, FlowDirection.Down as i32, x, y, width, height, pad, gap, align, color, 8.0, 0.0, 0)
 
 fn row(mut ui: Ui) -> i32:
-    set pad: f32 = 4.0
-    set gap: f32 = 8.0
-    set align: i32 = 0
-    return push_container(ui, FlowDirection.Right as i32, 0.0, 0.0, 0.0, 0.0, pad, gap, align, 0, 0.0, 0.0, 0)
+    set LayoutProps:
+        gap = 8.0
+    return push_container(ui, FlowDirection.Right as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn card(mut ui: Ui) -> i32:
-    set x: f32 = 0.0
-    set y: f32 = 0.0
-    set width: f32 = 0.0
-    set height: f32 = 0.0
-    set pad: f32 = 12.0
-    set gap: f32 = 8.0
-    set align: i32 = 0
+    set LayoutProps:
+        pad = 12.0
+        gap = 8.0
     set color: i32 = 0x1E2030
     set border_thickness: f32 = 1.0
     set border_color: i32 = 0x313244
@@ -485,54 +487,27 @@ fn card(mut ui: Ui) -> i32:
     return push_container(ui, FlowDirection.Down as i32, x, y, width, height, pad, gap, align, color, corner_radius, border_thickness, border_color)
 
 fn flow_down(mut ui: Ui) -> i32:
-    set x: f32 = 0.0
-    set y: f32 = 0.0
-    set width: f32 = 0.0
-    set height: f32 = 0.0
-    set pad: f32 = 4.0
-    set gap: f32 = 6.0
-    set align: i32 = 0
+    set LayoutProps
     return push_container(ui, FlowDirection.Down as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn flow_right(mut ui: Ui) -> i32:
-    set x: f32 = 0.0
-    set y: f32 = 0.0
-    set width: f32 = 0.0
-    set height: f32 = 0.0
-    set pad: f32 = 4.0
-    set gap: f32 = 6.0
-    set align: i32 = 0
+    set LayoutProps
     return push_container(ui, FlowDirection.Right as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn flow_up(mut ui: Ui) -> i32:
-    set x: f32 = 0.0
-    set y: f32 = 0.0
-    set width: f32 = 0.0
-    set height: f32 = 0.0
-    set pad: f32 = 4.0
-    set gap: f32 = 6.0
-    set align: i32 = 0
+    set LayoutProps
     return push_container(ui, FlowDirection.Up as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn flow_left(mut ui: Ui) -> i32:
-    set x: f32 = 0.0
-    set y: f32 = 0.0
-    set width: f32 = 0.0
-    set height: f32 = 0.0
-    set pad: f32 = 4.0
-    set gap: f32 = 6.0
-    set align: i32 = 0
+    set LayoutProps
     return push_container(ui, FlowDirection.Left as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn scroll_frame(mut ui: Ui, scroll_y: f32) -> i32:
-    set x: f32 = 0.0
-    set y: f32 = 0.0
-    set width: f32 = 300.0
-    set height: f32 = 140.0
-    set pad: f32 = 8.0
-    set gap: f32 = 6.0
+    set LayoutProps:
+        width = 300.0
+        height = 140.0
+        pad = 8.0
     set color: i32 = 0x1E2030
-    set align: i32 = 0
 
     mut rx = x
     mut ry = y

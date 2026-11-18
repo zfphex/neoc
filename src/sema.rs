@@ -134,6 +134,7 @@ pub struct StructFieldInfo {
 
 pub struct StructField {
     pub name: std::sync::Arc<str>,
+    pub span: (u32, u32),
     pub ty: SemType,
     pub offset: usize,
     pub default_val: Option<ExprId>,
@@ -1018,6 +1019,125 @@ impl Sema {
         }
     }
 
+    pub fn expand_set_params(
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        fname: &str,
+        set_slice: &[SetParam],
+        fset_params: &mut Vec<SetParamDef>,
+        set_offset: &mut usize,
+        out_errors: &mut Vec<String>,
+    ) {
+        let default_sm = crate::token::SourceMap::new();
+        let sm = sema.source_map.as_ref().unwrap_or(&default_sm);
+
+        for sp in set_slice {
+            match sp {
+                SetParam::Field { name, ty, default_val } => {
+                    let sp_name = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
+                    let sp_ty = sema.resolve_ast_type(arena, src, *ty);
+                    if fset_params.iter().any(|p: &SetParamDef| p.name == sp_name) {
+                        let diag = crate::diagnostic::Diagnostic::error(format!("Duplicate set parameter '{}' in function '{}'", sp_name, fname), *name);
+                        out_errors.push(diag.format(src, sm, sema.file_name.as_deref()));
+                        continue;
+                    }
+                    if (default_val.0 as usize) < arena.exprs.len() {
+                        let mut val = FunctionValidator::new();
+                        val.file_name = sema.file_name.clone();
+                        val.source_map = sema.source_map.clone();
+                        let dty = val.infer_expr_type(sema, arena, src, *default_val);
+                        if dty != SemType::Error && !val.types_compatible(sema, dty, sp_ty) {
+                            let diag = crate::diagnostic::Diagnostic::error(format!("Default value for setter '{}' has type {:?}, expected {:?}", sp_name, dty, sp_ty), val.expr_span(arena, *default_val));
+                            out_errors.push(diag.format(src, sm, sema.file_name.as_deref()));
+                        }
+                        out_errors.extend(val.errors);
+                    }
+                    fset_params.push(SetParamDef {
+                        name: sp_name,
+                        span: *name,
+                        ty: sp_ty,
+                        offset: *set_offset as u32,
+                        default_expr: *default_val,
+                    });
+                    *set_offset += 8;
+                }
+                SetParam::StructSpread { name, overrides } => {
+                    let sname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
+                    if let Some(&struct_id) = sema.struct_map.get(sname) {
+                        let st = &sema.structs[struct_id as usize];
+                        let override_slice = arena.set_override_slice(*overrides);
+
+                        // 1. Verify all overrides exist as fields in the struct
+                        for ov in override_slice {
+                            let ov_name = &src[ov.name.0 as usize..ov.name.0 as usize + ov.name.1 as usize];
+                            if !st.fields.iter().any(|f| f.name.as_ref() == ov_name) {
+                                let diag = crate::diagnostic::Diagnostic::error(format!("Struct '{}' has no field '{}' to override in set block", sname, ov_name), ov.name);
+                                out_errors.push(diag.format(src, sm, sema.file_name.as_deref()));
+                            }
+                        }
+
+                        // 2. Expand each struct field into fset_params
+                        for sf in &st.fields {
+                            let field_name = sf.name.to_string();
+                            if fset_params.iter().any(|p: &SetParamDef| p.name == field_name) {
+                                let diag = crate::diagnostic::Diagnostic::error(format!("Duplicate set parameter '{}' in function '{}'", field_name, fname), *name);
+                                out_errors.push(diag.format(src, sm, sema.file_name.as_deref()));
+                                continue;
+                            }
+
+                            let ov_opt = override_slice.iter().find(|ov| {
+                                &src[ov.name.0 as usize..ov.name.0 as usize + ov.name.1 as usize] == field_name.as_str()
+                            });
+
+                            let def_expr = match ov_opt {
+                                Some(ov) => ov.value,
+                                None => match sf.default_val {
+                                    Some(d) => d,
+                                    None => {
+                                        let diag = crate::diagnostic::Diagnostic::error(format!("Field '{}' of struct '{}' has no default value and was not overridden in set block", field_name, sname), *name);
+                                        out_errors.push(diag.format(src, sm, sema.file_name.as_deref()));
+                                        continue;
+                                    }
+                                }
+                            };
+
+                            if (def_expr.0 as usize) < arena.exprs.len() {
+                                let mut val = FunctionValidator::new();
+                                val.file_name = sema.file_name.clone();
+                                val.source_map = sema.source_map.clone();
+                                let dty = val.infer_expr_type(sema, arena, src, def_expr);
+                                if dty != SemType::Error && !val.types_compatible(sema, dty, sf.ty) {
+                                    let err_span = if let Some(ov) = ov_opt {
+                                        val.expr_span(arena, ov.value)
+                                    } else {
+                                        val.expr_span(arena, def_expr)
+                                    };
+                                    let diag = crate::diagnostic::Diagnostic::error(format!("Default value for setter '{}' has type {:?}, expected {:?}", field_name, dty, sf.ty), err_span);
+                                    out_errors.push(diag.format(src, sm, sema.file_name.as_deref()));
+                                }
+                                out_errors.extend(val.errors);
+                            }
+
+                            let field_span = ov_opt.map(|ov| ov.name).unwrap_or(sf.span);
+                            fset_params.push(SetParamDef {
+                                name: field_name,
+                                span: field_span,
+                                ty: sf.ty,
+                                offset: *set_offset as u32,
+                                default_expr: def_expr,
+                            });
+                            *set_offset += 8;
+                        }
+                    } else {
+                        let diag = crate::diagnostic::Diagnostic::error(format!("Undefined struct '{}' in set declaration", sname), *name);
+                        out_errors.push(diag.format(src, sm, sema.file_name.as_deref()));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn register_signatures(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
         let decl_slice = arena.decl_slice(decls);
         let n = decl_slice.len();
@@ -1093,6 +1213,7 @@ impl Sema {
                         }
                         sfields.push(StructField {
                             name: fname_arc,
+                            span: p.name,
                             ty: fty,
                             offset,
                             default_val: p.default_val,
@@ -1300,6 +1421,7 @@ impl Sema {
                         let size = col.ty.size_bytes(self);
                         sfields.push(StructField {
                             name: std::sync::Arc::from(col.name.as_str()),
+                            span: (0, 0),
                             ty: col.ty,
                             offset,
                             default_val: col.default_val,
@@ -1712,31 +1834,7 @@ impl Sema {
                                     let set_slice = arena.set_param_slice(set_params);
                                     let mut fset_params = Vec::with_capacity(set_slice.len());
                                     let mut set_offset = 0;
-                                    for sp in set_slice {
-                                        let sp_name = src[sp.name.0 as usize..sp.name.0 as usize + sp.name.1 as usize].to_string();
-                                        let sp_ty = sema_ref.resolve_ast_type(arena, src, sp.ty);
-                                        if (sp.default_val.0 as usize) < arena.exprs.len() {
-                                            let def_e = sp.default_val;
-                                            let mut val = FunctionValidator::new();
-                                            val.file_name = sema_ref.file_name.clone();
-                                            val.source_map = sema_ref.source_map.clone();
-                                            let dty = val.infer_expr_type(sema_ref, arena, src, def_e);
-                                            if dty != SemType::Error && !val.types_compatible(sema_ref, dty, sp_ty) {
-                                                let diag = crate::diagnostic::Diagnostic::error(format!("Default value for setter '{}' has type {:?}, expected {:?}", sp_name, dty, sp_ty), val.expr_span(arena, def_e));
-                                                let default_sm = crate::token::SourceMap::new();
-                                                let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
-                                                local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
-                                            }
-                                        }
-                                        fset_params.push(SetParamDef {
-                                            name: sp_name,
-                                            span: sp.name,
-                                            ty: sp_ty,
-                                            offset: set_offset as u32,
-                                            default_expr: sp.default_val,
-                                        });
-                                        set_offset += 8;
-                                    }
+                                    Self::expand_set_params(sema_ref, arena, src, &fname, set_slice, &mut fset_params, &mut set_offset, &mut local_errors);
                                     let total_set_size = ((set_offset + 15) & !15) as u32;
                                     let set_block_size = total_set_size.max(16);
 
@@ -1862,29 +1960,9 @@ impl Sema {
                     let set_slice = arena.set_param_slice(set_params);
                     let mut fset_params = Vec::with_capacity(set_slice.len());
                     let mut set_offset = 0;
-                    for sp in set_slice {
-                        let sp_name = src[sp.name.0 as usize..sp.name.0 as usize + sp.name.1 as usize].to_string();
-                        let sp_ty = self.resolve_ast_type(arena, src, sp.ty);
-                        if (sp.default_val.0 as usize) < arena.exprs.len() {
-                            let def_e = sp.default_val;
-                            let mut val = FunctionValidator::new();
-                            val.file_name = self.file_name.clone();
-                            val.source_map = self.source_map.clone();
-                            let dty = val.infer_expr_type(self, arena, src, def_e);
-                            if dty != SemType::Error && !val.types_compatible(self, dty, sp_ty) {
-                                self.push_error_at(src, val.expr_span(arena, def_e), format!("Default value for setter '{}' has type {:?}, expected {:?}", sp_name, dty, sp_ty));
-                            }
-                            self.errors.extend(val.errors);
-                        }
-                        fset_params.push(SetParamDef {
-                            name: sp_name,
-                            span: sp.name,
-                            ty: sp_ty,
-                            offset: set_offset as u32,
-                            default_expr: sp.default_val,
-                        });
-                        set_offset += 8;
-                    }
+                    let mut temp_errors = Vec::new();
+                    Self::expand_set_params(self, arena, src, &fname, set_slice, &mut fset_params, &mut set_offset, &mut temp_errors);
+                    self.errors.extend(temp_errors);
                     let total_set_size = ((set_offset + 15) & !15) as u32;
                     let set_block_size = total_set_size.max(16);
 

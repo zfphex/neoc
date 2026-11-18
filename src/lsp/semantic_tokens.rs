@@ -1,5 +1,5 @@
 use rustc_hash::FxHashMap;
-use crate::ast::DeclKind;
+use crate::ast::{DeclKind, SetParam};
 use crate::token::TokenKind;
 use super::state::ServerState;
 
@@ -165,8 +165,18 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, rty, &mut span_types);
                 }
                 for sp in analysis.arena.set_param_slice(*set_params) {
-                    span_types.insert(sp.name, (4, 0)); // set parameter (e.g. from frames:)
-                    add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, sp.ty, &mut span_types);
+                    match sp {
+                        SetParam::Field { name, ty, .. } => {
+                            span_types.insert(*name, (4, 0)); // set parameter
+                            add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, *ty, &mut span_types);
+                        }
+                        SetParam::StructSpread { name, overrides } => {
+                            span_types.insert(*name, (1, 0)); // struct type
+                            for ov in analysis.arena.set_override_slice(*overrides) {
+                                span_types.insert(ov.name, (4, 0)); // property/parameter
+                            }
+                        }
+                    }
                 }
             }
             DeclKind::Proto { name, slots } => {

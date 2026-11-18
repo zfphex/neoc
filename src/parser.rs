@@ -44,6 +44,7 @@ pub struct ParserScratch {
     pub scratch_exprs: Vec<ExprId>,
     pub scratch_params: Vec<Param>,
     pub scratch_set_params: Vec<SetParam>,
+    pub scratch_set_overrides: Vec<SetOverride>,
     pub scratch_named_args: Vec<NamedArg>,
     pub scratch_types: Vec<TypeId>,
     pub scratch_patterns: Vec<PatternId>,
@@ -66,6 +67,7 @@ impl ParserScratch {
             scratch_exprs: Vec::new(),
             scratch_params: Vec::new(),
             scratch_set_params: Vec::new(),
+            scratch_set_overrides: Vec::new(),
             scratch_named_args: Vec::new(),
             scratch_types: Vec::new(),
             scratch_patterns: Vec::new(),
@@ -94,6 +96,7 @@ pub struct Parser<'a> {
     scratch_exprs: Vec<ExprId>,
     scratch_params: Vec<Param>,
     scratch_set_params: Vec<SetParam>,
+    scratch_set_overrides: Vec<SetOverride>,
     scratch_named_args: Vec<NamedArg>,
     scratch_types: Vec<TypeId>,
     scratch_patterns: Vec<PatternId>,
@@ -125,6 +128,7 @@ impl<'a> Parser<'a> {
             scratch_exprs: scratch.scratch_exprs,
             scratch_params: scratch.scratch_params,
             scratch_set_params: scratch.scratch_set_params,
+            scratch_set_overrides: scratch.scratch_set_overrides,
             scratch_named_args: scratch.scratch_named_args,
             scratch_types: scratch.scratch_types,
             scratch_patterns: scratch.scratch_patterns,
@@ -164,6 +168,7 @@ impl<'a> Parser<'a> {
         self.scratch_exprs.clear();
         self.scratch_params.clear();
         self.scratch_set_params.clear();
+        self.scratch_set_overrides.clear();
         self.scratch_named_args.clear();
         self.scratch_types.clear();
         self.scratch_patterns.clear();
@@ -184,6 +189,7 @@ impl<'a> Parser<'a> {
             scratch_exprs: std::mem::take(&mut self.scratch_exprs),
             scratch_params: std::mem::take(&mut self.scratch_params),
             scratch_set_params: std::mem::take(&mut self.scratch_set_params),
+            scratch_set_overrides: std::mem::take(&mut self.scratch_set_overrides),
             scratch_named_args: std::mem::take(&mut self.scratch_named_args),
             scratch_types: std::mem::take(&mut self.scratch_types),
             scratch_patterns: std::mem::take(&mut self.scratch_patterns),
@@ -533,6 +539,91 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_struct_overrides(&mut self, arena: &mut AstArena) -> List<SetOverride> {
+        let start_overrides = self.scratch_set_overrides.len();
+        self.skip_newlines();
+        if self.match_kind(TokenKind::Indent) {
+            while !self.is_at_end() && self.peek() != TokenKind::Dedent {
+                let prev_pos = self.pos;
+                self.skip_newlines();
+                if self.peek() == TokenKind::Dedent {
+                    break;
+                }
+                let fname_span = self.span();
+                if self.expect(TokenKind::Ident) {
+                    self.expect(TokenKind::Eq);
+                    if let Some(val) = self.parse_expr(arena, 0) {
+                        self.scratch_set_overrides.push(SetOverride {
+                            name: fname_span,
+                            value: val,
+                        });
+                    }
+                } else {
+                    self.advance();
+                }
+                self.skip_newlines();
+                if self.pos == prev_pos {
+                    self.advance();
+                }
+            }
+            self.match_kind(TokenKind::Dedent);
+        }
+        let overrides = arena.alloc_set_override_slice(&self.scratch_set_overrides[start_overrides..]);
+        self.scratch_set_overrides.truncate(start_overrides);
+        overrides
+    }
+
+    fn parse_single_or_struct_set(&mut self, arena: &mut AstArena) {
+        if self.peek() == TokenKind::Colon {
+            self.parse_set_block_items(arena);
+            return;
+        }
+
+        let name_span = self.span();
+        if !self.expect(TokenKind::Ident) {
+            return;
+        }
+
+        // Case A: Single line without colon, e.g.:
+        // set LayoutProps
+        if self.peek() == TokenKind::Newline || self.is_at_end() {
+            self.scratch_set_params.push(SetParam::StructSpread {
+                name: name_span,
+                overrides: List::empty(),
+            });
+            return;
+        }
+
+        if !self.expect(TokenKind::Colon) {
+            return;
+        }
+
+        // Case B: Struct with overrides, e.g.:
+        // set LayoutProps:
+        //     width = 320.0
+        if self.peek() == TokenKind::Newline || self.peek() == TokenKind::Indent {
+            let overrides = self.parse_struct_overrides(arena);
+            self.scratch_set_params.push(SetParam::StructSpread {
+                name: name_span,
+                overrides,
+            });
+            return;
+        }
+
+        // Case C: Standard field setter, e.g.:
+        // set width: i32 = 80
+        if let Some(ty) = self.parse_type(arena) {
+            self.expect(TokenKind::Eq);
+            if let Some(default_val) = self.parse_expr(arena, 0) {
+                self.scratch_set_params.push(SetParam::Field {
+                    name: name_span,
+                    ty,
+                    default_val,
+                });
+            }
+        }
+    }
+
     fn parse_set_block_items(&mut self, arena: &mut AstArena) {
         self.expect(TokenKind::Colon);
         self.skip_newlines();
@@ -545,15 +636,27 @@ impl<'a> Parser<'a> {
                 }
                 let sname_span = self.span();
                 if self.expect(TokenKind::Ident) {
-                    self.expect(TokenKind::Colon);
-                    if let Some(ty) = self.parse_type(arena) {
-                        self.expect(TokenKind::Eq);
-                        if let Some(default_val) = self.parse_expr(arena, 0) {
-                            self.scratch_set_params.push(SetParam {
+                    if self.peek() == TokenKind::Newline || self.is_at_end() {
+                        self.scratch_set_params.push(SetParam::StructSpread {
+                            name: sname_span,
+                            overrides: List::empty(),
+                        });
+                    } else if self.match_kind(TokenKind::Colon) {
+                        if self.peek() == TokenKind::Newline || self.peek() == TokenKind::Indent {
+                            let overrides = self.parse_struct_overrides(arena);
+                            self.scratch_set_params.push(SetParam::StructSpread {
                                 name: sname_span,
-                                ty,
-                                default_val,
+                                overrides,
                             });
+                        } else if let Some(ty) = self.parse_type(arena) {
+                            self.expect(TokenKind::Eq);
+                            if let Some(default_val) = self.parse_expr(arena, 0) {
+                                self.scratch_set_params.push(SetParam::Field {
+                                    name: sname_span,
+                                    ty,
+                                    default_val,
+                                });
+                            }
                         }
                     }
                 } else {
@@ -636,7 +739,7 @@ impl<'a> Parser<'a> {
 
         let start_set = self.scratch_set_params.len();
         if self.match_kind(TokenKind::Set) {
-            self.parse_set_block_items(arena);
+            self.parse_single_or_struct_set(arena);
         }
 
         self.skip_newlines();
@@ -653,24 +756,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 if self.match_kind(TokenKind::Set) {
-                    if self.peek() == TokenKind::Colon {
-                        self.parse_set_block_items(arena);
-                    } else {
-                        let sname_span = self.span();
-                        if self.expect(TokenKind::Ident) {
-                            self.expect(TokenKind::Colon);
-                            if let Some(ty) = self.parse_type(arena) {
-                                self.expect(TokenKind::Eq);
-                                if let Some(default_val) = self.parse_expr(arena, 0) {
-                                    self.scratch_set_params.push(SetParam {
-                                        name: sname_span,
-                                        ty,
-                                        default_val,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    self.parse_single_or_struct_set(arena);
                     self.skip_newlines();
                 } else {
                     break;

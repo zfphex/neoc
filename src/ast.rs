@@ -97,10 +97,22 @@ pub struct TableField {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct SetParam {
+pub struct SetOverride {
     pub name: (u32, u32),
-    pub ty: TypeId,
-    pub default_val: ExprId,
+    pub value: ExprId,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SetParam {
+    Field {
+        name: (u32, u32),
+        ty: TypeId,
+        default_val: ExprId,
+    },
+    StructSpread {
+        name: (u32, u32),
+        overrides: List<SetOverride>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -364,6 +376,7 @@ pub struct AstArena {
     pub named_args: Vec<NamedArg>,
     pub params: Vec<Param>,
     pub set_params: Vec<SetParam>,
+    pub set_overrides: Vec<SetOverride>,
     pub variants: Vec<EnumVariant>,
     pub flag_variants: Vec<FlagVariant>,
     pub match_arms: Vec<MatchArm>,
@@ -445,6 +458,7 @@ impl AstArena {
         let base_type_list = self.type_list.len() as u32;
         let base_params = self.params.len() as u32;
         let base_set_params = self.set_params.len() as u32;
+        let base_set_overrides = self.set_overrides.len() as u32;
         let base_variants = self.variants.len() as u32;
         let base_flag_variants = self.flag_variants.len() as u32;
         let base_proto_slots = self.proto_slots.len() as u32;
@@ -533,8 +547,19 @@ impl AstArena {
         }
 
         for sp in &mut local.set_params {
-            sp.ty.0 += base_types;
-            sp.default_val.0 += base_exprs;
+            match sp {
+                SetParam::Field { ty, default_val, .. } => {
+                    ty.0 += base_types;
+                    default_val.0 += base_exprs;
+                }
+                SetParam::StructSpread { overrides, .. } => {
+                    overrides.start += base_set_overrides;
+                }
+            }
+        }
+
+        for so in &mut local.set_overrides {
+            so.value.0 += base_exprs;
         }
 
         for v in &mut local.variants {
@@ -586,6 +611,7 @@ impl AstArena {
         self.type_list.append(&mut local.type_list);
         self.params.append(&mut local.params);
         self.set_params.append(&mut local.set_params);
+        self.set_overrides.append(&mut local.set_overrides);
         self.variants.append(&mut local.variants);
         self.flag_variants.append(&mut local.flag_variants);
         self.proto_slots.append(&mut local.proto_slots);
@@ -621,6 +647,7 @@ impl AstArena {
             named_args: Vec::with_capacity(64),
             params: Vec::with_capacity(64),
             set_params: Vec::with_capacity(32),
+            set_overrides: Vec::with_capacity(32),
             variants: Vec::with_capacity(64),
             flag_variants: Vec::with_capacity(32),
             match_arms: Vec::with_capacity(64),
@@ -648,6 +675,7 @@ impl AstArena {
             named_args: Vec::new(),
             params: Vec::with_capacity(decl_cap * 2),
             set_params: Vec::new(),
+            set_overrides: Vec::new(),
             variants: Vec::with_capacity(decl_cap),
             flag_variants: Vec::with_capacity(decl_cap),
             match_arms: Vec::new(),
@@ -674,6 +702,7 @@ impl AstArena {
             named_args: self.named_args.clone(),
             params: self.params.clone(),
             set_params: self.set_params.clone(),
+            set_overrides: self.set_overrides.clone(),
             variants: self.variants.clone(),
             flag_variants: self.flag_variants.clone(),
             match_arms: self.match_arms.clone(),
@@ -811,6 +840,23 @@ impl AstArena {
         let start = self.set_params.len() as u32;
         self.set_params.extend_from_slice(items);
         List::new(start, items.len() as u32)
+    }
+
+    pub fn alloc_set_overrides(
+        &mut self,
+        items: impl IntoIterator<Item = SetOverride>,
+    ) -> List<SetOverride> {
+        alloc_list(&mut self.set_overrides, items)
+    }
+
+    pub fn alloc_set_override_slice(&mut self, items: &[SetOverride]) -> List<SetOverride> {
+        let start = self.set_overrides.len() as u32;
+        self.set_overrides.extend_from_slice(items);
+        List::new(start, items.len() as u32)
+    }
+
+    pub fn set_override_slice(&self, list: List<SetOverride>) -> &[SetOverride] {
+        list_slice(&self.set_overrides, list)
     }
 
     pub fn alloc_table_field_slice(&mut self, items: &[TableField]) -> List<TableField> {
@@ -968,6 +1014,7 @@ impl AstArena {
         self.named_args.clear();
         self.params.clear();
         self.set_params.clear();
+        self.set_overrides.clear();
         self.variants.clear();
         self.flag_variants.clear();
         self.match_arms.clear();
