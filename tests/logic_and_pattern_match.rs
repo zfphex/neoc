@@ -518,3 +518,158 @@ fn main() -> i64:
 "#;
     assert_eq!(run_code(src), 1500);
 }
+
+#[test]
+fn test_match_expression_basic() {
+    let src = r#"
+fn classify(x: i32) -> i32:
+    val = match x:
+        1:
+            10
+        2:
+            20
+        3:
+            30
+        _:
+            99
+    return val
+
+fn main() -> i32:
+    v1 = classify(1)
+    v2 = classify(2)
+    v3 = classify(3)
+    v0 = classify(999)
+    return v1 + v2 + v3 + v0
+"#;
+    assert_eq!(run_code(src), 159);
+}
+
+#[test]
+fn test_match_expression_inline_arms() {
+    let src = r#"
+fn classify_inline(x: i32) -> i32:
+    val = match x:
+        1: 100
+        2: 200
+        3: 300
+        _: 999
+    return val
+
+fn main() -> i32:
+    return classify_inline(2)
+"#;
+    assert_eq!(run_code(src), 200);
+}
+
+#[test]
+fn test_match_expression_fat_arrow() {
+    let src = r#"
+fn classify_arrow(x: i32) -> i32:
+    val = match x:
+        1 => 111
+        2 => 222
+        _ => 333
+    return val
+
+fn main() -> i32:
+    return classify_arrow(1) + classify_arrow(2)
+"#;
+    assert_eq!(run_code(src), 333);
+}
+
+#[test]
+fn test_if_expression_single_line() {
+    let src = r#"
+fn max_val(a: i32, b: i32) -> i32:
+    m = if a > b: a else: b
+    return m
+
+fn main() -> i32:
+    r1 = max_val(10, 20)
+    r2 = max_val(50, 30)
+    return r1 * 100 + r2
+"#;
+    assert_eq!(run_code(src), 2050);
+}
+
+#[test]
+fn test_if_expression_cascade() {
+    let src = r#"
+fn score_category(score: i32) -> i32:
+    cat = if score >= 90:
+        1
+    else if score >= 80:
+        2
+    else if score >= 70:
+        3
+    else:
+        4
+    return cat
+
+fn main() -> i32:
+    c1 = score_category(95)
+    c2 = score_category(85)
+    c3 = score_category(75)
+    c4 = score_category(50)
+    return c1 * 1000 + c2 * 100 + c3 * 10 + c4
+"#;
+    assert_eq!(run_code(src), 1234);
+}
+
+#[test]
+fn test_match_expression_with_divergent_arm() {
+    let src = r#"
+fn safe_divide_factor(x: i32, denom: i32) -> i32:
+    factor = match denom:
+        0: return 0
+        1: x
+        d: x / d
+    return factor * 10
+
+fn main() -> i32:
+    r0 = safe_divide_factor(100, 0)
+    r1 = safe_divide_factor(100, 1)
+    r2 = safe_divide_factor(100, 5)
+    return r0 * 10000 + r1 + r2
+"#;
+    assert_eq!(run_code(src), 1200);
+}
+
+#[test]
+fn test_match_and_if_in_calls() {
+    let src = r#"
+fn add3(a: i32, b: i32, c: i32) -> i32:
+    return a + b + c
+
+fn main() -> i32:
+    m = match 2:
+        1: 100
+        2: 200
+        _: 0
+    res = add3(
+        if true: 10 else: 0,
+        m,
+        if false: 0 else: 5
+    )
+    return res
+"#;
+    assert_eq!(run_code(src), 215);
+}
+
+#[test]
+fn test_return_match_and_if_directly() {
+    let src = r#"
+fn check_sign(x: i32) -> i32:
+    return if x > 0: 1 else if x < 0: -1 else: 0
+
+fn rank(x: i32) -> i32:
+    return match x:
+        1 => 10
+        2 => 20
+        _ => 30
+
+fn main() -> i32:
+    return check_sign(5) * 1000 + check_sign(-5) * 100 + rank(2)
+"#;
+    assert_eq!(run_code(src), 920);
+}

@@ -8950,13 +8950,16 @@ impl<'a> Compiler<'a> {
                         arm_skips.push(g_skip);
                     }
 
+                    let arm_terminated = self.block_terminates(arm.body);
                     for &s in self.arena.stmt_slice(arm.body) {
                         self.compile_stmt(s);
                     }
 
-                    let end_jmp = self.asm.code.len();
-                    self.asm.jmp_rel32(0);
-                    end_patches.push(end_jmp);
+                    if !arm_terminated {
+                        let end_jmp = self.asm.code.len();
+                        self.asm.jmp_rel32(0);
+                        end_patches.push(end_jmp);
+                    }
 
                     let next_arm = self.asm.code.len();
                     for skip in arm_skips {

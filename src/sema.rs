@@ -2748,6 +2748,49 @@ impl FunctionValidator {
         }
     }
 
+    pub fn block_terminates(&self, arena: &AstArena, stmts: List<StmtId>) -> bool {
+        let slice = arena.stmt_slice(stmts);
+        for &s in slice {
+            if (s.0 as usize) < arena.stmts.len() {
+                match arena.stmts[s.0 as usize] {
+                    StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
+                    StmtKind::Expr(e) => {
+                        if self.expr_terminates(arena, e) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    pub fn expr_terminates(&self, arena: &AstArena, expr_id: ExprId) -> bool {
+        if (expr_id.0 as usize) >= arena.exprs.len() {
+            return false;
+        }
+        match arena.exprs[expr_id.0 as usize] {
+            ExprKind::If(_, then_b, else_b) => {
+                let else_slice = arena.stmt_slice(else_b);
+                if else_slice.is_empty() {
+                    false
+                } else {
+                    self.block_terminates(arena, then_b) && self.block_terminates(arena, else_b)
+                }
+            }
+            ExprKind::Match(_, arms) => {
+                let arm_slice = arena.match_arm_slice(arms);
+                if arm_slice.is_empty() {
+                    false
+                } else {
+                    arm_slice.iter().all(|arm| self.block_terminates(arena, arm.body))
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
         self.file_name = Some(file_name.into());
         self
@@ -5462,7 +5505,13 @@ impl FunctionValidator {
                     let else_ty = self.infer_block_type(sema, arena, src, else_body);
                     self.scope_stack.pop();
                     self.vars.truncate(else_mark);
-                    if !self.types_compatible(sema, then_ty, else_ty) {
+                    let then_term = self.block_terminates(arena, then_body);
+                    let else_term = self.block_terminates(arena, else_body);
+                    if then_term && !else_term {
+                        else_ty
+                    } else if else_term && !then_term {
+                        then_ty
+                    } else if !self.types_compatible(sema, then_ty, else_ty) {
                         self.push_error_at(src, self.expr_span(arena, expr_id), format!("If-else branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
                         SemType::Error
                     } else {
@@ -5503,7 +5552,13 @@ impl FunctionValidator {
                     let else_ty = self.infer_block_type(sema, arena, src, else_body);
                     self.scope_stack.pop();
                     self.vars.truncate(else_mark);
-                    if !self.types_compatible(sema, then_ty, else_ty) {
+                    let then_term = self.block_terminates(arena, then_body);
+                    let else_term = self.block_terminates(arena, else_body);
+                    if then_term && !else_term {
+                        else_ty
+                    } else if else_term && !then_term {
+                        then_ty
+                    } else if !self.types_compatible(sema, then_ty, else_ty) {
                         self.push_error_at(src, self.expr_span(arena, expr_id), format!("If-let branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
                         SemType::Error
                     } else {
@@ -5535,14 +5590,17 @@ impl FunctionValidator {
                         }
                     }
                     let arm_ty = self.infer_block_type(sema, arena, src, arm.body);
+                    let arm_term = self.block_terminates(arena, arm.body);
                     self.scope_stack.pop();
                     self.vars.truncate(var_mark);
-                    if let Some(exp) = expected_ty {
-                        if !self.types_compatible(sema, arm_ty, exp) {
-                            self.push_error_at(src, self.expr_span(arena, expr_id), format!("Match arm type mismatch: expected {:?}, found {:?}", exp, arm_ty));
+                    if !arm_term {
+                        if let Some(exp) = expected_ty {
+                            if !self.types_compatible(sema, arm_ty, exp) {
+                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Match arm type mismatch: expected {:?}, found {:?}", exp, arm_ty));
+                            }
+                        } else {
+                            expected_ty = Some(arm_ty);
                         }
-                    } else {
-                        expected_ty = Some(arm_ty);
                     }
                 }
                 self.check_match_exhaustiveness(sema, arena, src, expr_ty, arms, self.expr_span(arena, expr_id));

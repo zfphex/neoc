@@ -358,16 +358,10 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: i32, corner_radius: f32) -> i32:
                 ui.frames[cur_depth].max_child_w = child_w
             ui.frames[cur_depth].max_child_h += h + frame_gap
         else: # Right or Left
-            tbl = ui.quads
-            mut avail_h: f32 = 0.0
-            if f.quad_idx >= 0:
-                qh = tbl.rect_h[f.quad_idx]
-                if qh > 0.0:
-                    avail_h = qh - frame_pad * 2.0
-
-            if frame_align == 1 && avail_h > 0.0:
+            avail_h = f.clip_h - frame_pad * 2.0
+            if frame_align == 1:
                 ry = f.y + frame_pad + max(0.0, (avail_h - h) * 0.5)
-            else if frame_align == 3 && avail_h > 0.0:
+            else if frame_align == 3:
                 ry = f.y + frame_pad
                 child_h = avail_h
             else:
@@ -823,16 +817,14 @@ fn triangle(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) ->
     idx = emit_quad(ui, w, h, color, 0.0)
     tbl = ui.quads
     tbl.shape_type[idx] = 2 # Triangle
-    rx = tbl.rect_x[idx]
-    ry = tbl.rect_y[idx]
-    tbl.p_ax[idx] = rx + (ax - min_x)
-    tbl.p_ay[idx] = ry + (ay - min_y)
-    tbl.p_bx[idx] = rx + (bx - min_x)
-    tbl.p_by[idx] = ry + (by - min_y)
-    tbl.p_cx[idx] = rx + (cx - min_x)
-    tbl.p_cy[idx] = ry + (cy - min_y)
+    tbl.p_ax[idx] = ax
+    tbl.p_ay[idx] = ay
+    tbl.p_bx[idx] = bx
+    tbl.p_by[idx] = by
+    tbl.p_cx[idx] = cx
+    tbl.p_cy[idx] = cy
 
-    return widget_state(ui, Rect(rx, ry, w, h))
+    return widget_state(ui, Rect(min_x, min_y, w, h))
 
 # Linear Gradient Quad (Ported from neoui draw_linear_gradient)
 fn gradient(mut ui: Ui, width: f32, height: f32, start_col: i32, end_col: i32) -> State:
@@ -904,13 +896,11 @@ fn animate_f32(current: f32, target: f32, dt: f32, speed: f32, ease_type: i32) -
     if abs(diff) < 0.001:
         return target
     t = (dt * speed).clamp(0.0, 1.0)
-    mut factor = ease_linear(t)
-    if ease_type == 1:
-        factor = ease_out_cubic(t)
-    else if ease_type == 2:
-        factor = ease_in_out_sine(t)
-    else if ease_type == 3:
-        factor = ease_out_back(t)
+    factor = match ease_type:
+        1: ease_out_cubic(t)
+        2: ease_in_out_sine(t)
+        3: ease_out_back(t)
+        _: ease_linear(t)
     return current + diff * factor
 
 # ------------------------------------------------------------------------------
@@ -1313,11 +1303,8 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
         t_w = (tlen * 8 * f_scale) as f32
         t_h = (8 * f_scale) as f32
 
-        mut tx = rx
-        mut ty = ry
-        if col != 0:
-            tx = rx + max(0.0, (rw - t_w) * 0.5)
-            ty = ry + max(0.0, (rh - t_h) * 0.5)
+        tx = if col != 0: rx + max(0.0, (rw - t_w) * 0.5) else: rx
+        ty = if col != 0: ry + max(0.0, (rh - t_h) * 0.5) else: ry
 
         render_text(win, t, tx, ty, f_scale, quads.text_color[i] as i32, sc)
 
@@ -1326,9 +1313,7 @@ fn render_frame_parallel(win: Window, quads: Quad, bg_color: i32, band_height: i
     sys_cull_quads(quads, win.width() as f32)
 
     screen_h = win.height()
-    mut bh = band_height
-    if bh < 1:
-        bh = 32
+    bh = if band_height < 1: 32 else: band_height
     num_bands = (screen_h + bh - 1) / bh
 
     # Pass 2: Tile / Scanline-Parallel Rasterization
