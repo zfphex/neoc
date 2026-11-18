@@ -120,6 +120,68 @@ impl SemType {
         if self == SemType::Bool && target.is_integer() {
             return true;
         }
+        if matches!(self, SemType::Enum(_) | SemType::Flags(_)) && target.is_integer() {
+            return true;
+        }
+        false
+    }
+
+    pub fn can_implicitly_widen_to(self, target: SemType, sema: &Sema) -> bool {
+        if self == target {
+            return true;
+        }
+        if self == SemType::Error || target == SemType::Error {
+            return false;
+        }
+
+        // Flags coerce to underlying type and then widen
+        if let SemType::Flags(fid) = self {
+            if (fid as usize) < sema.flags.len() {
+                let uty = sema.flags[fid as usize].underlying_ty;
+                if uty == target || uty.can_implicitly_widen_to(target, sema) {
+                    return true;
+                }
+                if target.is_integer() && uty.size_bytes(sema) <= target.size_bytes(sema) {
+                    return true;
+                }
+            }
+        }
+
+        // Unit Enum (all variants have empty payloads) coerces to integer
+        if let SemType::Enum(eid) = self {
+            if target.is_integer() && (eid as usize) < sema.enums.len() {
+                let edef = &sema.enums[eid as usize];
+                if edef.variants.iter().all(|v| v.payload_types.is_empty()) {
+                    return true;
+                }
+            }
+        }
+
+        // Signed integer widening: i8 -> i16 -> i32 -> i64
+        if self.is_signed_int() && target.is_signed_int() {
+            return self.size_bytes(sema) <= target.size_bytes(sema);
+        }
+
+        // Unsigned integer widening: u8 -> u16 -> u32 -> u64
+        if self.is_unsigned_int() && target.is_unsigned_int() {
+            return self.size_bytes(sema) <= target.size_bytes(sema);
+        }
+
+        // Unsigned to strictly larger signed integer: u8 -> i16, i32, i64; u16 -> i32, i64; u32 -> i64
+        if self.is_unsigned_int() && target.is_signed_int() {
+            return self.size_bytes(sema) < target.size_bytes(sema);
+        }
+
+        // Integer to floating-point widening: any int -> f32 or f64
+        if self.is_integer() && target.is_float() {
+            return true;
+        }
+
+        // Float widening: f32 -> f64
+        if self == SemType::F32 && target == SemType::F64 {
+            return true;
+        }
+
         false
     }
 }
@@ -1047,7 +1109,7 @@ impl Sema {
                         continue;
                     }
                     if (default_val.0 as usize) < arena.exprs.len() {
-                        let dty = validator.infer_expr_type(sema, arena, src, *default_val);
+                        let dty = validator.infer_expr_type_with_expected(sema, arena, src, *default_val, Some(sp_ty));
                         if dty != SemType::Error && !validator.types_compatible(sema, dty, sp_ty) {
                             push_err(out_errors, format!("Default value for setter '{}' has type {:?}, expected {:?}", sp_name, dty, sp_ty), validator.expr_span(arena, *default_val));
                         }
@@ -1102,7 +1164,7 @@ impl Sema {
                             };
 
                             if (def_expr.0 as usize) < arena.exprs.len() {
-                                let dty = validator.infer_expr_type(sema, arena, src, def_expr);
+                                let dty = validator.infer_expr_type_with_expected(sema, arena, src, def_expr, Some(sf.ty));
                                 if dty != SemType::Error && !validator.types_compatible(sema, dty, sf.ty) {
                                     let err_span = if let Some(ov) = ov_opt {
                                         validator.expr_span(arena, ov.value)
@@ -1183,7 +1245,7 @@ impl Sema {
                             let mut val = FunctionValidator::new();
                             val.file_name = self.file_name.clone();
                             val.source_map = self.source_map.clone();
-                            let dty = val.infer_expr_type(self, arena, src, def_e);
+                            let dty = val.infer_expr_type_with_expected(self, arena, src, def_e, Some(fty));
                             if dty != SemType::Error && !val.types_compatible(self, dty, fty) {
                                 self.push_error_at(src, val.expr_span(arena, def_e), format!("Default value for field '{}' has type {:?}, expected {:?}", fname_str, dty, fty));
                             }
@@ -1348,7 +1410,7 @@ impl Sema {
                             let mut val = FunctionValidator::new();
                             val.file_name = self.file_name.clone();
                             val.source_map = self.source_map.clone();
-                            let dty = val.infer_expr_type(self, arena, src, def_e);
+                            let dty = val.infer_expr_type_with_expected(self, arena, src, def_e, Some(fty));
                             if dty != SemType::Error && !val.types_compatible(self, dty, fty) {
                                 self.push_error_at(src, val.expr_span(arena, def_e), format!("Default value for column '{}' has type {:?}, expected {:?}", fname, dty, fty));
                             }
@@ -2743,7 +2805,7 @@ pub fn is_runtime_builtin(name: &str) -> bool {
         )
 }
 
-fn runtime_builtin_return_type(name: &str) -> SemType {
+pub fn runtime_builtin_return_type(name: &str) -> SemType {
     if matches!(
         name,
         "neolang_clock_cycles"
@@ -2760,7 +2822,15 @@ fn runtime_builtin_return_type(name: &str) -> SemType {
         SemType::I32
     } else if name.starts_with("neolang_window_") {
         match name {
-            "neolang_window_scale_factor" => SemType::I64,
+            "neolang_window_scale_factor"
+            | "neolang_window_width"
+            | "neolang_window_height"
+            | "neolang_window_mouse_x"
+            | "neolang_window_mouse_y"
+            | "neolang_window_scroll_dx"
+            | "neolang_window_scroll_dy"
+            | "neolang_window_is_open"
+            | "neolang_window_key_down" => SemType::I32,
             "neolang_window_destroy"
             | "neolang_window_close"
             | "neolang_window_poll_events"
@@ -3900,14 +3970,7 @@ impl FunctionValidator {
         if actual == expected || actual == SemType::Error || expected == SemType::Error {
             return true;
         }
-        let is_actual_int = matches!(actual, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
-        let is_expected_int = matches!(expected, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
-        if is_actual_int && is_expected_int {
-            return true;
-        }
-        let is_actual_float = matches!(actual, SemType::F32 | SemType::F64);
-        let is_expected_float = matches!(expected, SemType::F32 | SemType::F64);
-        if is_actual_float && is_expected_float {
+        if actual.can_implicitly_widen_to(expected, sema) {
             return true;
         }
         if matches!(expected, SemType::Slice(_)) {
@@ -4003,7 +4066,8 @@ impl FunctionValidator {
                         }
                     }
                     StmtKind::Expr(e) if is_last => {
-                        last_ty = self.infer_expr_type(sema, arena, src, e);
+                        let exp_ret = self.current_ret_type.filter(|&t| t != SemType::Void && t != SemType::Error);
+                        last_ty = self.infer_expr_type_with_expected(sema, arena, src, e, exp_ret);
                     }
                     _ => {
                         let ret_ty = self.current_ret_type.unwrap_or(SemType::Void);
@@ -4388,13 +4452,73 @@ impl FunctionValidator {
         }
     }
 
+    #[inline(always)]
     pub fn infer_expr_type(&mut self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) -> SemType {
+        self.infer_expr_type_with_expected(sema, arena, src, expr_id, None)
+    }
+
+    pub fn infer_expr_type_with_expected(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        expr_id: ExprId,
+        expected_ty: Option<SemType>,
+    ) -> SemType {
         if (expr_id.0 as usize) >= arena.exprs.len() {
             return SemType::Error;
         }
         match arena.exprs[expr_id.0 as usize] {
-            ExprKind::IntLit(_) => SemType::I32,
-            ExprKind::FloatLit(_) => SemType::F32,
+            ExprKind::IntLit(val) => {
+                if let Some(exp) = expected_ty {
+                    match exp {
+                        SemType::U8 if (0..=u8::MAX as i128).contains(&val) => return SemType::U8,
+                        SemType::U16 if (0..=u16::MAX as i128).contains(&val) => return SemType::U16,
+                        SemType::U32 if (0..=u32::MAX as i128).contains(&val) => return SemType::U32,
+                        SemType::U64 if val >= 0 => return SemType::U64,
+                        SemType::I8 if (i8::MIN as i128..=i8::MAX as i128).contains(&val) => return SemType::I8,
+                        SemType::I16 if (i16::MIN as i128..=i16::MAX as i128).contains(&val) => return SemType::I16,
+                        SemType::I32 if (i32::MIN as i128..=i32::MAX as i128).contains(&val) => return SemType::I32,
+                        SemType::I64 if (i64::MIN as i128..=i64::MAX as i128).contains(&val) => return SemType::I64,
+                        SemType::F32 => return SemType::F32,
+                        SemType::F64 => return SemType::F64,
+                        SemType::Flags(fid) => {
+                            if (fid as usize) < sema.flags.len() {
+                                let uty = sema.flags[fid as usize].underlying_ty;
+                                let fits = match uty {
+                                    SemType::U8 => (0..=u8::MAX as i128).contains(&val),
+                                    SemType::U16 => (0..=u16::MAX as i128).contains(&val),
+                                    SemType::U32 => (0..=u32::MAX as i128).contains(&val),
+                                    SemType::I8 => (i8::MIN as i128..=i8::MAX as i128).contains(&val),
+                                    SemType::I16 => (i16::MIN as i128..=i16::MAX as i128).contains(&val),
+                                    SemType::I32 => (i32::MIN as i128..=i32::MAX as i128).contains(&val),
+                                    _ => true,
+                                };
+                                if fits {
+                                    return SemType::Flags(fid);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if val >= i32::MIN as i128 && val <= i32::MAX as i128 {
+                    SemType::I32
+                } else if val >= 0 && val <= u32::MAX as i128 {
+                    SemType::U32
+                } else if val >= i64::MIN as i128 && val <= i64::MAX as i128 {
+                    SemType::I64
+                } else {
+                    SemType::U64
+                }
+            }
+            ExprKind::FloatLit(_) => {
+                if expected_ty == Some(SemType::F64) {
+                    SemType::F64
+                } else {
+                    SemType::F32
+                }
+            }
             ExprKind::StringLit(_, _) => SemType::Str,
             ExprKind::BoolLit(_) => SemType::Bool,
             ExprKind::Ident(s, l) => {
@@ -4429,8 +4553,23 @@ impl FunctionValidator {
                 }
             }
             ExprKind::Binary(op, lhs, rhs) => {
-                let l_ty = self.infer_expr_type(sema, arena, src, lhs);
-                let r_ty = self.infer_expr_type(sema, arena, src, rhs);
+                let is_lhs_lit = matches!(arena.exprs[lhs.0 as usize], ExprKind::IntLit(_) | ExprKind::FloatLit(_));
+                let is_rhs_lit = matches!(arena.exprs[rhs.0 as usize], ExprKind::IntLit(_) | ExprKind::FloatLit(_));
+                let (l_ty, r_ty) = if !is_lhs_lit && is_rhs_lit {
+                    let l = self.infer_expr_type(sema, arena, src, lhs);
+                    let exp = if l != SemType::Void && l != SemType::Error { Some(l) } else { expected_ty };
+                    let r = self.infer_expr_type_with_expected(sema, arena, src, rhs, exp);
+                    (l, r)
+                } else if is_lhs_lit && !is_rhs_lit {
+                    let r = self.infer_expr_type(sema, arena, src, rhs);
+                    let exp = if r != SemType::Void && r != SemType::Error { Some(r) } else { expected_ty };
+                    let l = self.infer_expr_type_with_expected(sema, arena, src, lhs, exp);
+                    (l, r)
+                } else {
+                    let l = self.infer_expr_type_with_expected(sema, arena, src, lhs, expected_ty);
+                    let r = self.infer_expr_type_with_expected(sema, arena, src, rhs, expected_ty);
+                    (l, r)
+                };
                 if l_ty == SemType::Error || r_ty == SemType::Error {
                     return SemType::Error;
                 }
@@ -4459,6 +4598,8 @@ impl FunctionValidator {
                         return SemType::Flags(fid);
                     } else if l_ty == SemType::I64 || r_ty == SemType::I64 || l_ty == SemType::U64 || r_ty == SemType::U64 {
                         return SemType::I64;
+                    } else if l_ty == SemType::U32 || r_ty == SemType::U32 {
+                        return SemType::U32;
                     } else {
                         return SemType::I32;
                     }
@@ -4477,6 +4618,8 @@ impl FunctionValidator {
                         if is_l_int && is_r_int {
                             if l_ty == SemType::I64 || r_ty == SemType::I64 || l_ty == SemType::U64 || r_ty == SemType::U64 {
                                 SemType::I64
+                            } else if l_ty == SemType::U32 || r_ty == SemType::U32 {
+                                SemType::U32
                             } else {
                                 SemType::I32
                             }
@@ -4491,7 +4634,7 @@ impl FunctionValidator {
                 }
             }
             ExprKind::Unary(op, sub) => {
-                let sub_ty = self.infer_expr_type(sema, arena, src, sub);
+                let sub_ty = self.infer_expr_type_with_expected(sema, arena, src, sub, expected_ty);
                 if sub_ty == SemType::Error {
                     return SemType::Error;
                 }
@@ -4506,7 +4649,7 @@ impl FunctionValidator {
                         }
                     }
                     UnaryOp::Neg => {
-                        if !matches!(sub_ty, SemType::I32 | SemType::I64 | SemType::F32 | SemType::F64) {
+                        if !matches!(sub_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::F32 | SemType::F64) {
                             self.push_error_at(src, span, format!("Cannot negate non-numeric type {:?}", sub_ty));
                             SemType::Error
                         } else {
@@ -4632,8 +4775,9 @@ impl FunctionValidator {
                                     self.push_error_at(src, self.expr_span(arena, expr_id), format!("Enum variant '{}.{}' expects {} arguments, found {}", edef.name, fname, vdef.payload_types.len(), actual_args.len()));
                                 }
                                 for (i, &arg) in actual_args.iter().enumerate() {
-                                    let arg_ty = self.infer_expr_type(sema, arena, src, arg);
-                                    if let Some(&exp_ty) = vdef.payload_types.get(i) {
+                                    let exp_ty = vdef.payload_types.get(i).copied();
+                                    let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg, exp_ty);
+                                    if let Some(exp_ty) = exp_ty {
                                         if !self.types_compatible(sema, arg_ty, exp_ty) {
                                             self.push_error_at(src, self.expr_span(arena, arg), format!("Argument {} to variant '{}.{}' has type {:?}, expected {:?}", i + 1, edef.name, fname, arg_ty, exp_ty));
                                         }
@@ -4671,7 +4815,7 @@ impl FunctionValidator {
                                 for a in named_slice {
                                     if a.name.1 == 0 {
                                         if let Some(f) = sdef.fields.get(pos_idx) {
-                                            let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                                            let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, Some(f.ty));
                                             if !self.types_compatible(sema, val_ty, f.ty) {
                                                 self.push_error_at(src, self.expr_span(arena, a.value), format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, val_ty));
                                             }
@@ -4693,7 +4837,7 @@ impl FunctionValidator {
                                         continue;
                                     }
                                     if let Some(f) = sdef.get_field(aname) {
-                                        let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                                        let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, Some(f.ty));
                                         if !self.types_compatible(sema, val_ty, f.ty) {
                                             self.push_error_at(src, a.name, format!("Field '{}' of struct '{}' expects {:?}, found {:?}", aname, sdef.name, f.ty, val_ty));
                                         }
@@ -4735,7 +4879,8 @@ impl FunctionValidator {
                             let mut temporary_borrows = [0usize; 8];
                             let mut temp_borrow_count = 0;
                             for (i, &arg) in arg_slice.iter().enumerate() {
-                                let arg_ty = self.infer_expr_type(sema, arena, src, arg);
+                                let exp_ty = fdef.params.get(i).map(|p| p.1);
+                                let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg, exp_ty);
                                 if let Some(param) = fdef.params.get(i) {
                                     if !self.types_compatible(sema, arg_ty, param.1) {
                                         self.push_error_at(src, self.expr_span(arena, arg), format!("Argument {} to function '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, param.1));
@@ -4788,8 +4933,10 @@ impl FunctionValidator {
                             let named_slice = arena.named_arg_slice(named_args);
                             for a in named_slice {
                                 let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
-                                let val_ty = self.infer_expr_type(sema, arena, src, a.value);
-                                if let Some(param) = fdef.params.iter().find(|(pspan, _, _)| &src[pspan.0 as usize..pspan.0 as usize + pspan.1 as usize] == aname) {
+                                let param_opt = fdef.params.iter().find(|(pspan, _, _)| &src[pspan.0 as usize..pspan.0 as usize + pspan.1 as usize] == aname);
+                                let exp_ty = param_opt.map(|p| p.1);
+                                let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, exp_ty);
+                                if let Some(param) = param_opt {
                                     if !self.types_compatible(sema, val_ty, param.1) {
                                         self.push_error_at(src, a.name, format!("Argument '{}' to function '{}' has type {:?}, expected {:?}", aname, cname, val_ty, param.1));
                                     }
@@ -4807,7 +4954,8 @@ impl FunctionValidator {
                                 self.push_error_at(src, self.expr_span(arena, expr_id), format!("Struct '{}' expects {} fields, found {}", cname, sdef.fields.len(), arg_slice.len()));
                             }
                             for (i, &arg) in arg_slice.iter().enumerate() {
-                                let arg_ty = self.infer_expr_type(sema, arena, src, arg);
+                                let exp_ty = sdef.fields.get(i).map(|f| f.ty);
+                                let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg, exp_ty);
                                 if let Some(f) = sdef.fields.get(i) {
                                     if !self.types_compatible(sema, arg_ty, f.ty) {
                                         self.push_error_at(src, self.expr_span(arena, arg), format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, arg_ty));
@@ -4822,7 +4970,7 @@ impl FunctionValidator {
                             for a in named_slice {
                                 if a.name.1 == 0 {
                                     if let Some(f) = sdef.fields.get(pos_idx) {
-                                        let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                                        let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, Some(f.ty));
                                         if !self.types_compatible(sema, val_ty, f.ty) {
                                             self.push_error_at(src, self.expr_span(arena, a.value), format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, val_ty));
                                         }
@@ -4844,7 +4992,7 @@ impl FunctionValidator {
                                     continue;
                                 }
                                 if let Some(f) = sdef.get_field(aname) {
-                                    let val_ty = self.infer_expr_type(sema, arena, src, a.value);
+                                    let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, Some(f.ty));
                                     if !self.types_compatible(sema, val_ty, f.ty) {
                                         self.push_error_at(src, a.name, format!("Field '{}' of struct '{}' expects {:?}, found {:?}", aname, sdef.name, f.ty, val_ty));
                                     }
@@ -4904,8 +5052,8 @@ impl FunctionValidator {
                             let arg_slice = arena.expr_slice(args);
                             if !arg_slice.is_empty() && arg_slice.len() == sys_def.params.len() {
                                 for (i, &arg) in arg_slice.iter().enumerate() {
-                                    let arg_ty = self.infer_expr_type(sema, arena, src, arg);
                                     let expected_ty = sys_def.params[i].1;
+                                    let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg, Some(expected_ty));
                                     if !self.types_compatible(sema, arg_ty, expected_ty) {
                                         self.push_error_at(src, self.expr_span(arena, arg), format!("Argument {} to sys '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, expected_ty));
                                     }
@@ -5315,8 +5463,8 @@ impl FunctionValidator {
                         if arg_slice.len() != 1 {
                             self.push_error_at(src, field_span, format!("Method 'push' on table expects 1 argument (row), found {}", arg_slice.len()));
                         } else {
-                            let arg_ty = self.infer_expr_type(sema, arena, src, arg_slice[0]);
                             let tdef = &sema.tables[tid as usize];
+                            let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg_slice[0], Some(SemType::Struct(tdef.row_struct_id)));
                             if arg_ty != SemType::Struct(tdef.row_struct_id) && arg_ty != SemType::Error {
                                 self.push_error_at(src, self.expr_span(arena, arg_slice[0]), format!("Method 'push' on table '{}' expects row of type '{}.Row', found {:?}", tdef.name, tdef.name, arg_ty));
                             }
@@ -5472,7 +5620,7 @@ impl FunctionValidator {
                         if actual_args.len() != 1 {
                             self.push_error_at(src, field_span, format!("Setter method '{}' expects 1 argument, found {}", mname, actual_args.len()));
                         } else {
-                            let aty = self.infer_expr_type(sema, arena, src, actual_args[0]);
+                            let aty = self.infer_expr_type_with_expected(sema, arena, src, actual_args[0], Some(sp.ty));
                             if !self.types_compatible(sema, aty, sp.ty) && aty != SemType::Error && sp.ty != SemType::Error {
                                 self.push_error_at(src, self.expr_span(arena, actual_args[0]), format!("Setter method '{}' expects argument of type {:?}, found {:?}", mname, sp.ty, aty));
                             }
@@ -5493,9 +5641,9 @@ impl FunctionValidator {
                         }
                     }
                     for (i, &a) in actual_args.iter().enumerate() {
-                        let aty = self.infer_expr_type(sema, arena, src, a);
-                        if 1 + i < f.params.len() {
-                            let exp_ty = f.params[1 + i].1;
+                        let exp_ty = if 1 + i < f.params.len() { Some(f.params[1 + i].1) } else { None };
+                        let aty = self.infer_expr_type_with_expected(sema, arena, src, a, exp_ty);
+                        if let Some(exp_ty) = exp_ty {
                             if !self.types_compatible(sema, aty, exp_ty) && aty != SemType::Error && exp_ty != SemType::Error {
                                 self.push_error_at(src, self.expr_span(arena, a), format!("Argument {} of method '{}' has type {:?}, expected {:?}", i + 1, mname, aty, exp_ty));
                             }
@@ -5509,7 +5657,7 @@ impl FunctionValidator {
                         if actual_args.len() != 1 {
                             self.push_error_at(src, field_span, format!("Setter method '{}' expects 1 argument, found {}", mname, actual_args.len()));
                         } else {
-                            let aty = self.infer_expr_type(sema, arena, src, actual_args[0]);
+                            let aty = self.infer_expr_type_with_expected(sema, arena, src, actual_args[0], Some(sp.ty));
                             if !self.types_compatible(sema, aty, sp.ty) && aty != SemType::Error && sp.ty != SemType::Error {
                                 self.push_error_at(src, self.expr_span(arena, actual_args[0]), format!("Setter method '{}' expects argument of type {:?}, found {:?}", mname, sp.ty, aty));
                             }
@@ -6119,7 +6267,8 @@ impl FunctionValidator {
                 }
                 let mut actual_ty = declared_ty;
                 if let Some(ie) = init {
-                    let init_ty = self.infer_expr_type(sema, arena, src, ie);
+                    let exp = if declared_ty != SemType::Void && declared_ty != SemType::Error { Some(declared_ty) } else { None };
+                    let init_ty = self.infer_expr_type_with_expected(sema, arena, src, ie, exp);
                     if declared_ty != SemType::Void && !self.types_compatible(sema, init_ty, declared_ty) && init_ty != SemType::Error && declared_ty != SemType::Error {
                         self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Type mismatch in variable declaration: declared {:?}, initializer has {:?}", declared_ty, init_ty));
                     }
@@ -6141,7 +6290,21 @@ impl FunctionValidator {
                 FlowStatus::Fallthrough
             }
             StmtKind::Assign { target, op, value } => {
-                let val_ty = self.infer_expr_type(sema, arena, src, value);
+                let target_ty = match arena.exprs[target.0 as usize] {
+                    ExprKind::Ident(s, l) => {
+                        let name = &src[s as usize..s as usize + l as usize];
+                        self.find_var(src, name).map(|idx| self.vars[idx].ty)
+                    }
+                    _ => {
+                        let t = self.infer_expr_type(sema, arena, src, target);
+                        if t != SemType::Void && t != SemType::Error {
+                            Some(t)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let val_ty = self.infer_expr_type_with_expected(sema, arena, src, value, target_ty);
                 if let ExprKind::Ident(s, l) = arena.exprs[target.0 as usize] {
                     let name = &src[s as usize..s as usize + l as usize];
                     if let Some(idx) = self.find_var(src, name) {
@@ -6387,7 +6550,7 @@ impl FunctionValidator {
                         self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Function '{}' returns {} values, expected {}", fname, slice.len(), expected_types.len()));
                     } else {
                         for (i, &ret_e) in slice.iter().enumerate() {
-                            let ret_ty_actual = self.infer_expr_type(sema, arena, src, ret_e);
+                            let ret_ty_actual = self.infer_expr_type_with_expected(sema, arena, src, ret_e, Some(expected_types[i]));
                             let rspan = self.expr_span(arena, ret_e);
                             if !self.types_compatible(sema, ret_ty_actual, expected_types[i]) {
                                 self.push_error_at(src, rspan, format!("Function '{}' return value {} type mismatch: expected {:?}, found {:?}", fname, i + 1, expected_types[i], ret_ty_actual));
@@ -6395,7 +6558,8 @@ impl FunctionValidator {
                         }
                     }
                 } else if let Some(&ret_e) = slice.first() {
-                    let ret_ty_actual = self.infer_expr_type(sema, arena, src, ret_e);
+                    let exp_ret = if ret_type != SemType::Void && ret_type != SemType::Error { Some(ret_type) } else { None };
+                    let ret_ty_actual = self.infer_expr_type_with_expected(sema, arena, src, ret_e, exp_ret);
                     let rspan = self.expr_span(arena, ret_e);
                     if let Some(source_name) = from_source {
                         if !self.expr_references_ident(arena, src, ret_e, source_name) {
@@ -6662,7 +6826,12 @@ impl FunctionValidator {
                             }
                         }
                         _ => {
-                            let expr_ty = self.infer_expr_type(sema, arena, src, e);
+                            let exp = if is_last && ret_type != SemType::Void && ret_type != SemType::Error {
+                                Some(ret_type)
+                            } else {
+                                None
+                            };
+                            let expr_ty = self.infer_expr_type_with_expected(sema, arena, src, e, exp);
                             if is_last && ret_type != SemType::Void && from_source.is_none() {
                                 if !self.types_compatible(sema, expr_ty, ret_type) {
                                     self.push_error_at(src, self.expr_span(arena, e), format!("Function '{}' returns mismatched type: expected {:?}, found {:?}", fname, ret_type, expr_ty));

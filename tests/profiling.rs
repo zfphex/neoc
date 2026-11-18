@@ -210,7 +210,7 @@ fn sub_intermediate(a: i64) -> i64:
 
 fn main() -> i64:
     profile "frame_root":
-        res = 0
+        res: i64 = 0
         loop i in 0..10:
             res = res + sub_intermediate(i)
     return res

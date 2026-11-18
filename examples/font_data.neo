@@ -1,4 +1,4 @@
-fn font_glyph(c: i32) -> i32:
+fn font_glyph(c: i64) -> u64:
     if c == 32:
         return 0
     if c == 33:

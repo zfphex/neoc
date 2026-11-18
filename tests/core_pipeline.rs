@@ -680,12 +680,12 @@ fn main() -> i32:
 #[test]
 fn test_operators_and_scalar_exprs() {
     let src = r#"
-fn check_div(a: i32, b: i32) -> Result:
+fn check_div(a: i32, b: i32) -> Result[i32, i32]:
     if b == 0:
         return Result.Err(99)
     Result.Ok(a / b)
 
-fn try_div(a: i32, b: i32) -> Result:
+fn try_div(a: i32, b: i32) -> Result[i32, i32]:
     val = check_div(a, b)?
     Result.Ok(val + (a % b))
 
@@ -765,7 +765,7 @@ fn test_struct() -> i32:
 
 fn test_opt(opt: Option) -> i32:
     if let Option.Some(v) = opt:
-        return v * 2
+        return (v * 2) as i32
     else:
         return -1
 
@@ -821,6 +821,8 @@ fn main() -> i32:
 
     let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
     let module = compiler.compile_program(decls);
+    assert!(compiler.errors.is_empty(), "compiler errors: {:?}", compiler.errors);
+    assert!(module.errors.is_empty(), "module errors: {:?}", module.errors);
 
     let main_offset = module.entry_point.expect("main entry point found");
     if let Some(jit) = JitEngine::new(&module.asm.code) {
@@ -2585,7 +2587,7 @@ table Enemies(cap = 32):
     health: f32
     armor: f32
 
-fn check_handle(enemies: Enemies, h: i32) -> i32:
+fn check_handle(enemies: Enemies, h: i64) -> i32:
     if enemy in enemies[h]:
         return 100
     else:

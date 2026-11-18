@@ -234,7 +234,7 @@ fn widget_state(ui: Ui, bounds: Rect) -> State:
     )
 
 fn push_text(mut ui: Ui, x: f32, y: f32, text: str, color: u32, font_scale: i32) -> i32:
-    idx = push_quad(ui, x, y, (str_len(text) * 8 * font_scale) as f32, (8 * font_scale) as f32, 0 as u32, 0.0)
+    idx = push_quad(ui, x, y, (str_len(text) * 8 * font_scale) as f32, (8 * font_scale) as f32, 0, 0.0)
     ui.quads.text[idx] = text
     ui.quads.text_color[idx] = color
     ui.quads.font_scale[idx] = font_scale
@@ -285,7 +285,7 @@ fn pop(mut ui: Ui):
                     scroll_ratio = (ui.frames[cur_d].scroll_y / max_scroll).clamp(0.0, 1.0)
 
                 thumb_y = track_y + scroll_ratio * (track_h - thumb_h)
-                push_quad(ui, track_x, thumb_y, track_w, thumb_h, 0x585B70 as u32, 3.0)
+                push_quad(ui, track_x, thumb_y, track_w, thumb_h, 0x585B70, 3.0)
 
             ui.depth -= 1
 
@@ -469,12 +469,12 @@ fn panel(mut ui: Ui) -> i32:
         pad = 12.0
         gap = 8.0
     set color: i32 = 0x24273A
-    return push_container(ui, FlowDirection.Down as i32, x, y, width, height, pad, gap, align, color, 8.0, 0.0, 0)
+    return push_container(ui, FlowDirection.Down, x, y, width, height, pad, gap, align, color, 8.0, 0.0, 0)
 
 fn row(mut ui: Ui) -> i32:
     set LayoutProps:
         gap = 8.0
-    return push_container(ui, FlowDirection.Right as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
+    return push_container(ui, FlowDirection.Right, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn card(mut ui: Ui) -> i32:
     set LayoutProps:
@@ -484,23 +484,23 @@ fn card(mut ui: Ui) -> i32:
     set border_thickness: f32 = 1.0
     set border_color: i32 = 0x313244
     set corner_radius: f32 = 8.0
-    return push_container(ui, FlowDirection.Down as i32, x, y, width, height, pad, gap, align, color, corner_radius, border_thickness, border_color)
+    return push_container(ui, FlowDirection.Down, x, y, width, height, pad, gap, align, color, corner_radius, border_thickness, border_color)
 
 fn flow_down(mut ui: Ui) -> i32:
     set LayoutProps
-    return push_container(ui, FlowDirection.Down as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
+    return push_container(ui, FlowDirection.Down, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn flow_right(mut ui: Ui) -> i32:
     set LayoutProps
-    return push_container(ui, FlowDirection.Right as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
+    return push_container(ui, FlowDirection.Right, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn flow_up(mut ui: Ui) -> i32:
     set LayoutProps
-    return push_container(ui, FlowDirection.Up as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
+    return push_container(ui, FlowDirection.Up, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn flow_left(mut ui: Ui) -> i32:
     set LayoutProps
-    return push_container(ui, FlowDirection.Left as i32, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
+    return push_container(ui, FlowDirection.Left, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, 0)
 
 fn scroll_frame(mut ui: Ui, scroll_y: f32) -> i32:
     set LayoutProps:
@@ -540,7 +540,7 @@ fn scroll_frame(mut ui: Ui, scroll_y: f32) -> i32:
 
     ui.frames[ui.depth] = Frame(
         quad_idx: idx,
-        flow: FlowDirection.Down as i32,
+        flow: FlowDirection.Down,
         x: rx,
         y: ry,
         cursor_x: rx + pad,
@@ -855,7 +855,7 @@ fn ease_out_cubic(t: f32) -> f32:
     return 1.0 - (inv * inv * inv)
 
 fn ease_in_out_sine(t: f32) -> f32:
-    angle = PI * t.clamp(0.0, 1.0)
+    angle = (PI as f32) * t.clamp(0.0, 1.0)
     return 0.5 * (1.0 - angle.cos())
 
 fn ease_out_back(t: f32) -> f32:

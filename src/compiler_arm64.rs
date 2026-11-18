@@ -598,6 +598,9 @@ impl<'a> Arm64Compiler<'a> {
                     if let Some(&fid) = self.sema.fn_map.get(name) {
                         return Some(self.sema.functions[fid as usize].ret_type);
                     }
+                    if crate::sema::is_runtime_builtin(name) {
+                        return Some(crate::sema::runtime_builtin_return_type(name));
+                    }
                 }
                 if let ExprKind::GenericInst(inst_base, _) =
                     self.arena.exprs.get(callee.0 as usize)?
@@ -651,6 +654,9 @@ impl<'a> Arm64Compiler<'a> {
                     }
                     if let Some(&fid) = self.sema.fn_map.get(name) {
                         return Some(self.sema.functions[fid as usize].ret_type);
+                    }
+                    if crate::sema::is_runtime_builtin(name) {
+                        return Some(crate::sema::runtime_builtin_return_type(name));
                     }
                 }
                 if let ExprKind::GenericInst(inst_base, _) =
@@ -895,7 +901,17 @@ impl<'a> Arm64Compiler<'a> {
                 }
                 Some(SemType::I32)
             }
-            ExprKind::IntLit(_) => Some(SemType::I32),
+            ExprKind::IntLit(val) => {
+                if (i32::MIN as i128..=i32::MAX as i128).contains(&val) {
+                    Some(SemType::I32)
+                } else if (0..=u32::MAX as i128).contains(&val) {
+                    Some(SemType::U32)
+                } else if (i64::MIN as i128..=i64::MAX as i128).contains(&val) {
+                    Some(SemType::I64)
+                } else {
+                    Some(SemType::U64)
+                }
+            }
             ExprKind::FloatLit(_) => Some(SemType::F32),
             ExprKind::StringLit(_, _) => Some(SemType::Str),
             ExprKind::BoolLit(_) => Some(SemType::Bool),
@@ -7321,7 +7337,14 @@ impl<'a> Arm64Compiler<'a> {
                 AReg::X0
             }
             ExprKind::IntLit(val) => {
-                self.asm.mov_reg_imm64(AReg::X0, val as u64);
+                let imm = if expected_ty == Some(SemType::F32) {
+                    (val as f32).to_bits() as u64
+                } else if expected_ty == Some(SemType::F64) {
+                    (val as f64).to_bits()
+                } else {
+                    val as u64
+                };
+                self.asm.mov_reg_imm64(AReg::X0, imm);
                 AReg::X0
             }
             ExprKind::FloatLit(f) => {
@@ -7517,6 +7540,10 @@ impl<'a> Arm64Compiler<'a> {
                         if let Some(&eid) = self.sema.enum_map.get(ename) {
                             let edef = &self.sema.enums[eid as usize];
                             if let Some(&disc) = edef.variant_map.get(vname) {
+                                if expected_ty.map_or(false, |t| t.is_integer()) {
+                                    self.asm.mov_reg_imm64(AReg::X0, disc as u64);
+                                    return AReg::X0;
+                                }
                                 let off = self.reg_alloc.alloc_stack_bytes(16);
                                 self.asm.mov_reg_imm64(AReg::X10, disc as u64);
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -off);
@@ -8827,6 +8854,10 @@ impl<'a> Arm64Compiler<'a> {
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         let edef = &self.sema.enums[eid as usize];
                         if let Some(&disc) = edef.variant_map.get(fname) {
+                            if expected_ty.map_or(false, |t| t.is_integer()) {
+                                self.asm.mov_reg_imm64(AReg::X0, disc as u64);
+                                return AReg::X0;
+                            }
                             let off = self.reg_alloc.alloc_stack_bytes(16);
                             self.asm.mov_reg_imm64(AReg::X10, disc as u64);
                             self.asm.lea_reg_mem(AReg::X1, AReg::X29, -off);
@@ -10337,6 +10368,10 @@ impl<'a> Arm64Compiler<'a> {
                         if let Some(&eid) = self.sema.enum_map.get(ename) {
                             let edef = &self.sema.enums[eid as usize];
                             if let Some(&disc) = edef.variant_map.get(vname) {
+                                if expected_ty.map_or(false, |t| t.is_integer()) {
+                                    self.asm.mov_reg_imm64(AReg::X0, disc as u64);
+                                    return AReg::X0;
+                                }
                                 let off = self.reg_alloc.alloc_stack_bytes(16);
                                 self.asm.mov_reg_imm64(AReg::X10, disc as u64);
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -off);
@@ -10372,17 +10407,10 @@ impl<'a> Arm64Compiler<'a> {
             | ExprKind::Call(..)
             | ExprKind::MethodCall(..) => {
                 if let Some(exp) = expected_ty {
-                    let act = self.infer_expr_sem_type(expr_id);
-                    if act == Some(SemType::F32) && exp == SemType::F64 {
-                        self.asm.fmov_s_w(0, res_reg);
-                        self.asm.fcvt_d_s(0, 0);
-                        self.asm.fmov_x_d(AReg::X0, 0);
-                        return AReg::X0;
-                    } else if act == Some(SemType::F64) && exp == SemType::F32 {
-                        self.asm.fmov_d_x(0, res_reg);
-                        self.asm.fcvt_s_d(0, 0);
-                        self.asm.fmov_w_s(AReg::X0, 0);
-                        return AReg::X0;
+                    if let Some(act) = self.infer_expr_sem_type(expr_id) {
+                        if act != exp && act.can_implicitly_widen_to(exp, self.sema) {
+                            return self.compile_cast_ops(res_reg, act, exp);
+                        }
                     }
                 }
             }
@@ -10392,6 +10420,26 @@ impl<'a> Arm64Compiler<'a> {
     }
 
     fn compile_cast_ops(&mut self, reg: AReg, from: SemType, to: SemType) -> AReg {
+        if from == to || to == SemType::Error {
+            return reg;
+        }
+
+        let from = if let SemType::Flags(fid) = from {
+            if (fid as usize) < self.sema.flags.len() {
+                self.sema.flags[fid as usize].underlying_ty
+            } else {
+                SemType::I32
+            }
+        } else if let SemType::Enum(_) = from {
+            if to.is_integer() {
+                SemType::U32
+            } else {
+                from
+            }
+        } else {
+            from
+        };
+
         if from == to || to == SemType::Error {
             return reg;
         }
