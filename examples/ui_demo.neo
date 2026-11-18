@@ -157,8 +157,7 @@ fn run_headless_tests() -> bool:
     # --------------------------------------------------------------------------
     # Geometry splitting
     rect_box = Rect(x: 0.0, y: 0.0, w: 200.0, h: 100.0)
-    pair = split_rect_h(rect_box, 0.5)
-    p_first = pair.first
+    p_first, _ = split_rect_h(rect_box, 0.5)
     if p_first.w != 100.0:
         return false
 

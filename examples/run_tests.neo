@@ -123,9 +123,7 @@ fn main() -> i32:
     # 9. Ported Geometry Utilities from neoui
     # --------------------------------------------------------------------------
     rect_orig = Rect(x: 10.0, y: 20.0, w: 100.0, h: 50.0)
-    pair_h = split_rect_h(rect_orig, 0.3)
-    p_h1 = pair_h.first
-    p_h2 = pair_h.second
+    p_h1, p_h2 = split_rect_h(rect_orig, 0.3)
     dw1 = p_h1.w - 30.0
     dw2 = p_h2.w - 70.0
     if abs(dw1) > 0.01 || abs(dw2) > 0.01:
@@ -134,9 +132,7 @@ fn main() -> i32:
     if abs(dx2) > 0.01:
         return 21
 
-    pair_v = split_rect_v(rect_orig, 0.4)
-    p_v1 = pair_v.first
-    p_v2 = pair_v.second
+    p_v1, p_v2 = split_rect_v(rect_orig, 0.4)
     dh1 = p_v1.h - 20.0
     dh2 = p_v2.h - 30.0
     if abs(dh1) > 0.01 || abs(dh2) > 0.01:

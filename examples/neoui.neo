@@ -6,6 +6,7 @@
 # Animations, Flex reverse flows, 2D Alignment, Toggles, Progress Bars, Badges).
 # ==============================================================================
 
+use math
 use window
 use font_data
 
@@ -48,23 +49,19 @@ flags Ease: u8:
     OutBack = 3
 
 struct Rect:
-    x: f32
-    y: f32
-    w: f32
-    h: f32
-
-struct RectPair:
-    first: Rect
-    second: Rect
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
 
 fn rect_contains(r: Rect, px: f32, py: f32) -> bool:
     return px >= r.x && px < (r.x + r.w) && py >= r.y && py < (r.y + r.h)
 
 struct State:
-    clicked: bool
-    pressed: bool
-    hovered: bool
-    bounds: Rect
+    clicked: bool = false
+    pressed: bool = false
+    hovered: bool = false
+    bounds: Rect = Rect(..default)
 
 struct Frame:
     quad_idx: i32
@@ -75,15 +72,15 @@ struct Frame:
     cursor_y: f32
     pad: f32
     gap: f32
-    max_child_w: f32
-    max_child_h: f32
+    max_child_w: f32 = 0.0
+    max_child_h: f32 = 0.0
     clip_x: f32
     clip_y: f32
     clip_w: f32
     clip_h: f32
-    frame_align: i32
-    scroll_y: f32
-    is_scroll: i32
+    frame_align: i32 = 0
+    scroll_y: f32 = 0.0
+    is_scroll: i32 = 0
 
 # ------------------------------------------------------------------------------
 # 2. Quad Table Schema (Direct flat draw commands in lexical arena)
@@ -152,22 +149,15 @@ view CullingView:
 # ------------------------------------------------------------------------------
 
 struct DamageTracker:
-    prev_mx: f32
-    prev_my: f32
-    prev_down: bool
-    prev_pressed: bool
-    prev_scroll_y: i32
-    force_redraw: bool
+    prev_mx: f32 = -100.0
+    prev_my: f32 = -100.0
+    prev_down: bool = false
+    prev_pressed: bool = false
+    prev_scroll_y: i32 = 0
+    force_redraw: bool = true
 
 fn damage_tracker_create() -> DamageTracker:
-    return DamageTracker(
-        prev_mx: -100.0,
-        prev_my: -100.0,
-        prev_down: false,
-        prev_pressed: false,
-        prev_scroll_y: 0,
-        force_redraw: true
-    )
+    return DamageTracker(..default)
 
 fn check_damage(mut tracker: DamageTracker, mx: f32, my: f32, m_down: bool, m_pressed: bool, scroll_y: i32) -> bool:
     is_dirty = tracker.force_redraw || mx != tracker.prev_mx || my != tracker.prev_my || m_down != tracker.prev_down || m_pressed != tracker.prev_pressed || scroll_y != tracker.prev_scroll_y
@@ -189,23 +179,23 @@ fn request_repaint(mut tracker: DamageTracker):
 struct Ui:
     quads: Quad
     frames: [Frame]
-    depth: i32
-    mouse_x: f32
-    mouse_y: f32
-    mouse_down: bool
-    mouse_pressed: bool
-    scroll_dy: i32
+    depth: i32 = 0
+    mouse_x: f32 = 0.0
+    mouse_y: f32 = 0.0
+    mouse_down: bool = false
+    mouse_pressed: bool = false
+    scroll_dy: i32 = 0
 
 fn ui_create(quads: Quad, frames: [Frame], mx: f32, my: f32, m_down: bool, m_pressed: bool, s_dy: i32) -> Ui from frames:
     return Ui(
         quads: quads,
         frames: frames,
-        depth: 0,
         mouse_x: mx,
         mouse_y: my,
         mouse_down: m_down,
         mouse_pressed: m_pressed,
-        scroll_dy: s_dy
+        scroll_dy: s_dy,
+        ..default
     )
 
 fn pop(mut ui: Ui):
@@ -385,32 +375,21 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: i32, corner_radius: f32) -> i32:
 # 5B. Geometry & Layout Splitting Utilities (Ported from neoui)
 # ------------------------------------------------------------------------------
 
-fn split_rect_h(r: Rect, ratio: f32) -> RectPair:
-    clamped_r = ratio.clamp(0.0, 1.0)
-    split_w = r.w * clamped_r
-    r1 = Rect(x: r.x, y: r.y, w: split_w, h: r.h)
-    r2 = Rect(x: r.x + split_w, y: r.y, w: r.w - split_w, h: r.h)
-    return RectPair(first: r1, second: r2)
+fn split_rect_h(r: Rect, ratio: f32) -> (Rect, Rect):
+    split_w = r.w * ratio.clamp(0.0, 1.0)
+    return Rect(r.x, r.y, split_w, r.h), Rect(r.x + split_w, r.y, r.w - split_w, r.h)
 
-fn split_rect_v(r: Rect, ratio: f32) -> RectPair:
-    clamped_r = ratio.clamp(0.0, 1.0)
-    split_h = r.h * clamped_r
-    r1 = Rect(x: r.x, y: r.y, w: r.w, h: split_h)
-    r2 = Rect(x: r.x, y: r.y + split_h, w: r.w, h: r.h - split_h)
-    return RectPair(first: r1, second: r2)
+fn split_rect_v(r: Rect, ratio: f32) -> (Rect, Rect):
+    split_h = r.h * ratio.clamp(0.0, 1.0)
+    return Rect(r.x, r.y, r.w, split_h), Rect(r.x, r.y + split_h, r.w, r.h - split_h)
 
 fn center_rect(parent: Rect, child_w: f32, child_h: f32) -> Rect:
     cx = parent.x + max(0.0, (parent.w - child_w) * 0.5)
     cy = parent.y + max(0.0, (parent.h - child_h) * 0.5)
-    return Rect(x: cx, y: cy, w: child_w, h: child_h)
+    return Rect(cx, cy, child_w, child_h)
 
 fn inset_rect(r: Rect, dx: f32, dy: f32) -> Rect:
-    return Rect(
-        x: r.x + dx,
-        y: r.y + dy,
-        w: max(0.0, r.w - dx * 2.0),
-        h: max(0.0, r.h - dy * 2.0)
-    )
+    return Rect(r.x + dx, r.y + dy, max(0.0, r.w - dx * 2.0), max(0.0, r.h - dy * 2.0))
 
 # ------------------------------------------------------------------------------
 # 6. Scoped Containers (Panel, Row, ScrollFrame, Card, FlowDown, FlowRight, FlowUp, FlowLeft)
@@ -467,15 +446,12 @@ fn push_container(mut ui: Ui, flow: i32, x: f32, y: f32, width: f32, height: f32
         cursor_y: ry + pad,
         pad: pad,
         gap: gap,
-        max_child_w: 0.0,
-        max_child_h: 0.0,
         clip_x: cx,
         clip_y: cy,
         clip_w: cw,
         clip_h: ch,
         frame_align: align,
-        scroll_y: 0.0,
-        is_scroll: 0
+        ..default
     )
     ui.depth += 1
     return idx
@@ -634,15 +610,14 @@ fn scroll_frame(mut ui: Ui, scroll_y: f32) -> i32:
         cursor_y: ry + pad - scroll_y,
         pad: pad,
         gap: gap,
-        max_child_w: 0.0,
-        max_child_h: 0.0,
         clip_x: vx0,
         clip_y: vy0,
         clip_w: sc_w,
         clip_h: sc_h,
         frame_align: align,
         scroll_y: scroll_y,
-        is_scroll: 1
+        is_scroll: 1,
+        ..default
     )
     ui.depth += 1
     return idx
@@ -696,10 +671,10 @@ fn label(mut ui: Ui, text: str) -> State:
     tbl.text_color[idx] = color as u32
     tbl.font_scale[idx] = font_scale
 
-    bounds = Rect(x: tbl.rect_x[idx], y: tbl.rect_y[idx], w: tbl.rect_w[idx], h: tbl.rect_h[idx])
+    bounds = Rect(tbl.rect_x[idx], tbl.rect_y[idx], tbl.rect_w[idx], tbl.rect_h[idx])
     hovered = rect_contains(bounds, ui.mouse_x, ui.mouse_y)
 
-    return State(clicked: false, pressed: false, hovered: hovered, bounds: bounds)
+    return State(hovered: hovered, bounds: bounds, ..default)
 
 fn checkbox(mut ui: Ui, label: str, checked: bool) -> bool:
     set size: f32 = 20.0
@@ -956,7 +931,7 @@ fn progress_bar(mut ui: Ui, progress: f32) -> State:
         ))
 
     hovered = rect_contains(bounds, ui.mouse_x, ui.mouse_y)
-    return State(clicked: false, pressed: false, hovered: hovered, bounds: bounds)
+    return State(hovered: hovered, bounds: bounds, ..default)
 
 # Separator / Divider Line
 fn separator(mut ui: Ui) -> i32:
@@ -1109,10 +1084,8 @@ fn ease_out_cubic(t: f32) -> f32:
     return 1.0 - (inv * inv * inv)
 
 fn ease_in_out_sine(t: f32) -> f32:
-    tc = t.clamp(0.0, 1.0)
-    angle = 3.14159265 * tc
-    cos_val = angle.cos()
-    return 0.5 * (1.0 - cos_val)
+    angle = PI * t.clamp(0.0, 1.0)
+    return 0.5 * (1.0 - angle.cos())
 
 fn ease_out_back(t: f32) -> f32:
     tc = t.clamp(0.0, 1.0)
@@ -1210,10 +1183,10 @@ fn animate_color(current: u32, target: u32, dt: f32, speed: f32) -> u32:
 # ------------------------------------------------------------------------------
 
 struct Scissor:
-    x0: i32
-    y0: i32
-    x1: i32
-    y1: i32
+    x0: i32 = 0
+    y0: i32 = 0
+    x1: i32 = 0
+    y1: i32 = 0
 
 # Pre-project logical clip rectangle to physical pixels
 fn scissor_from_rect(r: Rect, scale: f32) -> Scissor:
@@ -1502,16 +1475,11 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
         return
 
     s = win.scale_factor() as f32
-    sc = Scissor(
-        x0: (cx * s) as i32,
-        y0: (band_cy0 * s) as i32,
-        x1: ((cx + cw) * s) as i32,
-        y1: (band_cy1 * s) as i32,
-    )
+    sc = scissor_from_rect(Rect(cx, band_cy0, cw, band_cy1 - band_cy0), s)
     col = quads.color[i] as i32
     rad = quads.corner_radius[i]
     stype = quads.shape_type[i]
-    bounds = Rect(x: rx, y: ry, w: rw, h: rh)
+    bounds = Rect(rx, ry, rw, rh)
 
     if stype == 1:
         # Circle

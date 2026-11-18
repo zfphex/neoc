@@ -382,3 +382,42 @@ fn main() -> i32:
         errors
     );
 }
+
+#[test]
+fn test_multi_return_struct_pair() {
+    let src = r#"
+struct Rect:
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+
+fn split_rect_h(r: Rect, ratio: f32) -> (Rect, Rect):
+    split_w = r.w * ratio
+    r1 = Rect(r.x, r.y, split_w, r.h)
+    r2 = Rect(r.x + split_w, r.y, r.w - split_w, r.h)
+    return r1, r2
+
+fn main() -> i32:
+    orig = Rect(10.0, 20.0, 100.0, 50.0)
+    p1, p2 = split_rect_h(orig, 0.3)
+    p1w = p1.w
+    p2w = p2.w
+    print("p1w: %", p1w)
+    print("p2w: %", p2w)
+    dw1 = p1w - 30.0
+    dw2 = p2w - 70.0
+    dx2 = p2.x - 40.0
+    if dw1.abs() > 0.01:
+        return 10
+    if dw2.abs() > 0.01:
+        return 20
+    if dx2.abs() > 0.01:
+        return 30
+    return 42
+"#;
+    let (res, errs) = run_source(src);
+    assert!(errs.is_empty(), "Errors: {:?}", errs);
+    assert_eq!(res, 42);
+}
+

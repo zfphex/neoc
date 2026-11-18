@@ -4603,14 +4603,28 @@ impl<'a> Arm64Compiler<'a> {
                         };
 
                         let ret_reg = RET_REGS_ARM[i];
+                        let actual_reg = if let Some(SemType::Struct(sid)) = expected_ty {
+                            let sdef = &self.sema.structs[sid as usize];
+                            let copy_size = ((sdef.total_size.max(8) + 15) as u32) & !15;
+                            let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                            self.asm.lea_reg_mem(AReg::X10, AReg::X29, -struct_off);
+                            let chunks = (copy_size / 8) as i32;
+                            for c in 0..chunks {
+                                self.asm.mov_reg_mem(AReg::X16, ret_reg, c * 8);
+                                self.asm.mov_mem_reg(AReg::X10, c * 8, AReg::X16);
+                            }
+                            AReg::X10
+                        } else {
+                            ret_reg
+                        };
                         match loc {
                             ArmVarLoc::Register(r) => {
-                                if r != ret_reg {
-                                    self.asm.mov_reg_reg(r, ret_reg);
+                                if r != actual_reg {
+                                    self.asm.mov_reg_reg(r, actual_reg);
                                 }
                             }
                             ArmVarLoc::Stack(off) => {
-                                self.asm.mov_mem_reg(AReg::X29, -off, ret_reg);
+                                self.asm.mov_mem_reg(AReg::X29, -off, actual_reg);
                             }
                         }
 
@@ -4674,12 +4688,26 @@ impl<'a> Arm64Compiler<'a> {
                         };
 
                         self.asm.mov_reg_mem(AReg::X10, AReg::X29, -buf_off + (i as i32) * 8);
+                        let actual_reg = if let Some(SemType::Struct(sid)) = expected_ty {
+                            let sdef = &self.sema.structs[sid as usize];
+                            let copy_size = ((sdef.total_size.max(8) + 15) as u32) & !15;
+                            let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
+                            self.asm.lea_reg_mem(AReg::X11, AReg::X29, -struct_off);
+                            let chunks = (copy_size / 8) as i32;
+                            for c in 0..chunks {
+                                self.asm.mov_reg_mem(AReg::X16, AReg::X10, c * 8);
+                                self.asm.mov_mem_reg(AReg::X11, c * 8, AReg::X16);
+                            }
+                            AReg::X11
+                        } else {
+                            AReg::X10
+                        };
                         match loc {
                             ArmVarLoc::Register(r) => {
-                                self.asm.mov_reg_reg(r, AReg::X10);
+                                self.asm.mov_reg_reg(r, actual_reg);
                             }
                             ArmVarLoc::Stack(off) => {
-                                self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
+                                self.asm.mov_mem_reg(AReg::X29, -off, actual_reg);
                             }
                         }
 
