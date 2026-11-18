@@ -235,10 +235,9 @@ fn widget_state(ui: Ui, bounds: Rect) -> State:
 
 fn push_text(mut ui: Ui, x: f32, y: f32, text: str, color: u32, font_scale: i32) -> i32:
     idx = push_quad(ui, x, y, (str_len(text) * 8 * font_scale) as f32, (8 * font_scale) as f32, 0 as u32, 0.0)
-    tbl = ui.quads
-    tbl.text[idx] = text
-    tbl.text_color[idx] = color
-    tbl.font_scale[idx] = font_scale
+    ui.quads.text[idx] = text
+    ui.quads.text_color[idx] = color
+    ui.quads.font_scale[idx] = font_scale
     return idx
 
 fn pop(mut ui: Ui):

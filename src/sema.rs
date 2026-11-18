@@ -213,6 +213,34 @@ pub struct TableDef {
     pub row_struct_id: u32,
 }
 
+impl TableDef {
+    #[inline]
+    pub fn find_column_by_spans<'a>(
+        &'a self,
+        src: &str,
+        spans: &[(u32, u32)],
+    ) -> Option<&'a TableColumn> {
+        self.columns.iter().find(|c| {
+            let col_name = &c.name;
+            let mut offset = 0;
+            for (idx, &(s, l)) in spans.iter().enumerate() {
+                if idx > 0 {
+                    if !col_name[offset..].starts_with('.') {
+                        return false;
+                    }
+                    offset += 1;
+                }
+                let part = &src[s as usize..s as usize + l as usize];
+                if !col_name[offset..].starts_with(part) {
+                    return false;
+                }
+                offset += part.len();
+            }
+            offset == col_name.len()
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TableAccessMask {
     pub read_mask: u64,
@@ -3462,6 +3490,76 @@ impl FunctionValidator {
         })
     }
 
+    fn resolve_path_from_var(
+        &mut self,
+        sema: &Sema,
+        src: &str,
+        var_idx: usize,
+        slice: &[(u32, u32)],
+        var_name: &str,
+    ) -> SemType {
+        let mut curr_ty = self.vars[var_idx].ty;
+        let mut i = 1;
+        while i < slice.len() {
+            if let SemType::Struct(sid) = curr_ty {
+                let fname = &src[slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
+                let sdef = &sema.structs[sid as usize];
+                if let Some(f) = sdef.get_field(fname) {
+                    curr_ty = f.ty;
+                    i += 1;
+                } else {
+                    self.push_error_at(src, slice[i], format!("Struct '{}' has no field '{}'", sdef.name, fname));
+                    return SemType::Error;
+                }
+            } else {
+                break;
+            }
+        }
+        if i < slice.len() {
+            if let SemType::Table(tid) = curr_ty {
+                let tdef = &sema.tables[tid as usize];
+                let remaining = &slice[i..];
+                if remaining.len() == 1 {
+                    let col_name = &src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
+                    if col_name == "rows" || col_name == "count" || col_name == "capacity" || col_name == "len" {
+                        return SemType::I32;
+                    }
+                }
+                if let Some(col) = tdef.find_column_by_spans(src, remaining) {
+                    let elem_id = sema.type_id_of(col.ty);
+                    return SemType::Slice(elem_id);
+                } else if remaining.len() > 1 {
+                    let last_sp = remaining.last().unwrap();
+                    let last = &src[last_sp.0 as usize..last_sp.0 as usize + last_sp.1 as usize];
+                    if (last == "len" || last == "ptr")
+                        && tdef.find_column_by_spans(src, &remaining[..remaining.len() - 1]).is_some()
+                    {
+                        return if last == "len" { SemType::I32 } else { SemType::I64 };
+                    }
+                }
+                let bad_name = &src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
+                self.push_error_at(src, slice[i], format!("Table '{}' has no column '{}'", tdef.name, bad_name));
+                return SemType::Error;
+            } else if let SemType::Slice(_) = curr_ty {
+                let fname = &src[slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
+                if fname == "ptr" {
+                    return SemType::I64;
+                } else if fname == "len" {
+                    return SemType::I32;
+                } else {
+                    self.push_error_at(src, slice[i], format!("Cannot access field '{}' on slice", fname));
+                    return SemType::Error;
+                }
+            } else {
+                let fname = &src[slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
+                self.push_error_at(src, slice[i], format!("Cannot access field '{}' on variable '{}' of type {:?}", fname, var_name, curr_ty));
+                return SemType::Error;
+            }
+        } else {
+            curr_ty
+        }
+    }
+
     fn get_expr_root_ident<'a>(&self, arena: &AstArena, src: &'a str, expr_id: ExprId) -> Option<&'a str> {
         let mut curr = expr_id;
         loop {
@@ -4389,68 +4487,31 @@ impl FunctionValidator {
                         }
                     } else if let Some(idx) = self.find_var(src, name0) {
                         let var_ty = self.vars[idx].ty;
-                        match var_ty {
-                            SemType::FieldRef(sid) => {
-                                match name1 {
-                                    "name" => SemType::Str,
-                                    "offset" | "size" => SemType::I32,
-                                    "type_id" => SemType::U32,
-                                    "value" => {
-                                        if (sid as usize) < sema.structs.len() && !sema.structs[sid as usize].fields.is_empty() {
-                                            let sdef = &sema.structs[sid as usize];
-                                            let first_ty = sdef.fields[0].ty;
-                                            if sdef.fields.iter().all(|f| f.ty == first_ty) {
-                                                first_ty
-                                            } else {
-                                                SemType::I64
-                                            }
+                        if let SemType::FieldRef(sid) = var_ty {
+                            match name1 {
+                                "name" => SemType::Str,
+                                "offset" | "size" => SemType::I32,
+                                "type_id" => SemType::U32,
+                                "value" => {
+                                    if (sid as usize) < sema.structs.len() && !sema.structs[sid as usize].fields.is_empty() {
+                                        let sdef = &sema.structs[sid as usize];
+                                        let first_ty = sdef.fields[0].ty;
+                                        if sdef.fields.iter().all(|f| f.ty == first_ty) {
+                                            first_ty
                                         } else {
                                             SemType::I64
                                         }
-                                    }
-                                    _ => {
-                                        self.push_error_at(src, slice[1], format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
-                                        SemType::Error
-                                    }
-                                }
-                            }
-                            SemType::Struct(sid) => {
-                                let sdef = &sema.structs[sid as usize];
-                                if let Some(f) = sdef.get_field(name1) {
-                                    f.ty
-                                } else {
-                                    self.push_error_at(src, slice[1], format!("Struct '{}' has no field '{}'", sdef.name, name1));
-                                    SemType::Error
-                                }
-                            }
-                            SemType::Table(tid) => {
-                                if name1 == "rows" || name1 == "count" || name1 == "capacity" || name1 == "len" {
-                                    SemType::I32
-                                } else {
-                                    let tdef = &sema.tables[tid as usize];
-                                    if let Some(col) = tdef.columns.iter().find(|c| c.name == name1) {
-                                        let elem_id = sema.type_id_of(col.ty);
-                                        SemType::Slice(elem_id)
                                     } else {
-                                        self.push_error_at(src, slice[1], format!("Table '{}' has no column '{}'", tdef.name, name1));
-                                        SemType::Error
+                                        SemType::I64
                                     }
                                 }
-                            }
-                            SemType::Slice(_) => {
-                                if name1 == "ptr" {
-                                    SemType::I64
-                                } else if name1 == "len" {
-                                    SemType::I32
-                                } else {
+                                _ => {
                                     self.push_error_at(src, slice[1], format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
                                     SemType::Error
                                 }
                             }
-                            _ => {
-                                self.push_error_at(src, slice[1], format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
-                                SemType::Error
-                            }
+                        } else {
+                            self.resolve_path_from_var(sema, src, idx, slice, name0)
                         }
                     } else {
                         self.push_error_at(src, slice[0], format!("Unknown identifier '{}' in path '{}.{}'", name0, name0, name1));
@@ -4459,22 +4520,11 @@ impl FunctionValidator {
                 } else {
                     let name0 = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                     if let Some(idx) = self.find_var(src, name0) {
-                        let var_ty = self.vars[idx].ty;
-                        if let SemType::Table(tid) = var_ty {
-                            let mut col_parts = Vec::new();
-                            for sp in &slice[1..] {
-                                col_parts.push(&src[sp.0 as usize..sp.0 as usize + sp.1 as usize]);
-                            }
-                            let col_name = col_parts.join(".");
-                            let tdef = &sema.tables[tid as usize];
-                            if let Some(col) = tdef.columns.iter().find(|c| c.name == col_name) {
-                                let elem_id = sema.type_id_of(col.ty);
-                                return SemType::Slice(elem_id);
-                            }
-                        }
+                        self.resolve_path_from_var(sema, src, idx, slice, name0)
+                    } else {
+                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("Unrecognized path expression with {} components", slice.len()));
+                        SemType::Error
                     }
-                    self.push_error_at(src, self.expr_span(arena, expr_id), format!("Unrecognized path expression with {} components", slice.len()));
-                    SemType::Error
                 }
             }
             ExprKind::Call(callee, _) | ExprKind::NamedCall(callee, _) => {

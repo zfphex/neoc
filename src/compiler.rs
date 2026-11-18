@@ -528,6 +528,14 @@ impl<'a> Compiler<'a> {
         if (expr_id.0 as usize) >= self.arena.exprs.len() {
             return None;
         }
+        if matches!(
+            self.arena.exprs[expr_id.0 as usize],
+            ExprKind::MethodCall(..) | ExprKind::Call(..)
+        ) {
+            if let Some((_, fid, _)) = self.try_unravel_set_call(expr_id) {
+                return Some(self.sema.functions[fid as usize].ret_type);
+            }
+        }
         match self.arena.exprs[expr_id.0 as usize] {
             ExprKind::Ident(s, l) => {
                 let name = &self.src[s as usize..s as usize + l as usize];
@@ -601,32 +609,58 @@ impl<'a> Compiler<'a> {
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         return Some(SemType::Enum(eid));
                     }
-                    if let Some(SemType::Struct(sid)) = self.var_types.get(bname) {
-                        let sdef = self.sema.structs.get(*sid as usize)?;
-                        if let Some(f) = sdef.get_field(fname) {
-                            return Some(f.ty);
-                        }
-                    }
-                    if let Some(SemType::Slice(_)) = self.var_types.get(bname) {
-                        if fname == "ptr" {
-                            return Some(SemType::I64);
-                        } else if fname == "len" {
-                            return Some(SemType::I32);
-                        }
-                    }
-                    if let Some(SemType::Table(tid)) = self.var_types.get(bname) {
-                        if fname == "count"
-                            || fname == "rows"
-                            || fname == "capacity"
-                            || fname == "len"
-                        {
-                            return Some(SemType::I32);
-                        }
-                        if let Some(tdef) = self.sema.tables.get(*tid as usize) {
-                            if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
-                                let elem_id = self.sema.type_id_of(col.ty);
-                                return Some(SemType::Slice(elem_id));
+                }
+                if slice.len() >= 2 {
+                    let bname = &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
+                    if let Some(&var_ty) = self.var_types.get(bname) {
+                        let mut curr_ty = var_ty;
+                        let mut i = 1;
+                        while i < slice.len() {
+                            if let SemType::Struct(sid) = curr_ty {
+                                let f_name = &self.src[slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
+                                let sdef = self.sema.structs.get(sid as usize)?;
+                                if let Some(f) = sdef.get_field(f_name) {
+                                    curr_ty = f.ty;
+                                    i += 1;
+                                } else {
+                                    return None;
+                                }
+                            } else {
+                                break;
                             }
+                        }
+                        if i < slice.len() {
+                            if let SemType::Table(tid) = curr_ty {
+                                let tdef = self.sema.tables.get(tid as usize)?;
+                                let remaining = &slice[i..];
+                                if remaining.len() == 1 {
+                                    let col_name = &self.src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
+                                    if col_name == "rows" || col_name == "count" || col_name == "capacity" || col_name == "len" {
+                                        return Some(SemType::I32);
+                                    }
+                                }
+                                if let Some(col) = tdef.find_column_by_spans(self.src, remaining) {
+                                    let elem_id = self.sema.type_id_of(col.ty);
+                                    return Some(SemType::Slice(elem_id));
+                                } else if remaining.len() > 1 {
+                                    let last_sp = remaining.last().unwrap();
+                                    let last = &self.src[last_sp.0 as usize..last_sp.0 as usize + last_sp.1 as usize];
+                                    if (last == "len" || last == "ptr")
+                                        && tdef.find_column_by_spans(self.src, &remaining[..remaining.len() - 1]).is_some()
+                                    {
+                                        return if last == "len" { Some(SemType::I32) } else { Some(SemType::I64) };
+                                    }
+                                }
+                            } else if let SemType::Slice(_) = curr_ty {
+                                let f_name = &self.src[slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
+                                if f_name == "ptr" {
+                                    return Some(SemType::I64);
+                                } else if f_name == "len" {
+                                    return Some(SemType::I32);
+                                }
+                            }
+                        } else {
+                            return Some(curr_ty);
                         }
                     }
                 }
@@ -4556,6 +4590,119 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn emit_store_struct_field(
+        &mut self,
+        dest_reg: Reg,
+        offset: i32,
+        f_ty: SemType,
+        size: usize,
+        val_reg: Reg,
+    ) {
+        if let SemType::Struct(_) = f_ty {
+            let chunks = (size / 8) as i32;
+            for c in 0..chunks {
+                self.asm.mov_reg_mem(Reg::R10, val_reg, c * 8);
+                self.asm.mov_mem_reg(dest_reg, offset + c * 8, Reg::R10);
+            }
+            let rem = size % 8;
+            if rem >= 4 {
+                self.asm.mov_reg_mem32(Reg::R10, val_reg, (chunks * 8) as i32);
+                self.asm
+                    .mov_mem_reg32(dest_reg, offset + (chunks * 8), Reg::R10);
+            }
+            if rem % 4 >= 2 {
+                let roff = (chunks * 8) + if rem >= 4 { 4 } else { 0 };
+                self.asm.mov_reg_mem16(Reg::R10, val_reg, roff as i32);
+                self.asm.mov_mem_reg16(dest_reg, offset + roff, Reg::R10);
+            }
+            if rem % 2 == 1 {
+                let roff = (size - 1) as i32;
+                self.asm.mov_reg_mem8(Reg::R10, val_reg, roff);
+                self.asm.mov_mem_reg8(dest_reg, offset + roff, Reg::R10);
+            }
+        } else if size == 16 {
+            self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
+            self.asm.mov_mem_reg(dest_reg, offset, Reg::R10);
+            self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
+            self.asm.mov_mem_reg(dest_reg, offset + 8, Reg::R10);
+        } else if size == 1 {
+            self.asm.mov_mem_reg8(dest_reg, offset, val_reg);
+        } else if size == 2 {
+            self.asm.mov_mem_reg16(dest_reg, offset, val_reg);
+        } else if size <= 4 {
+            self.asm.mov_mem_reg32(dest_reg, offset, val_reg);
+        } else {
+            self.asm.mov_mem_reg(dest_reg, offset, val_reg);
+        }
+    }
+
+    fn emit_assign_op_to_mem(
+        &mut self,
+        dest_reg: Reg,
+        offset: i32,
+        op: Option<BinaryOp>,
+        target_ty: Option<SemType>,
+        size: usize,
+        val_reg: Reg,
+    ) {
+        let is_f64 = target_ty == Some(SemType::F64);
+        let is_f32 = target_ty == Some(SemType::F32);
+        match op {
+            Some(bop) => {
+                if size <= 4 {
+                    self.asm.mov_reg_mem32(Reg::R10, dest_reg, offset);
+                } else {
+                    self.asm.mov_reg_mem(Reg::R10, dest_reg, offset);
+                }
+                if is_f64 {
+                    self.asm.movq_xmm_reg(0, Reg::R10);
+                    self.asm.movq_xmm_reg(1, val_reg);
+                    match bop {
+                        BinaryOp::Add => self.asm.addsd(0, 1),
+                        BinaryOp::Sub => self.asm.subsd(0, 1),
+                        BinaryOp::Mul => self.asm.mulsd(0, 1),
+                        BinaryOp::Div => self.asm.divsd(0, 1),
+                        _ => {}
+                    }
+                    self.asm.movq_reg_xmm(Reg::R10, 0);
+                    self.asm.mov_mem_reg(dest_reg, offset, Reg::R10);
+                } else if is_f32 {
+                    self.asm.movd_xmm_reg(0, Reg::R10);
+                    self.asm.movd_xmm_reg(1, val_reg);
+                    match bop {
+                        BinaryOp::Add => self.asm.addss(0, 1),
+                        BinaryOp::Sub => self.asm.subss(0, 1),
+                        BinaryOp::Mul => self.asm.mulss(0, 1),
+                        BinaryOp::Div => self.asm.divss(0, 1),
+                        _ => {}
+                    }
+                    self.asm.movd_reg_xmm(Reg::R10, 0);
+                    self.asm.mov_mem_reg32(dest_reg, offset, Reg::R10);
+                } else {
+                    match bop {
+                        BinaryOp::Add => self.asm.add_reg_reg(Reg::R10, val_reg),
+                        BinaryOp::Sub => self.asm.sub_reg_reg(Reg::R10, val_reg),
+                        BinaryOp::Mul => self.asm.imul_reg_reg(Reg::R10, val_reg),
+                        _ => {}
+                    }
+                    if size == 1 {
+                        self.asm.mov_mem_reg8(dest_reg, offset, Reg::R10);
+                    } else if size == 2 {
+                        self.asm.mov_mem_reg16(dest_reg, offset, Reg::R10);
+                    } else if size <= 4 {
+                        self.asm.mov_mem_reg32(dest_reg, offset, Reg::R10);
+                    } else {
+                        self.asm.mov_mem_reg(dest_reg, offset, Reg::R10);
+                    }
+                }
+            }
+            None => {
+                let f_ty = target_ty.unwrap_or(SemType::I64);
+                self.emit_store_struct_field(dest_reg, offset, f_ty, size, val_reg);
+            }
+        }
+    }
+
     fn compile_stmt(&mut self, stmt_id: StmtId) {
         match self.arena.stmts[stmt_id.0 as usize] {
             StmtKind::VarDecl { name, ty, init, .. } => {
@@ -4725,94 +4872,67 @@ impl<'a> Compiler<'a> {
                     }
                 } else if let ExprKind::Path(spans) = self.arena.exprs[target.0 as usize] {
                     let slice = self.arena.span_slice(spans);
-                    if slice.len() == 2 {
+                    if slice.len() >= 2 {
                         let bname = &self.src
                             [slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                        let fname = &self.src
-                            [slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                        let sname = if let Some(SemType::Struct(sid)) = self.var_types.get(bname) {
-                            self.sema
-                                .structs
-                                .get(*sid as usize)
-                                .map(|s| s.name.as_str())
-                        } else {
-                            self.sema.struct_map.get(bname).and_then(|&sid| {
-                                self.sema.structs.get(sid as usize).map(|s| s.name.as_str())
-                            })
-                        };
-                        let (offset, size) = self.sema.find_field(sname, fname);
-                        let b_reg = if let Some(&loc) = self.var_map.get(bname) {
-                            match loc {
+                        if let Some(&loc) = self.var_map.get(bname) {
+                            let mut b_reg = match loc {
                                 VarLoc::Register(r) => r,
                                 VarLoc::Stack(off) => {
                                     self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -off);
                                     Reg::R11
                                 }
+                            };
+                            let mut curr_ty = self.var_types.get(bname).copied();
+                            if curr_ty.is_none() && slice.len() == 2 {
+                                let fname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                                let (offset, size) = self.sema.find_field(None, fname);
+                                self.emit_assign_op_to_mem(b_reg, offset as i32, op, target_ty, size, val_reg);
+                                return;
                             }
-                        } else {
-                            Reg::R11
-                        };
-                        let is_f64 = target_ty == Some(SemType::F64);
-                        let is_f32 = target_ty == Some(SemType::F32);
-                        match op {
-                            Some(bop) => {
-                                if size <= 4 {
-                                    self.asm.mov_reg_mem32(Reg::R10, b_reg, offset as i32);
-                                } else {
-                                    self.asm.mov_reg_mem(Reg::R10, b_reg, offset as i32);
-                                }
-                                if is_f64 {
-                                    self.asm.movq_xmm_reg(0, Reg::R10);
-                                    self.asm.movq_xmm_reg(1, val_reg);
-                                    match bop {
-                                        BinaryOp::Add => self.asm.addsd(0, 1),
-                                        BinaryOp::Sub => self.asm.subsd(0, 1),
-                                        BinaryOp::Mul => self.asm.mulsd(0, 1),
-                                        BinaryOp::Div => self.asm.divsd(0, 1),
-                                        _ => {}
-                                    }
-                                    self.asm.movq_reg_xmm(Reg::R10, 0);
-                                    self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
-                                } else if is_f32 {
-                                    self.asm.movd_xmm_reg(0, Reg::R10);
-                                    self.asm.movd_xmm_reg(1, val_reg);
-                                    match bop {
-                                        BinaryOp::Add => self.asm.addss(0, 1),
-                                        BinaryOp::Sub => self.asm.subss(0, 1),
-                                        BinaryOp::Mul => self.asm.mulss(0, 1),
-                                        BinaryOp::Div => self.asm.divss(0, 1),
-                                        _ => {}
-                                    }
-                                    self.asm.movd_reg_xmm(Reg::R10, 0);
-                                    self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R10);
-                                } else {
-                                    match bop {
-                                        BinaryOp::Add => self.asm.add_reg_reg(Reg::R10, val_reg),
-                                        BinaryOp::Sub => self.asm.sub_reg_reg(Reg::R10, val_reg),
-                                        BinaryOp::Mul => self.asm.imul_reg_reg(Reg::R10, val_reg),
-                                        _ => {}
-                                    }
-                                    if size <= 4 {
-                                        self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R10);
+                            let mut i = 1;
+                            while i + 1 < slice.len() {
+                                if let Some(SemType::Struct(sid)) = curr_ty {
+                                    let fname = &self.src
+                                        [slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
+                                    let (offset, _) = self.sema.find_field_by_id(sid, fname);
+                                    if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                                        if let Some(f) = sdef.get_field(fname) {
+                                            curr_ty = Some(f.ty);
+                                            match f.ty {
+                                                SemType::Struct(_) => {
+                                                    self.asm.lea_reg_mem(Reg::R11, b_reg, offset as i32);
+                                                    b_reg = Reg::R11;
+                                                    i += 1;
+                                                }
+                                                _ => {
+                                                    i += 1;
+                                                    break;
+                                                }
+                                            }
+                                        } else {
+                                            break;
+                                        }
                                     } else {
-                                        self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
+                                        break;
                                     }
+                                } else {
+                                    break;
                                 }
                             }
-                            None => {
-                                if size == 16 {
-                                    self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
-                                    self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
-                                    self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
-                                    self.asm.mov_mem_reg(b_reg, (offset + 8) as i32, Reg::R10);
-                                } else if size == 1 {
-                                    self.asm.mov_mem_reg8(b_reg, offset as i32, val_reg);
-                                } else if size == 2 {
-                                    self.asm.mov_mem_reg16(b_reg, offset as i32, val_reg);
-                                } else if size <= 4 {
-                                    self.asm.mov_mem_reg32(b_reg, offset as i32, val_reg);
-                                } else {
-                                    self.asm.mov_mem_reg(b_reg, offset as i32, val_reg);
+                            if i + 1 == slice.len() {
+                                if let Some(SemType::Struct(sid)) = curr_ty {
+                                    let fname = &self.src
+                                        [slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
+                                    let (offset, size) = self.sema.find_field_by_id(sid, fname);
+                                    self.emit_assign_op_to_mem(
+                                        b_reg,
+                                        offset as i32,
+                                        op,
+                                        target_ty,
+                                        size,
+                                        val_reg,
+                                    );
                                 }
                             }
                         }
@@ -4842,78 +4962,14 @@ impl<'a> Compiler<'a> {
                                     };
                                     let size = field.size;
                                     let offset = field.offset;
-                                    let is_f64 = target_ty == Some(SemType::F64);
-                                    let is_f32 = target_ty == Some(SemType::F32);
-                                    match op {
-                                        Some(bop) => {
-                                            if size == 1 {
-                                                self.asm.mov_reg_mem8(Reg::R10, b_reg, offset as i32);
-                                            } else if size == 2 {
-                                                self.asm.mov_reg_mem16(Reg::R10, b_reg, offset as i32);
-                                            } else if size <= 4 {
-                                                self.asm.mov_reg_mem32(Reg::R10, b_reg, offset as i32);
-                                            } else {
-                                                self.asm.mov_reg_mem(Reg::R10, b_reg, offset as i32);
-                                            }
-                                            if is_f64 {
-                                                self.asm.movq_xmm_reg(0, Reg::R10);
-                                                self.asm.movq_xmm_reg(1, val_reg);
-                                                match bop {
-                                                    BinaryOp::Add => self.asm.addsd(0, 1),
-                                                    BinaryOp::Sub => self.asm.subsd(0, 1),
-                                                    BinaryOp::Mul => self.asm.mulsd(0, 1),
-                                                    BinaryOp::Div => self.asm.divsd(0, 1),
-                                                    _ => {}
-                                                }
-                                                self.asm.movq_reg_xmm(Reg::R10, 0);
-                                                self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
-                                            } else if is_f32 {
-                                                self.asm.movd_xmm_reg(0, Reg::R10);
-                                                self.asm.movd_xmm_reg(1, val_reg);
-                                                match bop {
-                                                    BinaryOp::Add => self.asm.addss(0, 1),
-                                                    BinaryOp::Sub => self.asm.subss(0, 1),
-                                                    BinaryOp::Mul => self.asm.mulss(0, 1),
-                                                    BinaryOp::Div => self.asm.divss(0, 1),
-                                                    _ => {}
-                                                }
-                                                self.asm.movd_reg_xmm(Reg::R10, 0);
-                                                self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R10);
-                                            } else {
-                                                match bop {
-                                                    BinaryOp::Add => self.asm.add_reg_reg(Reg::R10, val_reg),
-                                                    BinaryOp::Sub => self.asm.sub_reg_reg(Reg::R10, val_reg),
-                                                    BinaryOp::Mul => self.asm.imul_reg_reg(Reg::R10, val_reg),
-                                                    _ => {}
-                                                }
-                                                if size == 1 {
-                                                    self.asm.mov_mem_reg8(b_reg, offset as i32, Reg::R10);
-                                                } else if size == 2 {
-                                                    self.asm.mov_mem_reg16(b_reg, offset as i32, Reg::R10);
-                                                } else if size <= 4 {
-                                                    self.asm.mov_mem_reg32(b_reg, offset as i32, Reg::R10);
-                                                } else {
-                                                    self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
-                                                }
-                                            }
-                                        }
-                                        None => {
-                                            if size == 16 {
-                                                self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
-                                                self.asm.mov_mem_reg(b_reg, offset as i32, Reg::R10);
-                                                self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
-                                                self.asm.mov_mem_reg(b_reg, (offset + 8) as i32, Reg::R10);
-                                            } else if size == 1 {
-                                                self.asm.mov_mem_reg8(b_reg, offset as i32, val_reg);
-                                            } else if size == 2 {
-                                                self.asm.mov_mem_reg16(b_reg, offset as i32, val_reg);
-                                            } else if size <= 4 {
-                                                self.asm.mov_mem_reg32(b_reg, offset as i32, val_reg);
-                                            } else {
-                                                self.asm.mov_mem_reg(b_reg, offset as i32, val_reg);
-                                            }
-                                        }
-                                    }
+                                    self.emit_assign_op_to_mem(
+                                        b_reg,
+                                        offset as i32,
+                                        op,
+                                        target_ty,
+                                        size,
+                                        val_reg,
+                                    );
                                 }
                             }
                         }
@@ -7769,12 +7825,13 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_reg_imm64(Reg::Rax, 0);
                         Reg::Rax
                     }
-                } else if slice.len() == 2 {
+                } else if slice.len() >= 2 {
                     let ename =
                         &self.src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                     let vname =
                         &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                    if let Some(unroll) = self.find_active_unroll(ename).cloned() {
+                    if slice.len() == 2 {
+                        if let Some(unroll) = self.find_active_unroll(ename).cloned() {
                         let fname_copy = unroll.field_name.clone();
                         let foff = unroll.field_offset;
                         let fsz = unroll.field_size;
@@ -7841,70 +7898,187 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_reg_reg(Reg::Rax, Reg::Rdx);
                             return Reg::Rax;
                         }
-                    } else if let Some(&loc) = self.var_map.get(ename) {
-                        let b_reg = match loc {
+                    }
+                }
+                if let Some(&loc) = self.var_map.get(ename) {
+                        let mut b_reg = match loc {
                             VarLoc::Register(r) => r,
                             VarLoc::Stack(off) => {
                                 self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -off);
                                 Reg::R11
                             }
                         };
-                        if let Some(SemType::Table(tid)) = self.var_types.get(ename) {
-                            if vname == "count" || vname == "rows" || vname == "len" {
-                                self.asm.mov_reg_mem32(Reg::Rax, b_reg, 0);
-                                return Reg::Rax;
-                            } else if vname == "capacity" {
-                                self.asm.mov_reg_mem32(Reg::Rax, b_reg, 4);
-                                return Reg::Rax;
+                        let mut curr_ty = self.var_types.get(ename).copied();
+                        if curr_ty.is_none() && slice.len() == 2 {
+                            let fname = &self.src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
+                            let (offset, size) = self.sema.find_field(None, fname);
+                            if size == 16 {
+                                self.asm.lea_reg_mem(Reg::Rax, b_reg, offset as i32);
+                            } else if size == 1 {
+                                self.asm.mov_reg_mem8(Reg::Rax, b_reg, offset as i32);
+                            } else if size == 2 {
+                                self.asm.mov_reg_mem16(Reg::Rax, b_reg, offset as i32);
+                            } else if size <= 4 {
+                                self.asm.mov_reg_mem32(Reg::Rax, b_reg, offset as i32);
+                            } else {
+                                self.asm.mov_reg_mem(Reg::Rax, b_reg, offset as i32);
                             }
-                            if let Some(tdef) = self.sema.tables.get(*tid as usize) {
-                                if let Some(col) = tdef.columns.iter().find(|c| c.name == vname) {
-                                    let col_bit = col.bit_idx;
-                                    self.asm.mov_reg_mem(Reg::R10, b_reg, 32);
-                                    self.asm
-                                        .mov_reg_mem(Reg::R10, Reg::R10, (col_bit as i32) * 8);
-                                    self.asm.mov_reg_mem32(Reg::R11, b_reg, 4);
-                                    let off = self.reg_alloc.alloc_stack_bytes(16);
-                                    self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -off);
-                                    self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
-                                    self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R11);
-                                    self.asm.mov_reg_reg(Reg::Rax, Reg::Rdx);
+                            return Reg::Rax;
+                        }
+                        let mut i = 1;
+                        while i < slice.len() {
+                            if let Some(SemType::Struct(sid)) = curr_ty {
+                                let fname = &self.src
+                                    [slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
+                                let (offset, size) = self.sema.find_field_by_id(sid, fname);
+                                if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                                    if let Some(f) = sdef.get_field(fname) {
+                                        curr_ty = Some(f.ty);
+                                        match f.ty {
+                                            SemType::Struct(_) => {
+                                                self.asm.lea_reg_mem(Reg::R11, b_reg, offset as i32);
+                                                b_reg = Reg::R11;
+                                                i += 1;
+                                            }
+                                            SemType::Table(_) => {
+                                                self.asm.mov_reg_mem(Reg::R11, b_reg, offset as i32);
+                                                b_reg = Reg::R11;
+                                                i += 1;
+                                                break;
+                                            }
+                                            SemType::Slice(_) => {
+                                                self.asm.lea_reg_mem(Reg::R11, b_reg, offset as i32);
+                                                b_reg = Reg::R11;
+                                                i += 1;
+                                                break;
+                                            }
+                                            _ => {
+                                                if i + 1 == slice.len() {
+                                                    if size == 16 {
+                                                        self.asm
+                                                            .lea_reg_mem(Reg::Rax, b_reg, offset as i32);
+                                                    } else if size == 1 {
+                                                        self.asm.mov_reg_mem8(
+                                                            Reg::Rax,
+                                                            b_reg,
+                                                            offset as i32,
+                                                        );
+                                                    } else if size == 2 {
+                                                        self.asm.mov_reg_mem16(
+                                                            Reg::Rax,
+                                                            b_reg,
+                                                            offset as i32,
+                                                        );
+                                                    } else if size <= 4 {
+                                                        self.asm.mov_reg_mem32(
+                                                            Reg::Rax,
+                                                            b_reg,
+                                                            offset as i32,
+                                                        );
+                                                    } else {
+                                                        self.asm
+                                                            .mov_reg_mem(Reg::Rax, b_reg, offset as i32);
+                                                    }
+                                                    return Reg::Rax;
+                                                }
+                                                i += 1;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        if i < slice.len() {
+                            if let Some(SemType::Table(tid)) = curr_ty {
+                                let tdef = self.sema.tables.get(tid as usize);
+                                let remaining = &slice[i..];
+                                if remaining.len() == 1 {
+                                    let col_name = &self.src[remaining[0].0 as usize
+                                        ..remaining[0].0 as usize + remaining[0].1 as usize];
+                                    if col_name == "count" || col_name == "rows" || col_name == "len" {
+                                        self.asm.mov_reg_mem32(Reg::Rax, b_reg, 0);
+                                        return Reg::Rax;
+                                    } else if col_name == "capacity" {
+                                        self.asm.mov_reg_mem32(Reg::Rax, b_reg, 4);
+                                        return Reg::Rax;
+                                    }
+                                }
+                                if let Some(tdef) = tdef {
+                                    let (col, is_slice_prop, is_slice_len) =
+                                        if let Some(col) = tdef.find_column_by_spans(self.src, remaining) {
+                                            (Some(col), false, false)
+                                        } else if remaining.len() > 1 {
+                                            let last_sp = remaining.last().unwrap();
+                                            let last = &self.src[last_sp.0 as usize
+                                                ..last_sp.0 as usize + last_sp.1 as usize];
+                                            if last == "len" || last == "ptr" {
+                                                let col_opt = tdef.find_column_by_spans(
+                                                    self.src,
+                                                    &remaining[..remaining.len() - 1],
+                                                );
+                                                (col_opt, true, last == "len")
+                                            } else {
+                                                (None, false, false)
+                                            }
+                                        } else {
+                                            (None, false, false)
+                                        };
+                                    if let Some(col) = col {
+                                        if is_slice_prop {
+                                            if is_slice_len {
+                                                self.asm.mov_reg_mem32(Reg::Rax, b_reg, 4);
+                                                return Reg::Rax;
+                                            } else {
+                                                let col_bit = col.bit_idx;
+                                                self.asm.mov_reg_mem(Reg::R10, b_reg, 32);
+                                                self.asm.mov_reg_mem(
+                                                    Reg::Rax,
+                                                    Reg::R10,
+                                                    (col_bit as i32) * 8,
+                                                );
+                                                return Reg::Rax;
+                                            }
+                                        }
+                                        let col_bit = col.bit_idx;
+                                        self.asm.mov_reg_mem(Reg::R10, b_reg, 32);
+                                        self.asm.mov_reg_mem(
+                                            Reg::R10,
+                                            Reg::R10,
+                                            (col_bit as i32) * 8,
+                                        );
+                                        self.asm.mov_reg_mem32(Reg::R11, b_reg, 4);
+                                        let off = self.reg_alloc.alloc_stack_bytes(16);
+                                        self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -off);
+                                        self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
+                                        self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R11);
+                                        self.asm.mov_reg_reg(Reg::Rax, Reg::Rdx);
+                                        return Reg::Rax;
+                                    }
+                                }
+                            } else if let Some(SemType::Slice(_)) = curr_ty {
+                                let fname = &self.src[slice[i].0 as usize
+                                    ..slice[i].0 as usize + slice[i].1 as usize];
+                                if fname == "ptr" {
+                                    self.asm.mov_reg_mem(Reg::Rax, b_reg, 0);
+                                    return Reg::Rax;
+                                } else if fname == "len" {
+                                    self.asm.mov_reg_mem(Reg::Rax, b_reg, 8);
                                     return Reg::Rax;
                                 }
                             }
-                        }
-                        if let Some(SemType::Slice(_)) = self.var_types.get(ename) {
-                            if vname == "ptr" {
-                                self.asm.mov_reg_mem(Reg::Rax, b_reg, 0);
-                                return Reg::Rax;
-                            } else if vname == "len" {
-                                self.asm.mov_reg_mem(Reg::Rax, b_reg, 8);
-                                return Reg::Rax;
+                        } else {
+                            if b_reg != Reg::Rax {
+                                self.asm.mov_reg_reg(Reg::Rax, b_reg);
                             }
+                            return Reg::Rax;
                         }
-                        let sname = if let Some(SemType::Struct(sid)) = self.var_types.get(ename) {
-                            self.sema
-                                .structs
-                                .get(*sid as usize)
-                                .map(|s| s.name.as_str())
-                        } else {
-                            self.sema.struct_map.get(ename).and_then(|&sid| {
-                                self.sema.structs.get(sid as usize).map(|s| s.name.as_str())
-                            })
-                        };
-                        let (offset, size) = self.sema.find_field(sname, vname);
-                        if size == 16 {
-                            self.asm.lea_reg_mem(Reg::Rax, b_reg, offset as i32);
-                        } else if size == 1 {
-                            self.asm.mov_reg_mem8(Reg::Rax, b_reg, offset as i32);
-                        } else if size == 2 {
-                            self.asm.mov_reg_mem16(Reg::Rax, b_reg, offset as i32);
-                        } else if size <= 4 {
-                            self.asm.mov_reg_mem32(Reg::Rax, b_reg, offset as i32);
-                        } else {
-                            self.asm.mov_reg_mem(Reg::Rax, b_reg, offset as i32);
-                        }
-                        return Reg::Rax;
                     }
                     self.asm.mov_reg_imm64(Reg::Rax, 0);
                     Reg::Rax
@@ -9064,21 +9238,7 @@ impl<'a> Compiler<'a> {
                                 let size = f.ty.size_bytes(&self.sema);
                                 let val_reg = self.compile_expr_with_type(arg, Some(f.ty));
                                 self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
-                                if size == 16 {
-                                    self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
-                                    self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, Reg::R10);
-                                    self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
-                                    self.asm
-                                        .mov_mem_reg(Reg::Rdx, (f.offset + 8) as i32, Reg::R10);
-                                } else if size == 1 {
-                                    self.asm.mov_mem_reg8(Reg::Rdx, f.offset as i32, val_reg);
-                                } else if size == 2 {
-                                    self.asm.mov_mem_reg16(Reg::Rdx, f.offset as i32, val_reg);
-                                } else if size <= 4 {
-                                    self.asm.mov_mem_reg32(Reg::Rdx, f.offset as i32, val_reg);
-                                } else {
-                                    self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, val_reg);
-                                }
+                                self.emit_store_struct_field(Reg::Rdx, f.offset as i32, f.ty, size, val_reg);
                             }
                         }
                         self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
@@ -9451,20 +9611,7 @@ impl<'a> Compiler<'a> {
                                         let size = f.ty.size_bytes(&self.sema);
                                         let val_reg = self.compile_expr_with_type(a.value, Some(f.ty));
                                         self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
-                                        if size == 16 {
-                                            self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
-                                            self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, Reg::R10);
-                                            self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
-                                            self.asm.mov_mem_reg(Reg::Rdx, (f.offset + 8) as i32, Reg::R10);
-                                        } else if size == 1 {
-                                            self.asm.mov_mem_reg8(Reg::Rdx, f.offset as i32, val_reg);
-                                        } else if size == 2 {
-                                            self.asm.mov_mem_reg16(Reg::Rdx, f.offset as i32, val_reg);
-                                        } else if size <= 4 {
-                                            self.asm.mov_mem_reg32(Reg::Rdx, f.offset as i32, val_reg);
-                                        } else {
-                                            self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, val_reg);
-                                        }
+                                        self.emit_store_struct_field(Reg::Rdx, f.offset as i32, f.ty, size, val_reg);
                                     }
                                     pos_idx += 1;
                                     continue;
@@ -9478,24 +9625,7 @@ impl<'a> Compiler<'a> {
                                     let size = f.size;
                                     let val_reg = self.compile_expr_with_type(a.value, Some(f.ty));
                                     self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
-                                    if size == 16 {
-                                        self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
-                                        self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, Reg::R10);
-                                        self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
-                                        self.asm.mov_mem_reg(
-                                            Reg::Rdx,
-                                            (f.offset + 8) as i32,
-                                            Reg::R10,
-                                        );
-                                    } else if size == 1 {
-                                        self.asm.mov_mem_reg8(Reg::Rdx, f.offset as i32, val_reg);
-                                    } else if size == 2 {
-                                        self.asm.mov_mem_reg16(Reg::Rdx, f.offset as i32, val_reg);
-                                    } else if size <= 4 {
-                                        self.asm.mov_mem_reg32(Reg::Rdx, f.offset as i32, val_reg);
-                                    } else {
-                                        self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, val_reg);
-                                    }
+                                    self.emit_store_struct_field(Reg::Rdx, f.offset as i32, f.ty, size, val_reg);
                                 }
                             }
                             self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
@@ -9612,21 +9742,7 @@ impl<'a> Compiler<'a> {
                                 let size = f.size;
                                 let val_reg = self.compile_expr_with_type(a.value, Some(f.ty));
                                 self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -struct_off);
-                                if size == 16 {
-                                    self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
-                                    self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, Reg::R10);
-                                    self.asm.mov_reg_mem(Reg::R10, val_reg, 8);
-                                    self.asm
-                                        .mov_mem_reg(Reg::Rdx, (f.offset + 8) as i32, Reg::R10);
-                                } else if size == 1 {
-                                    self.asm.mov_mem_reg8(Reg::Rdx, f.offset as i32, val_reg);
-                                } else if size == 2 {
-                                    self.asm.mov_mem_reg16(Reg::Rdx, f.offset as i32, val_reg);
-                                } else if size <= 4 {
-                                    self.asm.mov_mem_reg32(Reg::Rdx, f.offset as i32, val_reg);
-                                } else {
-                                    self.asm.mov_mem_reg(Reg::Rdx, f.offset as i32, val_reg);
-                                }
+                                self.emit_store_struct_field(Reg::Rdx, f.offset as i32, f.ty, size, val_reg);
                             }
                         }
                         self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -struct_off);
