@@ -1864,7 +1864,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
-        self.emit_u32(0x4E20DC00 | (vm << 16) | (vn << 5) | vd);
+        self.emit_u32(0x6E20DC00 | (vm << 16) | (vn << 5) | vd);
         if self.record_asm { self.record(s, "fmul", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
@@ -1873,8 +1873,26 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
-        self.emit_u32(0x4E20FC00 | (vm << 16) | (vn << 5) | vd);
+        self.emit_u32(0x6E20FC00 | (vm << 16) | (vn << 5) | vd);
         if self.record_asm { self.record(s, "fdiv", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+    }
+
+    pub fn neon_fmin(&mut self, dst: u8, src1: u8, src2: u8) {
+        let s = self.code.len();
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4EA0F400 | (vm << 16) | (vn << 5) | vd);
+        if self.record_asm { self.record(s, "fmin", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
+    }
+
+    pub fn neon_fmax(&mut self, dst: u8, src1: u8, src2: u8) {
+        let s = self.code.len();
+        let vd = (dst & 31) as u32;
+        let vn = (src1 & 31) as u32;
+        let vm = (src2 & 31) as u32;
+        self.emit_u32(0x4E20F400 | (vm << 16) | (vn << 5) | vd);
+        if self.record_asm { self.record(s, "fmax", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
     pub fn neon_mov(&mut self, dst: u8, src: u8) {
@@ -2046,7 +2064,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
-        self.emit_u32(0x4EE08400 | (vm << 16) | (vn << 5) | vd);
+        self.emit_u32(0x6EA08400 | (vm << 16) | (vn << 5) | vd);
         if self.record_asm { self.record(s, "sub", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 
@@ -2055,7 +2073,7 @@ impl Arm64Assembler {
         let vd = (dst & 31) as u32;
         let vn = (src1 & 31) as u32;
         let vm = (src2 & 31) as u32;
-        self.emit_u32(0x4E209C00 | (vm << 16) | (vn << 5) | vd);
+        self.emit_u32(0x4EA09C00 | (vm << 16) | (vn << 5) | vd);
         if self.record_asm { self.record(s, "mul", format_args!("v{}.4s, v{}.4s, v{}.4s", dst, src1, src2)); }
     }
 

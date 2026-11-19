@@ -319,9 +319,10 @@ impl<'a> Parser<'a> {
 
     fn parse_decl(&mut self, arena: &mut AstArena) -> Option<DeclId> {
         match self.peek() {
+            TokenKind::At => self.parse_at_decl(arena),
             TokenKind::Use => self.parse_use(arena),
             TokenKind::Const => self.parse_const_decl(arena),
-            TokenKind::Struct => self.parse_struct(arena),
+            TokenKind::Struct => self.parse_struct(arena, false),
             TokenKind::Enum => self.parse_enum(arena),
             TokenKind::Flags => self.parse_flags(arena),
             TokenKind::Fn => self.parse_fn(arena),
@@ -368,7 +369,27 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn parse_struct(&mut self, arena: &mut AstArena) -> Option<DeclId> {
+    fn parse_at_decl(&mut self, arena: &mut AstArena) -> Option<DeclId> {
+        self.advance();
+        if !self.expect(TokenKind::Ident) {
+            return None;
+        }
+        let tag = self.tokens[self.pos - 1].as_str(self.src);
+        if tag == "simd" {
+            self.skip_newlines();
+            if self.peek() == TokenKind::Struct {
+                self.parse_struct(arena, true)
+            } else {
+                self.cold_error("Expected 'struct' after '@simd'");
+                None
+            }
+        } else {
+            self.cold_error(format!("Unknown attribute '@{}'", tag));
+            None
+        }
+    }
+
+    fn parse_struct(&mut self, arena: &mut AstArena, is_simd: bool) -> Option<DeclId> {
         self.advance();
         let name_span = self.span();
         self.expect(TokenKind::Ident);
@@ -418,6 +439,7 @@ impl<'a> Parser<'a> {
         Some(arena.alloc_decl(DeclKind::Struct {
             name: name_span,
             fields,
+            is_simd,
         }))
     }
 

@@ -114,7 +114,7 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                     add_type_spans(&analysis.arena, &analysis.sema, &analysis.combined_src, *t, &mut span_types);
                 }
             }
-            DeclKind::Struct { name, fields } => {
+            DeclKind::Struct { name, fields, .. } => {
                 span_types.insert(*name, (3, 0)); // struct
                 for f in analysis.arena.param_slice(*fields) {
                     span_types.insert(f.name, (6, 0)); // property / struct field

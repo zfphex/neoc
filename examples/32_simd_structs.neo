@@ -1,0 +1,143 @@
+# ------------------------------------------------------------------------------
+# 32. Hardware Vectorized Structs (@simd)
+# ------------------------------------------------------------------------------
+# Demonstrates @simd decorator on 128-bit homogeneous numeric structs.
+# In NeoLang, marking a struct with @simd maps it directly to hardware vector
+# registers (ARM64 NEON Q0-Q31, x86-64 XMM0-XMM15):
+#   - Single-instruction component-wise arithmetic (+, -, *, /)
+#   - Fast scalar broadcast multiplication and division
+#   - Constant-time 16-byte vector equality & inequality (==, !=)
+#   - In-place lane field mutation
+#   - Direct register calling convention & multi-return passing
+# ------------------------------------------------------------------------------
+
+@simd
+struct Rect:
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+
+@simd
+struct Vec4:
+    x: f32 = 0.0
+    y: f32 = 0.0
+    z: f32 = 0.0
+    w: f32 = 0.0
+
+@simd
+struct IVec4:
+    x: i32 = 0
+    y: i32 = 0
+    z: i32 = 0
+    w: i32 = 0
+
+# Split a rectangle horizontally into two sub-rectangles using vector math
+fn split_h(r: Rect, split_w: f32) -> (Rect, Rect):
+    left = Rect(r.x, r.y, split_w, r.h)
+    right = Rect(r.x + split_w, r.y, r.w - split_w, r.h)
+    return left, right
+
+# Offset and scale geometry in one pass
+fn transform_box(r: Rect, offset: Rect, scale: f32) -> Rect:
+    return (r + offset) * scale
+
+fn main() -> i32:
+    print("=== 1. Direct Construction & Field Access ===")
+    r1 = Rect(10.0, 20.0, 100.0, 50.0)
+    print("r1: [x: %, y: %, w: %, h: %]", r1.x, r1.y, r1.w, r1.h)
+    if r1.x != 10.0 || r1.y != 20.0 || r1.w != 100.0 || r1.h != 50.0:
+        return 1
+
+    print()
+    print("=== 2. Component-Wise Vector Arithmetic (+, -, *, /) ===")
+    # Each operation compiles to a single 128-bit NEON instruction (fadd, fsub, fmul, fdiv)
+    delta = Rect(5.0, 5.0, 10.0, 10.0)
+    r_add = r1 + delta
+    print("r1 + delta: [x: %, y: %, w: %, h: %]", r_add.x, r_add.y, r_add.w, r_add.h)
+    if r_add.x != 15.0 || r_add.y != 25.0 || r_add.w != 110.0 || r_add.h != 60.0:
+        return 2
+
+    r_sub = r_add - delta
+    print("r_add - delta: [x: %, y: %, w: %, h: %]", r_sub.x, r_sub.y, r_sub.w, r_sub.h)
+    if r_sub != r1:
+        return 3
+
+    weights = Rect(2.0, 3.0, 0.5, 4.0)
+    r_mul = r1 * weights
+    print("r1 * weights: [x: %, y: %, w: %, h: %]", r_mul.x, r_mul.y, r_mul.w, r_mul.h)
+    if r_mul.x != 20.0 || r_mul.y != 60.0 || r_mul.w != 50.0 || r_mul.h != 200.0:
+        return 4
+
+    r_div = r_mul / weights
+    print("r_mul / weights: [x: %, y: %, w: %, h: %]", r_div.x, r_div.y, r_div.w, r_div.h)
+    if r_div != r1:
+        return 5
+
+    print()
+    print("=== 3. Scalar Broadcast Multiplication & Division ===")
+    # The scalar is broadcast across all 4 vector lanes in a single instruction
+    scaled = r1 * 2.0
+    print("r1 * 2.0: [x: %, y: %, w: %, h: %]", scaled.x, scaled.y, scaled.w, scaled.h)
+    if scaled.x != 20.0 || scaled.y != 40.0 || scaled.w != 200.0 || scaled.h != 100.0:
+        return 6
+
+    # Commutative: scalar on left
+    scaled_left = 0.5 * scaled
+    print("0.5 * scaled: [x: %, y: %, w: %, h: %]", scaled_left.x, scaled_left.y, scaled_left.w, scaled_left.h)
+    if scaled_left != r1:
+        return 7
+
+    halved = r1 / 2.0
+    print("r1 / 2.0: [x: %, y: %, w: %, h: %]", halved.x, halved.y, halved.w, halved.h)
+    if halved.x != 5.0 || halved.y != 10.0 || halved.w != 50.0 || halved.h != 25.0:
+        return 8
+
+    print()
+    print("=== 4. Constant-Time Vector Equality & Inequality ===")
+    # Compares all 16 bytes in two 64-bit comparisons without per-field branching
+    identical = Rect(10.0, 20.0, 100.0, 50.0)
+    different = Rect(10.0, 20.0, 100.0, 50.1)
+    print("r1 == identical: %", r1 == identical)
+    print("r1 == different: %", r1 == different)
+    print("r1 != different: %", r1 != different)
+    if !(r1 == identical) || r1 == different || !(r1 != different):
+        return 9
+
+    print()
+    print("=== 5. In-Place Field Mutation ===")
+    mut target = Rect(0.0, 0.0, 300.0, 200.0)
+    target.x = 45.0
+    target.w = 640.0
+    print("Modified target: [x: %, y: %, w: %, h: %]", target.x, target.y, target.w, target.h)
+    if target.x != 45.0 || target.w != 640.0 || target.h != 200.0:
+        return 10
+
+    print()
+    print("=== 6. Vector Calling Convention & Multi-Return ===")
+    box = Rect(100.0, 100.0, 200.0, 80.0)
+    (left_pane, right_pane) = split_h(box, 80.0)
+    print("left_pane:  [x: %, y: %, w: %, h: %]", left_pane.x, left_pane.y, left_pane.w, left_pane.h)
+    print("right_pane: [x: %, y: %, w: %, h: %]", right_pane.x, right_pane.y, right_pane.w, right_pane.h)
+    if left_pane.w != 80.0 || right_pane.x != 180.0 || right_pane.w != 120.0:
+        return 11
+
+    transformed = transform_box(box, delta, 1.5)
+    print("transformed box: [x: %, y: %, w: %, h: %]", transformed.x, transformed.y, transformed.w, transformed.h)
+    if transformed.x != 157.5 || transformed.w != 315.0:
+        return 12
+
+    print()
+    print("=== 7. Integer SIMD Vectors (IVec4) ===")
+    iv1 = IVec4(10, 20, 30, 40)
+    iv2 = IVec4(1, 2, 3, 4)
+    iv_sum = iv1 + iv2
+    iv_diff = iv1 - iv2
+    print("iv1 + iv2: [x: %, y: %, z: %, w: %]", iv_sum.x, iv_sum.y, iv_sum.z, iv_sum.w)
+    print("iv1 - iv2: [x: %, y: %, z: %, w: %]", iv_diff.x, iv_diff.y, iv_diff.z, iv_diff.w)
+    if iv_sum.x != 11 || iv_sum.w != 44 || iv_diff.x != 9 || iv_diff.w != 36:
+        return 13
+
+    print()
+    print("ALL @SIMD STRUCT TESTS PASSED!")
+    return 0

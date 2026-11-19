@@ -48,6 +48,7 @@ flags Ease: u8:
     InOutSine = 2
     OutBack = 3
 
+@simd
 struct Rect:
     x: f32 = 0.0
     y: f32 = 0.0

@@ -952,5 +952,50 @@ fn main() -> i32:
     assert!(errors.iter().any(|e| e.contains("Cannot assign Void to variable 'x' of type I32") || e.contains("Type mismatch")));
 }
 
+#[test]
+fn test_sema_error_simd_non_homogeneous() {
+    let src = r#"
+@simd
+struct BadVec:
+    x: f32
+    y: i32
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for non-homogeneous @simd struct");
+    assert!(errors.iter().any(|e| e.contains("must consist of homogeneous primitive types")));
+}
+
+#[test]
+fn test_sema_error_simd_invalid_size() {
+    let src = r#"
+@simd
+struct BadVec3:
+    x: f32
+    y: f32
+    z: f32
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for 12-byte @simd struct");
+    assert!(errors.iter().any(|e| e.contains("requires 8 or 16 bytes total size")));
+}
+
+#[test]
+fn test_sema_error_non_simd_struct_binary_op() {
+    let src = r#"
+struct Point:
+    x: f32
+    y: f32
+
+fn main():
+    p1 = Point(1.0, 2.0)
+    p2 = Point(3.0, 4.0)
+    p3 = p1 + p2
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error for binary operator '+' on non-simd struct");
+    assert!(errors.iter().any(|e| e.contains("Binary operator 'Add' is not supported for struct 'Point'")));
+}
+
+
 
 

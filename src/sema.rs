@@ -207,6 +207,9 @@ pub struct StructDef {
     pub fields: Vec<StructField>,
     pub field_map: FxHashMap<String, StructFieldInfo>,
     pub total_size: usize,
+    pub is_simd: bool,
+    pub simd_lane_type: Option<SemType>,
+    pub simd_lane_count: usize,
 }
 
 impl StructDef {
@@ -1219,7 +1222,7 @@ impl Sema {
                 DeclKind::Function { .. } => {
                     func_decls.push(decl_id);
                 }
-                DeclKind::Struct { name, fields } => {
+                DeclKind::Struct { name, fields, is_simd } => {
                     let sname_str = &src[name.0 as usize..name.0 as usize + name.1 as usize];
                     if let Some(&_prev) = self.struct_map.get(sname_str) {
                         self.push_error_at(src, name, format!("Struct '{}' is already defined", sname_str));
@@ -1278,6 +1281,61 @@ impl Sema {
                         });
                         offset += size;
                     }
+                    let mut simd_lane_type = None;
+                    let mut simd_lane_count = 0;
+                    if is_simd {
+                        if sfields.is_empty() {
+                            self.push_error_at(src, name, format!("@simd struct '{}' must have at least one field", sname_str));
+                        } else {
+                            let first_ty = sfields[0].ty;
+                            let is_valid_primitive = matches!(
+                                first_ty,
+                                SemType::F32
+                                    | SemType::I32
+                                    | SemType::U32
+                                    | SemType::F64
+                                    | SemType::I64
+                                    | SemType::U64
+                                    | SemType::I16
+                                    | SemType::U16
+                                    | SemType::I8
+                                    | SemType::U8
+                            );
+                            if !is_valid_primitive {
+                                self.push_error_at(
+                                    src,
+                                    sfields[0].span,
+                                    format!("@simd struct '{}' fields must be scalar numeric primitives, found {:?}", sname_str, first_ty),
+                                );
+                            }
+                            for sf in &sfields {
+                                if sf.ty != first_ty {
+                                    self.push_error_at(
+                                        src,
+                                        sf.span,
+                                        format!(
+                                            "@simd struct '{}' must consist of homogeneous primitive types (found {:?} and {:?})",
+                                            sname_str, first_ty, sf.ty
+                                        ),
+                                    );
+                                }
+                            }
+                            if offset != 8 && offset != 16 {
+                                self.push_error_at(
+                                    src,
+                                    name,
+                                    format!(
+                                        "@simd struct '{}' has {} fields ({} bytes); @simd requires 8 or 16 bytes total size",
+                                        sname_str,
+                                        sfields.len(),
+                                        offset
+                                    ),
+                                );
+                            }
+                            simd_lane_type = Some(first_ty);
+                            simd_lane_count = sfields.len();
+                        }
+                    }
                     let sid = self.structs.len() as u32;
                     let sname = sname_str.to_string();
                     let mut sfield_map = FxHashMap::default();
@@ -1296,6 +1354,9 @@ impl Sema {
                         fields: sfields,
                         field_map: sfield_map,
                         total_size: offset,
+                        is_simd,
+                        simd_lane_type,
+                        simd_lane_count,
                     });
                     self.struct_map.insert(sname, sid);
                     self.types.push(SemType::Struct(sid));
@@ -1498,6 +1559,9 @@ impl Sema {
                         fields: sfields,
                         field_map: sfield_map,
                         total_size: row_struct_size,
+                        is_simd: false,
+                        simd_lane_type: None,
+                        simd_lane_count: 0,
                     });
                     self.struct_map.insert(row_struct_name, sid);
                     self.struct_map.insert(format!("{}Row", tname), sid);
@@ -4604,9 +4668,55 @@ impl FunctionValidator {
                         return SemType::I32;
                     }
                 }
+                // Check SIMD scalar broadcast operations (e.g. rect * 2.0 or 2.0 * rect, rect / 2.0)
+                if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
+                    if let SemType::Struct(sid) = l_ty {
+                        let sdef = &sema.structs[sid as usize];
+                        if sdef.is_simd && sdef.simd_lane_type == Some(r_ty) {
+                            return l_ty;
+                        }
+                    }
+                    if let SemType::Struct(sid) = r_ty {
+                        let sdef = &sema.structs[sid as usize];
+                        if sdef.is_simd && sdef.simd_lane_type == Some(l_ty) && op == BinaryOp::Mul {
+                            return r_ty;
+                        }
+                    }
+                }
+
                 if !self.types_compatible(sema, l_ty, r_ty) && !self.types_compatible(sema, r_ty, l_ty) {
                     self.push_error_at(src, span, format!("Mismatched operand types for '{:?}': expected {:?}, found {:?}", op, l_ty, r_ty));
                     return SemType::Error;
+                }
+
+                // Check struct operations
+                if let SemType::Struct(sid) = l_ty {
+                    let sdef = &sema.structs[sid as usize];
+                    if sdef.is_simd {
+                        match op {
+                            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                                return l_ty;
+                            }
+                            BinaryOp::Eq | BinaryOp::NotEq => {
+                                return SemType::Bool;
+                            }
+                            _ => {
+                                self.push_error_at(
+                                    src,
+                                    span,
+                                    format!("Binary operator '{:?}' is not supported for @simd struct '{}'", op, sdef.name),
+                                );
+                                return SemType::Error;
+                            }
+                        }
+                    } else if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                        self.push_error_at(
+                            src,
+                            span,
+                            format!("Binary operator '{:?}' is not supported for struct '{}'", op, sdef.name),
+                        );
+                        return SemType::Error;
+                    }
                 }
                 match op {
                     BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {

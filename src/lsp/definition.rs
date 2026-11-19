@@ -177,7 +177,7 @@ pub fn find_definition(state: &mut ServerState, uri: &str, line: u32, col: u32) 
                     break;
                 }
             }
-            DeclKind::Struct { name, fields } => {
+            DeclKind::Struct { name, fields, .. } => {
                 let s_name = &analysis.combined_src[name.0 as usize..name.0 as usize + name.1 as usize];
                 if s_name == ident {
                     target_span = Some(*name);

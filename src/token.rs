@@ -85,6 +85,7 @@ pub enum TokenKind {
     LtLt,
     GtGt,
     Underscore,
+    At,
     Newline,
     Indent,
     Dedent,

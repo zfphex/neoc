@@ -401,6 +401,16 @@ impl<'a> Arm64Compiler<'a> {
             .or_else(|| crate::runtime::lookup_runtime_symbol(name))
     }
 
+    #[inline]
+    fn is_simd_type(&self, ty: Option<SemType>) -> bool {
+        if let Some(SemType::Struct(sid)) = ty {
+            if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                return sdef.is_simd;
+            }
+        }
+        false
+    }
+
     fn infer_expr_sem_type(&self, expr_id: ExprId) -> Option<SemType> {
         if (expr_id.0 as usize) >= self.arena.exprs.len() {
             return None;
@@ -926,6 +936,12 @@ impl<'a> Arm64Compiler<'a> {
                 _ => {
                     let l_ty = self.infer_expr_sem_type(lhs);
                     let r_ty = self.infer_expr_sem_type(rhs);
+                    if self.is_simd_type(l_ty) {
+                        return l_ty;
+                    }
+                    if self.is_simd_type(r_ty) {
+                        return r_ty;
+                    }
                     if l_ty == Some(SemType::F64) || r_ty == Some(SemType::F64) {
                         Some(SemType::F64)
                     } else if l_ty == Some(SemType::F32) || r_ty == Some(SemType::F32) {
@@ -3186,37 +3202,56 @@ impl<'a> Arm64Compiler<'a> {
         } else {
             for (i, p) in param_slice.iter().enumerate() {
                 let pname = &self.src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
-                let loc = self.alloc_var();
+                let param_ty = self.sema.functions.get(func_id as usize).and_then(|f| f.params.get(i).map(|pd| pd.1));
+                let is_simd = self.is_simd_type(param_ty);
+                let loc = if is_simd {
+                    let off = self.reg_alloc.alloc_stack_bytes(16);
+                    ArmVarLoc::Stack(off)
+                } else {
+                    self.alloc_var()
+                };
                 self.var_map.insert(pname, loc);
                 self.var_states
                     .insert(pname, (crate::sema::VarState::Init, 0));
-                if let Some(fdef) = self.sema.functions.get(func_id as usize) {
-                    if let Some(param_def) = fdef.params.get(i) {
-                        self.var_types.insert(pname, param_def.1);
-                    }
+                if let Some(ty) = param_ty {
+                    self.var_types.insert(pname, ty);
                 }
 
                 if i < param_regs.len() {
-                    match loc {
-                        ArmVarLoc::Register(r) => {
-                            if r != param_regs[i] {
-                                self.asm.mov_reg_reg(r, param_regs[i]);
-                            }
+                    if is_simd {
+                        if let ArmVarLoc::Stack(off) = loc {
+                            self.asm.neon_load_128_offset(0, param_regs[i], 0);
+                            self.asm.neon_store_128_offset(0, AReg::X29, -off);
                         }
-                        ArmVarLoc::Stack(off) => {
-                            self.asm.mov_mem_reg(AReg::X29, -off, param_regs[i]);
+                    } else {
+                        match loc {
+                            ArmVarLoc::Register(r) => {
+                                if r != param_regs[i] {
+                                    self.asm.mov_reg_reg(r, param_regs[i]);
+                                }
+                            }
+                            ArmVarLoc::Stack(off) => {
+                                self.asm.mov_mem_reg(AReg::X29, -off, param_regs[i]);
+                            }
                         }
                     }
                 } else {
                     // Stack parameter passed by caller at [X29 + 16 + (i - 8) * 8]
                     let caller_arg_off = 16 + ((i - param_regs.len()) as i32 * 8);
                     self.asm.mov_reg_mem(AReg::X10, AReg::X29, caller_arg_off);
-                    match loc {
-                        ArmVarLoc::Register(r) => {
-                            self.asm.mov_reg_reg(r, AReg::X10);
+                    if is_simd {
+                        if let ArmVarLoc::Stack(off) = loc {
+                            self.asm.neon_load_128_offset(0, AReg::X10, 0);
+                            self.asm.neon_store_128_offset(0, AReg::X29, -off);
                         }
-                        ArmVarLoc::Stack(off) => {
-                            self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
+                    } else {
+                        match loc {
+                            ArmVarLoc::Register(r) => {
+                                self.asm.mov_reg_reg(r, AReg::X10);
+                            }
+                            ArmVarLoc::Stack(off) => {
+                                self.asm.mov_mem_reg(AReg::X29, -off, AReg::X10);
+                            }
                         }
                     }
                 }
@@ -4103,10 +4138,6 @@ impl<'a> Arm64Compiler<'a> {
         match self.arena.stmts[stmt_id.0 as usize] {
             StmtKind::VarDecl { name, ty, init, .. } => {
                 let vname = &self.src[name.0 as usize..name.0 as usize + name.1 as usize];
-                let loc = self.alloc_var();
-                self.var_map.insert(vname, loc);
-                self.var_states
-                    .insert(vname, (crate::sema::VarState::Init, 0));
                 let mut expected_ty = None;
                 if let Some(type_id) = ty {
                     let resolved = self.sema.resolve_ast_type(self.arena, self.src, type_id);
@@ -4118,6 +4149,17 @@ impl<'a> Arm64Compiler<'a> {
                         expected_ty = Some(inferred);
                     }
                 }
+
+                let is_simd = self.is_simd_type(expected_ty);
+                let loc = if is_simd {
+                    let off = self.reg_alloc.alloc_stack_bytes(16);
+                    ArmVarLoc::Stack(off)
+                } else {
+                    self.alloc_var()
+                };
+                self.var_map.insert(vname, loc);
+                self.var_states
+                    .insert(vname, (crate::sema::VarState::Init, 0));
 
                 if let Some(init_expr) = init {
                     let dest = match loc {
@@ -4168,14 +4210,20 @@ impl<'a> Arm64Compiler<'a> {
                             self.var_types.insert(vname, val_ty);
                         }
                     }
+                    let vty = self.var_types.get(vname).copied().or(target_ty);
+                    let is_simd = self.is_simd_type(vty);
                     let loc = if let Some(&loc) = self.var_map.get(vname) {
                         loc
                     } else {
-                        let loc = self.alloc_var();
-                        self.var_map.insert(vname, loc);
-                        loc
+                        let l = if is_simd {
+                            let off = self.reg_alloc.alloc_stack_bytes(16);
+                            ArmVarLoc::Stack(off)
+                        } else {
+                            self.alloc_var()
+                        };
+                        self.var_map.insert(vname, l);
+                        l
                     };
-                    let vty = self.var_types.get(vname).copied().or(target_ty);
                     let is_f64 = vty == Some(SemType::F64);
                     let is_f32 = vty == Some(SemType::F32);
                     match (loc, op) {
@@ -4218,7 +4266,11 @@ impl<'a> Arm64Compiler<'a> {
                             }
                         }
                         (ArmVarLoc::Stack(off), None) => {
-                            self.asm.mov_mem_reg(AReg::X29, -off, val_reg);
+                            if is_simd {
+                                self.asm.neon_store_128_offset(0, AReg::X29, -off);
+                            } else {
+                                self.asm.mov_mem_reg(AReg::X29, -off, val_reg);
+                            }
                         }
                         (ArmVarLoc::Stack(off), Some(bop)) => {
                             self.asm.mov_reg_mem(AReg::X10, AReg::X29, -off);
@@ -4264,10 +4316,15 @@ impl<'a> Arm64Compiler<'a> {
                         let bname = &self.src
                             [slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
                         if let Some(&loc) = self.var_map.get(bname) {
+                            let is_simd = self.is_simd_type(self.var_types.get(bname).copied());
                             let mut b_reg = match loc {
                                 ArmVarLoc::Register(r) => r,
                                 ArmVarLoc::Stack(off) => {
-                                    self.asm.mov_reg_mem(AReg::X11, AReg::X29, -off);
+                                    if is_simd {
+                                        self.asm.lea_reg_mem(AReg::X11, AReg::X29, -off);
+                                    } else {
+                                        self.asm.mov_reg_mem(AReg::X11, AReg::X29, -off);
+                                    }
                                     AReg::X11
                                 }
                             };
@@ -4341,7 +4398,11 @@ impl<'a> Arm64Compiler<'a> {
                                         match loc {
                                             ArmVarLoc::Register(r) => r,
                                             ArmVarLoc::Stack(off) => {
-                                                self.asm.mov_reg_mem(AReg::X11, AReg::X29, -off);
+                                                if sdef.is_simd {
+                                                    self.asm.lea_reg_mem(AReg::X11, AReg::X29, -off);
+                                                } else {
+                                                    self.asm.mov_reg_mem(AReg::X11, AReg::X29, -off);
+                                                }
                                                 AReg::X11
                                             }
                                         }
@@ -4510,13 +4571,23 @@ impl<'a> Arm64Compiler<'a> {
                     for (i, &e) in ret_exprs.iter().enumerate() {
                         let expected_ty = fdef.and_then(|f| f.ret_types.get(i).copied());
                         let r = self.compile_expr_with_type(e, expected_ty);
-                        let slot = self.reg_alloc.alloc_stack_bytes(8);
-                        self.asm.mov_mem_reg(AReg::X29, -slot, r);
-                        temp_slots.push(slot);
+                        if self.is_simd_type(expected_ty) {
+                            let slot = self.reg_alloc.alloc_stack_bytes(16);
+                            self.asm.neon_store_128_offset(0, AReg::X29, -slot);
+                            temp_slots.push((slot, true));
+                        } else {
+                            let slot = self.reg_alloc.alloc_stack_bytes(8);
+                            self.asm.mov_mem_reg(AReg::X29, -slot, r);
+                            temp_slots.push((slot, false));
+                        }
                     }
                     if n <= 8 {
-                        for (i, &slot) in temp_slots.iter().enumerate() {
-                            self.asm.mov_reg_mem(RET_REGS_ARM[i], AReg::X29, -slot);
+                        for (i, &(slot, is_simd)) in temp_slots.iter().enumerate() {
+                            if is_simd {
+                                self.asm.neon_load_128_offset(i as u8, AReg::X29, -slot);
+                            } else {
+                                self.asm.mov_reg_mem(RET_REGS_ARM[i], AReg::X29, -slot);
+                            }
                         }
                         if !self.scope_cleanups.is_empty() {
                             for i in 0..n {
@@ -4545,7 +4616,7 @@ impl<'a> Arm64Compiler<'a> {
                         // Sret mode: pointer is in sret_slot
                         if let Some(slot) = self.sret_slot {
                             self.asm.mov_reg_mem(AReg::X8, AReg::X29, -slot);
-                            for (i, &tslot) in temp_slots.iter().enumerate() {
+                            for (i, &(tslot, _)) in temp_slots.iter().enumerate() {
                                 self.asm.mov_reg_mem(AReg::X10, AReg::X29, -tslot);
                                 self.asm.mov_mem_reg(AReg::X8, (i as i32) * 8, AReg::X10);
                             }
@@ -4651,15 +4722,6 @@ impl<'a> Arm64Compiler<'a> {
                             continue;
                         }
 
-                        let loc = if let Some(&loc) = self.var_map.get(vname) {
-                            loc
-                        } else {
-                            let l = self.alloc_var();
-                            self.var_map.insert(vname, l);
-                            l
-                        };
-
-                        self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
                         let expected_ty = if let Some(&ty) = ret_types.get(i) {
                             self.var_types.insert(vname, ty);
                             Some(ty)
@@ -4670,6 +4732,29 @@ impl<'a> Arm64Compiler<'a> {
                         } else {
                             None
                         };
+
+                        let is_simd = self.is_simd_type(expected_ty);
+                        let loc = if let Some(&loc) = self.var_map.get(vname) {
+                            loc
+                        } else {
+                            let l = if is_simd {
+                                let off = self.reg_alloc.alloc_stack_bytes(16);
+                                ArmVarLoc::Stack(off)
+                            } else {
+                                self.alloc_var()
+                            };
+                            self.var_map.insert(vname, l);
+                            l
+                        };
+
+                        self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
+
+                        if is_simd {
+                            if let ArmVarLoc::Stack(off) = loc {
+                                self.asm.neon_store_128_offset(i as u8, AReg::X29, -off);
+                            }
+                            continue;
+                        }
 
                         let ret_reg = RET_REGS_ARM[i];
                         let actual_reg = if let Some(SemType::Struct(sid)) = expected_ty {
@@ -4736,15 +4821,6 @@ impl<'a> Arm64Compiler<'a> {
                             continue;
                         }
 
-                        let loc = if let Some(&loc) = self.var_map.get(vname) {
-                            loc
-                        } else {
-                            let l = self.alloc_var();
-                            self.var_map.insert(vname, l);
-                            l
-                        };
-
-                        self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
                         let expected_ty = if let Some(&ty) = ret_types.get(i) {
                             self.var_types.insert(vname, ty);
                             Some(ty)
@@ -4755,6 +4831,29 @@ impl<'a> Arm64Compiler<'a> {
                         } else {
                             None
                         };
+
+                        let is_simd = self.is_simd_type(expected_ty);
+                        let loc = if let Some(&loc) = self.var_map.get(vname) {
+                            loc
+                        } else {
+                            let l = if is_simd {
+                                let off = self.reg_alloc.alloc_stack_bytes(16);
+                                ArmVarLoc::Stack(off)
+                            } else {
+                                self.alloc_var()
+                            };
+                            self.var_map.insert(vname, l);
+                            l
+                        };
+
+                        self.var_states.insert(vname, (crate::sema::VarState::Init, 0));
+
+                        if is_simd {
+                            if let ArmVarLoc::Stack(off) = loc {
+                                self.asm.neon_store_128_offset(i as u8, AReg::X29, -off);
+                            }
+                            continue;
+                        }
 
                         self.asm.mov_reg_mem(AReg::X10, AReg::X29, -buf_off + (i as i32) * 8);
                         let actual_reg = if let Some(SemType::Struct(sid)) = expected_ty {
@@ -7202,6 +7301,10 @@ impl<'a> Arm64Compiler<'a> {
                     _ => ArmCond::Eq,
                 };
 
+                if let Some(r) = self.compile_simd_binary_op(op, lhs, rhs, expected_ty) {
+                    return self.place_in_dest(r, dest);
+                }
+
                 // Fast path 1: RHS is small integer constant
                 if let ExprKind::IntLit(val) = self.arena.exprs[rhs.0 as usize] {
                     if val >= 0 && val <= 4095 && !matches!(self.arena.exprs[lhs.0 as usize], ExprKind::FloatLit(_)) {
@@ -7311,9 +7414,165 @@ impl<'a> Arm64Compiler<'a> {
             }
             _ => {
                 let r = self.compile_expr_with_type(expr_id, expected_ty);
+                if self.is_simd_type(expected_ty) {
+                    if let ArmDest::Stack(off) = dest {
+                        self.asm.neon_store_128_offset(0, AReg::X29, -off);
+                        return None;
+                    }
+                }
                 self.place_in_dest(r, dest)
             }
         }
+    }
+
+    fn compile_simd_binary_op(
+        &mut self,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+        expected_ty: Option<SemType>,
+    ) -> Option<AReg> {
+        let l_sem_ty = self.infer_expr_sem_type(lhs);
+        let r_sem_ty = self.infer_expr_sem_type(rhs);
+        let is_l_simd = self.is_simd_type(l_sem_ty);
+        let is_r_simd = self.is_simd_type(r_sem_ty);
+
+        if !is_l_simd && !is_r_simd {
+            return None;
+        }
+
+        // Case 1: Equality / Inequality between two SIMD structs
+        if (op == BinaryOp::Eq || op == BinaryOp::NotEq) && is_l_simd && is_r_simd {
+            let l_reg = self.compile_expr_with_type(lhs, l_sem_ty);
+            self.asm.push_reg(l_reg);
+            let r_reg = self.compile_expr_with_type(rhs, r_sem_ty);
+            self.asm.pop_reg(AReg::X10); // l_reg
+            self.asm.mov_reg_reg(AReg::X11, r_reg);
+
+            // Compare 16 bytes: two 64-bit comparisons
+            self.asm.mov_reg_mem(AReg::X12, AReg::X10, 0);
+            self.asm.mov_reg_mem(AReg::X13, AReg::X11, 0);
+            self.asm.sub_reg_reg(AReg::X12, AReg::X13);
+            self.asm.mov_reg_mem(AReg::X14, AReg::X10, 8);
+            self.asm.mov_reg_mem(AReg::X15, AReg::X11, 8);
+            self.asm.sub_reg_reg(AReg::X14, AReg::X15);
+            self.asm.orr_reg_reg(AReg::X12, AReg::X14);
+            self.asm.cmp_reg_imm64(AReg::X12, 0);
+            if op == BinaryOp::Eq {
+                self.asm.cset_reg(AReg::X0, ArmCond::Eq);
+            } else {
+                self.asm.cset_reg(AReg::X0, ArmCond::Ne);
+            }
+            return Some(AReg::X0);
+        }
+
+        // Case 2: Vector op Vector
+        if is_l_simd && is_r_simd {
+            let s_ty = l_sem_ty.or(r_sem_ty).or(expected_ty);
+            let sid = match s_ty {
+                Some(SemType::Struct(id)) => id,
+                _ => return None,
+            };
+            let sdef = &self.sema.structs[sid as usize];
+            let lane_ty = sdef.simd_lane_type.unwrap_or(SemType::F32);
+
+            let _l_reg = self.compile_expr_with_type(lhs, s_ty);
+            let tmp_slot = self.reg_alloc.alloc_stack_bytes(16);
+            self.asm.neon_store_128_offset(0, AReg::X29, -tmp_slot);
+
+            let _r_reg = self.compile_expr_with_type(rhs, s_ty);
+            self.asm.neon_mov(1, 0); // V1 = rhs
+            self.asm.neon_load_128_offset(0, AReg::X29, -tmp_slot); // V0 = lhs
+
+            match lane_ty {
+                SemType::F32 => match op {
+                    BinaryOp::Add => self.asm.neon_fadd(0, 0, 1),
+                    BinaryOp::Sub => self.asm.neon_fsub(0, 0, 1),
+                    BinaryOp::Mul => self.asm.neon_fmul(0, 0, 1),
+                    BinaryOp::Div => self.asm.neon_fdiv(0, 0, 1),
+                    _ => {}
+                },
+                SemType::I32 | SemType::U32 => match op {
+                    BinaryOp::Add => self.asm.neon_add_i32(0, 0, 1),
+                    BinaryOp::Sub => self.asm.neon_sub_i32(0, 0, 1),
+                    BinaryOp::Mul => self.asm.neon_mul_i32(0, 0, 1),
+                    _ => {}
+                },
+                _ => {}
+            }
+
+            let res_slot = self.reg_alloc.alloc_stack_bytes(16);
+            self.asm.neon_store_128_offset(0, AReg::X29, -res_slot);
+            self.asm.lea_reg_mem(AReg::X0, AReg::X29, -res_slot);
+            return Some(AReg::X0);
+        }
+
+        // Case 3: Vector op Scalar (e.g. rect * 2.0 or rect / 2.0)
+        if is_l_simd && !is_r_simd {
+            let sid = match l_sem_ty {
+                Some(SemType::Struct(id)) => id,
+                _ => return None,
+            };
+            let sdef = &self.sema.structs[sid as usize];
+            let lane_ty = sdef.simd_lane_type.unwrap_or(SemType::F32);
+
+            let _l_reg = self.compile_expr_with_type(lhs, l_sem_ty);
+            let tmp_slot = self.reg_alloc.alloc_stack_bytes(16);
+            self.asm.neon_store_128_offset(0, AReg::X29, -tmp_slot);
+
+            let r_reg = self.compile_expr_with_type(rhs, Some(lane_ty));
+            self.asm.neon_dup_scalar(1, r_reg);
+            self.asm.neon_load_128_offset(0, AReg::X29, -tmp_slot);
+
+            match lane_ty {
+                SemType::F32 => match op {
+                    BinaryOp::Mul => self.asm.neon_fmul(0, 0, 1),
+                    BinaryOp::Div => self.asm.neon_fdiv(0, 0, 1),
+                    _ => {}
+                },
+                SemType::I32 | SemType::U32 => match op {
+                    BinaryOp::Mul => self.asm.neon_mul_i32(0, 0, 1),
+                    _ => {}
+                },
+                _ => {}
+            }
+
+            let res_slot = self.reg_alloc.alloc_stack_bytes(16);
+            self.asm.neon_store_128_offset(0, AReg::X29, -res_slot);
+            self.asm.lea_reg_mem(AReg::X0, AReg::X29, -res_slot);
+            return Some(AReg::X0);
+        }
+
+        // Case 4: Scalar * Vector (e.g. 2.0 * rect)
+        if !is_l_simd && is_r_simd && op == BinaryOp::Mul {
+            let sid = match r_sem_ty {
+                Some(SemType::Struct(id)) => id,
+                _ => return None,
+            };
+            let sdef = &self.sema.structs[sid as usize];
+            let lane_ty = sdef.simd_lane_type.unwrap_or(SemType::F32);
+
+            let l_reg = self.compile_expr_with_type(lhs, Some(lane_ty));
+            self.asm.push_reg(l_reg);
+
+            let _r_reg = self.compile_expr_with_type(rhs, r_sem_ty);
+            self.asm.neon_mov(1, 0); // V1 = rhs
+            self.asm.pop_reg(AReg::X10);
+            self.asm.neon_dup_scalar(0, AReg::X10);
+
+            match lane_ty {
+                SemType::F32 => self.asm.neon_fmul(0, 0, 1),
+                SemType::I32 | SemType::U32 => self.asm.neon_mul_i32(0, 0, 1),
+                _ => {}
+            }
+
+            let res_slot = self.reg_alloc.alloc_stack_bytes(16);
+            self.asm.neon_store_128_offset(0, AReg::X29, -res_slot);
+            self.asm.lea_reg_mem(AReg::X0, AReg::X29, -res_slot);
+            return Some(AReg::X0);
+        }
+
+        None
     }
 
     #[inline(always)]
@@ -7391,6 +7650,14 @@ impl<'a> Arm64Compiler<'a> {
                 }
                 if let Some(&loc) = self.var_map.get(vname) {
                     self.record_var_read(vname, loc);
+                    let vty = self.var_types.get(vname).copied().or(expected_ty);
+                    if self.is_simd_type(vty) {
+                        if let ArmVarLoc::Stack(off) = loc {
+                            self.asm.neon_load_128_offset(0, AReg::X29, -off);
+                            self.asm.lea_reg_mem(AReg::X0, AReg::X29, -off);
+                            return AReg::X0;
+                        }
+                    }
                     match loc {
                         ArmVarLoc::Register(r) => r,
                         ArmVarLoc::Stack(off) => {
@@ -7437,6 +7704,14 @@ impl<'a> Arm64Compiler<'a> {
                     let vname = &self.src[s as usize..s as usize + l as usize];
                     if let Some(&loc) = self.var_map.get(vname) {
                         self.record_var_read(vname, loc);
+                        let vty = self.var_types.get(vname).copied().or(expected_ty);
+                        if self.is_simd_type(vty) {
+                            if let ArmVarLoc::Stack(off) = loc {
+                                self.asm.neon_load_128_offset(0, AReg::X29, -off);
+                                self.asm.lea_reg_mem(AReg::X0, AReg::X29, -off);
+                                return AReg::X0;
+                            }
+                        }
                         match loc {
                             ArmVarLoc::Register(r) => r,
                             ArmVarLoc::Stack(off) => {
@@ -7556,10 +7831,15 @@ impl<'a> Arm64Compiler<'a> {
                         }
                     }
                     if let Some(&loc) = self.var_map.get(ename) {
+                        let is_simd = self.is_simd_type(self.var_types.get(ename).copied());
                         let mut b_reg = match loc {
                             ArmVarLoc::Register(r) => r,
                             ArmVarLoc::Stack(off) => {
-                                self.asm.mov_reg_mem(AReg::X11, AReg::X29, -off);
+                                if is_simd {
+                                    self.asm.lea_reg_mem(AReg::X11, AReg::X29, -off);
+                                } else {
+                                    self.asm.mov_reg_mem(AReg::X11, AReg::X29, -off);
+                                }
                                 AReg::X11
                             }
                         };
@@ -7777,6 +8057,9 @@ impl<'a> Arm64Compiler<'a> {
                 return AReg::X0;
             }
             ExprKind::Binary(op, lhs, rhs) => {
+                if let Some(r) = self.compile_simd_binary_op(op, lhs, rhs, expected_ty) {
+                    return r;
+                }
                 let is_known_int = matches!(
                     expected_ty,
                     Some(
@@ -9796,6 +10079,9 @@ impl<'a> Arm64Compiler<'a> {
                                 self.emit_store_struct_field(AReg::X1, f.offset as i32, f.ty, size, val_reg);
                             }
                         }
+                        if sdef.is_simd {
+                            self.asm.neon_load_128_offset(0, AReg::X29, -struct_off);
+                        }
                         self.asm.lea_reg_mem(AReg::X0, AReg::X29, -struct_off);
                         return AReg::X0;
                     }
@@ -10350,6 +10636,9 @@ impl<'a> Arm64Compiler<'a> {
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -struct_off);
                                 self.emit_store_struct_field(AReg::X1, f.offset as i32, f.ty, size, val_reg);
                             }
+                        }
+                        if sdef.is_simd {
+                            self.asm.neon_load_128_offset(0, AReg::X29, -struct_off);
                         }
                         self.asm.lea_reg_mem(AReg::X0, AReg::X29, -struct_off);
                         return AReg::X0;

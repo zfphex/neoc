@@ -285,6 +285,7 @@ pub enum DeclKind {
     Struct {
         name: (u32, u32),
         fields: List<Param>,
+        is_simd: bool,
     },
     Enum {
         name: (u32, u32),

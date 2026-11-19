@@ -979,6 +979,7 @@ impl<'a> Lexer<'a> {
             }
             b'^' => (TokenKind::Caret, 1),
             b'~' => (TokenKind::Tilde, 1),
+            b'@' => (TokenKind::At, 1),
             _ => (TokenKind::Error, 1),
         };
 
@@ -1146,5 +1147,16 @@ mod tests {
             TokenKind::Newline,
             TokenKind::Eof,
         ]);
+    }
+
+    #[test]
+    fn test_at_simd_token() {
+        let src = "@simd\nstruct Vec2:\n    x: f32\n    y: f32\n";
+        let mut tokens = Tokens::new();
+        let mut lexer = Lexer::new(src);
+        lexer.lex(&mut tokens);
+        assert_eq!(tokens[0].kind(), TokenKind::At);
+        assert_eq!(tokens[1].kind(), TokenKind::Ident);
+        assert_eq!(tokens[1].as_str(src), "simd");
     }
 }
