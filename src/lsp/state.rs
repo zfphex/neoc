@@ -168,10 +168,10 @@ pub fn find_enclosing_function_scope(
 
     let decl = &analysis.arena.decls[did.0 as usize];
     match decl {
-        DeclKind::Function { name, body, .. } => {
+        DeclKind::Function { owner_type, name, body, .. } => {
             if let Some(stmts) = body.as_parsed() {
-                let fname = &analysis.combined_src[name.0 as usize..name.0 as usize + name.1 as usize];
-                if let Some(&fid) = analysis.sema.fn_map.get(fname) {
+                let fname = crate::sema::Sema::qualified_fn_name(&analysis.combined_src, *owner_type, *name);
+                if let Some(&fid) = analysis.sema.fn_map.get(fname.as_ref()) {
                     validator.validate_function(&analysis.sema, &analysis.arena, &analysis.combined_src, fid, stmts);
                 }
             }

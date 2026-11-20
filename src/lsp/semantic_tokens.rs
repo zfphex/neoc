@@ -155,7 +155,10 @@ pub fn get_semantic_tokens(state: &mut ServerState, uri: &str) -> String {
                     span_types.insert(v.name, (6, 0)); // property
                 }
             }
-            DeclKind::Function { name, params, return_types, set_params, .. } => {
+            DeclKind::Function { owner_type, name, params, return_types, set_params, .. } => {
+                if let Some(ot) = owner_type {
+                    span_types.insert(*ot, (1, 0)); // type
+                }
                 span_types.insert(*name, (2, 0)); // function
                 for p in analysis.arena.param_slice(*params) {
                     span_types.insert(p.name, (4, 0)); // parameter

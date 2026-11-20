@@ -711,8 +711,15 @@ impl<'a> Parser<'a> {
 
     fn parse_fn(&mut self, arena: &mut AstArena) -> Option<DeclId> {
         self.advance();
-        let name_span = self.span();
+        let first_span = self.span();
         self.expect(TokenKind::Ident);
+        let (owner_type, name_span) = if self.match_kind(TokenKind::Dot) {
+            let member_span = self.span();
+            self.expect_member_name();
+            (Some(first_span), member_span)
+        } else {
+            (None, first_span)
+        };
         self.expect(TokenKind::LParen);
 
         let start_params = self.scratch_params.len();
@@ -833,6 +840,7 @@ impl<'a> Parser<'a> {
         let set_params = arena.alloc_set_param_slice(&self.scratch_set_params[start_set..]);
         self.scratch_set_params.truncate(start_set);
         Some(arena.alloc_decl(DeclKind::Function {
+            owner_type,
             name: name_span,
             params,
             return_types,

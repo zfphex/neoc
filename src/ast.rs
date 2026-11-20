@@ -299,6 +299,7 @@ pub enum DeclKind {
         variants: List<FlagVariant>,
     },
     Function {
+        owner_type: Option<(u32, u32)>,
         name: (u32, u32),
         params: List<Param>,
         return_types: List<TypeId>,
