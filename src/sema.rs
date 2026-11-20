@@ -231,6 +231,15 @@ pub struct EnumDef {
     pub variant_map: FxHashMap<String, u32>,
 }
 
+impl EnumDef {
+    #[inline]
+    pub fn variant_discriminant(&self, name: &str) -> Option<u32> {
+        self.variant_map
+            .get(name)
+            .map(|&idx| self.variants[idx as usize].discriminant)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FlagVariantDef {
     pub name: String,
@@ -1366,6 +1375,8 @@ impl Sema {
                     let var_slice = arena.variant_slice(variants);
                     let mut evariants = Vec::with_capacity(var_slice.len());
                     let mut variant_map = FxHashMap::default();
+                    let mut disc_map: FxHashMap<String, u64> = FxHashMap::default();
+                    let mut next_disc: u64 = 0;
                     for (i, v) in var_slice.iter().enumerate() {
                         let vname = src[v.name.0 as usize..v.name.0 as usize + v.name.1 as usize].to_string();
                         if variant_map.contains_key(&vname) {
@@ -1381,9 +1392,31 @@ impl Sema {
                                 payload_types.push(pty);
                             }
                         }
+                        let disc = if let Some(expr_id) = v.value {
+                            if !payload_types.is_empty() {
+                                self.push_error_at(src, v.name, format!("Enum '{}' variant '{}' cannot have both a payload and an explicit discriminant", ename, vname));
+                            }
+                            if let Some(val) = self.eval_flag_const_expr(arena, src, expr_id, &disc_map) {
+                                if val > u32::MAX as u64 {
+                                    self.push_error_at(src, v.name, format!("Enum '{}' variant '{}' discriminant {} exceeds u32 range", ename, vname, val));
+                                }
+                                next_disc = val.wrapping_add(1);
+                                val as u32
+                            } else {
+                                self.push_error_at(src, v.name, format!("Enum '{}' variant '{}' discriminant must be a constant integer expression", ename, vname));
+                                let d = next_disc as u32;
+                                next_disc = next_disc.wrapping_add(1);
+                                d
+                            }
+                        } else {
+                            let d = next_disc as u32;
+                            next_disc = next_disc.wrapping_add(1);
+                            d
+                        };
+                        disc_map.insert(vname.clone(), disc as u64);
                         evariants.push(EnumVariantDef {
                             name: vname.clone(),
-                            discriminant: i as u32,
+                            discriminant: disc,
                             payload_types,
                         });
                         variant_map.insert(vname, i as u32);
@@ -2137,6 +2170,9 @@ impl Sema {
                     if let Some(&fid) = self.flag_map.get(bname) {
                         return self.flags[fid as usize].variant_map.get(fname).copied();
                     }
+                    if let Some(&eid) = self.enum_map.get(bname) {
+                        return self.enums[eid as usize].variant_discriminant(fname).map(|d| d as u64);
+                    }
                 }
                 current_variants.get(fname).copied()
             }
@@ -2147,6 +2183,9 @@ impl Sema {
                     let fname = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
                     if let Some(&fid) = self.flag_map.get(bname) {
                         return self.flags[fid as usize].variant_map.get(fname).copied();
+                    }
+                    if let Some(&eid) = self.enum_map.get(bname) {
+                        return self.enums[eid as usize].variant_discriminant(fname).map(|d| d as u64);
                     }
                     return current_variants.get(fname).copied();
                 } else if slice.len() == 1 {
@@ -4062,9 +4101,6 @@ impl FunctionValidator {
             }
         }
         if matches!(actual, SemType::Struct(_)) && expected == SemType::I64 {
-            return true;
-        }
-        if matches!(actual, SemType::Enum(_)) && matches!(expected, SemType::I64 | SemType::I32) {
             return true;
         }
         if matches!(expected, SemType::Table(_)) {
@@ -6293,8 +6329,14 @@ impl FunctionValidator {
                 }
             }
             if !has_catchall {
+                let mut matched_discs = FxHashSet::default();
+                for &vname in &matched_variants {
+                    if let Some(d) = edef.variant_discriminant(vname) {
+                        matched_discs.insert(d);
+                    }
+                }
                 for v in &edef.variants {
-                    if !matched_variants.contains(v.name.as_str()) {
+                    if !matched_variants.contains(v.name.as_str()) && !matched_discs.contains(&v.discriminant) {
                         self.push_error_at(src, match_span, format!("Non-exhaustive match: variant '{}.{}' not covered", edef.name, v.name));
                     }
                 }

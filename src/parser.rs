@@ -481,9 +481,14 @@ impl<'a> Parser<'a> {
                         self.scratch_types.truncate(start_types);
                         payload = Some(types);
                     }
+                    let mut value = None;
+                    if self.match_kind(TokenKind::Eq) {
+                        value = self.parse_expr(arena, 0);
+                    }
                     self.scratch_variants.push(EnumVariant {
                         name: vname,
                         payload,
+                        value,
                     });
                 } else {
                     self.advance();

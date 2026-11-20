@@ -1154,9 +1154,8 @@ impl<'a> Compiler<'a> {
                     }
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         return self.sema.enums[eid as usize]
-                            .variant_map
-                            .get(fname)
-                            .map(|d| *d as u64);
+                            .variant_discriminant(fname)
+                            .map(|d| d as u64);
                     }
                 }
                 None
@@ -1176,9 +1175,8 @@ impl<'a> Compiler<'a> {
                     }
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         return self.sema.enums[eid as usize]
-                            .variant_map
-                            .get(fname)
-                            .map(|d| *d as u64);
+                            .variant_discriminant(fname)
+                            .map(|d| d as u64);
                     }
                 }
                 None
@@ -6838,7 +6836,13 @@ impl<'a> Compiler<'a> {
 
         // 1. Emit defaults
         for sp in &set_params {
-            let val_reg = self.compile_expr(sp.default_expr);
+            let val_reg = if sp.ty.is_integer()
+                && matches!(self.infer_expr_sem_type(sp.default_expr), Some(SemType::Enum(_)))
+            {
+                self.compile_enum_discriminant(sp.default_expr)
+            } else {
+                self.compile_expr_with_type(sp.default_expr, Some(sp.ty))
+            };
             let off_in_frame = -desc_off + (sp.offset as i32);
             self.asm.mov_mem_reg(Reg::Rbp, off_in_frame, val_reg);
         }
@@ -6846,7 +6850,13 @@ impl<'a> Compiler<'a> {
         // 2. Emit setters (overrides)
         for (s_name, arg_expr) in setters {
             if let Some(sp) = set_params.iter().find(|p| p.name == *s_name) {
-                let val_reg = self.compile_expr(*arg_expr);
+                let val_reg = if sp.ty.is_integer()
+                    && matches!(self.infer_expr_sem_type(*arg_expr), Some(SemType::Enum(_)))
+                {
+                    self.compile_enum_discriminant(*arg_expr)
+                } else {
+                    self.compile_expr_with_type(*arg_expr, Some(sp.ty))
+                };
                 let off_in_frame = -desc_off + (sp.offset as i32);
                 self.asm.mov_mem_reg(Reg::Rbp, off_in_frame, val_reg);
             }
@@ -7562,6 +7572,25 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn compile_enum_discriminant(&mut self, expr: ExprId) -> Reg {
+        if let ExprKind::FieldAccess(base, field_span) = self.arena.exprs[expr.0 as usize] {
+            if let ExprKind::Ident(s, l) = self.arena.exprs[base.0 as usize] {
+                let bname = &self.src[s as usize..s as usize + l as usize];
+                let fname = &self.src
+                    [field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
+                if let Some(&eid) = self.sema.enum_map.get(bname) {
+                    if let Some(disc) = self.sema.enums[eid as usize].variant_discriminant(fname) {
+                        self.asm.mov_reg_imm64(Reg::Rax, disc as u64);
+                        return Reg::Rax;
+                    }
+                }
+            }
+        }
+        let ptr_reg = self.compile_expr_with_type(expr, None);
+        self.asm.mov_reg_mem(Reg::Rax, ptr_reg, 0);
+        Reg::Rax
+    }
+
     fn compile_expr_to(
         &mut self,
         expr_id: ExprId,
@@ -7711,6 +7740,41 @@ impl<'a> Compiler<'a> {
                     BinaryOp::GtEq => Cond::GtEq,
                     _ => Cond::Eq,
                 };
+
+                let l_sem_ty = self.infer_expr_sem_type(lhs);
+                let r_sem_ty = self.infer_expr_sem_type(rhs);
+                let l_is_enum = matches!(l_sem_ty, Some(SemType::Enum(_)));
+                let r_is_enum = matches!(r_sem_ty, Some(SemType::Enum(_)));
+                if l_is_enum || r_is_enum {
+                    let l_reg = if l_is_enum {
+                        self.compile_enum_discriminant(lhs)
+                    } else {
+                        self.compile_expr_with_type(lhs, l_sem_ty)
+                    };
+                    let is_callee_saved = matches!(
+                        l_reg,
+                        Reg::Rbx | Reg::R12 | Reg::R13 | Reg::R14 | Reg::R15 | Reg::Rsi
+                    );
+                    if is_callee_saved {
+                        let r_reg = if r_is_enum {
+                            self.compile_enum_discriminant(rhs)
+                        } else {
+                            self.compile_expr_with_type(rhs, r_sem_ty)
+                        };
+                        self.asm.cmp_reg_reg(l_reg, r_reg);
+                    } else {
+                        let slot = self.reg_alloc.alloc_stack_bytes(8);
+                        self.asm.mov_mem_reg(Reg::Rbp, -slot, l_reg);
+                        let r_reg = if r_is_enum {
+                            self.compile_enum_discriminant(rhs)
+                        } else {
+                            self.compile_expr_with_type(rhs, r_sem_ty)
+                        };
+                        self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -slot);
+                        self.asm.cmp_reg_reg(Reg::R10, r_reg);
+                    }
+                    return self.place_cond_in_dest(cond, dest);
+                }
 
                 // Fast path 1: RHS is small integer constant
                 if let ExprKind::IntLit(val) = self.arena.exprs[rhs.0 as usize] {
@@ -8333,6 +8397,66 @@ impl<'a> Compiler<'a> {
                     }
                 }
 
+                let l_sem_ty = self.infer_expr_sem_type(lhs);
+                let r_sem_ty = self.infer_expr_sem_type(rhs);
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                ) && (matches!(l_sem_ty, Some(SemType::Enum(_)))
+                    || matches!(r_sem_ty, Some(SemType::Enum(_))))
+                {
+                    let l_is_enum = matches!(l_sem_ty, Some(SemType::Enum(_)));
+                    let r_is_enum = matches!(r_sem_ty, Some(SemType::Enum(_)));
+                    let l_reg = if l_is_enum {
+                        self.compile_enum_discriminant(lhs)
+                    } else {
+                        self.compile_expr_with_type(lhs, l_sem_ty)
+                    };
+                    let is_callee_saved = matches!(
+                        l_reg,
+                        Reg::Rbx | Reg::R12 | Reg::R13 | Reg::R14 | Reg::R15 | Reg::Rsi
+                    );
+                    let (l_op_reg, r_reg) = if is_callee_saved {
+                        let r = if r_is_enum {
+                            self.compile_enum_discriminant(rhs)
+                        } else {
+                            self.compile_expr_with_type(rhs, r_sem_ty)
+                        };
+                        (l_reg, r)
+                    } else {
+                        let slot = self.reg_alloc.alloc_stack_bytes(8);
+                        self.asm.mov_mem_reg(Reg::Rbp, -slot, l_reg);
+                        let r = if r_is_enum {
+                            self.compile_enum_discriminant(rhs)
+                        } else {
+                            self.compile_expr_with_type(rhs, r_sem_ty)
+                        };
+                        self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -slot);
+                        (Reg::R10, r)
+                    };
+                    if l_op_reg != Reg::R10 {
+                        self.asm.mov_reg_reg(Reg::R10, l_op_reg);
+                    }
+                    self.asm.cmp_reg_reg(Reg::R10, r_reg);
+                    let cond = match op {
+                        BinaryOp::Eq => Cond::Eq,
+                        BinaryOp::NotEq => Cond::NotEq,
+                        BinaryOp::Lt => Cond::Lt,
+                        BinaryOp::LtEq => Cond::LtEq,
+                        BinaryOp::Gt => Cond::Gt,
+                        BinaryOp::GtEq => Cond::GtEq,
+                        _ => Cond::Eq,
+                    };
+                    self.asm.setcc_al(cond);
+                    self.asm.movzx_rax_al();
+                    return Reg::Rax;
+                }
+
                 let (is_f64, is_f32) = if is_known_int {
                     (false, false)
                 } else {
@@ -8918,7 +9042,7 @@ impl<'a> Compiler<'a> {
                             let vname =
                                 &self.src[span.0 as usize..span.0 as usize + span.1 as usize];
                             for e in &self.sema.enums {
-                                if let Some(&d) = e.variant_map.get(vname) {
+                                if let Some(d) = e.variant_discriminant(vname) {
                                     expected_disc = d;
                                     break;
                                 }
@@ -9129,7 +9253,7 @@ impl<'a> Compiler<'a> {
                             } else {
                                 let mut disc = None;
                                 for e in &self.sema.enums {
-                                    if let Some(&d) = e.variant_map.get(vname) {
+                                    if let Some(d) = e.variant_discriminant(vname) {
                                         disc = Some(d);
                                         break;
                                     }
@@ -9205,14 +9329,14 @@ impl<'a> Compiler<'a> {
                                             ..second.0 as usize + second.1 as usize];
                                         let mut disc = 0u32;
                                         if let Some(&eid) = self.sema.enum_map.get(ename) {
-                                            if let Some(&d) =
-                                                self.sema.enums[eid as usize].variant_map.get(vname)
+                                            if let Some(d) =
+                                                self.sema.enums[eid as usize].variant_discriminant(vname)
                                             {
                                                 disc = d;
                                             }
                                         } else {
                                             for e in &self.sema.enums {
-                                                if let Some(&d) = e.variant_map.get(vname) {
+                                                if let Some(d) = e.variant_discriminant(vname) {
                                                     disc = d;
                                                     break;
                                                 }
@@ -9234,7 +9358,7 @@ impl<'a> Compiler<'a> {
                                             body_jumps.push(j);
                                         } else {
                                             for e in &self.sema.enums {
-                                                if let Some(&d) = e.variant_map.get(vname) {
+                                                if let Some(d) = e.variant_discriminant(vname) {
                                                     self.asm.mov_reg_mem(
                                                         Reg::Rdx,
                                                         Reg::Rbp,
@@ -9969,7 +10093,7 @@ impl<'a> Compiler<'a> {
                     }
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         let edef = &self.sema.enums[eid as usize];
-                        if let Some(&disc) = edef.variant_map.get(fname) {
+                        if let Some(disc) = edef.variant_discriminant(fname) {
                             if expected_ty.map_or(false, |t| t.is_integer()) {
                                 self.asm.mov_reg_imm64(Reg::Rax, disc as u64);
                                 return Reg::Rax;
@@ -10070,7 +10194,7 @@ impl<'a> Compiler<'a> {
                 if let Some(bname) = bname {
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         let edef = &self.sema.enums[eid as usize];
-                        if let Some(&disc) = edef.variant_map.get(mname) {
+                        if let Some(disc) = edef.variant_discriminant(mname) {
                             let actual_args = self.arena.expr_slice(args);
                             let payload_reg = if !actual_args.is_empty() {
                                 self.compile_expr(actual_args[0])

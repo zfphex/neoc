@@ -1075,6 +1075,42 @@ fn main() -> i32:
     );
 }
 
+#[test]
+fn test_sema_error_payloaded_enum_compared_to_int() {
+    let src = r#"
+enum Val:
+    None
+    Some(i64)
+
+fn main() -> i32:
+    v = Val.Some(42)
+    if v == 1:
+        return 1
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(
+        !errors.is_empty(),
+        "Expected sema error when comparing payloaded enum to i32"
+    );
+}
+
+#[test]
+fn test_sema_error_payloaded_enum_explicit_discriminant() {
+    let src = r#"
+enum Bad:
+    A(i64) = 1
+
+fn main() -> i32:
+    return 0
+"#;
+    let errors = collect_all_errors(src);
+    assert!(
+        !errors.is_empty(),
+        "Expected sema error when payloaded enum variant has explicit discriminant"
+    );
+}
+
 
 
 

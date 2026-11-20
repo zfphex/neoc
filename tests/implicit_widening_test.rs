@@ -465,3 +465,71 @@ fn main() -> i64:
         "Negative integer literal with u32 arm in match must be rejected"
     );
 }
+
+#[test]
+fn test_unit_enum_explicit_discriminants_aliases_and_comparisons() {
+    let src = r#"
+enum FlowDirection:
+    Down = 0
+    Right = 1
+    Up = 2
+    Left = 3
+
+enum Align:
+    Left = 0
+    Center = 1
+    Right = 2
+    Stretch = 3
+    Start = 0
+    End = 2
+    After = 10
+    Next
+    AliasAfter = After
+
+struct Frame:
+    flow: i32
+
+fn main() -> i64:
+    f = Frame(flow = FlowDirection.Down)
+    # 1. i32 field == Enum.Variant (both in if-condition and in boolean expression)
+    if f.flow != FlowDirection.Down:
+        return 10
+    is_down = f.flow == FlowDirection.Down
+    if !is_down:
+        return 11
+    if FlowDirection.Down != f.flow:
+        return 12
+
+    # 2. Unit enum variable compared to Enum.Variant and i32
+    d = FlowDirection.Up
+    if d != FlowDirection.Up || d == FlowDirection.Down:
+        return 13
+    if d != 2 || 2 != d:
+        return 14
+
+    # 3. Explicit discriminants, aliases, and auto-increment after explicit value
+    mut a_start: i32 = Align.Start
+    mut a_end: i32 = Align.End
+    mut a_after: i32 = Align.After
+    mut a_next: i32 = Align.Next
+    mut a_alias: i32 = Align.AliasAfter
+    if a_start != 0 || a_end != 2 || a_after != 10 || a_next != 11 || a_alias != 10:
+        return 15
+
+    # 4. Match exhaustiveness with aliases (Start = 0, End = 2, AliasAfter = 10)
+    mut al = Align.End
+    matched = match al:
+        Align.Left => 100
+        Align.Center => 101
+        Align.Right => 102
+        Align.Stretch => 103
+        Align.After => 104
+        Align.Next => 105
+    if matched != 102:
+        return 16
+
+    return 1
+"#;
+    let res = compile_and_run(src);
+    assert_eq!(res, 1, "Unit enum explicit discriminants, aliases, and comparisons must evaluate correctly");
+}

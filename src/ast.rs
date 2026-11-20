@@ -128,6 +128,7 @@ pub struct BindMapping {
 pub struct EnumVariant {
     pub name: (u32, u32),
     pub payload: Option<List<TypeId>>,
+    pub value: Option<ExprId>,
 }
 
 #[derive(Debug, Clone, Copy)]
