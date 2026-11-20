@@ -106,6 +106,7 @@ pub enum SetParam {
     StructSpread {
         name: (u32, u32),
         overrides: List<NamedArg>,
+        alias: Option<(u32, u32)>,
     },
 }
 

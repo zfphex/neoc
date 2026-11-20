@@ -632,24 +632,59 @@ impl<'a> Parser<'a> {
 
         // Case A: Single line without colon, e.g.:
         // set LayoutProps
-        if self.peek() == TokenKind::Newline || self.is_at_end() {
+        // set LayoutProps as props
+        if self.peek() == TokenKind::As || self.peek() == TokenKind::Newline || self.is_at_end() {
+            let alias = if self.match_kind(TokenKind::As) {
+                let alias_span = self.span();
+                if self.expect(TokenKind::Ident) {
+                    Some(alias_span)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             self.scratch_set_params.push(SetParam::StructSpread {
                 name: name_span,
                 overrides: List::empty(),
+                alias,
             });
             return;
         }
 
         // Case B: Inline paren overrides, e.g.:
         // set LayoutProps(width = 320.0, height = 400.0)
+        // set LayoutProps(width = 320.0, height = 400.0) as props
         if self.match_kind(TokenKind::LParen) {
             let overrides = self.parse_paren_struct_overrides(arena);
+            let alias = if self.match_kind(TokenKind::As) {
+                let alias_span = self.span();
+                if self.expect(TokenKind::Ident) {
+                    Some(alias_span)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             self.scratch_set_params.push(SetParam::StructSpread {
                 name: name_span,
                 overrides,
+                alias,
             });
             return;
         }
+
+        let block_alias = if self.match_kind(TokenKind::As) {
+            let alias_span = self.span();
+            if self.expect(TokenKind::Ident) {
+                Some(alias_span)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         if !self.expect(TokenKind::Colon) {
             return;
@@ -663,6 +698,7 @@ impl<'a> Parser<'a> {
             self.scratch_set_params.push(SetParam::StructSpread {
                 name: name_span,
                 overrides,
+                alias: block_alias,
             });
             return;
         }

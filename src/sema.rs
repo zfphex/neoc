@@ -401,6 +401,16 @@ pub struct SetParamDef {
     pub ty: SemType,
     pub offset: u32,
     pub default_expr: ExprId,
+    pub hidden_in_body: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SetStructBinding {
+    pub alias: String,
+    pub span: (u32, u32),
+    pub struct_id: u32,
+    pub first_param_idx: usize,
+    pub field_count: usize,
 }
 
 pub struct FnDef {
@@ -411,6 +421,7 @@ pub struct FnDef {
     pub ret_types: Vec<SemType>,
     pub from_source: Option<(u32, u32)>,
     pub set_params: Vec<SetParamDef>,
+    pub set_struct_bindings: Vec<SetStructBinding>,
     pub set_block_size: u32,
 }
 
@@ -1153,6 +1164,7 @@ impl Sema {
         fname: &str,
         set_slice: &[SetParam],
         fset_params: &mut Vec<SetParamDef>,
+        fset_struct_bindings: &mut Vec<SetStructBinding>,
         set_offset: &mut usize,
         out_errors: &mut Vec<String>,
         validator: &mut FunctionValidator,
@@ -1188,10 +1200,11 @@ impl Sema {
                         ty: sp_ty,
                         offset: *set_offset as u32,
                         default_expr: *default_val,
+                        hidden_in_body: false,
                     });
                     *set_offset += 8;
                 }
-                SetParam::StructSpread { name, overrides } => {
+                SetParam::StructSpread { name, overrides, alias } => {
                     let sname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
                     if let Some(&struct_id) = sema.struct_map.get(sname) {
                         let st = &sema.structs[struct_id as usize];
@@ -1204,6 +1217,9 @@ impl Sema {
                                 push_err(out_errors, format!("Struct '{}' has no field '{}' to override in set block", sname, ov_name), ov.name);
                             }
                         }
+
+                        let first_param_idx = fset_params.len();
+                        let hidden_in_body = alias.is_some();
 
                         // 2. Expand each struct field into fset_params
                         for sf in &st.fields {
@@ -1250,8 +1266,26 @@ impl Sema {
                                 ty: sf.ty,
                                 offset: *set_offset as u32,
                                 default_expr: def_expr,
+                                hidden_in_body,
                             });
                             *set_offset += 8;
+                        }
+
+                        if let Some(alias_span) = alias {
+                            let alias_name = &src[alias_span.0 as usize..alias_span.0 as usize + alias_span.1 as usize];
+                            if fset_struct_bindings.iter().any(|b| b.alias.as_str() == alias_name)
+                                || fset_params.iter().any(|p| !p.hidden_in_body && p.name.as_str() == alias_name)
+                            {
+                                push_err(out_errors, format!("Duplicate set binding '{}' in function '{}'", alias_name, fname), *alias_span);
+                            } else {
+                                fset_struct_bindings.push(SetStructBinding {
+                                    alias: alias_name.to_string(),
+                                    span: *alias_span,
+                                    struct_id,
+                                    first_param_idx,
+                                    field_count: fset_params.len().saturating_sub(first_param_idx),
+                                });
+                            }
                         }
                     } else {
                         push_err(out_errors, format!("Undefined struct '{}' in set declaration", sname), *name);
@@ -1868,6 +1902,7 @@ impl Sema {
                         ret_types: vec![SemType::Void],
                         from_source: None,
                         set_params: Vec::new(),
+                        set_struct_bindings: Vec::new(),
                         set_block_size: 16,
                     });
                     self.fn_map.insert(pipe_name, fid);
@@ -2052,8 +2087,9 @@ impl Sema {
 
                                     let set_slice = arena.set_param_slice(set_params);
                                     let mut fset_params = Vec::with_capacity(set_slice.len());
+                                    let mut fset_struct_bindings = Vec::new();
                                     let mut set_offset = 0;
-                                    Self::expand_set_params(sema_ref, arena, src, &fname, set_slice, &mut fset_params, &mut set_offset, &mut local_errors, &mut validator);
+                                    Self::expand_set_params(sema_ref, arena, src, &fname, set_slice, &mut fset_params, &mut fset_struct_bindings, &mut set_offset, &mut local_errors, &mut validator);
                                     let total_set_size = ((set_offset + 15) & !15) as u32;
                                     let set_block_size = total_set_size.max(16);
 
@@ -2075,6 +2111,7 @@ impl Sema {
                                         ret_types: f_ret_types,
                                         from_source: from_src,
                                         set_params: fset_params,
+                                        set_struct_bindings: fset_struct_bindings,
                                         set_block_size,
                                     }));
                                 }
@@ -2187,9 +2224,10 @@ impl Sema {
 
                     let set_slice = arena.set_param_slice(set_params);
                     let mut fset_params = Vec::with_capacity(set_slice.len());
+                    let mut fset_struct_bindings = Vec::new();
                     let mut set_offset = 0;
                     set_errors.clear();
-                    Self::expand_set_params(self, arena, src, &fname, set_slice, &mut fset_params, &mut set_offset, &mut set_errors, &mut validator);
+                    Self::expand_set_params(self, arena, src, &fname, set_slice, &mut fset_params, &mut fset_struct_bindings, &mut set_offset, &mut set_errors, &mut validator);
                     self.errors.extend(set_errors.drain(..));
                     let total_set_size = ((set_offset + 15) & !15) as u32;
                     let set_block_size = total_set_size.max(16);
@@ -2214,6 +2252,7 @@ impl Sema {
                         ret_types: f_ret_types,
                         from_source: from_src,
                         set_params: fset_params,
+                        set_struct_bindings: fset_struct_bindings,
                         set_block_size,
                     });
                     self.fn_map.insert(fname, fid);
@@ -6861,9 +6900,25 @@ impl FunctionValidator {
         }
 
         for sp in &fdef.set_params {
+            if sp.hidden_in_body {
+                continue;
+            }
             self.vars.push(VarInfo::new(src, sp.span, sp.ty, PassMode::Borrow));
             let spname = sp.name.clone();
             self.push_symbol(spname, sp.span, (fdef.name_span.0, func_end), sp.ty, PassMode::Borrow, LocalSymbolKind::SetParameter);
+        }
+
+        for binding in &fdef.set_struct_bindings {
+            let bty = SemType::Struct(binding.struct_id);
+            self.vars.push(VarInfo::new(src, binding.span, bty, PassMode::Borrow));
+            self.push_symbol(
+                binding.alias.clone(),
+                binding.span,
+                (fdef.name_span.0, func_end),
+                bty,
+                PassMode::Borrow,
+                LocalSymbolKind::SetParameter,
+            );
         }
 
         let ret_type = fdef.ret_type;

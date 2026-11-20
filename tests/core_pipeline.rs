@@ -3609,3 +3609,63 @@ fn main() -> i32:
         assert_eq!(result as i32, 50);
     }
 }
+
+#[test]
+fn test_set_struct_spread_as_alias() {
+    let src = r#"
+struct LayoutProps:
+    x: i32 = 1
+    y: i32 = 2
+    width: i32 = 100
+    height: i32 = 50
+    pad: i32 = 4
+    gap: i32 = 6
+    align: i32 = 0
+
+fn consume(p: LayoutProps) -> i32:
+    set:
+        color: i32 = 10
+        rad: i32 = 3
+    return p.x + p.y + p.width + p.height + p.pad + p.gap + p.align + color + rad
+
+fn panel(base: i32) -> i32:
+    set:
+        LayoutProps(width = 320, height = 400, pad = 12, gap = 8) as props
+        color: i32 = 5
+    return base + consume(props).color(color).rad(8)
+
+fn plain() -> i32:
+    set LayoutProps as props
+    return consume(props)
+
+fn main() -> i32:
+    a = panel(100).width(200).align(7)
+    b = panel(0).gap(2)
+    c = plain().x(10)
+    # a = 100 + (1 + 2 + 200 + 400 + 12 + 8 + 7 + 5 + 8) = 743
+    # b = 0 + (1 + 2 + 320 + 400 + 12 + 2 + 0 + 5 + 8) = 750
+    # c = (10 + 2 + 100 + 50 + 4 + 6 + 0 + 10 + 3) = 185
+    return a + b + c
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
+
+    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+
+    let entry = module.entry_point.expect("main found");
+    if let Some(jit) = JitEngine::new(&module.asm.code) {
+        let result = jit.exec_at_offset(entry);
+        assert_eq!(result as i32, 743 + 750 + 185);
+    }
+}

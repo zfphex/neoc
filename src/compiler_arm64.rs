@@ -2450,6 +2450,7 @@ impl<'a> Arm64Compiler<'a> {
         &self,
         params: List<Param>,
         set_params: &[crate::sema::SetParamDef],
+        set_struct_bindings: &[crate::sema::SetStructBinding],
         body: List<StmtId>,
     ) -> (usize, usize) {
         let mut names: [&'a str; 16] = [""; 16];
@@ -2459,8 +2460,15 @@ impl<'a> Arm64Compiler<'a> {
             add_unique_name(&mut names, &mut name_count, pname);
         }
         for sp in set_params {
+            if sp.hidden_in_body {
+                continue;
+            }
             let sp_name = &self.src[sp.span.0 as usize..sp.span.0 as usize + sp.span.1 as usize];
             add_unique_name(&mut names, &mut name_count, sp_name);
+        }
+        for b in set_struct_bindings {
+            let b_name = &self.src[b.span.0 as usize..b.span.0 as usize + b.span.1 as usize];
+            add_unique_name(&mut names, &mut name_count, b_name);
         }
         let param_count = name_count;
         let mut anon_count = 0;
@@ -3171,8 +3179,10 @@ impl<'a> Arm64Compiler<'a> {
         }
 
         let param_slice = self.arena.param_slice(params);
-        let set_params = &self.sema.functions[func_id as usize].set_params;
-        let (vars_in_body, total_vars) = self.count_total_vars(params, set_params, body);
+        let fdef = &self.sema.functions[func_id as usize];
+        let set_params = &fdef.set_params;
+        let set_struct_bindings = &fdef.set_struct_bindings;
+        let (vars_in_body, total_vars) = self.count_total_vars(params, set_params, set_struct_bindings, body);
 
         let should_use_micro_ir = match self.regalloc_mode {
             RegAllocMode::Arch2MicroIR => self.can_compile_with_micro_ir(func_id, params, body),
@@ -3366,17 +3376,58 @@ impl<'a> Arm64Compiler<'a> {
                     self.asm.mov_reg_mem(AReg::X10, AReg::X29, caller_arg_off);
                     AReg::X10
                 };
+                if cfg_reg != AReg::X16 {
+                    self.asm.mov_reg_reg(AReg::X16, cfg_reg);
+                }
+                let cfg_base = AReg::X16;
                 for sp in set_params {
+                    if sp.hidden_in_body {
+                        continue;
+                    }
                     let loc = self.alloc_var();
                     let sp_name =
                         &self.src[sp.span.0 as usize..sp.span.0 as usize + sp.span.1 as usize];
                     self.var_map.insert(sp_name, loc);
+                    self.var_types.insert(sp_name, sp.ty);
                     match loc {
                         ArmVarLoc::Register(r) => {
-                            self.asm.mov_reg_mem(r, cfg_reg, sp.offset as i32);
+                            self.asm.mov_reg_mem(r, cfg_base, sp.offset as i32);
                         }
                         ArmVarLoc::Stack(off) => {
-                            self.asm.mov_reg_mem(AReg::X9, cfg_reg, sp.offset as i32);
+                            self.asm.mov_reg_mem(AReg::X9, cfg_base, sp.offset as i32);
+                            self.asm.mov_mem_reg(AReg::X29, -off, AReg::X9);
+                        }
+                    }
+                }
+                let bindings = set_struct_bindings.clone();
+                let set_params_owned = set_params.clone();
+                for binding in &bindings {
+                    let sdef = &self.sema.structs[binding.struct_id as usize];
+                    let struct_size = (sdef.total_size.max(8) + 15) as u32;
+                    let struct_off = self.reg_alloc.alloc_stack_bytes(struct_size);
+                    let fields_info: Vec<(i32, SemType, usize)> = sdef
+                        .fields
+                        .iter()
+                        .map(|f| (f.offset as i32, f.ty, f.ty.size_bytes(self.sema)))
+                        .collect();
+                    for (fi, (foff, fty, fsize)) in fields_info.into_iter().enumerate() {
+                        if let Some(sp) = set_params_owned.get(binding.first_param_idx + fi) {
+                            self.asm.mov_reg_mem(AReg::X9, cfg_base, sp.offset as i32);
+                            self.asm.lea_reg_mem(AReg::X10, AReg::X29, -struct_off);
+                            self.emit_store_struct_field(AReg::X10, foff, fty, fsize, AReg::X9);
+                        }
+                    }
+                    let loc = self.alloc_var();
+                    let alias_name = &self.src[binding.span.0 as usize..binding.span.0 as usize + binding.span.1 as usize];
+                    self.var_map.insert(alias_name, loc);
+                    self.var_types.insert(alias_name, SemType::Struct(binding.struct_id));
+                    self.var_states.insert(alias_name, (crate::sema::VarState::Init, 0));
+                    match loc {
+                        ArmVarLoc::Register(r) => {
+                            self.asm.lea_reg_mem(r, AReg::X29, -struct_off);
+                        }
+                        ArmVarLoc::Stack(off) => {
+                            self.asm.lea_reg_mem(AReg::X9, AReg::X29, -struct_off);
                             self.asm.mov_mem_reg(AReg::X29, -off, AReg::X9);
                         }
                     }

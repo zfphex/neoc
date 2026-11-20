@@ -322,13 +322,18 @@ fn inset_rect(r: Rect, dx: f32, dy: f32) -> Rect:
 # 6. Scoped Containers
 # ------------------------------------------------------------------------------
 
-fn push_container(mut ui: Ui, flow: i32, x: f32, y: f32, width: f32, height: f32, pad: f32, gap: f32, align: i32, color: u32, rad: f32, scroll_y: f32, is_scroll: bool) -> i32:
-    mut rx = x
-    mut ry = y
-    mut cx = x
-    mut cy = y
-    mut cw = if width == 0.0: 10000.0 else: width
-    mut ch = if height == 0.0: 10000.0 else: height
+fn push_container(mut ui: Ui, flow: i32, props: LayoutProps) -> i32:
+    set:
+        color: u32 = 0
+        rad: f32 = 0.0
+        scroll_y: f32 = 0.0
+        is_scroll: bool = false
+    mut rx = props.x
+    mut ry = props.y
+    mut cx = props.x
+    mut cy = props.y
+    mut cw = if props.width == 0.0: 10000.0 else: props.width
+    mut ch = if props.height == 0.0: 10000.0 else: props.height
 
     if ui.depth > 0:
         p_f = ui.frames[ui.depth - 1]
@@ -336,7 +341,7 @@ fn push_container(mut ui: Ui, flow: i32, x: f32, y: f32, width: f32, height: f32
         cy = p_f.clip_y
         cw = p_f.clip_w
         ch = p_f.clip_h
-        if is_scroll || (x == 0.0 && y == 0.0):
+        if is_scroll || (props.x == 0.0 && props.y == 0.0):
             if p_f.flow == FlowDirection.Right || p_f.flow == FlowDirection.Left:
                 rx = p_f.cursor_x
                 ry = p_f.y + p_f.pad
@@ -347,19 +352,19 @@ fn push_container(mut ui: Ui, flow: i32, x: f32, y: f32, width: f32, height: f32
     if is_scroll:
         vx0 = max(rx, cx)
         vy0 = max(ry, cy)
-        vx1 = min(rx + width, cx + cw)
-        vy1 = min(ry + height, cy + ch)
+        vx1 = min(rx + props.width, cx + cw)
+        vy1 = min(ry + props.height, cy + ch)
         cx = vx0
         cy = vy0
         cw = max(0.0, vx1 - vx0)
         ch = max(0.0, vy1 - vy0)
 
-    idx = push_quad(ui, rx, ry, width, height, color, rad)
+    idx = push_quad(ui, rx, ry, props.width, props.height, color, rad)
     ui.frames[ui.depth] = Frame(
         quad_idx: idx, flow: flow, x: rx, y: ry,
-        cursor_x: rx + pad, cursor_y: ry + pad - scroll_y,
-        pad: pad, gap: gap, clip_x: cx, clip_y: cy, clip_w: cw, clip_h: ch,
-        frame_align: align, scroll_y: scroll_y, is_scroll: is_scroll,
+        cursor_x: rx + props.pad, cursor_y: ry + props.pad - scroll_y,
+        pad: props.pad, gap: props.gap, clip_x: cx, clip_y: cy, clip_w: cw, clip_h: ch,
+        frame_align: props.align, scroll_y: scroll_y, is_scroll: is_scroll,
         ..default
     )
     ui.depth += 1
@@ -376,39 +381,39 @@ struct LayoutProps:
 
 fn panel(mut ui: Ui) -> i32:
     set:
-        LayoutProps(width = 320.0, height = 400.0, pad = 12.0, gap = 8.0)
+        LayoutProps(width = 320.0, height = 400.0, pad = 12.0, gap = 8.0) as props
         color: u32 = 0x24273A
-    return push_container(ui, FlowDirection.Down, x, y, width, height, pad, gap, align, color, 8.0, 0.0, false)
+    return push_container(ui, FlowDirection.Down, props).color(color).rad(8.0)
 
 fn row(mut ui: Ui) -> i32:
-    set LayoutProps(gap = 8.0)
-    return push_container(ui, FlowDirection.Right, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, false)
+    set LayoutProps(gap = 8.0) as props
+    return push_container(ui, FlowDirection.Right, props)
 
 fn card(mut ui: Ui) -> i32:
     set:
-        LayoutProps(pad = 12.0, gap = 8.0)
+        LayoutProps(pad = 12.0, gap = 8.0) as props
         color: u32 = 0x1E2030
         border_thickness: f32 = 1.0
         border_color: u32 = 0x313244
         corner_radius: f32 = 8.0
-    idx = push_container(ui, FlowDirection.Down, x, y, width, height, pad, gap, align, color, corner_radius, 0.0, false)
+    idx = push_container(ui, FlowDirection.Down, props).color(color).rad(corner_radius)
     ui.quads.border_thickness[idx] = border_thickness
     ui.quads.border_color[idx] = border_color
     return idx
 
 fn flow_up(mut ui: Ui) -> i32:
-    set LayoutProps
-    return push_container(ui, FlowDirection.Up, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, false)
+    set LayoutProps as props
+    return push_container(ui, FlowDirection.Up, props)
 
 fn flow_left(mut ui: Ui) -> i32:
-    set LayoutProps
-    return push_container(ui, FlowDirection.Left, x, y, width, height, pad, gap, align, 0, 0.0, 0.0, false)
+    set LayoutProps as props
+    return push_container(ui, FlowDirection.Left, props)
 
 fn scroll_frame(mut ui: Ui, scroll_y: f32) -> i32:
     set:
-        LayoutProps(width = 300.0, height = 140.0, pad = 8.0)
+        LayoutProps(width = 300.0, height = 140.0, pad = 8.0) as props
         color: u32 = 0x1E2030
-    return push_container(ui, FlowDirection.Down, x, y, width, height, pad, gap, align, color, 6.0, scroll_y, true)
+    return push_container(ui, FlowDirection.Down, props).color(color).rad(6.0).scroll_y(scroll_y).is_scroll(true)
 
 # ------------------------------------------------------------------------------
 # 7. Immediate Mode Widgets
