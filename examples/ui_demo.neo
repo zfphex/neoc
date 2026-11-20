@@ -71,7 +71,7 @@ fn run_headless_tests() -> bool:
     # --------------------------------------------------------------------------
     # Deliverable 3: Damage / Dirty Rect Repainting
     # --------------------------------------------------------------------------
-    mut tracker = damage_tracker_create()
+    mut tracker = DamageTracker(..default)
 
     # Initial frame must be dirty (force_redraw)
     d1 = tracker.check_damage(50.0, 50.0, false, false, 0)
@@ -153,20 +153,10 @@ fn run_headless_tests() -> bool:
         return false
 
     # --------------------------------------------------------------------------
-    # Deliverable 7: Ported Features from neoui (Shapes, Geometry, Easing, Containers)
+    # Deliverable 7: Ported Features from neoui (Shapes, Easing, Containers)
     # --------------------------------------------------------------------------
-    # Geometry splitting
-    rect_box = Rect(x: 0.0, y: 0.0, w: 200.0, h: 100.0)
-    p_first, _ = split_rect_h(rect_box, 0.5)
-    if p_first.w != 100.0:
-        return false
-
-    # SDF & Easing
-    c_dist = circle_sdf(3.0, 4.0, 5.0)
-    if abs(c_dist) > 0.01:
-        return false
-    e_lin = ease_linear(0.5)
-    if e_lin != 0.5:
+    anim_v = animate_f32(0.0, 100.0, 0.1, 5.0, Ease.Linear)
+    if anim_v != 50.0:
         return false
 
     # Extended containers & widgets
@@ -208,7 +198,7 @@ fn main() -> i32:
     mut is_dark: bool = true
     mut is_simd_active: bool = true
     mut scroll_offset: f32 = 0.0
-    mut tracker = damage_tracker_create()
+    mut tracker = DamageTracker(..default)
 
     loop win.is_open():
         win.poll_events()
@@ -257,14 +247,14 @@ fn main() -> i32:
             # Counter Button
             if ui_left.button("Click Me (+1)").width(150.0).height(34.0).clicked:
                 counter += 1
-                tracker.request_repaint()
+                tracker.force_redraw = true
 
             ui_left.gap(6.0)
 
             # Reset Button
             if ui_left.button("Reset Counter").width(150.0).height(34.0).clicked:
                 counter = 0
-                tracker.request_repaint()
+                tracker.force_redraw = true
 
             ui_left.gap(10.0)
 
@@ -272,10 +262,10 @@ fn main() -> i32:
             with ui_left.row().pad(2.0).gap(8.0):
                 if ui_left.button("+10").width(60.0).height(28.0).clicked:
                     counter += 10
-                    tracker.request_repaint()
+                    tracker.force_redraw = true
                 if ui_left.button("-10").width(60.0).height(28.0).clicked:
                     counter -= 10
-                    tracker.request_repaint()
+                    tracker.force_redraw = true
 
             ui_left.gap(12.0)
 

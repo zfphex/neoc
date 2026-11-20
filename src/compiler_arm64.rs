@@ -6611,9 +6611,10 @@ impl<'a> Arm64Compiler<'a> {
         fid: u32,
         setters: &[(&str, ExprId)],
     ) -> AReg {
-        let (desc_size, set_params) = {
+        let (desc_size, set_params, param_types) = {
             let f = &self.sema.functions[fid as usize];
-            (f.set_block_size.max(16), f.set_params.clone())
+            let p_tys: Vec<SemType> = f.params.iter().map(|p| p.1).collect();
+            (f.set_block_size.max(16), f.set_params.clone(), p_tys)
         };
         let desc_off = self.reg_alloc.alloc_stack_bytes(desc_size);
 
@@ -6661,22 +6662,37 @@ impl<'a> Arm64Compiler<'a> {
         match root {
             ArmSetCallRoot::Direct(args) => {
                 let actual_args = self.arena.expr_slice(args);
-                for &arg in actual_args {
-                    let r = self.compile_expr(arg);
+                for (i, &arg) in actual_args.iter().enumerate() {
+                    let p_ty = param_types.get(i).copied();
+                    let r = if p_ty.map_or(false, |t| t.is_integer())
+                        && matches!(self.infer_expr_sem_type(arg), Some(SemType::Enum(_)))
+                    {
+                        self.compile_enum_discriminant(arg)
+                    } else {
+                        self.compile_expr_with_type(arg, p_ty)
+                    };
                     let slot = self.reg_alloc.alloc_stack_bytes(8);
                     self.asm.mov_mem_reg(AReg::X29, -slot, r);
                     arg_slots.push(slot);
                 }
             }
             ArmSetCallRoot::Method(base, args) => {
-                let b_reg = self.compile_expr(base);
+                let p0_ty = param_types.first().copied();
+                let b_reg = self.compile_expr_with_type(base, p0_ty);
                 let slot0 = self.reg_alloc.alloc_stack_bytes(8);
                 self.asm.mov_mem_reg(AReg::X29, -slot0, b_reg);
                 arg_slots.push(slot0);
 
                 let actual_args = self.arena.expr_slice(args);
-                for &arg in actual_args {
-                    let r = self.compile_expr(arg);
+                for (i, &arg) in actual_args.iter().enumerate() {
+                    let p_ty = param_types.get(i + 1).copied();
+                    let r = if p_ty.map_or(false, |t| t.is_integer())
+                        && matches!(self.infer_expr_sem_type(arg), Some(SemType::Enum(_)))
+                    {
+                        self.compile_enum_discriminant(arg)
+                    } else {
+                        self.compile_expr_with_type(arg, p_ty)
+                    };
                     let slot = self.reg_alloc.alloc_stack_bytes(8);
                     self.asm.mov_mem_reg(AReg::X29, -slot, r);
                     arg_slots.push(slot);

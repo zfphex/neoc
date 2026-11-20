@@ -39,7 +39,7 @@ fn main() -> i32:
         return 8
 
     # 3. Damage Tracker
-    mut tracker = damage_tracker_create()
+    mut tracker = DamageTracker(..default)
     d1 = tracker.check_damage(50.0, 50.0, false, false, 0)
     if !d1:
         return 9
@@ -161,68 +161,21 @@ fn main() -> i32:
     render_frame_parallel(Window(handle: 0), quads_master, 0, 32)
 
     # --------------------------------------------------------------------------
-    # 9. Ported Geometry Utilities from neoui
+    # 10. Animation Functions from neoui
     # --------------------------------------------------------------------------
-    rect_orig = Rect(x: 10.0, y: 20.0, w: 100.0, h: 50.0)
-    p_h1, p_h2 = split_rect_h(rect_orig, 0.3)
-    dw1 = p_h1.w - 30.0
-    dw2 = p_h2.w - 70.0
-    if abs(dw1) > 0.01 || abs(dw2) > 0.01:
-        return 20
-    dx2 = p_h2.x - 40.0
-    if abs(dx2) > 0.01:
-        return 21
-
-    p_v1, p_v2 = split_rect_v(rect_orig, 0.4)
-    dh1 = p_v1.h - 20.0
-    dh2 = p_v2.h - 30.0
-    if abs(dh1) > 0.01 || abs(dh2) > 0.01:
-        return 22
-    dy2 = p_v2.y - 40.0
-    if abs(dy2) > 0.01:
-        return 23
-
-    centered = center_rect(rect_orig, 40.0, 20.0)
-    dcx = centered.x - 40.0
-    dcy = centered.y - 35.0
-    if abs(dcx) > 0.01 || abs(dcy) > 0.01:
-        return 24
-
-    insetting = inset_rect(rect_orig, 5.0, 5.0)
-    dix = insetting.x - 15.0
-    diw = insetting.w - 90.0
-    if abs(dix) > 0.01 || abs(diw) > 0.01:
-        return 25
-
-    # --------------------------------------------------------------------------
-    # 10. Ported Easing & Animation Functions from neoui
-    # --------------------------------------------------------------------------
-    e_lin = ease_linear(0.5)
-    if e_lin != 0.5:
-        return 26
-    e_cub = ease_out_cubic(0.5)
-    if e_cub < 0.87 || e_cub > 0.88:
-        return 27
-    anim_val = animate_f32(0.0, 100.0, 0.1, 5.0, Ease.Linear as i32)
+    anim_val = animate_f32(0.0, 100.0, 0.1, 5.0, Ease.Linear)
     if anim_val < 49.0 || anim_val > 51.0:
         return 28
-
-    e_sin = ease_in_out_sine(0.5)
-    d_sin = e_sin - 0.5
-    if abs(d_sin) > 0.05:
+    anim_cub = animate_f32(0.0, 100.0, 0.1, 5.0, Ease.OutCubic)
+    if anim_cub < 87.0 || anim_cub > 88.0:
+        return 27
+    anim_sin = animate_f32(0.0, 100.0, 0.1, 5.0, Ease.InOutSine)
+    if (anim_sin - 50.0).abs() > 5.0:
         return 281
 
-    col_anim = animate_color(0xFF0000, 0x00FF00, 0.1, 5.0)
-    if col_anim == 0:
-        return 282
-
     # --------------------------------------------------------------------------
-    # 11. Ported Shapes, Strokes, Gradients & SDF Math
+    # 11. Shapes, Strokes, Gradients & SDF Math
     # --------------------------------------------------------------------------
-    c_dist = circle_sdf(3.0, 4.0, 5.0)
-    if abs(c_dist) > 0.01:
-        return 29
-
     quads_shapes = Quad(cap = 128)
     frames_shapes: [Frame] = alloc_slice(Frame, 8)
     mut ui_shapes = ui_create(quads_shapes, frames_shapes, 25.0, 25.0, false, false, 0)
@@ -297,10 +250,7 @@ fn main() -> i32:
     # --------------------------------------------------------------------------
     # 15. Unified Scissor & Clipping Engine Verification
     # --------------------------------------------------------------------------
-    test_clip_rect = Rect(x: 10.0, y: 20.0, w: 100.0, h: 50.0)
-    sc = scissor_from_rect(test_clip_rect, 2.0)
-    if sc.x0 != 20 || sc.y0 != 40 || sc.x1 != 220 || sc.y1 != 140:
-        return 39
+    sc = Scissor(20, 40, 220, 140)
 
     # Partially overlapping rectangle: [10, 30, 100, 50] -> x: [10..110], y: [30..80]
     # Intersects sc [20..220, 40..140] -> [20..110, 40..80]
