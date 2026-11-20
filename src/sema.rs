@@ -3346,7 +3346,16 @@ impl FunctionValidator {
                     (0, 0)
                 }
             }
-            StmtKind::MultiAssign { value, .. } => self.expr_span(arena, value),
+            StmtKind::MultiAssign { values, .. } => {
+                let slice = arena.expr_slice(values);
+                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
+                    let sp1 = self.expr_span(arena, first);
+                    let sp2 = self.expr_span(arena, last);
+                    (sp1.0, (sp2.0 + sp2.1).saturating_sub(sp1.0).max(1))
+                } else {
+                    (0, 0)
+                }
+            }
             StmtKind::Loop { var, range, body, .. } | StmtKind::ParallelLoop { var, range, body, .. } => {
                 let rspan = self.expr_span(arena, range);
                 let body_slice = arena.stmt_slice(body);
@@ -7100,93 +7109,123 @@ impl FunctionValidator {
                 }
                 FlowStatus::Returns
             }
-            StmtKind::MultiAssign { targets, value } => {
-                let val_ty = self.infer_expr_type(sema, arena, src, value);
+            StmtKind::MultiAssign { targets, values } => {
+                let val_slice = arena.expr_slice(values);
                 let target_slice = arena.multi_target_slice(targets);
-                let multi_info = match val_ty {
-                    SemType::Multi(fid) => {
-                        let fdef = &sema.functions[fid as usize];
-                        Some((fdef.name.clone(), fdef.ret_types.clone()))
+                let elem_types: Option<Vec<SemType>> = if val_slice.len() > 1 {
+                    let rhs_tys: Vec<SemType> = val_slice
+                        .iter()
+                        .map(|&v| self.infer_expr_type(sema, arena, src, v))
+                        .collect();
+                    if target_slice.len() != rhs_tys.len() {
+                        self.push_error_at(
+                            src,
+                            self.stmt_span(arena, stmt_id),
+                            format!(
+                                "Assignment mismatch: {} variables but {} values provided",
+                                target_slice.len(),
+                                rhs_tys.len()
+                            ),
+                        );
+                        None
+                    } else {
+                        Some(rhs_tys)
                     }
-                    _ => {
-                        let is_sincos = if (value.0 as usize) < arena.exprs.len() {
-                            match arena.exprs[value.0 as usize] {
-                                ExprKind::Call(callee, _) => {
-                                    if let ExprKind::Ident(s, l) = arena.exprs[callee.0 as usize] {
-                                        &src[s as usize..s as usize + l as usize] == "sincos"
-                                    } else {
-                                        false
-                                    }
-                                }
-                                ExprKind::MethodCall(_, mspan, _) => {
-                                    &src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize] == "sincos"
-                                }
-                                _ => false,
-                            }
-                        } else {
-                            false
-                        };
-                        if is_sincos && val_ty.is_float() {
-                            Some(("sincos".to_string(), vec![val_ty, val_ty]))
-                        } else {
-                            None
+                } else if let Some(&value) = val_slice.first() {
+                    let val_ty = self.infer_expr_type(sema, arena, src, value);
+                    let multi_info = match val_ty {
+                        SemType::Multi(fid) => {
+                            let fdef = &sema.functions[fid as usize];
+                            Some((fdef.name.clone(), fdef.ret_types.clone()))
                         }
-                    }
-                };
-                match multi_info {
-                    Some((name, ret_types)) => {
-                        if target_slice.len() != ret_types.len() {
+                        _ => {
+                            let is_sincos = if (value.0 as usize) < arena.exprs.len() {
+                                match arena.exprs[value.0 as usize] {
+                                    ExprKind::Call(callee, _) => {
+                                        if let ExprKind::Ident(s, l) = arena.exprs[callee.0 as usize] {
+                                            &src[s as usize..s as usize + l as usize] == "sincos"
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    ExprKind::MethodCall(_, mspan, _) => {
+                                        &src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize] == "sincos"
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            };
+                            if is_sincos && val_ty.is_float() {
+                                Some(("sincos".to_string(), vec![val_ty, val_ty]))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    match multi_info {
+                        Some((name, ret_types)) => {
+                            if target_slice.len() != ret_types.len() {
+                                self.push_error_at(
+                                    src,
+                                    self.expr_span(arena, value),
+                                    format!(
+                                        "Assignment mismatch: {} variables but function '{}' returns {} values",
+                                        target_slice.len(),
+                                        name,
+                                        ret_types.len()
+                                    ),
+                                );
+                                None
+                            } else {
+                                Some(ret_types)
+                            }
+                        }
+                        None if val_ty != SemType::Error => {
                             self.push_error_at(
                                 src,
                                 self.expr_span(arena, value),
-                                format!(
-                                    "Assignment mismatch: {} variables but function '{}' returns {} values",
-                                    target_slice.len(),
-                                    name,
-                                    ret_types.len()
-                                ),
+                                format!("Cannot unpack non-multiple return value of type {:?} into multiple variables", val_ty),
                             );
-                        } else {
-                            for (i, target) in target_slice.iter().enumerate() {
-                                let ret_elem_ty = ret_types[i];
-                                if target.is_wildcard {
-                                    continue;
-                                }
-                                let vname = &src[target.name.0 as usize..target.name.0 as usize + target.name.1 as usize];
-                                let declared_ty = target.ty.map(|t| sema.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
-                                if declared_ty != SemType::Void && !self.types_compatible(sema, ret_elem_ty, declared_ty) && declared_ty != SemType::Error {
-                                    self.push_error_at(src, target.name, format!("Cannot assign {:?} to variable '{}' declared as {:?}", ret_elem_ty, vname, declared_ty));
-                                }
-                                let actual_ty = if declared_ty != SemType::Void { declared_ty } else { ret_elem_ty };
-                                if let Some(idx) = self.find_var(src, vname) {
-                                    let target_ty = self.vars[idx].ty;
-                                    if target_ty != SemType::Void && !self.types_compatible(sema, actual_ty, target_ty) {
-                                        self.push_error_at(src, target.name, format!("Cannot assign {:?} to variable '{}' of type {:?}", actual_ty, vname, target_ty));
-                                    }
-                                    self.vars[idx].state = VarState::Init;
-                                } else {
-                                    let mode = if target.is_mut {
-                                        PassMode::BorrowMut
-                                    } else if target.is_ref {
-                                        PassMode::Borrow
-                                    } else {
-                                        PassMode::Own
-                                    };
-                                    self.vars.push(VarInfo::new(src, target.name, actual_ty, mode));
-                                    let scope_end = self.current_scope_end(target.name.0 + target.name.1);
-                                    self.push_symbol(vname.to_string(), target.name, (target.name.0, scope_end), actual_ty, mode, LocalSymbolKind::Variable);
-                                }
+                            None
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(elem_types) = elem_types {
+                    for (i, target) in target_slice.iter().enumerate() {
+                        let elem_ty = elem_types[i];
+                        if target.is_wildcard {
+                            continue;
+                        }
+                        let vname = &src[target.name.0 as usize..target.name.0 as usize + target.name.1 as usize];
+                        let declared_ty = target.ty.map(|t| sema.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
+                        if declared_ty != SemType::Void && !self.types_compatible(sema, elem_ty, declared_ty) && declared_ty != SemType::Error {
+                            self.push_error_at(src, target.name, format!("Cannot assign {:?} to variable '{}' declared as {:?}", elem_ty, vname, declared_ty));
+                        }
+                        let actual_ty = if declared_ty != SemType::Void { declared_ty } else { elem_ty };
+                        if let Some(idx) = self.find_var(src, vname) {
+                            let target_ty = self.vars[idx].ty;
+                            if target_ty != SemType::Void && !self.types_compatible(sema, actual_ty, target_ty) {
+                                self.push_error_at(src, target.name, format!("Cannot assign {:?} to variable '{}' of type {:?}", actual_ty, vname, target_ty));
                             }
+                            self.vars[idx].state = VarState::Init;
+                        } else {
+                            let mode = if target.is_mut {
+                                PassMode::BorrowMut
+                            } else if target.is_ref {
+                                PassMode::Borrow
+                            } else {
+                                PassMode::Own
+                            };
+                            self.vars.push(VarInfo::new(src, target.name, actual_ty, mode));
+                            let scope_end = self.current_scope_end(target.name.0 + target.name.1);
+                            self.push_symbol(vname.to_string(), target.name, (target.name.0, scope_end), actual_ty, mode, LocalSymbolKind::Variable);
                         }
                     }
-                    None if val_ty != SemType::Error => {
-                        self.push_error_at(
-                            src,
-                            self.expr_span(arena, value),
-                            format!("Cannot unpack non-multiple return value of type {:?} into multiple variables", val_ty),
-                        );
-                    }
-                    None => {}
                 }
                 FlowStatus::Fallthrough
             }

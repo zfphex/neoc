@@ -1447,10 +1447,10 @@ impl<'a> Parser<'a> {
                     && self.match_kind(TokenKind::RParen)
                     && self.match_kind(TokenKind::Eq)
                 {
-                    if let Some(val_expr) = self.parse_expr(arena, 0) {
+                    if let Some(values) = self.parse_multi_rhs(arena) {
                         let targets = arena.alloc_multi_target_slice(&self.scratch_multi_targets[start_targets..]);
                         self.scratch_multi_targets.truncate(start_targets);
-                        return Some(arena.alloc_stmt(StmtKind::MultiAssign { targets, value: val_expr }));
+                        return Some(arena.alloc_stmt(StmtKind::MultiAssign { targets, values }));
                     }
                 }
                 self.scratch_multi_targets.truncate(start_targets);
@@ -1484,35 +1484,7 @@ impl<'a> Parser<'a> {
                 is_ref,
                 ty,
             });
-            while self.match_kind(TokenKind::Comma) {
-                let m_is_mut = self.match_kind(TokenKind::Mut);
-                let m_is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
-                let (m_name, m_is_wc) = if self.match_kind(TokenKind::Underscore) {
-                    (self.tokens[self.pos - 1].span(), true)
-                } else {
-                    let sp = self.span();
-                    if !self.expect_member_name() {
-                        break;
-                    }
-                    (sp, false)
-                };
-                let mut m_ty = None;
-                if self.match_kind(TokenKind::Colon) {
-                    m_ty = self.parse_type(arena);
-                }
-                self.scratch_multi_targets.push(MultiTarget {
-                    name: m_name,
-                    is_wildcard: m_is_wc,
-                    is_mut: m_is_mut,
-                    is_ref: m_is_ref,
-                    ty: m_ty,
-                });
-            }
-            self.expect(TokenKind::Eq);
-            let init = self.parse_expr(arena, 0)?;
-            let targets = arena.alloc_multi_target_slice(&self.scratch_multi_targets[start_targets..]);
-            self.scratch_multi_targets.truncate(start_targets);
-            return Some(arena.alloc_stmt(StmtKind::MultiAssign { targets, value: init }));
+            return self.finish_multi_assign(arena, start_targets);
         }
 
         let mut init = None;
@@ -1864,8 +1836,92 @@ impl<'a> Parser<'a> {
         Some(arena.alloc_stmt(StmtKind::Return(list)))
     }
 
+    /// Parses remaining comma-separated targets and `= rhs` for `MultiAssign`.
+    fn finish_multi_assign(&mut self, arena: &mut AstArena, start_targets: usize) -> Option<StmtId> {
+        while self.match_kind(TokenKind::Comma) {
+            let m_is_mut = self.match_kind(TokenKind::Mut);
+            let m_is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
+            let (m_name, m_is_wc) = if self.match_kind(TokenKind::Underscore) {
+                (self.tokens[self.pos - 1].span(), true)
+            } else {
+                let sp = self.span();
+                if !self.expect_member_name() {
+                    break;
+                }
+                let is_wc = &self.src[sp.0 as usize..sp.0 as usize + sp.1 as usize] == "_";
+                (sp, is_wc)
+            };
+            let mut m_ty = None;
+            if self.match_kind(TokenKind::Colon) {
+                m_ty = self.parse_type(arena);
+            }
+            self.scratch_multi_targets.push(MultiTarget {
+                name: m_name,
+                is_wildcard: m_is_wc,
+                is_mut: m_is_mut,
+                is_ref: m_is_ref,
+                ty: m_ty,
+            });
+        }
+        self.expect(TokenKind::Eq);
+        let values = self.parse_multi_rhs(arena)?;
+        let targets = arena.alloc_multi_target_slice(&self.scratch_multi_targets[start_targets..]);
+        self.scratch_multi_targets.truncate(start_targets);
+        Some(arena.alloc_stmt(StmtKind::MultiAssign { targets, values }))
+    }
+
+    /// Parses one or more RHS expressions for `MultiAssign` (either `(e1, e2, ...)` or `e1, e2, ...`).
+    fn parse_multi_rhs(&mut self, arena: &mut AstArena) -> Option<List<ExprId>> {
+        let start = self.scratch_exprs.len();
+        if self.peek() == TokenKind::LParen {
+            let saved = self.pos;
+            self.advance();
+            let mut is_paren_multi = false;
+            while !self.is_at_end() && self.peek() != TokenKind::RParen && self.peek() != TokenKind::Newline {
+                let prev_pos = self.pos;
+                if let Some(e) = self.parse_expr(arena, 0) {
+                    self.scratch_exprs.push(e);
+                }
+                if self.match_kind(TokenKind::Comma) {
+                    is_paren_multi = true;
+                } else {
+                    break;
+                }
+                if self.pos == prev_pos {
+                    self.advance();
+                }
+            }
+            if is_paren_multi && self.match_kind(TokenKind::RParen) && self.at_newline_or_stmt_end() {
+                let list = arena.alloc_expr_slice(&self.scratch_exprs[start..]);
+                self.scratch_exprs.truncate(start);
+                return Some(list);
+            }
+            self.scratch_exprs.truncate(start);
+            self.pos = saved;
+        }
+
+        while !self.at_newline_or_stmt_end() {
+            let prev_pos = self.pos;
+            if let Some(e) = self.parse_expr(arena, 0) {
+                self.scratch_exprs.push(e);
+            }
+            if !self.match_kind(TokenKind::Comma) {
+                break;
+            }
+            if self.pos == prev_pos {
+                self.advance();
+            }
+        }
+        if self.scratch_exprs.len() == start {
+            return None;
+        }
+        let list = arena.alloc_expr_slice(&self.scratch_exprs[start..]);
+        self.scratch_exprs.truncate(start);
+        Some(list)
+    }
+
     fn parse_expr_or_assign(&mut self, arena: &mut AstArena) -> Option<StmtId> {
-        let is_ident = self.peek() == TokenKind::Ident;
+        let is_ident = self.peek() == TokenKind::Ident || self.peek() == TokenKind::Underscore;
         let start_pos = self.pos;
         let expr = self.parse_expr(arena, 0)?;
 
@@ -1901,36 +1957,7 @@ impl<'a> Parser<'a> {
                 is_ref: false,
                 ty: None,
             });
-            while self.match_kind(TokenKind::Comma) {
-                let m_is_mut = self.match_kind(TokenKind::Mut);
-                let m_is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
-                let (m_name, m_is_wc) = if self.match_kind(TokenKind::Underscore) {
-                    (self.tokens[self.pos - 1].span(), true)
-                } else {
-                    let sp = self.span();
-                    if !self.expect_member_name() {
-                        break;
-                    }
-                    let is_wc = &self.src[sp.0 as usize..sp.0 as usize + sp.1 as usize] == "_";
-                    (sp, is_wc)
-                };
-                let mut m_ty = None;
-                if self.match_kind(TokenKind::Colon) {
-                    m_ty = self.parse_type(arena);
-                }
-                self.scratch_multi_targets.push(MultiTarget {
-                    name: m_name,
-                    is_wildcard: m_is_wc,
-                    is_mut: m_is_mut,
-                    is_ref: m_is_ref,
-                    ty: m_ty,
-                });
-            }
-            self.expect(TokenKind::Eq);
-            let val = self.parse_expr(arena, 0)?;
-            let targets = arena.alloc_multi_target_slice(&self.scratch_multi_targets[start_targets..]);
-            self.scratch_multi_targets.truncate(start_targets);
-            Some(arena.alloc_stmt(StmtKind::MultiAssign { targets, value: val }))
+            self.finish_multi_assign(arena, start_targets)
         } else if is_ident && self.peek() == TokenKind::Colon && self.pos == start_pos + 1 {
             let t = self.tokens[start_pos];
             let name_span = t.start();
@@ -1946,35 +1973,7 @@ impl<'a> Parser<'a> {
                     is_ref: false,
                     ty,
                 });
-                while self.match_kind(TokenKind::Comma) {
-                    let m_is_mut = self.match_kind(TokenKind::Mut);
-                    let m_is_ref = self.match_kind(TokenKind::Borrow) || self.match_kind(TokenKind::Ref);
-                    let (m_name, m_is_wc) = if self.match_kind(TokenKind::Underscore) {
-                        (self.tokens[self.pos - 1].span(), true)
-                    } else {
-                        let sp = self.span();
-                        if !self.expect_member_name() {
-                            break;
-                        }
-                        (sp, false)
-                    };
-                    let mut m_ty = None;
-                    if self.match_kind(TokenKind::Colon) {
-                        m_ty = self.parse_type(arena);
-                    }
-                    self.scratch_multi_targets.push(MultiTarget {
-                        name: m_name,
-                        is_wildcard: m_is_wc,
-                        is_mut: m_is_mut,
-                        is_ref: m_is_ref,
-                        ty: m_ty,
-                    });
-                }
-                self.expect(TokenKind::Eq);
-                let val = self.parse_expr(arena, 0)?;
-                let targets = arena.alloc_multi_target_slice(&self.scratch_multi_targets[start_targets..]);
-                self.scratch_multi_targets.truncate(start_targets);
-                Some(arena.alloc_stmt(StmtKind::MultiAssign { targets, value: val }))
+                self.finish_multi_assign(arena, start_targets)
             } else {
                 let mut init = None;
                 if self.match_kind(TokenKind::Eq) {

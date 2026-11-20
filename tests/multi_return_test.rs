@@ -421,3 +421,85 @@ fn main() -> i32:
     assert_eq!(res, 42);
 }
 
+#[test]
+fn test_multi_assign_in_place_swap_unparenthesized() {
+    let src = r#"
+fn main() -> i32:
+    mut a = 10
+    mut b = 20
+    a, b = b, a
+    return a * 100 + b
+"#;
+    let (res, errs) = run_source(src);
+    assert!(errs.is_empty(), "Errors: {:?}", errs);
+    assert_eq!(res, 2010);
+}
+
+#[test]
+fn test_multi_assign_in_place_swap_four_way_f32() {
+    let src = r#"
+fn main() -> i32:
+    mut p_bx: f32 = 1.0
+    mut p_by: f32 = 2.0
+    mut p_cx: f32 = 3.0
+    mut p_cy: f32 = 4.0
+    p_bx, p_by, p_cx, p_cy = p_cx, p_cy, p_bx, p_by
+    if (p_bx - 3.0).abs() > 0.01:
+        return 1
+    if (p_by - 4.0).abs() > 0.01:
+        return 2
+    if (p_cx - 1.0).abs() > 0.01:
+        return 3
+    if (p_cy - 2.0).abs() > 0.01:
+        return 4
+    return 42
+"#;
+    let (res, errs) = run_source(src);
+    assert!(errs.is_empty(), "Errors: {:?}", errs);
+    assert_eq!(res, 42);
+}
+
+#[test]
+fn test_multi_assign_parenthesized_rhs_and_wildcards() {
+    let src = r#"
+fn main() -> i32:
+    mut x = 5
+    mut y = 9
+    (x, y) = (y + 1, x + 2)
+    _, z = (100, x * 10 + y)
+    return z
+"#;
+    let (res, errs) = run_source(src);
+    assert!(errs.is_empty(), "Errors: {:?}", errs);
+    assert_eq!(res, 107); // x = 10, y = 7 -> 107
+}
+
+#[test]
+fn test_multi_assign_rhs_arity_and_type_errors() {
+    let arity_err_src = r#"
+fn main() -> i32:
+    a, b = 1, 2, 3
+    return a
+"#;
+    let arity_errs = check_sema_errors(arity_err_src);
+    assert!(
+        arity_errs.iter().any(|e| e.contains("Assignment mismatch: 2 variables but 3 values provided")),
+        "Expected arity mismatch error, got: {:?}",
+        arity_errs
+    );
+
+    let type_err_src = r#"
+fn main() -> i32:
+    mut a: i32 = 1
+    mut b: i32 = 2
+    a, b = "hello", 4
+    return a
+"#;
+    let type_errs = check_sema_errors(type_err_src);
+    assert!(
+        !type_errs.is_empty(),
+        "Expected type mismatch error on multi-assign"
+    );
+}
+
+

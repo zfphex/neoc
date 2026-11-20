@@ -828,12 +828,7 @@ fn render_triangle(win: Window, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy:
 
     # Ensure counter-clockwise winding
     if (p_bx - p_ax) * (p_cy - p_ay) - (p_by - p_ay) * (p_cx - p_ax) < 0.0:
-        tmp_x = p_bx
-        tmp_y = p_by
-        p_bx = p_cx
-        p_by = p_cy
-        p_cx = tmp_x
-        p_cy = tmp_y
+        p_bx, p_by, p_cx, p_cy = p_cx, p_cy, p_bx, p_by
 
     dx0 = p_bx - p_ax
     dy0 = p_by - p_ay

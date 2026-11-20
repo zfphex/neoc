@@ -206,7 +206,7 @@ pub enum StmtKind {
     },
     MultiAssign {
         targets: List<MultiTarget>,
-        value: ExprId,
+        values: List<ExprId>,
     },
     Expr(ExprId),
     Return(List<ExprId>),
