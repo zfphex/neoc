@@ -283,6 +283,7 @@ pub struct TableDef {
     pub cap: Option<u64>,
     pub columns: Vec<TableColumn>,
     pub column_map: FxHashMap<String, u8>,
+    pub struct_columns: FxHashMap<String, u32>,
     pub row_struct_size: usize,
     pub row_offsets: Vec<usize>,
     pub row_struct_id: u32,
@@ -313,6 +314,21 @@ impl TableDef {
             }
             offset == col_name.len()
         })
+    }
+
+    #[inline]
+    pub fn find_struct_column_by_spans(&self, src: &str, spans: &[(u32, u32)]) -> Option<u32> {
+        if spans.is_empty() {
+            return None;
+        }
+        let mut name = String::new();
+        for (idx, &(s, l)) in spans.iter().enumerate() {
+            if idx > 0 {
+                name.push('.');
+            }
+            name.push_str(&src[s as usize..s as usize + l as usize]);
+        }
+        self.struct_columns.get(&name).copied()
     }
 }
 
@@ -538,6 +554,176 @@ pub struct Sema {
 }
 
 impl Sema {
+    pub fn collect_struct_column_leaves(
+        &self,
+        tid: u32,
+        sid: u32,
+        prefix: &str,
+        base_offset: usize,
+    ) -> Vec<(u8, usize, usize)> {
+        let mut out = Vec::new();
+        let tdef = &self.tables[tid as usize];
+        let sdef = &self.structs[sid as usize];
+        for f in &sdef.fields {
+            let sub_name = format!("{}.{}", prefix, f.name);
+            let sub_off = base_offset + f.offset;
+            if let SemType::Struct(sub_sid) = f.ty {
+                out.extend(self.collect_struct_column_leaves(tid, sub_sid, &sub_name, sub_off));
+            } else if let Some(&bit_idx) = tdef.column_map.get(&sub_name) {
+                out.push((bit_idx, sub_off, f.ty.size_bytes(self)));
+            }
+        }
+        out
+    }
+
+    pub fn resolve_view_field_path(&self, vdef: &ViewDef, src: &str, spans: &[(u32, u32)]) -> Option<SemType> {
+        if spans.is_empty() {
+            return None;
+        }
+        let mut full = String::new();
+        for (idx, &(s, l)) in spans.iter().enumerate() {
+            if idx > 0 {
+                full.push('.');
+            }
+            full.push_str(&src[s as usize..s as usize + l as usize]);
+        }
+        if let Some((_, ty)) = vdef.fields.iter().find(|(name, _)| name == &full) {
+            return Some(*ty);
+        }
+        // Check if the first segment is a struct field in the view (e.g., `rect: Rect` accessed as `rect.x`)
+        let first = &src[spans[0].0 as usize..spans[0].0 as usize + spans[0].1 as usize];
+        if let Some((_, ty)) = vdef.fields.iter().find(|(name, _)| name == first) {
+            let mut curr_ty = *ty;
+            for &(s, l) in &spans[1..] {
+                let part = &src[s as usize..s as usize + l as usize];
+                if let SemType::Struct(sid) = curr_ty {
+                    curr_ty = self.structs.get(sid as usize)?.get_field(part)?.ty;
+                } else {
+                    return None;
+                }
+            }
+            return Some(curr_ty);
+        }
+        None
+    }
+
+    pub fn table_matches_view(&self, tdef: &TableDef, vdef: &ViewDef) -> bool {
+        vdef.fields.iter().all(|(vfname, vfty)| {
+            if let Some(col) = tdef.columns.iter().find(|c| &c.name == vfname) {
+                return col.ty == *vfty;
+            }
+            if let Some(&sid) = tdef.struct_columns.get(vfname) {
+                return SemType::Struct(sid) == *vfty;
+            }
+            false
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flatten_struct_table_field(
+        &mut self,
+        arena: &AstArena,
+        src: &str,
+        tname: &str,
+        table_span: (u32, u32),
+        field_span: (u32, u32),
+        prefix: &str,
+        sid: u32,
+        base_row_offset: usize,
+        default_val: Option<ExprId>,
+        columns: &mut Vec<TableColumn>,
+        column_map: &mut FxHashMap<String, u8>,
+        struct_columns: &mut FxHashMap<String, u32>,
+        row_offsets: &mut Vec<usize>,
+        bit_idx: &mut u8,
+    ) {
+        struct_columns.insert(prefix.to_string(), sid);
+        let s_fields: Vec<(String, SemType, usize, Option<ExprId>)> = self.structs[sid as usize]
+            .fields
+            .iter()
+            .map(|f| (f.name.to_string(), f.ty, f.offset, f.default_val))
+            .collect();
+
+        let mut field_defaults: Vec<Option<ExprId>> = s_fields.iter().map(|f| f.3).collect();
+        if let Some(def_e) = default_val {
+            if (def_e.0 as usize) < arena.exprs.len() {
+                match arena.exprs[def_e.0 as usize] {
+                    ExprKind::NamedCall(_, named_args) => {
+                        let args = arena.named_arg_slice(named_args);
+                        let mut pos_idx = 0usize;
+                        for a in args {
+                            if a.name.1 == 0 {
+                                if pos_idx < field_defaults.len() {
+                                    field_defaults[pos_idx] = Some(a.value);
+                                }
+                                pos_idx += 1;
+                            } else {
+                                let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
+                                if !aname.starts_with("..") {
+                                    if let Some(idx) = s_fields.iter().position(|f| f.0 == aname) {
+                                        field_defaults[idx] = Some(a.value);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ExprKind::Call(_, args) => {
+                        for (idx, &val_e) in arena.expr_slice(args).iter().enumerate() {
+                            if idx < field_defaults.len() {
+                                field_defaults[idx] = Some(val_e);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (i, (sf_name, sf_ty, sf_offset, _)) in s_fields.into_iter().enumerate() {
+            let sub_name = format!("{}.{}", prefix, sf_name);
+            let sub_row_offset = base_row_offset + sf_offset;
+            let sub_default = field_defaults[i];
+            if let SemType::Struct(sub_sid) = sf_ty {
+                self.flatten_struct_table_field(
+                    arena,
+                    src,
+                    tname,
+                    table_span,
+                    field_span,
+                    &sub_name,
+                    sub_sid,
+                    sub_row_offset,
+                    sub_default,
+                    columns,
+                    column_map,
+                    struct_columns,
+                    row_offsets,
+                    bit_idx,
+                );
+            } else {
+                if *bit_idx >= 64 {
+                    self.push_error_at(src, table_span, format!("Table {} exceeds maximum of 64 columns", tname));
+                    break;
+                }
+                if column_map.contains_key(&sub_name) {
+                    self.push_error_at(src, field_span, format!("Duplicate column '{}' in table '{}'", sub_name, tname));
+                }
+                if !self.table_column_map.contains_key(&sub_name) {
+                    self.table_column_map.insert(sub_name.clone(), *bit_idx);
+                }
+                columns.push(TableColumn {
+                    name: sub_name.clone(),
+                    ty: sf_ty,
+                    bit_idx: *bit_idx,
+                    default_val: sub_default,
+                });
+                column_map.insert(sub_name, *bit_idx);
+                row_offsets.push(sub_row_offset);
+                *bit_idx += 1;
+            }
+        }
+    }
+
     pub fn new() -> Self {
         let mut sema = Self {
             types: Vec::with_capacity(64),
@@ -1579,7 +1765,13 @@ impl Sema {
                     let field_slice = arena.table_field_slice(fields);
                     let mut columns = Vec::new();
                     let mut column_map = FxHashMap::default();
+                    let mut struct_columns = FxHashMap::default();
                     let mut bit_idx = 0;
+
+                    let mut row_sfields = Vec::with_capacity(field_slice.len());
+                    let mut row_sfield_map = FxHashMap::default();
+                    let mut row_curr_offset = 0usize;
+                    let mut row_offsets = Vec::new();
 
                     for p in field_slice {
                         let fname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
@@ -1598,29 +1790,47 @@ impl Sema {
                             self.errors.extend(val.errors);
                         }
 
+                        let f_size = fty.size_bytes(self);
+                        let f_align = match fty {
+                            SemType::Struct(sid) if self.structs[sid as usize].is_simd => 16,
+                            SemType::Struct(_) => 8,
+                            _ => f_size.clamp(1, 8),
+                        };
+                        row_curr_offset = (row_curr_offset + f_align - 1) & !(f_align - 1);
+                        let field_row_offset = row_curr_offset;
+                        row_curr_offset += f_size;
+
+                        row_sfields.push(StructField {
+                            name: std::sync::Arc::from(fname.as_str()),
+                            span: p.name,
+                            ty: fty,
+                            offset: field_row_offset,
+                            default_val: p.default_val,
+                        });
+                        row_sfield_map.insert(fname.clone(), StructFieldInfo {
+                            offset: field_row_offset,
+                            size: f_size,
+                            ty: fty,
+                            default_val: p.default_val,
+                        });
+
                         if let SemType::Struct(sid) = fty {
-                            let s_fields: Vec<_> = self.structs[sid as usize].fields.iter().map(|f| (f.name.clone(), f.ty)).collect();
-                            for sf in &s_fields {
-                                if bit_idx >= 64 {
-                                    self.push_error_at(src, name, format!("Table {} exceeds maximum of 64 columns", tname));
-                                    break;
-                                }
-                                let col_name = format!("{}.{}", fname, sf.0);
-                                if column_map.contains_key(&col_name) {
-                                    self.push_error_at(src, p.name, format!("Duplicate column '{}' in table '{}'", col_name, tname));
-                                }
-                                if !self.table_column_map.contains_key(&col_name) {
-                                    self.table_column_map.insert(col_name.clone(), bit_idx);
-                                }
-                                columns.push(TableColumn {
-                                    name: col_name.clone(),
-                                    ty: sf.1,
-                                    bit_idx,
-                                    default_val: None,
-                                });
-                                column_map.insert(col_name, bit_idx);
-                                bit_idx += 1;
-                            }
+                            self.flatten_struct_table_field(
+                                arena,
+                                src,
+                                &tname,
+                                name,
+                                p.name,
+                                &fname,
+                                sid,
+                                field_row_offset,
+                                p.default_val,
+                                &mut columns,
+                                &mut column_map,
+                                &mut struct_columns,
+                                &mut row_offsets,
+                                &mut bit_idx,
+                            );
                         } else {
                             if bit_idx >= 64 {
                                 self.push_error_at(src, name, format!("Table {} exceeds maximum of 64 columns", tname));
@@ -1639,45 +1849,18 @@ impl Sema {
                                 default_val: p.default_val,
                             });
                             column_map.insert(fname, bit_idx);
+                            row_offsets.push(field_row_offset);
                             bit_idx += 1;
                         }
                     }
 
-                    let mut row_offsets = Vec::with_capacity(columns.len());
-                    let mut curr_offset = 0;
-                    for col in &columns {
-                        let align = col.ty.size_bytes(self).max(1);
-                        curr_offset = (curr_offset + align - 1) & !(align - 1);
-                        row_offsets.push(curr_offset);
-                        curr_offset += col.ty.size_bytes(self);
-                    }
-                    let row_struct_size = (curr_offset + 7) & !7;
-
-                    let mut sfields = Vec::with_capacity(columns.len());
-                    let mut sfield_map = FxHashMap::default();
-                    for (c, col) in columns.iter().enumerate() {
-                        let offset = row_offsets[c];
-                        let size = col.ty.size_bytes(self);
-                        sfields.push(StructField {
-                            name: std::sync::Arc::from(col.name.as_str()),
-                            span: (0, 0),
-                            ty: col.ty,
-                            offset,
-                            default_val: col.default_val,
-                        });
-                        sfield_map.insert(col.name.clone(), StructFieldInfo {
-                            offset,
-                            size,
-                            ty: col.ty,
-                            default_val: col.default_val,
-                        });
-                    }
+                    let row_struct_size = (row_curr_offset + 15) & !15;
                     let row_struct_name = format!("{}.Row", tname);
                     let sid = self.structs.len() as u32;
                     self.structs.push(StructDef {
                         name: row_struct_name.clone(),
-                        fields: sfields,
-                        field_map: sfield_map,
+                        fields: row_sfields,
+                        field_map: row_sfield_map,
                         total_size: row_struct_size,
                         is_simd: false,
                         simd_lane_type: None,
@@ -1693,6 +1876,7 @@ impl Sema {
                         cap,
                         columns,
                         column_map,
+                        struct_columns,
                         row_struct_size,
                         row_offsets,
                         row_struct_id: sid,
@@ -1775,10 +1959,7 @@ impl Sema {
                                 if (vid as usize) < self.views.len() {
                                     let vdef = &self.views[vid as usize];
                                     for (tid_candidate, t) in self.tables.iter().enumerate() {
-                                        let all_match = vdef.fields.iter().all(|(vfname, _)| {
-                                            t.columns.iter().any(|c| &c.name == vfname || c.name.ends_with(&format!(".{}", vfname)))
-                                        });
-                                        if all_match {
+                                        if self.table_matches_view(t, vdef) {
                                             table_id = tid_candidate as u32;
                                             break;
                                         }
@@ -3896,6 +4077,9 @@ impl FunctionValidator {
                 if let Some(col) = tdef.find_column_by_spans(src, remaining) {
                     let elem_id = sema.type_id_of(col.ty);
                     return SemType::Slice(elem_id);
+                } else if let Some(sid) = tdef.find_struct_column_by_spans(src, remaining) {
+                    let elem_id = sema.type_id_of(SemType::Struct(sid));
+                    return SemType::Slice(elem_id);
                 } else if remaining.len() > 1 {
                     let last_sp = remaining.last().unwrap();
                     let last = &src[last_sp.0 as usize..last_sp.0 as usize + last_sp.1 as usize];
@@ -3907,6 +4091,30 @@ impl FunctionValidator {
                 }
                 let bad_name = &src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
                 self.push_error_at(src, slice[i], format!("Table '{}' has no column '{}'", tdef.name, bad_name));
+                return SemType::Error;
+            } else if let SemType::View(vid) = curr_ty {
+                let vdef = &sema.views[vid as usize];
+                let remaining = &slice[i..];
+                if remaining.len() == 1 {
+                    let col_name = &src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
+                    if col_name == "rows" || col_name == "count" || col_name == "capacity" || col_name == "len" {
+                        return SemType::I32;
+                    }
+                }
+                if let Some(fty) = sema.resolve_view_field_path(vdef, src, remaining) {
+                    let elem_id = sema.type_id_of(fty);
+                    return SemType::Slice(elem_id);
+                } else if remaining.len() > 1 {
+                    let last_sp = remaining.last().unwrap();
+                    let last = &src[last_sp.0 as usize..last_sp.0 as usize + last_sp.1 as usize];
+                    if (last == "len" || last == "ptr")
+                        && sema.resolve_view_field_path(vdef, src, &remaining[..remaining.len() - 1]).is_some()
+                    {
+                        return if last == "len" { SemType::I32 } else { SemType::I64 };
+                    }
+                }
+                let bad_name = &src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
+                self.push_error_at(src, slice[i], format!("View '{}' has no field '{}'", vdef.name, bad_name));
                 return SemType::Error;
             } else if let SemType::Slice(_) = curr_ty {
                 let fname = &src[slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
@@ -4232,10 +4440,7 @@ impl FunctionValidator {
                 if (vid as usize) < sema.views.len() && (tid as usize) < sema.tables.len() {
                     let vdef = &sema.views[vid as usize];
                     let tdef = &sema.tables[tid as usize];
-                    let all_matched = vdef.fields.iter().all(|(vfname, _)| {
-                        tdef.columns.iter().any(|c| &c.name == vfname || c.name.starts_with(&format!("{}.", vfname)))
-                    });
-                    if all_matched {
+                    if sema.table_matches_view(tdef, vdef) {
                         return true;
                     }
                 }
@@ -5925,6 +6130,9 @@ impl FunctionValidator {
                         let tdef = &sema.tables[tid as usize];
                         if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
                             let elem_id = sema.type_id_of(col.ty);
+                            return SemType::Slice(elem_id);
+                        } else if let Some(&sid) = tdef.struct_columns.get(fname) {
+                            let elem_id = sema.type_id_of(SemType::Struct(sid));
                             return SemType::Slice(elem_id);
                         } else {
                             self.push_error_at(src, field_span, format!("Table '{}' has no column '{}'", tdef.name, fname));

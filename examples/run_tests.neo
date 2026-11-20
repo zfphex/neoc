@@ -70,7 +70,7 @@ fn main() -> i32:
         ui2.button("CenterBtn").width(80.0).height(24.0)
 
     tbl2 = ui2.quads
-    if tbl2.rect_x[1] != 60.0:
+    if tbl2.rect.x[1] != 60.0:
         return 15
 
     quads3 = Quad(cap = 256)
@@ -82,9 +82,9 @@ fn main() -> i32:
             ui3.button("ScrollItem1").width(100.0).height(30.0)
 
     tbl3 = ui3.quads
-    if tbl3.rect_y[2] != -20.0:
+    if tbl3.rect.y[2] != -20.0:
         return 16
-    if tbl3.clip_h[2] != 100.0:
+    if tbl3.clip.h[2] != 100.0:
         return 161
 
     # Exact UI demo scroll frame clipping test
@@ -119,9 +119,9 @@ fn main() -> i32:
         t = quads_demo.text[q]
         if str_len(t) == 23:
             found_item1 = true
-            if quads_demo.clip_h[q] != 180.0:
+            if quads_demo.clip.h[q] != 180.0:
                 return 162
-            if quads_demo.clip_w[q] != 330.0:
+            if quads_demo.clip.w[q] != 330.0:
                 return 163
     if !found_item1:
         return 164
@@ -231,7 +231,7 @@ fn main() -> i32:
     c_state = ui_shapes.circle(15.0).color(0x8AADF4)
     if quads_shapes.shape_type[0] != 1:
         return 30
-    if quads_shapes.rect_w[0] != 30.0:
+    if quads_shapes.rect.w[0] != 30.0:
         return 31
 
     # Triangle widget

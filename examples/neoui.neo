@@ -75,18 +75,12 @@ struct Frame:
 # ------------------------------------------------------------------------------
 
 table Quad(cap = 16384):
-    rect_x: f32 = 0.0
-    rect_y: f32 = 0.0
-    rect_w: f32 = 0.0
-    rect_h: f32 = 0.0
+    rect: Rect = Rect(..default)
     color: u32 = 0
     corner_radius: f32 = 0.0
 
     # Software clipping box
-    clip_x: f32 = 0.0
-    clip_y: f32 = 0.0
-    clip_w: f32 = 0.0
-    clip_h: f32 = 0.0
+    clip: Rect = Rect(..default)
 
     # Text rendering support
     text: str = ""
@@ -114,10 +108,7 @@ table Quad(cap = 16384):
     p_cy: f32 = 0.0
 
 view ProximityView:
-    rect_x: f32
-    rect_y: f32
-    rect_w: f32
-    rect_h: f32
+    rect: Rect
     hover_dist: f32
 
 view AnimationView:
@@ -125,7 +116,7 @@ view AnimationView:
     anim_vel: f32
 
 view CullingView:
-    rect_x: f32
+    rect.x: f32
     alpha: f32
 
 # ------------------------------------------------------------------------------
@@ -185,14 +176,14 @@ fn push_quad(mut ui: Ui, rx: f32, ry: f32, rw: f32, rh: f32, color: u32, rad: f3
         cw = f.clip_w
         ch = f.clip_h
     return ui.quads.push(Quad.Row(
-        rect_x: rx, rect_y: ry, rect_w: rw, rect_h: rh,
+        rect: Rect(rx, ry, rw, rh),
         color: color, corner_radius: rad,
-        clip_x: cx, clip_y: cy, clip_w: cw, clip_h: ch,
+        clip: Rect(cx, cy, cw, ch),
         ..default
     ))
 
 fn quad_state(ui: Ui, idx: i32) -> State:
-    b = Rect(ui.quads.rect_x[idx], ui.quads.rect_y[idx], ui.quads.rect_w[idx], ui.quads.rect_h[idx])
+    b = ui.quads.rect[idx]
     h = ui.mouse_x >= b.x && ui.mouse_x < b.x + b.w && ui.mouse_y >= b.y && ui.mouse_y < b.y + b.h
     return State(clicked: h && ui.mouse_pressed, pressed: h && ui.mouse_down, hovered: h, bounds: b)
 
@@ -233,21 +224,21 @@ fn pop(mut ui: Ui):
     fitted_h = if is_vert && f.max_child_h > f.gap: f.max_child_h - f.gap else: f.max_child_h
 
     # Auto-fit if dimension was not explicit
-    if ui.quads.rect_w[q_idx] == 0.0:
-        ui.quads.rect_w[q_idx] = fitted_w + pad2
-    if ui.quads.rect_h[q_idx] == 0.0:
-        ui.quads.rect_h[q_idx] = fitted_h + pad2
+    if ui.quads.rect.w[q_idx] == 0.0:
+        ui.quads.rect.w[q_idx] = fitted_w + pad2
+    if ui.quads.rect.h[q_idx] == 0.0:
+        ui.quads.rect.h[q_idx] = fitted_h + pad2
 
-    final_w = ui.quads.rect_w[q_idx]
-    final_h = ui.quads.rect_h[q_idx]
+    final_w = ui.quads.rect.w[q_idx]
+    final_h = ui.quads.rect.h[q_idx]
 
     # Cross-axis vertical alignment for auto-height horizontal rows
     if !is_vert && f.frame_align == 1:
         loop k in (q_idx + 1)..ui.quads.count:
-            ch_h = ui.quads.rect_h[k]
+            ch_h = ui.quads.rect.h[k]
             if ch_h > 0.0 && ch_h < fitted_h:
                 dy = (fitted_h - ch_h) * 0.5
-                ui.quads.rect_y[k] += dy
+                ui.quads.rect.y[k] += dy
                 if ui.quads.shape_type[k] == ShapeType.Triangle:
                     ui.quads.p_ay[k] += dy
                     ui.quads.p_by[k] += dy
@@ -256,11 +247,11 @@ fn pop(mut ui: Ui):
     # Scrollbar rendering if content exceeds scroll frame
     if f.is_scroll && fitted_h > final_h:
         track_w: f32 = 6.0
-        track_y = ui.quads.rect_y[q_idx] + 4.0
+        track_y = ui.quads.rect.y[q_idx] + 4.0
         track_h = final_h - 8.0
         thumb_h = max(16.0, track_h * (final_h / fitted_h))
         scroll_ratio = (f.scroll_y / (fitted_h - final_h)).clamp(0.0, 1.0)
-        push_quad(ui, ui.quads.rect_x[q_idx] + final_w - track_w - 2.0, track_y + scroll_ratio * (track_h - thumb_h), track_w, thumb_h, 0x585B70, 3.0)
+        push_quad(ui, ui.quads.rect.x[q_idx] + final_w - track_w - 2.0, track_y + scroll_ratio * (track_h - thumb_h), track_w, thumb_h, 0x585B70, 3.0)
 
     if ui.depth > 0:
         p_d = ui.depth - 1
@@ -294,7 +285,7 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: u32, corner_radius: f32) -> i32:
                 child_w = avail_w
             ry = if f.flow == FlowDirection.Down: f.cursor_y else: f.cursor_y - (h + f.gap)
         else:
-            avail_h = (if f.quad_idx >= 0: ui.quads.rect_h[f.quad_idx] else: 0.0) - f.pad * 2.0
+            avail_h = (if f.quad_idx >= 0: ui.quads.rect.h[f.quad_idx] else: 0.0) - f.pad * 2.0
             ry = f.y + f.pad + if avail_h > 0.0 && f.frame_align == 1: max(0.0, (avail_h - h) * 0.5) else: 0.0
             if avail_h > 0.0 && f.frame_align == 3:
                 child_h = avail_h
@@ -566,7 +557,7 @@ fn circle(mut ui: Ui, radius: f32) -> State:
         ui.quads.border_thickness[idx] = border_thickness
         ui.quads.border_color[idx] = border_color
 
-    bounds = Rect(ui.quads.rect_x[idx], ui.quads.rect_y[idx], diam, diam)
+    bounds = Rect(ui.quads.rect.x[idx], ui.quads.rect.y[idx], diam, diam)
     dx = ui.mouse_x - (bounds.x + radius)
     dy = ui.mouse_y - (bounds.y + radius)
     h = (dx * dx + dy * dy) <= (radius * radius)
@@ -580,8 +571,8 @@ fn triangle(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) ->
     min_y = ay.min(by).min(cy)
     max_y = ay.max(by).max(cy)
     idx = emit_quad(ui, max_x - min_x, max_y - min_y, color, 0.0)
-    dx = ui.quads.rect_x[idx] - min_x
-    dy = ui.quads.rect_y[idx] - min_y
+    dx = ui.quads.rect.x[idx] - min_x
+    dy = ui.quads.rect.y[idx] - min_y
 
     ui.quads.shape_type[idx] = ShapeType.Triangle
     ui.quads.p_ax[idx] = ax + dx
@@ -647,13 +638,13 @@ fn animate_f32(current: f32, target: f32, dt: f32, speed: f32, ease_type: i32) -
 
 sys sys_cursor_proximity(mut quads: ProximityView, mx: f32, my: f32):
     loop i in quads.rows:
-        dx = quads.rect_x[i] - mx
-        dy = quads.rect_y[i] - my
+        dx = quads.rect.x[i] - mx
+        dy = quads.rect.y[i] - my
         quads.hover_dist[i] = dx * dx + dy * dy
 
 sys sys_cull_quads(mut quads: CullingView, screen_w: f32):
     loop i in quads.rows:
-        quads.alpha[i] = screen_w - quads.rect_x[i]
+        quads.alpha[i] = screen_w - quads.rect.x[i]
 
 sys sys_update_animations(mut anim: AnimationView, dt: f32):
     loop i in anim.rows:
@@ -888,22 +879,18 @@ fn render_linear_gradient(win: Window, bounds: Rect, col0: u32, col1: u32, angle
             win.fill_rect(vx0, y, vx1 - vx0, 1, blend_color(col1, col0, t))
 
 fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32, bg_color: u32):
-    rx = quads.rect_x[i]
-    ry = quads.rect_y[i]
-    rw = quads.rect_w[i]
-    rh = quads.rect_h[i]
-    if (ry + rh) <= band_y0 || ry >= band_y1:
+    bounds = quads.rect[i]
+    if (bounds.y + bounds.h) <= band_y0 || bounds.y >= band_y1:
         return
 
-    band_cy0 = max(quads.clip_y[i], band_y0)
-    band_cy1 = min(quads.clip_y[i] + quads.clip_h[i], band_y1)
+    band_cy0 = max(quads.clip.y[i], band_y0)
+    band_cy1 = min(quads.clip.y[i] + quads.clip.h[i], band_y1)
     if band_cy1 <= band_cy0:
         return
 
-    sc = scissor_from_rect(Rect(quads.clip_x[i], band_cy0, quads.clip_w[i], band_cy1 - band_cy0), win.scale_factor() as f32)
+    sc = scissor_from_rect(Rect(quads.clip.x[i], band_cy0, quads.clip.w[i], band_cy1 - band_cy0), win.scale_factor() as f32)
     col = quads.color[i]
     stype = quads.shape_type[i]
-    bounds = Rect(rx, ry, rw, rh)
 
     if stype == ShapeType.Circle:
         if col != 0: render_circle(win, bounds, col, bg_color, sc)
@@ -923,8 +910,8 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
     tlen = str_len(t)
     if tlen > 0:
         f_scale = quads.font_scale[i]
-        tx = if col != 0: rx + max(0.0, (rw - (tlen * 8 * f_scale) as f32) * 0.5) else: rx
-        ty = if col != 0: ry + max(0.0, (rh - (8 * f_scale) as f32) * 0.5) else: ry
+        tx = if col != 0: bounds.x + max(0.0, (bounds.w - (tlen * 8 * f_scale) as f32) * 0.5) else: bounds.x
+        ty = if col != 0: bounds.y + max(0.0, (bounds.h - (8 * f_scale) as f32) * 0.5) else: bounds.y
         render_text(win, t, tx, ty, f_scale, quads.text_color[i], sc)
 
 fn render_frame(win: Window, quads: Quad, bg_color: u32):

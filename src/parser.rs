@@ -1067,13 +1067,26 @@ impl<'a> Parser<'a> {
                 }
                 let fname_span = self.span();
                 if self.expect_member_name() {
+                    let mut end_span = fname_span;
+                    while self.match_kind(TokenKind::Dot) {
+                        let part_span = self.span();
+                        if self.expect_member_name() {
+                            end_span = part_span;
+                        } else {
+                            break;
+                        }
+                    }
+                    let full_span = (
+                        fname_span.0,
+                        (end_span.0 + end_span.1) - fname_span.0,
+                    );
                     self.expect(TokenKind::Colon);
                     let ty = self.parse_type(arena)?;
                     self.scratch_params.push(Param {
                         is_ref: false,
                         is_mut: false,
                         is_own: false,
-                        name: fname_span,
+                        name: full_span,
                         ty,
                         default_val: None,
                     });
