@@ -230,3 +230,59 @@ fn main() -> i32:
 "#;
     assert_eq!(compile_and_run(src), 55);
 }
+
+#[test]
+fn test_indexed_compound_assignment_float() {
+    let src = r#"
+table Quad(cap = 16):
+    rect_y: f32 = 0.0
+
+struct Ui:
+    quads: Quad
+
+fn main() -> i32:
+    quads = Quad(cap = 16)
+    quads.spawn()
+    mut ui = Ui(quads: quads)
+    ui.quads.rect_y[0] = 100.0
+    ui.quads.rect_y[0] += 50.0
+    ui.quads.rect_y[0] -= 25.0
+    ui.quads.rect_y[0] *= 2.0
+    return ui.quads.rect_y[0] as i32
+"#;
+    assert_eq!(compile_and_run(src), 250);
+}
+
+#[test]
+fn test_indexed_compound_assignment_int() {
+    let src = r#"
+table Items(cap = 16):
+    score: i32 = 0
+
+fn main() -> i32:
+    items = Items(cap = 16)
+    items.spawn()
+    items.score[0] = 10
+    items.score[0] += 20
+    items.score[0] -= 5
+    items.score[0] *= 3
+    return items.score[0]
+"#;
+    assert_eq!(compile_and_run(src), 75);
+}
+
+#[test]
+fn test_slice_indexed_compound_assignment() {
+    let src = r#"
+fn main() -> i32:
+    mut buf = alloc_bytes(10)
+    buf[0] = 10
+    buf[1] = 20
+    buf[2] = 30
+    buf[1] += 15
+    buf[2] -= 5
+    buf[0] *= 4
+    return (buf[0] + buf[1] + buf[2]) as i32
+"#;
+    assert_eq!(compile_and_run(src), 100);
+}

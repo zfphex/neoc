@@ -4027,32 +4027,46 @@ impl<'a> Arm64Compiler<'a> {
         val_reg: AReg,
     ) {
         if let SemType::Struct(_) = f_ty {
+            let scratch = if val_reg != AReg::X11 && dest_reg != AReg::X11 {
+                AReg::X11
+            } else if val_reg != AReg::X10 && dest_reg != AReg::X10 {
+                AReg::X10
+            } else {
+                AReg::X9
+            };
             let chunks = (size / 8) as i32;
             for c in 0..chunks {
-                self.asm.mov_reg_mem(AReg::X10, val_reg, c * 8);
-                self.asm.mov_mem_reg(dest_reg, offset + c * 8, AReg::X10);
+                self.asm.mov_reg_mem(scratch, val_reg, c * 8);
+                self.asm.mov_mem_reg(dest_reg, offset + c * 8, scratch);
             }
             let rem = size % 8;
             if rem >= 4 {
-                self.asm.mov_reg_mem32(AReg::X10, val_reg, (chunks * 8) as i32);
+                self.asm.mov_reg_mem32(scratch, val_reg, (chunks * 8) as i32);
                 self.asm
-                    .mov_mem_reg32(dest_reg, offset + (chunks * 8), AReg::X10);
+                    .mov_mem_reg32(dest_reg, offset + (chunks * 8), scratch);
             }
             if rem % 4 >= 2 {
                 let roff = (chunks * 8) + if rem >= 4 { 4 } else { 0 };
-                self.asm.mov_reg_mem16(AReg::X10, val_reg, roff as i32);
-                self.asm.mov_mem_reg16(dest_reg, offset + roff, AReg::X10);
+                self.asm.mov_reg_mem16(scratch, val_reg, roff as i32);
+                self.asm.mov_mem_reg16(dest_reg, offset + roff, scratch);
             }
             if rem % 2 == 1 {
                 let roff = (size - 1) as i32;
-                self.asm.mov_reg_mem8(AReg::X10, val_reg, roff);
-                self.asm.mov_mem_reg8(dest_reg, offset + roff, AReg::X10);
+                self.asm.mov_reg_mem8(scratch, val_reg, roff);
+                self.asm.mov_mem_reg8(dest_reg, offset + roff, scratch);
             }
         } else if size == 16 {
-            self.asm.mov_reg_mem(AReg::X10, val_reg, 0);
-            self.asm.mov_mem_reg(dest_reg, offset, AReg::X10);
-            self.asm.mov_reg_mem(AReg::X10, val_reg, 8);
-            self.asm.mov_mem_reg(dest_reg, offset + 8, AReg::X10);
+            let scratch = if val_reg != AReg::X11 && dest_reg != AReg::X11 {
+                AReg::X11
+            } else if val_reg != AReg::X10 && dest_reg != AReg::X10 {
+                AReg::X10
+            } else {
+                AReg::X9
+            };
+            self.asm.mov_reg_mem(scratch, val_reg, 0);
+            self.asm.mov_mem_reg(dest_reg, offset, scratch);
+            self.asm.mov_reg_mem(scratch, val_reg, 8);
+            self.asm.mov_mem_reg(dest_reg, offset + 8, scratch);
         } else if size == 1 {
             self.asm.mov_mem_reg8(dest_reg, offset, val_reg);
         } else if size == 2 {
@@ -4077,13 +4091,24 @@ impl<'a> Arm64Compiler<'a> {
         let is_f32 = target_ty == Some(SemType::F32);
         match op {
             Some(bop) => {
-                if size <= 4 {
-                    self.asm.mov_reg_mem32(AReg::X10, dest_reg, offset);
+                let cur = if val_reg != AReg::X11 && dest_reg != AReg::X11 {
+                    AReg::X11
+                } else if val_reg != AReg::X10 && dest_reg != AReg::X10 {
+                    AReg::X10
                 } else {
-                    self.asm.mov_reg_mem(AReg::X10, dest_reg, offset);
+                    AReg::X9
+                };
+                if size == 1 {
+                    self.asm.mov_reg_mem8(cur, dest_reg, offset);
+                } else if size == 2 {
+                    self.asm.mov_reg_mem16(cur, dest_reg, offset);
+                } else if size <= 4 {
+                    self.asm.mov_reg_mem32(cur, dest_reg, offset);
+                } else {
+                    self.asm.mov_reg_mem(cur, dest_reg, offset);
                 }
                 if is_f64 {
-                    self.asm.fmov_d_x(0, AReg::X10);
+                    self.asm.fmov_d_x(0, cur);
                     self.asm.fmov_d_x(1, val_reg);
                     match bop {
                         BinaryOp::Add => self.asm.fadd_d(0, 0, 1),
@@ -4092,10 +4117,10 @@ impl<'a> Arm64Compiler<'a> {
                         BinaryOp::Div => self.asm.fdiv_d(0, 0, 1),
                         _ => {}
                     }
-                    self.asm.fmov_x_d(AReg::X10, 0);
-                    self.asm.mov_mem_reg(dest_reg, offset, AReg::X10);
+                    self.asm.fmov_x_d(cur, 0);
+                    self.asm.mov_mem_reg(dest_reg, offset, cur);
                 } else if is_f32 {
-                    self.asm.fmov_s_w(0, AReg::X10);
+                    self.asm.fmov_s_w(0, cur);
                     self.asm.fmov_s_w(1, val_reg);
                     match bop {
                         BinaryOp::Add => self.asm.fadd_s(0, 0, 1),
@@ -4104,26 +4129,29 @@ impl<'a> Arm64Compiler<'a> {
                         BinaryOp::Div => self.asm.fdiv_s(0, 0, 1),
                         _ => {}
                     }
-                    self.asm.fmov_w_s(AReg::X10, 0);
-                    self.asm.mov_mem_reg32(dest_reg, offset, AReg::X10);
+                    self.asm.fmov_w_s(cur, 0);
+                    self.asm.mov_mem_reg32(dest_reg, offset, cur);
                 } else {
                     match bop {
-                        BinaryOp::Add => self.asm.add_reg_reg(AReg::X10, val_reg),
-                        BinaryOp::Sub => self.asm.sub_reg_reg(AReg::X10, val_reg),
-                        BinaryOp::Mul => self.asm.imul_reg_reg(AReg::X10, val_reg),
+                        BinaryOp::Add => self.asm.add_reg_reg(cur, val_reg),
+                        BinaryOp::Sub => self.asm.sub_reg_reg(cur, val_reg),
+                        BinaryOp::Mul => self.asm.imul_reg_reg(cur, val_reg),
                         BinaryOp::Div => {
-                            self.asm.sdiv_reg_reg(AReg::X10, AReg::X10, val_reg)
+                            self.asm.sdiv_reg_reg(cur, cur, val_reg);
                         }
+                        BinaryOp::BitAnd => self.asm.and_reg_reg(cur, val_reg),
+                        BinaryOp::BitOr => self.asm.orr_reg_reg(cur, val_reg),
+                        BinaryOp::BitXor => self.asm.eor_reg_reg(cur, val_reg),
                         _ => {}
                     }
                     if size == 1 {
-                        self.asm.mov_mem_reg8(dest_reg, offset, AReg::X10);
+                        self.asm.mov_mem_reg8(dest_reg, offset, cur);
                     } else if size == 2 {
-                        self.asm.mov_mem_reg16(dest_reg, offset, AReg::X10);
+                        self.asm.mov_mem_reg16(dest_reg, offset, cur);
                     } else if size <= 4 {
-                        self.asm.mov_mem_reg32(dest_reg, offset, AReg::X10);
+                        self.asm.mov_mem_reg32(dest_reg, offset, cur);
                     } else {
-                        self.asm.mov_mem_reg(dest_reg, offset, AReg::X10);
+                        self.asm.mov_mem_reg(dest_reg, offset, cur);
                     }
                 }
             }
@@ -4547,14 +4575,17 @@ impl<'a> Arm64Compiler<'a> {
                             self.asm.mov_reg_mem(AReg::X9, AReg::X10, c * 8);
                             self.asm.mov_mem_reg(AReg::X2, c * 8, AReg::X9);
                         }
-                    } else if elem_size == 1 {
-                        self.asm.mov_mem_reg8(AReg::X2, 0, AReg::X10);
-                    } else if elem_size == 2 {
-                        self.asm.mov_mem_reg16(AReg::X2, 0, AReg::X10);
-                    } else if elem_size <= 4 {
-                        self.asm.mov_mem_reg32(AReg::X2, 0, AReg::X10);
                     } else {
-                        self.asm.mov_mem_reg(AReg::X2, 0, AReg::X10);
+                        let elem_ty = target_ty.or_else(|| {
+                            self.infer_expr_sem_type(base).and_then(|t| {
+                                if let SemType::Slice(id) = t {
+                                    self.sema.types.get(id as usize).copied()
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        self.emit_assign_op_to_mem(AReg::X2, 0, op, elem_ty, elem_size, AReg::X10);
                     }
                 }
             }

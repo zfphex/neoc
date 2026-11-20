@@ -84,6 +84,47 @@ fn main() -> i32:
     tbl3 = ui3.quads
     if tbl3.rect_y[2] != -20.0:
         return 16
+    if tbl3.clip_h[2] != 100.0:
+        return 161
+
+    # Exact UI demo scroll frame clipping test
+    quads_demo = Quad(cap = 64)
+    frames_demo: [Frame] = alloc_slice(Frame, 16)
+    mut ui_demo = ui_create(quads_demo, frames_demo, 0.0, 0.0, false, false, 0)
+    with ui_demo.panel().width(360.0).height(530.0).x(410.0).y(30.0):
+        ui_demo.gradient(336.0, 24.0, 0x8AADF4, 0xC6A0F6).angle(90.0)
+        ui_demo.gap(6.0)
+        with ui_demo.row().gap(8.0).align(Align.Center):
+            ui_demo.label("SDF & Content")
+            ui_demo.badge("Parallel")
+        ui_demo.separator()
+        ui_demo.gap(6.0)
+        with ui_demo.row().gap(12.0).align(Align.Center):
+            ui_demo.circle(10.0).color(0xA6E3A1)
+            ui_demo.triangle(0.0, 0.0, 16.0, 0.0, 8.0, 14.0).color(0xF38BA8)
+            ui_demo.rect_stroke(40.0, 18.0, 0xF9E2AF, 2.0)
+            ui_demo.label("SDF AA Primitives")
+        ui_demo.gap(8.0)
+        with ui_demo.scroll_frame(0.0).width(330.0).height(180.0):
+            ui_demo.label("--- Beginning of List ---")
+            ui_demo.gap(4.0)
+            ui_demo.button("Item 1 - Notifications").width(260.0).height(28.0)
+            ui_demo.gap(4.0)
+            ui_demo.button("Item 2 - Storage Engine").width(260.0).height(28.0)
+
+    # Find the quad for Item 1 and Item 2
+    # Verify their clip_h is exactly 180.0
+    mut found_item1 = false
+    loop q in 0..quads_demo.count:
+        t = quads_demo.text[q]
+        if str_len(t) == 23:
+            found_item1 = true
+            if quads_demo.clip_h[q] != 180.0:
+                return 162
+            if quads_demo.clip_w[q] != 330.0:
+                return 163
+    if !found_item1:
+        return 164
 
     # 6. Pipeline Hazard Auto-Batching Execution
     tbl.hover_dist[0] = 9999.0
