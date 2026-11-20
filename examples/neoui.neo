@@ -679,25 +679,25 @@ pipeline prepare_ui_frame_simd(quads: Quad, mx: f32, my: f32, dt: f32, screen_w:
 fn circle_sdf(dx: f32, dy: f32, radius: f32) -> f32:
     return sqrt(dx * dx + dy * dy) - radius
 
-fn blend_color(fg: i32, bg: i32, alpha: f32) -> i32:
+fn blend_color(fg: u32, bg: u32, alpha: f32) -> u32:
     if alpha >= 1.0:
         return fg
     if alpha <= 0.0:
         return bg
-    r_fg = (fg >> 16) & 255
-    g_fg = (fg >> 8) & 255
-    b_fg = fg & 255
-    r_bg = (bg >> 16) & 255
-    g_bg = (bg >> 8) & 255
-    b_bg = bg & 255
+    r_fg = ((fg >> 16) & 255) as i32
+    g_fg = ((fg >> 8) & 255) as i32
+    b_fg = (fg & 255) as i32
+    r_bg = ((bg >> 16) & 255) as i32
+    g_bg = ((bg >> 8) & 255) as i32
+    b_bg = (bg & 255) as i32
 
     r = (r_bg as f32 + ((r_fg - r_bg) as f32) * alpha) as i32
     g = (g_bg as f32 + ((g_fg - g_bg) as f32) * alpha) as i32
     b = (b_bg as f32 + ((b_fg - b_bg) as f32) * alpha) as i32
-    return (r << 16) | (g << 8) | b
+    return ((r << 16) | (g << 8) | b) as u32
 
 fn animate_color(current: u32, target: u32, dt: f32, speed: f32) -> u32:
-    return blend_color(target as i32, current as i32, (dt * speed).clamp(0.0, 1.0)) as u32
+    return blend_color(target, current, (dt * speed).clamp(0.0, 1.0))
 
 # ------------------------------------------------------------------------------
 # 10. Software Rasterizer & Scissoring Engine
@@ -721,16 +721,16 @@ fn scissor_from_rect(r: Rect, scale: f32) -> Scissor:
 fn scissor_intersect(sc: Scissor, rx: i32, ry: i32, rw: i32, rh: i32) -> (i32, i32, i32, i32):
     return max(rx, sc.x0), max(ry, sc.y0), min(rx + rw, sc.x1), min(ry + rh, sc.y1)
 
-fn scissor_fill_rect(win: Window, sc: Scissor, rx: i32, ry: i32, rw: i32, rh: i32, color: i32):
+fn scissor_fill_rect(win: Window, sc: Scissor, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
     vx0, vy0, vx1, vy1 = scissor_intersect(sc, rx, ry, rw, rh)
     if vx1 > vx0 && vy1 > vy0:
         win.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, color)
 
-fn scissor_set_pixel(win: Window, sc: Scissor, x: i32, y: i32, color: i32):
+fn scissor_set_pixel(win: Window, sc: Scissor, x: i32, y: i32, color: u32):
     if x >= sc.x0 && x < sc.x1 && y >= sc.y0 && y < sc.y1:
         win.set_pixel(x, y, color)
 
-fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: i32, color: i32, sc: Scissor):
+fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: i32, color: u32, sc: Scissor):
     win_scale = win.scale_factor()
     eff_scale = font_scale * win_scale
     w_scale_f = win_scale as f32
@@ -750,7 +750,7 @@ fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: i
                                 sx = ((char_x + (col * font_scale) as f32) * w_scale_f) as i32
                                 scissor_fill_rect(win, sc, sx, row_sy, eff_scale, eff_scale, color)
 
-fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_color: i32, sc: Scissor):
+fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: u32, bg_color: u32, sc: Scissor):
     s = win.scale_factor() as f32
     rad = min(radius, min(bounds.w * 0.5, bounds.h * 0.5))
     px0 = (bounds.x * s) as i32
@@ -779,7 +779,7 @@ fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: i32, bg_co
                 scissor_set_pixel(win, sc, px0 + cx, py0 + ph - 1 - cy, c)
                 scissor_set_pixel(win, sc, px0 + pw - 1 - cx, py0 + ph - 1 - cy, c)
 
-fn render_border_stroke(win: Window, bounds: Rect, thickness: f32, color: i32, sides: i32, sc: Scissor):
+fn render_border_stroke(win: Window, bounds: Rect, thickness: f32, color: u32, sides: i32, sc: Scissor):
     s = win.scale_factor() as f32
     pt = max(1, (thickness * s) as i32)
     px0 = (bounds.x * s) as i32
@@ -792,7 +792,7 @@ fn render_border_stroke(win: Window, bounds: Rect, thickness: f32, color: i32, s
     if (sides & 4) != 0: scissor_fill_rect(win, sc, px0, py0, pt, ph, color)
     if (sides & 8) != 0: scissor_fill_rect(win, sc, px0 + pw - pt, py0, pt, ph, color)
 
-fn render_circle(win: Window, bounds: Rect, color: i32, bg_color: i32, sc: Scissor):
+fn render_circle(win: Window, bounds: Rect, color: u32, bg_color: u32, sc: Scissor):
     s = win.scale_factor() as f32
     rad = min(bounds.w, bounds.h) * 0.5
     if rad <= 0.0:
@@ -817,7 +817,7 @@ fn render_circle(win: Window, bounds: Rect, color: i32, bg_color: i32, sc: Sciss
                 if cov > 0.0:
                     win.set_pixel(x, y, blend_color(color, bg_color, cov))
 
-fn render_triangle(win: Window, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: i32, bg_color: i32, sc: Scissor):
+fn render_triangle(win: Window, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: u32, bg_color: u32, sc: Scissor):
     s = win.scale_factor() as f32
     p_ax = ax * s
     p_ay = ay * s
@@ -868,7 +868,7 @@ fn render_triangle(win: Window, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy:
             if cov > 0.0:
                 win.set_pixel(x, y, blend_color(color, bg_color, cov))
 
-fn render_linear_gradient(win: Window, bounds: Rect, col0: i32, col1: i32, angle: f32, sc: Scissor):
+fn render_linear_gradient(win: Window, bounds: Rect, col0: u32, col1: u32, angle: f32, sc: Scissor):
     s = win.scale_factor() as f32
     px0 = (bounds.x * s) as i32
     py0 = (bounds.y * s) as i32
@@ -887,7 +887,7 @@ fn render_linear_gradient(win: Window, bounds: Rect, col0: i32, col1: i32, angle
             t = if bh > 0.0: (((y - py0) as f32) / bh).clamp(0.0, 1.0) else: 0.0
             win.fill_rect(vx0, y, vx1 - vx0, 1, blend_color(col1, col0, t))
 
-fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32, bg_color: i32):
+fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32, bg_color: u32):
     rx = quads.rect_x[i]
     ry = quads.rect_y[i]
     rw = quads.rect_w[i]
@@ -901,7 +901,7 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
         return
 
     sc = scissor_from_rect(Rect(quads.clip_x[i], band_cy0, quads.clip_w[i], band_cy1 - band_cy0), win.scale_factor() as f32)
-    col = quads.color[i] as i32
+    col = quads.color[i]
     stype = quads.shape_type[i]
     bounds = Rect(rx, ry, rw, rh)
 
@@ -910,12 +910,12 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
     else if stype == ShapeType.Triangle:
         if col != 0: render_triangle(win, quads.p_ax[i], quads.p_ay[i], quads.p_bx[i], quads.p_by[i], quads.p_cx[i], quads.p_cy[i], col, bg_color, sc)
     else if stype == ShapeType.Gradient:
-        render_linear_gradient(win, bounds, col, quads.grad_color2[i] as i32, quads.grad_angle[i], sc)
+        render_linear_gradient(win, bounds, col, quads.grad_color2[i], quads.grad_angle[i], sc)
     else:
         if col != 0:
             render_rounded_rect(win, bounds, quads.corner_radius[i], col, bg_color, sc)
         b_thick = quads.border_thickness[i]
-        b_col = quads.border_color[i] as i32
+        b_col = quads.border_color[i]
         if b_thick > 0.0 && b_col != 0:
             render_border_stroke(win, bounds, b_thick, b_col, quads.border_sides[i], sc)
 
@@ -925,15 +925,15 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
         f_scale = quads.font_scale[i]
         tx = if col != 0: rx + max(0.0, (rw - (tlen * 8 * f_scale) as f32) * 0.5) else: rx
         ty = if col != 0: ry + max(0.0, (rh - (8 * f_scale) as f32) * 0.5) else: ry
-        render_text(win, t, tx, ty, f_scale, quads.text_color[i] as i32, sc)
+        render_text(win, t, tx, ty, f_scale, quads.text_color[i], sc)
 
-fn render_frame(win: Window, quads: Quad, bg_color: i32):
+fn render_frame(win: Window, quads: Quad, bg_color: u32):
     sys_cull_quads(quads, win.width() as f32)
     loop i in 0..quads.count:
         if quads.alpha[i] >= 0.0:
             render_quad_band(win, quads, i, -10000.0, 100000.0, bg_color)
 
-fn render_frame_parallel(win: Window, quads: Quad, bg_color: i32, band_height: i32):
+fn render_frame_parallel(win: Window, quads: Quad, bg_color: u32, band_height: i32):
     sys_cull_quads(quads, win.width() as f32)
     screen_h = win.height()
     bh = if band_height < 1: 32 else: band_height

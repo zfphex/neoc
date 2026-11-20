@@ -4123,7 +4123,113 @@ impl FunctionValidator {
         false
     }
 
-    fn infer_block_type(&mut self, sema: &Sema, arena: &AstArena, src: &str, stmts: List<StmtId>) -> SemType {
+    fn common_branch_type(&self, sema: &Sema, a: SemType, b: SemType) -> Option<SemType> {
+        if a == b {
+            return Some(a);
+        }
+        if a == SemType::Error || b == SemType::Error {
+            return Some(SemType::Error);
+        }
+        if a.can_implicitly_widen_to(b, sema) {
+            return Some(b);
+        }
+        if b.can_implicitly_widen_to(a, sema) {
+            return Some(a);
+        }
+        if self.types_compatible(sema, a, b) {
+            return Some(b);
+        }
+        if self.types_compatible(sema, b, a) {
+            return Some(a);
+        }
+        None
+    }
+
+    fn block_tail_literal_expr(arena: &AstArena, stmts: List<StmtId>) -> Option<ExprId> {
+        let stmt_slice = arena.stmt_slice(stmts);
+        let &last = stmt_slice.last()?;
+        if (last.0 as usize) < arena.stmts.len() {
+            if let StmtKind::Expr(e) = arena.stmts[last.0 as usize] {
+                if (e.0 as usize) < arena.exprs.len()
+                    && matches!(arena.exprs[e.0 as usize], ExprKind::IntLit(_) | ExprKind::FloatLit(_))
+                {
+                    return Some(e);
+                }
+            }
+        }
+        None
+    }
+
+    fn infer_scoped_block(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        stmts: List<StmtId>,
+        cur_end: u32,
+        expected_ty: Option<SemType>,
+    ) -> SemType {
+        let end = self.block_end_offset(arena, stmts, cur_end);
+        let mark = self.vars.len();
+        self.scope_stack.push(end);
+        let ty = self.infer_block_type_with_expected(sema, arena, src, stmts, expected_ty);
+        self.scope_stack.pop();
+        self.vars.truncate(mark);
+        ty
+    }
+
+    fn join_two_branches(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        expr_id: ExprId,
+        label: &str,
+        then_body: List<StmtId>,
+        else_body: List<StmtId>,
+        mut then_ty: SemType,
+        mut else_ty: SemType,
+        expected_ty: Option<SemType>,
+    ) -> SemType {
+        let then_term = self.block_terminates(arena, then_body);
+        let else_term = self.block_terminates(arena, else_body);
+        if expected_ty.is_none() {
+            let then_lit = Self::block_tail_literal_expr(arena, then_body);
+            let else_lit = Self::block_tail_literal_expr(arena, else_body);
+            if let (Some(lit_e), None) = (then_lit, else_lit) {
+                if !else_term && else_ty != SemType::Void && else_ty != SemType::Error {
+                    then_ty = self.infer_expr_type_with_expected(sema, arena, src, lit_e, Some(else_ty));
+                }
+            } else if let (None, Some(lit_e)) = (then_lit, else_lit) {
+                if !then_term && then_ty != SemType::Void && then_ty != SemType::Error {
+                    else_ty = self.infer_expr_type_with_expected(sema, arena, src, lit_e, Some(then_ty));
+                }
+            }
+        }
+        if then_term && !else_term {
+            else_ty
+        } else if else_term && !then_term {
+            then_ty
+        } else if let Some(joined) = self.common_branch_type(sema, then_ty, else_ty) {
+            joined
+        } else {
+            self.push_error_at(
+                src,
+                self.expr_span(arena, expr_id),
+                format!("{label} branch type mismatch: then branch has {then_ty:?}, else branch has {else_ty:?}"),
+            );
+            SemType::Error
+        }
+    }
+
+    fn infer_block_type_with_expected(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        stmts: List<StmtId>,
+        expected_ty: Option<SemType>,
+    ) -> SemType {
         let stmt_slice = arena.stmt_slice(stmts);
         if stmt_slice.is_empty() {
             return SemType::Void;
@@ -4144,8 +4250,7 @@ impl FunctionValidator {
                         }
                     }
                     StmtKind::Expr(e) if is_last => {
-                        let exp_ret = self.current_ret_type.filter(|&t| t != SemType::Void && t != SemType::Error);
-                        last_ty = self.infer_expr_type_with_expected(sema, arena, src, e, exp_ret);
+                        last_ty = self.infer_expr_type_with_expected(sema, arena, src, e, expected_ty);
                     }
                     _ => {
                         let ret_ty = self.current_ret_type.unwrap_or(SemType::Void);
@@ -5895,34 +6000,13 @@ impl FunctionValidator {
                     self.push_error_at(src, self.expr_span(arena, cond), "If condition must be a bool".to_string());
                 }
                 let cur_end = self.current_scope_end(0);
-                let then_end = self.block_end_offset(arena, then_body, cur_end);
-                let var_mark = self.vars.len();
-                self.scope_stack.push(then_end);
-                let then_ty = self.infer_block_type(sema, arena, src, then_body);
-                self.scope_stack.pop();
-                self.vars.truncate(var_mark);
-                if !else_body.is_empty() {
-                    let else_end = self.block_end_offset(arena, else_body, cur_end);
-                    let else_mark = self.vars.len();
-                    self.scope_stack.push(else_end);
-                    let else_ty = self.infer_block_type(sema, arena, src, else_body);
-                    self.scope_stack.pop();
-                    self.vars.truncate(else_mark);
-                    let then_term = self.block_terminates(arena, then_body);
-                    let else_term = self.block_terminates(arena, else_body);
-                    if then_term && !else_term {
-                        else_ty
-                    } else if else_term && !then_term {
-                        then_ty
-                    } else if !self.types_compatible(sema, then_ty, else_ty) {
-                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("If-else branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
-                        SemType::Error
-                    } else {
-                        then_ty
-                    }
-                } else {
-                    SemType::Void
+                if else_body.is_empty() {
+                    let _ = self.infer_scoped_block(sema, arena, src, then_body, cur_end, None);
+                    return SemType::Void;
                 }
+                let then_ty = self.infer_scoped_block(sema, arena, src, then_body, cur_end, expected_ty);
+                let else_ty = self.infer_scoped_block(sema, arena, src, else_body, cur_end, expected_ty);
+                self.join_two_branches(sema, arena, src, expr_id, "If-else", then_body, else_body, then_ty, else_ty, expected_ty)
             }
             ExprKind::IfLet(pat, expr, then_body, else_body) => {
                 let expr_ty = if (expr.0 as usize) < arena.exprs.len() && matches!(arena.exprs[expr.0 as usize], ExprKind::IndexAccess(..)) {
@@ -5945,31 +6029,14 @@ impl FunctionValidator {
                 self.scope_stack.push(then_end);
                 self.register_pattern_vars(sema, arena, src, pat, expr_ty);
                 self.check_pattern_type(sema, arena, src, pat, expr_ty);
-                let then_ty = self.infer_block_type(sema, arena, src, then_body);
+                let then_ty = self.infer_block_type_with_expected(sema, arena, src, then_body, expected_ty);
                 self.scope_stack.pop();
                 self.vars.truncate(var_mark);
-                if !else_body.is_empty() {
-                    let else_end = self.block_end_offset(arena, else_body, cur_end);
-                    let else_mark = self.vars.len();
-                    self.scope_stack.push(else_end);
-                    let else_ty = self.infer_block_type(sema, arena, src, else_body);
-                    self.scope_stack.pop();
-                    self.vars.truncate(else_mark);
-                    let then_term = self.block_terminates(arena, then_body);
-                    let else_term = self.block_terminates(arena, else_body);
-                    if then_term && !else_term {
-                        else_ty
-                    } else if else_term && !then_term {
-                        then_ty
-                    } else if !self.types_compatible(sema, then_ty, else_ty) {
-                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("If-let branch type mismatch: then branch has {:?}, else branch has {:?}", then_ty, else_ty));
-                        SemType::Error
-                    } else {
-                        then_ty
-                    }
-                } else {
-                    SemType::Void
+                if else_body.is_empty() {
+                    return SemType::Void;
                 }
+                let else_ty = self.infer_scoped_block(sema, arena, src, else_body, cur_end, expected_ty);
+                self.join_two_branches(sema, arena, src, expr_id, "If-let", then_body, else_body, then_ty, else_ty, expected_ty)
             }
             ExprKind::Match(expr, arms) => {
                 let expr_ty = self.infer_expr_type(sema, arena, src, expr);
@@ -5978,8 +6045,10 @@ impl FunctionValidator {
                     self.push_error_at(src, self.expr_span(arena, expr_id), "Match expression must have at least one arm".to_string());
                     return SemType::Error;
                 }
-                let mut expected_ty = None;
                 let cur_end = self.current_scope_end(0);
+                let mut arm_results: Vec<(SemType, bool, Option<ExprId>)> = Vec::with_capacity(arm_slice.len());
+                let mut concrete_non_lit_ty: Option<SemType> = None;
+
                 for arm in arm_slice {
                     let arm_end = self.block_end_offset(arena, arm.body, cur_end);
                     let var_mark = self.vars.len();
@@ -5992,22 +6061,43 @@ impl FunctionValidator {
                             self.push_error_at(src, self.expr_span(arena, guard), format!("Match guard expression must have type Bool, found {:?}", guard_ty));
                         }
                     }
-                    let arm_ty = self.infer_block_type(sema, arena, src, arm.body);
+                    let arm_lit = Self::block_tail_literal_expr(arena, arm.body);
+                    let arm_ty = self.infer_block_type_with_expected(sema, arena, src, arm.body, expected_ty);
                     let arm_term = self.block_terminates(arena, arm.body);
                     self.scope_stack.pop();
                     self.vars.truncate(var_mark);
-                    if !arm_term {
-                        if let Some(exp) = expected_ty {
-                            if !self.types_compatible(sema, arm_ty, exp) {
-                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Match arm type mismatch: expected {:?}, found {:?}", exp, arm_ty));
-                            }
-                        } else {
-                            expected_ty = Some(arm_ty);
+
+                    if !arm_term && arm_lit.is_none() && arm_ty != SemType::Void && arm_ty != SemType::Error {
+                        concrete_non_lit_ty = match concrete_non_lit_ty {
+                            Some(prev) => self.common_branch_type(sema, prev, arm_ty).or(Some(prev)),
+                            None => Some(arm_ty),
+                        };
+                    }
+                    arm_results.push((arm_ty, arm_term, arm_lit));
+                }
+
+                let mut joined_ty: Option<SemType> = None;
+                for (mut arm_ty, arm_term, arm_lit) in arm_results {
+                    if arm_term {
+                        continue;
+                    }
+                    if expected_ty.is_none() {
+                        if let (Some(lit_e), Some(target)) = (arm_lit, concrete_non_lit_ty) {
+                            arm_ty = self.infer_expr_type_with_expected(sema, arena, src, lit_e, Some(target));
                         }
+                    }
+                    if let Some(exp) = joined_ty {
+                        if let Some(next) = self.common_branch_type(sema, exp, arm_ty) {
+                            joined_ty = Some(next);
+                        } else {
+                            self.push_error_at(src, self.expr_span(arena, expr_id), format!("Match arm type mismatch: expected {:?}, found {:?}", exp, arm_ty));
+                        }
+                    } else {
+                        joined_ty = Some(arm_ty);
                     }
                 }
                 self.check_match_exhaustiveness(sema, arena, src, expr_ty, arms, self.expr_span(arena, expr_id));
-                expected_ty.unwrap_or(SemType::Void)
+                joined_ty.unwrap_or(SemType::Void)
             }
             ExprKind::GenericInst(base, _) => self.infer_expr_type(sema, arena, src, base),
             ExprKind::Spawn(sub) => {

@@ -386,3 +386,82 @@ fn main() -> i64:
     let res = compile_and_run(src);
     assert_eq!(res, 1, "Table column defaults with literal coercion must evaluate correctly");
 }
+
+#[test]
+fn test_if_and_match_literal_inference_with_u32() {
+    let src = r#"
+fn take_u32(v: u32) -> u32:
+    return v
+
+fn main() -> i64:
+    u32_var: u32 = 0x1E2030
+    u8_var: u8 = 7
+
+    # Literal in then-branch, u32 in else-branch (no type annotation on binding)
+    a = if true: 0x45475A else: u32_var
+    b = if false: 0x45475A else: u32_var
+
+    # u32 in then-branch, literal in else-branch
+    c = if false: u32_var else: 0x45475A
+
+    # Both literals with contextual u32 target
+    d: u32 = if true: 0x45475A else: 0x1E2030
+    e = take_u32(if false: 0x45475A else: 0x1E2030)
+
+    # Symmetric widening: u8 + u32 -> u32
+    w = if true: u8_var else: u32_var
+
+    # Match expression: literal arm + u32 arm
+    m = match 0:
+        0 => 0x45475A
+        _ => u32_var
+
+    if a == 0x45475A && b == 0x1E2030 && c == 0x45475A && d == 0x45475A && e == 0x1E2030 && w == 7 && m == 0x45475A:
+        return 1
+    return 0
+"#;
+    let res = compile_and_run(src);
+    assert_eq!(res, 1, "If/match literal inference with u32 must compile and evaluate correctly");
+}
+
+#[test]
+fn test_if_and_match_reject_signed_unsigned_and_negative_literal() {
+    let src_vars = r#"
+fn main() -> i64:
+    a: i32 = 10
+    b: u32 = 20
+    c = if true: a else: b
+    return 0
+"#;
+    let errs_vars = collect_sema_errors(src_vars);
+    assert!(
+        !errs_vars.is_empty(),
+        "Mixing i32 variable and u32 variable in if-else must be rejected"
+    );
+
+    let src_neg_if = r#"
+fn main() -> i64:
+    b: u32 = 20
+    c = if true: -1 else: b
+    return 0
+"#;
+    let errs_neg_if = collect_sema_errors(src_neg_if);
+    assert!(
+        !errs_neg_if.is_empty(),
+        "Negative integer literal with u32 branch in if-else must be rejected"
+    );
+
+    let src_neg_match = r#"
+fn main() -> i64:
+    b: u32 = 20
+    c = match 0:
+        0 => -1
+        _ => b
+    return 0
+"#;
+    let errs_neg_match = collect_sema_errors(src_neg_match);
+    assert!(
+        !errs_neg_match.is_empty(),
+        "Negative integer literal with u32 arm in match must be rejected"
+    );
+}

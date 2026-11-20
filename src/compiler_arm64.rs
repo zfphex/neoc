@@ -978,8 +978,38 @@ impl<'a> Arm64Compiler<'a> {
                 }
             }
             ExprKind::OrElse { fallback, .. } => self.infer_expr_sem_type(fallback),
+            ExprKind::If(_, then_branch, else_branch) | ExprKind::IfLet(_, _, then_branch, else_branch) => {
+                self.infer_branch_group_sem_type([then_branch, else_branch])
+            }
+            ExprKind::Match(_, arms) => {
+                self.infer_branch_group_sem_type(self.arena.match_arm_slice(arms).iter().map(|a| a.body))
+            }
             _ => None,
         }
+    }
+
+    fn infer_branch_group_sem_type(&self, branches: impl IntoIterator<Item = List<StmtId>>) -> Option<SemType> {
+        let mut non_lit: Option<SemType> = None;
+        let mut fallback: Option<SemType> = None;
+        for stmts in branches {
+            let Some(&StmtKind::Expr(e)) = self.arena.stmt_slice(stmts).last().and_then(|s| self.arena.stmts.get(s.0 as usize)) else {
+                continue;
+            };
+            let Some(ty) = self.infer_expr_sem_type(e) else {
+                continue;
+            };
+            let is_lit = matches!(self.arena.exprs.get(e.0 as usize), Some(ExprKind::IntLit(_) | ExprKind::FloatLit(_)));
+            if is_lit {
+                fallback = fallback.or(Some(ty));
+            } else {
+                non_lit = Some(match non_lit {
+                    Some(prev) if prev.can_implicitly_widen_to(ty, self.sema) => ty,
+                    Some(prev) => prev,
+                    None => ty,
+                });
+            }
+        }
+        non_lit.or(fallback)
     }
 
     fn resolve_expr_struct_name(&self, expr_id: ExprId) -> Option<&str> {

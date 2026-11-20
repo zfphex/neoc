@@ -26,13 +26,13 @@ fn width(win: Window) -> i32:
 fn height(win: Window) -> i32:
     return neolang_window_height(win.handle)
 
-fn clear(win: Window, color: i32):
+fn clear(win: Window, color: u32):
     neolang_window_clear(win.handle, color)
 
-fn set_pixel(win: Window, x: i32, y: i32, color: i32):
+fn set_pixel(win: Window, x: i32, y: i32, color: u32):
     neolang_window_set_pixel(win.handle, x, y, color)
 
-fn fill_rect(win: Window, x: i32, y: i32, w: i32, h: i32, color: i32):
+fn fill_rect(win: Window, x: i32, y: i32, w: i32, h: i32, color: u32):
     neolang_window_fill_rect(win.handle, x, y, w, h, color)
 
 fn is_key_down(win: Window, key: i32) -> bool:

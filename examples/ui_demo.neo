@@ -371,7 +371,7 @@ fn main() -> i32:
 
         # 5. Render pass: only when dirty, using tile/scanline-parallel rasterizer!
         if is_dirty:
-            mut bg_color = 0x11111B
+            mut bg_color: u32 = 0x11111B
             if !is_dark:
                 bg_color = 0x303446
             win.clear(bg_color)
