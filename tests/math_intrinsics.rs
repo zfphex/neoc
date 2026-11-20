@@ -422,3 +422,34 @@ fn main() -> i32:
     let errs5 = collect_sema_errors(src5);
     assert!(errs5.iter().any(|e| e.contains("sin expects 1 argument")));
 }
+
+#[test]
+fn test_builtin_diagnostic_hints() {
+    // min with 3 args hints chaining
+    let errs_min3 = collect_sema_errors("fn main() -> i32:\n    return min(1, 2, 3)\n");
+    assert!(errs_min3.iter().any(|e| e.contains("a.min(b).min(c)")));
+
+    // max with 4 args hints chaining
+    let errs_max4 = collect_sema_errors("fn main() -> i32:\n    return max(1, 2, 3, 4)\n");
+    assert!(errs_max4.iter().any(|e| e.contains("a.max(b).max(c)")));
+
+    // abs on unsigned hints unnecessary
+    let errs_abs_u = collect_sema_errors("fn main() -> i32:\n    x: u32 = 5\n    return abs(x) as i32\n");
+    assert!(errs_abs_u.iter().any(|e| e.contains("unsigned")));
+
+    // sqrt on int hints cast
+    let errs_sqrt_i = collect_sema_errors("fn main() -> i32:\n    return sqrt(4) as i32\n");
+    assert!(errs_sqrt_i.iter().any(|e| e.contains("cast to float")));
+
+    // scalar .sum() rejected with clear message
+    let errs_sum = collect_sema_errors("fn main() -> i32:\n    x = 5\n    return x.sum()\n");
+    assert!(errs_sum.iter().any(|e| e.contains("table column reduction")));
+
+    // alloc_bytes / assert_eq / str_len validation
+    let errs_rt = collect_sema_errors(
+        "fn main() -> i32:\n    b = alloc_bytes()\n    assert_eq(1, \"two\")\n    return str_len(123) as i32\n",
+    );
+    assert!(errs_rt.iter().any(|e| e.contains("alloc_bytes expects 1 argument")));
+    assert!(errs_rt.iter().any(|e| e.contains("Type mismatch in assert_eq")));
+    assert!(errs_rt.iter().any(|e| e.contains("str_len expects a string argument")));
+}

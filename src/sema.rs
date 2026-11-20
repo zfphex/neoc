@@ -4298,6 +4298,117 @@ impl FunctionValidator {
         last_ty
     }
 
+    /// Validates argument counts and types for runtime built-in functions.
+    pub fn validate_runtime_builtin_args(
+        &mut self,
+        sema: &Sema,
+        arena: &AstArena,
+        src: &str,
+        span: (u32, u32),
+        name: &str,
+        args: &[ExprId],
+    ) {
+        let mut arg_tys = Vec::with_capacity(args.len());
+        for &arg in args {
+            arg_tys.push(self.infer_expr_type(sema, arena, src, arg));
+        }
+        let check_arity = |this: &mut Self, expected: usize, sig: &str| -> bool {
+            if args.len() != expected {
+                this.push_error_at(
+                    src,
+                    span,
+                    format!("{} expects {} argument{} ({}), found {}", name, expected, if expected == 1 { "" } else { "s" }, sig, args.len()),
+                );
+                false
+            } else {
+                true
+            }
+        };
+        match name {
+            "alloc_bytes" | "neolang_alloc_bytes" => {
+                if check_arity(self, 1, "size: int") && !arg_tys[0].is_integer() && arg_tys[0] != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects an integer byte count, found {:?}", name, arg_tys[0]));
+                }
+            }
+            "assert_eq" => {
+                if check_arity(self, 2, "actual, expected") && arg_tys[0] != SemType::Error && arg_tys[1] != SemType::Error && !self.types_compatible(sema, arg_tys[0], arg_tys[1]) {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in assert_eq: expected {:?}, found {:?}", arg_tys[0], arg_tys[1]));
+                }
+            }
+            "str_len" | "neolang_str_len" => {
+                if check_arity(self, 1, "s: str") && arg_tys[0] != SemType::Str && arg_tys[0] != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects a string argument, found {:?} (hint: use 'len(x)' for slices/tables)", name, arg_tys[0]));
+                }
+            }
+            "str_byte" | "neolang_str_byte" => {
+                if check_arity(self, 2, "s: str, index: int") {
+                    if arg_tys[0] != SemType::Str && arg_tys[0] != SemType::Error {
+                        self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects a string as first argument, found {:?}", name, arg_tys[0]));
+                    }
+                    if !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
+                        self.push_error_at(src, self.expr_span(arena, args[1]), format!("{} index must be an integer, found {:?}", name, arg_tys[1]));
+                    }
+                }
+            }
+            "print_i64" => {
+                if check_arity(self, 1, "val: int") && !arg_tys[0].is_integer() && arg_tys[0] != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("print_i64 expects an integer, found {:?}", arg_tys[0]));
+                }
+            }
+            "print_f64" | "print_f32" => {
+                if check_arity(self, 1, "val: float") && !arg_tys[0].is_float() && arg_tys[0] != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects a float, found {:?}", name, arg_tys[0]));
+                }
+            }
+            "print_str" => {
+                if check_arity(self, 2, "s: str, len: int") {
+                    if arg_tys[0] != SemType::Str && arg_tys[0] != SemType::Error {
+                        self.push_error_at(src, self.expr_span(arena, args[0]), format!("print_str expects a string as first argument, found {:?}", arg_tys[0]));
+                    }
+                    if !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
+                        self.push_error_at(src, self.expr_span(arena, args[1]), format!("print_str length must be an integer, found {:?}", arg_tys[1]));
+                    }
+                }
+            }
+            "clock_cycles" | "neolang_clock_cycles" | "clock_nanos" | "neolang_clock_nanos" | "clock_frequency" | "neolang_clock_frequency" | "timer_overhead" | "neolang_timer_overhead" | "profile_start" | "profile_stop" | "profile_dump_summary" | "profile_is_active" | "neolang_profile_is_active" | "profile_exit" => {
+                if !args.is_empty() {
+                    self.push_error_at(src, span, format!("{} expects 0 arguments, found {}", name, args.len()));
+                }
+            }
+            "profile_dump_chrome_trace" | "profile_dump_flamegraph" | "profile_enter" => {
+                if check_arity(self, 1, "label_or_path: str") && arg_tys[0] != SemType::Str && arg_tys[0] != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects a string argument, found {:?}", name, arg_tys[0]));
+                }
+            }
+            "reflect_print" => {
+                if check_arity(self, 2, "target, type_id") && !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("reflect_print type_id must be an integer, found {:?}", arg_tys[1]));
+                }
+            }
+            "reflect_get" | "reflect_field_ptr" => {
+                if check_arity(self, 3, "target, type_id, field_index") {
+                    if !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
+                        self.push_error_at(src, self.expr_span(arena, args[1]), format!("{} type_id must be an integer, found {:?}", name, arg_tys[1]));
+                    }
+                    if !arg_tys[2].is_integer() && arg_tys[2] != SemType::Error {
+                        self.push_error_at(src, self.expr_span(arena, args[2]), format!("{} field index must be an integer, found {:?}", name, arg_tys[2]));
+                    }
+                }
+            }
+            "reflect_set" => {
+                if check_arity(self, 4, "target, type_id, field_index, value") {
+                    if !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
+                        self.push_error_at(src, self.expr_span(arena, args[1]), format!("reflect_set type_id must be an integer, found {:?}", arg_tys[1]));
+                    }
+                    if !arg_tys[2].is_integer() && arg_tys[2] != SemType::Error {
+                        self.push_error_at(src, self.expr_span(arena, args[2]), format!("reflect_set field index must be an integer, found {:?}", arg_tys[2]));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn infer_math_intrinsic(
         &mut self,
         sema: &Sema,
@@ -4319,6 +4430,9 @@ impl FunctionValidator {
                 }
                 if ty.is_float() {
                     ty
+                } else if ty.is_integer() {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("sqrt expects f32 or f64, found {:?} (cast to float, e.g. 'x as f64')", ty));
+                    SemType::Error
                 } else {
                     self.push_error_at(src, self.expr_span(arena, args[0]), format!("sqrt expects f32 or f64, found {:?}", ty));
                     SemType::Error
@@ -4335,15 +4449,22 @@ impl FunctionValidator {
                 }
                 if ty.is_signed_int() || ty.is_float() {
                     ty
+                } else if ty.is_integer() {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("abs expects signed numeric type, found unsigned type {:?} (abs is unnecessary for unsigned values)", ty));
+                    SemType::Error
                 } else {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("abs expects signed numeric type, found {:?}", ty));
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("abs expects signed numeric type (i8..i64, f32, f64), found {:?}", ty));
                     SemType::Error
                 }
             }
             MathIntrinsic::Min | MathIntrinsic::Max => {
                 let name = if intrinsic == MathIntrinsic::Min { "min" } else { "max" };
                 if args.len() != 2 {
-                    self.push_error_at(src, span, format!("{} expects 2 arguments, found {}", name, args.len()));
+                    let hint = match args.len() {
+                        0 => format!(" (note: 'col.{}()' is only for table column reductions)", name),
+                        _ => String::new(),
+                    };
+                    self.push_error_at(src, span, format!("{} expects 2 arguments, found {}{}", name, args.len(), hint));
                     return SemType::Error;
                 }
                 let ty0 = self.infer_expr_type(sema, arena, src, args[0]);
@@ -4356,14 +4477,14 @@ impl FunctionValidator {
                     return SemType::Error;
                 }
                 if ty0 != ty1 {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in {}: expected {:?}, found {:?}", name, ty0, ty1));
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in {}: expected {:?}, found {:?} (cast with 'as {:?}')", name, ty0, ty1, ty0));
                     return SemType::Error;
                 }
                 ty0
             }
             MathIntrinsic::Clamp => {
                 if args.len() != 3 {
-                    self.push_error_at(src, span, format!("clamp expects 3 arguments (val, low, high), found {}", args.len()));
+                    self.push_error_at(src, span, format!("clamp expects 3 arguments (val, low, high), found {} (or 'val.clamp(low, high)')", args.len()));
                     return SemType::Error;
                 }
                 let ty0 = self.infer_expr_type(sema, arena, src, args[0]);
@@ -4376,8 +4497,12 @@ impl FunctionValidator {
                     self.push_error_at(src, self.expr_span(arena, args[0]), format!("clamp operand must be numeric, found {:?}", ty0));
                     return SemType::Error;
                 }
-                if ty0 != ty1 || ty0 != ty2 {
-                    self.push_error_at(src, span, format!("All arguments to clamp must have matching types: found {:?}, {:?}, {:?}", ty0, ty1, ty2));
+                if ty0 != ty1 {
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in clamp 'low' bound: expected {:?}, found {:?} (cast with 'as {:?}')", ty0, ty1, ty0));
+                    return SemType::Error;
+                }
+                if ty0 != ty2 {
+                    self.push_error_at(src, self.expr_span(arena, args[2]), format!("Type mismatch in clamp 'high' bound: expected {:?}, found {:?} (cast with 'as {:?}')", ty0, ty2, ty0));
                     return SemType::Error;
                 }
                 ty0
@@ -4398,7 +4523,7 @@ impl FunctionValidator {
                     _ => unreachable!(),
                 };
                 if args.len() != 1 {
-                    self.push_error_at(src, span, format!("{} expects 1 argument, found {}", name, args.len()));
+                    self.push_error_at(src, span, format!("{} expects 1 argument (angle in radians), found {}", name, args.len()));
                     return SemType::Error;
                 }
                 let ty = self.infer_expr_type(sema, arena, src, args[0]);
@@ -4407,6 +4532,9 @@ impl FunctionValidator {
                 }
                 if ty.is_float() {
                     ty
+                } else if ty.is_integer() {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects f32 or f64 (in radians), found {:?} (cast to float, e.g. 'x as f64')", name, ty));
+                    SemType::Error
                 } else {
                     self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects f32 or f64, found {:?}", name, ty));
                     SemType::Error
@@ -4423,18 +4551,19 @@ impl FunctionValidator {
                     return SemType::Error;
                 }
                 if !ty0.is_float() {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("atan2 operand must be f32 or f64, found {:?}", ty0));
+                    let hint = if ty0.is_integer() { " (cast to float, e.g. 'y as f64')" } else { "" };
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("atan2 operand must be f32 or f64, found {:?}{}", ty0, hint));
                     return SemType::Error;
                 }
                 if ty0 != ty1 {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in atan2: expected {:?}, found {:?}", ty0, ty1));
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in atan2: expected {:?}, found {:?} (cast with 'as {:?}')", ty0, ty1, ty0));
                     return SemType::Error;
                 }
                 ty0
             }
             MathIntrinsic::SinCos => {
                 if args.len() != 1 {
-                    self.push_error_at(src, span, format!("sincos expects 1 argument, found {}", args.len()));
+                    self.push_error_at(src, span, format!("sincos expects 1 argument (angle in radians), found {}", args.len()));
                     return SemType::Error;
                 }
                 let ty = self.infer_expr_type(sema, arena, src, args[0]);
@@ -4443,6 +4572,9 @@ impl FunctionValidator {
                 }
                 if ty.is_float() {
                     ty
+                } else if ty.is_integer() {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("sincos expects f32 or f64 (in radians), found {:?} (cast to float, e.g. 'x as f64')", ty));
+                    SemType::Error
                 } else {
                     self.push_error_at(src, self.expr_span(arena, args[0]), format!("sincos expects f32 or f64, found {:?}", ty));
                     SemType::Error
@@ -4566,9 +4698,13 @@ impl FunctionValidator {
                     self.push_error_at(src, span, format!("field_name expects 2 arguments (target, index), found {}", args.len()));
                     return SemType::Error;
                 }
+                if !matches!(target_ty, SemType::Struct(_) | SemType::Table(_)) {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("field_name expects struct or table target, found {:?}", target_ty));
+                    return SemType::Error;
+                }
                 let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
                 if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), "Field index must be an integer".to_string());
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Field index must be an integer, found {:?}", idx_ty));
                     return SemType::Error;
                 }
                 SemType::Str
@@ -4578,9 +4714,13 @@ impl FunctionValidator {
                     self.push_error_at(src, span, format!("{} expects 2 arguments (target, index), found {}", iname, args.len()));
                     return SemType::Error;
                 }
+                if !matches!(target_ty, SemType::Struct(_) | SemType::Table(_)) {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects struct or table target, found {:?}", iname, target_ty));
+                    return SemType::Error;
+                }
                 let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
                 if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), "Field index must be an integer".to_string());
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Field index must be an integer, found {:?}", idx_ty));
                     return SemType::Error;
                 }
                 SemType::I32
@@ -4614,9 +4754,13 @@ impl FunctionValidator {
                     self.push_error_at(src, span, format!("variant_name expects 2 arguments (target, index), found {}", args.len()));
                     return SemType::Error;
                 }
+                if !matches!(target_ty, SemType::Enum(_) | SemType::Flags(_)) {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("variant_name expects enum or flags target, found {:?}", target_ty));
+                    return SemType::Error;
+                }
                 let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
                 if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), "Variant index must be an integer".to_string());
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Variant index must be an integer, found {:?}", idx_ty));
                     return SemType::Error;
                 }
                 SemType::Str
@@ -4626,9 +4770,13 @@ impl FunctionValidator {
                     self.push_error_at(src, span, format!("variant_value expects 2 arguments (target, index), found {}", args.len()));
                     return SemType::Error;
                 }
+                if !matches!(target_ty, SemType::Enum(_) | SemType::Flags(_)) {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("variant_value expects enum or flags target, found {:?}", target_ty));
+                    return SemType::Error;
+                }
                 let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
                 if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), "Variant index must be an integer".to_string());
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Variant index must be an integer, found {:?}", idx_ty));
                     return SemType::Error;
                 }
                 SemType::I64
@@ -4649,9 +4797,13 @@ impl FunctionValidator {
                     self.push_error_at(src, span, format!("column_name expects 2 arguments (target, index), found {}", args.len()));
                     return SemType::Error;
                 }
+                if !matches!(target_ty, SemType::Table(_)) {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("column_name expects table target, found {:?}", target_ty));
+                    return SemType::Error;
+                }
                 let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
                 if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), "Column index must be an integer".to_string());
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Column index must be an integer, found {:?}", idx_ty));
                     return SemType::Error;
                 }
                 SemType::Str
@@ -4661,9 +4813,13 @@ impl FunctionValidator {
                     self.push_error_at(src, span, format!("column_size expects 2 arguments (target, index), found {}", args.len()));
                     return SemType::Error;
                 }
+                if !matches!(target_ty, SemType::Table(_)) {
+                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("column_size expects table target, found {:?}", target_ty));
+                    return SemType::Error;
+                }
                 let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
                 if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), "Column index must be an integer".to_string());
+                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Column index must be an integer, found {:?}", idx_ty));
                     return SemType::Error;
                 }
                 SemType::I32
@@ -5431,24 +5587,50 @@ impl FunctionValidator {
                         }
                         if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
                             let arg_slice = arena.expr_slice(args);
+                            let call_span = self.expr_span(arena, expr_id);
                             if cname == "alloc_slice" || cname == "neolang_alloc_slice" {
-                                if arg_slice.len() >= 2 {
-                                    let type_expr = arg_slice[0];
-                                    let count_expr = arg_slice[1];
-                                    self.infer_expr_type(sema, arena, src, count_expr);
-                                    if let ExprKind::Ident(s, l) = arena.exprs[type_expr.0 as usize] {
-                                        let tname = &src[s as usize..s as usize + l as usize];
-                                        if let Some(elem_ty) = sema.resolve_type_name(tname) {
-                                            let tid = sema.type_id_of(elem_ty);
-                                            return SemType::Slice(tid);
-                                        }
+                                if arg_slice.len() != 2 {
+                                    self.push_error_at(
+                                        src,
+                                        call_span,
+                                        format!("{} expects 2 arguments (Type, count), found {}", cname, arg_slice.len()),
+                                    );
+                                    for &arg in arg_slice {
+                                        self.infer_expr_type(sema, arena, src, arg);
                                     }
+                                    return SemType::Slice(TYPE_I32);
+                                }
+                                let type_expr = arg_slice[0];
+                                let count_expr = arg_slice[1];
+                                let count_ty = self.infer_expr_type(sema, arena, src, count_expr);
+                                if !count_ty.is_integer() && count_ty != SemType::Error {
+                                    self.push_error_at(
+                                        src,
+                                        self.expr_span(arena, count_expr),
+                                        format!("{} count must be an integer, found {:?}", cname, count_ty),
+                                    );
+                                }
+                                if let ExprKind::Ident(s, l) = arena.exprs[type_expr.0 as usize] {
+                                    let tname = &src[s as usize..s as usize + l as usize];
+                                    if let Some(elem_ty) = sema.resolve_type_name(tname) {
+                                        let tid = sema.type_id_of(elem_ty);
+                                        return SemType::Slice(tid);
+                                    }
+                                    self.push_error_at(
+                                        src,
+                                        self.expr_span(arena, type_expr),
+                                        format!("Unknown element type '{}' in {}", tname, cname),
+                                    );
+                                } else {
+                                    self.push_error_at(
+                                        src,
+                                        self.expr_span(arena, type_expr),
+                                        format!("{} first argument must be a type name (e.g. alloc_slice(i32, 16))", cname),
+                                    );
                                 }
                                 return SemType::Slice(TYPE_I32);
                             }
-                            for &arg in arg_slice {
-                                self.infer_expr_type(sema, arena, src, arg);
-                            }
+                            self.validate_runtime_builtin_args(sema, arena, src, call_span, cname, arg_slice);
                         }
                         return runtime_builtin_return_type(cname);
                     } else {
@@ -5763,14 +5945,50 @@ impl FunctionValidator {
                         for (i, &arg) in actual_args.iter().enumerate() {
                             all_args[1 + i] = arg;
                         }
-                        return self.infer_len_intrinsic(sema, arena, src, field_span, &all_args[..total_len]);
+                        let res = self.infer_len_intrinsic(sema, arena, src, field_span, &all_args[..total_len]);
+                        if !actual_args.is_empty() {
+                            self.push_error_at(
+                                src,
+                                field_span,
+                                format!("Method '.len()' takes 0 arguments, found {} (use 'x.len()')", actual_args.len()),
+                            );
+                        }
+                        return res;
                     } else {
                         self.push_error_at(src, field_span, format!("Too many arguments to method '{}'", mname));
                         return SemType::Error;
                     }
                 }
                 if mname == "sum" || mname == "any" || mname == "all" || ((mname == "min" || mname == "max") && actual_args.is_empty()) {
-                    let _ = self.infer_expr_type(sema, arena, src, base);
+                    let base_ty = self.infer_expr_type(sema, arena, src, base);
+                    if base_ty != SemType::Error && !matches!(base_ty, SemType::Slice(_)) {
+                        self.push_error_at(
+                            src,
+                            field_span,
+                            format!(
+                                "'.{}()' is a table column reduction and cannot be called on {:?}{}",
+                                mname,
+                                base_ty,
+                                if mname == "min" || mname == "max" {
+                                    format!(" (for two values, use '{}(a, b)' or 'a.{}(b)')", mname, mname)
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                        );
+                        return SemType::Error;
+                    }
+                    if !actual_args.is_empty() {
+                        self.push_error_at(
+                            src,
+                            field_span,
+                            format!("Table column reduction '.{}()' expects 0 arguments, found {}", mname, actual_args.len()),
+                        );
+                        for &a in actual_args {
+                            self.infer_expr_type(sema, arena, src, a);
+                        }
+                        return SemType::Error;
+                    }
                     return SemType::I32;
                 }
                 if let Some(intrinsic) = match_math_intrinsic(mname) {
@@ -5830,6 +6048,17 @@ impl FunctionValidator {
                     let base_ty = self.infer_expr_type(sema, arena, src, base);
                     if mname == "debug" {
                         self.has_debug_calls = true;
+                        if !actual_args.is_empty() {
+                            self.push_error_at(
+                                src,
+                                field_span,
+                                format!("Method '.debug()' takes 0 arguments, found {}", actual_args.len()),
+                            );
+                            for &a in actual_args {
+                                self.infer_expr_type(sema, arena, src, a);
+                            }
+                            return SemType::Error;
+                        }
                         return base_ty;
                     }
                     if mname == "print" || mname == "write" {

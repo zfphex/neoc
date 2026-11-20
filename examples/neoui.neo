@@ -570,10 +570,10 @@ fn circle(mut ui: Ui, radius: f32) -> State:
 fn triangle(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> State:
     set color: u32 = 0x8AADF4
 
-    min_x = min(ax, min(bx, cx))
-    max_x = max(ax, max(bx, cx))
-    min_y = min(ay, min(by, cy))
-    max_y = max(ay, max(by, cy))
+    min_x = ax.min(bx).min(cx)
+    max_x = ax.max(bx).max(cx)
+    min_y = ay.min(by).min(cy)
+    max_y = ay.max(by).max(cy)
     idx = emit_quad(ui, max_x - min_x, max_y - min_y, color, 0.0)
     dx = ui.quads.rect_x[idx] - min_x
     dy = ui.quads.rect_y[idx] - min_y
@@ -752,7 +752,7 @@ fn render_text(win: Window, text: str, start_x: f32, start_y: f32, font_scale: i
 
 fn render_rounded_rect(win: Window, bounds: Rect, radius: f32, color: u32, bg_color: u32, sc: Scissor):
     s = win.scale_factor() as f32
-    rad = min(radius, min(bounds.w * 0.5, bounds.h * 0.5))
+    rad = radius.min(bounds.w * 0.5).min(bounds.h * 0.5)
     px0 = (bounds.x * s) as i32
     py0 = (bounds.y * s) as i32
     pw = (bounds.w * s) as i32
@@ -848,10 +848,10 @@ fn render_triangle(win: Window, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy:
     if len0 <= 0.0 || len1 <= 0.0 || len2 <= 0.0:
         return
 
-    min_x = min(p_ax, min(p_bx, p_cx)) as i32
-    max_x = (max(p_ax, max(p_bx, p_cx)) + 1.0) as i32
-    min_y = min(p_ay, min(p_by, p_cy)) as i32
-    max_y = (max(p_ay, max(p_by, p_cy)) + 1.0) as i32
+    min_x = p_ax.min(p_bx).min(p_cx) as i32
+    max_x = (p_ax.max(p_bx).max(p_cx) + 1.0) as i32
+    min_y = p_ay.min(p_by).min(p_cy) as i32
+    max_y = (p_ay.max(p_by).max(p_cy) + 1.0) as i32
 
     vx0, vy0, vx1, vy1 = scissor_intersect(sc, min_x, min_y, max_x - min_x, max_y - min_y)
     if vx0 >= vx1 || vy0 >= vy1:
