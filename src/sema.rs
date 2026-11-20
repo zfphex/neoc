@@ -3775,6 +3775,20 @@ impl FunctionValidator {
         }
     }
 
+    fn is_place_expr(&self, arena: &AstArena, expr_id: ExprId) -> bool {
+        let mut curr = expr_id;
+        loop {
+            if (curr.0 as usize) >= arena.exprs.len() {
+                return false;
+            }
+            match arena.exprs[curr.0 as usize] {
+                ExprKind::Ident(..) | ExprKind::Path(..) => return true,
+                ExprKind::FieldAccess(base, _) | ExprKind::IndexAccess(base, _) => curr = base,
+                _ => return false,
+            }
+        }
+    }
+
     fn get_expr_root_ident<'a>(&self, arena: &AstArena, src: &'a str, expr_id: ExprId) -> Option<&'a str> {
         let mut curr = expr_id;
         loop {
@@ -6465,15 +6479,29 @@ impl FunctionValidator {
                 }
                 FlowStatus::Fallthrough
             }
-            StmtKind::With { is_mut, target, body } => {
+            StmtKind::With { is_mut, target, alias, body } => {
                 let is_bare_ident = matches!(arena.exprs[target.0 as usize], ExprKind::Ident(..));
+                let is_place = self.is_place_expr(arena, target);
                 let root_opt = self.get_scope_root_ident(arena, src, target);
                 let var_idx = root_opt.and_then(|r| self.find_var(src, r));
                 let var_ty = var_idx.map(|idx| self.vars[idx].ty);
                 let var_type_name = var_ty.and_then(|ty| sema.type_name_of(ty));
                 let var_scope_bind = var_type_name.and_then(|tn| sema.find_scope_binding(tn));
 
-                if is_bare_ident && var_scope_bind.is_none() {
+                let mut inferred_place_ty = None;
+                let is_borrow_block = if is_bare_ident {
+                    var_scope_bind.is_none()
+                } else if is_place {
+                    let tty = self.infer_expr_type(sema, arena, src, target);
+                    inferred_place_ty = Some(tty);
+                    let t_scope_bind = sema.type_name_of(tty).and_then(|tn| sema.find_scope_binding(tn));
+                    t_scope_bind.is_none()
+                } else {
+                    false
+                };
+
+                if is_borrow_block {
+                    let target_ty = inferred_place_ty.unwrap_or_else(|| self.infer_expr_type(sema, arena, src, target));
                     let mut target_idx = None;
                     if let Some(idx) = var_idx {
                         if is_mut {
@@ -6495,7 +6523,26 @@ impl FunctionValidator {
                             }
                         }
                     }
+                    let var_mark = self.vars.len();
+                    let mut pushed_scope = false;
+                    if let Some(alias_span) = alias {
+                        if is_mut && !matches!(target_ty, SemType::Struct(_)) && target_ty != SemType::Error && target_ty != SemType::Void {
+                            self.push_error_at(src, alias_span, "with mut ... as alias requires a struct place expression".to_string());
+                        }
+                        let mode = if is_mut { PassMode::BorrowMut } else { PassMode::Borrow };
+                        self.vars.push(VarInfo::new(src, alias_span, target_ty, mode));
+                        let aname = src[alias_span.0 as usize..alias_span.0 as usize + alias_span.1 as usize].to_string();
+                        let cur_end = self.current_scope_end(alias_span.0 + alias_span.1);
+                        let b_end = self.block_end_offset(arena, body, cur_end);
+                        self.push_symbol(aname, alias_span, (alias_span.0, b_end), target_ty, mode, LocalSymbolKind::Variable);
+                        self.scope_stack.push(b_end);
+                        pushed_scope = true;
+                    }
                     let body_status = self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
+                    if pushed_scope {
+                        self.scope_stack.pop();
+                        self.vars.truncate(var_mark);
+                    }
                     if let Some(idx) = target_idx {
                         if self.vars[idx].borrow_count > 0 {
                             self.vars[idx].borrow_count -= 1;
@@ -6503,6 +6550,9 @@ impl FunctionValidator {
                     }
                     body_status
                 } else {
+                    if let Some(alias_span) = alias {
+                        self.push_error_at(src, alias_span, "with ... as alias is only supported on place expressions".to_string());
+                    }
                     let (receiver_expr, enter_fname) = self.extract_scope_info(arena, src, target);
                     let recv_ty = receiver_expr.map(|r| self.infer_expr_type(sema, arena, src, r));
                     let recv_type_name = recv_ty.and_then(|ty| sema.type_name_of(ty));

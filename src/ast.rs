@@ -235,6 +235,7 @@ pub enum StmtKind {
     With {
         is_mut: bool,
         target: ExprId,
+        alias: Option<(u32, u32)>,
         body: List<StmtId>,
     },
     Break,

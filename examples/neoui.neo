@@ -203,19 +203,19 @@ fn push_text(mut ui: Ui, x: f32, y: f32, text: str, color: u32) -> i32:
     return idx
 
 fn advance_frame(mut ui: Ui, d: i32, w: f32, h: f32, extra: f32):
-    f = ui.frames[d]
-    if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
-        step = h + extra
-        ui.frames[d].cursor_y += if f.flow == FlowDirection.Down: step else: -step
-        if w > f.max_child_w:
-            ui.frames[d].max_child_w = w
-        ui.frames[d].max_child_h += step
-    else:
-        step = w + extra
-        ui.frames[d].cursor_x += if f.flow == FlowDirection.Right: step else: -step
-        ui.frames[d].max_child_w += step
-        if h > f.max_child_h:
-            ui.frames[d].max_child_h = h
+    with mut ui.frames[d] as f:
+        if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
+            step = h + extra
+            f.cursor_y += if f.flow == FlowDirection.Down: step else: -step
+            if w > f.max_child_w:
+                f.max_child_w = w
+            f.max_child_h += step
+        else:
+            step = w + extra
+            f.cursor_x += if f.flow == FlowDirection.Right: step else: -step
+            f.max_child_w += step
+            if h > f.max_child_h:
+                f.max_child_h = h
 
 fn pop(mut ui: Ui):
     if ui.depth <= 0:

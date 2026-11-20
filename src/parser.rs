@@ -1742,12 +1742,23 @@ impl<'a> Parser<'a> {
     fn parse_with(&mut self, arena: &mut AstArena) -> Option<StmtId> {
         self.advance();
         let is_mut = self.match_kind(TokenKind::Mut);
-        let target = self.parse_expr(arena, 0)?;
+        let target = self.parse_expr(arena, 12)?;
+        let alias = if self.match_kind(TokenKind::As) {
+            let sp = self.span();
+            if self.expect(TokenKind::Ident) {
+                Some(sp)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.expect(TokenKind::Colon);
         let body = self.parse_block(arena);
         Some(arena.alloc_stmt(StmtKind::With {
             is_mut,
             target,
+            alias,
             body,
         }))
     }

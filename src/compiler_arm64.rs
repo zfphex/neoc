@@ -2422,7 +2422,11 @@ impl<'a> Arm64Compiler<'a> {
             | StmtKind::Profile { body, .. } => {
                 self.collect_vars_in_stmts(body, names, name_count, anon_count);
             }
-            StmtKind::With { body, .. } => {
+            StmtKind::With { alias, body, .. } => {
+                if let Some(a) = alias {
+                    let aname = &self.src[a.0 as usize..a.0 as usize + a.1 as usize];
+                    add_unique_name(names, name_count, aname);
+                }
                 self.collect_vars_in_stmts(body, names, name_count, anon_count);
             }
             StmtKind::Loop {
@@ -5798,22 +5802,46 @@ impl<'a> Arm64Compiler<'a> {
             StmtKind::With {
                 is_mut,
                 target,
+                alias,
                 body,
             } => {
                 let is_bare_ident =
                     matches!(self.arena.exprs[target.0 as usize], ExprKind::Ident(..));
-                let target_name = if is_bare_ident {
-                    if let ExprKind::Ident(s, l) = self.arena.exprs[target.0 as usize] {
-                        Some(&self.src[s as usize..s as usize + l as usize])
-                    } else {
-                        None
+                let mut curr = target;
+                let mut is_place = false;
+                let mut root_name: Option<&str> = None;
+                loop {
+                    match self.arena.exprs[curr.0 as usize] {
+                        ExprKind::Ident(s, l) => {
+                            is_place = true;
+                            root_name = Some(&self.src[s as usize..s as usize + l as usize]);
+                            break;
+                        }
+                        ExprKind::Path(spans) => {
+                            is_place = true;
+                            let sl = self.arena.span_slice(spans);
+                            if let Some(&first) = sl.first() {
+                                root_name = Some(&self.src[first.0 as usize..first.0 as usize + first.1 as usize]);
+                            }
+                            break;
+                        }
+                        ExprKind::FieldAccess(base, _) | ExprKind::IndexAccess(base, _) => {
+                            curr = base;
+                        }
+                        _ => break,
                     }
-                } else {
-                    None
-                };
-                let is_borrow_block = if let Some(tname) = target_name {
+                }
+                let is_borrow_block = if is_bare_ident {
+                    let tname = root_name.unwrap();
                     let var_ty = self.var_types.get(tname).copied();
                     let type_name = var_ty.and_then(|ty| self.sema.type_name_of(ty));
+                    let has_scope = type_name
+                        .and_then(|tn| self.sema.find_scope_binding(tn))
+                        .is_some();
+                    !has_scope
+                } else if is_place {
+                    let target_ty = self.infer_expr_sem_type(target);
+                    let type_name = target_ty.and_then(|ty| self.sema.type_name_of(ty));
                     let has_scope = type_name
                         .and_then(|tn| self.sema.find_scope_binding(tn))
                         .is_some();
@@ -5823,18 +5851,57 @@ impl<'a> Arm64Compiler<'a> {
                 };
 
                 if is_borrow_block {
-                    let tname = target_name.unwrap();
-                    if let Some(&(st, bc)) = self.var_states.get(tname) {
-                        if is_mut && bc > 0 {
-                            self.errors
-                                .push(format!("Active mutable borrow of {} already exists", tname));
+                    if let Some(tname) = root_name {
+                        if let Some(&(st, bc)) = self.var_states.get(tname) {
+                            if is_mut && bc > 0 {
+                                self.errors
+                                    .push(format!("Active mutable borrow of {} already exists", tname));
+                            }
+                            self.var_states.insert(tname, (st, bc + 1));
                         }
-                        self.var_states.insert(tname, (st, bc + 1));
+                    }
+                    let mut saved_alias: Option<(&str, Option<SemType>, Option<(crate::sema::VarState, u32)>)> = None;
+                    if let Some(a) = alias {
+                        let aname = &self.src[a.0 as usize..a.0 as usize + a.1 as usize];
+                        let target_ty = self.infer_expr_sem_type(target);
+                        let val_reg = self.compile_expr(target);
+                        let prev_ty = self.var_types.get(aname).copied();
+                        let prev_state = self.var_states.get(aname).copied();
+                        saved_alias = Some((aname, prev_ty, prev_state));
+                        if let Some(tty) = target_ty {
+                            self.var_types.insert(aname, tty);
+                        }
+                        self.var_states.insert(aname, (crate::sema::VarState::Init, 0));
+                        let loc = if let Some(&loc) = self.var_map.get(aname) {
+                            loc
+                        } else {
+                            let l = self.alloc_var();
+                            self.var_map.insert(aname, l);
+                            l
+                        };
+                        match loc {
+                            ArmVarLoc::Register(r) => {
+                                if r != val_reg {
+                                    self.asm.mov_reg_reg(r, val_reg);
+                                }
+                            }
+                            ArmVarLoc::Stack(off) => {
+                                self.asm.mov_mem_reg(AReg::X29, -off, val_reg);
+                            }
+                        }
                     }
                     for &b in self.arena.stmt_slice(body) {
                         self.compile_stmt(b);
                     }
-                    if let Some(tname) = target_name {
+                    if let Some((aname, prev_ty, prev_state)) = saved_alias {
+                        if let Some(pt) = prev_ty {
+                            self.var_types.insert(aname, pt);
+                        }
+                        if let Some(ps) = prev_state {
+                            self.var_states.insert(aname, ps);
+                        }
+                    }
+                    if let Some(tname) = root_name {
                         if let Some(&(st, bc)) = self.var_states.get(tname) {
                             self.var_states.insert(tname, (st, bc.saturating_sub(1)));
                         }

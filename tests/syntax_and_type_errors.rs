@@ -996,6 +996,86 @@ fn main():
     assert!(errors.iter().any(|e| e.contains("Binary operator 'Add' is not supported for struct 'Point'")));
 }
 
+#[test]
+fn test_with_mut_slice_element_alias_jit() {
+    let src = r#"
+struct Item:
+    x: i32
+    y: i32
+
+fn main() -> i32:
+    mut items: [Item] = alloc_slice(Item, 2)
+    items[1] = Item(10, 20)
+    with mut items[1] as it:
+        it.x += 5
+        it.y *= 2
+    return items[1].x + items[1].y
+"#;
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+    assert!(parser.diagnostics.is_empty(), "Parser errors: {:?}", parser.diagnostics);
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    assert!(sema.errors.is_empty(), "Sema errors: {:?}", sema.errors);
+    let mut compiler = Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let module = compiler.compile_program(decls);
+    assert!(module.errors.is_empty(), "Compiler errors: {:?}", module.errors);
+    let entry = module.entry_point.expect("Expected entry point");
+    let jit = JitEngine::new(&module.asm.code).expect("Failed to allocate JIT memory");
+    let res = jit.exec_at_offset(entry);
+    assert_eq!(res, 55);
+}
+
+#[test]
+fn test_with_mut_place_alias_blocks_conflicting_borrow() {
+    let src = r#"
+struct Item:
+    x: i32
+
+fn touch(mut arr: [Item]):
+    arr[0].x = 99
+
+fn main():
+    mut items: [Item] = alloc_slice(Item, 1)
+    with mut items[0] as it:
+        touch(items)
+        it.x += 1
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected borrow conflict error inside with mut");
+    assert!(
+        errors.iter().any(|e| e.contains("borrowed") || e.contains("borrow")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_with_mut_place_alias_is_lexically_scoped() {
+    let src = r#"
+struct Item:
+    x: i32
+
+fn main() -> i32:
+    mut items: [Item] = alloc_slice(Item, 1)
+    with mut items[0] as it:
+        it.x += 1
+    return it.x
+"#;
+    let errors = collect_all_errors(src);
+    assert!(!errors.is_empty(), "Expected error using alias 'it' outside with block");
+    assert!(
+        errors.iter().any(|e| e.contains("Undefined") || e.contains("it")),
+        "Actual errors: {:?}",
+        errors
+    );
+}
+
+
 
 
 
