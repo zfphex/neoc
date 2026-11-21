@@ -22,6 +22,17 @@ fn compile_and_run(src: &str) -> i64 {
     let module = compiler.compile_program(decls);
     assert!(module.errors.is_empty(), "x86_64 module errors: {:?}", module.errors);
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        let entry = module.entry_point.expect("main found");
+        if let Some(jit) = JitEngine::new(&module.asm.code) {
+            let main_fn: extern "C" fn() -> i64 = unsafe {
+                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
+            };
+            return main_fn();
+        }
+    }
+
     #[cfg(target_arch = "aarch64")]
     {
         let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);

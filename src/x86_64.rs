@@ -1934,6 +1934,117 @@ impl Assembler {
         if self.record_asm { self.record(start, "xorpd", format_args!("xmm{}, xmm{}", dst, src)); }
     }
 
+    pub fn movups_xmm_mem(&mut self, xmm: u8, base: Reg, offset: i32) {
+        let start = self.code.len();
+        let b = base as u8;
+        let rex = (if xmm >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x10);
+        self.emit_modrm_disp(xmm & 7, b & 7, offset);
+        if self.record_asm { self.record(start, "movups", format_args!("xmm{}, [{}{:+}]", xmm, base.name(), offset)); }
+    }
+
+    pub fn movups_mem_xmm(&mut self, base: Reg, offset: i32, xmm: u8) {
+        let start = self.code.len();
+        let b = base as u8;
+        let rex = (if xmm >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 });
+        if rex != 0 {
+            self.emit_u8(0x40 | rex);
+        }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x11);
+        self.emit_modrm_disp(xmm & 7, b & 7, offset);
+        if self.record_asm { self.record(start, "movups", format_args!("[{}{:+}], xmm{}", base.name(), offset, xmm)); }
+    }
+
+    pub fn addps(&mut self, dst: u8, src: u8) {
+        let start = self.code.len();
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x58);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+        if self.record_asm { self.record(start, "addps", format_args!("xmm{}, xmm{}", dst, src)); }
+    }
+
+    pub fn subps(&mut self, dst: u8, src: u8) {
+        let start = self.code.len();
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5C);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+        if self.record_asm { self.record(start, "subps", format_args!("xmm{}, xmm{}", dst, src)); }
+    }
+
+    pub fn mulps(&mut self, dst: u8, src: u8) {
+        let start = self.code.len();
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x59);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+        if self.record_asm { self.record(start, "mulps", format_args!("xmm{}, xmm{}", dst, src)); }
+    }
+
+    pub fn divps(&mut self, dst: u8, src: u8) {
+        let start = self.code.len();
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5E);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+        if self.record_asm { self.record(start, "divps", format_args!("xmm{}, xmm{}", dst, src)); }
+    }
+
+    pub fn shufps(&mut self, dst: u8, src: u8, imm: u8) {
+        let start = self.code.len();
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x0F);
+        self.emit_u8(0xC6);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+        self.emit_u8(imm);
+        if self.record_asm { self.record(start, "shufps", format_args!("xmm{}, xmm{}, {}", dst, src, imm)); }
+    }
+
+    pub fn paddd(&mut self, dst: u8, src: u8) {
+        let start = self.code.len();
+        self.emit_u8(0x66);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x0F);
+        self.emit_u8(0xFE);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+        if self.record_asm { self.record(start, "paddd", format_args!("xmm{}, xmm{}", dst, src)); }
+    }
+
+    pub fn psubd(&mut self, dst: u8, src: u8) {
+        let start = self.code.len();
+        self.emit_u8(0x66);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x0F);
+        self.emit_u8(0xFA);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+        if self.record_asm { self.record(start, "psubd", format_args!("xmm{}, xmm{}", dst, src)); }
+    }
+
+    pub fn pmulld(&mut self, dst: u8, src: u8) {
+        let start = self.code.len();
+        self.emit_u8(0x66);
+        let rex = (if dst >= 8 { 4 } else { 0 }) | (if src >= 8 { 1 } else { 0 });
+        if rex != 0 { self.emit_u8(0x40 | rex); }
+        self.emit_u8(0x0F);
+        self.emit_u8(0x38);
+        self.emit_u8(0x40);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+        if self.record_asm { self.record(start, "pmulld", format_args!("xmm{}, xmm{}", dst, src)); }
+    }
+
     pub fn setcc_al_float_lt(&mut self) {
         let start = self.code.len();
         self.emit_u8(0x0F);

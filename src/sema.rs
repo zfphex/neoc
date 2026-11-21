@@ -4781,6 +4781,7 @@ impl FunctionValidator {
                 if args.len() != 2 {
                     let hint = match args.len() {
                         0 => format!(" (note: 'col.{}()' is only for table column reductions)", name),
+                        n if n > 2 => format!(" (hint: chain calls like 'a.{}(b).{}(c)')", name, name),
                         _ => String::new(),
                     };
                     self.push_error_at(src, span, format!("{} expects 2 arguments, found {}{}", name, args.len(), hint));

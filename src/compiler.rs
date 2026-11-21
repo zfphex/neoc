@@ -1106,6 +1106,12 @@ impl<'a> Compiler<'a> {
                 _ => {
                     let l_ty = self.infer_expr_sem_type(lhs);
                     let r_ty = self.infer_expr_sem_type(rhs);
+                    if self.is_simd_type(l_ty) {
+                        return l_ty;
+                    }
+                    if self.is_simd_type(r_ty) {
+                        return r_ty;
+                    }
                     if l_ty == Some(SemType::F64) || r_ty == Some(SemType::F64) {
                         Some(SemType::F64)
                     } else if l_ty == Some(SemType::F32) || r_ty == Some(SemType::F32) {
@@ -2167,6 +2173,13 @@ impl<'a> Compiler<'a> {
                 reachable.insert(i as u32);
             }
             return reachable;
+        }
+        for bind in &self.sema.binds {
+            for (_, target_fn) in &bind.mappings {
+                if let Some(&fid) = self.sema.fn_map.get(target_fn.as_str()) {
+                    reachable.insert(fid);
+                }
+            }
         }
 
         let mut queue = std::collections::VecDeque::new();
@@ -3682,17 +3695,19 @@ impl<'a> Compiler<'a> {
                 .map(|f| f.ret_type);
             let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
             if !self.scope_cleanups.is_empty() {
-                self.asm.push_reg(Reg::Rax);
+                self.asm.sub_rsp_imm(16);
+                self.asm.mov_mem_reg(Reg::Rsp, 0, Reg::Rax);
                 if is_two_word {
-                    self.asm.push_reg(Reg::Rdx);
+                    self.asm.mov_mem_reg(Reg::Rsp, 8, Reg::Rdx);
                 }
                 for cleanup in self.scope_cleanups.clone().iter().rev() {
                     self.emit_cleanup(cleanup);
                 }
                 if is_two_word {
-                    self.asm.pop_reg(Reg::Rdx);
+                    self.asm.mov_reg_mem(Reg::Rdx, Reg::Rsp, 8);
                 }
-                self.asm.pop_reg(Reg::Rax);
+                self.asm.mov_reg_mem(Reg::Rax, Reg::Rsp, 0);
+                self.asm.add_rsp_imm(16);
             }
             if is_two_word {
                 self.asm.mov_reg_mem(Reg::Rdx, Reg::Rax, 8);
@@ -5662,15 +5677,18 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_reg_mem(RET_REGS_X86[i], Reg::Rbp, -slot);
                         }
                         if !self.scope_cleanups.is_empty() {
+                            let save_bytes = ((n * 8 + 15) & !15) as u32;
+                            self.asm.sub_rsp_imm(save_bytes);
                             for i in 0..n {
-                                self.asm.push_reg(RET_REGS_X86[i]);
+                                self.asm.mov_mem_reg(Reg::Rsp, (i * 8) as i32, RET_REGS_X86[i]);
                             }
                             for cleanup in self.scope_cleanups.clone().iter().rev() {
                                 self.emit_cleanup(cleanup);
                             }
-                            for i in (0..n).rev() {
-                                self.asm.pop_reg(RET_REGS_X86[i]);
+                            for i in 0..n {
+                                self.asm.mov_reg_mem(RET_REGS_X86[i], Reg::Rsp, (i * 8) as i32);
                             }
+                            self.asm.add_rsp_imm(save_bytes);
                         }
                         if let Some(span_id) = self.current_func_span_id {
                             let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
@@ -5738,17 +5756,19 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_reg_imm64(Reg::Rax, 0);
                     }
                     if !self.scope_cleanups.is_empty() {
-                        self.asm.push_reg(Reg::Rax);
+                        self.asm.sub_rsp_imm(16);
+                        self.asm.mov_mem_reg(Reg::Rsp, 0, Reg::Rax);
                         if is_two_word {
-                            self.asm.push_reg(Reg::Rdx);
+                            self.asm.mov_mem_reg(Reg::Rsp, 8, Reg::Rdx);
                         }
                         for cleanup in self.scope_cleanups.clone().iter().rev() {
                             self.emit_cleanup(cleanup);
                         }
                         if is_two_word {
-                            self.asm.pop_reg(Reg::Rdx);
+                            self.asm.mov_reg_mem(Reg::Rdx, Reg::Rsp, 8);
                         }
-                        self.asm.pop_reg(Reg::Rax);
+                        self.asm.mov_reg_mem(Reg::Rax, Reg::Rsp, 0);
+                        self.asm.add_rsp_imm(16);
                     }
                     if let Some(span_id) = self.current_func_span_id {
                         let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
@@ -7794,12 +7814,8 @@ impl<'a> Compiler<'a> {
                 let r = self.compile_expr_with_type(args[0], Some(op_ty));
                 if is_f64 {
                     self.asm.movq_xmm_reg(0, r);
-                    self.asm.mov_reg_reg(Reg::Rdi, r);
-                    self.asm.mov_reg_reg(Reg::Rcx, r);
                 } else {
                     self.asm.movd_xmm_reg(0, r);
-                    self.asm.mov_reg_reg(Reg::Rdi, r);
-                    self.asm.mov_reg_reg(Reg::Rcx, r);
                 }
                 self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
                 self.asm.sub_rsp_imm(32);
@@ -7827,17 +7843,9 @@ impl<'a> Compiler<'a> {
                 if is_f64 {
                     self.asm.movq_xmm_reg(0, Reg::R10);
                     self.asm.movq_xmm_reg(1, r1);
-                    self.asm.mov_reg_reg(Reg::Rdi, Reg::R10);
-                    self.asm.mov_reg_reg(Reg::Rsi, r1);
-                    self.asm.mov_reg_reg(Reg::Rcx, Reg::R10);
-                    self.asm.mov_reg_reg(Reg::Rdx, r1);
                 } else {
                     self.asm.movd_xmm_reg(0, Reg::R10);
                     self.asm.movd_xmm_reg(1, r1);
-                    self.asm.mov_reg_reg(Reg::Rdi, Reg::R10);
-                    self.asm.mov_reg_reg(Reg::Rsi, r1);
-                    self.asm.mov_reg_reg(Reg::Rcx, Reg::R10);
-                    self.asm.mov_reg_reg(Reg::Rdx, r1);
                 }
                 self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
                 self.asm.sub_rsp_imm(32);
@@ -7863,20 +7871,21 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.asm.movd_xmm_reg(0, r);
                 }
-                self.asm.sub_rsp_imm(32);
-                self.asm.lea_reg_mem(Reg::Rdi, Reg::Rsp, 16);
-                self.asm.mov_reg_reg(Reg::Rsi, Reg::Rdi);
-                self.asm.mov_reg_reg(Reg::Rdx, Reg::Rdi);
+                self.asm.sub_rsp_imm(48);
+                #[cfg(target_os = "windows")]
+                self.asm.lea_reg_mem(Reg::Rdx, Reg::Rsp, 32);
+                #[cfg(not(target_os = "windows"))]
+                self.asm.lea_reg_mem(Reg::Rdi, Reg::Rsp, 32);
                 self.asm.mov_reg_imm64(Reg::R11, host_addr as u64);
                 self.asm.call_reg(Reg::R11);
                 if is_f64 {
                     self.asm.movq_reg_xmm(Reg::Rax, 0);
-                    self.asm.mov_reg_mem(Reg::Rdx, Reg::Rsp, 16);
+                    self.asm.mov_reg_mem(Reg::Rdx, Reg::Rsp, 32);
                 } else {
                     self.asm.movd_reg_xmm(Reg::Rax, 0);
-                    self.asm.mov_reg_mem32(Reg::Rdx, Reg::Rsp, 16);
+                    self.asm.mov_reg_mem32(Reg::Rdx, Reg::Rsp, 32);
                 }
-                self.asm.add_rsp_imm(32);
+                self.asm.add_rsp_imm(48);
                 Reg::Rax
             }
         }
@@ -8182,6 +8191,15 @@ impl<'a> Compiler<'a> {
 
                 let l_sem_ty = self.infer_expr_sem_type(lhs);
                 let r_sem_ty = self.infer_expr_sem_type(rhs);
+                if (op == BinaryOp::Eq || op == BinaryOp::NotEq)
+                    && self.is_simd_type(l_sem_ty)
+                    && self.is_simd_type(r_sem_ty)
+                {
+                    if let Some(res_reg) = self.compile_simd_binary_op(op, lhs, rhs, expected_ty) {
+                        self.asm.cmp_reg_imm32(res_reg, 0);
+                        return self.place_cond_in_dest(Cond::NotEq, dest);
+                    }
+                }
                 let l_is_enum = matches!(l_sem_ty, Some(SemType::Enum(_)));
                 let r_is_enum = matches!(r_sem_ty, Some(SemType::Enum(_)));
                 if l_is_enum || r_is_enum {
@@ -8321,6 +8339,150 @@ impl<'a> Compiler<'a> {
                 self.place_in_dest(r, dest)
             }
         }
+    }
+
+    fn is_simd_type(&self, ty: Option<SemType>) -> bool {
+        if let Some(SemType::Struct(sid)) = ty {
+            if let Some(sdef) = self.sema.structs.get(sid as usize) {
+                return sdef.is_simd;
+            }
+        }
+        false
+    }
+
+    fn compile_simd_binary_op(
+        &mut self,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+        expected_ty: Option<SemType>,
+    ) -> Option<Reg> {
+        let l_sem_ty = self.infer_expr_sem_type(lhs);
+        let r_sem_ty = self.infer_expr_sem_type(rhs);
+        let is_l_simd = self.is_simd_type(l_sem_ty);
+        let is_r_simd = self.is_simd_type(r_sem_ty);
+
+        if !is_l_simd && !is_r_simd {
+            return None;
+        }
+
+        if (op == BinaryOp::Eq || op == BinaryOp::NotEq) && is_l_simd && is_r_simd {
+            let l_reg = self.compile_expr_with_type(lhs, l_sem_ty);
+            let slot = self.reg_alloc.alloc_stack_bytes(8);
+            self.asm.mov_mem_reg(Reg::Rbp, -slot, l_reg);
+            let r_reg = self.compile_expr_with_type(rhs, r_sem_ty);
+            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -slot);
+            if r_reg != Reg::R11 {
+                self.asm.mov_reg_reg(Reg::R11, r_reg);
+            }
+            self.asm.mov_reg_mem(Reg::Rax, Reg::R10, 0);
+            self.asm.mov_reg_mem(Reg::Rdx, Reg::R11, 0);
+            self.asm.xor_reg_reg(Reg::Rax, Reg::Rdx);
+            self.asm.mov_reg_mem(Reg::Rcx, Reg::R10, 8);
+            self.asm.mov_reg_mem(Reg::Rdx, Reg::R11, 8);
+            self.asm.xor_reg_reg(Reg::Rcx, Reg::Rdx);
+            self.asm.or_reg_reg(Reg::Rax, Reg::Rcx);
+            self.asm.cmp_reg_imm32(Reg::Rax, 0);
+            self.asm.setcc_al(if op == BinaryOp::Eq { Cond::Eq } else { Cond::NotEq });
+            self.asm.movzx_rax_al();
+            return Some(Reg::Rax);
+        }
+
+        if is_l_simd && is_r_simd {
+            let s_ty = l_sem_ty.or(r_sem_ty).or(expected_ty);
+            let Some(SemType::Struct(sid)) = s_ty else {
+                return None;
+            };
+            let lane_ty = self.sema.structs[sid as usize].simd_lane_type.unwrap_or(SemType::F32);
+            let l_reg = self.compile_expr_with_type(lhs, s_ty);
+            let l_slot = self.reg_alloc.alloc_stack_bytes(8);
+            self.asm.mov_mem_reg(Reg::Rbp, -l_slot, l_reg);
+            let r_reg = self.compile_expr_with_type(rhs, s_ty);
+            self.asm.movups_xmm_mem(1, r_reg, 0);
+            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -l_slot);
+            self.asm.movups_xmm_mem(0, Reg::R10, 0);
+            match lane_ty {
+                SemType::F32 => match op {
+                    BinaryOp::Add => self.asm.addps(0, 1),
+                    BinaryOp::Sub => self.asm.subps(0, 1),
+                    BinaryOp::Mul => self.asm.mulps(0, 1),
+                    BinaryOp::Div => self.asm.divps(0, 1),
+                    _ => {}
+                },
+                SemType::I32 | SemType::U32 => match op {
+                    BinaryOp::Add => self.asm.paddd(0, 1),
+                    BinaryOp::Sub => self.asm.psubd(0, 1),
+                    BinaryOp::Mul => self.asm.pmulld(0, 1),
+                    _ => {}
+                },
+                _ => {}
+            }
+            let res_slot = self.reg_alloc.alloc_stack_bytes(16);
+            self.asm.movups_mem_xmm(Reg::Rbp, -res_slot, 0);
+            self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -res_slot);
+            return Some(Reg::Rax);
+        }
+
+        if is_l_simd && !is_r_simd {
+            let Some(SemType::Struct(sid)) = l_sem_ty else {
+                return None;
+            };
+            let lane_ty = self.sema.structs[sid as usize].simd_lane_type.unwrap_or(SemType::F32);
+            let l_reg = self.compile_expr_with_type(lhs, l_sem_ty);
+            let l_slot = self.reg_alloc.alloc_stack_bytes(8);
+            self.asm.mov_mem_reg(Reg::Rbp, -l_slot, l_reg);
+            let r_reg = self.compile_expr_with_type(rhs, Some(lane_ty));
+            self.asm.movd_xmm_reg(1, r_reg);
+            self.asm.shufps(1, 1, 0x00);
+            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -l_slot);
+            self.asm.movups_xmm_mem(0, Reg::R10, 0);
+            match lane_ty {
+                SemType::F32 => match op {
+                    BinaryOp::Add => self.asm.addps(0, 1),
+                    BinaryOp::Sub => self.asm.subps(0, 1),
+                    BinaryOp::Mul => self.asm.mulps(0, 1),
+                    BinaryOp::Div => self.asm.divps(0, 1),
+                    _ => {}
+                },
+                SemType::I32 | SemType::U32 => match op {
+                    BinaryOp::Add => self.asm.paddd(0, 1),
+                    BinaryOp::Sub => self.asm.psubd(0, 1),
+                    BinaryOp::Mul => self.asm.pmulld(0, 1),
+                    _ => {}
+                },
+                _ => {}
+            }
+            let res_slot = self.reg_alloc.alloc_stack_bytes(16);
+            self.asm.movups_mem_xmm(Reg::Rbp, -res_slot, 0);
+            self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -res_slot);
+            return Some(Reg::Rax);
+        }
+
+        if !is_l_simd && is_r_simd && op == BinaryOp::Mul {
+            let Some(SemType::Struct(sid)) = r_sem_ty else {
+                return None;
+            };
+            let lane_ty = self.sema.structs[sid as usize].simd_lane_type.unwrap_or(SemType::F32);
+            let l_reg = self.compile_expr_with_type(lhs, Some(lane_ty));
+            let l_slot = self.reg_alloc.alloc_stack_bytes(8);
+            self.asm.mov_mem_reg(Reg::Rbp, -l_slot, l_reg);
+            let r_reg = self.compile_expr_with_type(rhs, r_sem_ty);
+            self.asm.movups_xmm_mem(1, r_reg, 0);
+            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -l_slot);
+            self.asm.movd_xmm_reg(0, Reg::R10);
+            self.asm.shufps(0, 0, 0x00);
+            match lane_ty {
+                SemType::F32 => self.asm.mulps(0, 1),
+                SemType::I32 | SemType::U32 => self.asm.pmulld(0, 1),
+                _ => {}
+            }
+            let res_slot = self.reg_alloc.alloc_stack_bytes(16);
+            self.asm.movups_mem_xmm(Reg::Rbp, -res_slot, 0);
+            self.asm.lea_reg_mem(Reg::Rax, Reg::Rbp, -res_slot);
+            return Some(Reg::Rax);
+        }
+
+        None
     }
 
     #[inline(always)]
@@ -8540,7 +8702,7 @@ impl<'a> Compiler<'a> {
                     }
                     if let Some(&eid) = self.sema.enum_map.get(ename) {
                         let edef = &self.sema.enums[eid as usize];
-                        if let Some(&disc) = edef.variant_map.get(vname) {
+                        if let Some(disc) = edef.variant_discriminant(vname) {
                             if expected_ty.map_or(false, |t| t.is_integer()) {
                                 self.asm.mov_reg_imm64(Reg::Rax, disc as u64);
                                 return Reg::Rax;
@@ -8838,6 +9000,9 @@ impl<'a> Compiler<'a> {
 
                 let l_sem_ty = self.infer_expr_sem_type(lhs);
                 let r_sem_ty = self.infer_expr_sem_type(rhs);
+                if let Some(r) = self.compile_simd_binary_op(op, lhs, rhs, expected_ty) {
+                    return r;
+                }
                 if matches!(
                     op,
                     BinaryOp::Eq
@@ -9221,17 +9386,19 @@ impl<'a> Compiler<'a> {
                 }
 
                 if !self.scope_cleanups.is_empty() {
-                    self.asm.push_reg(Reg::Rax);
+                    self.asm.sub_rsp_imm(16);
+                    self.asm.mov_mem_reg(Reg::Rsp, 0, Reg::Rax);
                     if is_two_word {
-                        self.asm.push_reg(Reg::Rdx);
+                        self.asm.mov_mem_reg(Reg::Rsp, 8, Reg::Rdx);
                     }
                     for cleanup in self.scope_cleanups.clone().iter().rev() {
                         self.emit_cleanup(cleanup);
                     }
                     if is_two_word {
-                        self.asm.pop_reg(Reg::Rdx);
+                        self.asm.mov_reg_mem(Reg::Rdx, Reg::Rsp, 8);
                     }
-                    self.asm.pop_reg(Reg::Rax);
+                    self.asm.mov_reg_mem(Reg::Rax, Reg::Rsp, 0);
+                    self.asm.add_rsp_imm(16);
                 }
                 if let Some(span_id) = self.current_func_span_id {
                     let exit_addr = self.get_host_symbol("neolang_profile_exit").unwrap_or(0);
@@ -10801,14 +10968,14 @@ impl<'a> Compiler<'a> {
                         self.asm.emit_u8(0x20);
 
                         // Save returned idx
-                        self.asm.mov_mem_reg(Reg::Rbp, -(scratch_off + 8), Reg::Rax);
+                        self.asm.mov_mem_reg(Reg::Rbp, -scratch_off + 8, Reg::Rax);
 
                         // Compile row argument
                         let row_reg = self.compile_expr_with_type(
                             actual_args[0],
                             Some(SemType::Struct(tdef.row_struct_id)),
                         );
-                        self.asm.mov_mem_reg(Reg::Rbp, -(scratch_off + 16), row_reg);
+                        self.asm.mov_mem_reg(Reg::Rbp, -scratch_off + 16, row_reg);
 
                         // Copy each column into table SoA columns
                         for (c, col) in tdef.columns.iter().enumerate() {
@@ -10820,13 +10987,13 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_reg_mem(Reg::R8, Reg::R8, (c as i32) * 8);
 
                             self.asm
-                                .mov_reg_mem32(Reg::Rcx, Reg::Rbp, -(scratch_off + 8));
+                                .mov_reg_mem32(Reg::Rcx, Reg::Rbp, -scratch_off + 8);
                             self.asm.mov_reg_imm64(Reg::R11, elem_size as u64);
                             self.asm.imul_reg_reg(Reg::Rcx, Reg::R11);
                             self.asm.add_reg_reg(Reg::R8, Reg::Rcx);
 
                             self.asm
-                                .mov_reg_mem(Reg::R11, Reg::Rbp, -(scratch_off + 16));
+                                .mov_reg_mem(Reg::R11, Reg::Rbp, -scratch_off + 16);
 
                             if elem_size == 1 {
                                 self.asm.mov_reg_mem8(Reg::R10, Reg::R11, row_off);
@@ -10849,7 +11016,7 @@ impl<'a> Compiler<'a> {
                         }
 
                         self.asm
-                            .mov_reg_mem32(Reg::Rax, Reg::Rbp, -(scratch_off + 8));
+                            .mov_reg_mem32(Reg::Rax, Reg::Rbp, -scratch_off + 8);
                         return Reg::Rax;
                     }
                     if mname == "len" || mname == "count" || mname == "rows" {

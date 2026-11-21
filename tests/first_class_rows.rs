@@ -1,4 +1,5 @@
 use neolang::ast::AstArena;
+#[cfg(target_arch = "aarch64")]
 use neolang::jit::JitEngine;
 use neolang::lexer::Lexer;
 use neolang::parser::Parser;
@@ -58,20 +59,29 @@ fn main() -> i32:
     sema.register_decls(&arena, src, decls);
     assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
 
-    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let mut compiler =
+        neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
     let module = compiler.compile_program(decls);
-    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+    assert!(
+        module.errors.is_empty(),
+        "Module errors: {:?}",
+        module.errors
+    );
 
     #[cfg(target_arch = "aarch64")]
     {
-        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema)
+            .with_tokens(&tokens);
         let arm_module = arm_compiler.compile_program(decls);
-        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        assert!(
+            arm_module.errors.is_empty(),
+            "ARM64 errors: {:?}",
+            arm_module.errors
+        );
         let entry = arm_module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             assert_eq!(main_fn(), 100, "ARM64 JIT execution failed");
         }
     }
@@ -121,20 +131,29 @@ fn main() -> i32:
     sema.register_decls(&arena, src, decls);
     assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
 
-    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let mut compiler =
+        neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
     let module = compiler.compile_program(decls);
-    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+    assert!(
+        module.errors.is_empty(),
+        "Module errors: {:?}",
+        module.errors
+    );
 
     #[cfg(target_arch = "aarch64")]
     {
-        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema)
+            .with_tokens(&tokens);
         let arm_module = arm_compiler.compile_program(decls);
-        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        assert!(
+            arm_module.errors.is_empty(),
+            "ARM64 errors: {:?}",
+            arm_module.errors
+        );
         let entry = arm_module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             assert_eq!(main_fn(), 200, "ARM64 JIT execution failed");
         }
     }
@@ -163,7 +182,10 @@ fn main() -> i32:
 
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
-    assert!(!sema.errors.is_empty(), "Expected sema error for missing column");
+    assert!(
+        !sema.errors.is_empty(),
+        "Expected sema error for missing column"
+    );
     let err_str = format!("{:?}", sema.errors);
     assert!(err_str.contains("Field 'c' of struct 'Item.Row' not specified in constructor"));
 }
@@ -192,7 +214,10 @@ fn main() -> i32:
 
     let mut sema = Sema::new();
     sema.register_decls(&arena, src, decls);
-    assert!(!sema.errors.is_empty(), "Expected sema error for missing column in push");
+    assert!(
+        !sema.errors.is_empty(),
+        "Expected sema error for missing column in push"
+    );
     let err_str = format!("{:?}", sema.errors);
     assert!(err_str.contains("Field 'c' of struct 'Item.Row' not specified in constructor"));
 }
@@ -253,21 +278,34 @@ fn main() -> i32:
     sema.register_decls(&arena, src, decls);
     assert_eq!(sema.errors.len(), 0, "Sema errors: {:?}", sema.errors);
 
-    let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+    let mut compiler =
+        neolang::compiler::Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
     let module = compiler.compile_program(decls);
-    assert!(module.errors.is_empty(), "Module errors: {:?}", module.errors);
+    assert!(
+        module.errors.is_empty(),
+        "Module errors: {:?}",
+        module.errors
+    );
 
     #[cfg(target_arch = "aarch64")]
     {
-        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema)
+            .with_tokens(&tokens);
         let arm_module = arm_compiler.compile_program(decls);
-        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        assert!(
+            arm_module.errors.is_empty(),
+            "ARM64 errors: {:?}",
+            arm_module.errors
+        );
         let entry = arm_module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
-            assert_eq!(main_fn(), 300, "ARM64 JIT execution failed for multiline push");
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
+            assert_eq!(
+                main_fn(),
+                300,
+                "ARM64 JIT execution failed for multiline push"
+            );
         }
     }
 }
@@ -291,5 +329,8 @@ fn main() -> i32:
     let mut arena = AstArena::new();
     let mut parser = Parser::new(&tokens, src);
     let _decls = parser.parse_program(&mut arena);
-    assert!(!parser.diagnostics.is_empty(), "Expected parser diagnostic for invalid ':' inside method call");
+    assert!(
+        !parser.diagnostics.is_empty(),
+        "Expected parser diagnostic for invalid ':' inside method call"
+    );
 }
