@@ -9105,6 +9105,9 @@ impl<'a> Compiler<'a> {
                                                             b_reg,
                                                             offset as i32,
                                                         );
+                                                        if curr_ty == Some(SemType::I32) {
+                                                            self.asm.movsxd(Reg::Rax, Reg::Rax);
+                                                        }
                                                     } else {
                                                         self.asm.mov_reg_mem(
                                                             Reg::Rax,
@@ -11069,6 +11072,9 @@ impl<'a> Compiler<'a> {
                                         self.asm.mov_reg_mem16(Reg::Rax, Reg::R10, foff as i32);
                                     } else if fsz <= 4 {
                                         self.asm.mov_reg_mem32(Reg::Rax, Reg::R10, foff as i32);
+                                        if fty == SemType::I32 {
+                                            self.asm.movsxd(Reg::Rax, Reg::Rax);
+                                        }
                                     } else {
                                         self.asm.mov_reg_mem(Reg::Rax, Reg::R10, foff as i32);
                                     }
@@ -11165,6 +11171,9 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_reg_mem16(Reg::Rax, b_reg, offset as i32);
                 } else if size <= 4 {
                     self.asm.mov_reg_mem32(Reg::Rax, b_reg, offset as i32);
+                    if self.infer_expr_sem_type(expr_id) == Some(SemType::I32) {
+                        self.asm.movsxd(Reg::Rax, Reg::Rax);
+                    }
                 } else {
                     self.asm.mov_reg_mem(Reg::Rax, b_reg, offset as i32);
                 }

@@ -1,0 +1,790 @@
+use math
+use window
+use neoui
+
+const GRAY_100: u32 = 0xEDE9E5
+const GRAY_200: u32 = 0xCBC7C4
+const GRAY_300: u32 = 0xAAA6A2
+const GRAY_500: u32 = 0x5C5957
+const GRAY_600: u32 = 0x403F3E
+const GRAY_800: u32 = 0x1B1B1C
+const GRAY_850: u32 = 0x201F20
+const GRAY_900: u32 = 0x101011
+const GRAY_950: u32 = 0x0B0B0C
+
+const BODY: u32 = 0x0B0B0C
+const SIDEBAR: u32 = 0x101011
+const ROW_SELECTED: u32 = 0x201F20
+const ROW_HOVER: u32 = 0x181718
+const BORDER_DIM: u32 = 0x1B1B1C
+const TEXT_FAINT: u32 = 0x403F3E
+const TEXT_MUTED: u32 = 0x5C5957
+const TEXT_TERTIARY: u32 = 0x969391
+const PLAY_HOVER: u32 = 0xAAA6A2
+const TEXT_SECONDARY: u32 = 0xCBC7C4
+const TEXT: u32 = 0xEDE9E5
+const TRACK_EMPTY: u32 = 0x2A292A
+
+const ACCENT: u32 = 0x9B84D9
+const ACCENT_HOVER: u32 = 0xAD98E2
+const ACCENT_GLOW: u32 = 0x2F2746
+const ACCENT_EDGE: u32 = 0xC7B7F0
+
+const MODE_LIBRARY: i32 = 0
+const MODE_QUEUE: i32 = 1
+const MODE_PLAYLIST: i32 = 2
+const MODE_SETTINGS: i32 = 3
+
+const ICON_PANEL: i32 = 0
+const ICON_LIBRARY: i32 = 1
+const ICON_QUEUE: i32 = 2
+const ICON_PLAYLIST: i32 = 3
+const ICON_SETTINGS: i32 = 4
+const ICON_SHUFFLE: i32 = 5
+const ICON_PAUSE: i32 = 6
+const ICON_PLAY: i32 = 7
+const ICON_REWIND: i32 = 8
+const ICON_FORWARD: i32 = 9
+const ICON_VOLUME: i32 = 10
+const ICON_REPEAT: i32 = 11
+
+const ROW_HEIGHT: f32 = 60.0
+const ROW_GAP: f32 = 4.0
+const ROW_STEP: f32 = 64.0
+
+table Artist(cap = 32):
+    name: str = ""
+    letter: str = ""
+    album_start: i32 = 0
+    album_count: i32 = 0
+    song_start: i32 = 0
+    song_count: i32 = 0
+    summary: str = ""
+
+table Album(cap = 64):
+    title: str = ""
+    meta: str = ""
+    art_color: u32 = 0x2A2929
+    art_accent: u32 = 0x9B84D9
+    song_start: i32 = 0
+    song_count: i32 = 0
+
+table Song(cap = 256):
+    artist_idx: i32 = 0
+    album_idx: i32 = 0
+    track_str: str = "01"
+    title: str = ""
+    artist_album: str = ""
+    duration: f32 = 180.0
+    dur_str: str = "03:00"
+    art_color: u32 = 0x2A2929
+    art_accent: u32 = 0x9B84D9
+
+struct AppState:
+    sidebar_active: bool = true
+    sidebar_width: f32 = 280.0
+    selected_mode: i32 = 1
+    selected_artist: i32 = 2
+    artist_scroll: f32 = 0.0
+    library_scroll: f32 = 0.0
+    queue_scroll: f32 = 0.0
+    playing_song: i32 = 8
+    has_playing_song: bool = true
+    selected_song: i32 = 0
+    has_selected_song: bool = false
+    playing_artist: i32 = 2
+    playing: bool = false
+    shuffle: bool = false
+    repeat: bool = false
+    elapsed: f32 = 42.0
+    duration: f32 = 258.0
+    volume: i32 = 72
+    queue_len: i32 = 0
+    queue_playing_idx: i32 = 0
+    is_dragging: bool = false
+    drag_idx: i32 = 0
+    drag_grab: f32 = 0.0
+    alpha_fade: f32 = 0.0
+    alphabet_dragging: bool = false
+
+fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: u32):
+    min_x = ax.min(bx).min(cx)
+    max_x = ax.max(bx).max(cx)
+    min_y = ay.min(by).min(cy)
+    max_y = ay.max(by).max(cy)
+    idx = push_quad(ui, min_x, min_y, max_x - min_x, max_y - min_y, color, 0.0).shape_type(ShapeType.Triangle)
+    ui.quads.p_ax[idx] = ax
+    ui.quads.p_ay[idx] = ay
+    ui.quads.p_bx[idx] = bx
+    ui.quads.p_by[idx] = by
+    ui.quads.p_cx[idx] = cx
+    ui.quads.p_cy[idx] = cy
+
+fn draw_icon_at(mut ui: Ui, kind: i32, rx: f32, ry: f32, size: f32, fill: u32, dim: u32):
+    s = size / 24.0
+    if kind == ICON_PANEL:
+        push_quad(ui, rx + 2.0 * s, ry + 4.0 * s, 20.0 * s, 16.0 * s, fill, 1.0)
+        push_quad(ui, rx + 4.0 * s, ry + 6.0 * s, 16.0 * s, 12.0 * s, SIDEBAR, 1.0)
+        push_quad(ui, rx + 4.0 * s, ry + 6.0 * s, 5.0 * s, 12.0 * s, fill, 1.0)
+    else if kind == ICON_LIBRARY:
+        push_quad(ui, rx + 3.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
+        push_quad(ui, rx + 9.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
+        push_quad(ui, rx + 15.0 * s, ry + 6.0 * s, 4.0 * s, 15.0 * s, fill, 1.0)
+        push_quad(ui, rx + 19.0 * s, ry + 7.0 * s, 3.0 * s, 14.0 * s, dim, 1.0)
+    else if kind == ICON_QUEUE:
+        push_quad(ui, rx + 3.0 * s, ry + 6.0 * s, 12.0 * s, max(1.0, 2.0 * s), fill, 1.0)
+        push_quad(ui, rx + 3.0 * s, ry + 11.0 * s, 12.0 * s, max(1.0, 2.0 * s), fill, 1.0)
+        push_quad(ui, rx + 3.0 * s, ry + 16.0 * s, 8.0 * s, max(1.0, 2.0 * s), dim, 1.0)
+        push_tri(ui, rx + 15.0 * s, ry + 11.0 * s, rx + 15.0 * s, ry + 20.0 * s, rx + 22.0 * s, ry + 15.0 * s, fill)
+    else if kind == ICON_PLAYLIST:
+        push_quad(ui, rx + 3.0 * s, ry + 6.0 * s, 15.0 * s, max(1.0, 2.0 * s), fill, 1.0)
+        push_quad(ui, rx + 3.0 * s, ry + 11.0 * s, 15.0 * s, max(1.0, 2.0 * s), fill, 1.0)
+        push_quad(ui, rx + 3.0 * s, ry + 16.0 * s, 9.0 * s, max(1.0, 2.0 * s), dim, 1.0)
+        push_quad(ui, rx + 15.0 * s, ry + 16.0 * s, 7.0 * s, max(1.0, 2.0 * s), fill, 1.0)
+        push_quad(ui, rx + 17.0 * s, ry + 14.0 * s, max(1.0, 2.0 * s), 7.0 * s, fill, 1.0)
+    else if kind == ICON_SETTINGS:
+        push_quad(ui, rx + 5.0 * s, ry + 3.0 * s, max(1.0, 2.0 * s), 18.0 * s, dim, 1.0)
+        push_quad(ui, rx + 12.0 * s, ry + 3.0 * s, max(1.0, 2.0 * s), 18.0 * s, dim, 1.0)
+        push_quad(ui, rx + 19.0 * s, ry + 3.0 * s, max(1.0, 2.0 * s), 18.0 * s, dim, 1.0)
+        push_quad(ui, rx + 3.0 * s, ry + 7.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+        push_quad(ui, rx + 10.0 * s, ry + 13.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+        push_quad(ui, rx + 17.0 * s, ry + 6.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+    else if kind == ICON_SHUFFLE:
+        push_quad(ui, rx + 4.0 * s, ry + 7.0 * s, 13.0 * s, max(1.0, 2.0 * s), fill, 1.0)
+        push_quad(ui, rx + 7.0 * s, ry + 15.0 * s, 13.0 * s, max(1.0, 2.0 * s), fill, 1.0)
+        push_tri(ui, rx + 16.0 * s, ry + 4.0 * s, rx + 16.0 * s, ry + 12.0 * s, rx + 21.0 * s, ry + 8.0 * s, fill)
+        push_tri(ui, rx + 8.0 * s, ry + 12.0 * s, rx + 8.0 * s, ry + 20.0 * s, rx + 3.0 * s, ry + 16.0 * s, fill)
+    else if kind == ICON_PAUSE:
+        push_quad(ui, rx + 7.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
+        push_quad(ui, rx + 13.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
+    else if kind == ICON_PLAY:
+        push_tri(ui, rx + 6.0 * s, ry + 3.0 * s, rx + 6.0 * s, ry + 21.0 * s, rx + 21.0 * s, ry + 12.0 * s, fill)
+    else if kind == ICON_REWIND:
+        push_tri(ui, rx + 11.0 * s, ry + 3.0 * s, rx + 11.0 * s, ry + 21.0 * s, rx + 1.0 * s, ry + 12.0 * s, fill)
+        push_tri(ui, rx + 22.0 * s, ry + 3.0 * s, rx + 22.0 * s, ry + 21.0 * s, rx + 12.0 * s, ry + 12.0 * s, fill)
+    else if kind == ICON_FORWARD:
+        push_tri(ui, rx + 13.0 * s, ry + 3.0 * s, rx + 13.0 * s, ry + 21.0 * s, rx + 23.0 * s, ry + 12.0 * s, fill)
+        push_tri(ui, rx + 2.0 * s, ry + 3.0 * s, rx + 2.0 * s, ry + 21.0 * s, rx + 12.0 * s, ry + 12.0 * s, fill)
+    else if kind == ICON_VOLUME:
+        push_quad(ui, rx + 3.0 * s, ry + 9.0 * s, 4.0 * s, 6.0 * s, fill, 1.0)
+        push_quad(ui, rx + 14.0 * s, ry + 9.0 * s, max(1.0, 2.0 * s), 6.0 * s, dim, 1.0)
+        push_tri(ui, rx + 11.0 * s, ry + 3.0 * s, rx + 11.0 * s, ry + 21.0 * s, rx + 6.0 * s, ry + 12.0 * s, fill)
+    else if kind == ICON_REPEAT:
+        idx = push_quad(ui, rx + 3.0 * s, ry + 4.0 * s, 18.0 * s, 16.0 * s, 0, 7.0 * s)
+        ui.quads.border_thickness[idx] = max(1.0, 2.0 * s)
+        ui.quads.border_color[idx] = fill
+        ui.quads.border_sides[idx] = 15
+        push_tri(ui, rx + 12.0 * s, ry + 1.0 * s, rx + 12.0 * s, ry + 7.0 * s, rx + 18.0 * s, ry + 4.0 * s, fill)
+
+fn icon_btn(mut ui: Ui, kind: i32, x: f32, y: f32, wh: f32, pad: f32, rad: f32, bg: u32, hover_bg: u32, fg: u32) -> bool:
+    hovered = ui.mouse_x >= x && ui.mouse_x < x + wh && ui.mouse_y >= y && ui.mouse_y < y + wh
+    fill_bg = if hovered: hover_bg else: bg
+    push_quad(ui, x, y, wh, wh, fill_bg, rad)
+    dim = blend_color(fg, SIDEBAR, 0.45)
+    draw_icon_at(ui, kind, x + pad, y + pad, wh - pad * 2.0, fg, dim)
+    return hovered && ui.mouse_pressed
+
+fn draw_artwork(mut ui: Ui, x: f32, y: f32, size: f32, rad: f32, bg: u32, accent: u32):
+    push_quad(ui, x, y, size, size, bg, rad)
+    inner = size * 0.42
+    off = (size - inner) * 0.5
+    push_quad(ui, x + off, y + off, inner, inner, accent, inner * 0.5).shape_type(ShapeType.Circle)
+    hole = size * 0.14
+    hoff = (size - hole) * 0.5
+    push_quad(ui, x + hoff, y + hoff, hole, hole, bg, hole * 0.5).shape_type(ShapeType.Circle)
+
+fn draw_text_at(mut ui: Ui, x: f32, y: f32, txt: str, color: u32, scale: i32):
+    w = (len(txt) * 8 * scale) as f32
+    h = (8 * scale) as f32
+    idx = push_quad(ui, x, y, w, h, 0, 0.0).text(txt).text_color(color)
+    ui.quads.font_scale[idx] = scale
+
+fn add_song(mut songs: Song, a_idx: i32, alb_idx: i32, num: str, title: str, aa: str, dur: f32, dur_s: str, col: u32, acc: u32):
+    songs.push(Song.Row(
+        artist_idx: a_idx, album_idx: alb_idx, track_str: num, title: title,
+        artist_album: aa, duration: dur, dur_str: dur_s, art_color: col, art_accent: acc
+    ))
+
+fn seed_library(mut artists: Artist, mut albums: Album, mut songs: Song):
+    artists.push(Artist.Row(name: "Aphex Twin", letter: "A", album_start: 0, album_count: 1, song_start: 0, song_count: 4, summary: "1 ALBUM - 4 TRACKS"))
+    albums.push(Album.Row(title: "Selected Ambient Works", meta: "1992 - 4 tracks", art_color: 0x1E2A32, art_accent: 0x62A8AC, song_start: 0, song_count: 4))
+    add_song(songs, 0, 0, "01", "Xtal", "Aphex Twin - Selected Ambient Works", 294.0, "04:54", 0x1E2A32, 0x62A8AC)
+    add_song(songs, 0, 0, "02", "Tha", "Aphex Twin - Selected Ambient Works", 546.0, "09:06", 0x1E2A32, 0x62A8AC)
+    add_song(songs, 0, 0, "03", "Pulsewidth", "Aphex Twin - Selected Ambient Works", 227.0, "03:47", 0x1E2A32, 0x62A8AC)
+    add_song(songs, 0, 0, "04", "Ageispolis", "Aphex Twin - Selected Ambient Works", 323.0, "05:23", 0x1E2A32, 0x62A8AC)
+
+    artists.push(Artist.Row(name: "Boards of Canada", letter: "B", album_start: 1, album_count: 1, song_start: 4, song_count: 4, summary: "1 ALBUM - 4 TRACKS"))
+    albums.push(Album.Row(title: "Music Has the Right", meta: "1998 - 4 tracks", art_color: 0x26353B, art_accent: 0xD9A05B, song_start: 4, song_count: 4))
+    add_song(songs, 1, 1, "01", "Wildlife Analysis", "Boards of Canada - Music Has the Right", 77.0, "01:17", 0x26353B, 0xD9A05B)
+    add_song(songs, 1, 1, "02", "An Eagle in Your Mind", "Boards of Canada - Music Has the Right", 383.0, "06:23", 0x26353B, 0xD9A05B)
+    add_song(songs, 1, 1, "03", "Roygbiv", "Boards of Canada - Music Has the Right", 151.0, "02:31", 0x26353B, 0xD9A05B)
+    add_song(songs, 1, 1, "04", "Turquoise Hexagon Sun", "Boards of Canada - Music Has the Right", 309.0, "05:09", 0x26353B, 0xD9A05B)
+
+    artists.push(Artist.Row(name: "Duster", letter: "D", album_start: 2, album_count: 2, song_start: 8, song_count: 8, summary: "2 ALBUMS - 8 TRACKS"))
+    albums.push(Album.Row(title: "Stratosphere", meta: "1998 - 5 tracks", art_color: 0x2A2338, art_accent: 0x9B84D9, song_start: 8, song_count: 5))
+    add_song(songs, 2, 2, "01", "Moon Age", "Duster - Stratosphere", 66.0, "01:06", 0x2A2338, 0x9B84D9)
+    add_song(songs, 2, 2, "02", "Heading for the Door", "Duster - Stratosphere", 188.0, "03:08", 0x2A2338, 0x9B84D9)
+    add_song(songs, 2, 2, "03", "Gold Dust", "Duster - Stratosphere", 126.0, "02:06", 0x2A2338, 0x9B84D9)
+    add_song(songs, 2, 2, "04", "Topical Solution", "Duster - Stratosphere", 301.0, "05:01", 0x2A2338, 0x9B84D9)
+    add_song(songs, 2, 2, "05", "Inside Out", "Duster - Stratosphere", 141.0, "02:21", 0x2A2338, 0x9B84D9)
+    albums.push(Album.Row(title: "Contemporary Movement", meta: "2000 - 3 tracks", art_color: 0x2F2925, art_accent: 0xC89F7B, song_start: 13, song_count: 3))
+    add_song(songs, 2, 3, "01", "Get the Dutch", "Duster - Contemporary Movement", 287.0, "04:47", 0x2F2925, 0xC89F7B)
+    add_song(songs, 2, 3, "02", "Operations", "Duster - Contemporary Movement", 210.0, "03:30", 0x2F2925, 0xC89F7B)
+    add_song(songs, 2, 3, "03", "Me and the Birds", "Duster - Contemporary Movement", 95.0, "01:35", 0x2F2925, 0xC89F7B)
+
+    artists.push(Artist.Row(name: "Grouper", letter: "G", album_start: 4, album_count: 1, song_start: 16, song_count: 3, summary: "1 ALBUM - 3 TRACKS"))
+    albums.push(Album.Row(title: "Dragging a Dead Deer", meta: "2008 - 3 tracks", art_color: 0x24292E, art_accent: 0x8BA3B8, song_start: 16, song_count: 3))
+    add_song(songs, 3, 4, "01", "Disengaged", "Grouper - Dragging a Dead Deer", 252.0, "04:12", 0x24292E, 0x8BA3B8)
+    add_song(songs, 3, 4, "02", "Heavy Water", "Grouper - Dragging a Dead Deer", 175.0, "02:55", 0x24292E, 0x8BA3B8)
+    add_song(songs, 3, 4, "03", "Stuck", "Grouper - Dragging a Dead Deer", 318.0, "05:18", 0x24292E, 0x8BA3B8)
+
+    artists.push(Artist.Row(name: "My Bloody Valentine", letter: "M", album_start: 5, album_count: 1, song_start: 19, song_count: 4, summary: "1 ALBUM - 4 TRACKS"))
+    albums.push(Album.Row(title: "Loveless", meta: "1991 - 4 tracks", art_color: 0x3A1E2D, art_accent: 0xE06C9F, song_start: 19, song_count: 4))
+    add_song(songs, 4, 5, "01", "Only Shallow", "My Bloody Valentine - Loveless", 257.0, "04:17", 0x3A1E2D, 0xE06C9F)
+    add_song(songs, 4, 5, "02", "Loomer", "My Bloody Valentine - Loveless", 158.0, "02:38", 0x3A1E2D, 0xE06C9F)
+    add_song(songs, 4, 5, "03", "When You Sleep", "My Bloody Valentine - Loveless", 251.0, "04:11", 0x3A1E2D, 0xE06C9F)
+    add_song(songs, 4, 5, "04", "Sometimes", "My Bloody Valentine - Loveless", 319.0, "05:19", 0x3A1E2D, 0xE06C9F)
+
+    artists.push(Artist.Row(name: "Radiohead", letter: "R", album_start: 6, album_count: 1, song_start: 23, song_count: 4, summary: "1 ALBUM - 4 TRACKS"))
+    albums.push(Album.Row(title: "In Rainbows", meta: "2007 - 4 tracks", art_color: 0x2E241F, art_accent: 0xE58F54, song_start: 23, song_count: 4))
+    add_song(songs, 5, 6, "01", "15 Step", "Radiohead - In Rainbows", 237.0, "03:57", 0x2E241F, 0xE58F54)
+    add_song(songs, 5, 6, "02", "Nude", "Radiohead - In Rainbows", 255.0, "04:15", 0x2E241F, 0xE58F54)
+    add_song(songs, 5, 6, "03", "Weird Fishes", "Radiohead - In Rainbows", 318.0, "05:18", 0x2E241F, 0xE58F54)
+    add_song(songs, 5, 6, "04", "Reckoner", "Radiohead - In Rainbows", 290.0, "04:50", 0x2E241F, 0xE58F54)
+
+    artists.push(Artist.Row(name: "Slowdive", letter: "S", album_start: 7, album_count: 1, song_start: 27, song_count: 4, summary: "1 ALBUM - 4 TRACKS"))
+    albums.push(Album.Row(title: "Souvlaki", meta: "1993 - 4 tracks", art_color: 0x1E2638, art_accent: 0x7A9CE0, song_start: 27, song_count: 4))
+    add_song(songs, 6, 7, "01", "Alison", "Slowdive - Souvlaki", 231.0, "03:51", 0x1E2638, 0x7A9CE0)
+    add_song(songs, 6, 7, "02", "Machine Gun", "Slowdive - Souvlaki", 268.0, "04:28", 0x1E2638, 0x7A9CE0)
+    add_song(songs, 6, 7, "03", "40 Days", "Slowdive - Souvlaki", 196.0, "03:16", 0x1E2638, 0x7A9CE0)
+    add_song(songs, 6, 7, "04", "When the Sun Hits", "Slowdive - Souvlaki", 287.0, "04:47", 0x1E2638, 0x7A9CE0)
+
+fn load_artist_queue(mut app: AppState, mut queue: [i32], artists: Artist, artist_idx: i32):
+    start = artists.song_start[artist_idx]
+    cnt = artists.song_count[artist_idx]
+    loop i in 0..cnt:
+        queue[i] = start + i
+    app.queue_len = cnt
+    app.playing_artist = artist_idx
+
+fn play_song(mut app: AppState, mut queue: [i32], artists: Artist, songs: Song, song_id: i32):
+    app.playing_song = song_id
+    app.playing = true
+    app.elapsed = 0.0
+    app.duration = songs.duration[song_id]
+    a_idx = songs.artist_idx[song_id]
+    if app.playing_artist != a_idx:
+        load_artist_queue(app, queue, artists, a_idx)
+    loop i in 0..app.queue_len:
+        if queue[i] == song_id:
+            app.queue_playing_idx = i
+            break
+
+fn queue_next(mut app: AppState, queue: [i32], songs: Song):
+    if app.queue_len <= 0:
+        return
+    next_idx = (app.queue_playing_idx + 1) % app.queue_len
+    app.queue_playing_idx = next_idx
+    sid = queue[next_idx]
+    app.playing_song = sid
+    app.elapsed = 0.0
+    app.duration = songs.duration[sid]
+    app.playing = true
+
+fn queue_prev(mut app: AppState, queue: [i32], songs: Song):
+    if app.queue_len <= 0:
+        return
+    prev_idx = (app.queue_playing_idx + app.queue_len - 1) % app.queue_len
+    app.queue_playing_idx = prev_idx
+    sid = queue[prev_idx]
+    app.playing_song = sid
+    app.elapsed = 0.0
+    app.duration = songs.duration[sid]
+    app.playing = true
+
+fn draw_rail(mut ui: Ui, mut app: AppState, sb_w: f32, win_h: f32):
+    bg_idx = push_quad(ui, 0.0, 0.0, sb_w, win_h, SIDEBAR, 0.0)
+    ui.quads.border_thickness[bg_idx] = 1.0
+    ui.quads.border_color[bg_idx] = BORDER_DIM
+    ui.quads.border_sides[bg_idx] = 8
+
+    x = (sb_w - 34.0) * 0.5
+    c_panel = icon_btn(ui, ICON_PANEL, x, 14.0, 34.0, 7.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    if c_panel:
+        app.sidebar_active = true
+
+    mut y = 58.0
+    loop m in 0..4:
+        sel = app.selected_mode == m
+        bg = if sel: ROW_SELECTED else: 0
+        fg = if sel: TEXT else: TEXT_TERTIARY
+        c_mode = icon_btn(ui, ICON_LIBRARY + m, x, y, 34.0, 7.0, 8.0, bg, ROW_HOVER, fg)
+        if c_mode:
+            app.selected_mode = m
+        y += 38.0
+
+    push_quad(ui, 11.0, y + 6.0, sb_w - 22.0, 1.0, BORDER_DIM, 0.0)
+
+fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Artist, sb_w: f32, win_h: f32):
+    bg_idx = push_quad(ui, 0.0, 0.0, sb_w, win_h, SIDEBAR, 0.0)
+    ui.quads.border_thickness[bg_idx] = 1.0
+    ui.quads.border_color[bg_idx] = BORDER_DIM
+    ui.quads.border_sides[bg_idx] = 8
+
+    draw_text_at(ui, 18.0, 18.0, "mu", TEXT, 2)
+    c_collapse = icon_btn(ui, ICON_PANEL, sb_w - 40.0, 10.0, 30.0, 5.0, 6.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    if c_collapse:
+        app.sidebar_active = false
+
+    mut nav_y = 52.0
+    loop m in 0..4:
+        sel = app.selected_mode == m
+        rx = 8.0
+        rw = sb_w - 16.0
+        rh = 32.0
+        hov = ui.mouse_x >= rx && ui.mouse_x < rx + rw && ui.mouse_y >= nav_y && ui.mouse_y < nav_y + rh
+        bg = if sel: ROW_SELECTED else if hov: ROW_HOVER else: 0
+        push_quad(ui, rx, nav_y, rw, rh, bg, 6.0)
+        label = match m:
+            0: "Library"
+            1: "Queue"
+            2: "Playlist"
+            _: "Settings"
+        num = match m:
+            0: "1"
+            1: "2"
+            2: "3"
+            _: "4"
+        draw_text_at(ui, rx + 12.0, nav_y + 12.0, label, if sel: TEXT else: TEXT_TERTIARY, 1)
+        draw_text_at(ui, rx + rw - 20.0, nav_y + 12.0, num, if sel: TEXT_MUTED else: TEXT_FAINT, 1)
+        if hov && ui.mouse_pressed:
+            app.selected_mode = m
+        nav_y += 34.0
+
+    div_y = nav_y + 6.0
+    push_quad(ui, 0.0, div_y, sb_w, 1.0, BORDER_DIM, 0.0)
+
+    list_y = div_y + 1.0
+    list_h = win_h - list_y
+    alpha_w = 30.0
+    artist_w = sb_w - alpha_w
+
+    with ui.scroll_frame(app.artist_scroll).x(0.0).y(list_y).width(artist_w).height(list_h).pad(8.0).gap(2.0).color(SIDEBAR):
+        mut last_letter = ""
+        loop i in 0..artists.count:
+            ltr = artists.letter[i]
+            if ltr != last_letter:
+                last_letter = ltr
+                ui.gap(4.0)
+                ui.label(ltr).color(TEXT_MUTED)
+                ui.gap(2.0)
+            sel = app.selected_artist == i
+            row_w = artist_w - 16.0
+            row_idx = emit_quad(ui, row_w, 30.0, if sel: ROW_SELECTED else: 0, 6.0)
+            st = quad_state(ui, row_idx)
+            if !sel && st.hovered:
+                ui.quads.color[row_idx] = ROW_HOVER
+            draw_text_at(ui, st.bounds.x + 12.0, st.bounds.y + 11.0, artists.name[i], if sel: TEXT else: TEXT_SECONDARY, 1)
+            if st.clicked:
+                app.selected_artist = i
+                app.selected_mode = MODE_LIBRARY
+                app.library_scroll = 0.0
+
+    ax = artist_w
+    ab_idx = push_quad(ui, ax, list_y, alpha_w, list_h, SIDEBAR, 0.0)
+    ui.quads.border_thickness[ab_idx] = 1.0
+    ui.quads.border_color[ab_idx] = BORDER_DIM
+    ui.quads.border_sides[ab_idx] = 4
+
+    alpha_hov = ui.mouse_x >= ax && ui.mouse_x < sb_w && ui.mouse_y >= list_y && ui.mouse_y < win_h
+    app.alpha_fade = animate_f32(app.alpha_fade, if alpha_hov: 1.0 else: 0.0, 0.016, 10.0, Ease.InOutSine)
+    if app.alpha_fade > 0.02:
+        gy = (ui.mouse_y - 55.0).clamp(list_y, win_h - 110.0)
+        glow_col = blend_color(ACCENT_GLOW, SIDEBAR, app.alpha_fade)
+        push_quad(ui, ax + 1.0, gy, alpha_w - 1.0, 110.0, glow_col, 4.0)
+        edge_col = blend_color(ACCENT_EDGE, BORDER_DIM, app.alpha_fade * 0.75)
+        push_quad(ui, ax, gy - 10.0, 1.0, 130.0, edge_col, 0.0)
+
+    if alpha_hov && ui.mouse_down:
+        pct = ((ui.mouse_y - list_y) / max(1.0, list_h)).clamp(0.0, 1.0)
+        app.artist_scroll = pct * 120.0
+
+    cur_ltr = artists.letter[app.selected_artist]
+    step = 18.0
+    start_y = list_y + max(8.0, (list_h - step * 26.0) * 0.5)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    loop k in 0..26:
+        ly = start_y + (k as f32) * step
+        if ly + 10.0 < win_h:
+            ch_b = str_byte(alphabet, k)
+            sel_b = str_byte(cur_ltr, 0)
+            col = if ch_b == sel_b: ACCENT else: TEXT_TERTIARY
+            ltr_s = if k < 13:
+                match k:
+                    0: "A"
+                    1: "B"
+                    2: "C"
+                    3: "D"
+                    4: "E"
+                    5: "F"
+                    6: "G"
+                    7: "H"
+                    8: "I"
+                    9: "J"
+                    10: "K"
+                    11: "L"
+                    _: "M"
+            else:
+                match k:
+                    13: "N"
+                    14: "O"
+                    15: "P"
+                    16: "Q"
+                    17: "R"
+                    18: "S"
+                    19: "T"
+                    20: "U"
+                    21: "V"
+                    22: "W"
+                    23: "X"
+                    24: "Y"
+                    _: "Z"
+            draw_text_at(ui, ax + 11.0, ly, ltr_s, col, 1)
+
+fn draw_library(mut ui: Ui, mut app: AppState, mut queue: [i32], artists: Artist, albums: Album, songs: Song, bx: f32, bw: f32, bh: f32):
+    push_quad(ui, bx, 0.0, bw, bh, BODY, 0.0)
+    a_idx = app.selected_artist
+    pad_x = 36.0
+    draw_text_at(ui, bx + pad_x, 18.0, artists.name[a_idx], TEXT, 3)
+    draw_text_at(ui, bx + pad_x, 50.0, artists.summary[a_idx], TEXT_MUTED, 1)
+    push_quad(ui, bx + pad_x, 70.0, bw - pad_x * 2.0, 1.0, BORDER_DIM, 0.0)
+
+    scroll_y0 = 82.0
+    scroll_h = bh - scroll_y0
+    content_w = bw - pad_x * 2.0
+
+    with ui.scroll_frame(app.library_scroll).x(bx + pad_x).y(scroll_y0).width(content_w).height(scroll_h).pad(0.0).gap(0.0).color(BODY):
+        alb_start = artists.album_start[a_idx]
+        alb_cnt = artists.album_count[a_idx]
+        loop ai in 0..alb_cnt:
+            alb_id = alb_start + ai
+            s_start = albums.song_start[alb_id]
+            s_cnt = albums.song_count[alb_id]
+            rows_h = 36.0 + (s_cnt as f32) * 38.0
+            block_h = max(148.0, rows_h)
+            blk_idx = emit_quad(ui, content_w, block_h, 0, 0.0)
+            blk = ui.quads.rect[blk_idx]
+
+            draw_artwork(ui, blk.x, blk.y, 148.0, 8.0, albums.art_color[alb_id], albums.art_accent[alb_id])
+
+            rx = blk.x + 172.0
+            rw = max(120.0, content_w - 184.0)
+            draw_text_at(ui, rx, blk.y + 4.0, albums.title[alb_id], TEXT, 2)
+            title_w = (len(albums.title[alb_id]) * 16) as f32
+            draw_text_at(ui, rx + title_w + 14.0, blk.y + 10.0, albums.meta[alb_id], TEXT_MUTED, 1)
+
+            mut sy = blk.y + 34.0
+            loop si in 0..s_cnt:
+                sid = s_start + si
+                is_play = app.has_playing_song && app.playing_song == sid
+                is_sel = app.has_selected_song && app.selected_song == sid
+                hov = ui.mouse_x >= rx && ui.mouse_x < rx + rw && ui.mouse_y >= sy && ui.mouse_y < sy + 36.0 && ui.mouse_y >= scroll_y0 && ui.mouse_y < bh
+                rbg = if is_play || is_sel: ROW_SELECTED else if hov: ROW_HOVER else: 0
+                push_quad(ui, rx, sy, rw, 36.0, rbg, 8.0)
+                draw_text_at(ui, rx + 10.0, sy + 14.0, songs.track_str[sid], if is_play: ACCENT else: TEXT_MUTED, 1)
+                draw_text_at(ui, rx + 38.0, sy + 14.0, songs.title[sid], if is_play: TEXT else: TEXT_SECONDARY, 1)
+                draw_text_at(ui, rx + rw - 50.0, sy + 14.0, songs.dur_str[sid], TEXT_MUTED, 1)
+                if hov && ui.mouse_pressed:
+                    if app.has_selected_song && app.selected_song == sid:
+                        play_song(app, queue, artists, songs, sid)
+                    else:
+                        app.selected_song = sid
+                        app.has_selected_song = true
+                sy += 38.0
+
+            if ai + 1 < alb_cnt:
+                ui.gap(20.0)
+                emit_quad(ui, content_w, 1.0, BORDER_DIM, 0.0)
+                ui.gap(20.0)
+
+fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: [i32], artists: Artist, songs: Song, bx: f32, bw: f32, bh: f32):
+    push_quad(ui, bx, 0.0, bw, bh, BODY, 0.0)
+    pad_x = 36.0
+    draw_text_at(ui, bx + pad_x, 18.0, "Queue", TEXT, 3)
+    draw_text_at(ui, bx + pad_x, 50.0, "UP NEXT", TEXT_MUTED, 1)
+    push_quad(ui, bx + pad_x, 70.0, bw - pad_x * 2.0, 1.0, BORDER_DIM, 0.0)
+
+    view_y = 82.0
+    view_h = bh - view_y
+    content_w = bw - pad_x * 2.0
+
+    if app.is_dragging:
+        if !ui.mouse_down:
+            app.is_dragging = false
+        else:
+            y = (ui.mouse_y - app.drag_grab).clamp(view_y, max(view_y, bh - ROW_HEIGHT))
+            centre = y + ROW_HEIGHT * 0.5 - view_y + app.queue_scroll
+            target = ((centre / ROW_STEP) as i32).clamp(0, max(0, app.queue_len - 1))
+            if target != app.drag_idx:
+                moved = queue[app.drag_idx]
+                if target > app.drag_idx:
+                    loop k in app.drag_idx..target:
+                        queue[k] = queue[k + 1]
+                else:
+                    mut k = app.drag_idx
+                    loop k > target:
+                        queue[k] = queue[k - 1]
+                        k -= 1
+                queue[target] = moved
+                if app.queue_playing_idx == app.drag_idx:
+                    app.queue_playing_idx = target
+                else if app.drag_idx < app.queue_playing_idx && target >= app.queue_playing_idx:
+                    app.queue_playing_idx -= 1
+                else if app.drag_idx > app.queue_playing_idx && target <= app.queue_playing_idx:
+                    app.queue_playing_idx += 1
+                app.drag_idx = target
+
+    with ui.scroll_frame(app.queue_scroll).x(bx + pad_x).y(view_y).width(content_w).height(view_h).pad(0.0).gap(ROW_GAP).color(BODY):
+        row_w = content_w - 36.0
+        loop i in 0..app.queue_len:
+            sid = queue[i]
+            is_play = app.queue_playing_idx == i && app.has_playing_song && app.playing_song == sid
+            is_drag = app.is_dragging && app.drag_idx == i
+            r_idx = emit_quad(ui, content_w, ROW_HEIGHT, 0, 0.0)
+            rb = ui.quads.rect[r_idx]
+
+            hov = ui.mouse_x >= rb.x && ui.mouse_x < rb.x + row_w && ui.mouse_y >= rb.y && ui.mouse_y < rb.y + ROW_HEIGHT && ui.mouse_y >= view_y && ui.mouse_y < bh
+            bg = if is_drag: GRAY_850 else if is_play: ROW_SELECTED else if hov && !app.is_dragging: ROW_SELECTED else: BODY
+            push_quad(ui, rb.x, rb.y, row_w, ROW_HEIGHT, bg, 8.0)
+
+            draw_text_at(ui, rb.x + 12.0, rb.y + 26.0, songs.track_str[sid], if is_play: ACCENT else: TEXT_FAINT, 1)
+            draw_artwork(ui, rb.x + 42.0, rb.y + 12.0, 36.0, 4.0, songs.art_color[sid], songs.art_accent[sid])
+
+            col1 = rb.x + 92.0
+            col2 = rb.x + row_w * 0.48
+            draw_text_at(ui, col1, rb.y + 26.0, songs.title[sid], TEXT, 1)
+            draw_text_at(ui, col2, rb.y + 26.0, songs.artist_album[sid], TEXT_TERTIARY, 1)
+            draw_text_at(ui, rb.x + row_w - 52.0, rb.y + 26.0, songs.dur_str[sid], TEXT_MUTED, 1)
+
+            hx = rb.x + row_w + 10.0
+            hy = rb.y + 18.0
+            h_hov = ui.mouse_x >= hx && ui.mouse_x < hx + 22.0 && ui.mouse_y >= hy && ui.mouse_y < hy + 24.0
+            if h_hov:
+                push_quad(ui, hx, hy, 22.0, 24.0, GRAY_800, 4.0)
+            loop dr in 0..3:
+                push_quad(ui, hx + 6.0, hy + 5.0 + (dr as f32) * 5.0, 3.0, 3.0, TEXT_FAINT, 1.5).shape_type(ShapeType.Circle)
+                push_quad(ui, hx + 13.0, hy + 5.0 + (dr as f32) * 5.0, 3.0, 3.0, TEXT_FAINT, 1.5).shape_type(ShapeType.Circle)
+
+            if !app.is_dragging && h_hov && ui.mouse_pressed:
+                app.is_dragging = true
+                app.drag_idx = i
+                app.drag_grab = ui.mouse_y - rb.y
+            else if hov && ui.mouse_pressed && !app.is_dragging:
+                app.queue_playing_idx = i
+                play_song(app, queue, artists, songs, sid)
+
+fn draw_controls(mut ui: Ui, mut app: AppState, queue: [i32], songs: Song, bx: f32, by: f32, bw: f32, bh: f32):
+    bg_idx = push_quad(ui, bx, by, bw, bh, SIDEBAR, 0.0)
+    ui.quads.border_thickness[bg_idx] = 1.0
+    ui.quads.border_color[bg_idx] = BORDER_DIM
+    ui.quads.border_sides[bg_idx] = 1
+
+    info_w = bw * 0.28
+    center_x = bx + info_w
+    center_w = bw * 0.44
+    extras_x = center_x + center_w
+    extras_w = bw - info_w - center_w
+
+    if app.playing_song >= 0 && app.playing_song < songs.count:
+        sid = app.playing_song
+        draw_artwork(ui, bx + 16.0, by + 18.0, 48.0, 6.0, songs.art_color[sid], songs.art_accent[sid])
+        draw_text_at(ui, bx + 76.0, by + 26.0, songs.title[sid], TEXT, 1)
+        draw_text_at(ui, bx + 76.0, by + 44.0, songs.artist_album[sid], TEXT_MUTED, 1)
+
+    btn_y = by + 12.0
+    cx = center_x + (center_w - 200.0) * 0.5
+    shuf_fg = if app.shuffle: ACCENT else: TEXT_TERTIARY
+    c_shuf = icon_btn(ui, ICON_SHUFFLE, cx, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, shuf_fg)
+    if c_shuf:
+        app.shuffle = !app.shuffle
+    c_rew = icon_btn(ui, ICON_REWIND, cx + 42.0, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    if c_rew:
+        queue_prev(app, queue, songs)
+    play_kind = if app.playing: ICON_PAUSE else: ICON_PLAY
+    c_play = icon_btn(ui, play_kind, cx + 84.0, btn_y, 32.0, 6.0, 16.0, TEXT, PLAY_HOVER, SIDEBAR)
+    if c_play:
+        app.playing = !app.playing
+    c_fwd = icon_btn(ui, ICON_FORWARD, cx + 126.0, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    if c_fwd:
+        queue_next(app, queue, songs)
+    rep_fg = if app.repeat: ACCENT else: TEXT_TERTIARY
+    c_rep = icon_btn(ui, ICON_REPEAT, cx + 168.0, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, rep_fg)
+    if c_rep:
+        app.repeat = !app.repeat
+
+    bar_y = by + 60.0
+    bar_x = center_x + 48.0
+    bar_w = max(80.0, center_w - 96.0)
+    push_quad(ui, bar_x, bar_y, bar_w, 4.0, TRACK_EMPTY, 2.0)
+    ratio = if app.duration > 0.0: (app.elapsed / app.duration).clamp(0.0, 1.0) else: 0.0
+    if ratio > 0.0:
+        push_quad(ui, bar_x, bar_y, bar_w * ratio, 4.0, ACCENT, 2.0)
+
+    seek_hov = ui.mouse_x >= bar_x && ui.mouse_x <= bar_x + bar_w && ui.mouse_y >= bar_y - 10.0 && ui.mouse_y <= bar_y + 14.0
+    if seek_hov && ui.mouse_down:
+        pos = ((ui.mouse_x - bar_x) / bar_w).clamp(0.0, 1.0)
+        app.elapsed = app.duration * pos
+
+    if app.playing_song >= 0 && app.playing_song < songs.count:
+        draw_text_at(ui, bar_x + bar_w + 10.0, bar_y - 2.0, songs.dur_str[app.playing_song], TEXT_MUTED, 1)
+
+    vol_w = 96.0
+    vol_x = extras_x + extras_w - 16.0 - vol_w
+    vol_y = by + 40.0
+    c_vol = icon_btn(ui, ICON_VOLUME, vol_x - 40.0, by + 26.0, 32.0, 5.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    if c_vol:
+        app.volume = if app.volume > 0: 0 else: 72
+
+    push_quad(ui, vol_x, vol_y, vol_w, 4.0, TRACK_EMPTY, 2.0)
+    vol_fill = vol_w * ((app.volume as f32) / 100.0)
+    if vol_fill > 0.0:
+        push_quad(ui, vol_x, vol_y, vol_fill, 4.0, ACCENT, 2.0)
+
+    vol_hov = ui.mouse_x >= vol_x && ui.mouse_x <= vol_x + vol_w && ui.mouse_y >= vol_y - 12.0 && ui.mouse_y <= vol_y + 16.0
+    if vol_hov && ui.mouse_down:
+        app.volume = (((ui.mouse_x - vol_x) / vol_w).clamp(0.0, 1.0) * 100.0) as i32
+
+fn main() -> i32:
+    artists = Artist(cap = 32)
+    albums = Album(cap = 64)
+    songs = Song(cap = 256)
+    seed_library(artists, albums, songs)
+
+    queue: [i32] = alloc_slice(i32, 64)
+    mut app = AppState(..default)
+    load_artist_queue(app, queue, artists, 2)
+    app.playing_song = queue[0]
+    app.duration = songs.duration[app.playing_song]
+
+    win = window_create("mu", 1200, 780)
+    defer win.destroy()
+    mut tracker = DamageTracker(..default)
+
+    loop win.is_open():
+        win.poll_events()
+
+        if win.is_escape_pressed():
+            win.close()
+            break
+
+        if win.is_key_pressed(key_tab()):
+            app.sidebar_active = !app.sidebar_active
+            tracker.force_redraw = true
+        if win.is_key_pressed(49):
+            app.selected_mode = MODE_LIBRARY
+            tracker.force_redraw = true
+        if win.is_key_pressed(50):
+            app.selected_mode = MODE_QUEUE
+            tracker.force_redraw = true
+        if win.is_key_pressed(51):
+            app.selected_mode = MODE_PLAYLIST
+            tracker.force_redraw = true
+        if win.is_key_pressed(52):
+            app.selected_mode = MODE_SETTINGS
+            tracker.force_redraw = true
+        if win.is_space_pressed():
+            app.playing = !app.playing
+            tracker.force_redraw = true
+        if win.is_key_pressed(key_w()):
+            app.volume = min(100, app.volume + 5)
+            tracker.force_redraw = true
+        if win.is_key_pressed(key_s()):
+            app.volume = max(0, app.volume - 5)
+            tracker.force_redraw = true
+        if win.is_key_pressed(key_a()):
+            queue_prev(app, queue, songs)
+            tracker.force_redraw = true
+        if win.is_key_pressed(key_d()):
+            queue_next(app, queue, songs)
+            tracker.force_redraw = true
+        if win.is_key_pressed(81):
+            app.elapsed = max(0.0, app.elapsed - 10.0)
+            tracker.force_redraw = true
+        if win.is_key_pressed(69):
+            app.elapsed = min(app.duration, app.elapsed + 10.0)
+            tracker.force_redraw = true
+
+        if app.playing:
+            app.elapsed += 0.016
+            if app.elapsed >= app.duration:
+                if app.repeat:
+                    app.elapsed = 0.0
+                else:
+                    queue_next(app, queue, songs)
+            tracker.force_redraw = true
+
+        target_w = if app.sidebar_active: 280.0 else: 56.0
+        prev_w = app.sidebar_width
+        app.sidebar_width = animate_f32(app.sidebar_width, target_w, 0.016, 12.0, Ease.OutCubic)
+        dw = abs(app.sidebar_width - prev_w)
+        if dw > 0.01:
+            tracker.force_redraw = true
+
+        mx = win.mouse_x() as f32
+        my = win.mouse_y() as f32
+        m_down = win.is_mouse_down(mouse_left())
+        m_pressed = win.is_mouse_pressed(mouse_left())
+        s_dy = win.scroll_dy()
+
+        if s_dy != 0:
+            if mx < app.sidebar_width:
+                app.artist_scroll = (app.artist_scroll - (s_dy as f32) * 24.0).clamp(0.0, 200.0)
+            else if app.selected_mode == MODE_LIBRARY:
+                app.library_scroll = (app.library_scroll - (s_dy as f32) * 24.0).clamp(0.0, 600.0)
+            else if app.selected_mode == MODE_QUEUE:
+                app.queue_scroll = (app.queue_scroll - (s_dy as f32) * 24.0).clamp(0.0, 600.0)
+
+        is_dirty = tracker.check_damage(mx, my, m_down, m_pressed, s_dy)
+
+        mark = neolang_region_checkpoint()
+        quads = Quad(cap = 8192)
+        frames: [Frame] = alloc_slice(Frame, 32)
+        mut ui = ui_create(quads, frames, mx, my, m_down, m_pressed, s_dy)
+
+        win_w = win.width() as f32
+        win_h = win.height() as f32
+        sb_w = app.sidebar_width
+        body_x = sb_w
+        body_w = max(0.0, win_w - sb_w)
+        controls_h = 84.0
+        body_h = max(0.0, win_h - controls_h)
+
+        if sb_w > 168.0:
+            draw_sidebar(ui, app, artists, sb_w, win_h)
+        else:
+            draw_rail(ui, app, sb_w, win_h)
+
+        if app.selected_mode == MODE_LIBRARY:
+            draw_library(ui, app, queue, artists, albums, songs, body_x, body_w, body_h)
+        else if app.selected_mode == MODE_QUEUE:
+            draw_queue(ui, app, queue, artists, songs, body_x, body_w, body_h)
+        else if app.selected_mode == MODE_PLAYLIST:
+            push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
+            draw_text_at(ui, body_x + 36.0, 18.0, "Playlist", TEXT, 3)
+            push_quad(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
+        else:
+            push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
+            draw_text_at(ui, body_x + 36.0, 18.0, "Settings", TEXT, 3)
+            push_quad(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
+
+        draw_controls(ui, app, queue, songs, body_x, body_h, body_w, controls_h)
+
+        if is_dirty:
+            win.clear(BODY)
+            render_frame_parallel(win, quads, BODY, 32)
+            win.present()
+
+        win.wait_for_vsync()
+        neolang_region_restore(mark)
+
+    return 0
