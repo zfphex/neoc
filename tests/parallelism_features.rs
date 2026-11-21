@@ -63,9 +63,22 @@ fn main() -> i32:
     // Verify hazard auto-batching:
     // Batch 1: update_physics + decay_health (disjoint columns: [pos.x, pos.y] vs [health])
     // Batch 2: render_particles (touches pos.x and health -> hazard conflict with Batch 1, separated by barrier!)
-    assert_eq!(pipe.batches.len(), 2, "Expected 2 batches, found {}", pipe.batches.len());
-    assert_eq!(pipe.batches[0].call_stmts.len(), 2, "Batch 0 should have 2 concurrent systems");
-    assert_eq!(pipe.batches[1].call_stmts.len(), 1, "Batch 1 should have 1 system after barrier");
+    assert_eq!(
+        pipe.batches.len(),
+        2,
+        "Expected 2 batches, found {}",
+        pipe.batches.len()
+    );
+    assert_eq!(
+        pipe.batches[0].call_stmts.len(),
+        2,
+        "Batch 0 should have 2 concurrent systems"
+    );
+    assert_eq!(
+        pipe.batches[1].call_stmts.len(),
+        1,
+        "Batch 1 should have 1 system after barrier"
+    );
 }
 
 #[test]
@@ -110,10 +123,15 @@ fn main() -> i32:
     sema.register_decls(&arena, src, decls);
 
     // invalid_access touches 'mass' which is not in view Moving!
-    let has_view_violation = sema.errors.iter().any(|e| {
-        e.contains("accesses table columns outside of declared view 'Moving'")
-    });
-    assert!(has_view_violation, "Expected view violation error in: {:?}", sema.errors);
+    let has_view_violation = sema
+        .errors
+        .iter()
+        .any(|e| e.contains("accesses table columns outside of declared view 'Moving'"));
+    assert!(
+        has_view_violation,
+        "Expected view violation error in: {:?}",
+        sema.errors
+    );
 }
 
 #[test]
@@ -175,7 +193,7 @@ fn test_table_append_all_storage() {
 }
 
 #[test]
-fn test_par_for_jit_execution() {
+fn test_par_loop_jit_execution() {
     let src = r#"
 fn sum_parallel() -> i32:
     mut total = 0
@@ -201,14 +219,18 @@ fn main() -> i32:
 
     #[cfg(target_arch = "aarch64")]
     {
-        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema)
+            .with_tokens(&tokens);
         let arm_module = arm_compiler.compile_program(decls);
-        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        assert!(
+            arm_module.errors.is_empty(),
+            "ARM64 errors: {:?}",
+            arm_module.errors
+        );
         let entry = arm_module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             let res = main_fn();
             assert!(res > 0, "Expected positive loop result, got {}", res);
         }
@@ -218,12 +240,15 @@ fn main() -> i32:
     {
         let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
         let module = compiler.compile_program(decls);
-        assert!(module.errors.is_empty(), "x86_64 errors: {:?}", module.errors);
+        assert!(
+            module.errors.is_empty(),
+            "x86_64 errors: {:?}",
+            module.errors
+        );
         let entry = module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             let res = main_fn();
             assert!(res > 0, "Expected positive loop result, got {}", res);
         }
@@ -231,9 +256,9 @@ fn main() -> i32:
 }
 
 #[test]
-fn test_worker_thread_pool_persistence_and_rapid_par_for() {
+fn test_worker_thread_pool_persistence_and_rapid_par_loop() {
     let src = r#"
-fn run_rapid_par_for() -> i32:
+fn run_rapid_par_loop() -> i32:
     mut count = 0
     loop iter in 0..20:
         par loop i in 0..300:
@@ -241,7 +266,7 @@ fn run_rapid_par_for() -> i32:
     return count
 
 fn main() -> i32:
-    return run_rapid_par_for()
+    return run_rapid_par_loop()
 "#;
 
     let mut tokens = Tokens::new();
@@ -258,16 +283,24 @@ fn main() -> i32:
 
     #[cfg(target_arch = "aarch64")]
     {
-        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema)
+            .with_tokens(&tokens);
         let arm_module = arm_compiler.compile_program(decls);
-        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        assert!(
+            arm_module.errors.is_empty(),
+            "ARM64 errors: {:?}",
+            arm_module.errors
+        );
         let entry = arm_module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             let res = main_fn();
-            assert!(res > 0, "Expected positive loop result across 20 rapid par for dispatches, got {}", res);
+            assert!(
+                res > 0,
+                "Expected positive loop result across 20 rapid par for dispatches, got {}",
+                res
+            );
         }
     }
 
@@ -275,14 +308,21 @@ fn main() -> i32:
     {
         let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
         let module = compiler.compile_program(decls);
-        assert!(module.errors.is_empty(), "x86_64 errors: {:?}", module.errors);
+        assert!(
+            module.errors.is_empty(),
+            "x86_64 errors: {:?}",
+            module.errors
+        );
         let entry = module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             let res = main_fn();
-            assert!(res > 0, "Expected positive loop result across 20 rapid par for dispatches, got {}", res);
+            assert!(
+                res > 0,
+                "Expected positive loop result across 20 rapid par for dispatches, got {}",
+                res
+            );
         }
     }
 }
@@ -323,16 +363,24 @@ fn main() -> i32:
 
     #[cfg(target_arch = "aarch64")]
     {
-        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema)
+            .with_tokens(&tokens);
         let arm_module = arm_compiler.compile_program(decls);
-        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        assert!(
+            arm_module.errors.is_empty(),
+            "ARM64 errors: {:?}",
+            arm_module.errors
+        );
         let entry = arm_module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             let count = main_fn();
-            assert_eq!(count, 5, "Expected 2 + 3 = 5 rows after append_all, got {}", count);
+            assert_eq!(
+                count, 5,
+                "Expected 2 + 3 = 5 rows after append_all, got {}",
+                count
+            );
         }
     }
 
@@ -340,14 +388,21 @@ fn main() -> i32:
     {
         let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
         let module = compiler.compile_program(decls);
-        assert!(module.errors.is_empty(), "x86_64 errors: {:?}", module.errors);
+        assert!(
+            module.errors.is_empty(),
+            "x86_64 errors: {:?}",
+            module.errors
+        );
         let entry = module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             let count = main_fn();
-            assert_eq!(count, 5, "Expected 2 + 3 = 5 rows after append_all, got {}", count);
+            assert_eq!(
+                count, 5,
+                "Expected 2 + 3 = 5 rows after append_all, got {}",
+                count
+            );
         }
     }
 }
@@ -401,16 +456,24 @@ fn main() -> i32:
 
     #[cfg(target_arch = "aarch64")]
     {
-        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema).with_tokens(&tokens);
+        let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema)
+            .with_tokens(&tokens);
         let arm_module = arm_compiler.compile_program(decls);
-        assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+        assert!(
+            arm_module.errors.is_empty(),
+            "ARM64 errors: {:?}",
+            arm_module.errors
+        );
         let entry = arm_module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&arm_module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             let count = main_fn();
-            assert_eq!(count, 10, "Expected 10 points processed through pipeline, got {}", count);
+            assert_eq!(
+                count, 10,
+                "Expected 10 points processed through pipeline, got {}",
+                count
+            );
         }
     }
 
@@ -418,15 +481,21 @@ fn main() -> i32:
     {
         let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
         let module = compiler.compile_program(decls);
-        assert!(module.errors.is_empty(), "x86_64 errors: {:?}", module.errors);
+        assert!(
+            module.errors.is_empty(),
+            "x86_64 errors: {:?}",
+            module.errors
+        );
         let entry = module.entry_point.expect("main found");
         if let Some(jit) = JitEngine::new(&module.asm.code) {
-            let main_fn: extern "C" fn() -> i64 = unsafe {
-                std::mem::transmute((jit.exec_mem as *const u8).add(entry))
-            };
+            let main_fn: extern "C" fn() -> i64 =
+                unsafe { std::mem::transmute((jit.exec_mem as *const u8).add(entry)) };
             let count = main_fn();
-            assert_eq!(count, 10, "Expected 10 points processed through pipeline, got {}", count);
+            assert_eq!(
+                count, 10,
+                "Expected 10 points processed through pipeline, got {}",
+                count
+            );
         }
     }
 }
-

@@ -798,7 +798,7 @@ pub extern "C" fn neolang_spawn_task(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn neolang_par_for(
+pub extern "C" fn neolang_par_loop(
     start: i64,
     end: i64,
     ctx: *mut u8,
@@ -1116,7 +1116,7 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "assert_eq" => Some(neolang_assert_eq_i64 as *const () as usize),
         "neolang_spawn_task" => Some(neolang_spawn_task as *const () as usize),
         "neolang_join_task" => Some(neolang_join_task as *const () as usize),
-        "neolang_par_for" => Some(neolang_par_for as *const () as usize),
+        "neolang_par_loop" => Some(neolang_par_loop as *const () as usize),
         "neolang_parallel_dispatch" => Some(neolang_parallel_dispatch as *const () as usize),
         "neolang_alloc" => Some(neolang_alloc as *const () as usize),
         "neolang_alloc_bytes" | "alloc_bytes" => Some(neolang_alloc_bytes as *const () as usize),
@@ -1244,7 +1244,7 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("assert_eq".to_string(), neolang_assert_eq_i64 as *const () as usize);
     map.insert("neolang_spawn_task".to_string(), neolang_spawn_task as *const () as usize);
     map.insert("neolang_join_task".to_string(), neolang_join_task as *const () as usize);
-    map.insert("neolang_par_for".to_string(), neolang_par_for as *const () as usize);
+    map.insert("neolang_par_loop".to_string(), neolang_par_loop as *const () as usize);
     map.insert("neolang_parallel_dispatch".to_string(), neolang_parallel_dispatch as *const () as usize);
     map.insert("neolang_alloc".to_string(), neolang_alloc as *const () as usize);
     map.insert("neolang_alloc_bytes".to_string(), neolang_alloc_bytes as *const () as usize);
