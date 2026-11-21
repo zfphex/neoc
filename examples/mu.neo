@@ -397,7 +397,11 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Artist, sb_w: f32, win_h
     ui.quads.border_sides[ab_idx] = 4
 
     alpha_hov = ui.mouse_x >= ax && ui.mouse_x < sb_w && ui.mouse_y >= list_y && ui.mouse_y < win_h
-    app.alpha_fade = animate_f32(app.alpha_fade, if alpha_hov: 1.0 else: 0.0, 0.016, 10.0, Ease.InOutSine)
+    alpha_target = if alpha_hov: 1.0 else: 0.0
+    app.alpha_fade = app.alpha_fade + (alpha_target - app.alpha_fade) * 0.25
+    da = abs(alpha_target - app.alpha_fade)
+    if da < 0.01:
+        app.alpha_fade = alpha_target
     if app.alpha_fade > 0.02:
         gy = (ui.mouse_y - 55.0).clamp(list_y, win_h - 110.0)
         glow_col = blend_color(ACCENT_GLOW, SIDEBAR, app.alpha_fade)
@@ -725,7 +729,11 @@ fn main() -> i32:
 
         target_w = if app.sidebar_active: 280.0 else: 56.0
         prev_w = app.sidebar_width
-        app.sidebar_width = animate_f32(app.sidebar_width, target_w, 0.016, 12.0, Ease.OutCubic)
+        diff_w = target_w - app.sidebar_width
+        if abs(diff_w) < 0.5:
+            app.sidebar_width = target_w
+        else:
+            app.sidebar_width = app.sidebar_width + diff_w * 0.25
         dw = abs(app.sidebar_width - prev_w)
         if dw > 0.01:
             tracker.force_redraw = true
