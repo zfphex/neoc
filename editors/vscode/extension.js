@@ -2,6 +2,7 @@ const vscode = require('vscode');
 const cp = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
 
 let lspProcess = null;
 let rpc = null;
@@ -127,25 +128,41 @@ function activate(context) {
     }
 
     const binaryPath = resolveBinary(workspaceRoot);
-    outputChannel.appendLine(`[NeoLang] Spawning binary: ${binaryPath}`);
+    let spawnPath = binaryPath;
+    if (process.platform === 'win32' && fs.existsSync(binaryPath)) {
+      const copyPath = path.join(os.tmpdir(), `neolang-lsp-${process.pid}-${Date.now()}.exe`);
+      try {
+        fs.copyFileSync(binaryPath, copyPath);
+        spawnPath = copyPath;
+      } catch (err) {
+        outputChannel.appendLine(`[NeoLang] Failed to shadow copy binary: ${err.message}`);
+      }
+    }
+    outputChannel.appendLine(`[NeoLang] Spawning binary: ${spawnPath}`);
 
     try {
-      lspProcess = cp.spawn(binaryPath, ['lsp'], {
+      lspProcess = cp.spawn(spawnPath, ['lsp'], {
         cwd: workspaceRoot || process.cwd(),
         stdio: ['pipe', 'pipe', 'pipe']
       });
     } catch (err) {
+      if (spawnPath !== binaryPath) {
+        try { fs.unlinkSync(spawnPath); } catch (_) {}
+      }
       vscode.window.showErrorMessage(`NeoLang LSP could not start: ${err.message}`);
       outputChannel.appendLine(`[NeoLang] Spawn failed: ${err.message}`);
       return;
     }
 
     lspProcess.on('error', err => {
-      vscode.window.showErrorMessage(`NeoLang LSP process error (${binaryPath}): ${err.message}`);
+      vscode.window.showErrorMessage(`NeoLang LSP process error (${spawnPath}): ${err.message}`);
       outputChannel.appendLine(`[NeoLang] Process error: ${err.message}`);
     });
 
     lspProcess.on('exit', (code, signal) => {
+      if (spawnPath !== binaryPath) {
+        try { fs.unlinkSync(spawnPath); } catch (_) {}
+      }
       outputChannel.appendLine(`[NeoLang] Process exited with code ${code}, signal ${signal}`);
     });
 
