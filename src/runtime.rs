@@ -756,15 +756,18 @@ pub extern "C" fn neolang_str_byte(ptr: *const u8, index: usize) -> i64 {
     }
     unsafe {
         let p = if *ptr == b'"' { ptr.add(1) } else { ptr };
-        let mut len = 0usize;
-        while *p.add(len) != 0 && *p.add(len) != b'"' {
-            len += 1;
+        let mut i = 0usize;
+        while i <= index {
+            let b = *p.add(i);
+            if b == 0 || b == b'"' {
+                return 0;
+            }
+            if i == index {
+                return b as i64;
+            }
+            i += 1;
         }
-        if index < len {
-            *p.add(index) as i64
-        } else {
-            0
-        }
+        0
     }
 }
 
@@ -1178,6 +1181,8 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         #[cfg(feature = "window")]
         "neolang_window_present" => Some(crate::runtime_window::neolang_window_present as *const () as usize),
         #[cfg(feature = "window")]
+        "neolang_window_present_rect" => Some(crate::runtime_window::neolang_window_present_rect as *const () as usize),
+        #[cfg(feature = "window")]
         "neolang_window_wait_for_vsync" => Some(crate::runtime_window::neolang_window_wait_for_vsync as *const () as usize),
         #[cfg(feature = "window")]
         "neolang_window_scale_factor" => Some(crate::runtime_window::neolang_window_scale_factor as *const () as usize),
@@ -1185,6 +1190,12 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_window_width" => Some(crate::runtime_window::neolang_window_width as *const () as usize),
         #[cfg(feature = "window")]
         "neolang_window_height" => Some(crate::runtime_window::neolang_window_height as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_scaled_width" => Some(crate::runtime_window::neolang_window_scaled_width as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_scaled_height" => Some(crate::runtime_window::neolang_window_scaled_height as *const () as usize),
+        #[cfg(feature = "window")]
+        "neolang_window_framebuffer" => Some(crate::runtime_window::neolang_window_framebuffer as *const () as usize),
         #[cfg(feature = "window")]
         "neolang_window_framebuffer_ptr" => Some(crate::runtime_window::neolang_window_framebuffer_ptr as *const () as usize),
         #[cfg(feature = "window")]
@@ -1319,10 +1330,14 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
         map.insert("neolang_window_close".to_string(), crate::runtime_window::neolang_window_close as *const () as usize);
         map.insert("neolang_window_poll_events".to_string(), crate::runtime_window::neolang_window_poll_events as *const () as usize);
         map.insert("neolang_window_present".to_string(), crate::runtime_window::neolang_window_present as *const () as usize);
+        map.insert("neolang_window_present_rect".to_string(), crate::runtime_window::neolang_window_present_rect as *const () as usize);
         map.insert("neolang_window_wait_for_vsync".to_string(), crate::runtime_window::neolang_window_wait_for_vsync as *const () as usize);
         map.insert("neolang_window_scale_factor".to_string(), crate::runtime_window::neolang_window_scale_factor as *const () as usize);
         map.insert("neolang_window_width".to_string(), crate::runtime_window::neolang_window_width as *const () as usize);
         map.insert("neolang_window_height".to_string(), crate::runtime_window::neolang_window_height as *const () as usize);
+        map.insert("neolang_window_scaled_width".to_string(), crate::runtime_window::neolang_window_scaled_width as *const () as usize);
+        map.insert("neolang_window_scaled_height".to_string(), crate::runtime_window::neolang_window_scaled_height as *const () as usize);
+        map.insert("neolang_window_framebuffer".to_string(), crate::runtime_window::neolang_window_framebuffer as *const () as usize);
         map.insert("neolang_window_framebuffer_ptr".to_string(), crate::runtime_window::neolang_window_framebuffer_ptr as *const () as usize);
         map.insert("neolang_window_framebuffer_len".to_string(), crate::runtime_window::neolang_window_framebuffer_len as *const () as usize);
         map.insert("neolang_window_clear".to_string(), crate::runtime_window::neolang_window_clear as *const () as usize);

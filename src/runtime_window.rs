@@ -1,8 +1,15 @@
 //! Thin C-ABI bindings to `minwin` for Neolang.
 #![cfg(feature = "window")]
 
-use minwin::{Key, Mouse, PlatformWindow, Window, WindowStyle, create_window};
+use minwin::{Key, Mouse, PlatformWindow, Rect, Window, WindowStyle, create_window};
+use std::cell::Cell;
 use std::pin::Pin;
+
+thread_local! {
+    static WINDOW_FB_SLICE: Cell<crate::runtime::SliceRepr> = const {
+        Cell::new(crate::runtime::SliceRepr { ptr: std::ptr::null_mut(), len: 0 })
+    };
+}
 
 #[inline(always)]
 unsafe fn get_win<'a>(handle: usize) -> &'a mut Pin<Box<Window>> {
@@ -121,6 +128,15 @@ pub extern "C" fn neolang_window_present(handle: usize) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn neolang_window_present_rect(handle: usize, x: i32, y: i32, w: i32, h: i32) {
+    if handle == 0 || w <= 0 || h <= 0 {
+        return;
+    }
+    let win = unsafe { get_win(handle) };
+    win.present_damage(&[Rect { x, y, width: w, height: h }]);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn neolang_window_wait_for_vsync(handle: usize) {
     if handle == 0 {
         return;
@@ -172,6 +188,40 @@ pub extern "C" fn neolang_window_framebuffer_len(handle: usize) -> usize {
     }
     let win = unsafe { get_win(handle) };
     win.framebuffer().len()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_window_framebuffer(handle: usize) -> *const crate::runtime::SliceRepr {
+    if handle == 0 {
+        return WINDOW_FB_SLICE.with(|s| {
+            s.set(crate::runtime::SliceRepr { ptr: std::ptr::null_mut(), len: 0 });
+            s.as_ptr()
+        });
+    }
+    let win = unsafe { get_win(handle) };
+    let fb = win.framebuffer();
+    WINDOW_FB_SLICE.with(|s| {
+        s.set(crate::runtime::SliceRepr { ptr: fb.as_mut_ptr() as *mut u8, len: fb.len() });
+        s.as_ptr()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_window_scaled_width(handle: usize) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    let win = unsafe { get_win(handle) };
+    win.scaled_size().0 as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_window_scaled_height(handle: usize) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    let win = unsafe { get_win(handle) };
+    win.scaled_size().1 as i64
 }
 
 #[unsafe(no_mangle)]

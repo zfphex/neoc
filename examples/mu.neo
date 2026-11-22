@@ -673,6 +673,11 @@ fn main() -> i32:
     win = window_create("mu", 1200, 780)
     defer win.destroy()
     mut tracker = DamageTracker(..default)
+    cache_prev: [i64] = alloc_slice(i64, 4096)
+    cache_curr: [i64] = alloc_slice(i64, 4096)
+    mut cache = render_cache_create(cache_prev, cache_curr)
+    mut prev_win_w = 0
+    mut prev_win_h = 0
 
     loop win.is_open():
         win.poll_events()
@@ -752,47 +757,54 @@ fn main() -> i32:
             else if app.selected_mode == MODE_QUEUE:
                 app.queue_scroll = (app.queue_scroll - (s_dy as f32) * 24.0).clamp(0.0, 600.0)
 
+        win_w_i = win.width()
+        win_h_i = win.height()
+        if win_w_i != prev_win_w || win_h_i != prev_win_h:
+            prev_win_w = win_w_i
+            prev_win_h = win_h_i
+            tracker.force_redraw = true
+
+        if app.alpha_fade > 0.01 && app.alpha_fade < 0.99:
+            tracker.force_redraw = true
+
         is_dirty = tracker.check_damage(mx, my, m_down, m_pressed, s_dy)
 
-        mark = neolang_region_checkpoint()
-        quads = Quad(cap = 8192)
-        frames: [Frame] = alloc_slice(Frame, 32)
-        mut ui = ui_create(quads, frames, mx, my, m_down, m_pressed, s_dy)
-
-        win_w = win.width() as f32
-        win_h = win.height() as f32
-        sb_w = app.sidebar_width
-        body_x = sb_w
-        body_w = max(0.0, win_w - sb_w)
-        controls_h = 84.0
-        body_h = max(0.0, win_h - controls_h)
-
-        if sb_w > 168.0:
-            draw_sidebar(ui, app, artists, sb_w, win_h)
-        else:
-            draw_rail(ui, app, sb_w, win_h)
-
-        if app.selected_mode == MODE_LIBRARY:
-            draw_library(ui, app, queue, artists, albums, songs, body_x, body_w, body_h)
-        else if app.selected_mode == MODE_QUEUE:
-            draw_queue(ui, app, queue, artists, songs, body_x, body_w, body_h)
-        else if app.selected_mode == MODE_PLAYLIST:
-            push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
-            draw_text_at(ui, body_x + 36.0, 18.0, "Playlist", TEXT, 3)
-            push_quad(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
-        else:
-            push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
-            draw_text_at(ui, body_x + 36.0, 18.0, "Settings", TEXT, 3)
-            push_quad(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
-
-        draw_controls(ui, app, queue, songs, body_x, body_h, body_w, controls_h)
-
         if is_dirty:
-            win.clear(BODY)
-            render_frame_parallel(win, quads, BODY, 32)
-            win.present()
+            mark = neolang_region_checkpoint()
+            quads = Quad(cap = 512)
+            frames: [Frame] = alloc_slice(Frame, 32)
+            mut ui = ui_create(quads, frames, mx, my, m_down, m_pressed, s_dy)
+
+            win_w = win_w_i as f32
+            win_h = win_h_i as f32
+            sb_w = app.sidebar_width
+            body_x = sb_w
+            body_w = max(0.0, win_w - sb_w)
+            controls_h = 84.0
+            body_h = max(0.0, win_h - controls_h)
+
+            if sb_w > 168.0:
+                draw_sidebar(ui, app, artists, sb_w, win_h)
+            else:
+                draw_rail(ui, app, sb_w, win_h)
+
+            if app.selected_mode == MODE_LIBRARY:
+                draw_library(ui, app, queue, artists, albums, songs, body_x, body_w, body_h)
+            else if app.selected_mode == MODE_QUEUE:
+                draw_queue(ui, app, queue, artists, songs, body_x, body_w, body_h)
+            else if app.selected_mode == MODE_PLAYLIST:
+                push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
+                draw_text_at(ui, body_x + 36.0, 18.0, "Playlist", TEXT, 3)
+                push_quad(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
+            else:
+                push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
+                draw_text_at(ui, body_x + 36.0, 18.0, "Settings", TEXT, 3)
+                push_quad(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
+
+            draw_controls(ui, app, queue, songs, body_x, body_h, body_w, controls_h)
+            render_frame_cached(win, quads, BODY, cache)
+            neolang_region_restore(mark)
 
         win.wait_for_vsync()
-        neolang_region_restore(mark)
 
     return 0

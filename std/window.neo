@@ -14,6 +14,9 @@ fn poll_events(win: Window):
 fn present(win: Window):
     neolang_window_present(win.handle)
 
+fn present_rect(win: Window, x: i32, y: i32, w: i32, h: i32):
+    neolang_window_present_rect(win.handle, x, y, w, h)
+
 fn wait_for_vsync(win: Window):
     neolang_window_wait_for_vsync(win.handle)
 
@@ -25,6 +28,15 @@ fn width(win: Window) -> i32:
 
 fn height(win: Window) -> i32:
     return neolang_window_height(win.handle)
+
+fn scaled_width(win: Window) -> i32:
+    return neolang_window_scaled_width(win.handle)
+
+fn scaled_height(win: Window) -> i32:
+    return neolang_window_scaled_height(win.handle)
+
+fn framebuffer(win: Window) -> [u32] from win:
+    return neolang_window_framebuffer(win.handle)
 
 fn clear(win: Window, color: u32):
     neolang_window_clear(win.handle, color)

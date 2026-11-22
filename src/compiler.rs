@@ -698,6 +698,9 @@ impl<'a> Compiler<'a> {
                     {
                         return Some(SemType::Slice(crate::sema::TYPE_U8));
                     }
+                    if name == "neolang_window_framebuffer" {
+                        return Some(SemType::Slice(crate::sema::TYPE_U32));
+                    }
                     if crate::sema::is_len_intrinsic(name) {
                         return Some(SemType::I32);
                     }
@@ -10713,6 +10716,7 @@ impl<'a> Compiler<'a> {
                         if fname == "alloc_bytes"
                             || fname == "neolang_alloc_bytes"
                             || fname == "neolang_alloc"
+                            || fname == "neolang_window_framebuffer"
                         {
                             let copy_size = 16u32;
                             let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);
@@ -11850,6 +11854,7 @@ impl<'a> Compiler<'a> {
                     if mname == "alloc_bytes"
                         || mname == "neolang_alloc_bytes"
                         || mname == "neolang_alloc"
+                        || mname == "neolang_window_framebuffer"
                     {
                         let copy_size = 16u32;
                         let struct_off = self.reg_alloc.alloc_stack_bytes(copy_size);

@@ -625,28 +625,47 @@ fn scissor_set_pixel(win: Window, sc: Scissor, x: i32, y: i32, color: u32):
     if x >= sc.x0 && x < sc.x1 && y >= sc.y0 && y < sc.y1:
         win.set_pixel(x, y, color)
 
-fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32, bg_color: u32):
+struct RenderCache:
+    prev_hashes: [i64]
+    curr_hashes: [i64]
+    cols: i32 = 0
+    rows: i32 = 0
+    width: i32 = 0
+    height: i32 = 0
+    force_full: bool = true
+
+fn render_cache_create(prev_h: [i64], curr_h: [i64]) -> RenderCache from prev_h:
+    return RenderCache(prev_hashes: prev_h, curr_hashes: curr_h, ..default)
+
+fn render_quad_fb(win: Window, mut fb: [u32], fb_w: i32, fb_h: i32, win_scale: i32, quads: Quad, i: i32, clip_x0: i32, clip_y0: i32, clip_x1: i32, clip_y1: i32, bg_color: u32):
     bounds = quads.rect[i]
-    if bounds.y + bounds.h <= band_y0 || bounds.y >= band_y1:
-        return
-
-    band_cy0 = max(quads.clip.y[i], band_y0)
-    band_cy1 = min(quads.clip.y[i] + quads.clip.h[i], band_y1)
-    if band_cy1 <= band_cy0:
-        return
-
-    win_scale = win.scale_factor()
     s = win_scale as f32
+    px0 = (bounds.x * s) as i32
+    py0 = (bounds.y * s) as i32
+    pw = (bounds.w * s) as i32
+    ph = (bounds.h * s) as i32
+    if px0 + pw <= clip_x0 || px0 >= clip_x1 || py0 + ph <= clip_y0 || py0 >= clip_y1:
+        return
+
     cx0 = quads.clip.x[i]
-    sc = Scissor((cx0 * s) as i32, (band_cy0 * s) as i32, ((cx0 + quads.clip.w[i]) * s) as i32, (band_cy1 * s) as i32)
-    px0, py0, pw, ph = (bounds.x * s) as i32, (bounds.y * s) as i32, (bounds.w * s) as i32, (bounds.h * s) as i32
-    vx0, vy0, vx1, vy1 = scissor_intersect(sc, px0, py0, pw, ph)
+    cy0 = quads.clip.y[i]
+    sc_x0 = max(clip_x0, (cx0 * s) as i32)
+    sc_y0 = max(clip_y0, (cy0 * s) as i32)
+    sc_x1 = min(clip_x1, ((cx0 + quads.clip.w[i]) * s) as i32)
+    sc_y1 = min(clip_y1, ((cy0 + quads.clip.h[i]) * s) as i32)
+    if sc_x1 <= sc_x0 || sc_y1 <= sc_y0:
+        return
+
+    vx0 = max(px0, sc_x0)
+    vy0 = max(py0, sc_y0)
+    vx1 = min(px0 + pw, sc_x1)
+    vy1 = min(py0 + ph, sc_y1)
     col = quads.color[i]
     stype = quads.shape_type[i]
 
     if stype == ShapeType.Circle:
         rad = min(bounds.w, bounds.h) * 0.5
-        if col != 0 && rad > 0.0:
+        if col != 0 && rad > 0.0 && vx1 > vx0 && vy1 > vy0:
             pr = rad * s
             cx, cy = (bounds.x + rad) * s, (bounds.y + rad) * s
             r_outer_sq = (pr + 0.5) * (pr + 0.5)
@@ -654,11 +673,14 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
                 dy = (y as f32) + 0.5 - cy
                 dy2 = dy * dy
                 if dy2 <= r_outer_sq:
+                    row_off = y * fb_w
                     loop x in vx0..vx1:
                         dx = (x as f32) + 0.5 - cx
                         cov = pr - sqrt(dx * dx + dy2) + 0.5
-                        if cov > 0.0:
-                            win.set_pixel(x, y, blend_color(col, bg_color, cov))
+                        if cov >= 1.0:
+                            fb[row_off + x] = col
+                        else if cov > 0.0:
+                            fb[row_off + x] = blend_color(col, bg_color, cov)
     else if stype == ShapeType.Triangle:
         if col != 0:
             p_ax, p_ay = quads.p_ax[i] * s, quads.p_ay[i] * s
@@ -672,19 +694,24 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
             dx2, dy2 = p_ax - p_cx, p_ay - p_cy
             len0, len1, len2 = sqrt(dx0 * dx0 + dy0 * dy0), sqrt(dx1 * dx1 + dy1 * dy1), sqrt(dx2 * dx2 + dy2 * dy2)
             if len0 > 0.0 && len1 > 0.0 && len2 > 0.0:
-                min_x, max_x = p_ax.min(p_bx).min(p_cx) as i32, (p_ax.max(p_bx).max(p_cx) + 1.0) as i32
-                min_y, max_y = p_ay.min(p_by).min(p_cy) as i32, (p_ay.max(p_by).max(p_cy) + 1.0) as i32
-                tvx0, tvy0, tvx1, tvy1 = scissor_intersect(sc, min_x, min_y, max_x - min_x, max_y - min_y)
+                inv0, inv1, inv2 = 1.0 / len0, 1.0 / len1, 1.0 / len2
+                tvx0 = max(p_ax.min(p_bx).min(p_cx) as i32, sc_x0)
+                tvy0 = max(p_ay.min(p_by).min(p_cy) as i32, sc_y0)
+                tvx1 = min((p_ax.max(p_bx).max(p_cx) + 1.0) as i32, sc_x1)
+                tvy1 = min((p_ay.max(p_by).max(p_cy) + 1.0) as i32, sc_y1)
                 loop y in tvy0..tvy1:
                     py = (y as f32) + 0.5
+                    row_off = y * fb_w
                     loop x in tvx0..tvx1:
                         px = (x as f32) + 0.5
-                        d0 = ((dx0 * (py - p_ay) - dy0 * (px - p_ax)) / len0 + 0.5).clamp(0.0, 1.0)
-                        d1 = ((dx1 * (py - p_by) - dy1 * (px - p_bx)) / len1 + 0.5).clamp(0.0, 1.0)
-                        d2 = ((dx2 * (py - p_cy) - dy2 * (px - p_cx)) / len2 + 0.5).clamp(0.0, 1.0)
+                        d0 = ((dx0 * (py - p_ay) - dy0 * (px - p_ax)) * inv0 + 0.5).clamp(0.0, 1.0)
+                        d1 = ((dx1 * (py - p_by) - dy1 * (px - p_bx)) * inv1 + 0.5).clamp(0.0, 1.0)
+                        d2 = ((dx2 * (py - p_cy) - dy2 * (px - p_cx)) * inv2 + 0.5).clamp(0.0, 1.0)
                         cov = d0 * d1 * d2
-                        if cov > 0.0:
-                            win.set_pixel(x, y, blend_color(col, bg_color, cov))
+                        if cov >= 1.0:
+                            fb[row_off + x] = col
+                        else if cov > 0.0:
+                            fb[row_off + x] = blend_color(col, bg_color, cov)
     else if stype == ShapeType.Gradient:
         if vx0 < vx1 && vy0 < vy1:
             col1 = quads.grad_color2[i]
@@ -700,34 +727,76 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
                     t = if bh > 0.0: (((y - py0) as f32) / bh).clamp(0.0, 1.0) else: 0.0
                     win.fill_rect(vx0, y, vx1 - vx0, 1, blend_color(col1, col, t))
     else:
-        if col != 0:
+        if col != 0 && vx1 > vx0 && vy1 > vy0:
             cr = (quads.corner_radius[i].min(bounds.w * 0.5).min(bounds.h * 0.5) * s) as i32
             if cr <= 1:
-                scissor_fill_rect(win, sc, px0, py0, pw, ph, col)
+                win.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, col)
             else:
-                scissor_fill_rect(win, sc, px0, py0 + cr, pw, ph - cr * 2, col)
-                scissor_fill_rect(win, sc, px0 + cr, py0, pw - cr * 2, cr, col)
-                scissor_fill_rect(win, sc, px0 + cr, py0 + ph - cr, pw - cr * 2, cr, col)
-                loop iy in 0..cr:
-                    dy = ((cr - 1 - iy) as f32) + 0.5
-                    loop ix in 0..cr:
-                        dx = ((cr - 1 - ix) as f32) + 0.5
-                        cov = (cr as f32) - sqrt(dx * dx + dy * dy) + 0.5
-                        if cov > 0.0:
-                            c = blend_color(col, bg_color, cov)
-                            scissor_set_pixel(win, sc, px0 + ix, py0 + iy, c)
-                            scissor_set_pixel(win, sc, px0 + pw - 1 - ix, py0 + iy, c)
-                            scissor_set_pixel(win, sc, px0 + ix, py0 + ph - 1 - iy, c)
-                            scissor_set_pixel(win, sc, px0 + pw - 1 - ix, py0 + ph - 1 - iy, c)
+                my0 = max(py0 + cr, sc_y0)
+                my1 = min(py0 + ph - cr, sc_y1)
+                if my1 > my0:
+                    win.fill_rect(vx0, my0, vx1 - vx0, my1 - my0, col)
+                mx0 = max(px0 + cr, sc_x0)
+                mx1 = min(px0 + pw - cr, sc_x1)
+                if mx1 > mx0:
+                    ty1 = min(py0 + cr, sc_y1)
+                    if ty1 > vy0:
+                        win.fill_rect(mx0, vy0, mx1 - mx0, ty1 - vy0, col)
+                    by0 = max(py0 + ph - cr, sc_y0)
+                    if vy1 > by0:
+                        win.fill_rect(mx0, by0, mx1 - mx0, vy1 - by0, col)
+                need_top = py0 < sc_y1 && py0 + cr > sc_y0
+                need_bot = py0 + ph - cr < sc_y1 && py0 + ph > sc_y0
+                if need_top || need_bot:
+                    cr_f = cr as f32
+                    loop iy in 0..cr:
+                        top_y = py0 + iy
+                        bot_y = py0 + ph - 1 - iy
+                        draw_top = top_y >= sc_y0 && top_y < sc_y1
+                        draw_bot = bot_y >= sc_y0 && bot_y < sc_y1
+                        if draw_top || draw_bot:
+                            dy = ((cr - 1 - iy) as f32) + 0.5
+                            dy2 = dy * dy
+                            top_off = top_y * fb_w
+                            bot_off = bot_y * fb_w
+                            loop ix in 0..cr:
+                                dx = ((cr - 1 - ix) as f32) + 0.5
+                                cov = cr_f - sqrt(dx * dx + dy2) + 0.5
+                                if cov > 0.0:
+                                    c = if cov >= 1.0: col else: blend_color(col, bg_color, cov)
+                                    lx = px0 + ix
+                                    rx = px0 + pw - 1 - ix
+                                    if draw_top:
+                                        if lx >= sc_x0 && lx < sc_x1:
+                                            fb[top_off + lx] = c
+                                        if rx >= sc_x0 && rx < sc_x1:
+                                            fb[top_off + rx] = c
+                                    if draw_bot:
+                                        if lx >= sc_x0 && lx < sc_x1:
+                                            fb[bot_off + lx] = c
+                                        if rx >= sc_x0 && rx < sc_x1:
+                                            fb[bot_off + rx] = c
         b_thick = quads.border_thickness[i]
         b_col = quads.border_color[i]
         if b_thick > 0.0 && b_col != 0:
             pt = max(1, (b_thick * s) as i32)
             sides = quads.border_sides[i]
-            if (sides & 1) != 0: scissor_fill_rect(win, sc, px0, py0, pw, pt, b_col)
-            if (sides & 2) != 0: scissor_fill_rect(win, sc, px0, py0 + ph - pt, pw, pt, b_col)
-            if (sides & 4) != 0: scissor_fill_rect(win, sc, px0, py0, pt, ph, b_col)
-            if (sides & 8) != 0: scissor_fill_rect(win, sc, px0 + pw - pt, py0, pt, ph, b_col)
+            if (sides & 1) != 0:
+                b_y1 = min(py0 + pt, sc_y1)
+                if vx1 > vx0 && b_y1 > vy0:
+                    win.fill_rect(vx0, vy0, vx1 - vx0, b_y1 - vy0, b_col)
+            if (sides & 2) != 0:
+                b_y0 = max(py0 + ph - pt, sc_y0)
+                if vx1 > vx0 && vy1 > b_y0:
+                    win.fill_rect(vx0, b_y0, vx1 - vx0, vy1 - b_y0, b_col)
+            if (sides & 4) != 0:
+                b_x1 = min(px0 + pt, sc_x1)
+                if b_x1 > vx0 && vy1 > vy0:
+                    win.fill_rect(vx0, vy0, b_x1 - vx0, vy1 - vy0, b_col)
+            if (sides & 8) != 0:
+                b_x0 = max(px0 + pw - pt, sc_x0)
+                if vx1 > b_x0 && vy1 > vy0:
+                    win.fill_rect(b_x0, vy0, vx1 - b_x0, vy1 - vy0, b_col)
 
     txt = quads.text[i]
     tlen = len(txt)
@@ -737,36 +806,179 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
         t_col = quads.text_color[i]
         tx = if col != 0: bounds.x + max(0.0, (bounds.w - (tlen * 8 * f_scale) as f32) * 0.5) else: bounds.x
         ty = if col != 0: bounds.y + max(0.0, (bounds.h - (8 * f_scale) as f32) * 0.5) else: bounds.y
+        base_py = (ty * s) as i32
+        if base_py + 8 * eff_scale <= sc_y0 || base_py >= sc_y1:
+            return
+        base_px = (tx * s) as i32
+        char_adv = 8 * eff_scale
         loop ch_i in 0..tlen:
-            glyph = font_glyph(str_byte(txt, ch_i))
-            if glyph != 0:
-                char_x = tx + (ch_i * 8 * f_scale) as f32
-                char_px0 = (char_x * s) as i32
-                if char_px0 + 8 * eff_scale > sc.x0 && char_px0 < sc.x1:
+            char_px0 = base_px + ch_i * char_adv
+            if char_px0 + char_adv > sc_x0 && char_px0 < sc_x1:
+                glyph = font_glyph(str_byte(txt, ch_i))
+                if glyph != 0:
                     loop r in 0..8:
-                        row_sy = ((ty + (r * f_scale) as f32) * s) as i32
                         row_byte = (glyph >> (r * 8)) & 255
-                        if row_byte != 0 && row_sy + eff_scale > sc.y0 && row_sy < sc.y1:
-                            loop c_idx in 0..8:
-                                if ((row_byte >> (7 - c_idx)) & 1) != 0:
-                                    sx = ((char_x + (c_idx * f_scale) as f32) * s) as i32
-                                    scissor_fill_rect(win, sc, sx, row_sy, eff_scale, eff_scale, t_col)
+                        if row_byte != 0:
+                            row_sy = base_py + r * eff_scale
+                            if row_sy + eff_scale > sc_y0 && row_sy < sc_y1:
+                                if eff_scale == 1:
+                                    row_off = row_sy * fb_w
+                                    loop c_idx in 0..8:
+                                        if ((row_byte >> (7 - c_idx)) & 1) != 0:
+                                            sx = char_px0 + c_idx
+                                            if sx >= sc_x0 && sx < sc_x1:
+                                                fb[row_off + sx] = t_col
+                                else:
+                                    ry0 = max(row_sy, sc_y0)
+                                    ry1 = min(row_sy + eff_scale, sc_y1)
+                                    loop c_idx in 0..8:
+                                        if ((row_byte >> (7 - c_idx)) & 1) != 0:
+                                            sx = char_px0 + c_idx * eff_scale
+                                            rx0 = max(sx, sc_x0)
+                                            rx1 = min(sx + eff_scale, sc_x1)
+                                            if rx1 > rx0:
+                                                loop py in ry0..ry1:
+                                                    p_off = py * fb_w
+                                                    loop px in rx0..rx1:
+                                                        fb[p_off + px] = t_col
+
+fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32, bg_color: u32):
+    fb_w = win.scaled_width()
+    fb_h = win.scaled_height()
+    if fb_w <= 0 || fb_h <= 0:
+        return
+    win_scale = win.scale_factor()
+    s = win_scale as f32
+    fb = win.framebuffer()
+    cy0 = max(0, (band_y0 * s) as i32)
+    cy1 = min(fb_h, (band_y1 * s) as i32)
+    if cy1 > cy0:
+        render_quad_fb(win, fb, fb_w, fb_h, win_scale, quads, i, 0, cy0, fb_w, cy1, bg_color)
 
 fn render_frame(win: Window, quads: Quad, bg_color: u32):
-    sys_cull_quads(quads, win.width() as f32)
+    fb_w = win.scaled_width()
+    fb_h = win.scaled_height()
+    if fb_w <= 0 || fb_h <= 0:
+        return
+    win_scale = win.scale_factor()
+    fb = win.framebuffer()
     loop i in 0..quads.count:
-        if quads.alpha[i] >= 0.0:
-            render_quad_band(win, quads, i, -10000.0, 100000.0, bg_color)
+        render_quad_fb(win, fb, fb_w, fb_h, win_scale, quads, i, 0, 0, fb_w, fb_h, bg_color)
 
 fn render_frame_parallel(win: Window, quads: Quad, bg_color: u32, band_height: i32):
-    sys_cull_quads(quads, win.width() as f32)
-    screen_h = win.height()
-    bh = if band_height < 1: 32 else: band_height
-    num_bands = (screen_h + bh - 1) / bh
+    render_frame(win, quads, bg_color)
 
-    par loop band in 0..num_bands:
-        band_y0 = (band * bh) as f32
-        band_y1 = min(((band + 1) * bh) as f32, screen_h as f32)
+fn render_frame_cached(win: Window, quads: Quad, bg_color: u32, mut cache: RenderCache) -> bool:
+    fb_w = win.scaled_width()
+    fb_h = win.scaled_height()
+    if fb_w <= 0 || fb_h <= 0:
+        return false
+    win_scale = win.scale_factor()
+    s = win_scale as f32
+    fb = win.framebuffer()
+
+    cols = (fb_w + 63) / 64
+    rows = (fb_h + 63) / 64
+    tile_count = cols * rows
+    if tile_count > len(cache.curr_hashes):
+        win.clear(bg_color)
         loop i in 0..quads.count:
-            if quads.alpha[i] >= 0.0:
-                render_quad_band(win, quads, i, band_y0, band_y1, bg_color)
+            render_quad_fb(win, fb, fb_w, fb_h, win_scale, quads, i, 0, 0, fb_w, fb_h, bg_color)
+        win.present()
+        return true
+
+    if cache.width != fb_w || cache.height != fb_h:
+        cache.width = fb_w
+        cache.height = fb_h
+        cache.cols = cols
+        cache.rows = rows
+        cache.force_full = true
+
+    seed: i64 = (bg_color as i64) ^ 2654435761
+    loop t in 0..tile_count:
+        cache.curr_hashes[t] = seed
+
+    loop i in 0..quads.count:
+        b = quads.rect[i]
+        px0 = (b.x * s) as i32
+        py0 = (b.y * s) as i32
+        px1 = ((b.x + b.w) * s) as i32
+        py1 = ((b.y + b.h) * s) as i32
+        cx0 = (quads.clip.x[i] * s) as i32
+        cy0 = (quads.clip.y[i] * s) as i32
+        cx1 = ((quads.clip.x[i] + quads.clip.w[i]) * s) as i32
+        cy1 = ((quads.clip.y[i] + quads.clip.h[i]) * s) as i32
+        qx0 = max(0, max(px0, cx0))
+        qy0 = max(0, max(py0, cy0))
+        qx1 = min(fb_w, min(px1, cx1))
+        qy1 = min(fb_h, min(py1, cy1))
+        if qx1 > qx0 && qy1 > qy0:
+            mut h: i64 = 2166136261
+            h = (h ^ (px0 as i64)) * 1099511628211
+            h = (h ^ (py0 as i64)) * 1099511628211
+            h = (h ^ (px1 as i64)) * 1099511628211
+            h = (h ^ (py1 as i64)) * 1099511628211
+            h = (h ^ (qx0 as i64)) * 1099511628211
+            h = (h ^ (qy0 as i64)) * 1099511628211
+            h = (h ^ (qx1 as i64)) * 1099511628211
+            h = (h ^ (qy1 as i64)) * 1099511628211
+            h = (h ^ (quads.color[i] as i64)) * 1099511628211
+            h = (h ^ (((quads.corner_radius[i] * 16.0) as i32) as i64)) * 1099511628211
+            h = (h ^ (quads.shape_type[i] as i64)) * 1099511628211
+            h = (h ^ (quads.border_color[i] as i64)) * 1099511628211
+            h = (h ^ (((quads.border_thickness[i] * 16.0) as i32) as i64)) * 1099511628211
+            txt = quads.text[i]
+            tlen = len(txt)
+            if tlen > 0:
+                h = (h ^ (tlen as i64)) * 1099511628211
+                h = (h ^ (quads.text_color[i] as i64)) * 1099511628211
+                h = (h ^ (quads.font_scale[i] as i64)) * 1099511628211
+                h = (h ^ str_byte(txt, 0)) * 1099511628211
+                h = (h ^ str_byte(txt, tlen - 1)) * 1099511628211
+                if tlen > 2:
+                    h = (h ^ str_byte(txt, tlen / 2)) * 1099511628211
+
+            tx0 = qx0 / 64
+            ty0 = qy0 / 64
+            tx1 = (qx1 - 1) / 64
+            ty1 = (qy1 - 1) / 64
+            loop ty in ty0..(ty1 + 1):
+                row_off = ty * cols
+                loop tx in tx0..(tx1 + 1):
+                    idx = row_off + tx
+                    cache.curr_hashes[idx] = (cache.curr_hashes[idx] ^ h) * 1099511628211
+
+    mut dx0 = cols
+    mut dy0 = rows
+    mut dx1 = 0
+    mut dy1 = 0
+    mut dirty_tiles = 0
+    loop ty in 0..rows:
+        row_off = ty * cols
+        loop tx in 0..cols:
+            idx = row_off + tx
+            if cache.force_full || cache.curr_hashes[idx] != cache.prev_hashes[idx]:
+                dirty_tiles += 1
+                if tx < dx0:
+                    dx0 = tx
+                if ty < dy0:
+                    dy0 = ty
+                if tx + 1 > dx1:
+                    dx1 = tx + 1
+                if ty + 1 > dy1:
+                    dy1 = ty + 1
+            cache.prev_hashes[idx] = cache.curr_hashes[idx]
+
+    cache.force_full = false
+    if dirty_tiles == 0:
+        return false
+
+    rx0 = dx0 * 64
+    ry0 = dy0 * 64
+    rx1 = min(fb_w, dx1 * 64)
+    ry1 = min(fb_h, dy1 * 64)
+    win.fill_rect(rx0, ry0, rx1 - rx0, ry1 - ry0, bg_color)
+    loop i in 0..quads.count:
+        render_quad_fb(win, fb, fb_w, fb_h, win_scale, quads, i, rx0, ry0, rx1, ry1, bg_color)
+    win.present_rect(rx0, ry0, rx1 - rx0, ry1 - ry0)
+    return true
