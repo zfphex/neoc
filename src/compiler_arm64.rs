@@ -3555,7 +3555,7 @@ impl<'a> Arm64Compiler<'a> {
                 .current_func_id
                 .and_then(|fid| self.sema.functions.get(fid as usize))
                 .map(|f| f.ret_type);
-            let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+            let is_two_word = ret_ty.map_or(false, |t| self.sema.is_two_word_type(t));
             if !self.scope_cleanups.is_empty() {
                 self.asm.push_reg(AReg::X0);
                 if is_two_word {
@@ -5444,7 +5444,7 @@ impl<'a> Arm64Compiler<'a> {
                     }
                 } else {
                     let ret_ty = fdef.map(|f| f.ret_type);
-                    let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+                    let is_two_word = ret_ty.map_or(false, |t| self.sema.is_two_word_type(t));
                     if let Some(&e) = ret_exprs.first() {
                         if is_two_word {
                             let res_reg = self.compile_expr_with_type(e, ret_ty);
@@ -6281,13 +6281,24 @@ impl<'a> Arm64Compiler<'a> {
                 if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) =
                     self.arena.exprs[range.0 as usize]
                 {
-                    for (_, _k, v) in self.var_map.entries.iter_mut() {
+                    let mut spilled_regs: Vec<(&'a str, AReg, i32)> = Vec::new();
+                    for (_, k, v) in self.var_map.entries.iter_mut() {
                         if let ArmVarLoc::Register(r) = *v {
                             let off = self.reg_alloc.alloc_stack_bytes(16);
                             self.asm.mov_mem_reg(AReg::X29, -off, r);
+                            spilled_regs.push((*k, r, off));
                             *v = ArmVarLoc::Stack(off);
                         }
                     }
+
+                    let sp_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let idx_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let chunk_end_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let parent_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let next_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let chunk_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let end_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let worker_fp_slot = self.reg_alloc.alloc_stack_bytes(8);
 
                     let host_par_loop = self.get_host_symbol("neolang_par_loop").unwrap_or(0);
 
@@ -6300,10 +6311,12 @@ impl<'a> Arm64Compiler<'a> {
                     }
                     self.asm.pop_reg(AReg::X0);
 
+                    self.asm.emit_u32(0x910003EA);
+                    self.asm.mov_mem_reg(AReg::X29, -sp_slot, AReg::X10);
                     self.asm.mov_reg_reg(AReg::X2, AReg::X29);
 
                     let adr_patch = self.asm.code.len();
-                    self.asm.emit_u32(0x10000000 | 3); // adr X3, 0
+                    self.asm.emit_u32(0x10000000 | 3);
 
                     self.asm.mov_reg_imm64(AReg::X11, host_par_loop as u64);
                     self.asm.call_reg(AReg::X11);
@@ -6319,15 +6332,76 @@ impl<'a> Arm64Compiler<'a> {
                     self.asm.code[adr_patch..adr_patch + 4]
                         .copy_from_slice(&adr_insn.to_le_bytes());
 
-                    self.asm.prologue(0);
+                    self.asm.prologue_shrink_wrapped(5);
                     self.asm.mov_reg_reg(AReg::X19, AReg::X0);
                     self.asm.mov_reg_reg(AReg::X20, AReg::X1);
-                    self.asm.mov_reg_reg(AReg::X29, AReg::X2);
+                    self.asm.mov_reg_reg(AReg::X21, AReg::X2);
+                    self.asm.mov_reg_reg(AReg::X22, AReg::X3);
+                    self.asm.mov_reg_reg(AReg::X23, AReg::X29);
 
-                    let loop_start = self.asm.code.len();
-                    self.asm.cmp_reg_reg(AReg::X19, AReg::X20);
+                    self.asm.mov_reg_mem(AReg::X11, AReg::X19, -sp_slot);
+                    self.asm.sub_reg_reg_3(AReg::X9, AReg::X19, AReg::X11);
+                    self.asm.add_reg_imm(AReg::X9, AReg::X9, 15);
+                    self.asm.emit_u32(0x927CED29);
+
+                    self.asm.emit_u32(0x910003F8);
+                    self.asm.emit_u32(0xCB2963FF);
+
+                    self.asm.sub_reg_reg_3(AReg::X10, AReg::X19, AReg::X9);
+                    self.asm.emit_u32(0x910003EB);
+                    self.asm.mov_reg_reg(AReg::X12, AReg::X9);
+
+                    let copy_loop = self.asm.code.len();
+                    self.asm.cmp_reg_imm32(AReg::X12, 0);
+                    let copy_done_b = self.asm.code.len();
+                    self.asm.jcc_rel32(ArmCond::Le, 0);
+                    self.asm.mov_reg_mem(AReg::X13, AReg::X10, 0);
+                    self.asm.mov_mem_reg(AReg::X11, 0, AReg::X13);
+                    self.asm.add_reg_imm(AReg::X10, AReg::X10, 8);
+                    self.asm.add_reg_imm(AReg::X11, AReg::X11, 8);
+                    self.asm.sub_reg_imm(AReg::X12, AReg::X12, 8);
+                    let copy_back = (copy_loop as i64) - (self.asm.code.len() as i64);
+                    self.asm.jmp_rel32(copy_back as i32);
+                    let copy_end = self.asm.code.len();
+                    self.asm.patch_b_cond(copy_done_b, copy_end, ArmCond::Le);
+
+                    self.asm.mov_reg_reg(AReg::X29, AReg::X24);
+                    self.asm.mov_mem_reg(AReg::X29, -parent_slot, AReg::X19);
+                    self.asm.mov_mem_reg(AReg::X29, -next_slot, AReg::X20);
+                    self.asm.mov_mem_reg(AReg::X29, -chunk_slot, AReg::X21);
+                    self.asm.mov_mem_reg(AReg::X29, -end_slot, AReg::X22);
+                    self.asm.mov_mem_reg(AReg::X29, -worker_fp_slot, AReg::X23);
+
+                    let chunk_loop = self.asm.code.len();
+                    self.asm.mov_reg_mem(AReg::X10, AReg::X29, -next_slot);
+                    self.asm.mov_reg_mem(AReg::X11, AReg::X29, -chunk_slot);
+                    self.asm.emit_u32(0xC85FFD4C);
+                    self.asm.add_reg_reg_3(AReg::X13, AReg::X12, AReg::X11);
+                    self.asm.emit_u32(0xC80EFD4D);
+                    self.asm.emit_u32(0x35FFFFAE);
+
+                    self.asm.mov_reg_mem(AReg::X14, AReg::X29, -end_slot);
+                    self.asm.cmp_reg_reg(AReg::X12, AReg::X14);
                     let exit_bge = self.asm.code.len();
                     self.asm.jcc_rel32(ArmCond::Ge, 0);
+
+                    self.asm.cmp_reg_reg(AReg::X13, AReg::X14);
+                    let skip_clamp = self.asm.code.len();
+                    self.asm.jcc_rel32(ArmCond::Le, 0);
+                    self.asm.mov_reg_reg(AReg::X13, AReg::X14);
+                    let after_clamp = self.asm.code.len();
+                    self.asm.patch_b_cond(skip_clamp, after_clamp, ArmCond::Le);
+
+                    self.asm.mov_mem_reg(AReg::X29, -idx_slot, AReg::X12);
+                    self.asm.mov_mem_reg(AReg::X29, -chunk_end_slot, AReg::X13);
+
+                    let loop_start = self.asm.code.len();
+                    self.asm.mov_reg_mem(AReg::X10, AReg::X29, -idx_slot);
+                    self.asm.mov_reg_mem(AReg::X11, AReg::X29, -chunk_end_slot);
+                    self.asm.cmp_reg_reg(AReg::X10, AReg::X11);
+                    let chunk_done_bge = self.asm.code.len();
+                    self.asm.jcc_rel32(ArmCond::Ge, 0);
+                    self.asm.patch_b_cond(chunk_done_bge, chunk_loop, ArmCond::Ge);
 
                     self.loop_stack.push(LoopContext {
                         break_patches: vec![exit_bge],
@@ -6337,7 +6411,7 @@ impl<'a> Arm64Compiler<'a> {
                     });
 
                     let prev_loc = self.var_map.get(vname).copied();
-                    self.var_map.insert(vname, ArmVarLoc::Register(AReg::X19));
+                    self.var_map.insert(vname, ArmVarLoc::Stack(idx_slot));
 
                     for &b in self.arena.stmt_slice(body) {
                         self.compile_stmt(b);
@@ -6359,8 +6433,9 @@ impl<'a> Arm64Compiler<'a> {
                     }
 
                     let cont_target = self.asm.code.len();
-                    self.asm.mov_reg_imm64(AReg::X11, 1);
-                    self.asm.add_reg_reg(AReg::X19, AReg::X11);
+                    self.asm.mov_reg_mem(AReg::X10, AReg::X29, -idx_slot);
+                    self.asm.add_reg_imm(AReg::X10, AReg::X10, 1);
+                    self.asm.mov_mem_reg(AReg::X29, -idx_slot, AReg::X10);
 
                     let back_diff = (loop_start as i64) - (self.asm.code.len() as i64);
                     self.asm.jmp_rel32(back_diff as i32);
@@ -6375,10 +6450,16 @@ impl<'a> Arm64Compiler<'a> {
                         }
                     }
 
-                    self.asm.epilogue(0);
+                    self.asm.mov_reg_mem(AReg::X29, AReg::X29, -worker_fp_slot);
+                    self.asm.epilogue_shrink_wrapped(5);
 
                     let after_worker = self.asm.code.len();
                     self.asm.patch_b(jmp_after, after_worker);
+
+                    for (k, r, off) in spilled_regs {
+                        self.asm.mov_reg_mem(r, AReg::X29, -off);
+                        self.var_map.insert(k, ArmVarLoc::Register(r));
+                    }
                 }
             }
             StmtKind::With {
@@ -6852,7 +6933,7 @@ impl<'a> Arm64Compiler<'a> {
             self.asm.add_sp_imm(stack_bytes);
         }
         let ret_ty = self.sema.functions[fid as usize].ret_type;
-        if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+        if self.sema.is_two_word_type(ret_ty) {
             if let SemType::Enum(eid) = ret_ty {
                 if (eid as usize) < self.sema.enums.len() {
                     let edef = &self.sema.enums[eid as usize];
@@ -7389,10 +7470,10 @@ impl<'a> Arm64Compiler<'a> {
                             if spec == crate::sema::FormatSpec::Debug {
                                 let is_scalar = match arg_ty {
                                     SemType::Struct(_)
-                                    | SemType::Enum(_)
                                     | SemType::Slice(_)
                                     | SemType::Flags(_)
                                     | SemType::Table(_) => 0,
+                                    SemType::Enum(_) => if self.sema.is_unit_enum(arg_ty) { 1 } else { 0 },
                                     _ => 1,
                                 };
                                 let type_id = self.sema.type_id_of(arg_ty);
@@ -7522,10 +7603,10 @@ impl<'a> Arm64Compiler<'a> {
         let arg_ty = self.infer_expr_sem_type(arg).unwrap_or(SemType::I64);
         let is_scalar = match arg_ty {
             SemType::Struct(_)
-            | SemType::Enum(_)
             | SemType::Slice(_)
             | SemType::Flags(_)
             | SemType::Table(_) => 0,
+            SemType::Enum(_) => if self.sema.is_unit_enum(arg_ty) { 1 } else { 0 },
             _ => 1,
         };
         let type_id = self.sema.type_id_of(arg_ty);
@@ -7951,8 +8032,11 @@ impl<'a> Arm64Compiler<'a> {
                 }
             }
         }
-        let ptr_reg = self.compile_expr_with_type(expr, None);
-        self.asm.mov_reg_mem(AReg::X0, ptr_reg, 0);
+        let val_reg = self.compile_expr_with_type(expr, None);
+        if self.infer_expr_sem_type(expr).map_or(false, |t| self.sema.is_unit_enum(t)) {
+            return val_reg;
+        }
+        self.asm.mov_reg_mem(AReg::X0, val_reg, 0);
         AReg::X0
     }
 
@@ -8883,7 +8967,7 @@ impl<'a> Arm64Compiler<'a> {
                         if let Some(&eid) = self.sema.enum_map.get(ename) {
                             let edef = &self.sema.enums[eid as usize];
                             if let Some(disc) = edef.variant_discriminant(vname) {
-                                if expected_ty.map_or(false, |t| t.is_integer()) {
+                                if edef.is_unit() || expected_ty.map_or(false, |t| t.is_integer()) {
                                     self.asm.mov_reg_imm64(AReg::X0, disc as u64);
                                     return AReg::X0;
                                 }
@@ -9534,7 +9618,7 @@ impl<'a> Arm64Compiler<'a> {
                     .current_func_id
                     .and_then(|fid| self.sema.functions.get(fid as usize))
                     .map(|f| f.ret_type);
-                let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+                let is_two_word = ret_ty.map_or(false, |t| self.sema.is_two_word_type(t));
 
                 if is_two_word {
                     if let Some(override_expr) = error_override {
@@ -9868,14 +9952,18 @@ impl<'a> Arm64Compiler<'a> {
                             _ => {}
                         }
 
-                        self.asm.mov_reg_mem(AReg::X10, val_reg, 0);
+                        if expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                            self.asm.mov_reg_mem(AReg::X10, val_reg, 0);
+                        } else {
+                            self.asm.mov_reg_reg(AReg::X10, val_reg);
+                        }
                         self.asm.cmp_reg_imm32(AReg::X10, expected_disc as i32);
                         let jne_off = self.asm.code.len();
                         self.asm.jcc_rel32(ArmCond::Ne, 0);
 
                         if let Some(bv) = bind_var {
                             self.asm.mov_reg_mem(AReg::X0, val_reg, 8);
-                            if let Some(SemType::Enum(_)) = bind_ty {
+                            if bind_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
                                 let e_slot = self.reg_alloc.alloc_stack_bytes(16);
                                 self.asm.lea_reg_mem(AReg::X1, AReg::X29, -e_slot);
                                 self.asm.mov_mem_reg(AReg::X1, 0, AReg::X0);
@@ -9986,8 +10074,12 @@ impl<'a> Arm64Compiler<'a> {
                                     }
                                 }
                             }
-                            self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
-                            self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                            if match_expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                                self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                                self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                            } else {
+                                self.asm.mov_reg_mem(AReg::X11, AReg::X29, -temp_off);
+                            }
                             self.asm.cmp_reg_imm32(AReg::X11, disc as i32);
                             let jne_off = self.asm.code.len();
                             self.asm.jcc_rel32(ArmCond::Ne, 0);
@@ -10041,7 +10133,7 @@ impl<'a> Arm64Compiler<'a> {
                                         self.asm.mov_reg_mem(AReg::X0, AReg::X10, 8 + i as i32 * 8);
                                         let pty_opt =
                                             payload_tys.and_then(|pts| pts.get(i).copied());
-                                        if let Some(SemType::Enum(_)) = pty_opt {
+                                        if pty_opt.map_or(false, |t| self.sema.is_tagged_enum(t)) {
                                             let e_slot = self.reg_alloc.alloc_stack_bytes(16);
                                             self.asm.lea_reg_mem(AReg::X1, AReg::X29, -e_slot);
                                             self.asm.mov_mem_reg(AReg::X1, 0, AReg::X0);
@@ -10080,8 +10172,12 @@ impl<'a> Arm64Compiler<'a> {
                                     }
                                 }
                                 if let Some(d) = disc {
-                                    self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
-                                    self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                    if match_expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                                        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                                        self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                    } else {
+                                        self.asm.mov_reg_mem(AReg::X11, AReg::X29, -temp_off);
+                                    }
                                     self.asm.cmp_reg_imm32(AReg::X11, d as i32);
                                     let jne_off = self.asm.code.len();
                                     self.asm.jcc_rel32(ArmCond::Ne, 0);
@@ -10163,8 +10259,12 @@ impl<'a> Arm64Compiler<'a> {
                                                 }
                                             }
                                         }
-                                        self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
-                                        self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                        if match_expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                                            self.asm.mov_reg_mem(AReg::X10, AReg::X29, -temp_off);
+                                            self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                        } else {
+                                            self.asm.mov_reg_mem(AReg::X11, AReg::X29, -temp_off);
+                                        }
                                         self.asm.cmp_reg_imm32(AReg::X11, disc as i32);
                                         let j = self.asm.code.len();
                                         self.asm.jcc_rel32(ArmCond::Eq, 0);
@@ -10180,12 +10280,20 @@ impl<'a> Arm64Compiler<'a> {
                                         } else {
                                             for e in &self.sema.enums {
                                                 if let Some(d) = e.variant_discriminant(vname) {
-                                                    self.asm.mov_reg_mem(
-                                                        AReg::X10,
-                                                        AReg::X29,
-                                                        -temp_off,
-                                                    );
-                                                    self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                                    if match_expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                                                        self.asm.mov_reg_mem(
+                                                            AReg::X10,
+                                                            AReg::X29,
+                                                            -temp_off,
+                                                        );
+                                                        self.asm.mov_reg_mem(AReg::X11, AReg::X10, 0);
+                                                    } else {
+                                                        self.asm.mov_reg_mem(
+                                                            AReg::X11,
+                                                            AReg::X29,
+                                                            -temp_off,
+                                                        );
+                                                    }
                                                     self.asm.cmp_reg_imm32(AReg::X11, d as i32);
                                                     let j = self.asm.code.len();
                                                     self.asm.jcc_rel32(ArmCond::Eq, 0);
@@ -10322,7 +10430,7 @@ impl<'a> Arm64Compiler<'a> {
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         let edef = &self.sema.enums[eid as usize];
                         if let Some(disc) = edef.variant_discriminant(fname) {
-                            if expected_ty.map_or(false, |t| t.is_integer()) {
+                            if edef.is_unit() || expected_ty.map_or(false, |t| t.is_integer()) {
                                 self.asm.mov_reg_imm64(AReg::X0, disc as u64);
                                 return AReg::X0;
                             }
@@ -10567,10 +10675,9 @@ impl<'a> Arm64Compiler<'a> {
                             self.asm.lea_reg_mem(AReg::X1, AReg::X29, -off);
                             self.asm.mov_mem_reg(AReg::X1, 0, AReg::X10);
                             let is_enum_payload = !actual_args.is_empty()
-                                && matches!(
-                                    self.infer_expr_sem_type(actual_args[0]),
-                                    Some(SemType::Enum(_))
-                                );
+                                && self
+                                    .infer_expr_sem_type(actual_args[0])
+                                    .map_or(false, |t| self.sema.is_tagged_enum(t));
                             if is_enum_payload {
                                 self.asm.mov_reg_mem(AReg::X10, payload_reg, 0);
                                 self.asm.mov_mem_reg(AReg::X1, 8, AReg::X10);
@@ -11192,7 +11299,7 @@ impl<'a> Arm64Compiler<'a> {
                         self.asm.add_sp_imm(stack_bytes);
                     }
                     let ret_ty = self.sema.functions[fid as usize].ret_type;
-                    if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+                    if self.sema.is_two_word_type(ret_ty) {
                         if let SemType::Enum(eid) = ret_ty {
                             if (eid as usize) < self.sema.enums.len() {
                                 let edef = &self.sema.enums[eid as usize];
@@ -11537,7 +11644,7 @@ impl<'a> Arm64Compiler<'a> {
                             self.asm.add_sp_imm(stack_bytes);
                         }
                         let ret_ty = self.sema.functions[fid as usize].ret_type;
-                        if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+                        if self.sema.is_two_word_type(ret_ty) {
                             if let SemType::Enum(eid) = ret_ty {
                                 if (eid as usize) < self.sema.enums.len() {
                                     let edef = &self.sema.enums[eid as usize];
@@ -11987,7 +12094,7 @@ impl<'a> Arm64Compiler<'a> {
                         if let Some(&eid) = self.sema.enum_map.get(ename) {
                             let edef = &self.sema.enums[eid as usize];
                             if let Some(disc) = edef.variant_discriminant(vname) {
-                                if expected_ty.map_or(false, |t| t.is_integer()) {
+                                if edef.is_unit() || expected_ty.map_or(false, |t| t.is_integer()) {
                                     self.asm.mov_reg_imm64(AReg::X0, disc as u64);
                                     return AReg::X0;
                                 }

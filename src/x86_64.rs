@@ -1012,6 +1012,18 @@ impl Assembler {
         if self.record_asm { self.record(start, "lock add", format_args!("[{}{:+}], {}", base.name(), offset, src.name())); }
     }
 
+    pub fn lock_xadd_mem_reg(&mut self, base: Reg, offset: i32, reg: Reg) {
+        let start = self.code.len();
+        let b = base as u8;
+        let r = reg as u8;
+        self.emit_u8(0xF0);
+        self.emit_u8(0x48 | (if r >= 8 { 4 } else { 0 }) | (if b >= 8 { 1 } else { 0 }));
+        self.emit_u8(0x0F);
+        self.emit_u8(0xC1);
+        self.emit_modrm_disp(r & 7, b & 7, offset);
+        if self.record_asm { self.record(start, "lock xadd", format_args!("[{}{:+}], {}", base.name(), offset, reg.name())); }
+    }
+
     pub fn lock_cmpxchg_mem_reg(&mut self, base: Reg, offset: i32, src: Reg) {
         let start = self.code.len();
         let b = base as u8;

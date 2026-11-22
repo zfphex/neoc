@@ -33,7 +33,7 @@ fn run_headless_tests() -> bool:
         return false
 
     # Check font glyph lookup for ASCII 'A' (65)
-    if font_glyph(65) != 28823038017824316:
+    if font_glyph(str_byte("A", 0)) != 28823038017824316:
         return false
 
     # Check text fields in quads
@@ -203,15 +203,15 @@ fn main() -> i32:
     loop win.is_open():
         win.poll_events()
 
-        if win.is_escape_pressed():
+        if win.is_key_pressed(KeyCode.Escape):
             win.close()
             break
 
         # Check mouse & scroll events
         mx = win.mouse_x() as f32
         my = win.mouse_y() as f32
-        m_down = win.is_mouse_down(mouse_left())
-        m_pressed = win.is_mouse_pressed(mouse_left())
+        m_down = win.is_mouse_down(MouseButton.Left)
+        m_pressed = win.is_mouse_pressed(MouseButton.Left)
         s_dy = win.scroll_dy()
 
         # Update scroll offset with mouse wheel when over scroll frame

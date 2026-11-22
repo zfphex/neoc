@@ -1,5 +1,5 @@
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use crate::threadpool::{global_thread_pool, TaskSync};
 use crate::reflection::{NeoReflView, TypeDescriptor};
@@ -125,7 +125,7 @@ pub fn format_debug_value_recursive(
         out.push_str("<recursion limit>");
         return;
     }
-    if base.is_null() {
+    if !is_scalar && base.is_null() {
         out.push_str("<null>");
         return;
     }
@@ -244,7 +244,11 @@ pub fn format_debug_value_recursive(
                             } else {
                                 ename
                             };
-                            let disc = unsafe { *(base as *const u32) };
+                            let disc = if is_scalar {
+                                base as usize as u32
+                            } else {
+                                unsafe { *(base as *const u32) }
+                            };
                             let mut found_variant = false;
                             for i in 0..t.child_count {
                                 if let Some(v) = view.get_variant(t, i) {
@@ -805,84 +809,43 @@ pub extern "C" fn neolang_par_loop(
     start: i64,
     end: i64,
     ctx: *mut u8,
-    worker_fn: extern "C" fn(start: i64, end: i64, ctx: *mut u8),
+    worker_fn: crate::threadpool::ParWorkerFn,
 ) {
-    let total_items = end - start;
-    if total_items <= 0 {
+    crate::threadpool::global_par_loop_pool().dispatch(start, end, ctx, worker_fn);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn neolang_fb_fill_rect(
+    fb_slice: *const SliceRepr,
+    stride: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    color: u32,
+) {
+    if fb_slice.is_null() || stride <= 0 || rw <= 0 || rh <= 0 {
         return;
     }
-    if total_items < 256 {
-        worker_fn(start, end, ctx);
+    let slice = unsafe { *fb_slice };
+    if slice.ptr.is_null() || slice.len == 0 {
         return;
     }
-
-    let pool = global_thread_pool();
-    let num_threads = pool.num_threads().min(total_items as usize).max(1);
-
-    if num_threads <= 1 {
-        worker_fn(start, end, ctx);
+    let w = stride as usize;
+    let h = slice.len / w;
+    let x0 = rx.max(0) as usize;
+    let y0 = ry.max(0) as usize;
+    let x1 = ((rx + rw).max(0) as usize).min(w);
+    let y1 = ((ry + rh).max(0) as usize).min(h);
+    if x0 >= x1 || y0 >= y1 {
         return;
     }
-
-    let chunk_size = (total_items + num_threads as i64 - 1) / num_threads as i64;
-    let ctx_addr = ctx as usize;
-    let worker_addr = worker_fn as usize;
-
-    let mut chunks = Vec::with_capacity(num_threads);
-    for t in 0..num_threads {
-        let chunk_start = start + (t as i64 * chunk_size);
-        let chunk_end = (chunk_start + chunk_size).min(end);
-        if chunk_start < chunk_end {
-            chunks.push((chunk_start, chunk_end));
-        }
-    }
-
-    if chunks.is_empty() {
-        return;
-    }
-    if chunks.len() == 1 {
-        worker_fn(chunks[0].0, chunks[0].1, ctx);
-        return;
-    }
-
-    struct ParForSync {
-        remaining: AtomicUsize,
-        lock: std::sync::Mutex<()>,
-        cond: std::sync::Condvar,
-    }
-
-    let worker_chunk_count = chunks.len() - 1;
-    let sync = Arc::new(ParForSync {
-        remaining: AtomicUsize::new(worker_chunk_count),
-        lock: std::sync::Mutex::new(()),
-        cond: std::sync::Condvar::new(),
-    });
-
-    for &chunk in &chunks[1..] {
-        let sync_clone = Arc::clone(&sync);
-        let (c_start, c_end) = chunk;
-        pool.submit(move || {
-            let f: extern "C" fn(i64, i64, *mut u8) = unsafe { std::mem::transmute(worker_addr) };
-            f(c_start, c_end, ctx_addr as *mut u8);
-            if sync_clone.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                let _guard = sync_clone.lock.lock().unwrap();
-                sync_clone.cond.notify_all();
-            }
-        });
-    }
-
-    // Calling thread executes the first chunk directly
-    let (first_start, first_end) = chunks[0];
-    worker_fn(first_start, first_end, ctx);
-
-    // Wait for remaining chunks, helping drain the pool work while waiting
-    while sync.remaining.load(Ordering::Acquire) > 0 {
-        if !pool.try_run_one() {
-            let mut guard = sync.lock.lock().unwrap();
-            while sync.remaining.load(Ordering::Acquire) > 0 {
-                guard = sync.cond.wait(guard).unwrap();
-            }
-            break;
+    let base_ptr = slice.ptr as *mut u32;
+    let count = x1 - x0;
+    for y in y0..y1 {
+        let row_start = y * w + x0;
+        unsafe {
+            std::slice::from_raw_parts_mut(base_ptr.add(row_start), count).fill(color);
         }
     }
 }
@@ -1120,6 +1083,7 @@ pub fn lookup_runtime_symbol(name: &str) -> Option<usize> {
         "neolang_spawn_task" => Some(neolang_spawn_task as *const () as usize),
         "neolang_join_task" => Some(neolang_join_task as *const () as usize),
         "neolang_par_loop" => Some(neolang_par_loop as *const () as usize),
+        "neolang_fb_fill_rect" => Some(neolang_fb_fill_rect as *const () as usize),
         "neolang_parallel_dispatch" => Some(neolang_parallel_dispatch as *const () as usize),
         "neolang_alloc" => Some(neolang_alloc as *const () as usize),
         "neolang_alloc_bytes" | "alloc_bytes" => Some(neolang_alloc_bytes as *const () as usize),
@@ -1256,6 +1220,7 @@ pub fn get_runtime_symbols() -> FxHashMap<String, usize> {
     map.insert("neolang_spawn_task".to_string(), neolang_spawn_task as *const () as usize);
     map.insert("neolang_join_task".to_string(), neolang_join_task as *const () as usize);
     map.insert("neolang_par_loop".to_string(), neolang_par_loop as *const () as usize);
+    map.insert("neolang_fb_fill_rect".to_string(), neolang_fb_fill_rect as *const () as usize);
     map.insert("neolang_parallel_dispatch".to_string(), neolang_parallel_dispatch as *const () as usize);
     map.insert("neolang_alloc".to_string(), neolang_alloc as *const () as usize);
     map.insert("neolang_alloc_bytes".to_string(), neolang_alloc_bytes as *const () as usize);

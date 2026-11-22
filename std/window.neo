@@ -1,6 +1,96 @@
 struct Window:
     handle: i64
 
+enum KeyCode:
+    Backspace = 0x08
+    Tab = 0x09
+    Enter = 0x0D
+    Shift = 0x10
+    Control = 0x11
+    Alt = 0x12
+    PauseBreak = 0x13
+    CapsLock = 0x14
+    Escape = 0x1B
+    Space = 0x20
+    PageUp = 0x21
+    PageDown = 0x22
+    End = 0x23
+    Home = 0x24
+    Left = 0x25
+    Up = 0x26
+    Right = 0x27
+    Down = 0x28
+    Insert = 0x2D
+    Delete = 0x2E
+    Num0 = 0x30
+    Num1
+    Num2
+    Num3
+    Num4
+    Num5
+    Num6
+    Num7
+    Num8
+    Num9
+    A = 0x41
+    B
+    C
+    D
+    E
+    F
+    G
+    H
+    I
+    J
+    K
+    L
+    M
+    N
+    O
+    P
+    Q
+    R
+    S
+    T
+    U
+    V
+    W
+    X
+    Y
+    Z
+    Logo = 0x5B
+    F1 = 0x70
+    F2
+    F3
+    F4
+    F5
+    F6
+    F7
+    F8
+    F9
+    F10
+    F11
+    F12
+    F13
+    F14
+    F15
+    F16
+    F17
+    F18
+    F19
+    F20
+    F21
+    F22
+    F23
+    F24
+
+enum MouseButton:
+    Left = 0
+    Right
+    Middle
+    Back
+    Forward
+
 fn window_create(title: str, width: i32, height: i32) -> Window:
     h = neolang_window_create(title, width, height)
     return Window(handle: h)
@@ -57,10 +147,10 @@ fn is_key_released(win: Window, key: i32) -> bool:
     return neolang_window_key_released(win.handle, key) != 0
 
 fn is_escape_pressed(win: Window) -> bool:
-    return neolang_window_key_pressed(win.handle, 27) != 0
+    return neolang_window_key_pressed(win.handle, KeyCode.Escape) != 0
 
 fn is_space_pressed(win: Window) -> bool:
-    return neolang_window_key_pressed(win.handle, 32) != 0
+    return neolang_window_key_pressed(win.handle, KeyCode.Space) != 0
 
 fn is_mouse_down(win: Window, button: i32) -> bool:
     return neolang_window_mouse_down(win.handle, button) != 0
@@ -86,50 +176,11 @@ fn close(win: Window):
 fn destroy(win: Window):
     neolang_window_destroy(win.handle)
 
-fn key_backspace() -> i32:
-    return 8
-
-fn key_tab() -> i32:
-    return 9
-
-fn key_enter() -> i32:
-    return 13
-
-fn key_escape() -> i32:
-    return 27
-
-fn key_space() -> i32:
-    return 32
-
-fn key_left() -> i32:
-    return 37
-
-fn key_up() -> i32:
-    return 38
-
-fn key_right() -> i32:
-    return 39
-
-fn key_down() -> i32:
-    return 40
-
-fn key_w() -> i32:
-    return 87
-
-fn key_a() -> i32:
-    return 65
-
-fn key_s() -> i32:
-    return 83
-
-fn key_d() -> i32:
-    return 68
-
 fn mouse_left() -> i32:
-    return 0
+    return MouseButton.Left
 
 fn mouse_right() -> i32:
-    return 1
+    return MouseButton.Right
 
 fn mouse_middle() -> i32:
-    return 2
+    return MouseButton.Middle

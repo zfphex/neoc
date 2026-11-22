@@ -36,6 +36,13 @@ enum Ease:
     InOutSine
     OutBack
 
+flags BorderSide: u8:
+    Top
+    Bottom
+    Left
+    Right
+    All = Top | Bottom | Left | Right
+
 @simd
 struct Rect:
     x: f32 = 0.0
@@ -64,7 +71,7 @@ struct Frame:
     clip_y: f32
     clip_w: f32
     clip_h: f32
-    frame_align: i32 = 0
+    frame_align: Align = Align.Left
     scroll_y: f32 = 0.0
     is_scroll: bool = false
 
@@ -92,10 +99,10 @@ table Quad(cap = 16384):
     anim_vel: f32 = 0.0
 
     # Extended shape channels
-    shape_type: i32 = 0
+    shape_type: i32 = ShapeType.Rect
     border_thickness: f32 = 0.0
     border_color: u32 = 0
-    border_sides: i32 = 15
+    border_sides: i32 = BorderSide.All
     grad_color2: u32 = 0
     grad_angle: f32 = 0.0
     p_ax: f32 = 0.0
@@ -160,7 +167,7 @@ fn push_quad(mut ui: Ui, rx: f32, ry: f32, rw: f32, rh: f32, color: u32, rad: f3
     set:
         text: str = ""
         text_color: u32 = 0xFFFFFFFF
-        shape_type: i32 = 0
+        shape_type: i32 = ShapeType.Rect
     mut cx: f32, mut cy: f32, mut cw: f32, mut ch: f32 = 0.0, 0.0, 10000.0, 10000.0
     if ui.depth > 0:
         f = ui.frames[ui.depth - 1]
@@ -250,8 +257,8 @@ fn emit_quad(mut ui: Ui, w: f32, h: f32, color: u32, corner_radius: f32) -> i32:
         if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
             avail_w = f.clip_w - f.pad * 2.0
             rx = f.x + f.pad + match f.frame_align:
-                1: max((avail_w - w) * 0.5, 0.0)
-                2: max(avail_w - w, 0.0)
+                Align.Center: max((avail_w - w) * 0.5, 0.0)
+                Align.Right: max(avail_w - w, 0.0)
                 _: 0.0
             if f.frame_align == Align.Stretch:
                 child_w = avail_w
@@ -313,7 +320,7 @@ struct LayoutProps:
     height: f32 = 0.0
     pad: f32 = 4.0
     gap: f32 = 6.0
-    align: i32 = 0
+    align: Align = Align.Left
 
 fn panel(mut ui: Ui) -> i32:
     set:
@@ -530,7 +537,7 @@ fn gradient(mut ui: Ui, width: f32, height: f32, start_col: u32, end_col: u32) -
 fn rect_stroke(mut ui: Ui, width: f32, height: f32, stroke_color: u32, thickness: f32) -> State:
     set:
         corner_radius: f32 = 0.0
-        sides: i32 = 15
+        sides: i32 = BorderSide.All
 
     idx = emit_quad(ui, width, height, 0, corner_radius)
     ui.quads.border_thickness[idx] = thickness
@@ -545,16 +552,16 @@ fn gap(mut ui: Ui, size: f32):
 # 8. Animation, Color Blending & SIMD Pipelines
 # ------------------------------------------------------------------------------
 
-fn animate_f32(current: f32, target: f32, dt: f32, speed: f32, ease_type: i32) -> f32:
+fn animate_f32(current: f32, target: f32, dt: f32, speed: f32, ease_type: Ease) -> f32:
     diff = target - current
     if abs(diff) < 0.001:
         return target
     t = (dt * speed).clamp(0.0, 1.0)
     inv = t - 1.0
     factor = match ease_type:
-        1: 1.0 + inv * inv * inv
-        2: 0.5 * (1.0 - ((PI as f32) * t).cos())
-        3: 1.0 + 2.70158 * inv * inv * inv + 1.70158 * inv * inv
+        Ease.OutCubic: 1.0 + inv * inv * inv
+        Ease.InOutSine: 0.5 * (1.0 - ((PI as f32) * t).cos())
+        Ease.OutBack: 1.0 + 2.70158 * inv * inv * inv + 1.70158 * inv * inv
         _: t
     return current + diff * factor
 
@@ -637,7 +644,7 @@ struct RenderCache:
 fn render_cache_create(prev_h: [i64], curr_h: [i64]) -> RenderCache from prev_h:
     return RenderCache(prev_hashes: prev_h, curr_hashes: curr_h, ..default)
 
-fn render_quad_fb(win: Window, mut fb: [u32], fb_w: i32, fb_h: i32, win_scale: i32, quads: Quad, i: i32, clip_x0: i32, clip_y0: i32, clip_x1: i32, clip_y1: i32, bg_color: u32):
+fn render_quad_fb(mut fb: [u32], fb_w: i32, fb_h: i32, win_scale: i32, quads: Quad, i: i32, clip_x0: i32, clip_y0: i32, clip_x1: i32, clip_y1: i32, bg_color: u32):
     bounds = quads.rect[i]
     s = win_scale as f32
     px0 = (bounds.x * s) as i32
@@ -720,31 +727,31 @@ fn render_quad_fb(win: Window, mut fb: [u32], fb_w: i32, fb_h: i32, win_scale: i
                 bw = bounds.w * s
                 loop x in vx0..vx1:
                     t = if bw > 0.0: (((x - px0) as f32) / bw).clamp(0.0, 1.0) else: 0.0
-                    win.fill_rect(x, vy0, 1, vy1 - vy0, blend_color(col1, col, t))
+                    neolang_fb_fill_rect(fb, fb_w, x, vy0, 1, vy1 - vy0, blend_color(col1, col, t))
             else:
                 bh = bounds.h * s
                 loop y in vy0..vy1:
                     t = if bh > 0.0: (((y - py0) as f32) / bh).clamp(0.0, 1.0) else: 0.0
-                    win.fill_rect(vx0, y, vx1 - vx0, 1, blend_color(col1, col, t))
+                    neolang_fb_fill_rect(fb, fb_w, vx0, y, vx1 - vx0, 1, blend_color(col1, col, t))
     else:
         if col != 0 && vx1 > vx0 && vy1 > vy0:
             cr = (quads.corner_radius[i].min(bounds.w * 0.5).min(bounds.h * 0.5) * s) as i32
             if cr <= 1:
-                win.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, col)
+                neolang_fb_fill_rect(fb, fb_w, vx0, vy0, vx1 - vx0, vy1 - vy0, col)
             else:
                 my0 = max(py0 + cr, sc_y0)
                 my1 = min(py0 + ph - cr, sc_y1)
                 if my1 > my0:
-                    win.fill_rect(vx0, my0, vx1 - vx0, my1 - my0, col)
+                    neolang_fb_fill_rect(fb, fb_w, vx0, my0, vx1 - vx0, my1 - my0, col)
                 mx0 = max(px0 + cr, sc_x0)
                 mx1 = min(px0 + pw - cr, sc_x1)
                 if mx1 > mx0:
                     ty1 = min(py0 + cr, sc_y1)
                     if ty1 > vy0:
-                        win.fill_rect(mx0, vy0, mx1 - mx0, ty1 - vy0, col)
+                        neolang_fb_fill_rect(fb, fb_w, mx0, vy0, mx1 - mx0, ty1 - vy0, col)
                     by0 = max(py0 + ph - cr, sc_y0)
                     if vy1 > by0:
-                        win.fill_rect(mx0, by0, mx1 - mx0, vy1 - by0, col)
+                        neolang_fb_fill_rect(fb, fb_w, mx0, by0, mx1 - mx0, vy1 - by0, col)
                 need_top = py0 < sc_y1 && py0 + cr > sc_y0
                 need_bot = py0 + ph - cr < sc_y1 && py0 + ph > sc_y0
                 if need_top || need_bot:
@@ -781,22 +788,22 @@ fn render_quad_fb(win: Window, mut fb: [u32], fb_w: i32, fb_h: i32, win_scale: i
         if b_thick > 0.0 && b_col != 0:
             pt = max(1, (b_thick * s) as i32)
             sides = quads.border_sides[i]
-            if (sides & 1) != 0:
+            if (sides & BorderSide.Top) != 0:
                 b_y1 = min(py0 + pt, sc_y1)
                 if vx1 > vx0 && b_y1 > vy0:
-                    win.fill_rect(vx0, vy0, vx1 - vx0, b_y1 - vy0, b_col)
-            if (sides & 2) != 0:
+                    neolang_fb_fill_rect(fb, fb_w, vx0, vy0, vx1 - vx0, b_y1 - vy0, b_col)
+            if (sides & BorderSide.Bottom) != 0:
                 b_y0 = max(py0 + ph - pt, sc_y0)
                 if vx1 > vx0 && vy1 > b_y0:
-                    win.fill_rect(vx0, b_y0, vx1 - vx0, vy1 - b_y0, b_col)
-            if (sides & 4) != 0:
+                    neolang_fb_fill_rect(fb, fb_w, vx0, b_y0, vx1 - vx0, vy1 - b_y0, b_col)
+            if (sides & BorderSide.Left) != 0:
                 b_x1 = min(px0 + pt, sc_x1)
                 if b_x1 > vx0 && vy1 > vy0:
-                    win.fill_rect(vx0, vy0, b_x1 - vx0, vy1 - vy0, b_col)
-            if (sides & 8) != 0:
+                    neolang_fb_fill_rect(fb, fb_w, vx0, vy0, b_x1 - vx0, vy1 - vy0, b_col)
+            if (sides & BorderSide.Right) != 0:
                 b_x0 = max(px0 + pw - pt, sc_x0)
                 if vx1 > b_x0 && vy1 > vy0:
-                    win.fill_rect(b_x0, vy0, vx1 - b_x0, vy1 - vy0, b_col)
+                    neolang_fb_fill_rect(fb, fb_w, b_x0, vy0, vx1 - b_x0, vy1 - vy0, b_col)
 
     txt = quads.text[i]
     tlen = len(txt)
@@ -853,7 +860,7 @@ fn render_quad_band(win: Window, quads: Quad, i: i32, band_y0: f32, band_y1: f32
     cy0 = max(0, (band_y0 * s) as i32)
     cy1 = min(fb_h, (band_y1 * s) as i32)
     if cy1 > cy0:
-        render_quad_fb(win, fb, fb_w, fb_h, win_scale, quads, i, 0, cy0, fb_w, cy1, bg_color)
+        render_quad_fb(fb, fb_w, fb_h, win_scale, quads, i, 0, cy0, fb_w, cy1, bg_color)
 
 fn render_frame(win: Window, quads: Quad, bg_color: u32):
     fb_w = win.scaled_width()
@@ -863,10 +870,22 @@ fn render_frame(win: Window, quads: Quad, bg_color: u32):
     win_scale = win.scale_factor()
     fb = win.framebuffer()
     loop i in 0..quads.count:
-        render_quad_fb(win, fb, fb_w, fb_h, win_scale, quads, i, 0, 0, fb_w, fb_h, bg_color)
+        render_quad_fb(fb, fb_w, fb_h, win_scale, quads, i, 0, 0, fb_w, fb_h, bg_color)
 
 fn render_frame_parallel(win: Window, quads: Quad, bg_color: u32, band_height: i32):
-    render_frame(win, quads, bg_color)
+    fb_w = win.scaled_width()
+    fb_h = win.scaled_height()
+    if fb_w <= 0 || fb_h <= 0:
+        return
+    win_scale = win.scale_factor()
+    fb = win.framebuffer()
+    bh = if band_height < 1: 32 else: band_height * win_scale
+    num_bands = (fb_h + bh - 1) / bh
+    par loop band in 0..num_bands:
+        by0 = band * bh
+        by1 = min(fb_h, by0 + bh)
+        loop i in 0..quads.count:
+            render_quad_fb(fb, fb_w, fb_h, win_scale, quads, i, 0, by0, fb_w, by1, bg_color)
 
 fn render_frame_cached(win: Window, quads: Quad, bg_color: u32, mut cache: RenderCache) -> bool:
     fb_w = win.scaled_width()
@@ -883,7 +902,7 @@ fn render_frame_cached(win: Window, quads: Quad, bg_color: u32, mut cache: Rende
     if tile_count > len(cache.curr_hashes):
         win.clear(bg_color)
         loop i in 0..quads.count:
-            render_quad_fb(win, fb, fb_w, fb_h, win_scale, quads, i, 0, 0, fb_w, fb_h, bg_color)
+            render_quad_fb(fb, fb_w, fb_h, win_scale, quads, i, 0, 0, fb_w, fb_h, bg_color)
         win.present()
         return true
 
@@ -977,8 +996,20 @@ fn render_frame_cached(win: Window, quads: Quad, bg_color: u32, mut cache: Rende
     ry0 = dy0 * 64
     rx1 = min(fb_w, dx1 * 64)
     ry1 = min(fb_h, dy1 * 64)
-    win.fill_rect(rx0, ry0, rx1 - rx0, ry1 - ry0, bg_color)
-    loop i in 0..quads.count:
-        render_quad_fb(win, fb, fb_w, fb_h, win_scale, quads, i, rx0, ry0, rx1, ry1, bg_color)
-    win.present_rect(rx0, ry0, rx1 - rx0, ry1 - ry0)
+    dirty_w = rx1 - rx0
+    dirty_h = ry1 - ry0
+    if dirty_h < 128:
+        neolang_fb_fill_rect(fb, fb_w, rx0, ry0, dirty_w, dirty_h, bg_color)
+        loop i in 0..quads.count:
+            render_quad_fb(fb, fb_w, fb_h, win_scale, quads, i, rx0, ry0, rx1, ry1, bg_color)
+    else:
+        bh = 32 * win_scale
+        num_bands = (dirty_h + bh - 1) / bh
+        par loop band in 0..num_bands:
+            by0 = ry0 + band * bh
+            by1 = min(ry1, by0 + bh)
+            neolang_fb_fill_rect(fb, fb_w, rx0, by0, dirty_w, by1 - by0, bg_color)
+            loop i in 0..quads.count:
+                render_quad_fb(fb, fb_w, fb_h, win_scale, quads, i, rx0, by0, rx1, by1, bg_color)
+    win.present_rect(rx0, ry0, dirty_w, dirty_h)
     return true

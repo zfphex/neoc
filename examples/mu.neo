@@ -30,23 +30,25 @@ const ACCENT_HOVER: u32 = 0xAD98E2
 const ACCENT_GLOW: u32 = 0x2F2746
 const ACCENT_EDGE: u32 = 0xC7B7F0
 
-const MODE_LIBRARY: i32 = 0
-const MODE_QUEUE: i32 = 1
-const MODE_PLAYLIST: i32 = 2
-const MODE_SETTINGS: i32 = 3
+enum Mode:
+    Library
+    Queue
+    Playlist
+    Settings
 
-const ICON_PANEL: i32 = 0
-const ICON_LIBRARY: i32 = 1
-const ICON_QUEUE: i32 = 2
-const ICON_PLAYLIST: i32 = 3
-const ICON_SETTINGS: i32 = 4
-const ICON_SHUFFLE: i32 = 5
-const ICON_PAUSE: i32 = 6
-const ICON_PLAY: i32 = 7
-const ICON_REWIND: i32 = 8
-const ICON_FORWARD: i32 = 9
-const ICON_VOLUME: i32 = 10
-const ICON_REPEAT: i32 = 11
+enum Icon:
+    Panel
+    Library
+    Queue
+    Playlist
+    Settings
+    Shuffle
+    Pause
+    Play
+    Rewind
+    Forward
+    Volume
+    Repeat
 
 const ROW_HEIGHT: f32 = 60.0
 const ROW_GAP: f32 = 4.0
@@ -83,7 +85,7 @@ table Song(cap = 256):
 struct AppState:
     sidebar_active: bool = true
     sidebar_width: f32 = 280.0
-    selected_mode: i32 = 1
+    selected_mode: i32 = Mode.Queue
     selected_artist: i32 = 2
     artist_scroll: f32 = 0.0
     library_scroll: f32 = 0.0
@@ -122,58 +124,58 @@ fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, co
 
 fn draw_icon_at(mut ui: Ui, kind: i32, rx: f32, ry: f32, size: f32, fill: u32, dim: u32):
     s = size / 24.0
-    if kind == ICON_PANEL:
+    if kind == Icon.Panel:
         push_quad(ui, rx + 2.0 * s, ry + 4.0 * s, 20.0 * s, 16.0 * s, fill, 1.0)
         push_quad(ui, rx + 4.0 * s, ry + 6.0 * s, 16.0 * s, 12.0 * s, SIDEBAR, 1.0)
         push_quad(ui, rx + 4.0 * s, ry + 6.0 * s, 5.0 * s, 12.0 * s, fill, 1.0)
-    else if kind == ICON_LIBRARY:
+    else if kind == Icon.Library:
         push_quad(ui, rx + 3.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
         push_quad(ui, rx + 9.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
         push_quad(ui, rx + 15.0 * s, ry + 6.0 * s, 4.0 * s, 15.0 * s, fill, 1.0)
         push_quad(ui, rx + 19.0 * s, ry + 7.0 * s, 3.0 * s, 14.0 * s, dim, 1.0)
-    else if kind == ICON_QUEUE:
+    else if kind == Icon.Queue:
         push_quad(ui, rx + 3.0 * s, ry + 6.0 * s, 12.0 * s, max(1.0, 2.0 * s), fill, 1.0)
         push_quad(ui, rx + 3.0 * s, ry + 11.0 * s, 12.0 * s, max(1.0, 2.0 * s), fill, 1.0)
         push_quad(ui, rx + 3.0 * s, ry + 16.0 * s, 8.0 * s, max(1.0, 2.0 * s), dim, 1.0)
         push_tri(ui, rx + 15.0 * s, ry + 11.0 * s, rx + 15.0 * s, ry + 20.0 * s, rx + 22.0 * s, ry + 15.0 * s, fill)
-    else if kind == ICON_PLAYLIST:
+    else if kind == Icon.Playlist:
         push_quad(ui, rx + 3.0 * s, ry + 6.0 * s, 15.0 * s, max(1.0, 2.0 * s), fill, 1.0)
         push_quad(ui, rx + 3.0 * s, ry + 11.0 * s, 15.0 * s, max(1.0, 2.0 * s), fill, 1.0)
         push_quad(ui, rx + 3.0 * s, ry + 16.0 * s, 9.0 * s, max(1.0, 2.0 * s), dim, 1.0)
         push_quad(ui, rx + 15.0 * s, ry + 16.0 * s, 7.0 * s, max(1.0, 2.0 * s), fill, 1.0)
         push_quad(ui, rx + 17.0 * s, ry + 14.0 * s, max(1.0, 2.0 * s), 7.0 * s, fill, 1.0)
-    else if kind == ICON_SETTINGS:
+    else if kind == Icon.Settings:
         push_quad(ui, rx + 5.0 * s, ry + 3.0 * s, max(1.0, 2.0 * s), 18.0 * s, dim, 1.0)
         push_quad(ui, rx + 12.0 * s, ry + 3.0 * s, max(1.0, 2.0 * s), 18.0 * s, dim, 1.0)
         push_quad(ui, rx + 19.0 * s, ry + 3.0 * s, max(1.0, 2.0 * s), 18.0 * s, dim, 1.0)
         push_quad(ui, rx + 3.0 * s, ry + 7.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
         push_quad(ui, rx + 10.0 * s, ry + 13.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
         push_quad(ui, rx + 17.0 * s, ry + 6.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
-    else if kind == ICON_SHUFFLE:
+    else if kind == Icon.Shuffle:
         push_quad(ui, rx + 4.0 * s, ry + 7.0 * s, 13.0 * s, max(1.0, 2.0 * s), fill, 1.0)
         push_quad(ui, rx + 7.0 * s, ry + 15.0 * s, 13.0 * s, max(1.0, 2.0 * s), fill, 1.0)
         push_tri(ui, rx + 16.0 * s, ry + 4.0 * s, rx + 16.0 * s, ry + 12.0 * s, rx + 21.0 * s, ry + 8.0 * s, fill)
         push_tri(ui, rx + 8.0 * s, ry + 12.0 * s, rx + 8.0 * s, ry + 20.0 * s, rx + 3.0 * s, ry + 16.0 * s, fill)
-    else if kind == ICON_PAUSE:
+    else if kind == Icon.Pause:
         push_quad(ui, rx + 7.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
         push_quad(ui, rx + 13.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
-    else if kind == ICON_PLAY:
+    else if kind == Icon.Play:
         push_tri(ui, rx + 6.0 * s, ry + 3.0 * s, rx + 6.0 * s, ry + 21.0 * s, rx + 21.0 * s, ry + 12.0 * s, fill)
-    else if kind == ICON_REWIND:
+    else if kind == Icon.Rewind:
         push_tri(ui, rx + 11.0 * s, ry + 3.0 * s, rx + 11.0 * s, ry + 21.0 * s, rx + 1.0 * s, ry + 12.0 * s, fill)
         push_tri(ui, rx + 22.0 * s, ry + 3.0 * s, rx + 22.0 * s, ry + 21.0 * s, rx + 12.0 * s, ry + 12.0 * s, fill)
-    else if kind == ICON_FORWARD:
+    else if kind == Icon.Forward:
         push_tri(ui, rx + 13.0 * s, ry + 3.0 * s, rx + 13.0 * s, ry + 21.0 * s, rx + 23.0 * s, ry + 12.0 * s, fill)
         push_tri(ui, rx + 2.0 * s, ry + 3.0 * s, rx + 2.0 * s, ry + 21.0 * s, rx + 12.0 * s, ry + 12.0 * s, fill)
-    else if kind == ICON_VOLUME:
+    else if kind == Icon.Volume:
         push_quad(ui, rx + 3.0 * s, ry + 9.0 * s, 4.0 * s, 6.0 * s, fill, 1.0)
         push_quad(ui, rx + 14.0 * s, ry + 9.0 * s, max(1.0, 2.0 * s), 6.0 * s, dim, 1.0)
         push_tri(ui, rx + 11.0 * s, ry + 3.0 * s, rx + 11.0 * s, ry + 21.0 * s, rx + 6.0 * s, ry + 12.0 * s, fill)
-    else if kind == ICON_REPEAT:
+    else if kind == Icon.Repeat:
         idx = push_quad(ui, rx + 3.0 * s, ry + 4.0 * s, 18.0 * s, 16.0 * s, 0, 7.0 * s)
         ui.quads.border_thickness[idx] = max(1.0, 2.0 * s)
         ui.quads.border_color[idx] = fill
-        ui.quads.border_sides[idx] = 15
+        ui.quads.border_sides[idx] = BorderSide.All
         push_tri(ui, rx + 12.0 * s, ry + 1.0 * s, rx + 12.0 * s, ry + 7.0 * s, rx + 18.0 * s, ry + 4.0 * s, fill)
 
 fn icon_btn(mut ui: Ui, kind: i32, x: f32, y: f32, wh: f32, pad: f32, rad: f32, bg: u32, hover_bg: u32, fg: u32) -> bool:
@@ -306,10 +308,10 @@ fn draw_rail(mut ui: Ui, mut app: AppState, sb_w: f32, win_h: f32):
     bg_idx = push_quad(ui, 0.0, 0.0, sb_w, win_h, SIDEBAR, 0.0)
     ui.quads.border_thickness[bg_idx] = 1.0
     ui.quads.border_color[bg_idx] = BORDER_DIM
-    ui.quads.border_sides[bg_idx] = 8
+    ui.quads.border_sides[bg_idx] = BorderSide.Right
 
     x = (sb_w - 34.0) * 0.5
-    c_panel = icon_btn(ui, ICON_PANEL, x, 14.0, 34.0, 7.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    c_panel = icon_btn(ui, Icon.Panel, x, 14.0, 34.0, 7.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
     if c_panel:
         app.sidebar_active = true
 
@@ -318,7 +320,7 @@ fn draw_rail(mut ui: Ui, mut app: AppState, sb_w: f32, win_h: f32):
         sel = app.selected_mode == m
         bg = if sel: ROW_SELECTED else: 0
         fg = if sel: TEXT else: TEXT_TERTIARY
-        c_mode = icon_btn(ui, ICON_LIBRARY + m, x, y, 34.0, 7.0, 8.0, bg, ROW_HOVER, fg)
+        c_mode = icon_btn(ui, Icon.Library + m, x, y, 34.0, 7.0, 8.0, bg, ROW_HOVER, fg)
         if c_mode:
             app.selected_mode = m
         y += 38.0
@@ -329,10 +331,10 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Artist, sb_w: f32, win_h
     bg_idx = push_quad(ui, 0.0, 0.0, sb_w, win_h, SIDEBAR, 0.0)
     ui.quads.border_thickness[bg_idx] = 1.0
     ui.quads.border_color[bg_idx] = BORDER_DIM
-    ui.quads.border_sides[bg_idx] = 8
+    ui.quads.border_sides[bg_idx] = BorderSide.Right
 
     draw_text_at(ui, 18.0, 18.0, "mu", TEXT, 2)
-    c_collapse = icon_btn(ui, ICON_PANEL, sb_w - 40.0, 10.0, 30.0, 5.0, 6.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    c_collapse = icon_btn(ui, Icon.Panel, sb_w - 40.0, 10.0, 30.0, 5.0, 6.0, 0, ROW_HOVER, TEXT_TERTIARY)
     if c_collapse:
         app.sidebar_active = false
 
@@ -346,14 +348,14 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Artist, sb_w: f32, win_h
         bg = if sel: ROW_SELECTED else if hov: ROW_HOVER else: 0
         push_quad(ui, rx, nav_y, rw, rh, bg, 6.0)
         label = match m:
-            0: "Library"
-            1: "Queue"
-            2: "Playlist"
+            Mode.Library: "Library"
+            Mode.Queue: "Queue"
+            Mode.Playlist: "Playlist"
             _: "Settings"
         num = match m:
-            0: "1"
-            1: "2"
-            2: "3"
+            Mode.Library: "1"
+            Mode.Queue: "2"
+            Mode.Playlist: "3"
             _: "4"
         draw_text_at(ui, rx + 12.0, nav_y + 12.0, label, if sel: TEXT else: TEXT_TERTIARY, 1)
         draw_text_at(ui, rx + rw - 20.0, nav_y + 12.0, num, if sel: TEXT_MUTED else: TEXT_FAINT, 1)
@@ -387,14 +389,14 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Artist, sb_w: f32, win_h
             draw_text_at(ui, st.bounds.x + 12.0, st.bounds.y + 11.0, artists.name[i], if sel: TEXT else: TEXT_SECONDARY, 1)
             if st.clicked:
                 app.selected_artist = i
-                app.selected_mode = MODE_LIBRARY
+                app.selected_mode = Mode.Library
                 app.library_scroll = 0.0
 
     ax = artist_w
     ab_idx = push_quad(ui, ax, list_y, alpha_w, list_h, SIDEBAR, 0.0)
     ui.quads.border_thickness[ab_idx] = 1.0
     ui.quads.border_color[ab_idx] = BORDER_DIM
-    ui.quads.border_sides[ab_idx] = 4
+    ui.quads.border_sides[ab_idx] = BorderSide.Left
 
     alpha_hov = ui.mouse_x >= ax && ui.mouse_x < sb_w && ui.mouse_y >= list_y && ui.mouse_y < win_h
     alpha_target = if alpha_hov: 1.0 else: 0.0
@@ -591,7 +593,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: [i32], songs: Song, bx: f
     bg_idx = push_quad(ui, bx, by, bw, bh, SIDEBAR, 0.0)
     ui.quads.border_thickness[bg_idx] = 1.0
     ui.quads.border_color[bg_idx] = BORDER_DIM
-    ui.quads.border_sides[bg_idx] = 1
+    ui.quads.border_sides[bg_idx] = BorderSide.Top
 
     info_w = bw * 0.28
     center_x = bx + info_w
@@ -608,21 +610,21 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: [i32], songs: Song, bx: f
     btn_y = by + 12.0
     cx = center_x + (center_w - 200.0) * 0.5
     shuf_fg = if app.shuffle: ACCENT else: TEXT_TERTIARY
-    c_shuf = icon_btn(ui, ICON_SHUFFLE, cx, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, shuf_fg)
+    c_shuf = icon_btn(ui, Icon.Shuffle, cx, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, shuf_fg)
     if c_shuf:
         app.shuffle = !app.shuffle
-    c_rew = icon_btn(ui, ICON_REWIND, cx + 42.0, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    c_rew = icon_btn(ui, Icon.Rewind, cx + 42.0, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
     if c_rew:
         queue_prev(app, queue, songs)
-    play_kind = if app.playing: ICON_PAUSE else: ICON_PLAY
+    play_kind = if app.playing: Icon.Pause else: Icon.Play
     c_play = icon_btn(ui, play_kind, cx + 84.0, btn_y, 32.0, 6.0, 16.0, TEXT, PLAY_HOVER, SIDEBAR)
     if c_play:
         app.playing = !app.playing
-    c_fwd = icon_btn(ui, ICON_FORWARD, cx + 126.0, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    c_fwd = icon_btn(ui, Icon.Forward, cx + 126.0, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
     if c_fwd:
         queue_next(app, queue, songs)
     rep_fg = if app.repeat: ACCENT else: TEXT_TERTIARY
-    c_rep = icon_btn(ui, ICON_REPEAT, cx + 168.0, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, rep_fg)
+    c_rep = icon_btn(ui, Icon.Repeat, cx + 168.0, btn_y, 32.0, 5.0, 8.0, 0, ROW_HOVER, rep_fg)
     if c_rep:
         app.repeat = !app.repeat
 
@@ -645,7 +647,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: [i32], songs: Song, bx: f
     vol_w = 96.0
     vol_x = extras_x + extras_w - 16.0 - vol_w
     vol_y = by + 40.0
-    c_vol = icon_btn(ui, ICON_VOLUME, vol_x - 40.0, by + 26.0, 32.0, 5.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
+    c_vol = icon_btn(ui, Icon.Volume, vol_x - 40.0, by + 26.0, 32.0, 5.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
     if c_vol:
         app.volume = if app.volume > 0: 0 else: 72
 
@@ -682,44 +684,44 @@ fn main() -> i32:
     loop win.is_open():
         win.poll_events()
 
-        if win.is_escape_pressed():
+        if win.is_key_pressed(KeyCode.Escape):
             win.close()
             break
 
-        if win.is_key_pressed(key_tab()):
+        if win.is_key_pressed(KeyCode.Tab):
             app.sidebar_active = !app.sidebar_active
             tracker.force_redraw = true
-        if win.is_key_pressed(49):
-            app.selected_mode = MODE_LIBRARY
+        if win.is_key_pressed(KeyCode.Num1):
+            app.selected_mode = Mode.Library
             tracker.force_redraw = true
-        if win.is_key_pressed(50):
-            app.selected_mode = MODE_QUEUE
+        if win.is_key_pressed(KeyCode.Num2):
+            app.selected_mode = Mode.Queue
             tracker.force_redraw = true
-        if win.is_key_pressed(51):
-            app.selected_mode = MODE_PLAYLIST
+        if win.is_key_pressed(KeyCode.Num3):
+            app.selected_mode = Mode.Playlist
             tracker.force_redraw = true
-        if win.is_key_pressed(52):
-            app.selected_mode = MODE_SETTINGS
+        if win.is_key_pressed(KeyCode.Num4):
+            app.selected_mode = Mode.Settings
             tracker.force_redraw = true
-        if win.is_space_pressed():
+        if win.is_key_pressed(KeyCode.Space):
             app.playing = !app.playing
             tracker.force_redraw = true
-        if win.is_key_pressed(key_w()):
+        if win.is_key_pressed(KeyCode.W):
             app.volume = min(100, app.volume + 5)
             tracker.force_redraw = true
-        if win.is_key_pressed(key_s()):
+        if win.is_key_pressed(KeyCode.S):
             app.volume = max(0, app.volume - 5)
             tracker.force_redraw = true
-        if win.is_key_pressed(key_a()):
+        if win.is_key_pressed(KeyCode.A):
             queue_prev(app, queue, songs)
             tracker.force_redraw = true
-        if win.is_key_pressed(key_d()):
+        if win.is_key_pressed(KeyCode.D):
             queue_next(app, queue, songs)
             tracker.force_redraw = true
-        if win.is_key_pressed(81):
+        if win.is_key_pressed(KeyCode.Q):
             app.elapsed = max(0.0, app.elapsed - 10.0)
             tracker.force_redraw = true
-        if win.is_key_pressed(69):
+        if win.is_key_pressed(KeyCode.E):
             app.elapsed = min(app.duration, app.elapsed + 10.0)
             tracker.force_redraw = true
 
@@ -745,16 +747,16 @@ fn main() -> i32:
 
         mx = win.mouse_x() as f32
         my = win.mouse_y() as f32
-        m_down = win.is_mouse_down(mouse_left())
-        m_pressed = win.is_mouse_pressed(mouse_left())
+        m_down = win.is_mouse_down(MouseButton.Left)
+        m_pressed = win.is_mouse_pressed(MouseButton.Left)
         s_dy = win.scroll_dy()
 
         if s_dy != 0:
             if mx < app.sidebar_width:
                 app.artist_scroll = (app.artist_scroll - (s_dy as f32) * 24.0).clamp(0.0, 200.0)
-            else if app.selected_mode == MODE_LIBRARY:
+            else if app.selected_mode == Mode.Library:
                 app.library_scroll = (app.library_scroll - (s_dy as f32) * 24.0).clamp(0.0, 600.0)
-            else if app.selected_mode == MODE_QUEUE:
+            else if app.selected_mode == Mode.Queue:
                 app.queue_scroll = (app.queue_scroll - (s_dy as f32) * 24.0).clamp(0.0, 600.0)
 
         win_w_i = win.width()
@@ -788,11 +790,11 @@ fn main() -> i32:
             else:
                 draw_rail(ui, app, sb_w, win_h)
 
-            if app.selected_mode == MODE_LIBRARY:
+            if app.selected_mode == Mode.Library:
                 draw_library(ui, app, queue, artists, albums, songs, body_x, body_w, body_h)
-            else if app.selected_mode == MODE_QUEUE:
+            else if app.selected_mode == Mode.Queue:
                 draw_queue(ui, app, queue, artists, songs, body_x, body_w, body_h)
-            else if app.selected_mode == MODE_PLAYLIST:
+            else if app.selected_mode == Mode.Playlist:
                 push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
                 draw_text_at(ui, body_x + 36.0, 18.0, "Playlist", TEXT, 3)
                 push_quad(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)

@@ -499,3 +499,86 @@ fn main() -> i32:
         }
     }
 }
+
+#[test]
+fn test_par_loop_coarse_nested_and_fb_fill() {
+    let src = r#"
+fn branch_par_helper(x: i32, use_par: bool) -> i32:
+    out: [i32] = alloc_slice(i32, 8)
+    if !use_par:
+        loop i in 0..8:
+            out[i] = i
+    else:
+        par loop i in 0..8:
+            out[i] = i
+    return x + out[7]
+
+fn main() -> i32:
+    if branch_par_helper(100, false) != 107:
+        return 4
+    if branch_par_helper(100, true) != 107:
+        return 5
+
+    out: [i32] = alloc_slice(i32, 16)
+    par loop i in 0..16:
+        mut inner = 0
+        par loop j in 0..4:
+            inner += j + 1
+        out[i] = i * 10 + inner
+
+    mut sum = 0
+    loop i in 0..16:
+        if out[i] != i * 10 + 10:
+            return 1
+        sum += out[i]
+
+    fb: [u32] = alloc_slice(u32, 64 * 256)
+    loop frame in 0..200:
+        bands = 2 + (frame % 15)
+        par loop band in 0..bands:
+            by0 = band * 16
+            neolang_fb_fill_rect(fb, 64, 0, by0, 64, 16, (band + 1) as u32)
+
+    par loop band in 0..16:
+        by0 = band * 16
+        neolang_fb_fill_rect(fb, 64, 0, by0, 64, 16, (band + 1) as u32)
+
+    loop y in 0..256:
+        expected = ((y / 16) + 1) as u32
+        if fb[y * 64] != expected || fb[y * 64 + 63] != expected:
+            return 2
+
+    if sum != 1360:
+        return 3
+    return 0
+"#;
+
+    let mut tokens = Tokens::new();
+    let mut lexer = Lexer::new(src);
+    lexer.lex(&mut tokens);
+
+    let mut arena = AstArena::new();
+    let mut parser = Parser::new(&tokens, src);
+    let decls = parser.parse_program(&mut arena);
+
+    let mut sema = Sema::new();
+    sema.register_decls(&arena, src, decls);
+    sema.validate_all_functions(&arena, src, decls);
+    assert!(sema.errors.is_empty(), "Sema errors: {:?}", sema.errors);
+
+    let mut arm_compiler = neolang::compiler_arm64::Arm64Compiler::new(&mut arena, src, &sema)
+        .with_tokens(&tokens);
+    let arm_module = arm_compiler.compile_program(decls);
+    assert!(arm_module.errors.is_empty(), "ARM64 errors: {:?}", arm_module.errors);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut compiler = neolang::compiler::Compiler::new(&mut arena, src, &sema);
+        let module = compiler.compile_program(decls);
+        assert!(module.errors.is_empty(), "x86_64 errors: {:?}", module.errors);
+        let entry = module.entry_point.expect("main found");
+        let jit = JitEngine::new(&module.asm.code).expect("jit alloc");
+        let code = jit.exec_at_offset(entry);
+        assert_eq!(code, 0, "Expected 0, got {}", code);
+    }
+}

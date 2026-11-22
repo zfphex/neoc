@@ -367,14 +367,15 @@ impl<'a> NeoReflBuilder<'a> {
                         });
                     }
 
+                    let is_unit = edef.is_unit();
                     builder.add_type(TypeDescriptor {
                         kind: TYPE_KIND_ENUM,
                         flags: 0,
-                        align: 8,
+                        align: if is_unit { 4 } else { 8 },
                         name_str_off: ename_off,
                         name_str_len: ename_len,
                         _pad: 0,
-                        size_bytes: 16,
+                        size_bytes: if is_unit { 4 } else { 16 },
                         child_offset: child_off,
                         child_count: child_cnt,
                     });

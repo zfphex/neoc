@@ -1742,8 +1742,8 @@ fn helper_calc(w: i32, h: i32) -> i32:
     return w + h
 
 fn main() -> i32:
-    esc = key_escape()
-    sp = key_space()
+    esc = KeyCode.Escape
+    sp = KeyCode.Space
     return helper_calc(esc, sp)
 "#).unwrap();
 

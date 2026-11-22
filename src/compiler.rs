@@ -3784,7 +3784,7 @@ impl<'a> Compiler<'a> {
                 .current_func_id
                 .and_then(|fid| self.sema.functions.get(fid as usize))
                 .map(|f| f.ret_type);
-            let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+            let is_two_word = ret_ty.map_or(false, |t| self.sema.is_two_word_type(t));
             if !self.scope_cleanups.is_empty() {
                 self.asm.sub_rsp_imm(16);
                 self.asm.mov_mem_reg(Reg::Rsp, 0, Reg::Rax);
@@ -4642,10 +4642,10 @@ impl<'a> Compiler<'a> {
                             if spec == crate::sema::FormatSpec::Debug {
                                 let is_scalar = match arg_ty {
                                     SemType::Struct(_)
-                                    | SemType::Enum(_)
                                     | SemType::Slice(_)
                                     | SemType::Flags(_)
                                     | SemType::Table(_) => 0,
+                                    SemType::Enum(_) => if self.sema.is_unit_enum(arg_ty) { 1 } else { 0 },
                                     _ => 1,
                                 };
                                 let type_id = self.sema.type_id_of(arg_ty);
@@ -4783,10 +4783,10 @@ impl<'a> Compiler<'a> {
         let arg_ty = self.infer_expr_sem_type(arg).unwrap_or(SemType::I64);
         let is_scalar = match arg_ty {
             SemType::Struct(_)
-            | SemType::Enum(_)
             | SemType::Slice(_)
             | SemType::Flags(_)
             | SemType::Table(_) => 0,
+            SemType::Enum(_) => if self.sema.is_unit_enum(arg_ty) { 1 } else { 0 },
             _ => 1,
         };
         let type_id = self.sema.type_id_of(arg_ty);
@@ -5945,7 +5945,7 @@ impl<'a> Compiler<'a> {
                     }
                 } else {
                     let ret_ty = fdef.map(|f| f.ret_type);
-                    let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+                    let is_two_word = ret_ty.map_or(false, |t| self.sema.is_two_word_type(t));
                     if let Some(&expr) = ret_exprs.first() {
                         if is_two_word {
                             let res_reg = self.compile_expr_with_type(expr, ret_ty);
@@ -6838,10 +6838,12 @@ impl<'a> Compiler<'a> {
                 if let ExprKind::Binary(BinaryOp::Range, start_expr, end_expr) =
                     self.arena.exprs[range.0 as usize]
                 {
-                    for (_, _k, v) in self.var_map.entries.iter_mut() {
+                    let mut spilled_regs: Vec<(&'a str, Reg, i32)> = Vec::new();
+                    for (_, k, v) in self.var_map.entries.iter_mut() {
                         if let VarLoc::Register(r) = *v {
                             let off = self.reg_alloc.alloc_stack_bytes(16);
                             self.asm.mov_mem_reg(Reg::Rbp, -off, r);
+                            spilled_regs.push((*k, r, off));
                             *v = VarLoc::Stack(off);
                         }
                     }
@@ -6857,8 +6859,11 @@ impl<'a> Compiler<'a> {
                         .collect();
                     let sp_slot = self.reg_alloc.alloc_stack_bytes(8);
                     let idx_slot = self.reg_alloc.alloc_stack_bytes(8);
-                    let end_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let chunk_end_slot = self.reg_alloc.alloc_stack_bytes(8);
                     let parent_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let next_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let chunk_slot = self.reg_alloc.alloc_stack_bytes(8);
+                    let end_slot = self.reg_alloc.alloc_stack_bytes(8);
 
                     let host_par_loop = self.get_host_symbol("neolang_par_loop").unwrap_or(0);
 
@@ -6912,9 +6917,10 @@ impl<'a> Compiler<'a> {
                     for r in WORKER_SAVED {
                         self.asm.push_reg(r);
                     }
-                    self.asm.mov_reg_reg(Reg::R12, Reg::Rcx);
-                    self.asm.mov_reg_reg(Reg::R13, Reg::Rdx);
-                    self.asm.mov_reg_reg(Reg::R14, Reg::R8);
+                    self.asm.mov_reg_reg(Reg::R14, Reg::Rcx);
+                    self.asm.mov_reg_reg(Reg::R12, Reg::Rdx);
+                    self.asm.mov_reg_reg(Reg::R13, Reg::R8);
+                    self.asm.mov_reg_reg(Reg::R15, Reg::R9);
                     self.asm.lea_reg_mem(Reg::Rbp, Reg::Rsp, -8);
                     self.asm.mov_reg_reg(Reg::Rcx, Reg::R14);
                     self.asm.mov_reg_mem(Reg::R11, Reg::R14, -sp_slot);
@@ -6928,16 +6934,41 @@ impl<'a> Compiler<'a> {
                     self.asm.sub_reg_reg(Reg::Rsi, Reg::Rcx);
                     self.asm.shr_reg_imm8(Reg::Rcx, 3);
                     self.asm.rep_movsq();
-                    self.asm.mov_mem_reg(Reg::Rbp, -idx_slot, Reg::R12);
-                    self.asm.mov_mem_reg(Reg::Rbp, -end_slot, Reg::R13);
                     self.asm.mov_mem_reg(Reg::Rbp, -parent_slot, Reg::R14);
+                    self.asm.mov_mem_reg(Reg::Rbp, -next_slot, Reg::R12);
+                    self.asm.mov_mem_reg(Reg::Rbp, -chunk_slot, Reg::R13);
+                    self.asm.mov_mem_reg(Reg::Rbp, -end_slot, Reg::R15);
 
-                    let loop_start = self.asm.code.len();
-                    self.asm.mov_reg_mem(Reg::Rax, Reg::Rbp, -idx_slot);
+                    let chunk_loop = self.asm.code.len();
+                    self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -next_slot);
+                    self.asm.mov_reg_mem(Reg::Rax, Reg::Rbp, -chunk_slot);
+                    self.asm.lock_xadd_mem_reg(Reg::R10, 0, Reg::Rax);
                     self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -end_slot);
                     self.asm.cmp_reg_reg(Reg::Rax, Reg::R11);
                     let exit_jge = self.asm.code.len();
                     self.asm.jcc_rel32(Cond::GtEq, 0);
+
+                    self.asm.mov_reg_reg(Reg::Rcx, Reg::Rax);
+                    self.asm.mov_reg_mem(Reg::Rdx, Reg::Rbp, -chunk_slot);
+                    self.asm.add_reg_reg(Reg::Rcx, Reg::Rdx);
+                    self.asm.cmp_reg_reg(Reg::Rcx, Reg::R11);
+                    let skip_clamp = self.asm.code.len();
+                    self.asm.jcc_rel32(Cond::LtEq, 0);
+                    self.asm.mov_reg_reg(Reg::Rcx, Reg::R11);
+                    let after_clamp = self.asm.code.len();
+                    let clamp_rel = (after_clamp as i64 - (skip_clamp as i64 + 6)) as i32;
+                    self.asm.code[skip_clamp + 2..skip_clamp + 6].copy_from_slice(&clamp_rel.to_le_bytes());
+
+                    self.asm.mov_mem_reg(Reg::Rbp, -idx_slot, Reg::Rax);
+                    self.asm.mov_mem_reg(Reg::Rbp, -chunk_end_slot, Reg::Rcx);
+
+                    let loop_start = self.asm.code.len();
+                    self.asm.mov_reg_mem(Reg::Rax, Reg::Rbp, -idx_slot);
+                    self.asm.mov_reg_mem(Reg::R11, Reg::Rbp, -chunk_end_slot);
+                    self.asm.cmp_reg_reg(Reg::Rax, Reg::R11);
+                    let chunk_done_jge = self.asm.code.len();
+                    let chunk_back = (chunk_loop as i64 - (chunk_done_jge as i64 + 6)) as i32;
+                    self.asm.jcc_rel32(Cond::GtEq, chunk_back);
 
                     self.loop_stack.push(LoopContext {
                         break_patches: vec![exit_jge],
@@ -7008,6 +7039,11 @@ impl<'a> Compiler<'a> {
                     let after_worker = self.asm.code.len();
                     let rel = (after_worker as i64 - (jmp_after as i64 + 5)) as i32;
                     self.asm.code[jmp_after + 1..jmp_after + 5].copy_from_slice(&rel.to_le_bytes());
+
+                    for (k, r, off) in spilled_regs {
+                        self.asm.mov_reg_mem(r, Reg::Rbp, -off);
+                        self.var_map.insert(k, VarLoc::Register(r));
+                    }
                 }
             }
             StmtKind::With {
@@ -7481,7 +7517,7 @@ impl<'a> Compiler<'a> {
         self.asm.call_rel32(fid);
         self.asm.add_rsp_imm(stack_bytes);
         let ret_ty = self.sema.functions[fid as usize].ret_type;
-        if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+        if self.sema.is_two_word_type(ret_ty) {
             if let SemType::Enum(eid) = ret_ty {
                 if (eid as usize) < self.sema.enums.len() {
                     let edef = &self.sema.enums[eid as usize];
@@ -8314,8 +8350,11 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        let ptr_reg = self.compile_expr_with_type(expr, None);
-        self.asm.mov_reg_mem(Reg::Rax, ptr_reg, 0);
+        let val_reg = self.compile_expr_with_type(expr, None);
+        if self.infer_expr_sem_type(expr).map_or(false, |t| self.sema.is_unit_enum(t)) {
+            return val_reg;
+        }
+        self.asm.mov_reg_mem(Reg::Rax, val_reg, 0);
         Reg::Rax
     }
 
@@ -9002,7 +9041,7 @@ impl<'a> Compiler<'a> {
                         if let Some(&eid) = self.sema.enum_map.get(ename) {
                             let edef = &self.sema.enums[eid as usize];
                             if let Some(disc) = edef.variant_discriminant(vname) {
-                                if expected_ty.map_or(false, |t| t.is_integer()) {
+                                if edef.is_unit() || expected_ty.map_or(false, |t| t.is_integer()) {
                                     self.asm.mov_reg_imm64(Reg::Rax, disc as u64);
                                     return Reg::Rax;
                                 }
@@ -9700,7 +9739,7 @@ impl<'a> Compiler<'a> {
                     .current_func_id
                     .and_then(|fid| self.sema.functions.get(fid as usize))
                     .map(|f| f.ret_type);
-                let is_two_word = matches!(ret_ty, Some(SemType::Enum(_) | SemType::Slice(_)));
+                let is_two_word = ret_ty.map_or(false, |t| self.sema.is_two_word_type(t));
 
                 if is_two_word {
                     if let Some(override_expr) = error_override {
@@ -9937,14 +9976,14 @@ impl<'a> Compiler<'a> {
                             let vname =
                                 &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
                             if let Some(&eid) = self.sema.enum_map.get(ename) {
-                                if let Some(&d) =
-                                    self.sema.enums[eid as usize].variant_map.get(vname)
+                                if let Some(d) =
+                                    self.sema.enums[eid as usize].variant_discriminant(vname)
                                 {
                                     expected_disc = d;
                                 }
                             } else {
                                 for e in &self.sema.enums {
-                                    if let Some(&d) = e.variant_map.get(vname) {
+                                    if let Some(d) = e.variant_discriminant(vname) {
                                         expected_disc = d;
                                         break;
                                     }
@@ -10006,14 +10045,18 @@ impl<'a> Compiler<'a> {
                         _ => {}
                     }
 
-                    self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
+                    if expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                        self.asm.mov_reg_mem(Reg::R10, val_reg, 0);
+                    } else {
+                        self.asm.mov_reg_reg(Reg::R10, val_reg);
+                    }
                     self.asm.cmp_reg_imm32(Reg::R10, expected_disc as i32);
                     let jne_off = self.asm.code.len();
                     self.asm.jcc_rel32(Cond::NotEq, 0);
 
                     if let Some(bv) = bind_var {
                         self.asm.mov_reg_mem(Reg::Rax, val_reg, 8);
-                        if let Some(SemType::Enum(_)) = bind_ty {
+                        if bind_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
                             let e_slot = self.reg_alloc.alloc_stack_bytes(16);
                             self.asm.lea_reg_mem(Reg::R11, Reg::Rbp, -e_slot);
                             self.asm.mov_mem_reg(Reg::R11, 0, Reg::Rax);
@@ -10110,21 +10153,25 @@ impl<'a> Compiler<'a> {
                                 &self.src[second.0 as usize..second.0 as usize + second.1 as usize];
                             let mut disc = 0u32;
                             if let Some(&eid) = self.sema.enum_map.get(ename) {
-                                if let Some(&d) =
-                                    self.sema.enums[eid as usize].variant_map.get(vname)
+                                if let Some(d) =
+                                    self.sema.enums[eid as usize].variant_discriminant(vname)
                                 {
                                     disc = d;
                                 }
                             } else {
                                 for e in &self.sema.enums {
-                                    if let Some(&d) = e.variant_map.get(vname) {
+                                    if let Some(d) = e.variant_discriminant(vname) {
                                         disc = d;
                                         break;
                                     }
                                 }
                             }
-                            self.asm.mov_reg_mem(Reg::Rdx, Reg::Rbp, -temp_off);
-                            self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, 0);
+                            if match_expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                                self.asm.mov_reg_mem(Reg::Rdx, Reg::Rbp, -temp_off);
+                                self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, 0);
+                            } else {
+                                self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -temp_off);
+                            }
                             self.asm.cmp_reg_imm32(Reg::R10, disc as i32);
                             let skip = self.asm.code.len();
                             self.asm.jcc_rel32(Cond::NotEq, 0);
@@ -10177,7 +10224,7 @@ impl<'a> Compiler<'a> {
                                         self.asm.mov_reg_mem(Reg::Rax, Reg::Rdx, 8 + i as i32 * 8);
                                         let pty_opt =
                                             payload_tys.and_then(|pts| pts.get(i).copied());
-                                        if let Some(SemType::Enum(_)) = pty_opt {
+                                        if pty_opt.map_or(false, |t| self.sema.is_tagged_enum(t)) {
                                             let e_slot = self.reg_alloc.alloc_stack_bytes(16);
                                             self.asm.lea_reg_mem(Reg::R11, Reg::Rbp, -e_slot);
                                             self.asm.mov_mem_reg(Reg::R11, 0, Reg::Rax);
@@ -10216,8 +10263,12 @@ impl<'a> Compiler<'a> {
                                     }
                                 }
                                 if let Some(d) = disc {
-                                    self.asm.mov_reg_mem(Reg::Rdx, Reg::Rbp, -temp_off);
-                                    self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, 0);
+                                    if match_expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                                        self.asm.mov_reg_mem(Reg::Rdx, Reg::Rbp, -temp_off);
+                                        self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, 0);
+                                    } else {
+                                        self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -temp_off);
+                                    }
                                     self.asm.cmp_reg_imm32(Reg::R10, d as i32);
                                     let skip = self.asm.code.len();
                                     self.asm.jcc_rel32(Cond::NotEq, 0);
@@ -10299,8 +10350,12 @@ impl<'a> Compiler<'a> {
                                                 }
                                             }
                                         }
-                                        self.asm.mov_reg_mem(Reg::Rdx, Reg::Rbp, -temp_off);
-                                        self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, 0);
+                                        if match_expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                                            self.asm.mov_reg_mem(Reg::Rdx, Reg::Rbp, -temp_off);
+                                            self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, 0);
+                                        } else {
+                                            self.asm.mov_reg_mem(Reg::R10, Reg::Rbp, -temp_off);
+                                        }
                                         self.asm.cmp_reg_imm32(Reg::R10, disc as i32);
                                         let j = self.asm.code.len();
                                         self.asm.jcc_rel32(Cond::Eq, 0);
@@ -10316,12 +10371,20 @@ impl<'a> Compiler<'a> {
                                         } else {
                                             for e in &self.sema.enums {
                                                 if let Some(d) = e.variant_discriminant(vname) {
-                                                    self.asm.mov_reg_mem(
-                                                        Reg::Rdx,
-                                                        Reg::Rbp,
-                                                        -temp_off,
-                                                    );
-                                                    self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, 0);
+                                                    if match_expr_ty.map_or(false, |t| self.sema.is_tagged_enum(t)) {
+                                                        self.asm.mov_reg_mem(
+                                                            Reg::Rdx,
+                                                            Reg::Rbp,
+                                                            -temp_off,
+                                                        );
+                                                        self.asm.mov_reg_mem(Reg::R10, Reg::Rdx, 0);
+                                                    } else {
+                                                        self.asm.mov_reg_mem(
+                                                            Reg::R10,
+                                                            Reg::Rbp,
+                                                            -temp_off,
+                                                        );
+                                                    }
                                                     self.asm.cmp_reg_imm32(Reg::R10, d as i32);
                                                     let j = self.asm.code.len();
                                                     self.asm.jcc_rel32(Cond::Eq, 0);
@@ -10643,7 +10706,7 @@ impl<'a> Compiler<'a> {
                         self.asm.call_rel32(fid);
                         self.asm.add_rsp_imm(stack_bytes);
                         let ret_ty = self.sema.functions[fid as usize].ret_type;
-                        if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+                        if self.sema.is_two_word_type(ret_ty) {
                             if let SemType::Enum(eid) = ret_ty {
                                 if (eid as usize) < self.sema.enums.len() {
                                     let edef = &self.sema.enums[eid as usize];
@@ -11101,7 +11164,7 @@ impl<'a> Compiler<'a> {
                     if let Some(&eid) = self.sema.enum_map.get(bname) {
                         let edef = &self.sema.enums[eid as usize];
                         if let Some(disc) = edef.variant_discriminant(fname) {
-                            if expected_ty.map_or(false, |t| t.is_integer()) {
+                            if edef.is_unit() || expected_ty.map_or(false, |t| t.is_integer()) {
                                 self.asm.mov_reg_imm64(Reg::Rax, disc as u64);
                                 return Reg::Rax;
                             }
@@ -11217,10 +11280,9 @@ impl<'a> Compiler<'a> {
                             self.asm.lea_reg_mem(Reg::Rdx, Reg::Rbp, -off);
                             self.asm.mov_mem_reg(Reg::Rdx, 0, Reg::R10);
                             let is_enum_payload = !actual_args.is_empty()
-                                && matches!(
-                                    self.infer_expr_sem_type(actual_args[0]),
-                                    Some(SemType::Enum(_))
-                                );
+                                && self
+                                    .infer_expr_sem_type(actual_args[0])
+                                    .map_or(false, |t| self.sema.is_tagged_enum(t));
                             if is_enum_payload {
                                 self.asm.mov_reg_mem(Reg::R10, payload_reg, 0);
                                 self.asm.mov_mem_reg(Reg::Rdx, 8, Reg::R10);
@@ -11794,7 +11856,7 @@ impl<'a> Compiler<'a> {
                     self.asm.call_rel32(fid);
                     self.asm.add_rsp_imm(stack_bytes);
                     let ret_ty = self.sema.functions[fid as usize].ret_type;
-                    if matches!(ret_ty, SemType::Enum(_) | SemType::Slice(_)) {
+                    if self.sema.is_two_word_type(ret_ty) {
                         if let SemType::Enum(eid) = ret_ty {
                             if (eid as usize) < self.sema.enums.len() {
                                 let edef = &self.sema.enums[eid as usize];

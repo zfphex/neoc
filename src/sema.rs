@@ -56,7 +56,13 @@ impl SemType {
                 let s = &sema.structs[id as usize];
                 s.total_size
             }
-            SemType::Enum(_) => 16,
+            SemType::Enum(eid) => {
+                if sema.enums.get(eid as usize).map_or(false, |e| e.is_unit()) {
+                    4
+                } else {
+                    16
+                }
+            }
             SemType::Table(_) => 8,
             SemType::View(_) => 8,
             SemType::Flags(fid) => {
@@ -237,6 +243,11 @@ impl EnumDef {
         self.variant_map
             .get(name)
             .map(|&idx| self.variants[idx as usize].discriminant)
+    }
+
+    #[inline]
+    pub fn is_unit(&self) -> bool {
+        self.variants.iter().all(|v| v.payload_types.is_empty())
     }
 }
 
@@ -919,6 +930,21 @@ impl Sema {
             }
             false
         })
+    }
+
+    #[inline]
+    pub fn is_unit_enum(&self, ty: SemType) -> bool {
+        matches!(ty, SemType::Enum(eid) if self.enums.get(eid as usize).map_or(false, |e| e.is_unit()))
+    }
+
+    #[inline]
+    pub fn is_tagged_enum(&self, ty: SemType) -> bool {
+        matches!(ty, SemType::Enum(eid) if self.enums.get(eid as usize).map_or(true, |e| !e.is_unit()))
+    }
+
+    #[inline]
+    pub fn is_two_word_type(&self, ty: SemType) -> bool {
+        self.is_tagged_enum(ty) || matches!(ty, SemType::Slice(_))
     }
 
     pub fn type_name_of(&self, ty: SemType) -> Option<&str> {
@@ -3236,7 +3262,7 @@ pub fn runtime_builtin_return_type(name: &str) -> SemType {
         }
     } else if name == "neolang_str_len" || name == "str_len" || name == "neolang_str_byte" || name == "str_byte" || name == "reflect_get" || name == "reflect_field_ptr" {
         SemType::I64
-    } else if name == "neolang_region_restore" || name == "neolang_table_free" {
+    } else if name == "neolang_region_restore" || name == "neolang_table_free" || name == "neolang_fb_fill_rect" {
         SemType::Void
     } else if name == "neolang_table_destroy" {
         SemType::Bool
@@ -6830,12 +6856,25 @@ impl FunctionValidator {
                     }
                 }
             }
-            PatternKind::Path(_s1, s2) => {
+            PatternKind::Path(s1, s2) => {
                 if let SemType::Enum(eid) = expr_ty {
                     let edef = &sema.enums[eid as usize];
                     let vname = &src[s2.0 as usize..s2.0 as usize + s2.1 as usize];
                     if !edef.variant_map.contains_key(vname) {
                         self.push_error_at(src, s2, format!("Enum '{}' has no variant '{}'", edef.name, vname));
+                    }
+                } else if expr_ty.is_integer() {
+                    let ename = &src[s1.0 as usize..s1.0 as usize + s1.1 as usize];
+                    let vname = &src[s2.0 as usize..s2.0 as usize + s2.1 as usize];
+                    if let Some(&eid) = sema.enum_map.get(ename) {
+                        let edef = &sema.enums[eid as usize];
+                        if !edef.is_unit() {
+                            self.push_error_at(src, pspan, format!("Enum pattern '{}' with payload cannot match integer type {:?}", ename, expr_ty));
+                        } else if !edef.variant_map.contains_key(vname) {
+                            self.push_error_at(src, s2, format!("Enum '{}' has no variant '{}'", edef.name, vname));
+                        }
+                    } else {
+                        self.push_error_at(src, pspan, format!("Enum pattern cannot match expression of type {:?}", expr_ty));
                     }
                 } else {
                     self.push_error_at(src, pspan, format!("Enum pattern cannot match expression of type {:?}", expr_ty));
