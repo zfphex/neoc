@@ -937,25 +937,15 @@ fn render_frame_cached(win: Window, quads: Quad, bg_color: u32, mut cache: Rende
             h = (h ^ (py0 as i64)) * 1099511628211
             h = (h ^ (px1 as i64)) * 1099511628211
             h = (h ^ (py1 as i64)) * 1099511628211
-            h = (h ^ (qx0 as i64)) * 1099511628211
-            h = (h ^ (qy0 as i64)) * 1099511628211
-            h = (h ^ (qx1 as i64)) * 1099511628211
-            h = (h ^ (qy1 as i64)) * 1099511628211
             h = (h ^ (quads.color[i] as i64)) * 1099511628211
-            h = (h ^ (((quads.corner_radius[i] * 16.0) as i32) as i64)) * 1099511628211
             h = (h ^ (quads.shape_type[i] as i64)) * 1099511628211
-            h = (h ^ (quads.border_color[i] as i64)) * 1099511628211
-            h = (h ^ (((quads.border_thickness[i] * 16.0) as i32) as i64)) * 1099511628211
             txt = quads.text[i]
             tlen = len(txt)
             if tlen > 0:
                 h = (h ^ (tlen as i64)) * 1099511628211
                 h = (h ^ (quads.text_color[i] as i64)) * 1099511628211
-                h = (h ^ (quads.font_scale[i] as i64)) * 1099511628211
                 h = (h ^ str_byte(txt, 0)) * 1099511628211
                 h = (h ^ str_byte(txt, tlen - 1)) * 1099511628211
-                if tlen > 2:
-                    h = (h ^ str_byte(txt, tlen / 2)) * 1099511628211
 
             tx0 = qx0 / 64
             ty0 = qy0 / 64
@@ -998,18 +988,8 @@ fn render_frame_cached(win: Window, quads: Quad, bg_color: u32, mut cache: Rende
     ry1 = min(fb_h, dy1 * 64)
     dirty_w = rx1 - rx0
     dirty_h = ry1 - ry0
-    if dirty_h < 128:
-        neolang_fb_fill_rect(fb, fb_w, rx0, ry0, dirty_w, dirty_h, bg_color)
-        loop i in 0..quads.count:
-            render_quad_fb(fb, fb_w, fb_h, win_scale, quads, i, rx0, ry0, rx1, ry1, bg_color)
-    else:
-        bh = 32 * win_scale
-        num_bands = (dirty_h + bh - 1) / bh
-        par loop band in 0..num_bands:
-            by0 = ry0 + band * bh
-            by1 = min(ry1, by0 + bh)
-            neolang_fb_fill_rect(fb, fb_w, rx0, by0, dirty_w, by1 - by0, bg_color)
-            loop i in 0..quads.count:
-                render_quad_fb(fb, fb_w, fb_h, win_scale, quads, i, rx0, by0, rx1, by1, bg_color)
+    neolang_fb_fill_rect(fb, fb_w, rx0, ry0, dirty_w, dirty_h, bg_color)
+    loop i in 0..quads.count:
+        render_quad_fb(fb, fb_w, fb_h, win_scale, quads, i, rx0, ry0, rx1, ry1, bg_color)
     win.present_rect(rx0, ry0, dirty_w, dirty_h)
     return true
