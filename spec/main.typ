@@ -16,4 +16,4 @@
 #include "07_tables_views_systems.typ"
 #include "08_concurrency_and_parallelism.typ"
 #include "09_reflection_profiling_ffi.typ"
-#include "10_open_questions.typ"
+#include "10_gpu_programming.typ"

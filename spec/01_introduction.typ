@@ -60,8 +60,7 @@ Rust Reference:
 #rule("intro.normative")[
   The body text and `Syntax` boxes define the official language rules that a Neolang
   compiler must follow. *Note* boxes give extra context or examples without adding new
-  rules. *Design Tension* boxes highlight open interactions between features that are
-  still being finalized (summarized in Chapter 10).
+  rules.
 ]
 
 == Compilation Model Overview

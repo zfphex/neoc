@@ -11,9 +11,9 @@
   (slug: "05_expressions_and_statements", num: "05", title: "Expressions & Statements", desc: "Bindings, defer, with blocks, loops, match, error propagation."),
   (slug: "06_memory_and_ownership", num: "06", title: "Memory & Ownership", desc: "Affine ownership, lexical borrowing, origin tracking, arenas, handles."),
   (slug: "07_tables_views_systems", num: "07", title: "Tables, Views & Systems", desc: "SoA tables, structural views, SIMD sys kernels, hazard pipelines."),
-  (slug: "08_concurrency_and_parallelism", num: "08", title: "Concurrency & Parallelism", desc: "Structured scope/spawn, parallel blocks, and par loop."),
-  (slug: "09_reflection_profiling_ffi", num: "09", title: "Reflection, Profiling & FFI", desc: "O(1) reflection, fields_of unrolling, profiling, Rust/C interop."),
-  (slug: "10_open_questions", num: "10", title: "Design Decision Log", desc: "Final resolution of all 16 cross-feature design decisions (T1–T16)."),
+  (slug: "08_concurrency_and_parallelism", num: "08", title: "Concurrency & Parallelism", desc: "Fork-join parallel blocks, par sys, par loop reductions, and spawn tasks."),
+  (slug: "09_reflection_profiling_ffi", num: "09", title: "Reflection, Profiling & FFI", desc: "O(1) reflection, fields_of unrolling, profiling, and sandbox/native FFI."),
+  (slug: "10_gpu_programming", num: "10", title: "Native GPU Programming (v2)", desc: "Future @gpu shaders (SPIR-V & MSL), Gpu[T]/GpuSlice[T], and sandbox GPU safety."),
 )
 
 #let page-shell(page-title, active-slug, prev-ch, next-ch, body) = {
@@ -80,10 +80,9 @@
     = The Neolang Language Specification
 
     #html.div(class: "hero")[
-      *Working Draft (v0.1-draft)* — Formal syntax, semantics, memory model, data-oriented
-      execution (`table`, `view`, `sys`, `pipeline`), and concurrency specification for
-      Neolang. Highlighted *Design Tension* callouts track open cross-feature interactions
-      to resolve for *Neolang v1.0*.
+      *Version 0.1* — Formal syntax, type system, memory model, data-oriented execution
+      (`Table[T]`, `view`, `sys`, `pipeline`), concurrency, and compilation profiles
+      (`sandbox` / `native`) for Neolang.
     ]
 
     == Chapters

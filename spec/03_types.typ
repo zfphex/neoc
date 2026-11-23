@@ -95,7 +95,7 @@ StructField :
 #syntax[
 ```
 EnumDecl :
-    "enum" Identifier ":" NEWLINE
+    "enum" Identifier ( ":" Type )? ":" NEWLINE
     INDENT EnumVariant+ DEDENT
 
 EnumVariant :
@@ -106,8 +106,23 @@ EnumVariant :
 #rule("types.enum.repr")[
   An `enum` is a nominal sum type (tagged union). Each variant is accessed via qualified
   syntax `EnumName.Variant` (or `EnumName.Variant(args...)`).
-  - Fieldless enums MAY assign explicit integer discriminants (`Variant = Expr`).
-  - Payload-carrying enums store a tag followed by the maximum aligned payload size.
+  - *Implicit-tag enums:* Omit all `= Expr` discriminants (the compiler assigns internal
+    sequential tags `0, 1, 2, ...`). Payload-carrying variants store the tag followed by
+    the maximum aligned payload size.
+  - *Explicit-discriminant enums:* A fieldless enum MAY declare an optional underlying
+    integer type (`enum KeyCode: u16:`, defaulting to `i32`). If any variant specifies
+    `= Expr`, *every* variant in that enum MUST specify its value explicitly; silent
+    C-style auto-incrementing is a compile-time error.
+]
+
+#rule("types.enum.cast")[
+  - *Enum to integer (`e as T`):* Permitted *only* on fieldless explicit-discriminant
+    enums. Casting an implicit-tag or payload-carrying enum to an integer is a
+    compile-time error.
+  - *Integer to enum:* Raw integer-to-enum casts (`x as EnumName`) are forbidden.
+    Explicit-discriminant enums automatically provide a checked constructor
+    `EnumName.from_int(val) -> Option[EnumName]`, returning `Option.None` if `val` does
+    not match any variant.
 ]
 
 #rule("types.enum.builtin")[

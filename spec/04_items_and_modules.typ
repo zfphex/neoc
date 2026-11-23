@@ -63,7 +63,7 @@ PackagePath :
   A `use` declaration imports another package in one of three forms:
   - `use std.math` — binds the package under its final segment (`math.sin(x)`).
   - `use std.math as m` — binds the package under an explicit alias (`m.sin(x)`).
-  - `use neoui.*` — opens all top-level symbols of the package into the current file's
+  - `use ui.*` — opens all top-level symbols of the package into the current file's
     unqualified scope. If two open imports define the same name, using it unqualified is a
     compile-time ambiguity error and MUST be qualified by package name.
 ]
@@ -125,12 +125,20 @@ SetParam :
     `val.name(...)` resolves `Type.name` before falling back to free functions named `name`.
 ]
 
-=== Multiple Return Values
+=== Return Values and Multi-Return
+
+#rule("items.fn.tail-return")[
+  A function MAY return explicitly via `return expr` or implicitly by evaluating a final
+  tail expression at the end of its body (or at the end of every branch of a tail `if` or
+  `match` expression).
+]
 
 #rule("items.fn.multi-return")[
-  Functions MAY return a tuple of values `-> (T1, T2, ...)` via `return e1, e2, ...`.
-  Callers destructure multi-returns with `(a, b) = f(...)` or `a, b = f(...)`. Values
-  are returned in registers according to the target ABI.
+  Functions MAY return multiple values `-> (T1, T2, ...)` via `return e1, e2, ...`.
+  Callers destructure multi-returns with either `a, b = f(...)` or `(a, b) = f(...)`,
+  supporting per-target `mut`, optional `: Type` annotations, and `_` wildcard discards.
+  Values are returned directly in registers (falling back automatically to an `sret`
+  stack buffer when the return count exceeds register capacity).
 ]
 
 === Origin Tracking (`from`)

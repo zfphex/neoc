@@ -128,9 +128,8 @@
     radius: (right: 3pt),
   )[
     *About this document.* This specification defines the syntax, type system, memory model,
-    data-oriented primitives (`table`, `view`, `sys`, `pipeline`), and concurrency semantics
-    of Neolang. Highlighted *Design Tension* callouts mark places where features currently
-    overlap or conflict and require a final design decision.
+    data-oriented primitives (`Table[T]`, `view`, `sys`, `pipeline`), concurrency semantics,
+    and compilation profiles (`sandbox` / `native`) of Neolang.
   ]
 
   pagebreak()

@@ -2,9 +2,9 @@
 
 = Tables, Views, Systems, and Pipelines
 
-This chapter defines Neolang's data-oriented core: Structure-of-Arrays (SoA) storage,
-zero-monomorphization column projections, guaranteed-SIMD systems, and automatically
-batched parallel pipelines.
+This chapter defines Neolang's data-oriented core: Structure-of-Arrays (SoA) storage
+(`Table[T]`), zero-monomorphization column projections (`view`), guaranteed-SIMD kernels
+(`sys`), and automatically batched parallel `pipeline`s.
 
 == Tables (`Table[T]`) #status("Core v1")
 
@@ -40,8 +40,6 @@ TableType :
     rows (padded up to a whole SIMD vector width) and grows dynamically if exceeded.
   - `t.clear()` resets `count` to `0` in $O(1)$ while retaining allocated column buffers
     for reuse (ideal for per-frame UI tables).
-  - Mutating table structure (`reserve`, `push`, `spawn`, `destroy`, `clear`) is a
-    compile-time error while any column slice or `view` is borrowed.
 ]
 
 #rule("data.table.simd-padding")[
@@ -50,7 +48,7 @@ TableType :
   to user code, eliminating scalar tail loops in `sys` kernels.
 ]
 
-=== Memory Layout, Append Order, and Handles
+=== Memory Layout, Access, and Handles
 
 ```text
 Table[T]:
@@ -62,9 +60,29 @@ Table[T]:
   columns:       [*void] # One 64-byte-aligned array per flattened scalar field of T
 ```
 
+#rule("data.table.access")[
+  Table access is deliberately explicit about column vs. whole-row cost:
+  - *Column access:* `t.col[i]` reads or writes a single scalar column at dense index
+    `i: u32`. Indexing a nested struct column `t.bounds[i]` gathers/scatters only that
+    nested struct's sub-columns (including `@simd` structs).
+  - *Whole-row gather/scatter:* `t.get(i) -> T` gathers all columns at dense index `i`
+    into a `T` value, and `t.set(i, val: T)` scatters `val` into all columns at `i`.
+    Bare `t[i]` with an integer index is disallowed so whole-row gathers are never
+    accidental in hot loops.
+  - *Bulk splice:* `t1.append(t2)` appends all rows of `t2` into `t1` using bulk
+    per-column `memcpy` (useful for merging thread-local table batches).
+]
+
+#rule("data.table.borrowing")[
+  Column slices (`t.pos.x.as_slice()`) borrow *only that column's bit*, allowing disjoint
+  columns of the same table (e.g., `mut t.pos.x` and `t.vel.x`) to be borrowed
+  simultaneously. Structural mutations (`push`, `spawn`, `destroy`, `clear`, `reserve`,
+  `append`) are compile-time errors while any column slice or `view` borrow is live.
+]
+
 #rule("data.table.push-vs-spawn")[
   A `Table[T]` supports both ordered append-only usage (such as UI node trees) and
-  handle-indexed entity storage without extra syntax:
+  handle-indexed entity storage:
   - `t.push(val: T) -> u32` unpacks `val` into the next dense row and returns its dense
     index. Tables that only use `push` and `clear` never allocate `slots` or
     `dense_to_slot` (zero handle overhead) and guarantee stable append order (e.g.,
@@ -72,8 +90,11 @@ Table[T]:
   - `t.spawn(val: T) -> Handle[T]` lazily initializes the slot map on first use,
     allocates a dense row and generational slot, and returns an 8-byte
     `Handle[T] { slot_idx: u32, generation: u32 }`.
-  - `if row in t[h]:` validates `h.generation == slots[h.slot_idx].generation` and yields
-    a scoped row reference to `T` at `dense_idx`.
+  - `if row in t[h]:` validates `h.slot_idx < slots.len` and
+    `h.generation == slots[h.slot_idx].generation`, yielding a scoped row reference where
+    `row.field` accesses `t.field[dense_idx]` directly without gathering unused columns.
+    *(Passing a `Handle[T]` to a different `Table[T]` instance is bounds-checked and
+    memory-safe, though logically invalid.)*
   - `t.destroy(h)` validates the generation, increments `slots[h.slot_idx].generation`,
     and performs swap-and-pop removal on the dense columns (updating `dense_to_slot`).
     Calling `destroy` invalidates stable row ordering.
@@ -85,20 +106,29 @@ Table[T]:
 ```
 ViewDecl :
     "view" Identifier ":" NEWLINE
-    INDENT StructField+ DEDENT
+    INDENT ViewField+ DEDENT
+
+ViewField :
+    Identifier ( "." Identifier )* ":" Type NEWLINE
 ```
 ]
 
 #rule("data.view.structural")[
-  A `view` declares a structural subset of named, typed columns. Any `table` containing
-  all columns required by a `view` (with matching names and types) coerces to that `view`
-  with zero copy and zero monomorphization.
+  A `view` declares a structural subset of named, typed columns. Fields MAY name either a
+  whole nested struct (`bounds: Rect`, projecting all `bounds.*` columns) or a specific
+  dotted sub-column (`bounds.x: f32`, restricting access strictly to that flattened
+  column). Any `Table[T]` containing all required columns coerces to that `view` with
+  zero copy and zero monomorphization.
 ]
 
-#rule("data.view.abi")[
-  Passing a `table` to a `view` parameter passes `{ count: u32, col_ptrs: [*void; K] }`
-  containing only the base pointers of the projected columns. Accessing a column not
-  declared in the `view` is a compile-time error.
+#rule("data.view.usage")[
+  Both regular `fn` and `sys` declarations MAY accept `view` parameters:
+  - `v: Moving` borrows all projected columns immutably.
+  - `mut v: Moving` borrows all projected columns mutably (with `sys` still tracking
+    exact per-column `read_mask` / `write_mask`).
+  At the ABI level, passing a `Table[T]` to a `view` parameter passes
+  `{ count: u32, col_ptrs: [*void; K] }`. Accessing any column not declared in the `view`
+  is a compile-time error.
 ]
 
 == Systems (`sys`) #status("Core v1")
@@ -106,17 +136,34 @@ ViewDecl :
 #syntax[
 ```
 SysDecl :
-    "sys" Identifier "(" ParamList? ")" ":" NEWLINE
+    "sys" Identifier "(" ParamList? ")" ( "->" ReturnType )? ":" NEWLINE
     INDENT Statement+ DEDENT
 ```
 ]
 
+=== `fn` vs. `sys` Responsibilities
+
+#table(
+  columns: (1fr, auto, auto),
+  inset: 5pt,
+  stroke: 0.5pt + luma(210),
+  [*Capability*], [*Regular `fn`*], [*`sys`*],
+  [Structural mutations (`push`, `spawn`, `destroy`, `clear`, `reserve`, `append`)], [Yes], [No],
+  [Handle lookups (`if row in t[h]:`) & whole-row `get`/`set`], [Yes], [No],
+  [Column indexing (`t.x[i]`), `view` parameters, reductions (`.sum()`), `.as_slice()`], [Yes], [Yes],
+  [Guaranteed SIMD (compile error if loop cannot vectorize)], [No], [Yes],
+  [Tracks `read_mask` / `write_mask` for `parallel:` & `pipeline`], [No], [Yes],
+  [One-word multi-threaded dispatch (`par my_sys(...)`)], [No], [Yes],
+)
+
 #rule("data.sys.simd")[
   A `sys` is a restricted data-parallel kernel over `Table[T]` columns, `view`
-  projections, scalar slices (`[T]` / `mut [T]`), and scalar arguments. Inside a `sys`
-  loop:
-  - Allocations, I/O, handle lookups (`t[h]`), raw pointers, and non-inlinable calls are
-    forbidden.
+  projections, scalar slices (`[T]` / `mut [T]`), and scalar arguments. Inside a `sys`:
+  - Allocations, I/O, structural table mutations, handle lookups (`t[h]`), raw pointers,
+    and non-inlinable calls are compile-time errors.
+  - A `sys` MAY return `void`, any POD value (scalar, `@simd` struct, or POD struct), or
+    a tuple of POD values (e.g., returning column reduction results). It CANNOT return
+    heap-allocated (`@drop`) types or borrowed slices.
   - `loop i in t.rows where cond:` compiles `where` as a SIMD lane mask (masked-out lanes
     are left untouched), not a control-flow branch.
   - For `Table[T]` and `view` parameters, columns are 64-byte-aligned and SIMD-padded past
@@ -159,9 +206,11 @@ PipelineDecl :
   - Invocations on distinct tables NEVER conflict.
 ]
 
-#rule("data.pipeline.batching")[
-  Within a `pipeline`, the compiler accumulates the active batch's union masks. When a
-  subsequent `sys` call has `"conflict" == 0` with the active batch, it is dispatched
-  concurrently in the same batch on the thread pool. When `"conflict" != 0`, the compiler
-  automatically inserts a synchronization barrier and starts a new batch.
+#rule("data.pipeline.vs-parallel")[
+  `pipeline` and `parallel:` use the same conflict check with complementary intent:
+  - *`parallel:`* asserts that all branches MUST be independent; any hazard
+    (`conflict != 0`) is a *compile-time error*.
+  - *`pipeline`* executes `sys` calls in logical source order, automatically batching
+    consecutive non-conflicting calls concurrently on the thread pool and inserting a
+    synchronization barrier whenever `conflict != 0`.
 ]

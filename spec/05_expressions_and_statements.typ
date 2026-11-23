@@ -35,7 +35,8 @@ AssignStmt :
     LValue ( "=" | "+=" | "-=" | "*=" | "/=" ) Expr NEWLINE
 
 MultiAssignStmt :
-    MultiTarget ( "," MultiTarget )+ "=" Expr ( "," Expr )* NEWLINE
+      MultiTarget ( "," MultiTarget )+ "=" Expr ( "," Expr )* NEWLINE
+    | "(" MultiTarget ( "," MultiTarget )+ ")" "=" Expr ( "," Expr )* NEWLINE
 
 MultiTarget :
       "_"
@@ -148,26 +149,28 @@ From highest to lowest precedence:
 #syntax[
 ```
 IfExpr :
-    "if" Expr ":" Block
-    ( "else" ( IfExpr | ":" Block ) )?
+    "if" Expr ":" ( Expr | Block )
+    ( "else" ( IfExpr | ":" ( Expr | Block ) ) )?
 
 IfLetExpr :
-    "if" Pattern "in" Expr ":" Block
-    ( "else" ":" Block )?
+    "if" Pattern "in" Expr ":" ( Expr | Block )
+    ( "else" ":" ( Expr | Block ) )?
 
 MatchExpr :
     "match" Expr ":" NEWLINE
     INDENT MatchArm+ DEDENT
 
 MatchArm :
-    Pattern ( "if" Expr )? ":" Block
+    Pattern ( "if" Expr )? ":" ( Expr NEWLINE | Block )
 ```
 ]
 
 #rule("expr.control.value")[
-  `if`, `if let`, and `match` MAY be used in expression position. When used as an
-  expression, every branch MUST evaluate to a compatible type (or diverge via `return`,
-  `break`, `continue`), and the final expression of each branch is its yielded value.
+  `if`, `if let`, and `match` MAY be used in expression position with either indented
+  blocks or concise single-line arms (e.g., `if a < b: a else: b`, or
+  `Status.Pending: 100`). When used as an expression, every branch MUST evaluate to a
+  compatible type (or diverge via `return`, `break`, `continue`), and the final
+  expression of each branch is its yielded value.
 ]
 
 #rule("expr.if-let.handles")[

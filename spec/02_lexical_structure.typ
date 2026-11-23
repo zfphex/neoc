@@ -130,7 +130,9 @@ BoolLiteral :
 
 #rule("lex.lit.int")[
   Integer literals are parsed up to 128-bit precision (`i128` in the AST) and typed via
-  contextual inference, defaulting to `i32` (or `i64` if out of `i32` range).
+  contextual inference, defaulting to `i32` (or `i64` if out of `i32` range). When an
+  integer literal appears in a float-typed context (e.g., `mut x: f32 = 0` or
+  `draw_offset(42)`), it is contextually typed as that float type if representable.
 ]
 
 #rule("lex.lit.float")[

@@ -69,11 +69,31 @@ ProfileStmt :
   `timer_overhead()` expose calibrated sub-nanosecond counters directly.
 ]
 
+== Built-In I/O, Debug, and Math Intrinsics #status("Core v1")
+
+#rule("builtins.io")[
+  Neolang provides built-in formatted output and inline debugging:
+  - `print(...)` writes to stdout followed by a newline; `write(...)` writes without a
+    newline. Multi-argument calls print space-separated values, or substitute into a
+    template string using `%` specifiers (`%`, `%.2`, `%x`/`%X`, `%b`, `%05`, `%<10`/`%>10`,
+    `%?` for debug formatting, and `%%`/`\%` for a literal `%`).
+  - `debug(expr)` (also callable via UFCS as `expr.debug()`) prints `[file:line:col]` and
+    a structural representation of `expr` (supporting primitives, structs, enums, and
+    slices) to stderr, and returns `expr` unchanged.
+]
+
+#rule("builtins.math")[
+  Hardware-accelerated math intrinsics are built in and callable either as free functions
+  or via UFCS (`x.cos()`): `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sqrt`,
+  `pow`, and multi-return `sincos(x) -> (f64, f64)` computing sine and cosine
+  simultaneously.
+]
+
 == Compilation Profiles (`sandbox` vs. `native`) & FFI #status("Core v1")
 
 Neolang supports both *fully memory-safe sandboxed applications* (e.g., untrusted code
 running inside a future browser platform) and *native desktop/host applications*
-interoperating with Rust or C libraries (such as `mu_core`) through two compiler profiles.
+interoperating with Rust or C libraries through two compiler profiles.
 
 === Compilation Profiles
 
