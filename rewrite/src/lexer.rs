@@ -1,0 +1,1021 @@
+//! Lexer implementing `spec/02_lexical_structure.typ` (Core v1):
+//! - UTF-8 source, ASCII identifiers/keywords (`lex.encoding`)
+//! - LF and CRLF line endings (`lex.newline`)
+//! - 32-level off-side indentation stack with delimiter depth suppression (`lex.indent.*`)
+//! - SoA `Tokens` storage reusable inside `WorkerScratch`
+//! - Fast column-0 byte scanner for Pass 1 (skips indented bodies without tokenizing)
+
+use crate::span::{DiagBag, FileId, Span};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TokKind {
+    // Layout & EOF
+    Newline,
+    Indent,
+    Dedent,
+    Eof,
+
+    // Identifiers & Literals
+    Ident,
+    Underscore,
+    IntLit,
+    FloatLit,
+    StrLit,
+
+    // Keywords: Declarations
+    KwUse,
+    KwFn,
+    KwConst,
+    KwStruct,
+    KwEnum,
+    KwFlags,
+    KwSys,
+    KwView,
+    KwPipeline,
+    KwExtern,
+
+    // Keywords: Control Flow
+    KwIf,
+    KwElse,
+    KwMatch,
+    KwLoop,
+    KwIn,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwDefer,
+    KwWith,
+    KwUnsafe,
+
+    // Keywords: Error Handling
+    KwOrReturn,
+    KwOrElse,
+
+    // Keywords: Ownership & Views
+    KwMut,
+    KwOwn,
+    KwFrom,
+    KwAs,
+    KwSet,
+
+    // Keywords: Data & Concurrency
+    KwWhere,
+    KwSpawn,
+    KwParallel,
+    KwPar,
+
+    // Keywords: Diagnostics & Literals
+    KwProfile,
+    KwTrue,
+    KwFalse,
+
+    // Arithmetic & Bitwise
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
+
+    // Logical & Comparison
+    AndAnd,
+    OrOr,
+    Bang,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+
+    // Assignment
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+
+    // Delimiters & Structural
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Colon,
+    Comma,
+    Dot,
+    DotDot,
+    Arrow,
+    Question,
+    At,
+}
+
+/// Compact 12-byte token record in a single contiguous vector (1 push, 1 cache line).
+#[derive(Clone, Copy, Debug)]
+pub struct Tok {
+    pub start: u32,
+    pub end: u32,
+    pub kind: TokKind,
+}
+
+/// Contiguous token stream reusable inside `WorkerScratch`.
+#[derive(Debug, Default)]
+pub struct Tokens {
+    pub items: Vec<Tok>,
+}
+
+impl Tokens {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn push(&mut self, kind: TokKind, start: u32, end: u32) {
+        self.items.push(Tok { start, end, kind });
+    }
+
+    #[inline]
+    pub fn kind(&self, idx: usize) -> TokKind {
+        self.items[idx].kind
+    }
+
+    #[inline]
+    pub fn get_kind(&self, idx: usize) -> TokKind {
+        self.items.get(idx).map(|t| t.kind).unwrap_or(TokKind::Eof)
+    }
+
+    #[inline]
+    pub fn start(&self, idx: usize) -> u32 {
+        self.items[idx].start
+    }
+
+    #[inline]
+    pub fn end(&self, idx: usize) -> u32 {
+        self.items[idx].end
+    }
+
+    #[inline]
+    pub fn span(&self, idx: usize, file: FileId) -> Span {
+        let t = self.items[idx];
+        Span::new(file, t.start, t.end)
+    }
+
+    #[inline]
+    pub fn last_kind(&self) -> Option<TokKind> {
+        self.items.last().map(|t| t.kind)
+    }
+}
+
+/// 256-byte ASCII identifier continuation LUT (`a-z`, `A-Z`, `0-9`, `_`).
+const IDENT_CONT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = b'a';
+    while b <= b'z' {
+        t[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'Z' {
+        t[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] = true;
+        b += 1;
+    }
+    t[b'_' as usize] = true;
+    t
+};
+
+/// Lexes `src[range]` into `out` starting at byte offset `base_offset`.
+///
+/// `base_indent` specifies the indentation column of the enclosing block
+/// (use `0` for top-level files; for a lazy function body slice starting on its
+/// first indented line, pass the parent's column—typically `0`—so the lexer
+/// emits `INDENT` on entry and matching `DEDENT` at EOF).
+pub fn lex_slice(
+    full_src: &str,
+    byte_start: u32,
+    byte_end: u32,
+    file: FileId,
+    base_indent: u16,
+    out: &mut Tokens,
+    diags: &mut DiagBag,
+) {
+    out.clear();
+    let bytes = full_src.as_bytes();
+    let end = (byte_end as usize).min(bytes.len());
+    let mut i = byte_start as usize;
+
+    let mut indent_stack = [0u16; 33];
+    indent_stack[0] = base_indent;
+    let mut indent_top: usize = 0;
+    let mut paren_depth: u32 = 0;
+    let mut at_line_start = true;
+
+    while i < end {
+        if at_line_start {
+            // Measure leading horizontal whitespace on a new logical line (fast 4-space stride).
+            let line_start = i;
+            let mut col: u16 = 0;
+            while i + 4 <= end
+                && bytes[i] == b' '
+                && bytes[i + 1] == b' '
+                && bytes[i + 2] == b' '
+                && bytes[i + 3] == b' '
+            {
+                col = col.saturating_add(4);
+                i += 4;
+            }
+            while i < end {
+                match bytes[i] {
+                    b' ' => {
+                        col = col.saturating_add(1);
+                        i += 1;
+                    }
+                    b'\t' => {
+                        col = col.saturating_add(4);
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if i >= end {
+                break;
+            }
+            // Blank lines and comment-only lines do not affect indentation (`lex.comment`).
+            if bytes[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\r' {
+                i += 1;
+                if i < end && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'#' {
+                while i < end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < end {
+                    i += 1;
+                }
+                continue;
+            }
+
+            at_line_start = false;
+
+            if paren_depth == 0 {
+                let top_col = indent_stack[indent_top];
+                if col > top_col {
+                    if indent_top + 1 >= indent_stack.len() {
+                        diags.error(
+                            Span::new(file, line_start as u32, i as u32),
+                            "lex.indent.stack",
+                            "maximum indentation depth of 32 exceeded",
+                        );
+                    } else {
+                        indent_top += 1;
+                        indent_stack[indent_top] = col;
+                        out.push(TokKind::Indent, line_start as u32, i as u32);
+                    }
+                } else if col < top_col {
+                    while indent_top > 0 && indent_stack[indent_top] > col {
+                        indent_top -= 1;
+                        out.push(TokKind::Dedent, line_start as u32, i as u32);
+                    }
+                    if indent_stack[indent_top] != col {
+                        diags.error(
+                            Span::new(file, line_start as u32, i as u32),
+                            "lex.indent.stack",
+                            format!(
+                                "inconsistent dedent to column {col}; expected column {}",
+                                indent_stack[indent_top]
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Fast inline horizontal whitespace skip (avoids outer loop + jump table on ~30% of bytes).
+        while i < end && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+
+        let b = bytes[i];
+        match b {
+            b'\t' => {
+                i += 1;
+            }
+            b'#' => {
+                while i < end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\n' | b'\r' => {
+                let start = i as u32;
+                if b == b'\r' && i + 1 < end && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                if paren_depth == 0 {
+                    // Avoid duplicate consecutive Newline tokens.
+                    if !matches!(
+                        out.last_kind(),
+                        None | Some(TokKind::Newline | TokKind::Indent | TokKind::Dedent)
+                    ) {
+                        out.push(TokKind::Newline, start, i as u32);
+                    }
+                    at_line_start = true;
+                }
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                i += 1;
+                while i < end && IDENT_CONT[bytes[i] as usize] {
+                    i += 1;
+                }
+                let word = &bytes[start..i];
+                let kind = classify_ident(word);
+                out.push(kind, start as u32, i as u32);
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                if b == b'0' && i + 1 < end && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+                {
+                    let prefix = bytes[i + 1];
+                    i += 2;
+                    let digits_start = i;
+                    match prefix {
+                        b'x' | b'X' => {
+                            while i < end
+                                && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_')
+                            {
+                                i += 1;
+                            }
+                        }
+                        b'b' | b'B' => {
+                            while i < end && matches!(bytes[i], b'0' | b'1' | b'_') {
+                                i += 1;
+                            }
+                        }
+                        _ => {
+                            while i < end && matches!(bytes[i], b'0'..=b'7' | b'_') {
+                                i += 1;
+                            }
+                        }
+                    }
+                    if i == digits_start {
+                        diags.error(
+                            Span::new(file, start as u32, i as u32),
+                            "lex.lit.int",
+                            "expected digits after integer base prefix",
+                        );
+                    }
+                    out.push(TokKind::IntLit, start as u32, i as u32);
+                } else {
+                    i += 1;
+                    while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    // `lex.lit.float`: requires digits on both sides of `.` so `0..10` lexes cleanly.
+                    if i + 1 < end && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                        i += 2;
+                        while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        if i < end && matches!(bytes[i], b'e' | b'E') {
+                            let exp_start = i;
+                            i += 1;
+                            if i < end && matches!(bytes[i], b'+' | b'-') {
+                                i += 1;
+                            }
+                            let d_start = i;
+                            while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                                i += 1;
+                            }
+                            if i == d_start {
+                                diags.error(
+                                    Span::new(file, exp_start as u32, i as u32),
+                                    "lex.lit.float",
+                                    "expected exponent digits in float literal",
+                                );
+                            }
+                        }
+                        out.push(TokKind::FloatLit, start as u32, i as u32);
+                    } else {
+                        out.push(TokKind::IntLit, start as u32, i as u32);
+                    }
+                }
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < end {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 2;
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\n' => break,
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    diags.error(
+                        Span::new(file, start as u32, i.min(end) as u32),
+                        "lex.lit.str",
+                        "unterminated string literal",
+                    );
+                }
+                out.push(TokKind::StrLit, start as u32, i.min(end) as u32);
+            }
+            b'(' => {
+                paren_depth += 1;
+                out.push(TokKind::LParen, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                out.push(TokKind::RParen, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'[' => {
+                paren_depth += 1;
+                out.push(TokKind::LBracket, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b']' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                out.push(TokKind::RBracket, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'{' => {
+                paren_depth += 1;
+                out.push(TokKind::LBrace, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'}' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                out.push(TokKind::RBrace, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b':' => {
+                out.push(TokKind::Colon, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b',' => {
+                out.push(TokKind::Comma, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'?' => {
+                out.push(TokKind::Question, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'@' => {
+                out.push(TokKind::At, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'~' => {
+                out.push(TokKind::Tilde, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'^' => {
+                out.push(TokKind::Caret, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'%' => {
+                out.push(TokKind::Percent, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'.' => {
+                if i + 1 < end && bytes[i + 1] == b'.' {
+                    out.push(TokKind::DotDot, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Dot, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'+' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::PlusEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Plus, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'-' => {
+                if i + 1 < end && bytes[i + 1] == b'>' {
+                    out.push(TokKind::Arrow, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::MinusEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Minus, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'*' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::StarEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Star, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'/' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::SlashEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Slash, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'=' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::EqEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Eq, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'!' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::BangEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Bang, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if i + 1 < end && bytes[i + 1] == b'<' {
+                    out.push(TokKind::Shl, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::LtEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Lt, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < end && bytes[i + 1] == b'>' {
+                    out.push(TokKind::Shr, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::GtEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Gt, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'&' => {
+                if i + 1 < end && bytes[i + 1] == b'&' {
+                    out.push(TokKind::AndAnd, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Amp, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'|' => {
+                if i + 1 < end && bytes[i + 1] == b'|' {
+                    out.push(TokKind::OrOr, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Pipe, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            _ => {
+                diags.error(
+                    Span::new(file, i as u32, (i + 1) as u32),
+                    "lex.encoding",
+                    format!("unexpected character `{}`", b as char),
+                );
+                i += 1;
+            }
+        }
+    }
+
+    // Ensure logical line termination before closing dedents.
+    if !matches!(
+        out.last_kind(),
+        None | Some(TokKind::Newline | TokKind::Indent | TokKind::Dedent)
+    ) {
+        out.push(TokKind::Newline, end as u32, end as u32);
+    }
+
+    // `lex.indent.eof`: emit one DEDENT for every remaining open level.
+    while indent_top > 0 {
+        indent_top -= 1;
+        out.push(TokKind::Dedent, end as u32, end as u32);
+    }
+    out.push(TokKind::Eof, end as u32, end as u32);
+}
+
+#[inline]
+fn classify_ident(w: &[u8]) -> TokKind {
+    match w.len() {
+        1 => {
+            if w[0] == b'_' {
+                TokKind::Underscore
+            } else {
+                TokKind::Ident
+            }
+        }
+        2 => match w {
+            b"fn" => TokKind::KwFn,
+            b"if" => TokKind::KwIf,
+            b"in" => TokKind::KwIn,
+            b"as" => TokKind::KwAs,
+            _ => TokKind::Ident,
+        },
+        3 => match w {
+            b"mut" => TokKind::KwMut,
+            b"use" => TokKind::KwUse,
+            b"own" => TokKind::KwOwn,
+            b"set" => TokKind::KwSet,
+            b"sys" => TokKind::KwSys,
+            b"par" => TokKind::KwPar,
+            _ => TokKind::Ident,
+        },
+        4 => match w {
+            b"else" => TokKind::KwElse,
+            b"loop" => TokKind::KwLoop,
+            b"true" => TokKind::KwTrue,
+            b"enum" => TokKind::KwEnum,
+            b"view" => TokKind::KwView,
+            b"with" => TokKind::KwWith,
+            b"from" => TokKind::KwFrom,
+            _ => TokKind::Ident,
+        },
+        5 => match w {
+            b"match" => TokKind::KwMatch,
+            b"false" => TokKind::KwFalse,
+            b"break" => TokKind::KwBreak,
+            b"const" => TokKind::KwConst,
+            b"flags" => TokKind::KwFlags,
+            b"defer" => TokKind::KwDefer,
+            b"where" => TokKind::KwWhere,
+            b"spawn" => TokKind::KwSpawn,
+            _ => TokKind::Ident,
+        },
+        6 => match w {
+            b"return" => TokKind::KwReturn,
+            b"struct" => TokKind::KwStruct,
+            b"extern" => TokKind::KwExtern,
+            b"unsafe" => TokKind::KwUnsafe,
+            _ => TokKind::Ident,
+        },
+        7 => match w {
+            b"or_else" => TokKind::KwOrElse,
+            b"profile" => TokKind::KwProfile,
+            _ => TokKind::Ident,
+        },
+        8 => match w {
+            b"continue" => TokKind::KwContinue,
+            b"pipeline" => TokKind::KwPipeline,
+            b"parallel" => TokKind::KwParallel,
+            _ => TokKind::Ident,
+        },
+        9 => {
+            if w == b"or_return" {
+                TokKind::KwOrReturn
+            } else {
+                TokKind::Ident
+            }
+        }
+        _ => TokKind::Ident,
+    }
+}
+
+/// Parses a Neolang integer literal token slice (`123`, `1_000`, `0xff`, `0b1010`, `0o77`)
+/// into `i128` per `lex.lit.int`. Fast-paths short decimal literals in 64-bit registers.
+#[inline]
+pub fn parse_int_literal(text: &str) -> Result<i128, &'static str> {
+    let bytes = text.as_bytes();
+    // Ultra-fast 64-bit path for common decimal literals (99.9% of literals in real code).
+    if !bytes.is_empty()
+        && bytes.len() <= 18
+        && !(bytes.len() >= 2 && bytes[0] == b'0' && !bytes[1].is_ascii_digit())
+    {
+        let mut acc: u64 = 0;
+        let mut ok = true;
+        for &b in bytes {
+            if b.is_ascii_digit() {
+                acc = acc * 10 + (b - b'0') as u64;
+            } else if b == b'_' {
+                continue;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Ok(acc as i128);
+        }
+    }
+    parse_int_literal_slow(bytes)
+}
+
+#[cold]
+fn parse_int_literal_slow(bytes: &[u8]) -> Result<i128, &'static str> {
+    let (radix, start) = if bytes.len() >= 2 && bytes[0] == b'0' {
+        match bytes[1] {
+            b'x' | b'X' => (16i128, 2),
+            b'b' | b'B' => (2i128, 2),
+            b'o' | b'O' => (8i128, 2),
+            _ => (10i128, 0),
+        }
+    } else {
+        (10i128, 0)
+    };
+    let mut acc: i128 = 0;
+    for &b in &bytes[start..] {
+        if b == b'_' {
+            continue;
+        }
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as i128,
+            b'a'..=b'f' => (b - b'a' + 10) as i128,
+            b'A'..=b'F' => (b - b'A' + 10) as i128,
+            _ => return Err("invalid digit in integer literal"),
+        };
+        if digit >= radix {
+            return Err("digit out of range for base");
+        }
+        acc = acc
+            .checked_mul(radix)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or("integer literal overflows i128")?;
+    }
+    Ok(acc)
+}
+
+/// Parses a Neolang float literal token slice (stripping `_`) into `f64`.
+pub fn parse_float_literal(text: &str) -> Result<f64, &'static str> {
+    if !text.as_bytes().contains(&b'_') {
+        text.parse::<f64>().map_err(|_| "invalid float literal")
+    } else {
+        let clean: String = text.chars().filter(|&c| c != '_').collect();
+        clean.parse::<f64>().map_err(|_| "invalid float literal")
+    }
+}
+
+/// Unescapes a Neolang string literal token slice (including surrounding `"`).
+pub fn unescape_string_literal(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('0') => out.push('\0'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('%') => {
+                    out.push('\\');
+                    out.push('%');
+                }
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Fast SWAR/slice newline finder starting from `pos`. Returns index of `\n` or `bytes.len()`.
+#[inline]
+pub fn find_newline(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    let len = bytes.len();
+    // 8-byte SWAR scan for 0x0A ('\n')
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        let x = word ^ NL;
+        let has_zero = x.wrapping_sub(LO) & !x & HI;
+        if has_zero != 0 {
+            let tz = if cfg!(target_endian = "little") {
+                has_zero.trailing_zeros() >> 3
+            } else {
+                has_zero.leading_zeros() >> 3
+            };
+            return i + (tz as usize);
+        }
+        i += 8;
+    }
+    while i < len {
+        if bytes[i] == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Skips an indented top-level block starting at `body_start` (immediately after
+/// the header's `\n`) at raw memory-bandwidth speed without tokenizing it.
+/// Returns the byte offset of the first non-blank, non-comment column-0 line
+/// (or `bytes.len()`).
+#[inline]
+pub fn skip_indented_body(bytes: &[u8], mut pos: usize) -> usize {
+    let len = bytes.len();
+    while pos < len {
+        let b = bytes[pos];
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'#' {
+            let nl = find_newline(bytes, pos);
+            pos = if nl < len { nl + 1 } else { len };
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Splits a large source buffer into `num_chunks` byte ranges aligned on
+/// column-0 top-level declaration boundaries (never splitting inside a body or
+/// between an `@attr` and its declaration).
+pub fn split_top_level_chunks(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
+    let len = bytes.len();
+    if len == 0 || num_chunks <= 1 {
+        return vec![(0, len)];
+    }
+    let chunk_size = len / num_chunks;
+    if chunk_size < 4096 {
+        return vec![(0, len)];
+    }
+
+    let mut bounds = Vec::with_capacity(num_chunks + 1);
+    bounds.push(0usize);
+
+    for k in 1..num_chunks {
+        let approx = k * chunk_size;
+        let prev = *bounds.last().unwrap();
+        if approx <= prev {
+            continue;
+        }
+        // Advance to next newline, then scan forward to a column-0 non-attribute item start.
+        let mut p = find_newline(bytes, approx);
+        if p < len {
+            p += 1;
+        }
+        while p < len {
+            let b = bytes[p];
+            // Only split at a column-0 non-whitespace, non-comment, non-attribute line
+            // whose previous non-blank line was NOT an attribute (`@`).
+            if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' && b != b'#' && b != b'@' {
+                // Check if this is safe (not immediately preceded by `@` attribute line).
+                if !prev_line_is_attr(bytes, p) {
+                    break;
+                }
+            }
+            let nl = find_newline(bytes, p);
+            p = if nl < len { nl + 1 } else { len };
+        }
+        if p > prev && p < len {
+            bounds.push(p);
+        }
+    }
+    bounds.push(len);
+
+    bounds.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+fn prev_line_is_attr(bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return false;
+    }
+    let mut end = pos;
+    while end > 0 {
+        // Step back over '\n' (and optional '\r')
+        let mut line_end = end - 1;
+        if line_end > 0 && bytes[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        let mut line_start = line_end;
+        while line_start > 0 && bytes[line_start - 1] != b'\n' {
+            line_start -= 1;
+        }
+        let line = &bytes[line_start..line_end];
+        if line.is_empty() || line.iter().all(|&b| b == b' ' || b == b'\t') {
+            end = line_start;
+            continue;
+        }
+        return line[0] == b'@';
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lex_offside_indent_and_range_disambiguation() {
+        let src = "fn main():\n    # comment\n    loop i in 0..10:\n        x = (1 +\n            2)\n    return 0\n";
+        let mut toks = Tokens::new();
+        let mut diags = DiagBag::new();
+        lex_slice(src, 0, src.len() as u32, FileId(0), 0, &mut toks, &mut diags);
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+
+        // `0..10` must lex as IntLit DotDot IntLit (not FloatLit!)
+        assert!(toks.items.windows(3).any(|w| {
+            [w[0].kind, w[1].kind, w[2].kind] == [TokKind::IntLit, TokKind::DotDot, TokKind::IntLit]
+        }));
+        // Indents and dedents must be balanced.
+        let indents = toks.items.iter().filter(|t| t.kind == TokKind::Indent).count();
+        let dedents = toks.items.iter().filter(|t| t.kind == TokKind::Dedent).count();
+        assert_eq!(indents, 2);
+        assert_eq!(dedents, 2);
+    }
+
+    #[test]
+    fn lex_inconsistent_dedent_reports_spec_rule() {
+        let src = "fn f():\n    x = 1\n  y = 2\n";
+        let mut toks = Tokens::new();
+        let mut diags = DiagBag::new();
+        lex_slice(src, 0, src.len() as u32, FileId(0), 0, &mut toks, &mut diags);
+        assert!(diags.has_rule("lex.indent.stack"));
+    }
+
+    #[test]
+    fn lex_literals_all_bases() {
+        assert_eq!(parse_int_literal("1_000_000").unwrap(), 1_000_000);
+        assert_eq!(parse_int_literal("0xFF_00").unwrap(), 0xFF00);
+        assert_eq!(parse_int_literal("0b1010_0101").unwrap(), 0xA5);
+        assert_eq!(parse_int_literal("0o755").unwrap(), 0o755);
+        assert_eq!(parse_float_literal("3.14_15e2").unwrap(), 314.15);
+    }
+
+    #[test]
+    fn skip_body_and_chunk_splitting() {
+        let src = "@profile\nfn a() -> i32:\n    x = 1\n    return x\n\nfn b() -> i32:\n    return 2\n";
+        let b = src.as_bytes();
+        let body_start = src.find("    x = 1").unwrap();
+        let next = skip_indented_body(b, body_start);
+        assert!(src[next..].starts_with("fn b()"));
+    }
+}

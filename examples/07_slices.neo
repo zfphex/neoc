@@ -1,39 +1,34 @@
-struct SliceHolder:
-    ptr: i64
-    len: i64
-
-struct Buffer:
-    a: i32
-    b: i32
-    c: i32
-    d: i32
-
 fn sum_slice(data: [i32]) -> i32:
     mut total: i32 = 0
-    loop i in 0..data.len():
+    loop i in 0..data.len:
         total += data[i]
-    total
+    return total
 
 fn subslice_and_sum(data: [i32]) -> i32:
     sub = data[1..4]
     mut total: i32 = 0
-    loop i in 0..sub.len():
+    loop i in 0..sub.len:
         total += sub[i]
-    total
+    return total
 
 fn subslice_iter(data: [i32]) -> i32:
     mut total: i32 = 0
-    loop i in data[1..4]:
-        total += i
-    total
+    loop v in data[1..4]:
+        total += v
+    return total
 
 fn main() -> i32:
-    buf = Buffer(a: 10, b: 20, c: 30, d: 40)
-    s = SliceHolder(ptr: buf, len: 4)
+    mut buf = Vec[i32]()
+    buf.push(10)
+    buf.push(20)
+    buf.push(30)
+    buf.push(40)
+
+    s = buf.as_slice()
     res1 = sum_slice(s)
     res2 = subslice_and_sum(s)
     res3 = subslice_iter(s)
     print(res1)
     print(res2)
     print(res3)
-    res1 + res2 + res3
+    return res1 + res2 + res3

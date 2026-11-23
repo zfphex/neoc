@@ -1,15 +1,11 @@
-enum Result:
-    Ok(i32)
-    Err(i32)
-
-fn try_divide(a: i32, b: i32) -> Result:
+fn try_divide(a: i32, b: i32) -> Result[i32, i32]:
     if b == 0:
         return Result.Err(1)
-    Result.Ok(a / b)
+    return Result.Ok(a / b)
 
-fn compute_flow(x: i32, y: i32) -> Result:
+fn compute_flow(x: i32, y: i32) -> Result[i32, i32]:
     v = try_divide(x, y)?
-    Result.Ok(v + 5)
+    return Result.Ok(v + 5)
 
 fn main() -> i32:
     add = 10 + 5
@@ -37,4 +33,4 @@ fn main() -> i32:
     print(rem)
     print(val1)
     print(val2)
-    val1 + val2
+    return val1 + val2

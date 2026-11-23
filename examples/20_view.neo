@@ -1,37 +1,32 @@
-# 20_view.neo - Sub-Table Views and Safe Projections
-# Demonstrates defining a 'view' that projects a subset of columns from a table.
-# Systems can take views as parameters; the compiler verifies column masks at compile-time,
-# ensuring zero-copy projection while guaranteeing no access to unprojected columns.
+# 20_view.neo - Structural Table Views and Zero-Copy Projections (`spec/07`)
 
-struct Vec2:
-    x: f32
-    y: f32
+struct Asteroid:
+    id: i32 = 0
+    mass: f32 = 1.0
+    pos_x: f32 = 0.0
+    pos_y: f32 = 0.0
+    vel_x: f32 = 4.0
+    vel_y: f32 = 6.0
 
-table Asteroids(cap = 1024):
-    id: i32
-    mass: f32
-    pos: Vec2
-    vel: Vec2
-
-# View projecting only pos and vel columns (masks out id and mass)
+# View projecting only position & velocity columns (masks out id and mass)
 view Moving:
-    pos: Vec2
-    vel: Vec2
+    pos_x: f32
+    pos_y: f32
+    vel_x: f32
+    vel_y: f32
 
-# A system accepting a Moving view: can only touch pos and vel!
-# Attempting to access columns outside 'Moving' (like m.mass) generates a compile error.
 sys step_moving(mut m: Moving, dt: f32):
-    loop i in 0..10:
-        m.pos.x[i] += m.vel.x[i] * dt
-        m.pos.y[i] += m.vel.y[i] * dt
+    loop i in m.rows:
+        m.pos_x[i] += m.vel_x[i] * dt
+        m.pos_y[i] += m.vel_y[i] * dt
 
 fn main() -> i32:
-    # Create an Asteroids table with full columns (id, mass, pos, vel)
-    a = Asteroids(cap = 64)
+    mut a = Table[Asteroid]()
+    a.push(Asteroid(id: 1, pos_x: 10.0, pos_y: 20.0, ..default))
 
-    # Calling step_moving with the Asteroids table is zero-copy:
-    # The Asteroids table is compatible with the Moving view projection.
-    step_moving(a, 0.016)
+    # Zero-monomorphization structural coercion: Table[Asteroid] -> Moving view
+    step_moving(a, 0.5)
 
-    print(1)
+    print(a.pos_x[0]) # 12
+    print(a.pos_y[0]) # 23
     return 0

@@ -4,25 +4,24 @@ enum Status:
     Paused
     Completed(i32)
 
-# 1. Match as a concise expression returning directly
+# 1. Match as a concise expression returning directly (`spec/05`)
 fn get_status_code(s: Status) -> i32:
     return match s:
         Status.Pending: 100
         Status.Active: 200
         Status.Paused: 300
-        Status.Completed(code) => code
+        Status.Completed(code): code
 
-# 2. Single-line and chained if-expressions (ternary style)
+# 2. Single-line and chained if-expressions
 fn clamp_val(val: i32, min_v: i32, max_v: i32) -> i32:
     return if val < min_v: min_v else if val > max_v: max_v else: val
 
-# 3. Real-world animation factor calculation:
-# Eliminates mutable variables and if/else cascades into pure immutable expressions
+# 3. Real-world animation factor calculation
 fn ease_factor(ease_type: i32, t: f32) -> f32:
     factor = match ease_type:
         1: t * t
         2: t * (2.0 - t)
-        3 => t * t * (3.0 - 2.0 * t)
+        3: t * t * (3.0 - 2.0 * t)
         _: t
     return factor
 
@@ -34,33 +33,28 @@ fn get_discount(tier: i32, is_vip: bool) -> i32:
         match tier:
             1: 5
             2: 10
-            3 => 20
+            3: 20
             _: 0
     return rate
 
 fn main() -> i32:
-    # Direct match expression assignment (supports => and :)
     status = Status.Completed(204)
     code = get_status_code(status)
     print(code) # 204
 
-    # Single-line if-else expression (ternary)
     a = 15
     b = 42
     max_ab = if a > b: a else: b
     print(max_ab) # 42
 
-    # Chained if-expression
     clamped = clamp_val(150, 0, 100)
     print(clamped) # 100
 
-    # If-expression directly inside function call arguments
     res = clamp_val(if a < b: 50 else: 500, 0, 100)
     print(res) # 50
 
-    # Pure expression match on floats
     f = ease_factor(2, 0.5)
-    print((f * 1000.0) as i32) # 750 (0.5 * 1.5 = 0.75)
+    print((f * 1000.0) as i32) # 750
 
     disc_norm = get_discount(2, false)
     print(disc_norm) # 10
@@ -68,4 +62,4 @@ fn main() -> i32:
     disc_vip = get_discount(2, true)
     print(disc_vip) # 30
 
-    return code + max_ab + clamped + res + disc_norm + disc_vip
+    return 0

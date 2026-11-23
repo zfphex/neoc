@@ -1,0 +1,1262 @@
+//! Single flat typed SSA IR (`IrFunc`), IR Builder, Printer,
+//! Firewall #1 (`verify_ir`), and Firewall #3 (`interp_ir` reference oracle).
+//!
+//! Design goals:
+//! - One contiguous `Vec<Inst>` per function (blocks are `(inst_start, inst_len)` ranges:
+//!   zero per-block heap allocations).
+//! - Basic-block parameters instead of phi nodes.
+//! - Direct support for 128-bit vector types (`V128`) for Phase 4 `@simd` and `sys`.
+
+use std::fmt::Write as _;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ValueId(pub u32);
+
+impl ValueId {
+    pub const NONE: Self = Self(u32::MAX);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlockId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SlotId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DataId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum V128Lane {
+    I8x16,
+    I16x8,
+    I32x4,
+    I64x2,
+    F32x4,
+    F64x2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum IrType {
+    #[default]
+    Void,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    Ptr,
+    V128(V128Lane),
+}
+
+impl IrType {
+    #[inline]
+    pub const fn is_int(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Ptr)
+    }
+
+    #[inline]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+
+    #[inline]
+    pub const fn is_64(self) -> bool {
+        matches!(self, Self::I64 | Self::F64 | Self::Ptr)
+    }
+
+    #[inline]
+    pub const fn byte_size(self) -> u32 {
+        match self {
+            Self::Void => 0,
+            Self::I8 => 1,
+            Self::I16 => 2,
+            Self::I32 | Self::F32 => 4,
+            Self::I64 | Self::F64 | Self::Ptr => 8,
+            Self::V128(_) => 16,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ICmpCond {
+    Eq,
+    Ne,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+}
+
+impl ICmpCond {
+    pub const fn invert(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Slt => Self::Sge,
+            Self::Sle => Self::Sgt,
+            Self::Sgt => Self::Sle,
+            Self::Sge => Self::Slt,
+            Self::Ult => Self::Uge,
+            Self::Ule => Self::Ugt,
+            Self::Ugt => Self::Ule,
+            Self::Uge => Self::Ult,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FCmpCond {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ArgRange {
+    pub start: u32,
+    pub len: u16,
+}
+
+impl ArgRange {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub fn as_usize(self) -> std::ops::Range<usize> {
+        self.start as usize..(self.start as usize + self.len as usize)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Nop,
+    ConstInt(i64),
+    ConstFloat(u64), // f64/f32 bits
+    Copy(ValueId),
+
+    // Integer ALU
+    Add(ValueId, ValueId),
+    Sub(ValueId, ValueId),
+    Mul(ValueId, ValueId),
+    SDiv(ValueId, ValueId),
+    UDiv(ValueId, ValueId),
+    SRem(ValueId, ValueId),
+    URem(ValueId, ValueId),
+    And(ValueId, ValueId),
+    Or(ValueId, ValueId),
+    Xor(ValueId, ValueId),
+    Shl(ValueId, ValueId),
+    LShr(ValueId, ValueId),
+    AShr(ValueId, ValueId),
+    Neg(ValueId),
+    Not(ValueId),
+
+    // Float ALU
+    FAdd(ValueId, ValueId),
+    FSub(ValueId, ValueId),
+    FMul(ValueId, ValueId),
+    FDiv(ValueId, ValueId),
+    FNeg(ValueId),
+
+    // Comparisons (produce I8 0/1)
+    ICmp(ICmpCond, ValueId, ValueId),
+    FCmp(FCmpCond, ValueId, ValueId),
+
+    // Conversions
+    SExt(ValueId),
+    ZExt(ValueId),
+    Trunc(ValueId),
+    IntToFloat { src: ValueId, signed: bool },
+    FloatToInt { src: ValueId, signed: bool },
+    FloatCast(ValueId),
+
+    // Memory & Static Data
+    SlotAddr(SlotId),
+    DataAddr(DataId),
+    Load { ptr: ValueId, offset: i32 },
+    Store { ptr: ValueId, offset: i32, val: ValueId },
+    Memcpy { dst: ValueId, src: ValueId, size: u32 },
+
+    // 128-bit SIMD Vector Ops (`@simd` & `sys` kernels)
+    /// Loads 16 bytes from `[ptr + offset]` into a `V128` register.
+    VLoad { ptr: ValueId, offset: i32 },
+    /// Stores 16 bytes from a `V128` register to `[ptr + offset]`.
+    VStore { ptr: ValueId, offset: i32, val: ValueId },
+    /// Broadcasts a scalar `f32`/`i32` into all 4 lanes of a `V128`.
+    VSplat(ValueId),
+    VAdd(ValueId, ValueId),
+    VSub(ValueId, ValueId),
+    VMul(ValueId, ValueId),
+    VDiv(ValueId, ValueId),
+    /// Lane-wise equality mask (each lane all-1s or all-0s) / 16B whole-vector eq (`I8` 0/1).
+    VEq(ValueId, ValueId),
+    /// Lane-wise select: `(mask & a) | (~mask & b)` (`where` lane masking in `sys`).
+    VSelect { mask: ValueId, a: ValueId, b: ValueId },
+    /// Lane-wise compare producing a `V128` lane mask.
+    VCmp(ICmpCond, ValueId, ValueId),
+    /// Deterministic tree horizontal sum of 4x `f32` or 4x `i32` lanes.
+    VReduceAdd(ValueId),
+
+    // Calls, Multi-Return Reads & Traps
+    Call { target_fn: u32, args: ArgRange },
+    CallRuntime { func: crate::runtime::RuntimeFn, args: ArgRange },
+    /// Reads secondary return register `idx` (1..4) immediately after `Op::Call`.
+    CallRet(u8),
+    Trap,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Inst {
+    pub dst: ValueId,
+    pub ty: IrType,
+    pub op: Op,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Term {
+    None,
+    Br {
+        target: BlockId,
+        args: ArgRange,
+    },
+    BrIf {
+        cond: ValueId,
+        then_bb: BlockId,
+        then_args: ArgRange,
+        else_bb: BlockId,
+        else_args: ArgRange,
+    },
+    Ret(ArgRange),
+    TailCall {
+        target_fn: u32,
+        args: ArgRange,
+    },
+    Unreachable,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Block {
+    pub params_start: u32,
+    pub params_len: u16,
+    pub insts_start: u32,
+    pub insts_len: u32,
+    pub term: Term,
+}
+
+impl Block {
+    #[inline]
+    pub fn params_range(&self) -> std::ops::Range<usize> {
+        self.params_start as usize..(self.params_start as usize + self.params_len as usize)
+    }
+
+    #[inline]
+    pub fn insts_range(&self) -> std::ops::Range<usize> {
+        self.insts_start as usize..(self.insts_start as usize + self.insts_len as usize)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StackSlot {
+    pub size: u32,
+    pub align: u32,
+}
+
+/// Flat per-function SSA IR reusable inside `WorkerScratch`.
+#[derive(Clone, Debug, Default)]
+pub struct IrFunc {
+    pub fn_id: u32,
+    pub ret_types: Vec<IrType>,
+    pub param_types: Vec<IrType>,
+    pub value_types: Vec<IrType>,
+    pub block_params: Vec<ValueId>,
+    pub insts: Vec<Inst>,
+    pub args: Vec<ValueId>,
+    pub blocks: Vec<Block>,
+    pub slots: Vec<StackSlot>,
+}
+
+impl IrFunc {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.fn_id = 0;
+        self.ret_types.clear();
+        self.param_types.clear();
+        self.value_types.clear();
+        self.block_params.clear();
+        self.insts.clear();
+        self.args.clear();
+        self.blocks.clear();
+        self.slots.clear();
+    }
+
+    #[inline]
+    pub fn val_ty(&self, v: ValueId) -> IrType {
+        self.value_types[v.0 as usize]
+    }
+
+    #[inline]
+    pub fn new_value(&mut self, ty: IrType) -> ValueId {
+        let id = ValueId(self.value_types.len() as u32);
+        self.value_types.push(ty);
+        id
+    }
+
+    pub fn new_slot(&mut self, size: u32, align: u32) -> SlotId {
+        let id = SlotId(self.slots.len() as u32);
+        self.slots.push(StackSlot {
+            size,
+            align: align.max(1),
+        });
+        id
+    }
+
+    pub fn push_args(&mut self, vals: &[ValueId]) -> ArgRange {
+        let start = self.args.len() as u32;
+        self.args.extend_from_slice(vals);
+        ArgRange {
+            start,
+            len: vals.len() as u16,
+        }
+    }
+
+    /// Creates a new basic block with the given parameter types.
+    /// The block's instructions are attached when `begin_block` is called.
+    pub fn create_block(&mut self, param_tys: &[IrType]) -> BlockId {
+        let params_start = self.block_params.len() as u32;
+        for &ty in param_tys {
+            let v = self.new_value(ty);
+            self.block_params.push(v);
+        }
+        let bid = BlockId(self.blocks.len() as u32);
+        self.blocks.push(Block {
+            params_start,
+            params_len: param_tys.len() as u16,
+            insts_start: 0,
+            insts_len: 0,
+            term: Term::None,
+        });
+        bid
+    }
+
+    /// Starts emitting contiguous instructions into `bb`.
+    pub fn begin_block(&mut self, bb: BlockId) {
+        let start = self.insts.len() as u32;
+        self.blocks[bb.0 as usize].insts_start = start;
+        self.blocks[bb.0 as usize].insts_len = 0;
+    }
+
+    /// Appends one instruction to the currently open block `bb`.
+    #[inline]
+    pub fn push_inst(&mut self, bb: BlockId, ty: IrType, op: Op) -> ValueId {
+        let dst = if ty == IrType::Void {
+            ValueId::NONE
+        } else {
+            self.new_value(ty)
+        };
+        debug_assert_eq!(
+            self.blocks[bb.0 as usize].insts_start + self.blocks[bb.0 as usize].insts_len,
+            self.insts.len() as u32,
+            "blocks must be populated contiguously"
+        );
+        self.insts.push(Inst { dst, ty, op });
+        self.blocks[bb.0 as usize].insts_len += 1;
+        dst
+    }
+
+    #[inline]
+    pub fn set_term(&mut self, bb: BlockId, term: Term) {
+        self.blocks[bb.0 as usize].term = term;
+    }
+
+    #[inline]
+    pub fn block_param(&self, bb: BlockId, idx: usize) -> ValueId {
+        let b = &self.blocks[bb.0 as usize];
+        self.block_params[b.params_start as usize + idx]
+    }
+
+    #[inline]
+    pub fn block_params(&self, bb: BlockId) -> &[ValueId] {
+        let b = &self.blocks[bb.0 as usize];
+        &self.block_params[b.params_range()]
+    }
+
+    /// Visits every `ValueId` used as an input by `op`.
+    #[inline]
+    pub fn for_each_op_use(&self, op: Op, mut f: impl FnMut(ValueId)) {
+        match op {
+            Op::Nop
+            | Op::ConstInt(_)
+            | Op::ConstFloat(_)
+            | Op::SlotAddr(_)
+            | Op::DataAddr(_)
+            | Op::CallRet(_)
+            | Op::Trap => {}
+            Op::Copy(a)
+            | Op::Neg(a)
+            | Op::Not(a)
+            | Op::FNeg(a)
+            | Op::SExt(a)
+            | Op::ZExt(a)
+            | Op::Trunc(a)
+            | Op::IntToFloat { src: a, .. }
+            | Op::FloatToInt { src: a, .. }
+            | Op::FloatCast(a)
+            | Op::Load { ptr: a, .. }
+            | Op::VLoad { ptr: a, .. }
+            | Op::VSplat(a)
+            | Op::VReduceAdd(a) => f(a),
+            Op::Add(a, b)
+            | Op::Sub(a, b)
+            | Op::Mul(a, b)
+            | Op::SDiv(a, b)
+            | Op::UDiv(a, b)
+            | Op::SRem(a, b)
+            | Op::URem(a, b)
+            | Op::And(a, b)
+            | Op::Or(a, b)
+            | Op::Xor(a, b)
+            | Op::Shl(a, b)
+            | Op::LShr(a, b)
+            | Op::AShr(a, b)
+            | Op::FAdd(a, b)
+            | Op::FSub(a, b)
+            | Op::FMul(a, b)
+            | Op::FDiv(a, b)
+            | Op::ICmp(_, a, b)
+            | Op::FCmp(_, a, b)
+            | Op::Store { ptr: a, val: b, .. }
+            | Op::Memcpy { dst: a, src: b, .. }
+            | Op::VStore { ptr: a, val: b, .. }
+            | Op::VAdd(a, b)
+            | Op::VSub(a, b)
+            | Op::VMul(a, b)
+            | Op::VDiv(a, b)
+            | Op::VEq(a, b)
+            | Op::VCmp(_, a, b) => {
+                f(a);
+                f(b);
+            }
+            Op::VSelect { mask, a, b } => {
+                f(mask);
+                f(a);
+                f(b);
+            }
+            Op::Call { args, .. } | Op::CallRuntime { args, .. } => {
+                for &a in &self.args[args.as_usize()] {
+                    f(a);
+                }
+            }
+        }
+    }
+
+    /// Visits every `ValueId` used by `term`.
+    #[inline]
+    pub fn for_each_term_use(&self, term: Term, mut f: impl FnMut(ValueId)) {
+        match term {
+            Term::None | Term::Unreachable => {}
+            Term::Br { args, .. } | Term::TailCall { args, .. } | Term::Ret(args) => {
+                for &a in &self.args[args.as_usize()] {
+                    f(a);
+                }
+            }
+            Term::BrIf {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                f(cond);
+                for &a in &self.args[then_args.as_usize()] {
+                    f(a);
+                }
+                for &a in &self.args[else_args.as_usize()] {
+                    f(a);
+                }
+            }
+        }
+    }
+
+    /// Pretty-prints `IrFunc` for debugging and verifier error reports.
+    pub fn dump(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "fn #{} -> {:?}:", self.fn_id, self.ret_types);
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let _ = write!(s, "  bb{bi}(");
+            for (pi, &v) in self.block_params[b.params_range()].iter().enumerate() {
+                if pi > 0 {
+                    s.push_str(", ");
+                }
+                let _ = write!(s, "v{}:{:?}", v.0, self.val_ty(v));
+            }
+            s.push_str("):\n");
+            for inst in &self.insts[b.insts_range()] {
+                if inst.dst != ValueId::NONE {
+                    let _ = write!(s, "    v{}:{:?} = ", inst.dst.0, inst.ty);
+                } else {
+                    s.push_str("    ");
+                }
+                let _ = writeln!(s, "{:?}", inst.op);
+            }
+            let _ = writeln!(s, "    {:?}", b.term);
+        }
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Firewall #1: Mandatory IR Verifier (`verify_ir`)
+// ---------------------------------------------------------------------------
+
+/// Verifies structural, type, and SSA invariants of `func`.
+/// Runs in debug/test builds after lowering AND after every IR optimization pass.
+pub fn verify_ir(func: &IrFunc) -> Result<(), String> {
+    if func.blocks.is_empty() {
+        return Err("IrFunc has no entry block".into());
+    }
+    let nvals = func.value_types.len();
+    let mut def_count = vec![0u32; nvals];
+
+    // Check entry block params match function signature.
+    let entry = &func.blocks[0];
+    if entry.params_len as usize != func.param_types.len() {
+        return Err(format!(
+            "entry block param count ({}) != param_types ({})",
+            entry.params_len,
+            func.param_types.len()
+        ));
+    }
+    for (i, &v) in func.block_params[entry.params_range()].iter().enumerate() {
+        if func.val_ty(v) != func.param_types[i] {
+            return Err(format!("entry param {i} type mismatch"));
+        }
+    }
+
+    // Track single definition for every SSA value.
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for &v in &func.block_params[b.params_range()] {
+            if (v.0 as usize) >= nvals {
+                return Err(format!("bb{bi}: param v{} out of range", v.0));
+            }
+            def_count[v.0 as usize] += 1;
+        }
+        let end = (b.insts_start as usize) + (b.insts_len as usize);
+        if end > func.insts.len() {
+            return Err(format!("bb{bi}: inst slice out of bounds"));
+        }
+        for inst in &func.insts[b.insts_range()] {
+            if inst.dst != ValueId::NONE {
+                if (inst.dst.0 as usize) >= nvals {
+                    return Err(format!("bb{bi}: dst v{} out of range", inst.dst.0));
+                }
+                if func.val_ty(inst.dst) != inst.ty {
+                    return Err(format!("bb{bi}: dst v{} type mismatch", inst.dst.0));
+                }
+                def_count[inst.dst.0 as usize] += 1;
+            }
+            // Validate operand types & existence.
+            let mut err: Option<String> = None;
+            func.for_each_op_use(inst.op, |u| {
+                if (u.0 as usize) >= nvals {
+                    err = Some(format!("bb{bi}: use of out-of-range v{}", u.0));
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            verify_inst_types(func, bi, inst)?;
+        }
+
+        // Verify terminator & edge argument counts/types.
+        match b.term {
+            Term::None => return Err(format!("bb{bi}: missing terminator")),
+            Term::Unreachable => {}
+            Term::Ret(args) => {
+                let rvals = &func.args[args.as_usize()];
+                if rvals.len() != func.ret_types.len() {
+                    return Err(format!(
+                        "bb{bi}: ret arity {} != expected {}",
+                        rvals.len(),
+                        func.ret_types.len()
+                    ));
+                }
+                for (i, (&v, &rt)) in rvals.iter().zip(&func.ret_types).enumerate() {
+                    if func.val_ty(v) != rt {
+                        return Err(format!(
+                            "bb{bi}: ret[{i}] v{} has type {:?}, expected {:?}",
+                            v.0,
+                            func.val_ty(v),
+                            rt
+                        ));
+                    }
+                }
+            }
+            Term::Br { target, args } => verify_edge(func, bi, target, args)?,
+            Term::BrIf {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                if !func.val_ty(cond).is_int() {
+                    return Err(format!("bb{bi}: br_if cond v{} must be integer/bool", cond.0));
+                }
+                verify_edge(func, bi, then_bb, then_args)?;
+                verify_edge(func, bi, else_bb, else_args)?;
+            }
+            Term::TailCall { args, .. } => {
+                for &a in &func.args[args.as_usize()] {
+                    if (a.0 as usize) >= nvals {
+                        return Err(format!("bb{bi}: tail_call arg v{} out of range", a.0));
+                    }
+                }
+            }
+        }
+    }
+
+    for (vi, &cnt) in def_count.iter().enumerate() {
+        if cnt > 1 {
+            return Err(format!("SSA violation: v{vi} defined {cnt} times"));
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String> {
+    let check_bin = |a: ValueId, b: ValueId, expect_float: bool| -> Result<(), String> {
+        let ta = func.val_ty(a);
+        let tb = func.val_ty(b);
+        let ptr_add = matches!(inst.op, Op::Add(..))
+            && ta == IrType::Ptr
+            && matches!(tb, IrType::I64 | IrType::Ptr)
+            && inst.ty == IrType::Ptr;
+        if !ptr_add && (ta != tb || ta != inst.ty) {
+            return Err(format!(
+                "bb{bi}: binary op {:?} type mismatch ({ta:?}, {tb:?} -> {:?})",
+                inst.op, inst.ty
+            ));
+        }
+        if expect_float && !ta.is_float() {
+            return Err(format!("bb{bi}: float op on non-float {ta:?}"));
+        }
+        if !expect_float && !ta.is_int() {
+            return Err(format!("bb{bi}: int op on non-int {ta:?}"));
+        }
+        Ok(())
+    };
+
+    match inst.op {
+        Op::Add(a, b)
+        | Op::Sub(a, b)
+        | Op::Mul(a, b)
+        | Op::SDiv(a, b)
+        | Op::UDiv(a, b)
+        | Op::SRem(a, b)
+        | Op::URem(a, b)
+        | Op::And(a, b)
+        | Op::Or(a, b)
+        | Op::Xor(a, b)
+        | Op::Shl(a, b)
+        | Op::LShr(a, b)
+        | Op::AShr(a, b) => check_bin(a, b, false)?,
+        Op::FAdd(a, b) | Op::FSub(a, b) | Op::FMul(a, b) | Op::FDiv(a, b) => {
+            check_bin(a, b, true)?;
+        }
+        Op::ICmp(_, a, b) => {
+            if func.val_ty(a) != func.val_ty(b) || !func.val_ty(a).is_int() {
+                return Err(format!("bb{bi}: icmp operand type mismatch"));
+            }
+            if inst.ty != IrType::I8 {
+                return Err(format!("bb{bi}: icmp must produce I8"));
+            }
+        }
+        Op::FCmp(_, a, b) => {
+            if func.val_ty(a) != func.val_ty(b) || !func.val_ty(a).is_float() {
+                return Err(format!("bb{bi}: fcmp operand type mismatch"));
+            }
+            if inst.ty != IrType::I8 {
+                return Err(format!("bb{bi}: fcmp must produce I8"));
+            }
+        }
+        Op::Copy(a) => {
+            if func.val_ty(a) != inst.ty {
+                return Err(format!("bb{bi}: copy type mismatch"));
+            }
+        }
+        Op::SlotAddr(slot) => {
+            if (slot.0 as usize) >= func.slots.len() {
+                return Err(format!("bb{bi}: invalid stack slot {}", slot.0));
+            }
+            if inst.ty != IrType::Ptr {
+                return Err(format!("bb{bi}: slot_addr must produce Ptr"));
+            }
+        }
+        Op::Load { ptr, .. } => {
+            if func.val_ty(ptr) != IrType::Ptr {
+                return Err(format!("bb{bi}: load ptr must have type Ptr"));
+            }
+        }
+        Op::Store { ptr, .. } => {
+            if func.val_ty(ptr) != IrType::Ptr {
+                return Err(format!("bb{bi}: store ptr must have type Ptr"));
+            }
+        }
+        Op::Memcpy { dst, src, .. } => {
+            if func.val_ty(dst) != IrType::Ptr || func.val_ty(src) != IrType::Ptr {
+                return Err(format!("bb{bi}: memcpy operands must have type Ptr"));
+            }
+        }
+        Op::DataAddr(_) => {
+            if inst.ty != IrType::Ptr {
+                return Err(format!("bb{bi}: data_addr must produce Ptr"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn verify_edge(func: &IrFunc, from_bb: usize, target: BlockId, args: ArgRange) -> Result<(), String> {
+    let tb = func
+        .blocks
+        .get(target.0 as usize)
+        .ok_or_else(|| format!("bb{from_bb}: invalid branch target bb{}", target.0))?;
+    if tb.params_len != args.len {
+        return Err(format!(
+            "bb{from_bb} -> bb{}: passed {} args, target expects {}",
+            target.0, args.len, tb.params_len
+        ));
+    }
+    for (i, (&arg, &param)) in func.args[args.as_usize()]
+        .iter()
+        .zip(&func.block_params[tb.params_range()])
+        .enumerate()
+    {
+        if func.val_ty(arg) != func.val_ty(param) {
+            return Err(format!(
+                "bb{from_bb} -> bb{} arg {i}: type {:?} != param type {:?}",
+                target.0,
+                func.val_ty(arg),
+                func.val_ty(param)
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Firewall #3: Whole-Program IR Interpreter (Ground-Truth Differential Oracle)
+// ---------------------------------------------------------------------------
+
+/// Executes `funcs[entry]` with `entry_args` directly on the verified IR.
+/// Used by differential tests to verify `IR Interpreter == x86-64 == AArch64`.
+pub fn interp_program(funcs: &[IrFunc], entry: usize, entry_args: &[i64]) -> Result<i64, String> {
+    interp_program_with_rodata(funcs, &[], entry, entry_args)
+}
+
+pub fn interp_program_with_rodata(
+    funcs: &[IrFunc],
+    rodata: &[Vec<u8>],
+    entry: usize,
+    entry_args: &[i64],
+) -> Result<i64, String> {
+    let mut mem = Vec::<u8>::with_capacity(64 * 1024);
+    // Reserve address 0..16 so null pointer is distinct from valid addresses.
+    mem.resize(16, 0);
+    let mut data_addrs = Vec::with_capacity(rodata.len());
+    for blob in rodata {
+        let aligned = (mem.len() + 7) & !7;
+        mem.resize(aligned, 0);
+        data_addrs.push(aligned as i64);
+        mem.extend_from_slice(blob);
+    }
+    let rets = interp_call(funcs, &data_addrs, entry, entry_args, &mut mem, 0)?;
+    Ok(rets.first().copied().unwrap_or(0))
+}
+
+fn interp_call(
+    funcs: &[IrFunc],
+    data_addrs: &[i64],
+    fn_idx: usize,
+    call_args: &[i64],
+    mem: &mut Vec<u8>,
+    depth: u32,
+) -> Result<Vec<i64>, String> {
+    if depth > 4096 {
+        return Err("IR interpreter stack overflow".into());
+    }
+    let mut cur_fn_idx = fn_idx;
+    let mut cur_args: Vec<i64> = call_args.to_vec();
+
+    'tail: loop {
+        let func = &funcs[cur_fn_idx];
+        let mem_base = mem.len();
+        let mut slot_addrs = Vec::with_capacity(func.slots.len());
+        for s in &func.slots {
+            let aligned = (mem.len() + (s.align as usize - 1)) & !(s.align as usize - 1);
+            mem.resize(aligned + s.size as usize, 0);
+            slot_addrs.push(aligned as i64);
+        }
+
+        let mut vals = vec![0i64; func.value_types.len()];
+        let mut vecs = vec![[0u32; 4]; func.value_types.len()];
+        let mut last_rets: Vec<i64> = Vec::new();
+        let entry = &func.blocks[0];
+        for (i, &p) in func.block_params[entry.params_range()].iter().enumerate() {
+            vals[p.0 as usize] = cur_args[i];
+        }
+
+        let mut bb = BlockId(0);
+        let mut step_guard = 0u64;
+        loop {
+            step_guard += 1;
+            if step_guard > 20_000_000 {
+                return Err("IR interpreter step limit exceeded".into());
+            }
+            let block = &func.blocks[bb.0 as usize];
+            for inst in &func.insts[block.insts_range()] {
+                let res = match inst.op {
+                    Op::Nop => 0,
+                    Op::ConstInt(v) => mask_int(v, inst.ty),
+                    Op::ConstFloat(bits) => bits as i64,
+                    Op::Copy(a) => vals[a.0 as usize],
+                    Op::Add(a, b) => mask_int(vals[a.0 as usize].wrapping_add(vals[b.0 as usize]), inst.ty),
+                    Op::Sub(a, b) => mask_int(vals[a.0 as usize].wrapping_sub(vals[b.0 as usize]), inst.ty),
+                    Op::Mul(a, b) => mask_int(vals[a.0 as usize].wrapping_mul(vals[b.0 as usize]), inst.ty),
+                    Op::SDiv(a, b) => {
+                        let r = sext_int(vals[b.0 as usize], inst.ty);
+                        if r == 0 {
+                            return Err("trap: division by zero".into());
+                        }
+                        mask_int(sext_int(vals[a.0 as usize], inst.ty).wrapping_div(r), inst.ty)
+                    }
+                    Op::UDiv(a, b) => {
+                        let r = zext_int(vals[b.0 as usize], inst.ty);
+                        if r == 0 {
+                            return Err("trap: division by zero".into());
+                        }
+                        mask_int((zext_int(vals[a.0 as usize], inst.ty) / r) as i64, inst.ty)
+                    }
+                    Op::SRem(a, b) => {
+                        let r = sext_int(vals[b.0 as usize], inst.ty);
+                        if r == 0 {
+                            return Err("trap: modulo by zero".into());
+                        }
+                        mask_int(sext_int(vals[a.0 as usize], inst.ty).wrapping_rem(r), inst.ty)
+                    }
+                    Op::URem(a, b) => {
+                        let r = zext_int(vals[b.0 as usize], inst.ty);
+                        if r == 0 {
+                            return Err("trap: modulo by zero".into());
+                        }
+                        mask_int((zext_int(vals[a.0 as usize], inst.ty) % r) as i64, inst.ty)
+                    }
+                    Op::And(a, b) => mask_int(vals[a.0 as usize] & vals[b.0 as usize], inst.ty),
+                    Op::Or(a, b) => mask_int(vals[a.0 as usize] | vals[b.0 as usize], inst.ty),
+                    Op::Xor(a, b) => mask_int(vals[a.0 as usize] ^ vals[b.0 as usize], inst.ty),
+                    Op::Shl(a, b) => {
+                        let sh = (vals[b.0 as usize] as u32) & if inst.ty.is_64() { 63 } else { 31 };
+                        mask_int(vals[a.0 as usize].wrapping_shl(sh), inst.ty)
+                    }
+                    Op::LShr(a, b) => {
+                        let sh = (vals[b.0 as usize] as u32) & if inst.ty.is_64() { 63 } else { 31 };
+                        mask_int((zext_int(vals[a.0 as usize], inst.ty).wrapping_shr(sh)) as i64, inst.ty)
+                    }
+                    Op::AShr(a, b) => {
+                        let sh = (vals[b.0 as usize] as u32) & if inst.ty.is_64() { 63 } else { 31 };
+                        mask_int(sext_int(vals[a.0 as usize], inst.ty).wrapping_shr(sh), inst.ty)
+                    }
+                    Op::Neg(a) => mask_int(sext_int(vals[a.0 as usize], inst.ty).wrapping_neg(), inst.ty),
+                    Op::Not(a) => mask_int(!vals[a.0 as usize], inst.ty),
+                    Op::FAdd(a, b) => eval_fbin(vals[a.0 as usize], vals[b.0 as usize], inst.ty, |x, y| x + y),
+                    Op::FSub(a, b) => eval_fbin(vals[a.0 as usize], vals[b.0 as usize], inst.ty, |x, y| x - y),
+                    Op::FMul(a, b) => eval_fbin(vals[a.0 as usize], vals[b.0 as usize], inst.ty, |x, y| x * y),
+                    Op::FDiv(a, b) => eval_fbin(vals[a.0 as usize], vals[b.0 as usize], inst.ty, |x, y| x / y),
+                    Op::FNeg(a) => {
+                        if inst.ty == IrType::F64 {
+                            (-f64::from_bits(vals[a.0 as usize] as u64)).to_bits() as i64
+                        } else {
+                            (-f32::from_bits(vals[a.0 as usize] as u32)).to_bits() as u64 as i64
+                        }
+                    }
+                    Op::ICmp(cond, a, b) => {
+                        let ty = func.val_ty(a);
+                        let sa = sext_int(vals[a.0 as usize], ty);
+                        let sb = sext_int(vals[b.0 as usize], ty);
+                        let ua = zext_int(vals[a.0 as usize], ty);
+                        let ub = zext_int(vals[b.0 as usize], ty);
+                        let ok = match cond {
+                            ICmpCond::Eq => ua == ub,
+                            ICmpCond::Ne => ua != ub,
+                            ICmpCond::Slt => sa < sb,
+                            ICmpCond::Sle => sa <= sb,
+                            ICmpCond::Sgt => sa > sb,
+                            ICmpCond::Sge => sa >= sb,
+                            ICmpCond::Ult => ua < ub,
+                            ICmpCond::Ule => ua <= ub,
+                            ICmpCond::Ugt => ua > ub,
+                            ICmpCond::Uge => ua >= ub,
+                        };
+                        ok as i64
+                    }
+                    Op::FCmp(cond, a, b) => {
+                        let ty = func.val_ty(a);
+                        let (fa, fb) = if ty == IrType::F64 {
+                            (
+                                f64::from_bits(vals[a.0 as usize] as u64),
+                                f64::from_bits(vals[b.0 as usize] as u64),
+                            )
+                        } else {
+                            (
+                                f32::from_bits(vals[a.0 as usize] as u32) as f64,
+                                f32::from_bits(vals[b.0 as usize] as u32) as f64,
+                            )
+                        };
+                        let ok = match cond {
+                            FCmpCond::Eq => fa == fb,
+                            FCmpCond::Ne => fa != fb,
+                            FCmpCond::Lt => fa < fb,
+                            FCmpCond::Le => fa <= fb,
+                            FCmpCond::Gt => fa > fb,
+                            FCmpCond::Ge => fa >= fb,
+                        };
+                        ok as i64
+                    }
+                    Op::SExt(a) => mask_int(sext_int(vals[a.0 as usize], func.val_ty(a)), inst.ty),
+                    Op::ZExt(a) => mask_int(zext_int(vals[a.0 as usize], func.val_ty(a)) as i64, inst.ty),
+                    Op::Trunc(a) => mask_int(vals[a.0 as usize], inst.ty),
+                    Op::IntToFloat { src, signed } => {
+                        let v = if signed {
+                            sext_int(vals[src.0 as usize], func.val_ty(src)) as f64
+                        } else {
+                            zext_int(vals[src.0 as usize], func.val_ty(src)) as f64
+                        };
+                        if inst.ty == IrType::F64 {
+                            v.to_bits() as i64
+                        } else {
+                            (v as f32).to_bits() as u64 as i64
+                        }
+                    }
+                    Op::FloatToInt { src, signed } => {
+                        let fv = if func.val_ty(src) == IrType::F64 {
+                            f64::from_bits(vals[src.0 as usize] as u64)
+                        } else {
+                            f32::from_bits(vals[src.0 as usize] as u32) as f64
+                        };
+                        let iv = if signed { fv as i64 } else { (fv as u64) as i64 };
+                        mask_int(iv, inst.ty)
+                    }
+                    Op::FloatCast(a) => {
+                        if inst.ty == IrType::F64 {
+                            (f32::from_bits(vals[a.0 as usize] as u32) as f64).to_bits() as i64
+                        } else {
+                            (f64::from_bits(vals[a.0 as usize] as u64) as f32).to_bits() as u64 as i64
+                        }
+                    }
+                    Op::SlotAddr(slot) => slot_addrs[slot.0 as usize],
+                    Op::DataAddr(did) => data_addrs[did.0 as usize],
+                    Op::Load { ptr, offset } => {
+                        let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let sz = inst.ty.byte_size() as usize;
+                        let mut buf = [0u8; 8];
+                        buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
+                        i64::from_le_bytes(buf)
+                    }
+                    Op::Store { ptr, offset, val } => {
+                        let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let sz = func.val_ty(val).byte_size() as usize;
+                        let bytes = vals[val.0 as usize].to_le_bytes();
+                        mem[addr..addr + sz].copy_from_slice(&bytes[..sz]);
+                        0
+                    }
+                    Op::Memcpy { dst, src, size } => {
+                        let d = vals[dst.0 as usize] as usize;
+                        let s = vals[src.0 as usize] as usize;
+                        let n = size as usize;
+                        let tmp = mem[s..s + n].to_vec();
+                        mem[d..d + n].copy_from_slice(&tmp);
+                        0
+                    }
+                    Op::VLoad { ptr, offset } => {
+                        let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let mut lanes = [0u32; 4];
+                        for (k, lane) in lanes.iter_mut().enumerate() {
+                            let off = addr + k * 4;
+                            *lane = u32::from_le_bytes(mem[off..off + 4].try_into().unwrap());
+                        }
+                        vecs[inst.dst.0 as usize] = lanes;
+                        0
+                    }
+                    Op::VStore { ptr, offset, val } => {
+                        let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let lanes = vecs[val.0 as usize];
+                        for (k, &lane) in lanes.iter().enumerate() {
+                            let off = addr + k * 4;
+                            mem[off..off + 4].copy_from_slice(&lane.to_le_bytes());
+                        }
+                        0
+                    }
+                    Op::VSplat(a) => {
+                        let u = vals[a.0 as usize] as u32;
+                        vecs[inst.dst.0 as usize] = [u; 4];
+                        0
+                    }
+                    Op::VAdd(a, b) | Op::VSub(a, b) | Op::VMul(a, b) | Op::VDiv(a, b) => {
+                        let la = vecs[a.0 as usize];
+                        let lb = vecs[b.0 as usize];
+                        let is_f32 = matches!(inst.ty, IrType::V128(V128Lane::F32x4));
+                        let mut out = [0u32; 4];
+                        for k in 0..4 {
+                            if is_f32 {
+                                let x = f32::from_bits(la[k]);
+                                let y = f32::from_bits(lb[k]);
+                                let r = match inst.op {
+                                    Op::VAdd(..) => x + y,
+                                    Op::VSub(..) => x - y,
+                                    Op::VMul(..) => x * y,
+                                    Op::VDiv(..) => x / y,
+                                    _ => unreachable!(),
+                                };
+                                out[k] = r.to_bits();
+                            } else {
+                                let x = la[k] as i32;
+                                let y = lb[k] as i32;
+                                let r = match inst.op {
+                                    Op::VAdd(..) => x.wrapping_add(y),
+                                    Op::VSub(..) => x.wrapping_sub(y),
+                                    Op::VMul(..) => x.wrapping_mul(y),
+                                    Op::VDiv(..) => x.wrapping_div(y),
+                                    _ => unreachable!(),
+                                };
+                                out[k] = r as u32;
+                            }
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VEq(a, b) => (vecs[a.0 as usize] == vecs[b.0 as usize]) as i64,
+                    Op::VCmp(cc, a, b) => {
+                        let la = vecs[a.0 as usize];
+                        let lb = vecs[b.0 as usize];
+                        let is_f32 = matches!(func.val_ty(a), IrType::V128(V128Lane::F32x4));
+                        let mut out = [0u32; 4];
+                        for k in 0..4 {
+                            let ok = if is_f32 {
+                                let x = f32::from_bits(la[k]);
+                                let y = f32::from_bits(lb[k]);
+                                match cc {
+                                    ICmpCond::Eq => x == y,
+                                    ICmpCond::Ne => x != y,
+                                    ICmpCond::Slt | ICmpCond::Ult => x < y,
+                                    ICmpCond::Sle | ICmpCond::Ule => x <= y,
+                                    ICmpCond::Sgt | ICmpCond::Ugt => x > y,
+                                    ICmpCond::Sge | ICmpCond::Uge => x >= y,
+                                }
+                            } else {
+                                let x = la[k] as i32;
+                                let y = lb[k] as i32;
+                                match cc {
+                                    ICmpCond::Eq => x == y,
+                                    ICmpCond::Ne => x != y,
+                                    ICmpCond::Slt => x < y,
+                                    ICmpCond::Sle => x <= y,
+                                    ICmpCond::Sgt => x > y,
+                                    ICmpCond::Sge => x >= y,
+                                    ICmpCond::Ult => (x as u32) < (y as u32),
+                                    ICmpCond::Ule => (x as u32) <= (y as u32),
+                                    ICmpCond::Ugt => (x as u32) > (y as u32),
+                                    ICmpCond::Uge => (x as u32) >= (y as u32),
+                                }
+                            };
+                            out[k] = if ok { u32::MAX } else { 0 };
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VSelect { mask, a, b } => {
+                        let lm = vecs[mask.0 as usize];
+                        let la = vecs[a.0 as usize];
+                        let lb = vecs[b.0 as usize];
+                        let mut out = [0u32; 4];
+                        for k in 0..4 {
+                            out[k] = (la[k] & lm[k]) | (lb[k] & !lm[k]);
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VReduceAdd(a) => {
+                        let la = vecs[a.0 as usize];
+                        if inst.ty == IrType::F32 {
+                            // Deterministic pairwise tree reduction: (l0 + l1) + (l2 + l3)
+                            let s01 = f32::from_bits(la[0]) + f32::from_bits(la[1]);
+                            let s23 = f32::from_bits(la[2]) + f32::from_bits(la[3]);
+                            (s01 + s23).to_bits() as u64 as i64
+                        } else {
+                            let s01 = (la[0] as i32).wrapping_add(la[1] as i32);
+                            let s23 = (la[2] as i32).wrapping_add(la[3] as i32);
+                            s01.wrapping_add(s23) as u32 as i64
+                        }
+                    }
+                    Op::Call { target_fn, args } => {
+                        let cargs: Vec<i64> = func.args[args.as_usize()]
+                            .iter()
+                            .map(|a| vals[a.0 as usize])
+                            .collect();
+                        last_rets = interp_call(funcs, data_addrs, target_fn as usize, &cargs, mem, depth + 1)?;
+                        last_rets.first().copied().unwrap_or(0)
+                    }
+                    Op::CallRuntime { func: rt, args } => {
+                        let cargs: Vec<i64> = func.args[args.as_usize()]
+                            .iter()
+                            .map(|a| vals[a.0 as usize])
+                            .collect();
+                        interp_runtime(rt, &cargs)?
+                    }
+                    Op::CallRet(idx) => last_rets.get(idx as usize).copied().unwrap_or(0),
+                    Op::Trap => return Err("trap executed".into()),
+                };
+                if inst.dst != ValueId::NONE {
+                    vals[inst.dst.0 as usize] = res;
+                }
+            }
+
+            match block.term {
+                Term::Br { target, args } => {
+                    let next_vals: Vec<i64> = func.args[args.as_usize()]
+                        .iter()
+                        .map(|a| vals[a.0 as usize])
+                        .collect();
+                    let tb = &func.blocks[target.0 as usize];
+                    for (i, &p) in func.block_params[tb.params_range()].iter().enumerate() {
+                        vals[p.0 as usize] = next_vals[i];
+                    }
+                    bb = target;
+                }
+                Term::BrIf {
+                    cond,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                } => {
+                    let (target, args) = if vals[cond.0 as usize] != 0 {
+                        (then_bb, then_args)
+                    } else {
+                        (else_bb, else_args)
+                    };
+                    let next_vals: Vec<i64> = func.args[args.as_usize()]
+                        .iter()
+                        .map(|a| vals[a.0 as usize])
+                        .collect();
+                    let tb = &func.blocks[target.0 as usize];
+                    for (i, &p) in func.block_params[tb.params_range()].iter().enumerate() {
+                        vals[p.0 as usize] = next_vals[i];
+                    }
+                    bb = target;
+                }
+                Term::Ret(args) => {
+                    let out: Vec<i64> = func.args[args.as_usize()]
+                        .iter()
+                        .map(|v| vals[v.0 as usize])
+                        .collect();
+                    mem.truncate(mem_base);
+                    return Ok(out);
+                }
+                Term::TailCall { target_fn, args } => {
+                    cur_args = func.args[args.as_usize()]
+                        .iter()
+                        .map(|a| vals[a.0 as usize])
+                        .collect();
+                    mem.truncate(mem_base);
+                    cur_fn_idx = target_fn as usize;
+                    continue 'tail;
+                }
+                Term::Unreachable | Term::None => return Err("reached unreachable terminator".into()),
+            }
+        }
+    }
+}
+
+#[inline]
+fn mask_int(v: i64, ty: IrType) -> i64 {
+    match ty {
+        IrType::I8 => (v as u8) as i64,
+        IrType::I16 => (v as u16) as i64,
+        IrType::I32 => (v as u32) as i64,
+        _ => v,
+    }
+}
+
+#[inline]
+fn sext_int(v: i64, ty: IrType) -> i64 {
+    match ty {
+        IrType::I8 => (v as i8) as i64,
+        IrType::I16 => (v as i16) as i64,
+        IrType::I32 => (v as i32) as i64,
+        _ => v,
+    }
+}
+
+#[inline]
+fn zext_int(v: i64, ty: IrType) -> u64 {
+    match ty {
+        IrType::I8 => (v as u8) as u64,
+        IrType::I16 => (v as u16) as u64,
+        IrType::I32 => (v as u32) as u64,
+        _ => v as u64,
+    }
+}
+
+#[inline]
+fn eval_fbin(a: i64, b: i64, ty: IrType, f: impl FnOnce(f64, f64) -> f64) -> i64 {
+    if ty == IrType::F64 {
+        f(f64::from_bits(a as u64), f64::from_bits(b as u64)).to_bits() as i64
+    } else {
+        let r = f(
+            f32::from_bits(a as u32) as f64,
+            f32::from_bits(b as u32) as f64,
+        ) as f32;
+        r.to_bits() as u64 as i64
+    }
+}
+
+fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, String> {
+    use crate::runtime::RuntimeFn;
+    let f = |i: usize| f64::from_bits(args[i] as u64);
+    Ok(match rt {
+        RuntimeFn::MathSin => f(0).sin().to_bits() as i64,
+        RuntimeFn::MathCos => f(0).cos().to_bits() as i64,
+        RuntimeFn::MathTan => f(0).tan().to_bits() as i64,
+        RuntimeFn::MathAsin => f(0).asin().to_bits() as i64,
+        RuntimeFn::MathAcos => f(0).acos().to_bits() as i64,
+        RuntimeFn::MathAtan => f(0).atan().to_bits() as i64,
+        RuntimeFn::MathAtan2 => f(0).atan2(f(1)).to_bits() as i64,
+        RuntimeFn::MathSqrt => f(0).sqrt().to_bits() as i64,
+        RuntimeFn::MathPow => f(0).powf(f(1)).to_bits() as i64,
+        RuntimeFn::ClockCycles => crate::runtime::rt_clock_cycles() as i64,
+        RuntimeFn::ClockNanos => crate::runtime::rt_clock_nanos() as i64,
+        RuntimeFn::ClockFrequency => crate::runtime::rt_clock_frequency() as i64,
+        RuntimeFn::TimerOverhead => crate::runtime::rt_timer_overhead() as i64,
+        RuntimeFn::ProfileEnter | RuntimeFn::ProfileExit => 0,
+        RuntimeFn::PrintI64
+        | RuntimeFn::PrintF64
+        | RuntimeFn::PrintBool
+        | RuntimeFn::PrintStr
+        | RuntimeFn::PrintNewline
+        | RuntimeFn::PrintSpace => 0,
+        RuntimeFn::TrapBounds => return Err("trap: index out of bounds".into()),
+        RuntimeFn::TrapDivZero => return Err("trap: division by zero".into()),
+        _ => return Err(format!("runtime fn {rt:?} requires native execution")),
+    })
+}

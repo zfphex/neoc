@@ -1,19 +1,19 @@
-table Enemies(cap = 16):
-    health: f32
-    armor: f32
+struct Enemy:
+    health: f32 = 100.0
+    armor: f32 = 50.0
 
-fn check_handle(enemies: Enemies, h: i32) -> i32:
+fn check_handle(enemies: Table[Enemy], h: Handle[Enemy]) -> i32:
+    mut alive: i32 = 0
     if enemy in enemies[h]:
-        return 100
-    else:
-        return 0
+        alive = enemy.health as i32
+    return alive
 
 fn main() -> i32:
-    enemies = Enemies()
-    h1 = enemies.spawn()
+    mut enemies = Table[Enemy]()
+    h1 = enemies.spawn(Enemy(health: 100.0, armor: 50.0))
     r1 = check_handle(enemies, h1)
     enemies.destroy(h1)
     r2 = check_handle(enemies, h1)
     print(r1)
     print(r2)
-    r1 + r2
+    return r1 + r2

@@ -1,0 +1,938 @@
+//! Independently toggleable, O(N), semantics-preserving IR optimization passes.
+//!
+//! Invariant: every pass takes `(&mut IrFunc, &mut OptScratch)` and preserves
+//! `verify_ir`. In debug and test builds, `verify_ir` runs after every enabled pass.
+
+use crate::config::OptConfig;
+use crate::ir::*;
+
+const CSE_TABLE_SIZE: usize = 512;
+const CSE_TABLE_MASK: usize = CSE_TABLE_SIZE - 1;
+
+#[derive(Clone, Copy, Debug)]
+struct CseSlot {
+    generation: u32,
+    val: ValueId,
+    k0: u64,
+    k1: u64,
+}
+
+impl Default for CseSlot {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            val: ValueId::NONE,
+            k0: 0,
+            k1: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct OptScratch {
+    const_ints: Vec<Option<i64>>,
+    replacements: Vec<Option<ValueId>>,
+    use_counts: Vec<u32>,
+    /// Generation-stamped L1-hot fixed open-addressed CSE table (12 KB).
+    /// Clearing between basic blocks is a single `cse_gen += 1` (zero memset!).
+    cse_table: Vec<CseSlot>,
+    cse_gen: u32,
+    // Reusable SROA & LICM scratch buffers (zero per-function heap allocations!)
+    val_slot: Vec<u32>,
+    slot_block: Vec<u32>,
+    slot_ty: Vec<IrType>,
+    slot_eligible: Vec<bool>,
+    cur_slot_val: Vec<ValueId>,
+    pre_consts: Vec<(IrType, i64, ValueId)>,
+}
+
+impl Default for OptScratch {
+    fn default() -> Self {
+        Self {
+            const_ints: Vec::new(),
+            replacements: Vec::new(),
+            use_counts: Vec::new(),
+            cse_table: vec![CseSlot::default(); CSE_TABLE_SIZE],
+            cse_gen: 1,
+            val_slot: Vec::new(),
+            slot_block: Vec::new(),
+            slot_ty: Vec::new(),
+            slot_eligible: Vec::new(),
+            cur_slot_val: Vec::new(),
+            pre_consts: Vec::new(),
+        }
+    }
+}
+
+impl OptScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.const_ints.clear();
+        self.replacements.clear();
+        self.use_counts.clear();
+    }
+
+    #[inline]
+    fn next_cse_gen(&mut self) -> u32 {
+        self.cse_gen = self.cse_gen.wrapping_add(1);
+        if self.cse_gen == 0 {
+            self.cse_table.fill(CseSlot::default());
+            self.cse_gen = 1;
+        }
+        self.cse_gen
+    }
+}
+
+/// Runs all enabled IR passes according to `cfg`.
+pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
+    if cfg.sroa && !func.slots.is_empty() {
+        pass_sroa(func, scratch);
+        debug_verify(func, "sroa");
+    }
+    if cfg.const_fold && cfg.cse {
+        // Single fused forward pass doing both constant folding + algebraic simplification + local CSE!
+        pass_const_fold_and_cse(func, scratch);
+        debug_verify(func, "const_fold+cse");
+    } else {
+        if cfg.const_fold {
+            pass_const_fold(func, scratch);
+            debug_verify(func, "const_fold");
+        }
+        if cfg.cse {
+            pass_local_cse(func, scratch);
+            debug_verify(func, "cse");
+        }
+    }
+    if cfg.licm && func.blocks.len() >= 3 {
+        pass_licm(func, scratch);
+        debug_verify(func, "licm");
+    }
+    if cfg.tail_call {
+        pass_tail_call(func);
+        debug_verify(func, "tail_call");
+    }
+    if cfg.dce {
+        pass_dce(func, scratch);
+        debug_verify(func, "dce");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 0: Scalar Replacement of Aggregates (SROA, O(N))
+// ---------------------------------------------------------------------------
+// Promotes single-block, non-escaping `StackSlot`s that are only accessed via
+// direct `Load`/`Store` at offset 0 of a uniform scalar `IrType` into SSA values!
+
+fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
+    let nslots = func.slots.len();
+    let nvals = func.value_types.len();
+    if nslots == 0 {
+        return;
+    }
+
+    // Track each value -> Option<SlotId> if defined by `Op::SlotAddr(s)`.
+    scratch.val_slot.clear();
+    scratch.val_slot.resize(nvals, u32::MAX);
+    scratch.slot_block.clear();
+    scratch.slot_block.resize(nslots, u32::MAX);
+    scratch.slot_ty.clear();
+    scratch.slot_ty.resize(nslots, IrType::Void);
+    scratch.slot_eligible.clear();
+    scratch.slot_eligible.resize(nslots, true);
+
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for inst in &func.insts[b.insts_range()] {
+            if let Op::SlotAddr(sid) = inst.op {
+                let s = sid.0 as usize;
+                if inst.dst != ValueId::NONE {
+                    scratch.val_slot[inst.dst.0 as usize] = sid.0;
+                }
+                if scratch.slot_block[s] == u32::MAX {
+                    scratch.slot_block[s] = bi as u32;
+                } else if scratch.slot_block[s] != bi as u32 {
+                    scratch.slot_eligible[s] = false;
+                }
+            }
+        }
+    }
+
+    let mut remaining_eligible = nslots;
+    // Check every use of every SlotAddr value: only Load/Store at offset 0 of uniform scalar type in same block!
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for inst in &func.insts[b.insts_range()] {
+            match inst.op {
+                Op::Load { ptr, offset } if scratch.val_slot[ptr.0 as usize] != u32::MAX => {
+                    let s = scratch.val_slot[ptr.0 as usize] as usize;
+                    if !scratch.slot_eligible[s] {
+                        continue;
+                    }
+                    if offset != 0 || scratch.slot_block[s] != bi as u32 || matches!(inst.ty, IrType::Void | IrType::V128(_)) {
+                        scratch.slot_eligible[s] = false;
+                        remaining_eligible -= 1;
+                        if remaining_eligible == 0 {
+                            return;
+                        }
+                    } else if scratch.slot_ty[s] == IrType::Void {
+                        scratch.slot_ty[s] = inst.ty;
+                    } else if scratch.slot_ty[s] != inst.ty {
+                        scratch.slot_eligible[s] = false;
+                        remaining_eligible -= 1;
+                        if remaining_eligible == 0 {
+                            return;
+                        }
+                    }
+                }
+                Op::Store { ptr, offset, val } if scratch.val_slot[ptr.0 as usize] != u32::MAX => {
+                    let s = scratch.val_slot[ptr.0 as usize] as usize;
+                    let vty = func.val_ty(val);
+                    let vs = scratch.val_slot[val.0 as usize];
+                    if vs != u32::MAX && scratch.slot_eligible[vs as usize] {
+                        scratch.slot_eligible[vs as usize] = false;
+                        remaining_eligible -= 1;
+                        if remaining_eligible == 0 {
+                            return;
+                        }
+                    }
+                    if !scratch.slot_eligible[s] {
+                        continue;
+                    }
+                    if offset != 0 || scratch.slot_block[s] != bi as u32 || matches!(vty, IrType::Void | IrType::V128(_)) {
+                        scratch.slot_eligible[s] = false;
+                        remaining_eligible -= 1;
+                        if remaining_eligible == 0 {
+                            return;
+                        }
+                    } else if scratch.slot_ty[s] == IrType::Void {
+                        scratch.slot_ty[s] = vty;
+                    } else if scratch.slot_ty[s] != vty {
+                        scratch.slot_eligible[s] = false;
+                        remaining_eligible -= 1;
+                        if remaining_eligible == 0 {
+                            return;
+                        }
+                    }
+                }
+                other => {
+                    func.for_each_op_use(other, |u| {
+                        let s = scratch.val_slot[u.0 as usize];
+                        if s != u32::MAX && scratch.slot_eligible[s as usize] {
+                            scratch.slot_eligible[s as usize] = false;
+                            remaining_eligible -= 1;
+                        }
+                    });
+                    if remaining_eligible == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        func.for_each_term_use(b.term, |u| {
+            let s = scratch.val_slot[u.0 as usize];
+            if s != u32::MAX && scratch.slot_eligible[s as usize] {
+                scratch.slot_eligible[s as usize] = false;
+                remaining_eligible -= 1;
+            }
+        });
+        if remaining_eligible == 0 {
+            return;
+        }
+    }
+
+    if !scratch.slot_eligible.iter().any(|&ok| ok) {
+        return;
+    }
+
+    scratch.replacements.clear();
+    scratch.replacements.resize(nvals, None);
+    scratch.cur_slot_val.clear();
+    scratch.cur_slot_val.resize(nslots, ValueId::NONE);
+    let mut any_changed = false;
+
+    for bi in 0..func.blocks.len() {
+        let range = func.blocks[bi].insts_range();
+        for ii in range {
+            if any_changed {
+                let new_op = rewrite_op_uses(func.insts[ii].op, &scratch.replacements, &mut func.args);
+                func.insts[ii].op = new_op;
+            }
+            let inst = func.insts[ii];
+            match inst.op {
+                Op::Store { ptr, offset: 0, val } => {
+                    let s = scratch.val_slot[ptr.0 as usize];
+                    if s != u32::MAX && scratch.slot_eligible[s as usize] {
+                        scratch.cur_slot_val[s as usize] = val;
+                        func.insts[ii].op = Op::Nop;
+                        any_changed = true;
+                    }
+                }
+                Op::Load { ptr, offset: 0 } => {
+                    let s = scratch.val_slot[ptr.0 as usize];
+                    if s != u32::MAX
+                        && scratch.slot_eligible[s as usize]
+                        && scratch.cur_slot_val[s as usize] != ValueId::NONE
+                    {
+                        scratch.replacements[inst.dst.0 as usize] = Some(scratch.cur_slot_val[s as usize]);
+                        func.insts[ii].op = Op::Nop;
+                        any_changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if any_changed {
+            rewrite_term_uses(&mut func.blocks[bi].term, &scratch.replacements, &mut func.args);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2.5: Loop-Invariant Constant Folding / Preheader Check (LICM, O(N))
+// ---------------------------------------------------------------------------
+
+fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
+    let nblocks = func.blocks.len();
+    for bi in 1..nblocks {
+        let Term::Br { target, .. } = func.blocks[bi].term else {
+            continue;
+        };
+        let hdr = target.0 as usize;
+        if hdr == 0 || hdr >= bi {
+            continue;
+        }
+        let pre = hdr - 1;
+        let is_preheader = matches!(func.blocks[pre].term, Term::Br { target: t, .. } if t == target);
+        if !is_preheader {
+            continue;
+        }
+        scratch.pre_consts.clear();
+        for inst in &func.insts[func.blocks[pre].insts_range()] {
+            if let Op::ConstInt(c) = inst.op {
+                if inst.dst != ValueId::NONE {
+                    scratch.pre_consts.push((inst.ty, c, inst.dst));
+                }
+            }
+        }
+        if scratch.pre_consts.is_empty() {
+            continue;
+        }
+        let nvals = func.value_types.len();
+        scratch.replacements.clear();
+        scratch.replacements.resize(nvals, None);
+        let mut changed = false;
+        for lb in hdr..=bi {
+            let range = func.blocks[lb].insts_range();
+            for ii in range {
+                if changed {
+                    let nop = rewrite_op_uses(func.insts[ii].op, &scratch.replacements, &mut func.args);
+                    func.insts[ii].op = nop;
+                }
+                let inst = func.insts[ii];
+                if let Op::ConstInt(c) = inst.op {
+                    if let Some(&(_, _, pv)) = scratch
+                        .pre_consts
+                        .iter()
+                        .find(|&&(t, cv, _)| t == inst.ty && cv == c)
+                    {
+                        scratch.replacements[inst.dst.0 as usize] = Some(pv);
+                        func.insts[ii].op = Op::Nop;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                rewrite_term_uses(&mut func.blocks[lb].term, &scratch.replacements, &mut func.args);
+            }
+        }
+    }
+}
+
+/// Fused single-sweep Constant Folding + Algebraic Simplification + Local CSE.
+fn pass_const_fold_and_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
+    let nvals = func.value_types.len();
+    scratch.const_ints.clear();
+    scratch.const_ints.resize(nvals, None);
+    scratch.replacements.clear();
+    scratch.replacements.resize(nvals, None);
+    let mut any_replaced = false;
+
+    for bi in 0..func.blocks.len() {
+        let range = func.blocks[bi].insts_range();
+        let epoch = scratch.next_cse_gen();
+        for ii in range {
+            let mut op = func.insts[ii].op;
+            if any_replaced {
+                op = rewrite_op_uses(op, &scratch.replacements, &mut func.args);
+                func.insts[ii].op = op;
+            }
+            let dst = func.insts[ii].dst;
+            if dst == ValueId::NONE {
+                continue;
+            }
+            let folded = match op {
+                Op::ConstInt(c) => {
+                    scratch.const_ints[dst.0 as usize] = Some(c);
+                    None
+                }
+                Op::Copy(a) => {
+                    scratch.replacements[dst.0 as usize] = Some(a);
+                    scratch.const_ints[dst.0 as usize] = scratch.const_ints[a.0 as usize];
+                    any_replaced = true;
+                    Some(Op::Nop)
+                }
+                Op::Add(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_add(y))),
+                    (_, Some(0)) => {
+                        scratch.replacements[dst.0 as usize] = Some(a);
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    }
+                    (Some(0), _) => {
+                        scratch.replacements[dst.0 as usize] = Some(b);
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    }
+                    _ => None,
+                },
+                Op::Sub(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_sub(y))),
+                    (_, Some(0)) => {
+                        scratch.replacements[dst.0 as usize] = Some(a);
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    }
+                    _ if a == b => Some(Op::ConstInt(0)),
+                    _ => None,
+                },
+                Op::Mul(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_mul(y))),
+                    (_, Some(0)) | (Some(0), _) => Some(Op::ConstInt(0)),
+                    (_, Some(1)) => {
+                        scratch.replacements[dst.0 as usize] = Some(a);
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    }
+                    (Some(1), _) => {
+                        scratch.replacements[dst.0 as usize] = Some(b);
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    }
+                    _ => None,
+                },
+                Op::And(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x & y)),
+                    (_, Some(0)) | (Some(0), _) => Some(Op::ConstInt(0)),
+                    _ if a == b => {
+                        scratch.replacements[dst.0 as usize] = Some(a);
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    }
+                    _ => None,
+                },
+                Op::Or(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x | y)),
+                    (_, Some(0)) => {
+                        scratch.replacements[dst.0 as usize] = Some(a);
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    }
+                    (Some(0), _) => {
+                        scratch.replacements[dst.0 as usize] = Some(b);
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    }
+                    _ => None,
+                },
+                Op::Xor(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x ^ y)),
+                    _ if a == b => Some(Op::ConstInt(0)),
+                    _ => None,
+                },
+                Op::Neg(a) => scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(x.wrapping_neg())),
+                Op::Not(a) => scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(!x)),
+                _ => None,
+            };
+            if let Some(fop) = folded {
+                if let Op::ConstInt(c) = fop {
+                    scratch.const_ints[dst.0 as usize] = Some(c);
+                }
+                func.insts[ii].op = fop;
+                if matches!(fop, Op::Nop) {
+                    continue;
+                }
+            }
+            let inst = func.insts[ii];
+            if let Some((k0, k1)) = cse_key(&inst) {
+                let h = k0
+                    .wrapping_mul(0x517cc1b727220a95)
+                    .wrapping_add(k1.wrapping_mul(0x9e3779b97f4a7c15));
+                let mut slot = ((h >> 32) as usize) & CSE_TABLE_MASK;
+                for _ in 0..8 {
+                    let entry = &mut scratch.cse_table[slot];
+                    if entry.generation != epoch {
+                        *entry = CseSlot {
+                            generation: epoch,
+                            val: dst,
+                            k0,
+                            k1,
+                        };
+                        break;
+                    }
+                    if entry.k0 == k0 && entry.k1 == k1 {
+                        scratch.replacements[dst.0 as usize] = Some(entry.val);
+                        func.insts[ii].op = Op::Nop;
+                        any_replaced = true;
+                        break;
+                    }
+                    slot = (slot + 1) & CSE_TABLE_MASK;
+                }
+            }
+        }
+        if any_replaced {
+            rewrite_term_uses(&mut func.blocks[bi].term, &scratch.replacements, &mut func.args);
+        }
+    }
+}
+
+#[inline]
+fn debug_verify(func: &IrFunc, pass_name: &str) {
+    #[cfg(any(debug_assertions, test))]
+    if let Err(e) = verify_ir(func) {
+        panic!("IR verifier failed after pass `{pass_name}`: {e}\n{}", func.dump());
+    }
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = (func, pass_name);
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: Constant Folding & Algebraic Simplification (O(N))
+// ---------------------------------------------------------------------------
+
+fn pass_const_fold(func: &mut IrFunc, scratch: &mut OptScratch) {
+    let nvals = func.value_types.len();
+    scratch.const_ints.clear();
+    scratch.const_ints.resize(nvals, None);
+    scratch.replacements.clear();
+    scratch.replacements.resize(nvals, None);
+
+    for bi in 0..func.blocks.len() {
+        let range = func.blocks[bi].insts_range();
+        for ii in range {
+            let inst = func.insts[ii];
+            let new_op = rewrite_op_uses(inst.op, &scratch.replacements, &mut func.args);
+            func.insts[ii].op = new_op;
+            if inst.dst == ValueId::NONE {
+                continue;
+            }
+            let folded = match new_op {
+                Op::ConstInt(c) => {
+                    scratch.const_ints[inst.dst.0 as usize] = Some(c);
+                    None
+                }
+                Op::Copy(a) => {
+                    scratch.replacements[inst.dst.0 as usize] = Some(a);
+                    scratch.const_ints[inst.dst.0 as usize] = scratch.const_ints[a.0 as usize];
+                    Some(Op::Nop)
+                }
+                Op::Add(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_add(y))),
+                    (_, Some(0)) => {
+                        scratch.replacements[inst.dst.0 as usize] = Some(a);
+                        Some(Op::Nop)
+                    }
+                    (Some(0), _) => {
+                        scratch.replacements[inst.dst.0 as usize] = Some(b);
+                        Some(Op::Nop)
+                    }
+                    _ => None,
+                },
+                Op::Sub(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_sub(y))),
+                    (_, Some(0)) => {
+                        scratch.replacements[inst.dst.0 as usize] = Some(a);
+                        Some(Op::Nop)
+                    }
+                    _ if a == b => Some(Op::ConstInt(0)),
+                    _ => None,
+                },
+                Op::Mul(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_mul(y))),
+                    (_, Some(0)) | (Some(0), _) => Some(Op::ConstInt(0)),
+                    (_, Some(1)) => {
+                        scratch.replacements[inst.dst.0 as usize] = Some(a);
+                        Some(Op::Nop)
+                    }
+                    (Some(1), _) => {
+                        scratch.replacements[inst.dst.0 as usize] = Some(b);
+                        Some(Op::Nop)
+                    }
+                    _ => None,
+                },
+                Op::And(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x & y)),
+                    (_, Some(0)) | (Some(0), _) => Some(Op::ConstInt(0)),
+                    _ if a == b => {
+                        scratch.replacements[inst.dst.0 as usize] = Some(a);
+                        Some(Op::Nop)
+                    }
+                    _ => None,
+                },
+                Op::Or(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x | y)),
+                    (_, Some(0)) => {
+                        scratch.replacements[inst.dst.0 as usize] = Some(a);
+                        Some(Op::Nop)
+                    }
+                    (Some(0), _) => {
+                        scratch.replacements[inst.dst.0 as usize] = Some(b);
+                        Some(Op::Nop)
+                    }
+                    _ => None,
+                },
+                Op::Xor(a, b) => match (scratch.const_ints[a.0 as usize], scratch.const_ints[b.0 as usize]) {
+                    (Some(x), Some(y)) => Some(Op::ConstInt(x ^ y)),
+                    _ if a == b => Some(Op::ConstInt(0)),
+                    _ => None,
+                },
+                Op::Neg(a) => scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(x.wrapping_neg())),
+                Op::Not(a) => scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(!x)),
+                _ => None,
+            };
+            if let Some(op) = folded {
+                if let Op::ConstInt(c) = op {
+                    scratch.const_ints[inst.dst.0 as usize] = Some(c);
+                }
+                func.insts[ii].op = op;
+            }
+        }
+        rewrite_term_uses(&mut func.blocks[bi].term, &scratch.replacements, &mut func.args);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Local Common Subexpression Elimination (CSE, O(N))
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn cse_key(inst: &Inst) -> Option<(u64, u64)> {
+    let ty_bits = match inst.ty {
+        IrType::Void => 0u64,
+        IrType::I8 => 1,
+        IrType::I16 => 2,
+        IrType::I32 => 3,
+        IrType::I64 => 4,
+        IrType::F32 => 5,
+        IrType::F64 => 6,
+        IrType::Ptr => 7,
+        IrType::V128(V128Lane::F32x4) => 8,
+        IrType::V128(V128Lane::I32x4) => 9,
+        IrType::V128(V128Lane::F64x2) => 10,
+        IrType::V128(V128Lane::I64x2) => 11,
+        IrType::V128(V128Lane::I8x16) => 12,
+        IrType::V128(V128Lane::I16x8) => 13,
+    };
+    let comm = |tag: u64, a: ValueId, b: ValueId| {
+        let (x, y) = if a.0 <= b.0 { (a.0 as u64, b.0 as u64) } else { (b.0 as u64, a.0 as u64) };
+        Some((tag | (ty_bits << 8) | (y << 16), x))
+    };
+    let ord = |tag: u64, a: ValueId, b: ValueId| {
+        Some((tag | (ty_bits << 8) | ((b.0 as u64) << 16), a.0 as u64))
+    };
+    match inst.op {
+        Op::ConstInt(c) => Some((1 | (ty_bits << 8), c as u64)),
+        Op::Add(a, b) => comm(2, a, b),
+        Op::Sub(a, b) => ord(3, a, b),
+        Op::Mul(a, b) => comm(4, a, b),
+        Op::And(a, b) => comm(5, a, b),
+        Op::Or(a, b) => comm(6, a, b),
+        Op::Xor(a, b) => comm(7, a, b),
+        Op::Shl(a, b) => ord(8, a, b),
+        Op::LShr(a, b) => ord(9, a, b),
+        Op::AShr(a, b) => ord(10, a, b),
+        Op::FAdd(a, b) => comm(11, a, b),
+        Op::FSub(a, b) => ord(12, a, b),
+        Op::FMul(a, b) => comm(13, a, b),
+        Op::ICmp(c, a, b) => ord(20 + (c as u64), a, b),
+        _ => None,
+    }
+}
+
+fn pass_local_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
+    let nvals = func.value_types.len();
+    scratch.replacements.clear();
+    scratch.replacements.resize(nvals, None);
+    let mut any_replaced = false;
+
+    for bi in 0..func.blocks.len() {
+        let range = func.blocks[bi].insts_range();
+        if range.len() < 2 && !any_replaced {
+            continue;
+        }
+        let epoch = scratch.next_cse_gen();
+        for ii in range {
+            if any_replaced {
+                let new_op = rewrite_op_uses(func.insts[ii].op, &scratch.replacements, &mut func.args);
+                func.insts[ii].op = new_op;
+            }
+            let inst = func.insts[ii];
+            if inst.dst == ValueId::NONE {
+                continue;
+            }
+            if let Some((k0, k1)) = cse_key(&inst) {
+                let h = k0.wrapping_mul(0x517cc1b727220a95).wrapping_add(k1.wrapping_mul(0x9e3779b97f4a7c15));
+                let mut slot = ((h >> 32) as usize) & CSE_TABLE_MASK;
+                // Bounded linear probe (max 8 probes keeps worst-case O(1)!).
+                for _ in 0..8 {
+                    let entry = &mut scratch.cse_table[slot];
+                    if entry.generation != epoch {
+                        *entry = CseSlot {
+                            generation: epoch,
+                            val: inst.dst,
+                            k0,
+                            k1,
+                        };
+                        break;
+                    }
+                    if entry.k0 == k0 && entry.k1 == k1 {
+                        scratch.replacements[inst.dst.0 as usize] = Some(entry.val);
+                        func.insts[ii].op = Op::Nop;
+                        any_replaced = true;
+                        break;
+                    }
+                    slot = (slot + 1) & CSE_TABLE_MASK;
+                }
+            }
+        }
+        if any_replaced {
+            rewrite_term_uses(&mut func.blocks[bi].term, &scratch.replacements, &mut func.args);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: Tail-Call Optimization (`call f(args)` immediately followed by `ret v`)
+// ---------------------------------------------------------------------------
+
+fn pass_tail_call(func: &mut IrFunc) {
+    // Only safe when the function has no address-taken stack slots that could be passed down.
+    if !func.slots.is_empty() {
+        return;
+    }
+    for bi in 0..func.blocks.len() {
+        let Term::Ret(ret_args) = func.blocks[bi].term else {
+            continue;
+        };
+        let range = func.blocks[bi].insts_range();
+        let mut last_idx = None;
+        for ii in range.rev() {
+            if !matches!(func.insts[ii].op, Op::Nop) {
+                last_idx = Some(ii);
+                break;
+            }
+        }
+        let Some(ii) = last_idx else { continue };
+        let inst = func.insts[ii];
+        if let Op::Call { target_fn, args } = inst.op {
+            let rvals = &func.args[ret_args.as_usize()];
+            let matches_ret = match rvals.len() {
+                0 => inst.dst == ValueId::NONE,
+                1 => inst.dst == rvals[0],
+                _ => false,
+            };
+            if matches_ret && args.len <= 6 {
+                func.insts[ii].op = Op::Nop;
+                func.blocks[bi].term = Term::TailCall { target_fn, args };
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: Dead Code Elimination (DCE, O(N) backward sweep)
+// ---------------------------------------------------------------------------
+
+fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch) {
+    let nvals = func.value_types.len();
+    scratch.use_counts.clear();
+    scratch.use_counts.resize(nvals, 0);
+
+    for b in &func.blocks {
+        for inst in &func.insts[b.insts_range()] {
+            if !matches!(inst.op, Op::Nop) {
+                func.for_each_op_use(inst.op, |u| scratch.use_counts[u.0 as usize] += 1);
+            }
+        }
+        func.for_each_term_use(b.term, |u| scratch.use_counts[u.0 as usize] += 1);
+    }
+
+    for bi in (0..func.blocks.len()).rev() {
+        let range = func.blocks[bi].insts_range();
+        for ii in range.rev() {
+            let inst = func.insts[ii];
+            if inst.dst == ValueId::NONE || matches!(inst.op, Op::Nop) {
+                continue;
+            }
+            let has_side_effects = matches!(
+                inst.op,
+                Op::Call { .. }
+                    | Op::CallRuntime { .. }
+                    | Op::CallRet(_)
+                    | Op::Store { .. }
+                    | Op::VStore { .. }
+                    | Op::Memcpy { .. }
+                    | Op::Trap
+                    | Op::SDiv(..)
+                    | Op::UDiv(..)
+                    | Op::SRem(..)
+                    | Op::URem(..)
+            );
+            if !has_side_effects && scratch.use_counts[inst.dst.0 as usize] == 0 {
+                let op = inst.op;
+                func.for_each_op_use(op, |u| {
+                    scratch.use_counts[u.0 as usize] =
+                        scratch.use_counts[u.0 as usize].saturating_sub(1);
+                });
+                func.insts[ii].op = Op::Nop;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replacement Helpers
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn resolve_val(mut v: ValueId, repl: &[Option<ValueId>]) -> ValueId {
+    if let Some(next) = repl[v.0 as usize] {
+        v = next;
+        while let Some(n2) = repl[v.0 as usize] {
+            v = n2;
+        }
+    }
+    v
+}
+
+fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) -> Op {
+    let r = |v: ValueId| resolve_val(v, repl);
+    match op {
+        Op::Nop
+        | Op::ConstInt(_)
+        | Op::ConstFloat(_)
+        | Op::SlotAddr(_)
+        | Op::DataAddr(_)
+        | Op::CallRet(_)
+        | Op::Trap => op,
+        Op::Copy(a) => Op::Copy(r(a)),
+        Op::Add(a, b) => Op::Add(r(a), r(b)),
+        Op::Sub(a, b) => Op::Sub(r(a), r(b)),
+        Op::Mul(a, b) => Op::Mul(r(a), r(b)),
+        Op::SDiv(a, b) => Op::SDiv(r(a), r(b)),
+        Op::UDiv(a, b) => Op::UDiv(r(a), r(b)),
+        Op::SRem(a, b) => Op::SRem(r(a), r(b)),
+        Op::URem(a, b) => Op::URem(r(a), r(b)),
+        Op::And(a, b) => Op::And(r(a), r(b)),
+        Op::Or(a, b) => Op::Or(r(a), r(b)),
+        Op::Xor(a, b) => Op::Xor(r(a), r(b)),
+        Op::Shl(a, b) => Op::Shl(r(a), r(b)),
+        Op::LShr(a, b) => Op::LShr(r(a), r(b)),
+        Op::AShr(a, b) => Op::AShr(r(a), r(b)),
+        Op::Neg(a) => Op::Neg(r(a)),
+        Op::Not(a) => Op::Not(r(a)),
+        Op::FAdd(a, b) => Op::FAdd(r(a), r(b)),
+        Op::FSub(a, b) => Op::FSub(r(a), r(b)),
+        Op::FMul(a, b) => Op::FMul(r(a), r(b)),
+        Op::FDiv(a, b) => Op::FDiv(r(a), r(b)),
+        Op::FNeg(a) => Op::FNeg(r(a)),
+        Op::ICmp(c, a, b) => Op::ICmp(c, r(a), r(b)),
+        Op::FCmp(c, a, b) => Op::FCmp(c, r(a), r(b)),
+        Op::SExt(a) => Op::SExt(r(a)),
+        Op::ZExt(a) => Op::ZExt(r(a)),
+        Op::Trunc(a) => Op::Trunc(r(a)),
+        Op::IntToFloat { src, signed } => Op::IntToFloat {
+            src: r(src),
+            signed,
+        },
+        Op::FloatToInt { src, signed } => Op::FloatToInt {
+            src: r(src),
+            signed,
+        },
+        Op::FloatCast(a) => Op::FloatCast(r(a)),
+        Op::Load { ptr, offset } => Op::Load {
+            ptr: r(ptr),
+            offset,
+        },
+        Op::Store { ptr, offset, val } => Op::Store {
+            ptr: r(ptr),
+            offset,
+            val: r(val),
+        },
+        Op::Memcpy { dst, src, size } => Op::Memcpy {
+            dst: r(dst),
+            src: r(src),
+            size,
+        },
+        Op::VLoad { ptr, offset } => Op::VLoad {
+            ptr: r(ptr),
+            offset,
+        },
+        Op::VStore { ptr, offset, val } => Op::VStore {
+            ptr: r(ptr),
+            offset,
+            val: r(val),
+        },
+        Op::VSplat(a) => Op::VSplat(r(a)),
+        Op::VAdd(a, b) => Op::VAdd(r(a), r(b)),
+        Op::VSub(a, b) => Op::VSub(r(a), r(b)),
+        Op::VMul(a, b) => Op::VMul(r(a), r(b)),
+        Op::VDiv(a, b) => Op::VDiv(r(a), r(b)),
+        Op::VEq(a, b) => Op::VEq(r(a), r(b)),
+        Op::VCmp(c, a, b) => Op::VCmp(c, r(a), r(b)),
+        Op::VSelect { mask, a, b } => Op::VSelect {
+            mask: r(mask),
+            a: r(a),
+            b: r(b),
+        },
+        Op::VReduceAdd(a) => Op::VReduceAdd(r(a)),
+        Op::Call { target_fn, args } => {
+            for a in &mut args_pool[args.as_usize()] {
+                *a = r(*a);
+            }
+            Op::Call { target_fn, args }
+        }
+        Op::CallRuntime { func, args } => {
+            for a in &mut args_pool[args.as_usize()] {
+                *a = r(*a);
+            }
+            Op::CallRuntime { func, args }
+        }
+    }
+}
+
+fn rewrite_term_uses(term: &mut Term, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) {
+    let r = |v: ValueId| resolve_val(v, repl);
+    match term {
+        Term::None | Term::Unreachable => {}
+        Term::Br { args, .. } | Term::TailCall { args, .. } | Term::Ret(args) => {
+            for a in &mut args_pool[args.as_usize()] {
+                *a = r(*a);
+            }
+        }
+        Term::BrIf {
+            cond,
+            then_args,
+            else_args,
+            ..
+        } => {
+            *cond = r(*cond);
+            for a in &mut args_pool[then_args.as_usize()] {
+                *a = r(*a);
+            }
+            for a in &mut args_pool[else_args.as_usize()] {
+                *a = r(*a);
+            }
+        }
+    }
+}

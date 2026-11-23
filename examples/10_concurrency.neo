@@ -1,26 +1,17 @@
-struct State:
-    task_a: i32
-    task_b: i32
-    task_c: i32
-
-fn worker_a(s: State, dummy: i32):
-    s.task_a = 10
-
-fn worker_b(s: State, dummy: i32):
-    s.task_b = 20
-
-fn worker_c(s: State, dummy: i32):
-    s.task_c = 30
+fn compute_part(seed: i32) -> i32:
+    return seed * 10
 
 fn main() -> i32:
-    s = State(task_a: 0, task_b: 0, task_c: 0)
-    scope:
-        spawn worker_a(s, 0)
-        spawn worker_b(s, 0)
-    parallel:
-        worker_c(s, 0)
+    t1 = spawn compute_part(1)
+    t2 = spawn compute_part(2)
+    a = t1.join()
+    b = t2.join()
 
-    print(s.task_a)
-    print(s.task_b)
-    print(s.task_c)
-    s.task_a + s.task_b + s.task_c
+    mut ch = Channel[i32](8)
+    ch.send(30)
+    c = ch.recv()
+
+    print(a)
+    print(b)
+    print(c)
+    return a + b + c

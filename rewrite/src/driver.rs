@@ -1,0 +1,884 @@
+//! Driver: parallel byte-range Pass 1 + lock-free multi-threaded Pass 1.5
+//! with L1-hot reusable `WorkerScratch` arenas and `LocalInterner` overlays.
+
+use crate::aarch64::{Arm64EmitScratch, emit_arm64};
+use crate::ast::{AstArena, TopItem, remap_top_item};
+use crate::config::{CompileOptions, TargetArch};
+use crate::ir::IrFunc;
+#[cfg(any(debug_assertions, test))]
+use crate::ir::verify_ir;
+use crate::lexer::{Tokens, split_top_level_chunks};
+use crate::link::{
+    CodeBuf, LinkedProgram, WorkerCodeChunk, jit::JitMemory, link_functions_with_rodata,
+    link_worker_chunks,
+};
+use crate::lower::{LowerScratch, lower_fn_with_scratch};
+use crate::opt::{OptScratch, run_ir_opts};
+use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
+use crate::regalloc::{
+    FramePlan, RegAllocScratch, RegAllocation, TargetDesc, allocate_regs, plan_frame_into,
+};
+use crate::sema::{FnId, ProgramIndex, SemaScratch, TypedBody, check_body_with_scratch};
+use crate::span::{DiagBag, FileId, Interner, LocalInterner, SourceMap, Span};
+use crate::x86_64::emit_x64;
+use std::time::{Duration, Instant};
+
+/// L1-hot reusable arenas owned by each Pass 1.5 worker thread.
+#[derive(Debug, Default)]
+pub struct WorkerScratch {
+    pub tokens: Tokens,
+    pub ast: AstArena,
+    pub parser: ParserScratch,
+    pub sema: SemaScratch,
+    pub typed: TypedBody,
+    pub lower: LowerScratch,
+    pub ir: IrFunc,
+    pub opt: OptScratch,
+    pub ra_scratch: RegAllocScratch,
+    pub alloc: RegAllocation,
+    pub frame: FramePlan,
+    pub arm_emit: Arm64EmitScratch,
+    pub diags: DiagBag,
+    pub code: CodeBuf,
+}
+
+impl WorkerScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.tokens.clear();
+        self.ast.clear();
+        self.parser.clear();
+        self.sema.clear();
+        self.typed.clear();
+        self.lower.clear();
+        self.ir.clear();
+        self.opt.clear();
+        self.ra_scratch.clear();
+        self.alloc.clear();
+        self.diags.clear();
+        self.code.clear();
+    }
+}
+
+/// Phase-by-phase compile telemetry.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompileTimings {
+    pub pass1_scan: Duration,
+    pub pass1_sema: Duration,
+    pub pass15_codegen: Duration,
+    pub link: Duration,
+    /// Worker-0 sub-phase breakdown: [parse, sema, lower, opt, regalloc, emit].
+    pub p15_sub: [Duration; 6],
+}
+
+/// Compilation output including linked machine code and telemetry.
+pub struct CompiledProgram {
+    pub sources: SourceMap,
+    pub index: ProgramIndex,
+    pub linked: LinkedProgram,
+    pub rodata: Vec<Vec<u8>>,
+    pub total_spills: usize,
+    pub timings: CompileTimings,
+    pub diags: DiagBag,
+}
+
+/// Compiles a Neolang source string. Automatically engages parallel Pass 1 &
+/// Pass 1.5 when the input is large enough to benefit from multi-threading.
+pub fn compile_source(
+    name: &str,
+    src: &str,
+    opts: CompileOptions,
+) -> Result<CompiledProgram, DiagBag> {
+    if src.len() >= 128 * 1024 {
+        compile_source_parallel(name, src, opts)
+    } else {
+        let (prog, _) = compile_source_single(name, src, opts, false)?;
+        Ok(prog)
+    }
+}
+
+/// Compiles a source string and returns both native code and optimized IR
+/// (used by Firewall #3 differential interpreter tests).
+pub fn compile_source_with_ir(
+    name: &str,
+    src: &str,
+    opts: CompileOptions,
+) -> Result<(CompiledProgram, Vec<IrFunc>), DiagBag> {
+    compile_source_single(name, src, opts, true)
+}
+
+/// Compilation output with code linked directly into executable `JitMemory`
+/// (zero intermediate code buffer copy).
+pub struct CompiledJitProgram {
+    pub index: ProgramIndex,
+    pub jit: JitMemory,
+    pub entry_offset: Option<usize>,
+    pub total_spills: usize,
+    pub timings: CompileTimings,
+    pub diags: DiagBag,
+}
+
+/// Multi-threaded parallel 1.5-pass compiler linking directly into `JitMemory`
+/// (zero intermediate code buffer copy; ideal for `neoc run` & JIT benchmarks).
+pub fn compile_source_parallel_jit(
+    src: &str,
+    opts: CompileOptions,
+) -> Result<CompiledJitProgram, DiagBag> {
+    let (index, chunks, total_spills, pass1_scan, pass1_sema, pass15_codegen, p15_sub, mut diags) =
+        compile_parallel_chunks(src, opts)?;
+    let t_link = Instant::now();
+    let num_fns = index.fns.len();
+    let entry_idx = index.entry_fn.map(|f| f.0 as usize);
+    let (jit, entry_offset) =
+        JitMemory::link_worker_chunks(opts.target, &chunks, num_fns, entry_idx).map_err(|e| {
+            diags.error(Span::DUMMY, "link", e);
+            diags.clone()
+        })?;
+    drop(chunks);
+    let link = t_link.elapsed();
+    Ok(CompiledJitProgram {
+        index,
+        jit,
+        entry_offset,
+        total_spills,
+        timings: CompileTimings {
+            pass1_scan,
+            pass1_sema,
+            pass15_codegen,
+            link,
+            p15_sub,
+        },
+        diags,
+    })
+}
+
+/// Multi-threaded parallel 1.5-pass compiler designed for millisecond-scale builds
+/// on multi-million-line codebases (zero global token array, zero global AST).
+pub fn compile_source_parallel(
+    name: &str,
+    src: &str,
+    opts: CompileOptions,
+) -> Result<CompiledProgram, DiagBag> {
+    let (index, chunks, total_spills, pass1_scan, pass1_sema, pass15_codegen, p15_sub, mut diags) =
+        compile_parallel_chunks(src, opts)?;
+
+    // --- Linear Link ---
+    let t_link = Instant::now();
+    let num_fns = index.fns.len();
+    let entry_idx = index.entry_fn.map(|f| f.0 as usize);
+    let linked = link_worker_chunks(opts.target, &chunks, num_fns, entry_idx).map_err(|e| {
+        diags.error(Span::DUMMY, "link", e);
+        diags.clone()
+    })?;
+    let link = t_link.elapsed();
+
+    let mut sources = SourceMap::new();
+    sources.add_file(name, String::new()); // Don't duplicate 50 MB source string in SourceMap!
+
+    Ok(CompiledProgram {
+        sources,
+        index,
+        linked,
+        rodata: Vec::new(),
+        total_spills,
+        timings: CompileTimings {
+            pass1_scan,
+            pass1_sema,
+            pass15_codegen,
+            link,
+            p15_sub,
+        },
+        diags,
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn compile_parallel_chunks(
+    src: &str,
+    opts: CompileOptions,
+) -> Result<
+    (
+        ProgramIndex,
+        Vec<WorkerCodeChunk>,
+        usize,
+        Duration,
+        Duration,
+        Duration,
+        [Duration; 6],
+        DiagBag,
+    ),
+    DiagBag,
+> {
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let file_id = FileId(0);
+    let mut diags = DiagBag::new();
+
+    // --- Pass 1: Parallel Column-0 Byte-Range Scan (skips all function bodies!) ---
+    let t_p1 = Instant::now();
+    let byte_chunks = split_top_level_chunks(src.as_bytes(), num_threads);
+    let mut chunk_results: Vec<(Vec<TopItem>, Interner, DiagBag)> = std::thread::scope(|s| {
+        let handles: Vec<_> = byte_chunks
+            .iter()
+            .map(|&(start, end)| {
+                s.spawn(move || {
+                    let mut local_interner = Interner::with_capacity(1024);
+                    let mut local_diags = DiagBag::new();
+                    let items = scan_top_level(
+                        src,
+                        start,
+                        end,
+                        file_id,
+                        &mut local_interner,
+                        &mut local_diags,
+                    );
+                    (items, local_interner, local_diags)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let total_items: usize = chunk_results.iter().map(|(it, _, _)| it.len()).sum();
+    let mut master_interner = Interner::with_capacity(total_items + 256);
+    let mut all_items = Vec::with_capacity(total_items);
+    for (mut items, local_int, local_diags) in chunk_results.drain(..) {
+        diags.extend(local_diags);
+        let remap = master_interner.merge_from(&local_int);
+        for item in &mut items {
+            remap_top_item(item, &remap);
+        }
+        all_items.extend(items);
+    }
+    let pass1_scan = t_p1.elapsed();
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    // --- Pass 1 Sema: Immutable ProgramIndex (TypeMeta + FnSigs) ---
+    let t_sema = Instant::now();
+    let mut index = ProgramIndex::new(master_interner, opts.profile);
+    index.register_items(src, &all_items, &mut diags);
+    drop(all_items); // Release Pass 1 header AST immediately to keep Peak RSS low!
+    let pass1_sema = t_sema.elapsed();
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    // --- Pass 1.5: Parallel Per-Function Compilation in L1-Hot WorkerScratch ---
+    // Uses a lock-free `AtomicUsize` work-stealing batch counter so fast P-cores
+    // automatically absorb more work than slower E-cores on heterogeneous CPUs!
+    let t_cg = Instant::now();
+    let num_fns = index.fns.len();
+    let workers = num_threads.min(num_fns.max(1));
+    let next_fn = std::sync::atomic::AtomicUsize::new(0);
+    // Small work-stealing batch (16) keeps P-cores busy without stalling on slower E-core tails!
+    let batch_size = 16usize;
+    let index_ref = &index;
+    let next_ref = &next_fn;
+
+    let worker_outputs: Vec<(WorkerCodeChunk, DiagBag, [Duration; 6])> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                s.spawn(move || {
+                    let target = TargetDesc::for_arch(opts.target);
+                    let mut scratch = WorkerScratch::new();
+                    let mut local_interner = LocalInterner::new(&index_ref.interner);
+                    let est_fns = num_fns.div_ceil(workers);
+                    let mut chunk = WorkerCodeChunk {
+                        code: Vec::with_capacity(est_fns * 1024),
+                        fn_offsets: Vec::with_capacity(est_fns),
+                        relocs: Vec::with_capacity(est_fns),
+                        rodata: Vec::new(),
+                        total_spills: 0,
+                    };
+                    let mut w_diags = DiagBag::new();
+                    let mut sub = [Duration::ZERO; 6];
+                    let sample_worker = w == 0;
+
+                    loop {
+                        let b_start = next_ref.fetch_add(batch_size, std::sync::atomic::Ordering::Relaxed);
+                        if b_start >= num_fns {
+                            break;
+                        }
+                        let b_end = (b_start + batch_size).min(num_fns);
+                        for fi in b_start..b_end {
+                            let fid = FnId(fi as u32);
+                            let sig = &index_ref.fns[fi];
+                            if sig.is_extern {
+                                chunk.fn_offsets.push((fi, chunk.code.len()));
+                                continue;
+                            }
+                            scratch.clear();
+                            local_interner.clear();
+                            let sample = sample_worker && (fi & 15) == 0;
+
+                            let t0 = if sample { Some(Instant::now()) } else { None };
+                            let parsed = parse_body_with_scratch(
+                                src,
+                                sig.body_span,
+                                &mut scratch.tokens,
+                                &mut scratch.ast,
+                                &mut scratch.parser,
+                                &mut local_interner,
+                                &mut scratch.diags,
+                            );
+                            if let Some(t) = t0 { sub[0] += t.elapsed() * 16; }
+                            if scratch.diags.has_errors() {
+                                w_diags.extend(std::mem::take(&mut scratch.diags));
+                                continue;
+                            }
+
+                            let t1 = if sample { Some(Instant::now()) } else { None };
+                            check_body_with_scratch(
+                                index_ref,
+                                &local_interner,
+                                fid,
+                                &scratch.ast,
+                                parsed,
+                                &mut scratch.sema,
+                                &mut scratch.typed,
+                                &mut scratch.diags,
+                            );
+                            if let Some(t) = t1 { sub[1] += t.elapsed() * 16; }
+                            if scratch.diags.has_errors() {
+                                w_diags.extend(std::mem::take(&mut scratch.diags));
+                                continue;
+                            }
+
+                            let t2 = if sample { Some(Instant::now()) } else { None };
+                            lower_fn_with_scratch(
+                                src,
+                                index_ref,
+                                &local_interner,
+                                fid,
+                                &scratch.ast,
+                                parsed,
+                                &scratch.typed,
+                                &mut scratch.lower,
+                                opts.enable_profiling,
+                                &mut chunk.rodata,
+                                &mut scratch.ir,
+                            );
+                            if let Some(t) = t2 { sub[2] += t.elapsed() * 16; }
+
+                            #[cfg(any(debug_assertions, test))]
+                            if let Err(e) = verify_ir(&scratch.ir) {
+                                panic!("IR verifier failed fn #{fi}: {e}\n{}", scratch.ir.dump());
+                            }
+
+                            let t3 = if sample { Some(Instant::now()) } else { None };
+                            run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
+                            if let Some(t) = t3 { sub[3] += t.elapsed() * 16; }
+
+                            let t4 = if sample { Some(Instant::now()) } else { None };
+                            allocate_regs(
+                                &scratch.ir,
+                                &target,
+                                &opts.opt,
+                                &mut scratch.ra_scratch,
+                                &mut scratch.alloc,
+                            );
+                            chunk.total_spills += scratch.alloc.num_spills as usize;
+
+                            plan_frame_into(
+                                &scratch.ir,
+                                &target,
+                                &scratch.alloc,
+                                &opts.opt,
+                                &mut scratch.frame,
+                            );
+                            if let Some(t) = t4 { sub[4] += t.elapsed() * 16; }
+
+                            let t5 = if sample { Some(Instant::now()) } else { None };
+                            let emit_res = match opts.target {
+                                TargetArch::AArch64 => emit_arm64(
+                                    &scratch.ir,
+                                    &target,
+                                    &scratch.alloc,
+                                    &scratch.frame,
+                                    &opts.opt,
+                                    &mut scratch.arm_emit,
+                                    &mut scratch.code,
+                                ),
+                                TargetArch::X86_64 => emit_x64(
+                                    &scratch.ir,
+                                    &target,
+                                    &scratch.alloc,
+                                    &scratch.frame,
+                                    &opts.opt,
+                                    &mut scratch.code,
+                                ),
+                            };
+                            if let Some(t) = t5 { sub[5] += t.elapsed() * 16; }
+                            if let Err(e) = emit_res {
+                                w_diags.error(sig.header_span, "codegen.emit", e);
+                                continue;
+                            }
+
+                            // Append function bytes into worker's single contiguous code chunk (16B aligned).
+                            while chunk.code.len() & 15 != 0 {
+                                match opts.target {
+                                    TargetArch::X86_64 => chunk.code.push(0x90),
+                                    TargetArch::AArch64 => {
+                                        chunk.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes())
+                                    }
+                                }
+                            }
+                            let fn_base = chunk.code.len();
+                            chunk.fn_offsets.push((fi, fn_base));
+                            chunk.code.extend_from_slice(scratch.code.bytes());
+                            for &rel in scratch.code.relocs() {
+                                chunk.relocs.push((fn_base + rel.offset as usize, rel.target_fn, rel.kind));
+                            }
+                        }
+                    }
+
+                    (chunk, w_diags, sub)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut chunks = Vec::with_capacity(worker_outputs.len());
+    let mut total_spills = 0usize;
+    let p15_sub = worker_outputs.first().map(|x| x.2).unwrap_or_default();
+    for (c, wd, _) in worker_outputs {
+        diags.extend(wd);
+        total_spills += c.total_spills;
+        chunks.push(c);
+    }
+    let pass15_codegen = t_cg.elapsed();
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    Ok((
+        index,
+        chunks,
+        total_spills,
+        pass1_scan,
+        pass1_sema,
+        pass15_codegen,
+        p15_sub,
+        diags,
+    ))
+}
+
+fn compile_source_single(
+    name: &str,
+    src: &str,
+    opts: CompileOptions,
+    keep_ir: bool,
+) -> Result<(CompiledProgram, Vec<IrFunc>), DiagBag> {
+    let mut sources = SourceMap::new();
+    let file_id = sources.add_file(name, src);
+    let mut diags = DiagBag::new();
+    let mut interner = Interner::with_capacity(256);
+
+    let t_p1 = Instant::now();
+    let items = scan_top_level(src, 0, src.len(), file_id, &mut interner, &mut diags);
+    let pass1_scan = t_p1.elapsed();
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    let t_sema = Instant::now();
+    let mut index = ProgramIndex::new(interner, opts.profile);
+    index.register_items(src, &items, &mut diags);
+    let pass1_sema = t_sema.elapsed();
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    let t_cg = Instant::now();
+    let target = TargetDesc::for_arch(opts.target);
+    let mut scratch = WorkerScratch::new();
+    let mut local_interner = LocalInterner::new(&index.interner);
+    let mut fn_bufs = Vec::with_capacity(index.fns.len());
+    let mut rodata: Vec<Vec<u8>> = Vec::new();
+    let mut ir_funcs = if keep_ir {
+        Vec::with_capacity(index.fns.len())
+    } else {
+        Vec::new()
+    };
+    let mut total_spills = 0usize;
+
+    for fi in 0..index.fns.len() {
+        let fid = FnId(fi as u32);
+        let body_span = index.fns[fi].body_span;
+        if index.fns[fi].is_extern {
+            fn_bufs.push(CodeBuf::new());
+            if keep_ir {
+                ir_funcs.push(IrFunc::new());
+            }
+            continue;
+        }
+
+        scratch.clear();
+        local_interner.clear();
+        let parsed = parse_body_with_scratch(
+            src,
+            body_span,
+            &mut scratch.tokens,
+            &mut scratch.ast,
+            &mut scratch.parser,
+            &mut local_interner,
+            &mut scratch.diags,
+        );
+        if scratch.diags.has_errors() {
+            diags.extend(std::mem::take(&mut scratch.diags));
+            continue;
+        }
+
+        check_body_with_scratch(
+            &index,
+            &local_interner,
+            fid,
+            &scratch.ast,
+            parsed,
+            &mut scratch.sema,
+            &mut scratch.typed,
+            &mut scratch.diags,
+        );
+        if scratch.diags.has_errors() {
+            diags.extend(std::mem::take(&mut scratch.diags));
+            continue;
+        }
+
+        lower_fn_with_scratch(
+            src,
+            &index,
+            &local_interner,
+            fid,
+            &scratch.ast,
+            parsed,
+            &scratch.typed,
+            &mut scratch.lower,
+            opts.enable_profiling,
+            &mut rodata,
+            &mut scratch.ir,
+        );
+
+        #[cfg(any(debug_assertions, test))]
+        if let Err(e) = verify_ir(&scratch.ir) {
+            panic!("IR verifier failed after lowering fn #{fi}: {e}\n{}", scratch.ir.dump());
+        }
+
+        run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
+
+        if keep_ir {
+            ir_funcs.push(scratch.ir.clone());
+        }
+
+        allocate_regs(
+            &scratch.ir,
+            &target,
+            &opts.opt,
+            &mut scratch.ra_scratch,
+            &mut scratch.alloc,
+        );
+        total_spills += scratch.alloc.num_spills as usize;
+
+        plan_frame_into(
+            &scratch.ir,
+            &target,
+            &scratch.alloc,
+            &opts.opt,
+            &mut scratch.frame,
+        );
+        let emit_res = match opts.target {
+            TargetArch::AArch64 => emit_arm64(
+                &scratch.ir,
+                &target,
+                &scratch.alloc,
+                &scratch.frame,
+                &opts.opt,
+                &mut scratch.arm_emit,
+                &mut scratch.code,
+            ),
+            TargetArch::X86_64 => emit_x64(
+                &scratch.ir,
+                &target,
+                &scratch.alloc,
+                &scratch.frame,
+                &opts.opt,
+                &mut scratch.code,
+            ),
+        };
+        if let Err(e) = emit_res {
+            diags.error(index.fns[fi].header_span, "codegen.emit", e);
+            continue;
+        }
+        fn_bufs.push(std::mem::take(&mut scratch.code));
+    }
+    let pass15_codegen = t_cg.elapsed();
+
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    let t_link = Instant::now();
+    let entry_idx = index.entry_fn.map(|f| f.0 as usize);
+    let linked = link_functions_with_rodata(opts.target, &fn_bufs, &rodata, entry_idx).map_err(
+        |e| {
+            diags.error(Span::DUMMY, "link", e);
+            diags.clone()
+        },
+    )?;
+    let link = t_link.elapsed();
+
+    Ok((
+        CompiledProgram {
+            sources,
+            index,
+            linked,
+            rodata,
+            total_spills,
+            timings: CompileTimings {
+                pass1_scan,
+                pass1_sema,
+                pass15_codegen,
+                link,
+                p15_sub: [Duration::ZERO; 6],
+            },
+            diags,
+        },
+        ir_funcs,
+    ))
+}
+
+/// Compiles and executes `fn main() -> i32` via JIT on the host architecture.
+pub fn run_jit_i32(src: &str, opts: CompileOptions) -> Result<i32, String> {
+    let compiled = compile_source("<jit>", src, opts).map_err(|d| format!("{:?}", d.items()))?;
+    let entry = compiled
+        .linked
+        .entry_offset
+        .ok_or_else(|| "no `main` function found".to_string())?;
+    let jit = JitMemory::from_code(&compiled.linked.code)?;
+    Ok(jit.call_i32(entry))
+}
+
+/// Compiles and executes `fn main() -> i64` via JIT on the host architecture.
+pub fn run_jit_i64(src: &str, opts: CompileOptions) -> Result<i64, String> {
+    let compiled = compile_source("<jit>", src, opts).map_err(|d| format!("{:?}", d.items()))?;
+    let entry = compiled
+        .linked
+        .entry_offset
+        .ok_or_else(|| "no `main` function found".to_string())?;
+    let jit = JitMemory::from_code(&compiled.linked.code)?;
+    Ok(jit.call_i64(entry))
+}
+
+/// Directory-as-package compiler (`items.use.package`, `items.use.forms`):
+/// Loads all `.neo` files in `pkg_dir`, resolves `use subpkg`, `use subpkg as alias`,
+/// and `use subpkg.*` (checking for ambiguous glob imports), and compiles into a single program.
+pub fn compile_package(
+    pkg_dir: &std::path::Path,
+    opts: CompileOptions,
+) -> Result<CompiledProgram, DiagBag> {
+    use rustc_hash::{FxHashMap, FxHashSet};
+    let mut diags = DiagBag::new();
+    let mut combined = String::new();
+    let mut visited_dirs: FxHashSet<std::path::PathBuf> = FxHashSet::default();
+    let mut glob_exports: FxHashMap<String, String> = FxHashMap::default();
+
+    fn load_dir(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        is_glob: bool,
+        pkg_label: &str,
+        visited: &mut FxHashSet<std::path::PathBuf>,
+        glob_exports: &mut FxHashMap<String, String>,
+        combined: &mut String,
+        diags: &mut DiagBag,
+    ) {
+        let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if !visited.insert(canon) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            diags.error(
+                Span::DUMMY,
+                "items.use.package",
+                format!("cannot read package directory `{}`", dir.display()),
+            );
+            return;
+        };
+        let mut files: Vec<std::path::PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("neo"))
+            .collect();
+        files.sort();
+
+        let mut uses_to_load: Vec<(Vec<String>, bool)> = Vec::new();
+        for fpath in files {
+            let Ok(text) = std::fs::read_to_string(&fpath) else {
+                continue;
+            };
+            // Track top-level `fn` names for glob ambiguity checking (`items.use.forms`).
+            if is_glob {
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix("fn ") {
+                        if let Some(name) = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next() {
+                            if !name.is_empty() {
+                                if let Some(prev_pkg) = glob_exports.get(name) {
+                                    if prev_pkg != pkg_label {
+                                        diags.error(
+                                            Span::DUMMY,
+                                            "items.use.forms",
+                                            format!("ambiguous glob import `{name}` exported by both `{prev_pkg}` and `{pkg_label}`"),
+                                        );
+                                    }
+                                } else {
+                                    glob_exports.insert(name.to_string(), pkg_label.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("use ") {
+                    let trimmed = rest.trim();
+                    let is_star = trimmed.ends_with(".*");
+                    let path_part = trimmed
+                        .strip_suffix(".*")
+                        .unwrap_or_else(|| trimmed.split(" as ").next().unwrap_or(trimmed))
+                        .trim();
+                    let segs: Vec<String> = path_part.split('.').map(|s| s.trim().to_string()).collect();
+                    if !segs.is_empty() && !segs[0].is_empty() {
+                        uses_to_load.push((segs, is_star));
+                    }
+                }
+            }
+            combined.push_str(&text);
+            combined.push('\n');
+        }
+        for (segs, star) in uses_to_load {
+            let mut sub = root.to_path_buf();
+            for s in &segs {
+                sub.push(s);
+            }
+            if sub.is_dir() {
+                let label = segs.join(".");
+                load_dir(root, &sub, star, &label, visited, glob_exports, combined, diags);
+            }
+        }
+    }
+
+    load_dir(
+        pkg_dir,
+        pkg_dir,
+        false,
+        "<root>",
+        &mut visited_dirs,
+        &mut glob_exports,
+        &mut combined,
+        &mut diags,
+    );
+    if diags.has_errors() {
+        return Err(diags);
+    }
+    compile_source(&pkg_dir.display().to_string(), &combined, opts)
+}
+
+/// Compiles a single `.neo` entry file while automatically resolving `use <mod>`
+/// imports against the file's parent directory, `./std/`, and `../std/`.
+pub fn compile_file(
+    entry_path: &std::path::Path,
+    opts: CompileOptions,
+) -> Result<CompiledProgram, DiagBag> {
+    use rustc_hash::FxHashSet;
+    let mut diags = DiagBag::new();
+    let mut visited: FxHashSet<std::path::PathBuf> = FxHashSet::default();
+    let mut modules: Vec<String> = Vec::new();
+    let base_dir = entry_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+
+    fn load_file_rec(
+        fpath: &std::path::Path,
+        base_dir: &std::path::Path,
+        visited: &mut FxHashSet<std::path::PathBuf>,
+        modules: &mut Vec<String>,
+        diags: &mut DiagBag,
+    ) {
+        let canon = fpath.canonicalize().unwrap_or_else(|_| fpath.to_path_buf());
+        if !visited.insert(canon) {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(fpath) else {
+            diags.error(
+                Span::DUMMY,
+                "items.use.package",
+                format!("cannot read `{}`", fpath.display()),
+            );
+            return;
+        };
+        let cur_dir = fpath.parent().unwrap_or(base_dir);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("use ") {
+                let path_part = rest
+                    .trim()
+                    .strip_suffix(".*")
+                    .unwrap_or_else(|| rest.split(" as ").next().unwrap_or(rest))
+                    .trim();
+                let segs: Vec<&str> = path_part.split('.').map(|s| s.trim()).collect();
+                if segs.is_empty() || segs[0].is_empty() {
+                    continue;
+                }
+                let mut rel = std::path::PathBuf::new();
+                for s in &segs {
+                    rel.push(s);
+                }
+                let candidates = [
+                    cur_dir.join(&rel).with_extension("neo"),
+                    base_dir.join(&rel).with_extension("neo"),
+                    cur_dir.join(&rel),
+                    base_dir.join("std").join(&rel).with_extension("neo"),
+                    base_dir
+                        .parent()
+                        .unwrap_or(base_dir)
+                        .join("std")
+                        .join(&rel)
+                        .with_extension("neo"),
+                    std::path::PathBuf::from("std").join(&rel).with_extension("neo"),
+                ];
+                for cand in &candidates {
+                    if cand.is_file() {
+                        load_file_rec(cand, base_dir, visited, modules, diags);
+                        break;
+                    } else if cand.is_dir() {
+                        if let Ok(rd) = std::fs::read_dir(cand) {
+                            let mut sub_files: Vec<std::path::PathBuf> = rd
+                                .filter_map(|e| e.ok().map(|e| e.path()))
+                                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("neo"))
+                                .collect();
+                            sub_files.sort();
+                            for sf in sub_files {
+                                load_file_rec(&sf, base_dir, visited, modules, diags);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        modules.push(text);
+    }
+
+    load_file_rec(entry_path, &base_dir, &mut visited, &mut modules, &mut diags);
+    if diags.has_errors() {
+        return Err(diags);
+    }
+    let combined = modules.join("\n");
+    compile_source(&entry_path.display().to_string(), &combined, opts)
+}

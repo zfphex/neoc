@@ -1,11 +1,12 @@
-# Indentation-Scoped Containers & General Scope Protocol
+# Indentation-Scoped Containers & General @scope_exit Protocol (`spec/06`)
 
+@scope_exit(pop)
 struct UiNodes:
     depth: i32
     active_container: i32
     gap_val: i32
 
-# 1. UI Container with fluent set builder
+# 1. UI Container with fluent `set` builder
 fn panel(mut ui: UiNodes, panel_id: i32) -> i32:
     set width: i32 = 320
     set pad: i32 = 12
@@ -20,32 +21,26 @@ fn row(mut ui: UiNodes, row_id: i32) -> i32:
     ui.gap_val = gap
     return row_id
 
-# General exit protocol for UiNodes
 fn pop(mut ui: UiNodes):
     ui.depth -= 1
     ui.active_container = 0
     ui.gap_val = 0
 
-bind UiNodes as Scope:
-    exit = pop
-
 # 2. Linear Arena Allocator with Watermark Restoration
+@scope_exit(restore)
 struct Arena:
     watermark: i32
 
 fn checkpoint(mut a: Arena) -> i32:
     prev = a.watermark
-    a.watermark += 1024 # simulated allocation
+    a.watermark += 1024
     return prev
 
 fn restore(mut a: Arena, prev: i32):
-    # Restores watermark on scope exit
     a.watermark = prev
 
-bind Arena as Scope:
-    exit = restore
-
 # 3. Resource Mutex Guard
+@scope_exit(unlock)
 struct Mutex:
     locked: i32
 
@@ -55,9 +50,6 @@ fn lock(mut m: Mutex) -> i32:
 
 fn unlock(mut m: Mutex):
     m.locked = 0
-
-bind Mutex as Scope:
-    exit = unlock
 
 fn main() -> i32:
     # --- Case A: Nested UI Layout Hierarchy ---

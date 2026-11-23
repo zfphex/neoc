@@ -1,14 +1,10 @@
 # ==============================================================================
-# NeoLang Profiling & Performance Analysis Example
-# Demonstrates:
-#   1. Sub-nanosecond hardware cycle timer intrinsics (clock_cycles, clock_nanos)
-#   2. Zero-overhead scoped profiling blocks (profile "tag": ...)
-#   3. Nested profiling hierarchy (phases, algorithms, sub-kernels)
-#   4. Programmatic profiling session telemetry
+# NeoLang Profiling & Performance Analysis Example (`spec/09` prof.*)
 # ==============================================================================
 
+@profile
 fn simulate_physics(count: i32) -> i32:
-    energy = 0
+    mut energy: i32 = 0
     profile "physics_broadphase":
         loop i in 0..count:
             energy = energy + (i * 3)
@@ -20,26 +16,24 @@ fn simulate_physics(count: i32) -> i32:
     return energy
 
 fn simulate_particles(count: i32) -> i32:
-    alive = 0
+    mut alive: i32 = 0
     profile "particle_integrator":
         loop i in 0..count:
             alive = alive + (i % 2)
     return alive
 
-fn main() -> i64:
+fn main() -> i32:
     print("--- 1. Hardware Counter Timings ---")
     c_start = clock_cycles()
     n_start = clock_nanos()
     freq = clock_frequency()
     overhead = timer_overhead()
 
-    print("Counter frequency (Hz):")
-    print(freq)
-    print("Calibrated timer probe overhead (ticks):")
-    print(overhead)
+    print("Counter frequency (Hz): %", freq)
+    print("Calibrated timer probe overhead (ticks): %", overhead)
 
     print("--- 2. Scoped Block Profiling ---")
-    total_energy = 0
+    mut total_energy: i32 = 0
     profile "frame_simulation":
         profile "physics_subsystem":
             total_energy = total_energy + simulate_physics(2000)
@@ -52,10 +46,9 @@ fn main() -> i64:
     elapsed_cycles = c_end - c_start
     elapsed_nanos = n_end - n_start
 
-    print("Elapsed frame cycles:")
-    print(elapsed_cycles)
-    print("Elapsed frame nanos:")
-    print(elapsed_nanos)
+    print("Elapsed frame cycles: %", elapsed_cycles)
+    print("Elapsed frame nanos: %", elapsed_nanos)
+    print("Total energy: %", total_energy)
 
     print("--- 3. Done ---")
-    return total_energy
+    return 0

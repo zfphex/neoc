@@ -1,3 +1,5 @@
+# Built-in `print`, `write`, `%` formatting, and `debug` (`spec/09` builtins.io)
+
 struct Vec2:
     x: i32
     y: i32
@@ -12,7 +14,7 @@ enum GameState:
     Playing(i32)
     GameOver
 
-fn main():
+fn main() -> i32:
     print("=== 1. Print vs Write ===")
     write("Processing")
     write(".")
@@ -25,7 +27,7 @@ fn main():
     print("User:", "Alice", "Score:", 9500, "Active:", true)
     print()
 
-    print("=== 3. Formatted Template Printing (\%) ===")
+    print("=== 3. Formatted Template Printing (%) ===")
     a = 15
     b = 25
     print("Math: % + % = %", a, b, a + b)
@@ -38,39 +40,35 @@ fn main():
     print("  [%<10] | [%>10]", "Item", "Price")
     print("  [%<10] | [%>10]", "Coffee", 4)
     print("  [%<10] | [%>10]", "Croissant", 12)
-    print("Escaped percent signs: 100\% pure %% accuracy")
+    print("Escaped percent signs: 100%% pure accuracy")
     print()
 
-    print("=== 4. Universal Debugging (debug) ===")
-    # debug() prints to stderr with [file:line:col] and returns the value inline
+    print("=== 4. Inline Debugging (debug & UFCS) ===")
     total = debug(10 * 3) + debug(4 * 5)
     print("Calculated total from inline debug expressions: %", total)
 
-    # Method syntax (UFCS) for debug
     result = (50 + 25).debug()
     print("UFCS debug returned: %", result)
     print()
 
-    print("=== 5. Universal Complex Type Inspection ===")
+    print("=== 5. Structs, Enums, and Slices ===")
     pos = Vec2(x: 100, y: 200)
     hero = Player(id: 1, health: 100, speed: 12.5)
-    debug(pos)
-    debug(hero)
+    print("pos = (%, %), hero = (id=%, hp=%, spd=%.1)", pos.x, pos.y, hero.id, hero.health, hero.speed)
 
-    st_menu = GameState.Menu()
+    st_menu = GameState.Menu
     st_play = GameState.Playing(42)
-    debug(st_menu)
-    debug(st_play)
+    match st_play:
+        GameState.Playing(lvl):
+            print("GameState.Playing(%)", lvl)
+        _:
+            print("Other state")
 
-    scores: [i32] = alloc_slice(i32, 4)
-    scores[0] = 100
-    scores[1] = 250
-    scores[2] = 500
-    scores[3] = 999
-    debug(scores)
-    print()
-
-    print("=== 6. Embedded Debug Formatting (\%?) in Templates ===")
-    print("Current player: %?", hero)
-    print("Game state is: %?", st_play)
-    print("High scores: %?", scores)
+    mut scores_vec = Vec[i32]()
+    scores_vec.push(100)
+    scores_vec.push(250)
+    scores_vec.push(500)
+    scores_vec.push(999)
+    scores = scores_vec.as_slice()
+    print("Scores (len=%): %, %, %, %", scores.len, scores[0], scores[1], scores[2], scores[3])
+    return 0

@@ -3,8 +3,8 @@ struct Vec2:
     y: i32
 
 fn main() -> i32:
-    v1 = Vec2(x: 10, y: 20)
-    v2 = Vec2(30, 40)
+    mut v1 = Vec2(x: 10, y: 20)
+    mut v2 = Vec2(30, 40)
     v1.x += 5
     v2.y = 50
 
@@ -13,4 +13,4 @@ fn main() -> i32:
     print(v2.x)
     print(v2.y)
 
-    v1.x + v1.y + v2.x + v2.y
+    return v1.x + v1.y + v2.x + v2.y

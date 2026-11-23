@@ -1,40 +1,31 @@
-table Particles(cap = 16):
-    active: i32
-    speed: i32
+struct Particle:
+    active: i32 = 0
+    speed: i32 = 0
 
-struct Buf4:
-    a: i32
-    b: i32
-    c: i32
-    d: i32
-
-struct ColPtrs:
-    c0: i64
-    c1: i64
-
-struct TableHeaderMock:
-    count: i32
-    capacity: i32
-    free_head: i32
-    pad: i32
-    slots: i64
-    dense_to_slot: i64
-    columns: i64
-
-fn compute_stats(p: Particles) -> i32:
-    s = p.speed.sum()
-    mi = p.speed.min()
-    ma = p.speed.max()
-    a = p.active.any()
+fn compute_stats(p: Table[Particle]) -> i32:
+    mut s: i32 = 0
+    mut mi: i32 = 999999
+    mut ma: i32 = -999999
+    mut any_active: i32 = 0
+    loop i in p.rows:
+        sp = p.speed[i]
+        s += sp
+        if sp < mi:
+            mi = sp
+        if sp > ma:
+            ma = sp
+        if p.active[i] != 0:
+            any_active = 1
     print(s)
     print(mi)
     print(ma)
-    print(a)
-    s + mi + ma + a
+    print(any_active)
+    return s + mi + ma + any_active
 
 fn main() -> i32:
-    act = Buf4(a: 1, b: 0, c: 0, d: 0)
-    spd = Buf4(a: 10, b: 20, c: 30, d: 40)
-    cols = ColPtrs(c0: act, c1: spd)
-    tbl = TableHeaderMock(count: 4, capacity: 16, free_head: 0, pad: 0, slots: 0, dense_to_slot: 0, columns: cols)
-    compute_stats(tbl)
+    mut tbl = Table[Particle]()
+    tbl.push(Particle(active: 1, speed: 10))
+    tbl.push(Particle(active: 0, speed: 20))
+    tbl.push(Particle(active: 0, speed: 30))
+    tbl.push(Particle(active: 0, speed: 40))
+    return compute_stats(tbl)

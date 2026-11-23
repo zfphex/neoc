@@ -1,68 +1,49 @@
 # ==============================================================================
-# NeoLang Error Propagation: or_return, ?, and or_else Example
-# Demonstrates:
-# 1. 'expr or_return': Unwraps Result.Ok(v) or returns Result.Err(e) early
-# 2. 'expr?': Shorthand operator equivalent to 'expr or_return'
-# 3. 'expr or_return <err_expr>': Overrides error code on early return
-# 4. 'expr or_else <fallback>': Recovers with a fallback value without returning
-# 5. Short-circuiting evaluation in 'or_else'
-# 6. Automatic LIFO cleanup (defer and Drop) on early 'or_return'
+# NeoLang Error Propagation: or_return, ?, and or_else (`spec/05`)
 # ==============================================================================
 
+@drop(close_fd)
 struct FileDescriptor:
     fd: i64
 
-bind FileDescriptor as Drop:
-    drop = close_fd
-
 fn close_fd(mut f: FileDescriptor):
-    print("    [Drop] Auto-closed file descriptor:")
-    print(f.fd)
+    print("    [Drop] Auto-closed file descriptor: %", f.fd)
 
 fn parse_port(s: i64) -> Result[i64, i64]:
-    # Simulate port parser: ports must be > 0 and <= 65535
     if s <= 0:
-        return Result.Err(101) # ErrInvalidPort
+        return Result.Err(101)
     if s > 65535:
-        return Result.Err(102) # ErrPortOutOfRange
+        return Result.Err(102)
     return Result.Ok(s)
 
 fn calculate_workers(cores: i64) -> Result[i64, i64]:
     if cores <= 0:
-        return Result.Err(201) # ErrInvalidCores
+        return Result.Err(201)
     return Result.Ok(cores * 2)
 
-# --- 1. Basic 'or_return' Error Propagation ---
+# --- 1. Basic `or_return` Error Propagation ---
 fn setup_server_explicit(port_num: i64, cores: i64) -> Result[i64, i64]:
-    # If parse_port fails, early-returns Result.Err(101/102)
     port = parse_port(port_num) or_return
-
-    # If calculate_workers fails, early-returns Result.Err(201)
     workers = calculate_workers(cores) or_return
-
-    # If both succeed, returns Result.Ok combined score
     return Result.Ok(port + workers)
 
-# --- 2. '?' Shorthand Operator ---
+# --- 2. `?` Shorthand Operator ---
 fn setup_server_shorthand(port_num: i64, cores: i64) -> Result[i64, i64]:
-    # '?' is identical to 'or_return'
     port = parse_port(port_num)?
     workers = calculate_workers(cores)?
     return Result.Ok(port + workers)
 
-# --- 3. 'or_return <err_expr>' Custom Error Override ---
+# --- 3. `or_return <err_expr>` Custom Error Override ---
 fn fetch_config_with_override(port_num: i64) -> Result[i64, i64]:
-    # Override low-level parse error (101/102) with high-level error code 500
     port = parse_port(port_num) or_return 500
     return Result.Ok(port)
 
-# --- 4. 'or_else <fallback>' Recovery ---
+# --- 4. `or_else <fallback>` Recovery ---
 fn get_port_with_fallback(port_num: i64) -> i64:
-    # If parse_port fails, uses default port 8080 without exiting the function
     port = parse_port(port_num) or_else 8080
     return port
 
-# --- 5. Short-Circuiting in 'or_else' ---
+# --- 5. Short-Circuiting in `or_else` ---
 fn expensive_fallback() -> i64:
     print("    [Fallback] Executing expensive computation...")
     return 9000
@@ -71,15 +52,13 @@ fn demo_short_circuit():
     print("--- 5. Short-Circuiting in or_else ---")
     print("  Testing Ok path (fallback should NOT run):")
     p1 = parse_port(80) or_else expensive_fallback()
-    print("    Port selected:")
-    print(p1)
+    print("    Port selected: %", p1)
 
     print("  Testing Err path (fallback SHOULD run):")
     p2 = parse_port(-1) or_else expensive_fallback()
-    print("    Port selected:")
-    print(p2)
+    print("    Port selected: %", p2)
 
-# --- 6. Defer and Drop Cleanups on Early or_return ---
+# --- 6. Defer and Drop Cleanups on Early `or_return` ---
 fn open_connection(fail_at_step: i64) -> Result[i64, i64]:
     mut conn = FileDescriptor(fd: 3)
     defer print("    [Defer] Rolling back connection state")
@@ -88,8 +67,6 @@ fn open_connection(fail_at_step: i64) -> Result[i64, i64]:
     if fail_at_step == 1:
         port_arg = -5
 
-    # If fail_at_step == 1, fails here.
-    # Notice: 'conn' will be dropped and 'defer' will run BEFORE returning!
     p = parse_port(port_arg) or_return
 
     defer print("    [Defer] Secondary transaction marker")
@@ -105,11 +82,9 @@ fn open_connection(fail_at_step: i64) -> Result[i64, i64]:
 fn print_result(res: Result[i64, i64]):
     match res:
         Result.Ok(val):
-            print("  Result: Ok")
-            print(val)
+            print("  Result: Ok(%)", val)
         Result.Err(err):
-            print("  Result: Err")
-            print(err)
+            print("  Result: Err(%)", err)
 
 fn main() -> i32:
     print("========================================")
@@ -117,42 +92,28 @@ fn main() -> i32:
     print("========================================")
 
     print("--- 1. Basic 'or_return' Propagation ---")
-    r1 = setup_server_explicit(8080, 4)
-    print_result(r1)
-
-    r2 = setup_server_explicit(-1, 4)
-    print_result(r2)
+    print_result(setup_server_explicit(8080, 4))
+    print_result(setup_server_explicit(-1, 4))
 
     print("--- 2. '?' Shorthand Operator ---")
-    r3 = setup_server_shorthand(3000, 8)
-    print_result(r3)
-
-    r4 = setup_server_shorthand(3000, -2)
-    print_result(r4)
+    print_result(setup_server_shorthand(3000, 8))
+    print_result(setup_server_shorthand(3000, -2))
 
     print("--- 3. Error Override with 'or_return <err>' ---")
-    r5 = fetch_config_with_override(-99)
-    print_result(r5)
+    print_result(fetch_config_with_override(-99))
 
     print("--- 4. Fallback Recovery with 'or_else' ---")
-    recovered = get_port_with_fallback(-1)
-    print("  Recovered port with fallback:")
-    print(recovered)
-
-    normal = get_port_with_fallback(443)
-    print("  Valid port without fallback:")
-    print(normal)
+    print("  Recovered port with fallback: %", get_port_with_fallback(-1))
+    print("  Valid port without fallback: %", get_port_with_fallback(443))
 
     demo_short_circuit()
 
     print("--- 6. Defer & RAII Cleanup on Early or_return ---")
     print("  Case A: Early error at step 1:")
-    res_fail = open_connection(1)
-    print_result(res_fail)
+    print_result(open_connection(1))
 
     print("  Case B: Success through all steps:")
-    res_ok = open_connection(0)
-    print_result(res_ok)
+    print_result(open_connection(0))
 
     print("========================================")
     print("All Error Propagation Demos Completed!")
