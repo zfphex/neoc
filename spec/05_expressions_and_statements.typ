@@ -129,8 +129,8 @@ From highest to lowest precedence:
   inset: 5pt,
   stroke: 0.5pt + luma(210),
   [*Level*], [*Operators*], [*Associativity*],
-  [1], [Postfix: `f(...)`, `x.f`, `x[i]`, `x?`, `x as T`, generic `f[T]`], [Left],
-  [2], [Unary prefix: `-x`, `!x`, `~x`, `&x`, `mut x`], [Right],
+  [1], [Postfix: `f(...)`, `x.f`, `x[i]`, `x?`, `x as T`], [Left],
+  [2], [Unary prefix: `-x`, `!x`, `~x`], [Right],
   [3], [Multiplicative: `*`, `/`, `%`], [Left],
   [4], [Additive: `+`, `-`], [Left],
   [5], [Bitwise shift: `<<`, `>>`], [Left],
@@ -143,6 +143,14 @@ From highest to lowest precedence:
   [12], [Logical OR: `||`], [Left],
   [13], [Error propagation / fallback: `or_return`, `or_else`], [Left],
 )
+
+#rule("expr.eval.order")[
+  Sub-expressions and function arguments are evaluated strictly left-to-right. Logical
+  `&&` and `||` short-circuit (the right operand is not evaluated if the left operand
+  determines the result). Out-of-bounds slice/table indexing and integer division or
+  modulo by zero trap cleanly (guaranteeing memory safety in both `sandbox` and `native`
+  profiles).
+]
 
 === `if`, `if let`, and `match` Expressions #status("Core v1")
 

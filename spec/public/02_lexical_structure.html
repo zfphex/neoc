@@ -1,27 +1,96 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Lexical Structure — Neolang Specification</title><style>/* Neolang Language Specification — Rust-Reference-inspired Web Theme */
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Lexical Structure — Neolang Specification</title><script>
+(function() {
+  var saved = localStorage.getItem('neolang-theme') || 'light';
+  document.documentElement.setAttribute('data-theme', saved);
+})();
+</script><style>/* Neolang Language Specification — Light-Default + Dark Theme with Subtle Purple Accent */
 
-:root {
+:root,
+[data-theme="light"] {
+  color-scheme: light;
   --bg: #ffffff;
-  --fg: #1f2328;
-  --fg-muted: #59636e;
-  --sidebar-bg: #f6f8fa;
-  --sidebar-border: #d8dee4;
-  --accent: #2b4c7e;
-  --accent-light: #eef3fa;
-  --code-bg: #f4f5f7;
-  --code-border: #dce1e7;
-  --syntax-bg: #f6f7f9;
-  --syntax-border: #c8d1dc;
-  --warn-bg: #fff8e6;
-  --warn-border: #d99b26;
-  --warn-fg: #7a4f01;
-  --note-bg: #f3f4f6;
-  --note-border: #6b7280;
-  --sidebar-width: 270px;
+  --bg-elevated: #fafafa;
+  --fg: #242428;
+  --fg-strong: #111114;
+  --fg-muted: #66666e;
+  --sidebar-bg: #f7f7f8;
+  --border: #e4e4e7;
+  --border-subtle: #efefef;
+  --accent: #2f68c4;
+  --accent-hover: #2152a3;
+  --accent-soft: rgba(47, 104, 196, 0.06);
+  --accent-active-bg: #2f68c4;
+  --accent-active-fg: #ffffff;
+  --code-bg: #f5f5f7;
+  --code-border: #e4e4e7;
+  --syntax-bg: #f8f8fa;
+  --syntax-border: #e4e4e7;
+  --note-bg: #f7f7f8;
+  --note-border: #a1a1aa;
+  --pill-core-bg: #e7f6ec;
+  --pill-core-fg: #166534;
+  --pill-deferred-bg: #f2eefb;
+  --pill-deferred-fg: #5e44a8;
+  --table-stripe: #fafafa;
+  --scroll-thumb: #d4d4d8;
+  --scroll-thumb-hover: #a1a1aa;
+  --math-filter: none;
+  --sidebar-width: 276px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0e0e10;
+  --bg-elevated: #141417;
+  --fg: #e6e4e0;
+  --fg-strong: #f5f3ef;
+  --fg-muted: #8f8d8a;
+  --sidebar-bg: #111113;
+  --border: #232327;
+  --border-subtle: #1c1c20;
+  --accent: #5b8fd9;
+  --accent-hover: #7aa7e8;
+  --accent-soft: rgba(91, 143, 217, 0.1);
+  --accent-active-bg: #1f427a;
+  --accent-active-fg: #eef3fb;
+  --code-bg: #151518;
+  --code-border: #242429;
+  --syntax-bg: #131316;
+  --syntax-border: #242429;
+  --note-bg: #141417;
+  --note-border: #4a4950;
+  --pill-core-bg: rgba(74, 222, 128, 0.1);
+  --pill-core-fg: #86efac;
+  --pill-deferred-bg: rgba(157, 134, 212, 0.12);
+  --pill-deferred-fg: #b8a8e3;
+  --table-stripe: #121215;
+  --scroll-thumb: #2e2e35;
+  --scroll-thumb-hover: #4a4a55;
+  --math-filter: invert(0.92);
 }
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
 }
 
 html {
@@ -32,11 +101,12 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--fg);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Charter, Georgia, serif;
-  font-size: 16px;
-  line-height: 1.65;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  font-size: 15.5px;
+  line-height: 1.7;
   display: flex;
   min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
 }
 
 /* Sidebar */
@@ -44,34 +114,62 @@ body {
   width: var(--sidebar-width);
   flex-shrink: 0;
   background: var(--sidebar-bg);
-  border-right: 1px solid var(--sidebar-border);
-  padding: 1.25rem 1rem 2rem;
+  border-right: 1px solid var(--border);
+  padding: 1.25rem 0.9rem 2rem;
   position: sticky;
   top: 0;
   height: 100vh;
   overflow-y: auto;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
 .sidebar-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
   padding: 0 0.5rem 1rem;
-  margin-bottom: 0.75rem;
-  border-bottom: 1px solid var(--sidebar-border);
+  margin-bottom: 0.85rem;
+  border-bottom: 1px solid var(--border);
 }
 
 .sidebar-brand {
   display: block;
-  font-size: 1.15rem;
+  font-size: 1.08rem;
   font-weight: 700;
-  color: var(--accent);
+  color: var(--fg-strong);
   text-decoration: none;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
+}
+
+.sidebar-brand:hover {
+  color: var(--accent);
 }
 
 .sidebar-meta {
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   color: var(--fg-muted);
-  margin-top: 0.2rem;
+  margin-top: 0.15rem;
+}
+
+.theme-toggle {
+  appearance: none;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--fg-muted);
+  border-radius: 6px;
+  padding: 0.3rem 0.55rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.theme-toggle:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .nav-list {
@@ -87,132 +185,157 @@ body {
 .nav-list a {
   display: flex;
   align-items: baseline;
-  gap: 0.5rem;
-  padding: 0.4rem 0.6rem;
-  border-radius: 5px;
+  gap: 0.55rem;
+  padding: 0.42rem 0.65rem;
+  border-radius: 6px;
   color: var(--fg);
   text-decoration: none;
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   line-height: 1.35;
   transition: background 0.12s, color 0.12s;
 }
 
 .nav-list a:hover {
-  background: var(--accent-light);
+  background: var(--accent-soft);
   color: var(--accent);
 }
 
 .nav-list a.active {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-active-bg);
+  color: var(--accent-active-fg);
   font-weight: 600;
+}
+
+.nav-list a.active .nav-num {
+  color: var(--accent-active-fg);
+  opacity: 0.8;
 }
 
 .nav-num {
   font-family: "JetBrains Mono", Menlo, monospace;
-  font-size: 0.78rem;
-  opacity: 0.7;
-  min-width: 1.4rem;
+  font-size: 0.75rem;
+  opacity: 0.65;
+  min-width: 1.35rem;
 }
 
 /* Main content */
 .content-wrap {
   flex: 1;
   min-width: 0;
-  padding: 2.25rem 3rem 4rem;
-  max-width: 920px;
+  padding: 2.5rem 3.25rem 4.5rem;
+  max-width: 940px;
 }
 
 main {
-  max-width: 780px;
+  max-width: 760px;
 }
 
 /* Headings */
 h1, h2, h3, h4 {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  color: #111827;
+  color: var(--fg-strong);
   line-height: 1.3;
-}
-
-h1, h2:first-child {
-  margin-top: 0;
+  letter-spacing: -0.015em;
 }
 
 h1 {
   font-size: 2rem;
-  color: var(--accent);
-  border-bottom: 2px solid var(--accent);
-  padding-bottom: 0.45rem;
-  margin: 0 0 1.25rem;
+  font-weight: 700;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.6rem;
+  margin: 0 0 1.4rem;
 }
 
 h2 {
-  font-size: 1.4rem;
-  margin: 2rem 0 0.75rem;
-  padding-bottom: 0.25rem;
-  border-bottom: 1px solid #eaeef2;
+  font-size: 1.35rem;
+  font-weight: 650;
+  margin: 2.25rem 0 0.8rem;
+  padding-bottom: 0.3rem;
+  border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  gap: 0.55rem;
 }
 
 h3 {
-  font-size: 1.12rem;
-  margin: 1.4rem 0 0.5rem;
-  color: #24292f;
+  font-size: 1.08rem;
+  font-weight: 650;
+  margin: 1.5rem 0 0.55rem;
 }
 
 p {
   margin: 0.75rem 0;
 }
 
+ul, ol {
+  padding-left: 1.35rem;
+  margin: 0.65rem 0;
+}
+
+li {
+  margin: 0.3rem 0;
+}
+
 a {
   color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
+
+strong {
+  color: var(--fg-strong);
+  font-weight: 600;
 }
 
 /* Code */
 code {
   font-family: "JetBrains Mono", Menlo, Consolas, monospace;
-  font-size: 0.88em;
+  font-size: 0.85em;
   background: var(--code-bg);
-  padding: 0.12em 0.35em;
-  border-radius: 3px;
+  border: 1px solid var(--border-subtle);
+  padding: 0.1em 0.36em;
+  border-radius: 4px;
+  color: var(--fg-strong);
 }
 
 pre {
   background: var(--code-bg);
   border: 1px solid var(--code-border);
-  border-radius: 5px;
-  padding: 0.85rem 1rem;
+  border-radius: 7px;
+  padding: 0.9rem 1.05rem;
   overflow-x: auto;
-  line-height: 1.48;
-  margin: 0.9rem 0;
+  line-height: 1.52;
+  margin: 1rem 0;
 }
 
 pre code {
   background: none;
+  border: none;
   padding: 0;
-  font-size: 0.86rem;
+  font-size: 0.84rem;
+  color: var(--fg);
 }
 
 /* Syntax EBNF Box */
 .syntax-box {
   background: var(--syntax-bg);
   border: 1px solid var(--syntax-border);
-  border-left: 4px solid var(--accent);
-  border-radius: 0 5px 5px 0;
-  padding: 0.75rem 1rem;
-  margin: 1rem 0;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 7px 7px 0;
+  padding: 0.8rem 1.05rem;
+  margin: 1.05rem 0;
 }
 
 .syntax-title {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 0.74rem;
+  font-size: 0.7rem;
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.09em;
   color: var(--accent);
-  margin-bottom: 0.4rem;
+  margin-bottom: 0.45rem;
 }
 
 .syntax-box pre {
@@ -224,13 +347,13 @@ pre code {
 
 /* Normative Rule */
 .rule {
-  margin: 0.75rem 0;
+  margin: 0.8rem 0;
 }
 
 .rule:target {
-  background: var(--accent-light);
-  padding: 0.25rem 0.5rem;
-  border-radius: 4px;
+  background: var(--accent-soft);
+  padding: 0.3rem 0.6rem;
+  border-radius: 5px;
 }
 
 .rule > p:first-child {
@@ -244,148 +367,116 @@ pre code {
 /* Note Box */
 .note-box {
   background: var(--note-bg);
+  border: 1px solid var(--border);
   border-left: 3px solid var(--note-border);
-  border-radius: 0 4px 4px 0;
-  padding: 0.7rem 1rem;
-  margin: 1rem 0;
-  font-size: 0.94rem;
+  border-radius: 0 6px 6px 0;
+  padding: 0.75rem 1rem;
+  margin: 1.1rem 0;
+  font-size: 0.92rem;
+  color: var(--fg-muted);
 }
 
-/* Design Tension Callout */
-.tension-box {
-  background: var(--warn-bg);
-  border: 1px solid #edd19a;
-  border-left: 4px solid var(--warn-border);
-  border-radius: 0 5px 5px 0;
-  padding: 0.85rem 1rem;
-  margin: 1.15rem 0;
-}
-
-.tension-title {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 0.9rem;
-  font-weight: 700;
-  color: var(--warn-fg);
-  margin-bottom: 0.35rem;
-}
-
-.tension-title a {
-  color: inherit;
-  text-decoration: none;
-}
-
-.tension-title a:hover {
-  text-decoration: underline;
-}
-
-.tension-body {
-  font-size: 0.94rem;
-}
-
-.tension-body > p:first-child {
-  margin-top: 0;
-}
-
-.tension-body > p:last-child {
-  margin-bottom: 0;
+.note-box strong {
+  color: var(--fg-strong);
 }
 
 /* Status Pills */
 .status-pill {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 0.72rem;
-  font-weight: 700;
-  padding: 0.15rem 0.5rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.14rem 0.52rem;
   border-radius: 999px;
   vertical-align: middle;
   letter-spacing: 0.02em;
 }
 
 .status-core {
-  background: #e6f4ea;
-  color: #137333;
-}
-
-.status-cleanup {
-  background: #fef3c7;
-  color: #92400e;
+  background: var(--pill-core-bg);
+  color: var(--pill-core-fg);
 }
 
 .status-deferred {
-  background: #ede9fe;
-  color: #5b21b6;
+  background: var(--pill-deferred-bg);
+  color: var(--pill-deferred-fg);
 }
 
 /* Tables */
 table {
   width: 100%;
   border-collapse: collapse;
-  margin: 1rem 0;
-  font-size: 0.92rem;
+  margin: 1.1rem 0;
+  font-size: 0.9rem;
 }
 
 th, td {
-  border: 1px solid #d8dee4;
-  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  padding: 0.55rem 0.75rem;
   text-align: left;
   vertical-align: top;
 }
 
 tr:nth-child(even) {
-  background: #fafbfc;
+  background: var(--table-stripe);
 }
 
 /* Index hero & cards */
 .hero {
-  background: var(--accent-light);
-  border-left: 4px solid var(--accent);
-  border-radius: 0 6px 6px 0;
-  padding: 1.25rem 1.4rem;
-  margin: 1.25rem 0 1.75rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-left: 2.5px solid var(--accent);
+  border-radius: 0 7px 7px 0;
+  padding: 1.15rem 1.35rem;
+  margin: 1.25rem 0 1.85rem;
+  font-size: 0.96rem;
 }
 
 .chapter-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
   gap: 0.85rem;
   margin: 1.25rem 0;
 }
 
 .chapter-card {
   display: block;
-  padding: 0.95rem 1.05rem;
-  border: 1px solid var(--sidebar-border);
-  border-radius: 6px;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
   text-decoration: none;
   color: var(--fg);
-  background: #fff;
-  transition: border-color 0.15s, box-shadow 0.15s;
+  background: var(--bg-elevated);
+  transition: border-color 0.15s, transform 0.12s;
 }
 
 .chapter-card:hover {
   border-color: var(--accent);
-  box-shadow: 0 2px 8px rgba(43, 76, 126, 0.09);
+  text-decoration: none;
+  transform: translateY(-1px);
 }
 
 .chapter-card-num {
   font-family: "JetBrains Mono", Menlo, monospace;
-  font-size: 0.75rem;
+  font-size: 0.72rem;
+  color: var(--fg-muted);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.chapter-card:hover .chapter-card-num {
   color: var(--accent);
-  font-weight: 700;
 }
 
 .chapter-card-title {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-weight: 700;
-  font-size: 1rem;
-  margin: 0.2rem 0 0.3rem;
-  color: #111827;
+  font-weight: 650;
+  font-size: 0.98rem;
+  margin: 0.22rem 0 0.32rem;
+  color: var(--fg-strong);
 }
 
 .chapter-card-desc {
-  font-size: 0.86rem;
+  font-size: 0.85rem;
   color: var(--fg-muted);
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 /* Prev / Next chapter navigation */
@@ -393,26 +484,28 @@ tr:nth-child(even) {
   display: flex;
   justify-content: space-between;
   gap: 1rem;
-  margin-top: 3rem;
-  padding-top: 1.25rem;
-  border-top: 1px solid var(--sidebar-border);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  margin-top: 3.25rem;
+  padding-top: 1.35rem;
+  border-top: 1px solid var(--border);
 }
 
 .pager a {
   display: inline-block;
   padding: 0.5rem 0.9rem;
-  border: 1px solid var(--sidebar-border);
-  border-radius: 5px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-elevated);
   text-decoration: none;
   color: var(--accent);
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   font-weight: 600;
+  transition: border-color 0.15s, background 0.15s;
 }
 
 .pager a:hover {
-  background: var(--accent-light);
+  background: var(--accent-soft);
   border-color: var(--accent);
+  text-decoration: none;
 }
 
 /* Math SVG frames */
@@ -422,14 +515,16 @@ tr:nth-child(even) {
   line-height: 1;
 }
 
-.math-inline svg {
+.math-inline svg,
+.math-block svg {
   display: block;
+  filter: var(--math-filter);
 }
 
 .math-block {
-  display: block;
-  margin: 0.9rem 0;
-  text-align: center;
+  display: flex;
+  justify-content: center;
+  margin: 1rem 0;
   overflow-x: auto;
 }
 
@@ -443,14 +538,10 @@ tr:nth-child(even) {
     height: auto;
     position: static;
     border-right: none;
-    border-bottom: 1px solid var(--sidebar-border);
+    border-bottom: 1px solid var(--border);
   }
   .content-wrap {
-    padding: 1.5rem 1.25rem 3rem;
-  }
-  .rule {
-    grid-template-columns: 1fr;
-    gap: 0.2rem;
+    padding: 1.6rem 1.25rem 3rem;
   }
 }
 </style><style>/* Alignment */
@@ -527,7 +618,7 @@ mover[accent="true" i] > :not(:first-child) {
   math-depth: inherit;
   math-style: inherit;
   math-shift: inherit;
-}</style></head><body><nav class="sidebar"><div class="sidebar-header"><a class="sidebar-brand" href="index.html">Neolang Specification</a><div class="sidebar-meta">v0.1-draft · Working Reference</div></div><ul class="nav-list"><li><a href="index.html" class><span class="nav-num">00</span>Overview</a></li><li><a href="01_introduction.html" class><span class="nav-num">01</span>Introduction</a></li><li><a href="02_lexical_structure.html" class="active"><span class="nav-num">02</span>Lexical Structure</a></li><li><a href="03_types.html" class><span class="nav-num">03</span>Type System</a></li><li><a href="04_items_and_modules.html" class><span class="nav-num">04</span>Items, Functions &amp; Attributes</a></li><li><a href="05_expressions_and_statements.html" class><span class="nav-num">05</span>Expressions &amp; Statements</a></li><li><a href="06_memory_and_ownership.html" class><span class="nav-num">06</span>Memory &amp; Ownership</a></li><li><a href="07_tables_views_systems.html" class><span class="nav-num">07</span>Tables, Views &amp; Systems</a></li><li><a href="08_concurrency_and_parallelism.html" class><span class="nav-num">08</span>Concurrency &amp; Parallelism</a></li><li><a href="09_reflection_profiling_ffi.html" class><span class="nav-num">09</span>Reflection, Profiling &amp; FFI</a></li><li><a href="10_gpu_programming.html" class><span class="nav-num">10</span>Native GPU Programming (v2)</a></li></ul></nav><div class="content-wrap"><main><h2>Lexical Structure</h2><h3>Input Encoding and Line Endings</h3><div class="rule" id="r-lex.encoding">Neolang source files MUST be valid UTF-8. Identifiers and keywords are restricted to ASCII; string literals and comments MAY contain arbitrary UTF-8 byte sequences.</div><div class="rule" id="r-lex.newline">Line endings are <code>\n</code> (LF) or <code>\r\n</code> (CRLF). A logical line ends at a <code>NEWLINE</code> token unless inside unclosed delimiters <code>( )</code>, <code>[ ]</code>, or <code>{ }</code>.</div><h3>Off-Side Indentation</h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>Block :
+}</style></head><body><nav class="sidebar"><div class="sidebar-header"><div><a class="sidebar-brand" href="index.html">Neolang Spec</a><div class="sidebar-meta">v1.0 · Reference</div></div><button id="theme-toggle" class="theme-toggle" type="button">☾ Dark</button></div><ul class="nav-list"><li><a href="index.html" class><span class="nav-num">01</span>Introduction</a></li><li><a href="02_lexical_structure.html" class="active"><span class="nav-num">02</span>Lexical Structure</a></li><li><a href="03_types.html" class><span class="nav-num">03</span>Type System</a></li><li><a href="04_items_and_modules.html" class><span class="nav-num">04</span>Items, Functions &amp; Attributes</a></li><li><a href="05_expressions_and_statements.html" class><span class="nav-num">05</span>Expressions &amp; Statements</a></li><li><a href="06_memory_and_ownership.html" class><span class="nav-num">06</span>Memory &amp; Ownership</a></li><li><a href="07_tables_views_systems.html" class><span class="nav-num">07</span>Tables, Views &amp; Systems</a></li><li><a href="08_concurrency_and_parallelism.html" class><span class="nav-num">08</span>Concurrency &amp; Parallelism</a></li><li><a href="09_reflection_profiling_ffi.html" class><span class="nav-num">09</span>Reflection, Profiling &amp; FFI</a></li><li><a href="10_gpu_programming.html" class><span class="nav-num">10</span>Native GPU Programming (v2)</a></li></ul></nav><div class="content-wrap"><main><h2>Lexical Structure</h2><h3>Input Encoding and Line Endings</h3><div class="rule" id="r-lex.encoding">Neolang source files MUST be valid UTF-8. Identifiers and keywords are restricted to ASCII; string literals and comments MAY contain arbitrary UTF-8 byte sequences.</div><div class="rule" id="r-lex.newline">Line endings are <code>\n</code> (LF) or <code>\r\n</code> (CRLF). A logical line ends at a <code>NEWLINE</code> token unless inside unclosed delimiters <code>( )</code>, <code>[ ]</code>, or <code>{ }</code>.</div><h3>Off-Side Indentation</h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>Block :
     ":" NEWLINE INDENT Statement+ DEDENT</code></pre></div><div class="rule" id="r-lex.indent.stack"><p>The lexer maintains an indentation stack initialized to <code>[0]</code>, supporting up to 32 nested indentation levels. At the start of each non-empty, non-comment logical line (when delimiter nesting depth is zero):</p><ul><li>If the leading column count exceeds the top of the stack, it is pushed and one <code>INDENT</code> token is emitted.</li><li>If it equals the top of the stack, no layout token is emitted.</li><li>If it is less than the top of the stack, values are popped and one <code>DEDENT</code> token is emitted per popped level. If the resulting column does not match any level on the stack, it is a lexical error.</li></ul></div><div class="rule" id="r-lex.indent.delimiters">While inside parenthesized <code>(...)</code>, bracketed <code>[...]</code>, or braced <code>{...}</code> expressions (<code>paren_depth > 0</code>), newlines and leading whitespace are ignored and do not emit <code>NEWLINE</code>, <code>INDENT</code>, or <code>DEDENT</code> tokens.</div><div class="rule" id="r-lex.indent.eof">At end-of-file (<code>EOF</code>), one <code>DEDENT</code> token is emitted for every remaining non-zero indentation level on the stack.</div><h3>Comments</h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>LineComment :
     "#" [^\n]*</code></pre></div><div class="rule" id="r-lex.comment">Comments begin with <code>#</code> outside a string literal and extend to the end of the line. Lines containing only whitespace and a comment do not affect the indentation stack.</div><h3>Identifiers</h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>Identifier :
     [a-zA-Z_] [a-zA-Z0-9_]*</code></pre></div><div class="rule" id="r-lex.ident">An identifier begins with an ASCII letter or underscore <code>_</code> followed by zero or more ASCII letters, digits, or underscores, and MUST NOT be a reserved keyword. A lone <code>_</code> is tokenized as <code>Underscore</code> and serves as a wildcard pattern or discarded assignment target.</div><h3>Keywords</h3><div class="rule" id="r-lex.keywords">The following identifiers are reserved keywords in the current compiler:</div><table><tr><td><strong>Category</strong></td><td><strong>Keywords</strong></td></tr><tr><td>Declarations</td><td><code>use</code>, <code>fn</code>, <code>const</code>, <code>struct</code>, <code>enum</code>, <code>flags</code>, <code>sys</code>, <code>view</code>, <code>pipeline</code>, <code>extern</code></td></tr><tr><td>Control Flow</td><td><code>if</code>, <code>else</code>, <code>match</code>, <code>loop</code>, <code>in</code>, <code>break</code>, <code>continue</code>, <code>return</code>, <code>defer</code>, <code>with</code>, <code>unsafe</code></td></tr><tr><td>Error Handling</td><td><code>or_return</code>, <code>or_else</code></td></tr><tr><td>Ownership &amp; Views</td><td><code>mut</code>, <code>own</code>, <code>from</code>, <code>as</code>, <code>set</code></td></tr><tr><td>Data &amp; Concurrency</td><td><code>where</code>, <code>spawn</code>, <code>parallel</code>, <code>par</code></td></tr><tr><td>Diagnostics &amp; Literals</td><td><code>profile</code>, <code>true</code>, <code>false</code></td></tr></table><div class="note-box"><strong>Note:<span style="white-space: pre-wrap">&#x20;</span></strong> <code>parallel:</code> introduces a structured parallel block, whereas <code>par loop</code> introduces a data-parallel loop. <code>ref</code> and <code>borrow</code> are intentionally omitted; borrowing is expressed via default parameter mode (<code>x: T</code>), <code>mut</code>, and lexical <code>with</code> blocks.</div><h3>Literals</h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>Literal :
@@ -549,4 +640,21 @@ StringLiteral :
     '"' ( EscapeSeq | [^"\\] )* '"'
 
 BoolLiteral :
-    "true" | "false"</code></pre></div><div class="rule" id="r-lex.lit.int">Integer literals are parsed up to 128-bit precision (<code>i128</code> in the AST) and typed via contextual inference, defaulting to <code>i32</code> (or <code>i64</code> if out of <code>i32</code> range). When an integer literal appears in a float-typed context (e.g., <code>mut x: f32 = 0</code> or <code>draw_offset(42)</code>), it is contextually typed as that float type if representable.</div><div class="rule" id="r-lex.lit.float">Floating-point literals require digits on both sides of the decimal point (so <code>0..10</code> lexes unambiguously as <code>IntLiteral</code> <code>DotDot</code> <code>IntLiteral</code>). Float literals default to <code>f32</code> or <code>f64</code> according to context.</div><h3>Operators and Punctuation</h3><table><tr><td><strong>Category</strong></td><td><strong>Tokens</strong></td></tr><tr><td>Arithmetic</td><td><code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code></td></tr><tr><td>Bitwise</td><td><code>&amp;</code>, <code>|</code>, <code>^</code>, <code>~</code>, <code>&lt;&lt;</code>, <code>>></code></td></tr><tr><td>Logical</td><td><code>&amp;&amp;</code>, <code>||</code>, <code>!</code></td></tr><tr><td>Comparison</td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>></code>, <code>>=</code></td></tr><tr><td>Assignment</td><td><code>=</code>, <code>+=</code>, <code>-=</code>, <code>*=</code>, <code>/=</code></td></tr><tr><td>Delimiters &amp; Structural</td><td><code>(</code>, <code>)</code>, <code>[</code>, <code>]</code>, <code>{</code>, <code>}</code>, <code>:</code>, <code>,</code>, <code>.</code>, <code>..</code>, <code>-></code>, <code>?</code>, <code>@</code>, <code>_</code></td></tr></table></main><nav class="pager"><a href="01_introduction.html">← 01. Introduction</a><a href="03_types.html">03. Type System →</a></nav></div></body></html>
+    "true" | "false"</code></pre></div><div class="rule" id="r-lex.lit.int">Integer literals are parsed up to 128-bit precision (<code>i128</code> in the AST) and typed via contextual inference, defaulting to <code>i32</code> (or <code>i64</code> if out of <code>i32</code> range). When an integer literal appears in a float-typed context (e.g., <code>mut x: f32 = 0</code> or <code>draw_offset(42)</code>), it is contextually typed as that float type if representable.</div><div class="rule" id="r-lex.lit.float">Floating-point literals require digits on both sides of the decimal point (so <code>0..10</code> lexes unambiguously as <code>IntLiteral</code> <code>DotDot</code> <code>IntLiteral</code>). Float literals default to <code>f32</code> or <code>f64</code> according to context.</div><h3>Operators and Punctuation</h3><table><tr><td><strong>Category</strong></td><td><strong>Tokens</strong></td></tr><tr><td>Arithmetic</td><td><code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code></td></tr><tr><td>Bitwise</td><td><code>&amp;</code>, <code>|</code>, <code>^</code>, <code>~</code>, <code>&lt;&lt;</code>, <code>>></code></td></tr><tr><td>Logical</td><td><code>&amp;&amp;</code>, <code>||</code>, <code>!</code></td></tr><tr><td>Comparison</td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>></code>, <code>>=</code></td></tr><tr><td>Assignment</td><td><code>=</code>, <code>+=</code>, <code>-=</code>, <code>*=</code>, <code>/=</code></td></tr><tr><td>Delimiters &amp; Structural</td><td><code>(</code>, <code>)</code>, <code>[</code>, <code>]</code>, <code>{</code>, <code>}</code>, <code>:</code>, <code>,</code>, <code>.</code>, <code>..</code>, <code>-></code>, <code>?</code>, <code>@</code>, <code>_</code></td></tr></table></main><nav class="pager"><a href="index.html">← 01. Introduction</a><a href="03_types.html">03. Type System →</a></nav></div><script>
+(function() {
+  var btn = document.getElementById('theme-toggle');
+  if (!btn) return;
+  function sync() {
+    var t = document.documentElement.getAttribute('data-theme') || 'light';
+    btn.textContent = t === 'dark' ? '☀ Light' : '☾ Dark';
+  }
+  sync();
+  btn.addEventListener('click', function() {
+    var cur = document.documentElement.getAttribute('data-theme') || 'light';
+    var next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('neolang-theme', next);
+    sync();
+  });
+})();
+</script></body></html>

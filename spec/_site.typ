@@ -4,17 +4,43 @@
 #let css = read("_spec.css")
 
 #let chapters = (
-  (slug: "01_introduction", num: "01", title: "Introduction", desc: "Design goals, EBNF notation, and 1.5-pass compilation model."),
-  (slug: "02_lexical_structure", num: "02", title: "Lexical Structure", desc: "Indentation, comments, identifiers, keywords, literals, operators."),
-  (slug: "03_types", num: "03", title: "Type System", desc: "Primitives, structs, @simd vectors, enums, flags, and slices."),
-  (slug: "04_items_and_modules", num: "04", title: "Items, Functions & Attributes", desc: "Packages, attributes, UFCS, multi-return, set builders, @drop/@scope_exit."),
-  (slug: "05_expressions_and_statements", num: "05", title: "Expressions & Statements", desc: "Bindings, defer, with blocks, loops, match, error propagation."),
-  (slug: "06_memory_and_ownership", num: "06", title: "Memory & Ownership", desc: "Affine ownership, lexical borrowing, origin tracking, arenas, handles."),
-  (slug: "07_tables_views_systems", num: "07", title: "Tables, Views & Systems", desc: "SoA tables, structural views, SIMD sys kernels, hazard pipelines."),
-  (slug: "08_concurrency_and_parallelism", num: "08", title: "Concurrency & Parallelism", desc: "Fork-join parallel blocks, par sys, par loop reductions, and spawn tasks."),
-  (slug: "09_reflection_profiling_ffi", num: "09", title: "Reflection, Profiling & FFI", desc: "O(1) reflection, fields_of unrolling, profiling, and sandbox/native FFI."),
-  (slug: "10_gpu_programming", num: "10", title: "Native GPU Programming (v2)", desc: "Future @gpu shaders (SPIR-V & MSL), Gpu[T]/GpuSlice[T], and sandbox GPU safety."),
+  (slug: "01_introduction", href: "index.html", num: "01", title: "Introduction"),
+  (slug: "02_lexical_structure", href: "02_lexical_structure.html", num: "02", title: "Lexical Structure"),
+  (slug: "03_types", href: "03_types.html", num: "03", title: "Type System"),
+  (slug: "04_items_and_modules", href: "04_items_and_modules.html", num: "04", title: "Items, Functions & Attributes"),
+  (slug: "05_expressions_and_statements", href: "05_expressions_and_statements.html", num: "05", title: "Expressions & Statements"),
+  (slug: "06_memory_and_ownership", href: "06_memory_and_ownership.html", num: "06", title: "Memory & Ownership"),
+  (slug: "07_tables_views_systems", href: "07_tables_views_systems.html", num: "07", title: "Tables, Views & Systems"),
+  (slug: "08_concurrency_and_parallelism", href: "08_concurrency_and_parallelism.html", num: "08", title: "Concurrency & Parallelism"),
+  (slug: "09_reflection_profiling_ffi", href: "09_reflection_profiling_ffi.html", num: "09", title: "Reflection, Profiling & FFI"),
+  (slug: "10_gpu_programming", href: "10_gpu_programming.html", num: "10", title: "Native GPU Programming (v2)"),
 )
+
+#let theme-init-js = "
+(function() {
+  var saved = localStorage.getItem('neolang-theme') || 'light';
+  document.documentElement.setAttribute('data-theme', saved);
+})();
+"
+
+#let theme-toggle-js = "
+(function() {
+  var btn = document.getElementById('theme-toggle');
+  if (!btn) return;
+  function sync() {
+    var t = document.documentElement.getAttribute('data-theme') || 'light';
+    btn.textContent = t === 'dark' ? '☀ Light' : '☾ Dark';
+  }
+  sync();
+  btn.addEventListener('click', function() {
+    var cur = document.documentElement.getAttribute('data-theme') || 'light';
+    var next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('neolang-theme', next);
+    sync();
+  });
+})();
+"
 
 #let page-shell(page-title, active-slug, prev-ch, next-ch, body) = {
   show math.equation.where(block: false): it => html.span(class: "math-inline", html.frame(it))
@@ -25,27 +51,24 @@
       html.meta(charset: "utf-8")
       html.meta(name: "viewport", content: "width=device-width, initial-scale=1.0")
       html.title(page-title + " — Neolang Specification")
+      html.script(theme-init-js)
       html.style(css)
     })
 
     html.body({
       html.nav(class: "sidebar", {
         html.div(class: "sidebar-header", {
-          html.a(class: "sidebar-brand", href: "index.html", "Neolang Specification")
-          html.div(class: "sidebar-meta", "v0.1-draft · Working Reference")
+          html.div({
+            html.a(class: "sidebar-brand", href: "index.html", "Neolang Spec")
+            html.div(class: "sidebar-meta", "v1.0 · Reference")
+          })
+          html.button(id: "theme-toggle", class: "theme-toggle", type: "button", "☾ Dark")
         })
         html.ul(class: "nav-list", {
-          html.li({
-            let cls = if active-slug == "index" { "active" } else { "" }
-            html.a(href: "index.html", class: cls, {
-              html.span(class: "nav-num", "00")
-              "Overview"
-            })
-          })
           for ch in chapters {
             html.li({
               let cls = if active-slug == ch.slug { "active" } else { "" }
-              html.a(href: ch.slug + ".html", class: cls, {
+              html.a(href: ch.href, class: cls, {
                 html.span(class: "nav-num", ch.num)
                 ch.title
               })
@@ -60,51 +83,27 @@
         if prev-ch != none or next-ch != none {
           html.nav(class: "pager", {
             if prev-ch != none {
-              html.a(href: prev-ch.slug + ".html", "← " + prev-ch.num + ". " + prev-ch.title)
+              html.a(href: prev-ch.href, "← " + prev-ch.num + ". " + prev-ch.title)
             } else {
               html.span("")
             }
             if next-ch != none {
-              html.a(href: next-ch.slug + ".html", next-ch.num + ". " + next-ch.title + " →")
+              html.a(href: next-ch.href, next-ch.num + ". " + next-ch.title + " →")
             }
           })
         }
       })
+      html.script(theme-toggle-js)
     })
   })
 }
 
-// Landing page: index.html
-#document("index.html", title: "The Neolang Language Specification")[
-  #page-shell("Overview", "index", none, chapters.first())[
-    = The Neolang Language Specification
-
-    #html.div(class: "hero")[
-      *Version 0.1* — Formal syntax, type system, memory model, data-oriented execution
-      (`Table[T]`, `view`, `sys`, `pipeline`), concurrency, and compilation profiles
-      (`sandbox` / `native`) for Neolang.
-    ]
-
-    == Chapters
-
-    #html.div(class: "chapter-grid", {
-      for ch in chapters {
-        html.a(class: "chapter-card", href: ch.slug + ".html", {
-          html.div(class: "chapter-card-num", "CHAPTER " + ch.num)
-          html.div(class: "chapter-card-title", ch.title)
-          html.div(class: "chapter-card-desc", ch.desc)
-        })
-      }
-    })
-  ]
-]
-
-// One HTML page per chapter
+// One HTML page per chapter (Chapter 01 is index.html)
 #for (i, ch) in chapters.enumerate() {
   let prev-ch = if i > 0 { chapters.at(i - 1) } else { none }
   let next-ch = if i + 1 < chapters.len() { chapters.at(i + 1) } else { none }
 
-  document(ch.slug + ".html", title: ch.title + " — Neolang Specification")[
+  document(ch.href, title: ch.title + " — Neolang Specification")[
     #page-shell(ch.title, ch.slug, prev-ch, next-ch)[
       #include (ch.slug + ".typ")
     ]

@@ -111,6 +111,13 @@ SetParam :
 ```
 ]
 
+=== Program Entry Point (`main`)
+
+#rule("items.fn.main")[
+  An executable Neolang program begins execution at a top-level `fn main()` (implicitly
+  exiting with status `0`) or `fn main() -> i32` (exiting with the returned status code).
+]
+
 === Uniform Function Call Syntax (UFCS) and Type-Qualified Namespaces
 
 #rule("items.fn.ufcs")[

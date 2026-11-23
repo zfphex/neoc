@@ -1,27 +1,96 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Tables, Views &amp; Systems — Neolang Specification</title><style>/* Neolang Language Specification — Rust-Reference-inspired Web Theme */
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Tables, Views &amp; Systems — Neolang Specification</title><script>
+(function() {
+  var saved = localStorage.getItem('neolang-theme') || 'light';
+  document.documentElement.setAttribute('data-theme', saved);
+})();
+</script><style>/* Neolang Language Specification — Light-Default + Dark Theme with Subtle Purple Accent */
 
-:root {
+:root,
+[data-theme="light"] {
+  color-scheme: light;
   --bg: #ffffff;
-  --fg: #1f2328;
-  --fg-muted: #59636e;
-  --sidebar-bg: #f6f8fa;
-  --sidebar-border: #d8dee4;
-  --accent: #2b4c7e;
-  --accent-light: #eef3fa;
-  --code-bg: #f4f5f7;
-  --code-border: #dce1e7;
-  --syntax-bg: #f6f7f9;
-  --syntax-border: #c8d1dc;
-  --warn-bg: #fff8e6;
-  --warn-border: #d99b26;
-  --warn-fg: #7a4f01;
-  --note-bg: #f3f4f6;
-  --note-border: #6b7280;
-  --sidebar-width: 270px;
+  --bg-elevated: #fafafa;
+  --fg: #242428;
+  --fg-strong: #111114;
+  --fg-muted: #66666e;
+  --sidebar-bg: #f7f7f8;
+  --border: #e4e4e7;
+  --border-subtle: #efefef;
+  --accent: #2f68c4;
+  --accent-hover: #2152a3;
+  --accent-soft: rgba(47, 104, 196, 0.06);
+  --accent-active-bg: #2f68c4;
+  --accent-active-fg: #ffffff;
+  --code-bg: #f5f5f7;
+  --code-border: #e4e4e7;
+  --syntax-bg: #f8f8fa;
+  --syntax-border: #e4e4e7;
+  --note-bg: #f7f7f8;
+  --note-border: #a1a1aa;
+  --pill-core-bg: #e7f6ec;
+  --pill-core-fg: #166534;
+  --pill-deferred-bg: #f2eefb;
+  --pill-deferred-fg: #5e44a8;
+  --table-stripe: #fafafa;
+  --scroll-thumb: #d4d4d8;
+  --scroll-thumb-hover: #a1a1aa;
+  --math-filter: none;
+  --sidebar-width: 276px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0e0e10;
+  --bg-elevated: #141417;
+  --fg: #e6e4e0;
+  --fg-strong: #f5f3ef;
+  --fg-muted: #8f8d8a;
+  --sidebar-bg: #111113;
+  --border: #232327;
+  --border-subtle: #1c1c20;
+  --accent: #5b8fd9;
+  --accent-hover: #7aa7e8;
+  --accent-soft: rgba(91, 143, 217, 0.1);
+  --accent-active-bg: #1f427a;
+  --accent-active-fg: #eef3fb;
+  --code-bg: #151518;
+  --code-border: #242429;
+  --syntax-bg: #131316;
+  --syntax-border: #242429;
+  --note-bg: #141417;
+  --note-border: #4a4950;
+  --pill-core-bg: rgba(74, 222, 128, 0.1);
+  --pill-core-fg: #86efac;
+  --pill-deferred-bg: rgba(157, 134, 212, 0.12);
+  --pill-deferred-fg: #b8a8e3;
+  --table-stripe: #121215;
+  --scroll-thumb: #2e2e35;
+  --scroll-thumb-hover: #4a4a55;
+  --math-filter: invert(0.92);
 }
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
 }
 
 html {
@@ -32,11 +101,12 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--fg);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Charter, Georgia, serif;
-  font-size: 16px;
-  line-height: 1.65;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  font-size: 15.5px;
+  line-height: 1.7;
   display: flex;
   min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
 }
 
 /* Sidebar */
@@ -44,34 +114,62 @@ body {
   width: var(--sidebar-width);
   flex-shrink: 0;
   background: var(--sidebar-bg);
-  border-right: 1px solid var(--sidebar-border);
-  padding: 1.25rem 1rem 2rem;
+  border-right: 1px solid var(--border);
+  padding: 1.25rem 0.9rem 2rem;
   position: sticky;
   top: 0;
   height: 100vh;
   overflow-y: auto;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
 .sidebar-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
   padding: 0 0.5rem 1rem;
-  margin-bottom: 0.75rem;
-  border-bottom: 1px solid var(--sidebar-border);
+  margin-bottom: 0.85rem;
+  border-bottom: 1px solid var(--border);
 }
 
 .sidebar-brand {
   display: block;
-  font-size: 1.15rem;
+  font-size: 1.08rem;
   font-weight: 700;
-  color: var(--accent);
+  color: var(--fg-strong);
   text-decoration: none;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
+}
+
+.sidebar-brand:hover {
+  color: var(--accent);
 }
 
 .sidebar-meta {
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   color: var(--fg-muted);
-  margin-top: 0.2rem;
+  margin-top: 0.15rem;
+}
+
+.theme-toggle {
+  appearance: none;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--fg-muted);
+  border-radius: 6px;
+  padding: 0.3rem 0.55rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.theme-toggle:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .nav-list {
@@ -87,132 +185,157 @@ body {
 .nav-list a {
   display: flex;
   align-items: baseline;
-  gap: 0.5rem;
-  padding: 0.4rem 0.6rem;
-  border-radius: 5px;
+  gap: 0.55rem;
+  padding: 0.42rem 0.65rem;
+  border-radius: 6px;
   color: var(--fg);
   text-decoration: none;
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   line-height: 1.35;
   transition: background 0.12s, color 0.12s;
 }
 
 .nav-list a:hover {
-  background: var(--accent-light);
+  background: var(--accent-soft);
   color: var(--accent);
 }
 
 .nav-list a.active {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-active-bg);
+  color: var(--accent-active-fg);
   font-weight: 600;
+}
+
+.nav-list a.active .nav-num {
+  color: var(--accent-active-fg);
+  opacity: 0.8;
 }
 
 .nav-num {
   font-family: "JetBrains Mono", Menlo, monospace;
-  font-size: 0.78rem;
-  opacity: 0.7;
-  min-width: 1.4rem;
+  font-size: 0.75rem;
+  opacity: 0.65;
+  min-width: 1.35rem;
 }
 
 /* Main content */
 .content-wrap {
   flex: 1;
   min-width: 0;
-  padding: 2.25rem 3rem 4rem;
-  max-width: 920px;
+  padding: 2.5rem 3.25rem 4.5rem;
+  max-width: 940px;
 }
 
 main {
-  max-width: 780px;
+  max-width: 760px;
 }
 
 /* Headings */
 h1, h2, h3, h4 {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  color: #111827;
+  color: var(--fg-strong);
   line-height: 1.3;
-}
-
-h1, h2:first-child {
-  margin-top: 0;
+  letter-spacing: -0.015em;
 }
 
 h1 {
   font-size: 2rem;
-  color: var(--accent);
-  border-bottom: 2px solid var(--accent);
-  padding-bottom: 0.45rem;
-  margin: 0 0 1.25rem;
+  font-weight: 700;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.6rem;
+  margin: 0 0 1.4rem;
 }
 
 h2 {
-  font-size: 1.4rem;
-  margin: 2rem 0 0.75rem;
-  padding-bottom: 0.25rem;
-  border-bottom: 1px solid #eaeef2;
+  font-size: 1.35rem;
+  font-weight: 650;
+  margin: 2.25rem 0 0.8rem;
+  padding-bottom: 0.3rem;
+  border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  gap: 0.55rem;
 }
 
 h3 {
-  font-size: 1.12rem;
-  margin: 1.4rem 0 0.5rem;
-  color: #24292f;
+  font-size: 1.08rem;
+  font-weight: 650;
+  margin: 1.5rem 0 0.55rem;
 }
 
 p {
   margin: 0.75rem 0;
 }
 
+ul, ol {
+  padding-left: 1.35rem;
+  margin: 0.65rem 0;
+}
+
+li {
+  margin: 0.3rem 0;
+}
+
 a {
   color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
+
+strong {
+  color: var(--fg-strong);
+  font-weight: 600;
 }
 
 /* Code */
 code {
   font-family: "JetBrains Mono", Menlo, Consolas, monospace;
-  font-size: 0.88em;
+  font-size: 0.85em;
   background: var(--code-bg);
-  padding: 0.12em 0.35em;
-  border-radius: 3px;
+  border: 1px solid var(--border-subtle);
+  padding: 0.1em 0.36em;
+  border-radius: 4px;
+  color: var(--fg-strong);
 }
 
 pre {
   background: var(--code-bg);
   border: 1px solid var(--code-border);
-  border-radius: 5px;
-  padding: 0.85rem 1rem;
+  border-radius: 7px;
+  padding: 0.9rem 1.05rem;
   overflow-x: auto;
-  line-height: 1.48;
-  margin: 0.9rem 0;
+  line-height: 1.52;
+  margin: 1rem 0;
 }
 
 pre code {
   background: none;
+  border: none;
   padding: 0;
-  font-size: 0.86rem;
+  font-size: 0.84rem;
+  color: var(--fg);
 }
 
 /* Syntax EBNF Box */
 .syntax-box {
   background: var(--syntax-bg);
   border: 1px solid var(--syntax-border);
-  border-left: 4px solid var(--accent);
-  border-radius: 0 5px 5px 0;
-  padding: 0.75rem 1rem;
-  margin: 1rem 0;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 7px 7px 0;
+  padding: 0.8rem 1.05rem;
+  margin: 1.05rem 0;
 }
 
 .syntax-title {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 0.74rem;
+  font-size: 0.7rem;
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.09em;
   color: var(--accent);
-  margin-bottom: 0.4rem;
+  margin-bottom: 0.45rem;
 }
 
 .syntax-box pre {
@@ -224,13 +347,13 @@ pre code {
 
 /* Normative Rule */
 .rule {
-  margin: 0.75rem 0;
+  margin: 0.8rem 0;
 }
 
 .rule:target {
-  background: var(--accent-light);
-  padding: 0.25rem 0.5rem;
-  border-radius: 4px;
+  background: var(--accent-soft);
+  padding: 0.3rem 0.6rem;
+  border-radius: 5px;
 }
 
 .rule > p:first-child {
@@ -244,148 +367,116 @@ pre code {
 /* Note Box */
 .note-box {
   background: var(--note-bg);
+  border: 1px solid var(--border);
   border-left: 3px solid var(--note-border);
-  border-radius: 0 4px 4px 0;
-  padding: 0.7rem 1rem;
-  margin: 1rem 0;
-  font-size: 0.94rem;
+  border-radius: 0 6px 6px 0;
+  padding: 0.75rem 1rem;
+  margin: 1.1rem 0;
+  font-size: 0.92rem;
+  color: var(--fg-muted);
 }
 
-/* Design Tension Callout */
-.tension-box {
-  background: var(--warn-bg);
-  border: 1px solid #edd19a;
-  border-left: 4px solid var(--warn-border);
-  border-radius: 0 5px 5px 0;
-  padding: 0.85rem 1rem;
-  margin: 1.15rem 0;
-}
-
-.tension-title {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 0.9rem;
-  font-weight: 700;
-  color: var(--warn-fg);
-  margin-bottom: 0.35rem;
-}
-
-.tension-title a {
-  color: inherit;
-  text-decoration: none;
-}
-
-.tension-title a:hover {
-  text-decoration: underline;
-}
-
-.tension-body {
-  font-size: 0.94rem;
-}
-
-.tension-body > p:first-child {
-  margin-top: 0;
-}
-
-.tension-body > p:last-child {
-  margin-bottom: 0;
+.note-box strong {
+  color: var(--fg-strong);
 }
 
 /* Status Pills */
 .status-pill {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 0.72rem;
-  font-weight: 700;
-  padding: 0.15rem 0.5rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.14rem 0.52rem;
   border-radius: 999px;
   vertical-align: middle;
   letter-spacing: 0.02em;
 }
 
 .status-core {
-  background: #e6f4ea;
-  color: #137333;
-}
-
-.status-cleanup {
-  background: #fef3c7;
-  color: #92400e;
+  background: var(--pill-core-bg);
+  color: var(--pill-core-fg);
 }
 
 .status-deferred {
-  background: #ede9fe;
-  color: #5b21b6;
+  background: var(--pill-deferred-bg);
+  color: var(--pill-deferred-fg);
 }
 
 /* Tables */
 table {
   width: 100%;
   border-collapse: collapse;
-  margin: 1rem 0;
-  font-size: 0.92rem;
+  margin: 1.1rem 0;
+  font-size: 0.9rem;
 }
 
 th, td {
-  border: 1px solid #d8dee4;
-  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  padding: 0.55rem 0.75rem;
   text-align: left;
   vertical-align: top;
 }
 
 tr:nth-child(even) {
-  background: #fafbfc;
+  background: var(--table-stripe);
 }
 
 /* Index hero & cards */
 .hero {
-  background: var(--accent-light);
-  border-left: 4px solid var(--accent);
-  border-radius: 0 6px 6px 0;
-  padding: 1.25rem 1.4rem;
-  margin: 1.25rem 0 1.75rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-left: 2.5px solid var(--accent);
+  border-radius: 0 7px 7px 0;
+  padding: 1.15rem 1.35rem;
+  margin: 1.25rem 0 1.85rem;
+  font-size: 0.96rem;
 }
 
 .chapter-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
   gap: 0.85rem;
   margin: 1.25rem 0;
 }
 
 .chapter-card {
   display: block;
-  padding: 0.95rem 1.05rem;
-  border: 1px solid var(--sidebar-border);
-  border-radius: 6px;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
   text-decoration: none;
   color: var(--fg);
-  background: #fff;
-  transition: border-color 0.15s, box-shadow 0.15s;
+  background: var(--bg-elevated);
+  transition: border-color 0.15s, transform 0.12s;
 }
 
 .chapter-card:hover {
   border-color: var(--accent);
-  box-shadow: 0 2px 8px rgba(43, 76, 126, 0.09);
+  text-decoration: none;
+  transform: translateY(-1px);
 }
 
 .chapter-card-num {
   font-family: "JetBrains Mono", Menlo, monospace;
-  font-size: 0.75rem;
+  font-size: 0.72rem;
+  color: var(--fg-muted);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.chapter-card:hover .chapter-card-num {
   color: var(--accent);
-  font-weight: 700;
 }
 
 .chapter-card-title {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-weight: 700;
-  font-size: 1rem;
-  margin: 0.2rem 0 0.3rem;
-  color: #111827;
+  font-weight: 650;
+  font-size: 0.98rem;
+  margin: 0.22rem 0 0.32rem;
+  color: var(--fg-strong);
 }
 
 .chapter-card-desc {
-  font-size: 0.86rem;
+  font-size: 0.85rem;
   color: var(--fg-muted);
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 /* Prev / Next chapter navigation */
@@ -393,26 +484,28 @@ tr:nth-child(even) {
   display: flex;
   justify-content: space-between;
   gap: 1rem;
-  margin-top: 3rem;
-  padding-top: 1.25rem;
-  border-top: 1px solid var(--sidebar-border);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  margin-top: 3.25rem;
+  padding-top: 1.35rem;
+  border-top: 1px solid var(--border);
 }
 
 .pager a {
   display: inline-block;
   padding: 0.5rem 0.9rem;
-  border: 1px solid var(--sidebar-border);
-  border-radius: 5px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-elevated);
   text-decoration: none;
   color: var(--accent);
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   font-weight: 600;
+  transition: border-color 0.15s, background 0.15s;
 }
 
 .pager a:hover {
-  background: var(--accent-light);
+  background: var(--accent-soft);
   border-color: var(--accent);
+  text-decoration: none;
 }
 
 /* Math SVG frames */
@@ -422,14 +515,16 @@ tr:nth-child(even) {
   line-height: 1;
 }
 
-.math-inline svg {
+.math-inline svg,
+.math-block svg {
   display: block;
+  filter: var(--math-filter);
 }
 
 .math-block {
-  display: block;
-  margin: 0.9rem 0;
-  text-align: center;
+  display: flex;
+  justify-content: center;
+  margin: 1rem 0;
   overflow-x: auto;
 }
 
@@ -443,14 +538,10 @@ tr:nth-child(even) {
     height: auto;
     position: static;
     border-right: none;
-    border-bottom: 1px solid var(--sidebar-border);
+    border-bottom: 1px solid var(--border);
   }
   .content-wrap {
-    padding: 1.5rem 1.25rem 3rem;
-  }
-  .rule {
-    grid-template-columns: 1fr;
-    gap: 0.2rem;
+    padding: 1.6rem 1.25rem 3rem;
   }
 }
 </style><style>/* Alignment */
@@ -527,7 +618,7 @@ mover[accent="true" i] > :not(:first-child) {
   math-depth: inherit;
   math-style: inherit;
   math-shift: inherit;
-}</style></head><body><nav class="sidebar"><div class="sidebar-header"><a class="sidebar-brand" href="index.html">Neolang Specification</a><div class="sidebar-meta">v0.1-draft · Working Reference</div></div><ul class="nav-list"><li><a href="index.html" class><span class="nav-num">00</span>Overview</a></li><li><a href="01_introduction.html" class><span class="nav-num">01</span>Introduction</a></li><li><a href="02_lexical_structure.html" class><span class="nav-num">02</span>Lexical Structure</a></li><li><a href="03_types.html" class><span class="nav-num">03</span>Type System</a></li><li><a href="04_items_and_modules.html" class><span class="nav-num">04</span>Items, Functions &amp; Attributes</a></li><li><a href="05_expressions_and_statements.html" class><span class="nav-num">05</span>Expressions &amp; Statements</a></li><li><a href="06_memory_and_ownership.html" class><span class="nav-num">06</span>Memory &amp; Ownership</a></li><li><a href="07_tables_views_systems.html" class="active"><span class="nav-num">07</span>Tables, Views &amp; Systems</a></li><li><a href="08_concurrency_and_parallelism.html" class><span class="nav-num">08</span>Concurrency &amp; Parallelism</a></li><li><a href="09_reflection_profiling_ffi.html" class><span class="nav-num">09</span>Reflection, Profiling &amp; FFI</a></li><li><a href="10_gpu_programming.html" class><span class="nav-num">10</span>Native GPU Programming (v2)</a></li></ul></nav><div class="content-wrap"><main><h2>Tables, Views, Systems, and Pipelines</h2><p>This chapter defines Neolang’s data-oriented core: Structure-of-Arrays (SoA) storage (<code>Table[T]</code>), zero-monomorphization column projections (<code>view</code>), guaranteed-SIMD kernels (<code>sys</code>), and automatically batched parallel <code>pipeline</code>s.</p><h3>Tables (<code>Table[T]</code>) <span class="status-pill status-core">Core v1</span></h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>TableType :
+}</style></head><body><nav class="sidebar"><div class="sidebar-header"><div><a class="sidebar-brand" href="index.html">Neolang Spec</a><div class="sidebar-meta">v1.0 · Reference</div></div><button id="theme-toggle" class="theme-toggle" type="button">☾ Dark</button></div><ul class="nav-list"><li><a href="index.html" class><span class="nav-num">01</span>Introduction</a></li><li><a href="02_lexical_structure.html" class><span class="nav-num">02</span>Lexical Structure</a></li><li><a href="03_types.html" class><span class="nav-num">03</span>Type System</a></li><li><a href="04_items_and_modules.html" class><span class="nav-num">04</span>Items, Functions &amp; Attributes</a></li><li><a href="05_expressions_and_statements.html" class><span class="nav-num">05</span>Expressions &amp; Statements</a></li><li><a href="06_memory_and_ownership.html" class><span class="nav-num">06</span>Memory &amp; Ownership</a></li><li><a href="07_tables_views_systems.html" class="active"><span class="nav-num">07</span>Tables, Views &amp; Systems</a></li><li><a href="08_concurrency_and_parallelism.html" class><span class="nav-num">08</span>Concurrency &amp; Parallelism</a></li><li><a href="09_reflection_profiling_ffi.html" class><span class="nav-num">09</span>Reflection, Profiling &amp; FFI</a></li><li><a href="10_gpu_programming.html" class><span class="nav-num">10</span>Native GPU Programming (v2)</a></li></ul></nav><div class="content-wrap"><main><h2>Tables, Views, Systems, and Pipelines</h2><p>This chapter defines Neolang’s data-oriented core: Structure-of-Arrays (SoA) storage (<code>Table[T]</code>), zero-monomorphization column projections (<code>view</code>), guaranteed-SIMD kernels (<code>sys</code>), and automatically batched parallel <code>pipeline</code>s.</p><h3>Tables (<code>Table[T]</code>) <span class="status-pill status-core">Core v1</span></h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>TableType :
     "Table" "[" Type "]"</code></pre></div><div class="rule" id="r-data.table.soa"><code>Table[T]</code> is a built-in Structure-of-Arrays (SoA) container for any plain-old-data <code>struct T</code>. Each scalar field of <code>T</code> is stored in a separate 64-byte-aligned contiguous array. Nested structs inside <code>T</code> are recursively flattened into scalar columns (e.g., <code>pos: Vec2</code> flattens into <code>pos.x</code> and <code>pos.y</code>).</div><div class="rule" id="r-data.table.col-limit">The element struct <code>T</code> of a <code>Table[T]</code> MUST have at most <strong>64 flattened scalar fields</strong>. Each flattened column is assigned a fixed bit index <code>0..63</code> in declaration order for <span class="math-inline"><svg style="overflow: visible; width: 2.046em; height: 0.683em; display: block" viewBox="0 0 22.506 7.513" width="22.506pt" height="7.513pt" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:h5="http://www.w3.org/1999/xhtml"><g transform="matrix(1 0 0 -1 0 7.513)"><use xlink:href="#g43D3464A592F83B8BDAB3879DDEE25E" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 8.448 7.513)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 12.727 7.513)"><use xlink:href="#g3E2A4E29F5F78B7482203F9341039E72" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 18.227 7.513)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><defs><symbol id="g43D3464A592F83B8BDAB3879DDEE25E" overflow="visible"><path d="M 0 0m 7.722 2.893c 0.275 0.627 0.418 1.254 0.418 1.892c 0 0.858 -0.253 1.562 -0.77 2.123c -0.517 0.561 -1.199 0.847 -2.046 0.847c -0.583 0 -1.166 -0.143 -1.749 -0.429c -1.188 -0.583 -2.057 -1.507 -2.618 -2.761c -0.275 -0.616 -0.418 -1.232 -0.418 -1.859c 0 -0.869 0.253 -1.573 0.77 -2.123c 0.517 -0.55 1.199 -0.825 2.057 -0.825c 0.572 0 1.144 0.143 1.727 0.418c 1.199 0.583 2.068 1.496 2.629 2.717Z m -0.638 2.321c 0 -1.463 -0.66 -2.926 -1.364 -3.795c -0.484 -0.605 -1.32 -1.287 -2.288 -1.287c -1.177 0 -1.793 1.023 -1.793 2.266c 0 0.385 0.077 0.902 0.22 1.529c 0.297 1.298 1.045 2.442 2.024 3.036c 0.473 0.286 0.935 0.429 1.375 0.429c 1.188 0 1.826 -0.946 1.826 -2.178Z "/></symbol><symbol id="gCBFDB4FAA60E8030E7B751E03D6CAAA6" overflow="visible"><path d="M 0 0m 3.498 -2.728c 0.099 0 0.154 0.055 0.154 0.154c 0 0.033 -0.022 0.077 -0.055 0.121c -0.572 0.44 -1.034 1.166 -1.375 2.167c -0.297 0.869 -0.451 1.727 -0.451 2.574v 0.924c 0 0.847 0.154 1.705 0.451 2.574c 0.341 1.001 0.803 1.727 1.375 2.167c 0.033 0.033 0.055 0.077 0.055 0.121c 0 0.099 -0.055 0.154 -0.154 0.154c -0.011 0 -0.044 -0.011 -0.077 -0.033c -0.66 -0.506 -1.21 -1.254 -1.661 -2.255c -0.429 -0.957 -0.649 -1.859 -0.649 -2.728v -0.924c 0 -0.869 0.22 -1.771 0.649 -2.728c 0.451 -1.001 1.001 -1.749 1.661 -2.255c 0.033 -0.022 0.066 -0.033 0.077 -0.033Z "/></symbol><symbol id="g3E2A4E29F5F78B7482203F9341039E72" overflow="visible"><path d="M 0 0m 2.959 7.326c -0.451 -0.462 -1.111 -0.693 -1.98 -0.693v -0.429c 0.572 0 1.045 0.088 1.408 0.264v -5.566c 0 -0.198 -0.044 -0.33 -0.143 -0.385c -0.099 -0.055 -0.374 -0.088 -0.814 -0.088h -0.385v -0.429c 0.275 0.022 0.869 0.033 1.782 0.033c 0.913 0 1.507 -0.011 1.782 -0.033v 0.429h -0.385c -0.451 0 -0.726 0.033 -0.814 0.088c -0.088 0.055 -0.143 0.187 -0.143 0.385v 6.094c 0 0.264 -0.022 0.33 -0.308 0.33Z "/></symbol><symbol id="g11C1096A524ED08942C2BB5E0564A17C" overflow="visible"><path d="M 0 0m 0.858 -2.695c 0.66 0.506 1.21 1.254 1.661 2.255c 0.429 0.957 0.649 1.859 0.649 2.728v 0.924c 0 0.869 -0.22 1.771 -0.649 2.728c -0.451 1.001 -1.001 1.749 -1.661 2.255c -0.033 0.022 -0.066 0.033 -0.077 0.033c -0.099 0 -0.154 -0.055 -0.154 -0.154c 0 -0.044 0.022 -0.088 0.055 -0.121c 0.572 -0.44 1.034 -1.166 1.375 -2.167c 0.297 -0.869 0.451 -1.727 0.451 -2.574v -0.924c 0 -0.847 -0.154 -1.705 -0.451 -2.574c -0.341 -1.001 -0.803 -1.727 -1.375 -2.167c -0.033 -0.044 -0.055 -0.088 -0.055 -0.121c 0 -0.099 0.055 -0.154 0.154 -0.154c 0.011 0 0.044 0.011 0.077 0.033Z "/></symbol></defs></svg></span> bitwise hazard analysis.</div><div class="rule" id="r-data.table.pod"><code>T</code> MUST be plain-old-data (POD) with no <code>@drop</code> destructor. Owned heap resources live outside the table and are referenced by <code>Handle[T]</code> or ID.</div><div class="rule" id="r-data.table.capacity"><p>Tables are <strong>dynamically growable by default</strong>, matching <code>Vec[T]</code>:</p><ul><li><code>Table[T]()</code> constructs an empty growable table.</li><li><code>Table[T](cap: N)</code> (or <code>t.reserve(N)</code>) pre-allocates column storage for at least <code>N</code> rows (padded up to a whole SIMD vector width) and grows dynamically if exceeded.</li><li><code>t.clear()</code> resets <code>count</code> to <code>0</code> in <span class="math-inline"><svg style="overflow: visible; width: 2.046em; height: 0.683em; display: block" viewBox="0 0 22.506 7.513" width="22.506pt" height="7.513pt" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:h5="http://www.w3.org/1999/xhtml"><g transform="matrix(1 0 0 -1 0 7.513)"><use xlink:href="#g43D3464A592F83B8BDAB3879DDEE25E" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 8.448 7.513)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 12.727 7.513)"><use xlink:href="#g3E2A4E29F5F78B7482203F9341039E72" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 18.227 7.513)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><defs><symbol id="g43D3464A592F83B8BDAB3879DDEE25E" overflow="visible"><path d="M 0 0m 7.722 2.893c 0.275 0.627 0.418 1.254 0.418 1.892c 0 0.858 -0.253 1.562 -0.77 2.123c -0.517 0.561 -1.199 0.847 -2.046 0.847c -0.583 0 -1.166 -0.143 -1.749 -0.429c -1.188 -0.583 -2.057 -1.507 -2.618 -2.761c -0.275 -0.616 -0.418 -1.232 -0.418 -1.859c 0 -0.869 0.253 -1.573 0.77 -2.123c 0.517 -0.55 1.199 -0.825 2.057 -0.825c 0.572 0 1.144 0.143 1.727 0.418c 1.199 0.583 2.068 1.496 2.629 2.717Z m -0.638 2.321c 0 -1.463 -0.66 -2.926 -1.364 -3.795c -0.484 -0.605 -1.32 -1.287 -2.288 -1.287c -1.177 0 -1.793 1.023 -1.793 2.266c 0 0.385 0.077 0.902 0.22 1.529c 0.297 1.298 1.045 2.442 2.024 3.036c 0.473 0.286 0.935 0.429 1.375 0.429c 1.188 0 1.826 -0.946 1.826 -2.178Z "/></symbol><symbol id="gCBFDB4FAA60E8030E7B751E03D6CAAA6" overflow="visible"><path d="M 0 0m 3.498 -2.728c 0.099 0 0.154 0.055 0.154 0.154c 0 0.033 -0.022 0.077 -0.055 0.121c -0.572 0.44 -1.034 1.166 -1.375 2.167c -0.297 0.869 -0.451 1.727 -0.451 2.574v 0.924c 0 0.847 0.154 1.705 0.451 2.574c 0.341 1.001 0.803 1.727 1.375 2.167c 0.033 0.033 0.055 0.077 0.055 0.121c 0 0.099 -0.055 0.154 -0.154 0.154c -0.011 0 -0.044 -0.011 -0.077 -0.033c -0.66 -0.506 -1.21 -1.254 -1.661 -2.255c -0.429 -0.957 -0.649 -1.859 -0.649 -2.728v -0.924c 0 -0.869 0.22 -1.771 0.649 -2.728c 0.451 -1.001 1.001 -1.749 1.661 -2.255c 0.033 -0.022 0.066 -0.033 0.077 -0.033Z "/></symbol><symbol id="g3E2A4E29F5F78B7482203F9341039E72" overflow="visible"><path d="M 0 0m 2.959 7.326c -0.451 -0.462 -1.111 -0.693 -1.98 -0.693v -0.429c 0.572 0 1.045 0.088 1.408 0.264v -5.566c 0 -0.198 -0.044 -0.33 -0.143 -0.385c -0.099 -0.055 -0.374 -0.088 -0.814 -0.088h -0.385v -0.429c 0.275 0.022 0.869 0.033 1.782 0.033c 0.913 0 1.507 -0.011 1.782 -0.033v 0.429h -0.385c -0.451 0 -0.726 0.033 -0.814 0.088c -0.088 0.055 -0.143 0.187 -0.143 0.385v 6.094c 0 0.264 -0.022 0.33 -0.308 0.33Z "/></symbol><symbol id="g11C1096A524ED08942C2BB5E0564A17C" overflow="visible"><path d="M 0 0m 0.858 -2.695c 0.66 0.506 1.21 1.254 1.661 2.255c 0.429 0.957 0.649 1.859 0.649 2.728v 0.924c 0 0.869 -0.22 1.771 -0.649 2.728c -0.451 1.001 -1.001 1.749 -1.661 2.255c -0.033 0.022 -0.066 0.033 -0.077 0.033c -0.099 0 -0.154 -0.055 -0.154 -0.154c 0 -0.044 0.022 -0.088 0.055 -0.121c 0.572 -0.44 1.034 -1.166 1.375 -2.167c 0.297 -0.869 0.451 -1.727 0.451 -2.574v -0.924c 0 -0.847 -0.154 -1.705 -0.451 -2.574c -0.341 -1.001 -0.803 -1.727 -1.375 -2.167c -0.033 -0.044 -0.055 -0.088 -0.055 -0.121c 0 -0.099 0.055 -0.154 0.154 -0.154c 0.011 0 0.044 0.011 0.077 0.033Z "/></symbol></defs></svg></span> while retaining allocated column buffers for reuse (ideal for per-frame UI tables).</li></ul></div><div class="rule" id="r-data.table.simd-padding">Every column buffer is padded past <code>count</code> up to a multiple of the target hardware SIMD lane width (e.g., 16/32/64 bytes). Padded lanes are zero-initialized and never exposed to user code, eliminating scalar tail loops in <code>sys</code> kernels.</div><h4>Memory Layout, Access, and Handles</h4><pre><code data-lang="text">Table[T]:
   count:         u32     # Live dense rows in 0..count
   capacity:      u32     # Allocated rows (padded to SIMD width)
@@ -543,4 +634,21 @@ ViewField :
     "sys" Identifier "(" ParamList? ")" ( "->" ReturnType )? ":" NEWLINE
     INDENT Statement+ DEDENT</code></pre></div><h4><code>fn</code> vs. <code>sys</code> Responsibilities</h4><table><tr><td><strong>Capability</strong></td><td><strong>Regular <code>fn</code></strong></td><td><strong><code>sys</code></strong></td></tr><tr><td>Structural mutations (<code>push</code>, <code>spawn</code>, <code>destroy</code>, <code>clear</code>, <code>reserve</code>, <code>append</code>)</td><td>Yes</td><td>No</td></tr><tr><td>Handle lookups (<code>if row in t[h]:</code>) &amp; whole-row <code>get</code>/<code>set</code></td><td>Yes</td><td>No</td></tr><tr><td>Column indexing (<code>t.x[i]</code>), <code>view</code> parameters, reductions (<code>.sum()</code>), <code>.as_slice()</code></td><td>Yes</td><td>Yes</td></tr><tr><td>Guaranteed SIMD (compile error if loop cannot vectorize)</td><td>No</td><td>Yes</td></tr><tr><td>Tracks <code>read_mask</code> / <code>write_mask</code> for <code>parallel:</code> &amp; <code>pipeline</code></td><td>No</td><td>Yes</td></tr><tr><td>One-word multi-threaded dispatch (<code>par my_sys(...)</code>)</td><td>No</td><td>Yes</td></tr></table><div class="rule" id="r-data.sys.simd"><p>A <code>sys</code> is a restricted data-parallel kernel over <code>Table[T]</code> columns, <code>view</code> projections, scalar slices (<code>[T]</code> / <code>mut [T]</code>), and scalar arguments. Inside a <code>sys</code>:</p><ul><li>Allocations, I/O, structural table mutations, handle lookups (<code>t[h]</code>), raw pointers, and non-inlinable calls are compile-time errors.</li><li>A <code>sys</code> MAY return <code>void</code>, any POD value (scalar, <code>@simd</code> struct, or POD struct), or a tuple of POD values (e.g., returning column reduction results). It CANNOT return heap-allocated (<code>@drop</code>) types or borrowed slices.</li><li><code>loop i in t.rows where cond:</code> compiles <code>where</code> as a SIMD lane mask (masked-out lanes are left untouched), not a control-flow branch.</li><li>For <code>Table[T]</code> and <code>view</code> parameters, columns are 64-byte-aligned and SIMD-padded past <code>count</code>, so <code>sys</code> emits a pure vector loop with no scalar tail.</li><li>For <code>[T]</code> and <code>mut [T]</code> slice parameters, non-aliasing is guaranteed by Neolang’s lexical <code>mut</code> borrow rules; <code>sys</code> emits unaligned SIMD loads/stores followed by a scalar/masked tail loop for any remaining <code>len % lanes</code> elements.</li><li>If the compiler cannot vectorize a <code>sys</code> loop, it MUST emit a compile-time error rather than silently falling back to scalar code.</li></ul></div><div class="rule" id="r-data.sys.reductions">Column reductions (<code>col.sum()</code>, <code>col.min()</code>, <code>col.max()</code>, <code>col.any()</code>, <code>col.all()</code>) use a fixed deterministic tree reduction order so floating-point results are identical across runs.</div><div class="rule" id="r-data.sys.masks">For each <code>Table[T]</code> or <code>view</code> parameter, the compiler computes two 64-bit column access bitmasks (<code>read_mask: u64</code>, <code>write_mask: u64</code>) in a single top-down pass over the <code>sys</code> body. Compound assignments (<code>+=</code>, <code>-=</code>, etc.) set both bits. Inlined helper calls OR their masks into the caller.</div><h3>Pipelines (<code>pipeline</code>) and Hazard Checking <span class="status-pill status-core">Core v1</span></h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>PipelineDecl :
     "pipeline" Identifier "(" ParamList? ")" ":" NEWLINE
-    INDENT Statement+ DEDENT</code></pre></div><div class="rule" id="r-data.pipeline.hazard"><p>Given two <code>sys</code> invocations <span class="math-inline"><svg style="overflow: visible; width: 0.75em; height: 0.683em; display: block" viewBox="0 0 8.25 7.513" width="8.25pt" height="7.513pt" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:h5="http://www.w3.org/1999/xhtml"><g transform="matrix(1 0 0 -1 0 7.513)"><use xlink:href="#gF62F9E0771B07FFA68FBC40120773058" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><defs><symbol id="gF62F9E0771B07FFA68FBC40120773058" overflow="visible"><path d="M 0 0m 1.507 0.033c 0.198 0 0.88 -0.033 1.089 -0.033c 0.165 0 0.242 0.088 0.242 0.253c 0 0.099 -0.066 0.165 -0.209 0.176c -0.319 0.011 -0.473 0.121 -0.473 0.33c 0 0.099 0.099 0.319 0.308 0.649c 0.297 0.495 0.506 0.858 0.649 1.1h 2.673c 0 -0.077 0.011 -0.231 0.044 -0.473c 0.077 -0.803 0.121 -1.243 0.121 -1.298c 0 -0.209 -0.242 -0.308 -0.737 -0.308c -0.209 0 -0.308 -0.088 -0.308 -0.264c 0 -0.11 0.066 -0.165 0.198 -0.165c 0.264 0 1.1 0.033 1.364 0.033c 0.22 0 1.001 -0.033 1.221 -0.033c 0.165 0 0.242 0.088 0.242 0.264c 0 0.11 -0.099 0.165 -0.297 0.165c -0.308 0 -0.495 0.022 -0.55 0.055c -0.055 0.033 -0.099 0.132 -0.11 0.297l -0.66 6.798c -0.033 0.209 -0.022 0.297 -0.253 0.297c -0.132 0 -0.242 -0.066 -0.319 -0.209l -3.784 -6.347c -0.33 -0.55 -0.77 -0.847 -1.309 -0.891c -0.176 -0.011 -0.264 -0.099 -0.264 -0.264c 0 -0.11 0.066 -0.165 0.187 -0.165c 0.176 0 0.759 0.033 0.935 0.033Z m 3.905 6.314l 0.33 -3.41h -2.365Z "/></symbol></defs></svg></span> and <span class="math-inline"><svg style="overflow: visible; width: 0.784em; height: 0.683em; display: block" viewBox="0 0 8.624 7.513" width="8.624pt" height="7.513pt" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:h5="http://www.w3.org/1999/xhtml"><g transform="matrix(1 0 0 -1 0 7.513)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><defs><symbol id="gCEE79D229BD72B8FDC781FF73852F0D4" overflow="visible"><path d="M 0 0m 8.316 5.973c 0 1.001 -0.99 1.54 -2.068 1.54h -3.652c -0.253 0 -0.363 -0.011 -0.363 -0.264c 0 -0.176 0.22 -0.165 0.352 -0.165c 0.33 -0.011 0.528 -0.033 0.583 -0.044c 0.055 -0.011 0.077 -0.044 0.077 -0.099c 0 -0.022 -0.011 -0.088 -0.044 -0.198l -1.452 -5.841c -0.055 -0.242 -0.165 -0.385 -0.33 -0.44c -0.077 -0.022 -0.275 -0.033 -0.616 -0.033c -0.231 0 -0.341 -0.088 -0.341 -0.264c 0 -0.11 0.11 -0.165 0.341 -0.165h 3.883c 0.715 0 1.375 0.22 2.002 0.649c 0.693 0.473 1.045 1.056 1.045 1.738c 0 0.869 -0.715 1.397 -1.496 1.551c 0.968 0.231 2.079 0.968 2.079 2.035Z m -2.222 1.111c 0.759 0 1.144 -0.352 1.144 -1.067c 0 -0.561 -0.22 -1.023 -0.682 -1.397c -0.462 -0.374 -0.979 -0.55 -1.54 -0.55h -1.529l 0.66 2.64c 0.088 0.374 0.088 0.374 0.55 0.374Z m 0.308 -3.795c 0.154 -0.253 0.231 -0.506 0.231 -0.781c 0 -0.572 -0.22 -1.067 -0.671 -1.474c -0.451 -0.407 -0.957 -0.605 -1.54 -0.605h -1.485c -0.11 0 -0.187 0 -0.231 0.011c -0.066 0 -0.099 0.022 -0.099 0.055c 0 0.011 0 0.044 0.011 0.088c 0.341 1.397 0.605 2.453 0.781 3.157h 2.024c 0.473 0 0.792 -0.154 0.979 -0.451Z "/></symbol></defs></svg></span> operating on the same table within a <code>pipeline</code> or <code>parallel:</code> block, a data hazard exists if and only if:</p><div class="math-block"><svg style="overflow: visible; width: 27.126855556em; height: 1.0027em; display: block" viewBox="0 0 298.395411111 11.0297" width="298.395411111pt" height="11.0297pt" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:h5="http://www.w3.org/1999/xhtml"><g transform="matrix(1 0 0 -1 0 8.228)"><use xlink:href="#gF1EDE55E4ED544DEE8828911822E2B7C" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gF1018D9EAD0D6A7C348C4064F39364A9" x="4.884" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g1F5BA2FCF70A524B9331BCB9F4C41951" x="10.384" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g71522B9EEC15CC2FFE8004E0F03DB53B" x="16.5" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gC40D96A4B4CE16091BAF0CE1B6EDC323" x="19.866" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gF7A93543484FC37935C78A5D1F5B2EC6" x="22.924" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gF1EDE55E4ED544DEE8828911822E2B7C" x="25.982" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gED093E24411CDC16AD008BFA8D8A65C1" x="30.866" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 35.145 8.228)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 39.424 8.228)"><use xlink:href="#gF62F9E0771B07FFA68FBC40120773058" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 47.674 8.228)"><use xlink:href="#g9B70CA9012D97E517A6B8C0C8B155EFF" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 52.565333333 8.228)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 61.189333333 8.228)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 68.523888889 8.228)"><use xlink:href="#g4409E2CB062F4B2A6E5513C033F25B3C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 80.137444444 8.228)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 84.416444444 8.228)"><use xlink:href="#gF62F9E0771B07FFA68FBC40120773058" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 92.666444444 10.945)"><use xlink:href="#g26F5653440FFAA938D91E84F1292EE26" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="5.5594" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g5EA92A30780EDD528BBB0C14F52568C8" x="8.5778" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g804A82AB66E0D99E9B61C48DB9EA0894" x="10.7184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="13.7137" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 112.859388889 8.228)"><use xlink:href="#gD32E8A7F70D96F04A2E5BD14970D9441" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 122.640833333 8.228)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 126.919833333 8.228)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 134.718833333 10.945)"><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="3.0184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g41290C71A8A4AB7519FD01B5A24FAE77" x="6.4372" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gB7908A26E836D4427A107C62D5832DAD" x="10.2872" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 152.347677778 8.228)"><use xlink:href="#g77F868B2236064D9C4E67F03C247E37C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 162.129122222 8.228)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 169.928122222 10.945)"><use xlink:href="#g26F5653440FFAA938D91E84F1292EE26" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="5.5594" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g5EA92A30780EDD528BBB0C14F52568C8" x="8.5778" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g804A82AB66E0D99E9B61C48DB9EA0894" x="10.7184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="13.7137" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 187.676622222 8.228)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 191.955622222 8.228)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 198.679066667 8.228)"><use xlink:href="#g77F868B2236064D9C4E67F03C247E37C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 208.460511111 8.228)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 212.739511111 8.228)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 220.538511111 10.945)"><use xlink:href="#g26F5653440FFAA938D91E84F1292EE26" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="5.5594" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g5EA92A30780EDD528BBB0C14F52568C8" x="8.5778" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g804A82AB66E0D99E9B61C48DB9EA0894" x="10.7184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="13.7137" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 240.731455556 8.228)"><use xlink:href="#gD32E8A7F70D96F04A2E5BD14970D9441" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 250.5129 8.228)"><use xlink:href="#gF62F9E0771B07FFA68FBC40120773058" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 258.7629 10.945)"><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="3.0184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g41290C71A8A4AB7519FD01B5A24FAE77" x="6.4372" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gB7908A26E836D4427A107C62D5832DAD" x="10.2872" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 273.9473 8.228)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 281.281855556 8.228)"><use xlink:href="#gC8E7156DBA67D686BA2B5181697529D" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 292.895411111 8.228)"><use xlink:href="#g18E9A2F0F5286FD67B2F2437F78BB061" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><defs><symbol id="gF1EDE55E4ED544DEE8828911822E2B7C" overflow="visible"><path d="M 0 0m 2.761 4.576c 0.462 0 0.814 -0.11 1.056 -0.33c -0.264 -0.033 -0.451 -0.275 -0.451 -0.528c 0 -0.363 0.176 -0.539 0.539 -0.539c 0.363 0 0.539 0.187 0.539 0.55c 0 0.781 -0.847 1.199 -1.694 1.199c -0.682 0 -1.243 -0.242 -1.694 -0.748c -0.451 -0.506 -0.682 -1.111 -0.682 -1.804c 0 -0.671 0.231 -1.265 0.682 -1.76c 0.451 -0.495 1.001 -0.737 1.672 -0.737c 0.55 0 0.979 0.154 1.287 0.473c 0.253 0.253 0.418 0.506 0.506 0.77c 0.033 0.099 0.044 0.165 0.044 0.209c 0 0.099 -0.066 0.143 -0.187 0.143c -0.088 0 -0.143 -0.044 -0.176 -0.132c -0.231 -0.737 -0.682 -1.111 -1.375 -1.111c -0.319 0 -0.627 0.143 -0.935 0.44c -0.363 0.341 -0.539 0.913 -0.539 1.727c 0 1.1 0.418 2.178 1.408 2.178Z "/></symbol><symbol id="gF1018D9EAD0D6A7C348C4064F39364A9" overflow="visible"><path d="M 0 0m 2.739 -0.121c 0.682 0 1.254 0.242 1.727 0.726c 0.473 0.484 0.715 1.067 0.715 1.749c 0 0.693 -0.231 1.298 -0.693 1.804c -0.462 0.506 -1.045 0.77 -1.738 0.77c -0.693 0 -1.265 -0.264 -1.738 -0.77c -0.473 -0.506 -0.704 -1.111 -0.704 -1.804c 0 -0.682 0.231 -1.265 0.704 -1.749c 0.473 -0.484 1.056 -0.726 1.727 -0.726Z m 0.011 0.352c -0.528 0 -0.924 0.231 -1.199 0.704c -0.176 0.308 -0.264 0.814 -0.264 1.507c 0 0.671 0.088 1.155 0.253 1.463c 0.264 0.473 0.66 0.704 1.199 0.704c 0.517 0 0.913 -0.231 1.188 -0.682c 0.187 -0.308 0.275 -0.803 0.275 -1.485c 0 -1.276 -0.374 -2.211 -1.452 -2.211Z "/></symbol><symbol id="g1F5BA2FCF70A524B9331BCB9F4C41951" overflow="visible"><path d="M 0 0m 3.454 4.543c 0.495 0 0.748 -0.385 0.748 -1.166v -2.508c 0 -0.209 -0.033 -0.341 -0.11 -0.385c -0.077 -0.044 -0.319 -0.066 -0.726 -0.066v -0.418l 1.265 0.033l 1.254 -0.033v 0.418c -0.352 0 -0.583 0.011 -0.693 0.044c -0.11 0.033 -0.154 0.11 -0.154 0.242v 2.057c 0 0.517 -0.011 0.88 -0.044 1.089c -0.11 0.671 -0.605 1.012 -1.474 1.012c -0.693 0 -1.21 -0.33 -1.551 -0.99v 0.99l -1.617 -0.121v -0.418c 0.396 0 0.638 -0.033 0.726 -0.099c 0.088 -0.066 0.121 -0.209 0.121 -0.462v -2.893c 0 -0.209 -0.044 -0.341 -0.121 -0.385c -0.077 -0.044 -0.319 -0.066 -0.726 -0.066v -0.418l 1.265 0.033l 1.254 -0.033v 0.418c -0.407 0 -0.638 0.022 -0.715 0.066c -0.077 0.044 -0.121 0.176 -0.121 0.385v 1.98c 0 0.891 0.561 1.694 1.419 1.694Z "/></symbol><symbol id="g71522B9EEC15CC2FFE8004E0F03DB53B" overflow="visible"><path d="M 0 0m 2.915 7.755c -0.979 0 -1.705 -0.792 -1.705 -1.771v -1.21h -0.847v -0.418h 0.847v -3.487c 0 -0.209 -0.033 -0.341 -0.11 -0.385c -0.077 -0.044 -0.319 -0.055 -0.726 -0.055v -0.429l 1.265 0.033c 0.462 0.011 0.935 0 1.408 -0.033v 0.429h -0.264c -0.363 0 -0.594 0.022 -0.671 0.077c -0.077 0.055 -0.11 0.187 -0.11 0.385v 3.465h 1.232v 0.418h -1.265v 1.221c 0 0.66 0.341 1.43 0.946 1.43c 0.088 0 0.165 -0.011 0.242 -0.033c -0.165 -0.088 -0.253 -0.242 -0.253 -0.451c 0 -0.341 0.165 -0.517 0.506 -0.517c 0.341 0 0.517 0.176 0.517 0.528c 0 0.495 -0.517 0.803 -1.012 0.803Z "/></symbol><symbol id="gC40D96A4B4CE16091BAF0CE1B6EDC323" overflow="visible"><path d="M 0 0m 1.584 0.033l 1.221 -0.033v 0.429c -0.396 0 -0.638 0.011 -0.715 0.055c -0.077 0.044 -0.11 0.176 -0.11 0.385v 6.765l -1.617 -0.121v -0.418c 0.385 0 0.627 -0.033 0.704 -0.099c 0.077 -0.066 0.121 -0.22 0.121 -0.473v -5.654c 0 -0.209 -0.033 -0.341 -0.11 -0.385c -0.077 -0.044 -0.319 -0.055 -0.715 -0.055v -0.429Z "/></symbol><symbol id="gF7A93543484FC37935C78A5D1F5B2EC6" overflow="visible"><path d="M 0 0m 2.134 6.611c 0 0.33 -0.275 0.616 -0.605 0.616c -0.33 0 -0.616 -0.286 -0.616 -0.616c 0 -0.33 0.275 -0.627 0.605 -0.627c 0.341 0 0.616 0.286 0.616 0.627Z m -0.561 -6.578l 1.144 -0.033v 0.429c -0.363 0 -0.583 0.022 -0.649 0.066c -0.066 0.044 -0.088 0.165 -0.088 0.363v 4.037l -1.573 -0.132v -0.418c 0.363 0 0.594 -0.033 0.671 -0.088c 0.077 -0.055 0.11 -0.209 0.11 -0.462v -2.926c 0 -0.209 -0.033 -0.341 -0.11 -0.385c -0.077 -0.044 -0.319 -0.055 -0.715 -0.055v -0.429Z "/></symbol><symbol id="gED093E24411CDC16AD008BFA8D8A65C1" overflow="visible"><path d="M 0 0m 3.652 1.386v 0.66h -0.352v -0.638c 0 -0.55 -0.198 -1.166 -0.682 -1.166c -0.451 0 -0.671 0.374 -0.671 1.122v 2.981h 1.529v 0.418h -1.529v 2.002h -0.352c -0.011 -0.363 -0.044 -0.682 -0.121 -0.968c -0.187 -0.726 -0.616 -1.1 -1.265 -1.133v -0.319h 0.913v -2.959c 0 -0.649 0.198 -1.067 0.583 -1.276c 0.297 -0.154 0.572 -0.231 0.847 -0.231c 0.726 0 1.1 0.726 1.1 1.507Z "/></symbol><symbol id="gCBFDB4FAA60E8030E7B751E03D6CAAA6" overflow="visible"><path d="M 0 0m 3.498 -2.728c 0.099 0 0.154 0.055 0.154 0.154c 0 0.033 -0.022 0.077 -0.055 0.121c -0.572 0.44 -1.034 1.166 -1.375 2.167c -0.297 0.869 -0.451 1.727 -0.451 2.574v 0.924c 0 0.847 0.154 1.705 0.451 2.574c 0.341 1.001 0.803 1.727 1.375 2.167c 0.033 0.033 0.055 0.077 0.055 0.121c 0 0.099 -0.055 0.154 -0.154 0.154c -0.011 0 -0.044 -0.011 -0.077 -0.033c -0.66 -0.506 -1.21 -1.254 -1.661 -2.255c -0.429 -0.957 -0.649 -1.859 -0.649 -2.728v -0.924c 0 -0.869 0.22 -1.771 0.649 -2.728c 0.451 -1.001 1.001 -1.749 1.661 -2.255c 0.033 -0.022 0.066 -0.033 0.077 -0.033Z "/></symbol><symbol id="gF62F9E0771B07FFA68FBC40120773058" overflow="visible"><path d="M 0 0m 1.507 0.033c 0.198 0 0.88 -0.033 1.089 -0.033c 0.165 0 0.242 0.088 0.242 0.253c 0 0.099 -0.066 0.165 -0.209 0.176c -0.319 0.011 -0.473 0.121 -0.473 0.33c 0 0.099 0.099 0.319 0.308 0.649c 0.297 0.495 0.506 0.858 0.649 1.1h 2.673c 0 -0.077 0.011 -0.231 0.044 -0.473c 0.077 -0.803 0.121 -1.243 0.121 -1.298c 0 -0.209 -0.242 -0.308 -0.737 -0.308c -0.209 0 -0.308 -0.088 -0.308 -0.264c 0 -0.11 0.066 -0.165 0.198 -0.165c 0.264 0 1.1 0.033 1.364 0.033c 0.22 0 1.001 -0.033 1.221 -0.033c 0.165 0 0.242 0.088 0.242 0.264c 0 0.11 -0.099 0.165 -0.297 0.165c -0.308 0 -0.495 0.022 -0.55 0.055c -0.055 0.033 -0.099 0.132 -0.11 0.297l -0.66 6.798c -0.033 0.209 -0.022 0.297 -0.253 0.297c -0.132 0 -0.242 -0.066 -0.319 -0.209l -3.784 -6.347c -0.33 -0.55 -0.77 -0.847 -1.309 -0.891c -0.176 -0.011 -0.264 -0.099 -0.264 -0.264c 0 -0.11 0.066 -0.165 0.187 -0.165c 0.176 0 0.759 0.033 0.935 0.033Z m 3.905 6.314l 0.33 -3.41h -2.365Z "/></symbol><symbol id="g9B70CA9012D97E517A6B8C0C8B155EFF" overflow="visible"><path d="M 0 0m 1.529 1.166c -0.352 0 -0.583 -0.264 -0.583 -0.616c 0 -0.33 0.253 -0.605 0.583 -0.605c 0.154 0 0.286 0.044 0.385 0.143l 0.011 -0.088c 0 -0.693 -0.231 -1.287 -0.693 -1.76c -0.077 -0.088 -0.121 -0.154 -0.121 -0.198c 0 -0.11 0.044 -0.165 0.143 -0.165c 0.099 0 0.231 0.132 0.418 0.385c 0.374 0.528 0.561 1.111 0.561 1.738c 0 0.583 -0.198 1.166 -0.704 1.166Z "/></symbol><symbol id="gCEE79D229BD72B8FDC781FF73852F0D4" overflow="visible"><path d="M 0 0m 8.316 5.973c 0 1.001 -0.99 1.54 -2.068 1.54h -3.652c -0.253 0 -0.363 -0.011 -0.363 -0.264c 0 -0.176 0.22 -0.165 0.352 -0.165c 0.33 -0.011 0.528 -0.033 0.583 -0.044c 0.055 -0.011 0.077 -0.044 0.077 -0.099c 0 -0.022 -0.011 -0.088 -0.044 -0.198l -1.452 -5.841c -0.055 -0.242 -0.165 -0.385 -0.33 -0.44c -0.077 -0.022 -0.275 -0.033 -0.616 -0.033c -0.231 0 -0.341 -0.088 -0.341 -0.264c 0 -0.11 0.11 -0.165 0.341 -0.165h 3.883c 0.715 0 1.375 0.22 2.002 0.649c 0.693 0.473 1.045 1.056 1.045 1.738c 0 0.869 -0.715 1.397 -1.496 1.551c 0.968 0.231 2.079 0.968 2.079 2.035Z m -2.222 1.111c 0.759 0 1.144 -0.352 1.144 -1.067c 0 -0.561 -0.22 -1.023 -0.682 -1.397c -0.462 -0.374 -0.979 -0.55 -1.54 -0.55h -1.529l 0.66 2.64c 0.088 0.374 0.088 0.374 0.55 0.374Z m 0.308 -3.795c 0.154 -0.253 0.231 -0.506 0.231 -0.781c 0 -0.572 -0.22 -1.067 -0.671 -1.474c -0.451 -0.407 -0.957 -0.605 -1.54 -0.605h -1.485c -0.11 0 -0.187 0 -0.231 0.011c -0.066 0 -0.099 0.022 -0.099 0.055c 0 0.011 0 0.044 0.011 0.088c 0.341 1.397 0.605 2.453 0.781 3.157h 2.024c 0.473 0 0.792 -0.154 0.979 -0.451Z "/></symbol><symbol id="g11C1096A524ED08942C2BB5E0564A17C" overflow="visible"><path d="M 0 0m 0.858 -2.695c 0.66 0.506 1.21 1.254 1.661 2.255c 0.429 0.957 0.649 1.859 0.649 2.728v 0.924c 0 0.869 -0.22 1.771 -0.649 2.728c -0.451 1.001 -1.001 1.749 -1.661 2.255c -0.033 0.022 -0.066 0.033 -0.077 0.033c -0.099 0 -0.154 -0.055 -0.154 -0.154c 0 -0.044 0.022 -0.088 0.055 -0.121c 0.572 -0.44 1.034 -1.166 1.375 -2.167c 0.297 -0.869 0.451 -1.727 0.451 -2.574v -0.924c 0 -0.847 -0.154 -1.705 -0.451 -2.574c -0.341 -1.001 -0.803 -1.727 -1.375 -2.167c -0.033 -0.044 -0.055 -0.088 -0.055 -0.121c 0 -0.099 0.055 -0.154 0.154 -0.154c 0.011 0 0.044 0.011 0.077 0.033Z "/></symbol><symbol id="g4409E2CB062F4B2A6E5513C033F25B3C" overflow="visible"><path d="M 0 0m 7.678 4.037h -6.798c -0.176 0 -0.264 -0.088 -0.264 -0.253c 0 -0.165 0.088 -0.253 0.264 -0.253h 6.798c 0.176 0 0.264 0.088 0.264 0.253c 0 0.132 -0.121 0.253 -0.264 0.253Z m 0 -2.068h -6.798c -0.176 0 -0.264 -0.088 -0.264 -0.253c 0 -0.165 0.088 -0.253 0.264 -0.253h 6.798c 0.176 0 0.264 0.088 0.264 0.253c 0 0.143 -0.121 0.253 -0.264 0.253Z "/></symbol><symbol id="g26F5653440FFAA938D91E84F1292EE26" overflow="visible"><path d="M 0 0m 4.774 2.5564c 0.1078 0.3003 0.3234 0.462 0.6391 0.4697v 0.2926c -0.2387 -0.0231 -0.4389 -0.0308 -0.5852 -0.0231l -0.7392 0.0231v -0.2926c 0.2926 -0.0077 0.4389 -0.1232 0.4389 -0.3388c 0 -0.0308 -0.0077 -0.077 -0.0308 -0.1463l -0.6699 -1.8557l -0.7238 2.0328c -0.0231 0.0693 -0.0308 0.1078 -0.0308 0.1309c 0 0.1155 0.1463 0.1771 0.4466 0.1771v 0.2926l -0.8239 -0.0231c -0.154 -0.0077 -0.3927 0 -0.7084 0.0231v -0.2926c 0.2695 0 0.4312 -0.0385 0.4851 -0.1078c 0.0231 -0.0231 0.0847 -0.154 0.1694 -0.3927l -0.6237 -1.7402l -0.693 1.9404c -0.0231 0.0693 -0.0385 0.1078 -0.0385 0.1232c 0 0.1155 0.154 0.1771 0.4543 0.1771v 0.2926l -0.8624 -0.0231l -0.7392 0.0231v -0.2926c 0.3773 0 0.4774 0.0077 0.5621 -0.2464l 0.9625 -2.6796c 0.0462 -0.1232 0.1078 -0.1848 0.1848 -0.1848c 0.0847 0 0.1463 0.0539 0.1848 0.1694l 0.7392 2.0636l 0.7469 -2.0713c 0.0385 -0.1078 0.1001 -0.1617 0.1848 -0.1617c 0.0539 0.0077 0.1155 0.0616 0.1771 0.1617Z "/></symbol><symbol id="g576A3323DB977271A4D8BB25B18144F9" overflow="visible"><path d="M 0 0m 2.8028 2.9106c 0 0.3003 -0.2849 0.4928 -0.5852 0.4928c -0.3927 0 -0.693 -0.231 -0.8932 -0.7007v 0.7007l -1.1088 -0.0847v -0.2926c 0.2695 0 0.4312 -0.0231 0.4928 -0.0693c 0.0616 -0.0462 0.0924 -0.1463 0.0924 -0.3234v -2.0251c 0 -0.1463 -0.0231 -0.2387 -0.077 -0.2695c -0.0539 -0.0308 -0.2233 -0.0462 -0.5082 -0.0462v -0.2926l 0.8855 0.0231c 0.3234 0.0077 0.6545 0 0.9856 -0.0231v 0.2926h -0.1848c -0.2541 0 -0.4158 0.0231 -0.4697 0.0616c -0.0539 0.0385 -0.077 0.1309 -0.077 0.2695v 1.1627c 0 0.3311 0.0616 0.6314 0.1771 0.8855c 0.154 0.3311 0.3773 0.5005 0.6776 0.5082c -0.077 -0.077 -0.1155 -0.1694 -0.1155 -0.2772c 0 -0.2387 0.1155 -0.3542 0.3542 -0.3542c 0.2079 0 0.3542 0.1617 0.3542 0.3619Z "/></symbol><symbol id="g5EA92A30780EDD528BBB0C14F52568C8" overflow="visible"><path d="M 0 0m 1.4938 4.6277c 0 0.231 -0.1925 0.4312 -0.4235 0.4312c -0.231 0 -0.4312 -0.2002 -0.4312 -0.4312c 0 -0.231 0.1925 -0.4389 0.4235 -0.4389c 0.2387 0 0.4312 0.2002 0.4312 0.4389Z m -0.3927 -4.6046l 0.8008 -0.0231v 0.3003c -0.2541 0 -0.4081 0.0154 -0.4543 0.0462c -0.0462 0.0308 -0.0616 0.1155 -0.0616 0.2541v 2.8259l -1.1011 -0.0924v -0.2926c 0.2541 0 0.4158 -0.0231 0.4697 -0.0616c 0.0539 -0.0385 0.077 -0.1463 0.077 -0.3234v -2.0482c 0 -0.1463 -0.0231 -0.2387 -0.077 -0.2695c -0.0539 -0.0308 -0.2233 -0.0385 -0.5005 -0.0385v -0.3003Z "/></symbol><symbol id="g804A82AB66E0D99E9B61C48DB9EA0894" overflow="visible"><path d="M 0 0m 2.5564 0.9702v 0.462h -0.2464v -0.4466c 0 -0.385 -0.1386 -0.8162 -0.4774 -0.8162c -0.3157 0 -0.4697 0.2618 -0.4697 0.7854v 2.0867h 1.0703v 0.2926h -1.0703v 1.4014h -0.2464c -0.0077 -0.2541 -0.0308 -0.4774 -0.0847 -0.6776c -0.1309 -0.5082 -0.4312 -0.77 -0.8855 -0.7931v -0.2233h 0.6391v -2.0713c 0 -0.4543 0.1386 -0.7469 0.4081 -0.8932c 0.2079 -0.1078 0.4004 -0.1617 0.5929 -0.1617c 0.5082 0 0.77 0.5082 0.77 1.0549Z "/></symbol><symbol id="g4386AEA5E04608A8D0EC2DB677D165DE" overflow="visible"><path d="M 0 0m 3.1955 1.9327c 0 0.8855 -0.5159 1.5169 -1.3783 1.5169c -0.462 0 -0.847 -0.1771 -1.1627 -0.539c -0.2926 -0.3388 -0.4389 -0.7469 -0.4389 -1.2166c 0 -0.4851 0.1617 -0.8932 0.4851 -1.2474c 0.3234 -0.3542 0.7238 -0.5313 1.2012 -0.5313c 0.4389 0 0.7777 0.154 1.0087 0.4543c 0.1925 0.2541 0.2849 0.4389 0.2849 0.5621c 0 0.077 -0.0462 0.1155 -0.1309 0.1155c -0.0616 0 -0.1001 -0.0385 -0.1232 -0.1232c -0.1694 -0.5082 -0.5005 -0.7623 -0.9933 -0.7623c -0.3465 0 -0.616 0.1617 -0.8239 0.4928c -0.1463 0.2387 -0.2156 0.6006 -0.2233 1.0934h 2.079c 0.1694 0 0.2156 0.0154 0.2156 0.1848Z m -0.6853 0.7546c 0.0847 -0.2541 0.1232 -0.5005 0.1232 -0.7238h -1.7248c 0.0231 0.5082 0.154 0.8547 0.385 1.0318c 0.1925 0.154 0.3619 0.231 0.5236 0.231c 0.3465 0 0.5775 -0.1771 0.693 -0.539Z "/></symbol><symbol id="gD32E8A7F70D96F04A2E5BD14970D9441" overflow="visible"><path d="M 0 0m 6.314 -0.22c 0.176 0 0.341 0.165 0.253 0.363l -2.64 6.303c -0.044 0.121 -0.132 0.176 -0.253 0.176c -0.121 0 -0.209 -0.055 -0.253 -0.176l -2.64 -6.303c -0.011 -0.033 -0.022 -0.077 -0.022 -0.121c 0 -0.165 0.088 -0.242 0.264 -0.242c 0.11 0 0.187 0.055 0.231 0.154l 2.42 5.775l 2.409 -5.775c 0.044 -0.099 0.121 -0.154 0.231 -0.154Z "/></symbol><symbol id="g41290C71A8A4AB7519FD01B5A24FAE77" overflow="visible"><path d="M 0 0m 3.7191 0.7007v 0.4543h -0.2464v -0.4543c 0 -0.3003 -0.0847 -0.4543 -0.2464 -0.4543c -0.154 0 -0.2464 0.1925 -0.2464 0.3465v 1.5169c 0 0.2695 -0.0308 0.4697 -0.0847 0.6083c -0.1848 0.4543 -0.7161 0.7315 -1.2551 0.7315c -0.5929 0 -1.1781 -0.3311 -1.1781 -0.8855c 0 -0.2541 0.1309 -0.385 0.385 -0.385c 0.2541 0 0.3773 0.1232 0.3773 0.3773c 0 0.2233 -0.1155 0.3542 -0.3542 0.3773c 0.1694 0.1925 0.4235 0.2926 0.7546 0.2926c 0.4774 0 0.77 -0.4389 0.77 -0.9394v -0.2541c -0.6006 -0.0385 -1.0549 -0.1309 -1.3706 -0.2772c -0.5159 -0.2387 -0.7777 -0.5698 -0.7777 -1.0087c 0 -0.2002 0.077 -0.3696 0.2233 -0.5005c 0.2464 -0.2233 0.5852 -0.3311 1.0164 -0.3311c 0.4543 0 0.7777 0.1925 0.9779 0.5852c 0.0539 -0.2926 0.2695 -0.5467 0.6006 -0.5467c 0.4081 0 0.6545 0.3234 0.6545 0.7469Z m -2.1791 -0.5621c -0.3542 0 -0.6468 0.2618 -0.6468 0.616c 0 0.7161 0.7469 1.0241 1.5015 1.0626v -0.7315c 0 -0.5159 -0.3388 -0.9471 -0.8547 -0.9471Z "/></symbol><symbol id="gB7908A26E836D4427A107C62D5832DAD" overflow="visible"><path d="M 0 0m 2.8798 -0.0847l 1.1781 0.0847v 0.2926c -0.2772 0 -0.4389 0.0154 -0.5005 0.0616c -0.0616 0.0462 -0.0924 0.1617 -0.0924 0.3388v 4.6508l -1.1473 -0.0847v -0.2926c 0.2695 0 0.4389 -0.0231 0.5005 -0.0693c 0.0616 -0.0462 0.0847 -0.154 0.0847 -0.3311v -1.5631c -0.2464 0.2849 -0.5544 0.4235 -0.924 0.4235c -0.4774 0 -0.8855 -0.1694 -1.2166 -0.5159c -0.3311 -0.3465 -0.5005 -0.7623 -0.5005 -1.2474c 0 -0.4697 0.154 -0.8778 0.4697 -1.2243c 0.3157 -0.3465 0.7007 -0.5236 1.1704 -0.5236c 0.3927 0 0.7238 0.1463 0.9779 0.4466Z m -0.8701 3.2802c 0.3311 0 0.6006 -0.1463 0.7931 -0.4389c 0.0539 -0.0847 0.077 -0.1694 0.077 -0.2695v -1.5554c 0 -0.1001 -0.0231 -0.1848 -0.077 -0.2695c -0.2156 -0.3465 -0.5082 -0.5159 -0.8701 -0.5159c -0.3157 0 -0.5698 0.154 -0.77 0.4697c -0.1386 0.231 -0.2079 0.5775 -0.2079 1.0395c 0 0.8393 0.2849 1.54 1.0549 1.54Z "/></symbol><symbol id="g77F868B2236064D9C4E67F03C247E37C" overflow="visible"><path d="M 0 0m 3.927 -0.055l 2.64 6.303c 0.011 0.033 0.022 0.077 0.022 0.11c 0 0.165 -0.088 0.253 -0.275 0.253c -0.11 0 -0.187 -0.055 -0.231 -0.154l -2.409 -5.775l -2.42 5.775c -0.044 0.099 -0.121 0.154 -0.231 0.154c -0.176 0 -0.33 -0.165 -0.242 -0.363l 2.64 -6.303c 0.044 -0.11 0.132 -0.165 0.253 -0.165c 0.121 0 0.209 0.055 0.253 0.165Z "/></symbol><symbol id="gC8E7156DBA67D686BA2B5181697529D" overflow="visible"><path d="M 0 0m 7.678 1.958h -3.41l 0.572 1.584h 2.838c 0.176 0 0.264 0.088 0.264 0.264c 0 0.176 -0.088 0.264 -0.264 0.264h -2.64l 1.298 3.608c 0.022 0.033 0.033 0.055 0.033 0.088c 0 0.176 -0.088 0.264 -0.264 0.264c -0.143 0 -0.22 -0.055 -0.253 -0.176l -1.375 -3.784h -3.597c -0.176 0 -0.264 -0.088 -0.264 -0.264c 0 -0.176 0.088 -0.264 0.264 -0.264h 3.41l -0.572 -1.584h -2.838c -0.176 0 -0.264 -0.088 -0.264 -0.264c 0 -0.176 0.088 -0.264 0.264 -0.264h 2.64l -1.309 -3.608c -0.011 -0.022 -0.011 -0.055 -0.011 -0.088c 0 -0.176 0.088 -0.264 0.264 -0.264c 0.132 0 0.209 0.055 0.242 0.176l 1.375 3.784h 3.597c 0.176 0 0.264 0.088 0.264 0.264c 0 0.132 -0.121 0.264 -0.264 0.264Z "/></symbol><symbol id="g18E9A2F0F5286FD67B2F2437F78BB061" overflow="visible"><path d="M 0 0m 2.739 -0.242c 1.551 0 2.321 1.254 2.321 3.762c 0 1.683 -0.352 2.805 -1.045 3.355c -0.385 0.297 -0.814 0.451 -1.265 0.451c -1.551 0 -2.321 -1.265 -2.321 -3.806c 0 -2.024 0.539 -3.762 2.31 -3.762Z m 1.232 6.006c 0.077 -0.385 0.11 -1.089 0.11 -2.112c 0 -1.012 -0.044 -1.76 -0.121 -2.244c -0.143 -0.88 -0.55 -1.32 -1.221 -1.32c -0.253 0 -0.506 0.099 -0.737 0.286c -0.297 0.253 -0.473 0.77 -0.55 1.562c -0.033 0.275 -0.044 0.847 -0.044 1.716c 0 0.957 0.033 1.628 0.088 1.991c 0.099 0.605 0.297 0.99 0.605 1.155c 0.242 0.132 0.451 0.198 0.638 0.198c 0.715 0 1.111 -0.583 1.232 -1.232Z "/></symbol></defs></svg></div><ul><li>Read-against-read is NOT a conflict.</li><li>Invocations on distinct tables NEVER conflict.</li></ul></div><div class="rule" id="r-data.pipeline.vs-parallel"><p><code>pipeline</code> and <code>parallel:</code> use the same conflict check with complementary intent:</p><ul><li><strong><code>parallel:</code></strong> asserts that all branches MUST be independent; any hazard (<code>conflict != 0</code>) is a <strong>compile-time error</strong>.</li><li><strong><code>pipeline</code></strong> executes <code>sys</code> calls in logical source order, automatically batching consecutive non-conflicting calls concurrently on the thread pool and inserting a synchronization barrier whenever <code>conflict != 0</code>.</li></ul></div></main><nav class="pager"><a href="06_memory_and_ownership.html">← 06. Memory &amp; Ownership</a><a href="08_concurrency_and_parallelism.html">08. Concurrency &amp; Parallelism →</a></nav></div></body></html>
+    INDENT Statement+ DEDENT</code></pre></div><div class="rule" id="r-data.pipeline.hazard"><p>Given two <code>sys</code> invocations <span class="math-inline"><svg style="overflow: visible; width: 0.75em; height: 0.683em; display: block" viewBox="0 0 8.25 7.513" width="8.25pt" height="7.513pt" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:h5="http://www.w3.org/1999/xhtml"><g transform="matrix(1 0 0 -1 0 7.513)"><use xlink:href="#gF62F9E0771B07FFA68FBC40120773058" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><defs><symbol id="gF62F9E0771B07FFA68FBC40120773058" overflow="visible"><path d="M 0 0m 1.507 0.033c 0.198 0 0.88 -0.033 1.089 -0.033c 0.165 0 0.242 0.088 0.242 0.253c 0 0.099 -0.066 0.165 -0.209 0.176c -0.319 0.011 -0.473 0.121 -0.473 0.33c 0 0.099 0.099 0.319 0.308 0.649c 0.297 0.495 0.506 0.858 0.649 1.1h 2.673c 0 -0.077 0.011 -0.231 0.044 -0.473c 0.077 -0.803 0.121 -1.243 0.121 -1.298c 0 -0.209 -0.242 -0.308 -0.737 -0.308c -0.209 0 -0.308 -0.088 -0.308 -0.264c 0 -0.11 0.066 -0.165 0.198 -0.165c 0.264 0 1.1 0.033 1.364 0.033c 0.22 0 1.001 -0.033 1.221 -0.033c 0.165 0 0.242 0.088 0.242 0.264c 0 0.11 -0.099 0.165 -0.297 0.165c -0.308 0 -0.495 0.022 -0.55 0.055c -0.055 0.033 -0.099 0.132 -0.11 0.297l -0.66 6.798c -0.033 0.209 -0.022 0.297 -0.253 0.297c -0.132 0 -0.242 -0.066 -0.319 -0.209l -3.784 -6.347c -0.33 -0.55 -0.77 -0.847 -1.309 -0.891c -0.176 -0.011 -0.264 -0.099 -0.264 -0.264c 0 -0.11 0.066 -0.165 0.187 -0.165c 0.176 0 0.759 0.033 0.935 0.033Z m 3.905 6.314l 0.33 -3.41h -2.365Z "/></symbol></defs></svg></span> and <span class="math-inline"><svg style="overflow: visible; width: 0.784em; height: 0.683em; display: block" viewBox="0 0 8.624 7.513" width="8.624pt" height="7.513pt" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:h5="http://www.w3.org/1999/xhtml"><g transform="matrix(1 0 0 -1 0 7.513)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><defs><symbol id="gCEE79D229BD72B8FDC781FF73852F0D4" overflow="visible"><path d="M 0 0m 8.316 5.973c 0 1.001 -0.99 1.54 -2.068 1.54h -3.652c -0.253 0 -0.363 -0.011 -0.363 -0.264c 0 -0.176 0.22 -0.165 0.352 -0.165c 0.33 -0.011 0.528 -0.033 0.583 -0.044c 0.055 -0.011 0.077 -0.044 0.077 -0.099c 0 -0.022 -0.011 -0.088 -0.044 -0.198l -1.452 -5.841c -0.055 -0.242 -0.165 -0.385 -0.33 -0.44c -0.077 -0.022 -0.275 -0.033 -0.616 -0.033c -0.231 0 -0.341 -0.088 -0.341 -0.264c 0 -0.11 0.11 -0.165 0.341 -0.165h 3.883c 0.715 0 1.375 0.22 2.002 0.649c 0.693 0.473 1.045 1.056 1.045 1.738c 0 0.869 -0.715 1.397 -1.496 1.551c 0.968 0.231 2.079 0.968 2.079 2.035Z m -2.222 1.111c 0.759 0 1.144 -0.352 1.144 -1.067c 0 -0.561 -0.22 -1.023 -0.682 -1.397c -0.462 -0.374 -0.979 -0.55 -1.54 -0.55h -1.529l 0.66 2.64c 0.088 0.374 0.088 0.374 0.55 0.374Z m 0.308 -3.795c 0.154 -0.253 0.231 -0.506 0.231 -0.781c 0 -0.572 -0.22 -1.067 -0.671 -1.474c -0.451 -0.407 -0.957 -0.605 -1.54 -0.605h -1.485c -0.11 0 -0.187 0 -0.231 0.011c -0.066 0 -0.099 0.022 -0.099 0.055c 0 0.011 0 0.044 0.011 0.088c 0.341 1.397 0.605 2.453 0.781 3.157h 2.024c 0.473 0 0.792 -0.154 0.979 -0.451Z "/></symbol></defs></svg></span> operating on the same table within a <code>pipeline</code> or <code>parallel:</code> block, a data hazard exists if and only if:</p><div class="math-block"><svg style="overflow: visible; width: 27.126855556em; height: 1.0027em; display: block" viewBox="0 0 298.395411111 11.0297" width="298.395411111pt" height="11.0297pt" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:h5="http://www.w3.org/1999/xhtml"><g transform="matrix(1 0 0 -1 0 8.228)"><use xlink:href="#gF1EDE55E4ED544DEE8828911822E2B7C" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gF1018D9EAD0D6A7C348C4064F39364A9" x="4.884" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g1F5BA2FCF70A524B9331BCB9F4C41951" x="10.384" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g71522B9EEC15CC2FFE8004E0F03DB53B" x="16.5" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gC40D96A4B4CE16091BAF0CE1B6EDC323" x="19.866" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gF7A93543484FC37935C78A5D1F5B2EC6" x="22.924" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gF1EDE55E4ED544DEE8828911822E2B7C" x="25.982" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gED093E24411CDC16AD008BFA8D8A65C1" x="30.866" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 35.145 8.228)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 39.424 8.228)"><use xlink:href="#gF62F9E0771B07FFA68FBC40120773058" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 47.674 8.228)"><use xlink:href="#g9B70CA9012D97E517A6B8C0C8B155EFF" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 52.565333333 8.228)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 61.189333333 8.228)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 68.523888889 8.228)"><use xlink:href="#g4409E2CB062F4B2A6E5513C033F25B3C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 80.137444444 8.228)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 84.416444444 8.228)"><use xlink:href="#gF62F9E0771B07FFA68FBC40120773058" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 92.666444444 10.945)"><use xlink:href="#g26F5653440FFAA938D91E84F1292EE26" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="5.5594" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g5EA92A30780EDD528BBB0C14F52568C8" x="8.5778" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g804A82AB66E0D99E9B61C48DB9EA0894" x="10.7184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="13.7137" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 112.859388889 8.228)"><use xlink:href="#gD32E8A7F70D96F04A2E5BD14970D9441" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 122.640833333 8.228)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 126.919833333 8.228)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 134.718833333 10.945)"><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="3.0184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g41290C71A8A4AB7519FD01B5A24FAE77" x="6.4372" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gB7908A26E836D4427A107C62D5832DAD" x="10.2872" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 152.347677778 8.228)"><use xlink:href="#g77F868B2236064D9C4E67F03C247E37C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 162.129122222 8.228)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 169.928122222 10.945)"><use xlink:href="#g26F5653440FFAA938D91E84F1292EE26" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="5.5594" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g5EA92A30780EDD528BBB0C14F52568C8" x="8.5778" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g804A82AB66E0D99E9B61C48DB9EA0894" x="10.7184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="13.7137" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 187.676622222 8.228)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 191.955622222 8.228)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 198.679066667 8.228)"><use xlink:href="#g77F868B2236064D9C4E67F03C247E37C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 208.460511111 8.228)"><use xlink:href="#gCBFDB4FAA60E8030E7B751E03D6CAAA6" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 212.739511111 8.228)"><use xlink:href="#gCEE79D229BD72B8FDC781FF73852F0D4" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 220.538511111 10.945)"><use xlink:href="#g26F5653440FFAA938D91E84F1292EE26" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="5.5594" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g5EA92A30780EDD528BBB0C14F52568C8" x="8.5778" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g804A82AB66E0D99E9B61C48DB9EA0894" x="10.7184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="13.7137" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 240.731455556 8.228)"><use xlink:href="#gD32E8A7F70D96F04A2E5BD14970D9441" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 250.5129 8.228)"><use xlink:href="#gF62F9E0771B07FFA68FBC40120773058" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 258.7629 10.945)"><use xlink:href="#g576A3323DB977271A4D8BB25B18144F9" x="0" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g4386AEA5E04608A8D0EC2DB677D165DE" x="3.0184" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#g41290C71A8A4AB7519FD01B5A24FAE77" x="6.4372" y="0" fill="#000000" fill-rule="nonzero"/><use xlink:href="#gB7908A26E836D4427A107C62D5832DAD" x="10.2872" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 273.9473 8.228)"><use xlink:href="#g11C1096A524ED08942C2BB5E0564A17C" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 281.281855556 8.228)"><use xlink:href="#gC8E7156DBA67D686BA2B5181697529D" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><g transform="matrix(1 0 0 -1 292.895411111 8.228)"><use xlink:href="#g18E9A2F0F5286FD67B2F2437F78BB061" x="0" y="0" fill="#000000" fill-rule="nonzero"/></g><defs><symbol id="gF1EDE55E4ED544DEE8828911822E2B7C" overflow="visible"><path d="M 0 0m 2.761 4.576c 0.462 0 0.814 -0.11 1.056 -0.33c -0.264 -0.033 -0.451 -0.275 -0.451 -0.528c 0 -0.363 0.176 -0.539 0.539 -0.539c 0.363 0 0.539 0.187 0.539 0.55c 0 0.781 -0.847 1.199 -1.694 1.199c -0.682 0 -1.243 -0.242 -1.694 -0.748c -0.451 -0.506 -0.682 -1.111 -0.682 -1.804c 0 -0.671 0.231 -1.265 0.682 -1.76c 0.451 -0.495 1.001 -0.737 1.672 -0.737c 0.55 0 0.979 0.154 1.287 0.473c 0.253 0.253 0.418 0.506 0.506 0.77c 0.033 0.099 0.044 0.165 0.044 0.209c 0 0.099 -0.066 0.143 -0.187 0.143c -0.088 0 -0.143 -0.044 -0.176 -0.132c -0.231 -0.737 -0.682 -1.111 -1.375 -1.111c -0.319 0 -0.627 0.143 -0.935 0.44c -0.363 0.341 -0.539 0.913 -0.539 1.727c 0 1.1 0.418 2.178 1.408 2.178Z "/></symbol><symbol id="gF1018D9EAD0D6A7C348C4064F39364A9" overflow="visible"><path d="M 0 0m 2.739 -0.121c 0.682 0 1.254 0.242 1.727 0.726c 0.473 0.484 0.715 1.067 0.715 1.749c 0 0.693 -0.231 1.298 -0.693 1.804c -0.462 0.506 -1.045 0.77 -1.738 0.77c -0.693 0 -1.265 -0.264 -1.738 -0.77c -0.473 -0.506 -0.704 -1.111 -0.704 -1.804c 0 -0.682 0.231 -1.265 0.704 -1.749c 0.473 -0.484 1.056 -0.726 1.727 -0.726Z m 0.011 0.352c -0.528 0 -0.924 0.231 -1.199 0.704c -0.176 0.308 -0.264 0.814 -0.264 1.507c 0 0.671 0.088 1.155 0.253 1.463c 0.264 0.473 0.66 0.704 1.199 0.704c 0.517 0 0.913 -0.231 1.188 -0.682c 0.187 -0.308 0.275 -0.803 0.275 -1.485c 0 -1.276 -0.374 -2.211 -1.452 -2.211Z "/></symbol><symbol id="g1F5BA2FCF70A524B9331BCB9F4C41951" overflow="visible"><path d="M 0 0m 3.454 4.543c 0.495 0 0.748 -0.385 0.748 -1.166v -2.508c 0 -0.209 -0.033 -0.341 -0.11 -0.385c -0.077 -0.044 -0.319 -0.066 -0.726 -0.066v -0.418l 1.265 0.033l 1.254 -0.033v 0.418c -0.352 0 -0.583 0.011 -0.693 0.044c -0.11 0.033 -0.154 0.11 -0.154 0.242v 2.057c 0 0.517 -0.011 0.88 -0.044 1.089c -0.11 0.671 -0.605 1.012 -1.474 1.012c -0.693 0 -1.21 -0.33 -1.551 -0.99v 0.99l -1.617 -0.121v -0.418c 0.396 0 0.638 -0.033 0.726 -0.099c 0.088 -0.066 0.121 -0.209 0.121 -0.462v -2.893c 0 -0.209 -0.044 -0.341 -0.121 -0.385c -0.077 -0.044 -0.319 -0.066 -0.726 -0.066v -0.418l 1.265 0.033l 1.254 -0.033v 0.418c -0.407 0 -0.638 0.022 -0.715 0.066c -0.077 0.044 -0.121 0.176 -0.121 0.385v 1.98c 0 0.891 0.561 1.694 1.419 1.694Z "/></symbol><symbol id="g71522B9EEC15CC2FFE8004E0F03DB53B" overflow="visible"><path d="M 0 0m 2.915 7.755c -0.979 0 -1.705 -0.792 -1.705 -1.771v -1.21h -0.847v -0.418h 0.847v -3.487c 0 -0.209 -0.033 -0.341 -0.11 -0.385c -0.077 -0.044 -0.319 -0.055 -0.726 -0.055v -0.429l 1.265 0.033c 0.462 0.011 0.935 0 1.408 -0.033v 0.429h -0.264c -0.363 0 -0.594 0.022 -0.671 0.077c -0.077 0.055 -0.11 0.187 -0.11 0.385v 3.465h 1.232v 0.418h -1.265v 1.221c 0 0.66 0.341 1.43 0.946 1.43c 0.088 0 0.165 -0.011 0.242 -0.033c -0.165 -0.088 -0.253 -0.242 -0.253 -0.451c 0 -0.341 0.165 -0.517 0.506 -0.517c 0.341 0 0.517 0.176 0.517 0.528c 0 0.495 -0.517 0.803 -1.012 0.803Z "/></symbol><symbol id="gC40D96A4B4CE16091BAF0CE1B6EDC323" overflow="visible"><path d="M 0 0m 1.584 0.033l 1.221 -0.033v 0.429c -0.396 0 -0.638 0.011 -0.715 0.055c -0.077 0.044 -0.11 0.176 -0.11 0.385v 6.765l -1.617 -0.121v -0.418c 0.385 0 0.627 -0.033 0.704 -0.099c 0.077 -0.066 0.121 -0.22 0.121 -0.473v -5.654c 0 -0.209 -0.033 -0.341 -0.11 -0.385c -0.077 -0.044 -0.319 -0.055 -0.715 -0.055v -0.429Z "/></symbol><symbol id="gF7A93543484FC37935C78A5D1F5B2EC6" overflow="visible"><path d="M 0 0m 2.134 6.611c 0 0.33 -0.275 0.616 -0.605 0.616c -0.33 0 -0.616 -0.286 -0.616 -0.616c 0 -0.33 0.275 -0.627 0.605 -0.627c 0.341 0 0.616 0.286 0.616 0.627Z m -0.561 -6.578l 1.144 -0.033v 0.429c -0.363 0 -0.583 0.022 -0.649 0.066c -0.066 0.044 -0.088 0.165 -0.088 0.363v 4.037l -1.573 -0.132v -0.418c 0.363 0 0.594 -0.033 0.671 -0.088c 0.077 -0.055 0.11 -0.209 0.11 -0.462v -2.926c 0 -0.209 -0.033 -0.341 -0.11 -0.385c -0.077 -0.044 -0.319 -0.055 -0.715 -0.055v -0.429Z "/></symbol><symbol id="gED093E24411CDC16AD008BFA8D8A65C1" overflow="visible"><path d="M 0 0m 3.652 1.386v 0.66h -0.352v -0.638c 0 -0.55 -0.198 -1.166 -0.682 -1.166c -0.451 0 -0.671 0.374 -0.671 1.122v 2.981h 1.529v 0.418h -1.529v 2.002h -0.352c -0.011 -0.363 -0.044 -0.682 -0.121 -0.968c -0.187 -0.726 -0.616 -1.1 -1.265 -1.133v -0.319h 0.913v -2.959c 0 -0.649 0.198 -1.067 0.583 -1.276c 0.297 -0.154 0.572 -0.231 0.847 -0.231c 0.726 0 1.1 0.726 1.1 1.507Z "/></symbol><symbol id="gCBFDB4FAA60E8030E7B751E03D6CAAA6" overflow="visible"><path d="M 0 0m 3.498 -2.728c 0.099 0 0.154 0.055 0.154 0.154c 0 0.033 -0.022 0.077 -0.055 0.121c -0.572 0.44 -1.034 1.166 -1.375 2.167c -0.297 0.869 -0.451 1.727 -0.451 2.574v 0.924c 0 0.847 0.154 1.705 0.451 2.574c 0.341 1.001 0.803 1.727 1.375 2.167c 0.033 0.033 0.055 0.077 0.055 0.121c 0 0.099 -0.055 0.154 -0.154 0.154c -0.011 0 -0.044 -0.011 -0.077 -0.033c -0.66 -0.506 -1.21 -1.254 -1.661 -2.255c -0.429 -0.957 -0.649 -1.859 -0.649 -2.728v -0.924c 0 -0.869 0.22 -1.771 0.649 -2.728c 0.451 -1.001 1.001 -1.749 1.661 -2.255c 0.033 -0.022 0.066 -0.033 0.077 -0.033Z "/></symbol><symbol id="gF62F9E0771B07FFA68FBC40120773058" overflow="visible"><path d="M 0 0m 1.507 0.033c 0.198 0 0.88 -0.033 1.089 -0.033c 0.165 0 0.242 0.088 0.242 0.253c 0 0.099 -0.066 0.165 -0.209 0.176c -0.319 0.011 -0.473 0.121 -0.473 0.33c 0 0.099 0.099 0.319 0.308 0.649c 0.297 0.495 0.506 0.858 0.649 1.1h 2.673c 0 -0.077 0.011 -0.231 0.044 -0.473c 0.077 -0.803 0.121 -1.243 0.121 -1.298c 0 -0.209 -0.242 -0.308 -0.737 -0.308c -0.209 0 -0.308 -0.088 -0.308 -0.264c 0 -0.11 0.066 -0.165 0.198 -0.165c 0.264 0 1.1 0.033 1.364 0.033c 0.22 0 1.001 -0.033 1.221 -0.033c 0.165 0 0.242 0.088 0.242 0.264c 0 0.11 -0.099 0.165 -0.297 0.165c -0.308 0 -0.495 0.022 -0.55 0.055c -0.055 0.033 -0.099 0.132 -0.11 0.297l -0.66 6.798c -0.033 0.209 -0.022 0.297 -0.253 0.297c -0.132 0 -0.242 -0.066 -0.319 -0.209l -3.784 -6.347c -0.33 -0.55 -0.77 -0.847 -1.309 -0.891c -0.176 -0.011 -0.264 -0.099 -0.264 -0.264c 0 -0.11 0.066 -0.165 0.187 -0.165c 0.176 0 0.759 0.033 0.935 0.033Z m 3.905 6.314l 0.33 -3.41h -2.365Z "/></symbol><symbol id="g9B70CA9012D97E517A6B8C0C8B155EFF" overflow="visible"><path d="M 0 0m 1.529 1.166c -0.352 0 -0.583 -0.264 -0.583 -0.616c 0 -0.33 0.253 -0.605 0.583 -0.605c 0.154 0 0.286 0.044 0.385 0.143l 0.011 -0.088c 0 -0.693 -0.231 -1.287 -0.693 -1.76c -0.077 -0.088 -0.121 -0.154 -0.121 -0.198c 0 -0.11 0.044 -0.165 0.143 -0.165c 0.099 0 0.231 0.132 0.418 0.385c 0.374 0.528 0.561 1.111 0.561 1.738c 0 0.583 -0.198 1.166 -0.704 1.166Z "/></symbol><symbol id="gCEE79D229BD72B8FDC781FF73852F0D4" overflow="visible"><path d="M 0 0m 8.316 5.973c 0 1.001 -0.99 1.54 -2.068 1.54h -3.652c -0.253 0 -0.363 -0.011 -0.363 -0.264c 0 -0.176 0.22 -0.165 0.352 -0.165c 0.33 -0.011 0.528 -0.033 0.583 -0.044c 0.055 -0.011 0.077 -0.044 0.077 -0.099c 0 -0.022 -0.011 -0.088 -0.044 -0.198l -1.452 -5.841c -0.055 -0.242 -0.165 -0.385 -0.33 -0.44c -0.077 -0.022 -0.275 -0.033 -0.616 -0.033c -0.231 0 -0.341 -0.088 -0.341 -0.264c 0 -0.11 0.11 -0.165 0.341 -0.165h 3.883c 0.715 0 1.375 0.22 2.002 0.649c 0.693 0.473 1.045 1.056 1.045 1.738c 0 0.869 -0.715 1.397 -1.496 1.551c 0.968 0.231 2.079 0.968 2.079 2.035Z m -2.222 1.111c 0.759 0 1.144 -0.352 1.144 -1.067c 0 -0.561 -0.22 -1.023 -0.682 -1.397c -0.462 -0.374 -0.979 -0.55 -1.54 -0.55h -1.529l 0.66 2.64c 0.088 0.374 0.088 0.374 0.55 0.374Z m 0.308 -3.795c 0.154 -0.253 0.231 -0.506 0.231 -0.781c 0 -0.572 -0.22 -1.067 -0.671 -1.474c -0.451 -0.407 -0.957 -0.605 -1.54 -0.605h -1.485c -0.11 0 -0.187 0 -0.231 0.011c -0.066 0 -0.099 0.022 -0.099 0.055c 0 0.011 0 0.044 0.011 0.088c 0.341 1.397 0.605 2.453 0.781 3.157h 2.024c 0.473 0 0.792 -0.154 0.979 -0.451Z "/></symbol><symbol id="g11C1096A524ED08942C2BB5E0564A17C" overflow="visible"><path d="M 0 0m 0.858 -2.695c 0.66 0.506 1.21 1.254 1.661 2.255c 0.429 0.957 0.649 1.859 0.649 2.728v 0.924c 0 0.869 -0.22 1.771 -0.649 2.728c -0.451 1.001 -1.001 1.749 -1.661 2.255c -0.033 0.022 -0.066 0.033 -0.077 0.033c -0.099 0 -0.154 -0.055 -0.154 -0.154c 0 -0.044 0.022 -0.088 0.055 -0.121c 0.572 -0.44 1.034 -1.166 1.375 -2.167c 0.297 -0.869 0.451 -1.727 0.451 -2.574v -0.924c 0 -0.847 -0.154 -1.705 -0.451 -2.574c -0.341 -1.001 -0.803 -1.727 -1.375 -2.167c -0.033 -0.044 -0.055 -0.088 -0.055 -0.121c 0 -0.099 0.055 -0.154 0.154 -0.154c 0.011 0 0.044 0.011 0.077 0.033Z "/></symbol><symbol id="g4409E2CB062F4B2A6E5513C033F25B3C" overflow="visible"><path d="M 0 0m 7.678 4.037h -6.798c -0.176 0 -0.264 -0.088 -0.264 -0.253c 0 -0.165 0.088 -0.253 0.264 -0.253h 6.798c 0.176 0 0.264 0.088 0.264 0.253c 0 0.132 -0.121 0.253 -0.264 0.253Z m 0 -2.068h -6.798c -0.176 0 -0.264 -0.088 -0.264 -0.253c 0 -0.165 0.088 -0.253 0.264 -0.253h 6.798c 0.176 0 0.264 0.088 0.264 0.253c 0 0.143 -0.121 0.253 -0.264 0.253Z "/></symbol><symbol id="g26F5653440FFAA938D91E84F1292EE26" overflow="visible"><path d="M 0 0m 4.774 2.5564c 0.1078 0.3003 0.3234 0.462 0.6391 0.4697v 0.2926c -0.2387 -0.0231 -0.4389 -0.0308 -0.5852 -0.0231l -0.7392 0.0231v -0.2926c 0.2926 -0.0077 0.4389 -0.1232 0.4389 -0.3388c 0 -0.0308 -0.0077 -0.077 -0.0308 -0.1463l -0.6699 -1.8557l -0.7238 2.0328c -0.0231 0.0693 -0.0308 0.1078 -0.0308 0.1309c 0 0.1155 0.1463 0.1771 0.4466 0.1771v 0.2926l -0.8239 -0.0231c -0.154 -0.0077 -0.3927 0 -0.7084 0.0231v -0.2926c 0.2695 0 0.4312 -0.0385 0.4851 -0.1078c 0.0231 -0.0231 0.0847 -0.154 0.1694 -0.3927l -0.6237 -1.7402l -0.693 1.9404c -0.0231 0.0693 -0.0385 0.1078 -0.0385 0.1232c 0 0.1155 0.154 0.1771 0.4543 0.1771v 0.2926l -0.8624 -0.0231l -0.7392 0.0231v -0.2926c 0.3773 0 0.4774 0.0077 0.5621 -0.2464l 0.9625 -2.6796c 0.0462 -0.1232 0.1078 -0.1848 0.1848 -0.1848c 0.0847 0 0.1463 0.0539 0.1848 0.1694l 0.7392 2.0636l 0.7469 -2.0713c 0.0385 -0.1078 0.1001 -0.1617 0.1848 -0.1617c 0.0539 0.0077 0.1155 0.0616 0.1771 0.1617Z "/></symbol><symbol id="g576A3323DB977271A4D8BB25B18144F9" overflow="visible"><path d="M 0 0m 2.8028 2.9106c 0 0.3003 -0.2849 0.4928 -0.5852 0.4928c -0.3927 0 -0.693 -0.231 -0.8932 -0.7007v 0.7007l -1.1088 -0.0847v -0.2926c 0.2695 0 0.4312 -0.0231 0.4928 -0.0693c 0.0616 -0.0462 0.0924 -0.1463 0.0924 -0.3234v -2.0251c 0 -0.1463 -0.0231 -0.2387 -0.077 -0.2695c -0.0539 -0.0308 -0.2233 -0.0462 -0.5082 -0.0462v -0.2926l 0.8855 0.0231c 0.3234 0.0077 0.6545 0 0.9856 -0.0231v 0.2926h -0.1848c -0.2541 0 -0.4158 0.0231 -0.4697 0.0616c -0.0539 0.0385 -0.077 0.1309 -0.077 0.2695v 1.1627c 0 0.3311 0.0616 0.6314 0.1771 0.8855c 0.154 0.3311 0.3773 0.5005 0.6776 0.5082c -0.077 -0.077 -0.1155 -0.1694 -0.1155 -0.2772c 0 -0.2387 0.1155 -0.3542 0.3542 -0.3542c 0.2079 0 0.3542 0.1617 0.3542 0.3619Z "/></symbol><symbol id="g5EA92A30780EDD528BBB0C14F52568C8" overflow="visible"><path d="M 0 0m 1.4938 4.6277c 0 0.231 -0.1925 0.4312 -0.4235 0.4312c -0.231 0 -0.4312 -0.2002 -0.4312 -0.4312c 0 -0.231 0.1925 -0.4389 0.4235 -0.4389c 0.2387 0 0.4312 0.2002 0.4312 0.4389Z m -0.3927 -4.6046l 0.8008 -0.0231v 0.3003c -0.2541 0 -0.4081 0.0154 -0.4543 0.0462c -0.0462 0.0308 -0.0616 0.1155 -0.0616 0.2541v 2.8259l -1.1011 -0.0924v -0.2926c 0.2541 0 0.4158 -0.0231 0.4697 -0.0616c 0.0539 -0.0385 0.077 -0.1463 0.077 -0.3234v -2.0482c 0 -0.1463 -0.0231 -0.2387 -0.077 -0.2695c -0.0539 -0.0308 -0.2233 -0.0385 -0.5005 -0.0385v -0.3003Z "/></symbol><symbol id="g804A82AB66E0D99E9B61C48DB9EA0894" overflow="visible"><path d="M 0 0m 2.5564 0.9702v 0.462h -0.2464v -0.4466c 0 -0.385 -0.1386 -0.8162 -0.4774 -0.8162c -0.3157 0 -0.4697 0.2618 -0.4697 0.7854v 2.0867h 1.0703v 0.2926h -1.0703v 1.4014h -0.2464c -0.0077 -0.2541 -0.0308 -0.4774 -0.0847 -0.6776c -0.1309 -0.5082 -0.4312 -0.77 -0.8855 -0.7931v -0.2233h 0.6391v -2.0713c 0 -0.4543 0.1386 -0.7469 0.4081 -0.8932c 0.2079 -0.1078 0.4004 -0.1617 0.5929 -0.1617c 0.5082 0 0.77 0.5082 0.77 1.0549Z "/></symbol><symbol id="g4386AEA5E04608A8D0EC2DB677D165DE" overflow="visible"><path d="M 0 0m 3.1955 1.9327c 0 0.8855 -0.5159 1.5169 -1.3783 1.5169c -0.462 0 -0.847 -0.1771 -1.1627 -0.539c -0.2926 -0.3388 -0.4389 -0.7469 -0.4389 -1.2166c 0 -0.4851 0.1617 -0.8932 0.4851 -1.2474c 0.3234 -0.3542 0.7238 -0.5313 1.2012 -0.5313c 0.4389 0 0.7777 0.154 1.0087 0.4543c 0.1925 0.2541 0.2849 0.4389 0.2849 0.5621c 0 0.077 -0.0462 0.1155 -0.1309 0.1155c -0.0616 0 -0.1001 -0.0385 -0.1232 -0.1232c -0.1694 -0.5082 -0.5005 -0.7623 -0.9933 -0.7623c -0.3465 0 -0.616 0.1617 -0.8239 0.4928c -0.1463 0.2387 -0.2156 0.6006 -0.2233 1.0934h 2.079c 0.1694 0 0.2156 0.0154 0.2156 0.1848Z m -0.6853 0.7546c 0.0847 -0.2541 0.1232 -0.5005 0.1232 -0.7238h -1.7248c 0.0231 0.5082 0.154 0.8547 0.385 1.0318c 0.1925 0.154 0.3619 0.231 0.5236 0.231c 0.3465 0 0.5775 -0.1771 0.693 -0.539Z "/></symbol><symbol id="gD32E8A7F70D96F04A2E5BD14970D9441" overflow="visible"><path d="M 0 0m 6.314 -0.22c 0.176 0 0.341 0.165 0.253 0.363l -2.64 6.303c -0.044 0.121 -0.132 0.176 -0.253 0.176c -0.121 0 -0.209 -0.055 -0.253 -0.176l -2.64 -6.303c -0.011 -0.033 -0.022 -0.077 -0.022 -0.121c 0 -0.165 0.088 -0.242 0.264 -0.242c 0.11 0 0.187 0.055 0.231 0.154l 2.42 5.775l 2.409 -5.775c 0.044 -0.099 0.121 -0.154 0.231 -0.154Z "/></symbol><symbol id="g41290C71A8A4AB7519FD01B5A24FAE77" overflow="visible"><path d="M 0 0m 3.7191 0.7007v 0.4543h -0.2464v -0.4543c 0 -0.3003 -0.0847 -0.4543 -0.2464 -0.4543c -0.154 0 -0.2464 0.1925 -0.2464 0.3465v 1.5169c 0 0.2695 -0.0308 0.4697 -0.0847 0.6083c -0.1848 0.4543 -0.7161 0.7315 -1.2551 0.7315c -0.5929 0 -1.1781 -0.3311 -1.1781 -0.8855c 0 -0.2541 0.1309 -0.385 0.385 -0.385c 0.2541 0 0.3773 0.1232 0.3773 0.3773c 0 0.2233 -0.1155 0.3542 -0.3542 0.3773c 0.1694 0.1925 0.4235 0.2926 0.7546 0.2926c 0.4774 0 0.77 -0.4389 0.77 -0.9394v -0.2541c -0.6006 -0.0385 -1.0549 -0.1309 -1.3706 -0.2772c -0.5159 -0.2387 -0.7777 -0.5698 -0.7777 -1.0087c 0 -0.2002 0.077 -0.3696 0.2233 -0.5005c 0.2464 -0.2233 0.5852 -0.3311 1.0164 -0.3311c 0.4543 0 0.7777 0.1925 0.9779 0.5852c 0.0539 -0.2926 0.2695 -0.5467 0.6006 -0.5467c 0.4081 0 0.6545 0.3234 0.6545 0.7469Z m -2.1791 -0.5621c -0.3542 0 -0.6468 0.2618 -0.6468 0.616c 0 0.7161 0.7469 1.0241 1.5015 1.0626v -0.7315c 0 -0.5159 -0.3388 -0.9471 -0.8547 -0.9471Z "/></symbol><symbol id="gB7908A26E836D4427A107C62D5832DAD" overflow="visible"><path d="M 0 0m 2.8798 -0.0847l 1.1781 0.0847v 0.2926c -0.2772 0 -0.4389 0.0154 -0.5005 0.0616c -0.0616 0.0462 -0.0924 0.1617 -0.0924 0.3388v 4.6508l -1.1473 -0.0847v -0.2926c 0.2695 0 0.4389 -0.0231 0.5005 -0.0693c 0.0616 -0.0462 0.0847 -0.154 0.0847 -0.3311v -1.5631c -0.2464 0.2849 -0.5544 0.4235 -0.924 0.4235c -0.4774 0 -0.8855 -0.1694 -1.2166 -0.5159c -0.3311 -0.3465 -0.5005 -0.7623 -0.5005 -1.2474c 0 -0.4697 0.154 -0.8778 0.4697 -1.2243c 0.3157 -0.3465 0.7007 -0.5236 1.1704 -0.5236c 0.3927 0 0.7238 0.1463 0.9779 0.4466Z m -0.8701 3.2802c 0.3311 0 0.6006 -0.1463 0.7931 -0.4389c 0.0539 -0.0847 0.077 -0.1694 0.077 -0.2695v -1.5554c 0 -0.1001 -0.0231 -0.1848 -0.077 -0.2695c -0.2156 -0.3465 -0.5082 -0.5159 -0.8701 -0.5159c -0.3157 0 -0.5698 0.154 -0.77 0.4697c -0.1386 0.231 -0.2079 0.5775 -0.2079 1.0395c 0 0.8393 0.2849 1.54 1.0549 1.54Z "/></symbol><symbol id="g77F868B2236064D9C4E67F03C247E37C" overflow="visible"><path d="M 0 0m 3.927 -0.055l 2.64 6.303c 0.011 0.033 0.022 0.077 0.022 0.11c 0 0.165 -0.088 0.253 -0.275 0.253c -0.11 0 -0.187 -0.055 -0.231 -0.154l -2.409 -5.775l -2.42 5.775c -0.044 0.099 -0.121 0.154 -0.231 0.154c -0.176 0 -0.33 -0.165 -0.242 -0.363l 2.64 -6.303c 0.044 -0.11 0.132 -0.165 0.253 -0.165c 0.121 0 0.209 0.055 0.253 0.165Z "/></symbol><symbol id="gC8E7156DBA67D686BA2B5181697529D" overflow="visible"><path d="M 0 0m 7.678 1.958h -3.41l 0.572 1.584h 2.838c 0.176 0 0.264 0.088 0.264 0.264c 0 0.176 -0.088 0.264 -0.264 0.264h -2.64l 1.298 3.608c 0.022 0.033 0.033 0.055 0.033 0.088c 0 0.176 -0.088 0.264 -0.264 0.264c -0.143 0 -0.22 -0.055 -0.253 -0.176l -1.375 -3.784h -3.597c -0.176 0 -0.264 -0.088 -0.264 -0.264c 0 -0.176 0.088 -0.264 0.264 -0.264h 3.41l -0.572 -1.584h -2.838c -0.176 0 -0.264 -0.088 -0.264 -0.264c 0 -0.176 0.088 -0.264 0.264 -0.264h 2.64l -1.309 -3.608c -0.011 -0.022 -0.011 -0.055 -0.011 -0.088c 0 -0.176 0.088 -0.264 0.264 -0.264c 0.132 0 0.209 0.055 0.242 0.176l 1.375 3.784h 3.597c 0.176 0 0.264 0.088 0.264 0.264c 0 0.132 -0.121 0.264 -0.264 0.264Z "/></symbol><symbol id="g18E9A2F0F5286FD67B2F2437F78BB061" overflow="visible"><path d="M 0 0m 2.739 -0.242c 1.551 0 2.321 1.254 2.321 3.762c 0 1.683 -0.352 2.805 -1.045 3.355c -0.385 0.297 -0.814 0.451 -1.265 0.451c -1.551 0 -2.321 -1.265 -2.321 -3.806c 0 -2.024 0.539 -3.762 2.31 -3.762Z m 1.232 6.006c 0.077 -0.385 0.11 -1.089 0.11 -2.112c 0 -1.012 -0.044 -1.76 -0.121 -2.244c -0.143 -0.88 -0.55 -1.32 -1.221 -1.32c -0.253 0 -0.506 0.099 -0.737 0.286c -0.297 0.253 -0.473 0.77 -0.55 1.562c -0.033 0.275 -0.044 0.847 -0.044 1.716c 0 0.957 0.033 1.628 0.088 1.991c 0.099 0.605 0.297 0.99 0.605 1.155c 0.242 0.132 0.451 0.198 0.638 0.198c 0.715 0 1.111 -0.583 1.232 -1.232Z "/></symbol></defs></svg></div><ul><li>Read-against-read is NOT a conflict.</li><li>Invocations on distinct tables NEVER conflict.</li></ul></div><div class="rule" id="r-data.pipeline.vs-parallel"><p><code>pipeline</code> and <code>parallel:</code> use the same conflict check with complementary intent:</p><ul><li><strong><code>parallel:</code></strong> asserts that all branches MUST be independent; any hazard (<code>conflict != 0</code>) is a <strong>compile-time error</strong>.</li><li><strong><code>pipeline</code></strong> executes <code>sys</code> calls in logical source order, automatically batching consecutive non-conflicting calls concurrently on the thread pool and inserting a synchronization barrier whenever <code>conflict != 0</code>.</li></ul></div></main><nav class="pager"><a href="06_memory_and_ownership.html">← 06. Memory &amp; Ownership</a><a href="08_concurrency_and_parallelism.html">08. Concurrency &amp; Parallelism →</a></nav></div><script>
+(function() {
+  var btn = document.getElementById('theme-toggle');
+  if (!btn) return;
+  function sync() {
+    var t = document.documentElement.getAttribute('data-theme') || 'light';
+    btn.textContent = t === 'dark' ? '☀ Light' : '☾ Dark';
+  }
+  sync();
+  btn.addEventListener('click', function() {
+    var cur = document.documentElement.getAttribute('data-theme') || 'light';
+    var next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('neolang-theme', next);
+    sync();
+  });
+})();
+</script></body></html>
