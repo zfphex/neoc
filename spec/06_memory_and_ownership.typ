@@ -1,0 +1,84 @@
+#import "template.typ": *
+
+= Memory Model and Ownership
+
+Neolang enforces memory safety and data-race freedom without garbage collection and
+without Rust-style lifetime parameters. The model combines four orthogonal mechanisms:
+*affine ownership*, *lexical borrowing*, *arena regions*, and *generational handles*.
+
+== Affine Ownership #status("Core v1")
+
+#rule("mem.own.affine")[
+  Every non-Copy value has a single owner. Passing a value to an `own` parameter moves
+  ownership to the callee and invalidates the binding in the caller. Using a moved
+  binding is a compile-time error unless it is first reassigned.
+]
+
+#rule("mem.own.copy")[
+  Plain-old-data (POD) primitives (`i8`..`u64`, `f32`, `f64`, `bool`, `flags`, `@simd`
+  structs, and `Handle[T]`) are trivially copied on pass/assignment without invalidating
+  the source binding.
+]
+
+#rule("mem.own.drop")[
+  When an owned value whose type is annotated with `@drop(fn_name)` leaves scope without
+  having been moved, the compiler emits a call to `fn_name` in LIFO order interleaved with
+  `defer` statements.
+]
+
+#rule("mem.own.drop-flags")[
+  If a binding is moved conditionally along some control-flow paths (e.g., inside an `if`
+  branch), the compiler maintains a stack-allocated boolean drop flag initialized to
+  `true`, cleared on move, and re-armed on reassignment.
+]
+
+== Parameter Passing Modes and Lexical Borrowing #status("Core v1")
+
+#rule("mem.borrow.call-scoped")[
+  Neolang has strictly three parameter passing modes, with no `ref` or `borrow` keywords:
+  - `x: T` — temporary immutable (shared) borrow for the duration of the call.
+  - `mut x: T` — temporary mutable (exclusive) borrow for the duration of the call.
+  - `own x: T` — ownership transfer (move) into the callee.
+]
+
+#rule("mem.borrow.aliasing")[
+  At any point in execution, a value (or independent struct field / table column /
+  disjoint slice partition) MAY have either:
+  - Any number of active immutable borrows, OR
+  - Exactly one active mutable (`mut`) borrow.
+  Distinct struct fields and distinct table columns MAY be borrowed independently.
+]
+
+#rule("mem.borrow.lexical")[
+  Borrows CANNOT escape their lexical scope. They CANNOT be stored in structs, tables,
+  globals, or detached tasks. Multi-statement borrows use an explicit `with place:` or
+  `with mut place:` block (optionally with `as alias` for nested paths such as
+  `with mut world.player.transform as t:`).
+]
+
+#rule("mem.borrow.origin")[
+  Functions returning a slice or view MUST declare `-> ReturnType from param_name`. The
+  returned borrow is tied to the caller's argument corresponding to `param_name` and
+  inherits its lexical lifetime.
+]
+
+== Regions (Arenas) #status("Core v1")
+
+#rule("mem.region.bulk")[
+  A `Region` (or linear arena) groups allocations sharing a common phase lifetime (such
+  as a single UI frame) and releases all of them in $O(1)$ on scope exit, commonly via
+  `with arena.checkpoint():` (`@scope_exit`).
+]
+
+#rule("mem.region.no-escape")[
+  Slices or views allocated from a `Region` cannot outlive the region's lexical scope.
+  Scoped concurrent tasks MUST join before any borrowed `Region` exits.
+]
+
+== Persistent Relationships (`Handle[T]`)
+
+#rule("mem.handle.persistent")[
+  Long-lived or cyclic relationships (UI widgets, parent/child links across frames, audio
+  tracks, callbacks, detached tasks) MUST use typed generational `Handle[T]` values or
+  explicit indices rather than references.
+]

@@ -1,0 +1,225 @@
+#import "template.typ": *
+
+= Items, Functions, and Attributes
+
+A Neolang source file consists of a sequence of top-level items:
+
+#syntax[
+```
+SourceFile :
+    TopLevelItem* EOF
+
+TopLevelItem :
+    Attribute*
+    ( UseDecl | ConstDecl | StructDecl | EnumDecl | FlagsDecl
+    | FunctionDecl | SysDecl | ViewDecl | PipelineDecl | ExternDecl )
+
+Attribute :
+    "@" Identifier ( "(" AttrArg ( "," AttrArg )* ","? ")" )? NEWLINE
+
+AttrArg :
+    Identifier | StringLiteral
+```
+]
+
+== Attributes (`@`) #status("Core v1")
+
+#rule("items.attr")[
+  Declarations (and statements where permitted) MAY be prefixed with one or more `@`
+  attributes. Core attributes in v1 are:
+  - `@simd` — lays out a 128-bit homogeneous numeric `struct` in hardware vector registers.
+  - `@repr(c)` — lays out a `struct` in declaration order with C-ABI alignment for FFI.
+  - `@drop(fn_name)` — registers a destructor `fn(mut x: T)` invoked automatically when
+    an owned `T` leaves scope without being moved.
+  - `@scope_exit(fn_name)` — registers an exit hook `fn(mut x: T)` (or `fn(mut x: T, s: S)`)
+    invoked automatically upon leaving a `with` container block.
+  - `@profile` / `@profile("tag")` — instruments a `fn`, `sys`, or `pipeline` with entry
+    and exit profiler timestamps (defaulting to the function name; compiles to zero
+    instructions when profiling is disabled).
+  - `@allow(lint, ...)` — suppresses specified compiler warnings (such as
+    `@allow(set_collision)` or `@allow(unused)`) within the annotated item or scope.
+]
+
+== Packages and Imports (`use`) #status("Core v1")
+
+#syntax[
+```
+UseDecl :
+    "use" PackagePath ( ".*" | "as" Identifier )? NEWLINE
+
+PackagePath :
+    Identifier ( "." Identifier )*
+```
+]
+
+#rule("items.use.package")[
+  Neolang uses a *directory-as-package* model with no module manifest files (`mod.rs`) and
+  no visibility modifiers (`pub`/`priv`). All `.neo` files in the same directory belong to
+  the same package and share a single top-level namespace. Every top-level declaration and
+  struct field is public.
+]
+
+#rule("items.use.forms")[
+  A `use` declaration imports another package in one of three forms:
+  - `use std.math` — binds the package under its final segment (`math.sin(x)`).
+  - `use std.math as m` — binds the package under an explicit alias (`m.sin(x)`).
+  - `use neoui.*` — opens all top-level symbols of the package into the current file's
+    unqualified scope. If two open imports define the same name, using it unqualified is a
+    compile-time ambiguity error and MUST be qualified by package name.
+]
+
+#rule("items.use.ufcs-pkg")[
+  When resolving a UFCS dot call `val.name(...)`, the compiler searches `Type.name` and
+  matching free functions in `val`'s defining package in addition to the current scope,
+  so callers never need to import methods individually.
+]
+
+== Constants (`const`) #status("Core v1")
+
+#syntax[
+```
+ConstDecl :
+    "const" Identifier ( ":" Type )? "=" Expr NEWLINE
+```
+]
+
+#rule("items.const")[
+  A `const` item binds an immutable compile-time constant expression. Constants have no
+  runtime storage address and are inlined at each use site.
+]
+
+== Functions (`fn`) #status("Core v1")
+
+#syntax[
+```
+FunctionDecl :
+    "fn" ( Identifier "." )? Identifier
+    "(" ParamList? ")"
+    ( "->" ReturnType ( "from" Identifier )? )? ":" NEWLINE
+    INDENT SetParam* Statement+ DEDENT
+
+Param :
+    ( "own" | "mut" )? Identifier ":" Type
+
+ReturnType :
+      Type
+    | "(" Type ( "," Type )+ ","? ")"
+
+SetParam :
+      "set" Identifier ":" Type "=" Expr NEWLINE
+    | "set" ".." Identifier ( "(" NamedArgList? ")" )? ( "as" Identifier )? NEWLINE
+```
+]
+
+=== Uniform Function Call Syntax (UFCS) and Type-Qualified Namespaces
+
+#rule("items.fn.ufcs")[
+  Neolang has no classes or `impl` blocks. Any free function `fn foo(x: T, ...)` MAY be
+  invoked either as `foo(x, ...)` or with dot syntax `x.foo(...)`.
+]
+
+#rule("items.fn.qualified")[
+  A function declared as `fn Type.name(...)` is placed in `Type`'s namespace:
+  - It MAY be called as `Type.name(...)` (used for constructors and factory functions).
+  - If its first parameter has type `Type` (or `mut Type` / `own Type`), UFCS dot syntax
+    `val.name(...)` resolves `Type.name` before falling back to free functions named `name`.
+]
+
+=== Multiple Return Values
+
+#rule("items.fn.multi-return")[
+  Functions MAY return a tuple of values `-> (T1, T2, ...)` via `return e1, e2, ...`.
+  Callers destructure multi-returns with `(a, b) = f(...)` or `a, b = f(...)`. Values
+  are returned in registers according to the target ABI.
+]
+
+=== Origin Tracking (`from`)
+
+#rule("items.fn.from")[
+  A function returning a non-owning view or slice (`[T]`, `mut [T]`, or tuple thereof)
+  MUST declare its memory origin with `-> ReturnType from param_name`. The compiler binds
+  the returned borrow's lifetime to the caller's argument corresponding to `param_name`,
+  preventing dangling returns without lifetime parameters.
+]
+
+=== Fluent Builder Parameters (`set`) #status("Core v1")
+
+#rule("items.fn.no-default-params")[
+  Regular function parameters in `fn(...)` MUST NOT have default values; all positional
+  parameters are required. Default values are permitted exclusively on `struct` fields
+  and `set` builder declarations.
+]
+
+#rule("items.fn.set.lowering")[
+  A function header MAY begin with one or more `set` declarations defining named optional
+  configuration properties with compile-time default values, or a struct spread
+  `set ..StructName(overrides...) as alias`:
+  - When a call `f(req_args...)` targets a function with `set` parameters, the compiler
+    allocates a stack configuration block initialized with the required arguments and
+    default `set` values, and pushes `f` onto an internal pending-call stack.
+  - Evaluation is strictly left-to-right: required arguments are evaluated first, then
+    each chained `.prop(expr)` evaluates `expr` (allowing nested `set` calls) and stores
+    the result directly into the stack configuration slot.
+]
+
+#rule("items.fn.set.finalize")[
+  On each `.name` following a pending `set` call:
+  - If followed by `(` and `name` matches a `set` parameter (including fields exposed by
+    `set ..Struct`), the call remains pending and the slot is written.
+  - Otherwise—on a field access `.field` without `(`, on a `.method(...)` whose name is
+    not a `set` parameter, or on any non-`.` token—the compiler *auto-finalizes* the
+    pending call, emits `call f`, and applies any remaining postfix operations to the
+    return value.
+  - If a `set` parameter shares a name with a UFCS function on the return type, the `set`
+    parameter takes precedence inside the chain and the compiler emits a `set_collision`
+    warning (suppressible via `@allow(set_collision)`). Parenthesizing `(f(...)).name()`
+    forces immediate finalization to invoke the return type's method.
+]
+
+#rule("items.fn.set.errors")[
+  - Setting the same `.prop(...)` more than once in a single builder chain is a
+    compile-time error.
+  - Declaring two `set` parameters (or struct spreads) in the same function that expose
+    the same field name is a compile-time error.
+]
+
+== Built-In Parameterized Types & Polymorphism #status("Core v1")
+
+#rule("items.generics.none")[
+  Neolang intentionally does *not* support user-defined generic functions, structs, or
+  enums. Eliminating user-level monomorphization guarantees predictable millisecond-scale
+  compilation and avoids code bloat.
+]
+
+#rule("items.generics.builtins")[
+  Type parameterization `[T]` is restricted to the compiler's built-in generic types:
+  `[T]`, `Vec[T]`, `Table[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]`, `Handle[T]`,
+  `Task[T]`, and `Channel[T]`. Common polymorphic operations (`min`, `max`, `clamp`,
+  slice `.fill`, `.copy_from`, `.split_at`, and table column reductions) are provided as
+  compiler built-in intrinsics.
+]
+
+#rule("items.generics.replacements")[
+  User-defined polymorphism is expressed through zero-monomorphization language
+  constructs:
+  - *Data-oriented polymorphism:* Structural `view` parameters over `table` columns
+    (Chapter 7), compiled once into a single machine-code body.
+  - *Closed polymorphism:* Tagged `enum` types with exhaustive `match` dispatch.
+  - *Structural introspection:* Static `fields_of` unrolling and $O(1)$ reflection
+    intrinsics (Chapter 9).
+]
+
+== Lifecycle Hooks (`@drop`, `@scope_exit`) #status("Core v1")
+
+#rule("items.hooks.drop")[
+  Annotating a `struct` with `@drop(fn_name)` attaches `fn_name` (which MUST have
+  signature `fn(mut x: T)`) as the type's destructor, invoked automatically in LIFO order
+  when an owned `T` leaves scope without being moved (Chapter 6).
+]
+
+#rule("items.hooks.scope")[
+  Annotating a `struct` with `@scope_exit(fn_name)` enables `with` container blocks on
+  values of type `T`. On block exit, the compiler unconditionally invokes `fn_name(r)`
+  (or `fn_name(r, state)` if `fn_name` takes a second parameter matching the entry call's
+  return type; see Chapter 5).
+]

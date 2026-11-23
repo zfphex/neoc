@@ -1,0 +1,221 @@
+#import "template.typ": *
+
+= Expressions, Statements, and Patterns
+
+== Statements
+
+#syntax[
+```
+Statement :
+      VarDeclStmt
+    | AssignStmt
+    | MultiAssignStmt
+    | ReturnStmt
+    | LoopStmt
+    | ParallelLoopStmt
+    | ParallelStmt
+    | WithStmt
+    | UnsafeStmt
+    | ProfileStmt
+    | DeferStmt
+    | "break" NEWLINE
+    | "continue" NEWLINE
+    | Expr NEWLINE
+```
+]
+
+=== Variable Bindings and Assignment #status("Core v1")
+
+#syntax[
+```
+VarDeclStmt :
+    "mut"? Identifier ( ":" Type )? "=" Expr NEWLINE
+
+AssignStmt :
+    LValue ( "=" | "+=" | "-=" | "*=" | "/=" ) Expr NEWLINE
+
+MultiAssignStmt :
+    MultiTarget ( "," MultiTarget )+ "=" Expr ( "," Expr )* NEWLINE
+
+MultiTarget :
+      "_"
+    | "mut"? Identifier ( ":" Type )?
+```
+]
+
+#rule("stmt.var.immutable")[
+  Local variable bindings are immutable by default (`x = 10`). Reassignment or in-place
+  field/element mutation requires `mut` (`mut x = 10`).
+]
+
+#rule("stmt.var.shadowing")[
+  Assigning to an undeclared identifier introduces a new immutable local binding in the
+  current lexical scope. Assigning to an already declared `mut` binding updates it in
+  place. Attempting to assign to an immutable binding is a compile-time error.
+]
+
+=== `defer` Statements #status("Core v1")
+
+#syntax[
+```
+DeferStmt :
+    "defer" Expr NEWLINE
+```
+]
+
+#rule("stmt.defer.lifo")[
+  A `defer` statement schedules `Expr` to execute when the enclosing lexical block exits
+  (whether by fallthrough, `return`, `break`, `continue`, or `or_return` / `?`). Multiple
+  `defer` statements and `Drop` cleanups in the same block execute in unified LIFO
+  (reverse declaration) order.
+]
+
+=== `with` Blocks #status("Core v1")
+
+#syntax[
+```
+WithStmt :
+    "with" "mut"? Expr ( "as" Identifier )? ":" NEWLINE
+    INDENT Statement+ DEDENT
+```
+]
+
+#rule("stmt.with.modes")[
+  A `with` statement lowers cleanly into one of two forms based on the syntactic and type
+  form of `Expr`:
+  1. *Lexical Borrow Block (place expression):* When `Expr` is a place (`x`, `a.b`,
+     `slice[i]`), `with Expr:` establishes a shared borrow and `with mut Expr:`
+     establishes an exclusive borrow for the duration of the indented block. If
+     `as alias` is present, `alias` names the borrowed place within the block.
+  2. *Scoped Container / RAII Guard (call expression):* When `Expr` is a call on a
+     receiver `r` whose type is annotated with `@scope_exit(fn_name)`, entering the block
+     evaluates `Expr` (binding its return value to `alias` if `as alias` is present),
+     executes the body, and unconditionally invokes `fn_name(r)` (or `fn_name(r, val)`) on
+     block exit. `mut` is not permitted before a scoped container call.
+  3. Any other expression in `with` is a compile-time error.
+]
+
+=== Loops #status("Core v1")
+
+#syntax[
+```
+LoopStmt :
+      "loop" ":" Block
+    | "loop" Expr ":" Block
+    | "loop" Identifier "in" Expr ( "where" Expr )? ":" Block
+```
+]
+
+#rule("stmt.loop.unified")[
+  Neolang uses a single `loop` keyword for all three loop forms:
+  - *Infinite loop:* `loop:` repeats until exited by `break` or `return`.
+  - *Condition loop:* `loop cond:` evaluates `cond: bool` before each iteration and exits
+    when `false`.
+  - *Iterator loop:* `loop var in expr (where cond)?:` iterates over ranges (`0..n`),
+    slices (`[T]`), table row ranges (`p.rows`), or compile-time reflection iterators
+    (`fields_of(t)`). The optional `where` clause filters iterations (and compiles to
+    SIMD lane masking inside `sys` loops).
+]
+
+== Expressions
+
+=== Operator Precedence
+
+From highest to lowest precedence:
+
+#table(
+  columns: (auto, 1fr, auto),
+  inset: 5pt,
+  stroke: 0.5pt + luma(210),
+  [*Level*], [*Operators*], [*Associativity*],
+  [1], [Postfix: `f(...)`, `x.f`, `x[i]`, `x?`, `x as T`, generic `f[T]`], [Left],
+  [2], [Unary prefix: `-x`, `!x`, `~x`, `&x`, `mut x`], [Right],
+  [3], [Multiplicative: `*`, `/`, `%`], [Left],
+  [4], [Additive: `+`, `-`], [Left],
+  [5], [Bitwise shift: `<<`, `>>`], [Left],
+  [6], [Bitwise AND: `&`], [Left],
+  [7], [Bitwise XOR: `^`], [Left],
+  [8], [Bitwise OR: `|`], [Left],
+  [9], [Range: `..`], [Non-assoc],
+  [10], [Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`], [Left],
+  [11], [Logical AND: `&&`], [Left],
+  [12], [Logical OR: `||`], [Left],
+  [13], [Error propagation / fallback: `or_return`, `or_else`], [Left],
+)
+
+=== `if`, `if let`, and `match` Expressions #status("Core v1")
+
+#syntax[
+```
+IfExpr :
+    "if" Expr ":" Block
+    ( "else" ( IfExpr | ":" Block ) )?
+
+IfLetExpr :
+    "if" Pattern "in" Expr ":" Block
+    ( "else" ":" Block )?
+
+MatchExpr :
+    "match" Expr ":" NEWLINE
+    INDENT MatchArm+ DEDENT
+
+MatchArm :
+    Pattern ( "if" Expr )? ":" Block
+```
+]
+
+#rule("expr.control.value")[
+  `if`, `if let`, and `match` MAY be used in expression position. When used as an
+  expression, every branch MUST evaluate to a compatible type (or diverge via `return`,
+  `break`, `continue`), and the final expression of each branch is its yielded value.
+]
+
+#rule("expr.if-let.handles")[
+  `if row in table[handle]:` performs a generational validity check on `handle`; if
+  valid, `row` is bound to a scoped row reference for the `then` branch; otherwise the
+  `else` branch executes (if present).
+]
+
+=== Error Propagation (`or_return`, `?`, `or_else`) #status("Core v1")
+
+#syntax[
+```
+ErrorExpr :
+      Expr "?"
+    | Expr "or_return" Expr?
+    | Expr "or_else" Expr
+```
+]
+
+#rule("expr.error.propagate")[
+  Given an expression `e` of type `Result[T, E]` (or `Option[T]`):
+  - `e?` and `e or_return` evaluate to `v: T` when `e` is `Result.Ok(v)`. When `e` is
+    `Result.Err(err)`, all active `defer` and `Drop` cleanups in the enclosing function
+    execute in LIFO order and the function returns `Result.Err(err)`.
+  - `e or_return override_err` behaves identically except it returns
+    `Result.Err(override_err)` on the error path.
+  - `e or_else fallback` evaluates to `v` on `Result.Ok(v)` without evaluating `fallback`
+    (short-circuiting), and evaluates and yields `fallback` on `Result.Err(_)`.
+]
+
+== Patterns
+
+#syntax[
+```
+Pattern :
+      "_"
+    | IntLiteral ( ".." IntLiteral )?
+    | StringLiteral
+    | BoolLiteral
+    | Identifier
+    | Identifier "." Identifier
+    | Identifier "(" PatternList? ")"
+    | Identifier ":" Type
+    | Pattern ( "|" Pattern )+
+```
+]
+
+#rule("pat.exhaustiveness")[
+  `match` expressions on `enum` values MUST cover all variants or include a wildcard `_`
+  arm. Or-patterns (`A | B`) and match guards (`pat if cond:`) are supported.
+]

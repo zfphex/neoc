@@ -1,0 +1,140 @@
+#import "template.typ": *
+
+= Concurrency and Parallelism
+
+Neolang divides concurrent execution into two clean, orthogonal mechanisms with zero
+`async`/`await` function coloring:
+- *Structured fork-join (`parallel:`, `par loop`, `pipeline`):* All concurrent work
+  completes before the enclosing block exits, so lexical borrows remain statically safe.
+- *Non-blocking background tasks (`spawn` → `Task[T]`, `Channel[T]`):* Work that outlives
+  a single frame (asset loading, library scanning, parallel web fetches) captures owned
+  data only and is polled, joined, or cancelled explicitly.
+
+== Parallel Blocks (`parallel:`) #status("Core v1")
+
+#syntax[
+```
+ParallelStmt :
+    "parallel" ":" NEWLINE
+    INDENT Statement+ DEDENT
+```
+]
+
+#rule("conc.parallel.block")[
+  Statements directly inside a `parallel:` block execute concurrently on the runtime
+  worker pool (for both CPU work and parallel I/O requests) and join automatically at
+  dedent. Bindings assigned inside `parallel:` (e.g., `user = http.get(...)`) are
+  initialized once all branches join and are visible in the enclosing scope after the
+  block.
+]
+
+#rule("conc.parallel.safety")[
+  Parallel branches MAY share immutable borrows freely. Mutable access inside `parallel:`
+  MUST be provably disjoint at compile time via:
+  - Distinct variables or distinct struct fields,
+  - Disjoint mutable slices produced by `.split_at(idx)`, or
+  - Non-conflicting `sys` column access masks (`conflict(A, B) == 0`).
+]
+
+== Background Tasks (`spawn`, `Task[T]`, `Channel[T]`) #status("Core v1")
+
+#syntax[
+```
+SpawnExpr :
+    "spawn" Expr
+```
+]
+
+#rule("conc.spawn.owned")[
+  `spawn f(args...)` schedules `f(args...)` to run asynchronously on the runtime worker
+  pool and immediately returns an owned affine `Task[T]` handle. Every argument passed to
+  `spawn` MUST be owned (`own`), `Copy`, or `Handle[T]`—lexical borrows CANNOT be passed
+  to `spawn`.
+]
+
+#rule("conc.task.ops")[
+  `Task[T]` is an affine built-in type supporting:
+  - `task.try_take() -> Option[T]` — non-blocking poll (ideal for 120fps UI frame loops).
+  - `task.join() -> T` — blocks until the task completes and consumes the handle.
+  - `task.cancel()` — requests cancellation of an in-flight task.
+  Dropping an unconsumed `Task[T]` automatically cancels/cleans it up. Streaming results
+  between background tasks and the UI thread use typed `Channel[T]` endpoints
+  (`tx.send(own val)` / `rx.try_recv()`).
+]
+
+#note[
+  Because `spawn` only ever captures owned data, its semantics are runtime-agnostic: v1
+  executes tasks on the OS thread pool (safe for calling Rust/C FFI without small-stack
+  overflows), while a future browser runtime can back `spawn` with async I/O or
+  lightweight fibers with zero changes to Neolang source code.
+]
+
+== Parallel System Dispatch (`par sys_call`) #status("Core v1")
+
+#syntax[
+```
+ParSysCall :
+    "par" CallExpr NEWLINE
+```
+]
+
+#rule("conc.parsys")[
+  Prefixing any `sys` invocation with `par` (e.g., `par integrate(particles, dt)`)
+  executes that `sys` concurrently across the runtime work-stealing thread pool,
+  automatically splitting the row/slice range into SIMD-aligned chunks per worker with
+  zero manual chunking.
+]
+
+== Parallel Loops (`par loop`) #status("Core v1")
+
+#syntax[
+```
+ParallelLoopStmt :
+    "par" "loop" ParLoopTarget "in" Expr
+    ( "where" Expr )?
+    ( "with" ReductionList )? ":" NEWLINE
+    INDENT Statement+ DEDENT
+
+ParLoopTarget :
+      "mut"? Identifier
+    | "(" Identifier "," "mut"? Identifier ")"
+
+ReductionList :
+    Reduction ( "," Reduction )*
+
+Reduction :
+    ( "sum" | "prod" | "min" | "max" | "bit_or" | "bit_and" )
+    "(" Identifier ")"
+```
+]
+
+#rule("conc.parloop.disjoint")[
+  `par loop` distributes iterations across the runtime work-stealing thread pool (the
+  runtime selects grain sizes automatically from hardware core count and SIMD width) and
+  joins before the next statement executes. To guarantee data-race freedom without
+  complex index analysis:
+  - The loop iterates over a source that yields provably disjoint work per iteration:
+    `Table[T].rows`, `mut elem in slice`, or `(y, mut row) in fb.rows_mut(width)` for
+    2D scanline/tile iteration.
+  - All other captured outer variables are read-only (shared borrows). Mutating an outer
+    `mut` variable that is not declared in the `with` reduction clause is a compile-time
+    error.
+]
+
+#rule("conc.parloop.reduce")[
+  The optional `with` reduction clause declares associative per-thread accumulators
+  (`sum`, `prod`, `min`, `max`, `bit_or`, `bit_and`):
+  - Each worker thread accumulates into a private register initialized to the operator's
+    identity (`0`, `1`, `MAX`, `MIN`, `0`, `!0`) with zero locks or atomics in the hot
+    loop, and partial results are combined in a deterministic tree order on join (so
+    floating-point `sum` is reproducible across runs).
+  - Inside the loop body, a reduced variable MAY only be updated with its matching
+    associative operation (e.g., `+=` / `-=` for `sum`, `*=` for `prod`); non-associative
+    mutations are a compile-time error.
+]
+
+#note[
+  *Deferred / v2 extensions:* Parallel thread-local output collection
+  (`with collect(out_vec)` for lock-free culling / draw-list generation) and GPU compute
+  dispatch (`gpu par loop`) are planned for v2 and intentionally omitted from Core v1.
+]

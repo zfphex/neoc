@@ -1,0 +1,549 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Concurrency &amp; Parallelism — Neolang Specification</title><style>/* Neolang Language Specification — Rust-Reference-inspired Web Theme */
+
+:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --fg-muted: #59636e;
+  --sidebar-bg: #f6f8fa;
+  --sidebar-border: #d8dee4;
+  --accent: #2b4c7e;
+  --accent-light: #eef3fa;
+  --code-bg: #f4f5f7;
+  --code-border: #dce1e7;
+  --syntax-bg: #f6f7f9;
+  --syntax-border: #c8d1dc;
+  --warn-bg: #fff8e6;
+  --warn-border: #d99b26;
+  --warn-fg: #7a4f01;
+  --note-bg: #f3f4f6;
+  --note-border: #6b7280;
+  --sidebar-width: 270px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Charter, Georgia, serif;
+  font-size: 16px;
+  line-height: 1.65;
+  display: flex;
+  min-height: 100vh;
+}
+
+/* Sidebar */
+.sidebar {
+  width: var(--sidebar-width);
+  flex-shrink: 0;
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--sidebar-border);
+  padding: 1.25rem 1rem 2rem;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.sidebar-header {
+  padding: 0 0.5rem 1rem;
+  margin-bottom: 0.75rem;
+  border-bottom: 1px solid var(--sidebar-border);
+}
+
+.sidebar-brand {
+  display: block;
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--accent);
+  text-decoration: none;
+  letter-spacing: -0.01em;
+}
+
+.sidebar-meta {
+  font-size: 0.78rem;
+  color: var(--fg-muted);
+  margin-top: 0.2rem;
+}
+
+.nav-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.nav-list li {
+  margin: 0.15rem 0;
+}
+
+.nav-list a {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 5px;
+  color: var(--fg);
+  text-decoration: none;
+  font-size: 0.9rem;
+  line-height: 1.35;
+  transition: background 0.12s, color 0.12s;
+}
+
+.nav-list a:hover {
+  background: var(--accent-light);
+  color: var(--accent);
+}
+
+.nav-list a.active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.nav-num {
+  font-family: "JetBrains Mono", Menlo, monospace;
+  font-size: 0.78rem;
+  opacity: 0.7;
+  min-width: 1.4rem;
+}
+
+/* Main content */
+.content-wrap {
+  flex: 1;
+  min-width: 0;
+  padding: 2.25rem 3rem 4rem;
+  max-width: 920px;
+}
+
+main {
+  max-width: 780px;
+}
+
+/* Headings */
+h1, h2, h3, h4 {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #111827;
+  line-height: 1.3;
+}
+
+h1, h2:first-child {
+  margin-top: 0;
+}
+
+h1 {
+  font-size: 2rem;
+  color: var(--accent);
+  border-bottom: 2px solid var(--accent);
+  padding-bottom: 0.45rem;
+  margin: 0 0 1.25rem;
+}
+
+h2 {
+  font-size: 1.4rem;
+  margin: 2rem 0 0.75rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid #eaeef2;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+h3 {
+  font-size: 1.12rem;
+  margin: 1.4rem 0 0.5rem;
+  color: #24292f;
+}
+
+p {
+  margin: 0.75rem 0;
+}
+
+a {
+  color: var(--accent);
+}
+
+/* Code */
+code {
+  font-family: "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  background: var(--code-bg);
+  padding: 0.12em 0.35em;
+  border-radius: 3px;
+}
+
+pre {
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  border-radius: 5px;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  line-height: 1.48;
+  margin: 0.9rem 0;
+}
+
+pre code {
+  background: none;
+  padding: 0;
+  font-size: 0.86rem;
+}
+
+/* Syntax EBNF Box */
+.syntax-box {
+  background: var(--syntax-bg);
+  border: 1px solid var(--syntax-border);
+  border-left: 4px solid var(--accent);
+  border-radius: 0 5px 5px 0;
+  padding: 0.75rem 1rem;
+  margin: 1rem 0;
+}
+
+.syntax-title {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  margin-bottom: 0.4rem;
+}
+
+.syntax-box pre {
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+
+/* Normative Rule */
+.rule {
+  margin: 0.75rem 0;
+}
+
+.rule:target {
+  background: var(--accent-light);
+  padding: 0.25rem 0.5rem;
+  border-radius: 4px;
+}
+
+.rule > p:first-child {
+  margin-top: 0;
+}
+
+.rule > p:last-child {
+  margin-bottom: 0;
+}
+
+/* Note Box */
+.note-box {
+  background: var(--note-bg);
+  border-left: 3px solid var(--note-border);
+  border-radius: 0 4px 4px 0;
+  padding: 0.7rem 1rem;
+  margin: 1rem 0;
+  font-size: 0.94rem;
+}
+
+/* Design Tension Callout */
+.tension-box {
+  background: var(--warn-bg);
+  border: 1px solid #edd19a;
+  border-left: 4px solid var(--warn-border);
+  border-radius: 0 5px 5px 0;
+  padding: 0.85rem 1rem;
+  margin: 1.15rem 0;
+}
+
+.tension-title {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--warn-fg);
+  margin-bottom: 0.35rem;
+}
+
+.tension-title a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.tension-title a:hover {
+  text-decoration: underline;
+}
+
+.tension-body {
+  font-size: 0.94rem;
+}
+
+.tension-body > p:first-child {
+  margin-top: 0;
+}
+
+.tension-body > p:last-child {
+  margin-bottom: 0;
+}
+
+/* Status Pills */
+.status-pill {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  vertical-align: middle;
+  letter-spacing: 0.02em;
+}
+
+.status-core {
+  background: #e6f4ea;
+  color: #137333;
+}
+
+.status-cleanup {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.status-deferred {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+/* Tables */
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 0.92rem;
+}
+
+th, td {
+  border: 1px solid #d8dee4;
+  padding: 0.5rem 0.7rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+tr:nth-child(even) {
+  background: #fafbfc;
+}
+
+/* Index hero & cards */
+.hero {
+  background: var(--accent-light);
+  border-left: 4px solid var(--accent);
+  border-radius: 0 6px 6px 0;
+  padding: 1.25rem 1.4rem;
+  margin: 1.25rem 0 1.75rem;
+}
+
+.chapter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 0.85rem;
+  margin: 1.25rem 0;
+}
+
+.chapter-card {
+  display: block;
+  padding: 0.95rem 1.05rem;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 6px;
+  text-decoration: none;
+  color: var(--fg);
+  background: #fff;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.chapter-card:hover {
+  border-color: var(--accent);
+  box-shadow: 0 2px 8px rgba(43, 76, 126, 0.09);
+}
+
+.chapter-card-num {
+  font-family: "JetBrains Mono", Menlo, monospace;
+  font-size: 0.75rem;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.chapter-card-title {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-weight: 700;
+  font-size: 1rem;
+  margin: 0.2rem 0 0.3rem;
+  color: #111827;
+}
+
+.chapter-card-desc {
+  font-size: 0.86rem;
+  color: var(--fg-muted);
+  line-height: 1.4;
+}
+
+/* Prev / Next chapter navigation */
+.pager {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 3rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--sidebar-border);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.pager a {
+  display: inline-block;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 5px;
+  text-decoration: none;
+  color: var(--accent);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.pager a:hover {
+  background: var(--accent-light);
+  border-color: var(--accent);
+}
+
+/* Math SVG frames */
+.math-inline {
+  display: inline-block;
+  vertical-align: -0.06em;
+  line-height: 1;
+}
+
+.math-inline svg {
+  display: block;
+}
+
+.math-block {
+  display: block;
+  margin: 0.9rem 0;
+  text-align: center;
+  overflow-x: auto;
+}
+
+/* Responsive */
+@media (max-width: 860px) {
+  body {
+    flex-direction: column;
+  }
+  .sidebar {
+    width: 100%;
+    height: auto;
+    position: static;
+    border-right: none;
+    border-bottom: 1px solid var(--sidebar-border);
+  }
+  .content-wrap {
+    padding: 1.5rem 1.25rem 3rem;
+  }
+  .rule {
+    grid-template-columns: 1fr;
+    gap: 0.2rem;
+  }
+}
+</style><style>/* Alignment */
+mtable.right-align mtd,
+mtable mtd.right-align,
+mtable.left-align mtd.right-align,
+mtable.aligned mtd:nth-child(odd) {
+  justify-items: end;
+  text-align: right;
+}
+mtable.cases mtd,
+mtable.left-align mtd,
+mtable mtd.left-align,
+mtable.aligned mtd:nth-child(even),
+math:is(:not([display])) > mtable.multiline-equation mtd {
+  justify-items: start;
+  text-align: left;
+}
+mtable.cases mtd,
+mtable.aligned mtd,
+mtable mtd.flushed,
+mtable mtd.left-flush {
+  padding-left: 0;
+}
+mtable.cases mtd,
+mtable.aligned mtd,
+mtable mtd.flushed,
+mtable mtd.right-flush {
+  padding-right: 0;
+}
+
+/* Tables */
+mtable {
+  math-style: inherit;
+}
+mtd {
+  math-depth: auto-add;
+  math-style: compact;
+  math-shift: compact;
+}
+
+/* Equations */
+mtable.multiline-equation mtd {
+  math-depth: inherit;
+  math-style: inherit;
+  math-shift: inherit;
+  padding: 0;
+}
+math > mtable.multiline-equation mtr:not(:last-child) mtd {
+  padding-bottom: 0.5em;
+}
+
+/* Fractions */
+mfrac {
+  padding-inline: 0;
+  margin-inline: 0.1em;
+}
+
+/* Accents */
+mover[accent="true" i] > :first-child {
+  font-feature-settings: "dtls";
+}
+mover.dotted[accent="true" i] > :first-child {
+  font-feature-settings: "dtls" 0;
+}
+
+/* Other rules for scriptlevel, displaystyle and math-shift */
+munder > :nth-child(2),
+munderover > :nth-child(2) {
+  math-shift: compact
+}
+munder[accentunder="true" i] > :not(:first-child),
+mover[accent="true" i] > :not(:first-child) {
+  math-depth: inherit;
+  math-style: inherit;
+  math-shift: inherit;
+}</style></head><body><nav class="sidebar"><div class="sidebar-header"><a class="sidebar-brand" href="index.html">Neolang Specification</a><div class="sidebar-meta">v0.1-draft · Working Reference</div></div><ul class="nav-list"><li><a href="index.html" class><span class="nav-num">00</span>Overview</a></li><li><a href="01_introduction.html" class><span class="nav-num">01</span>Introduction</a></li><li><a href="02_lexical_structure.html" class><span class="nav-num">02</span>Lexical Structure</a></li><li><a href="03_types.html" class><span class="nav-num">03</span>Type System</a></li><li><a href="04_items_and_modules.html" class><span class="nav-num">04</span>Items, Functions &amp; Attributes</a></li><li><a href="05_expressions_and_statements.html" class><span class="nav-num">05</span>Expressions &amp; Statements</a></li><li><a href="06_memory_and_ownership.html" class><span class="nav-num">06</span>Memory &amp; Ownership</a></li><li><a href="07_tables_views_systems.html" class><span class="nav-num">07</span>Tables, Views &amp; Systems</a></li><li><a href="08_concurrency_and_parallelism.html" class="active"><span class="nav-num">08</span>Concurrency &amp; Parallelism</a></li><li><a href="09_reflection_profiling_ffi.html" class><span class="nav-num">09</span>Reflection, Profiling &amp; FFI</a></li><li><a href="10_open_questions.html" class><span class="nav-num">10</span>Design Decision Log</a></li></ul></nav><div class="content-wrap"><main><h2>Concurrency and Parallelism</h2><p>Neolang divides concurrent execution into two clean, orthogonal mechanisms with zero <code>async</code>/<code>await</code> function coloring:</p><ul><li><strong>Structured fork-join (<code>parallel:</code>, <code>par loop</code>, <code>pipeline</code>):</strong> All concurrent work completes before the enclosing block exits, so lexical borrows remain statically safe.</li><li><strong>Non-blocking background tasks (<code>spawn</code> → <code>Task[T]</code>, <code>Channel[T]</code>):</strong> Work that outlives a single frame (asset loading, library scanning, parallel web fetches) captures owned data only and is polled, joined, or cancelled explicitly.</li></ul><h3>Parallel Blocks (<code>parallel:</code>) <span class="status-pill status-core">Core v1</span></h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>ParallelStmt :
+    "parallel" ":" NEWLINE
+    INDENT Statement+ DEDENT</code></pre></div><div class="rule" id="r-conc.parallel.block">Statements directly inside a <code>parallel:</code> block execute concurrently on the runtime worker pool (for both CPU work and parallel I/O requests) and join automatically at dedent. Bindings assigned inside <code>parallel:</code> (e.g., <code>user = http.get(...)</code>) are initialized once all branches join and are visible in the enclosing scope after the block.</div><div class="rule" id="r-conc.parallel.safety"><p>Parallel branches MAY share immutable borrows freely. Mutable access inside <code>parallel:</code> MUST be provably disjoint at compile time via:</p><ul><li>Distinct variables or distinct struct fields,</li><li>Disjoint mutable slices produced by <code>.split_at(idx)</code>, or</li><li>Non-conflicting <code>sys</code> column access masks (<code>conflict(A, B) == 0</code>).</li></ul></div><h3>Background Tasks (<code>spawn</code>, <code>Task[T]</code>, <code>Channel[T]</code>) <span class="status-pill status-core">Core v1</span></h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>SpawnExpr :
+    "spawn" Expr</code></pre></div><div class="rule" id="r-conc.spawn.owned"><code>spawn f(args...)</code> schedules <code>f(args...)</code> to run asynchronously on the runtime worker pool and immediately returns an owned affine <code>Task[T]</code> handle. Every argument passed to <code>spawn</code> MUST be owned (<code>own</code>), <code>Copy</code>, or <code>Handle[T]</code>—lexical borrows CANNOT be passed to <code>spawn</code>.</div><div class="rule" id="r-conc.task.ops"><p><code>Task[T]</code> is an affine built-in type supporting:</p><ul><li><code>task.try_take() -> Option[T]</code> — non-blocking poll (ideal for 120fps UI frame loops).</li><li><code>task.join() -> T</code> — blocks until the task completes and consumes the handle.</li><li><code>task.cancel()</code> — requests cancellation of an in-flight task.</li></ul><p>Dropping an unconsumed <code>Task[T]</code> automatically cancels/cleans it up. Streaming results between background tasks and the UI thread use typed <code>Channel[T]</code> endpoints (<code>tx.send(own val)</code> / <code>rx.try_recv()</code>).</p></div><div class="note-box"><strong>Note:<span style="white-space: pre-wrap">&#x20;</span></strong> Because <code>spawn</code> only ever captures owned data, its semantics are runtime-agnostic: v1 executes tasks on the OS thread pool (safe for calling Rust/C FFI without small-stack overflows), while a future browser runtime can back <code>spawn</code> with async I/O or lightweight fibers with zero changes to Neolang source code.</div><h3>Parallel System Dispatch (<code>par sys_call</code>) <span class="status-pill status-core">Core v1</span></h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>ParSysCall :
+    "par" CallExpr NEWLINE</code></pre></div><div class="rule" id="r-conc.parsys">Prefixing any <code>sys</code> invocation with <code>par</code> (e.g., <code>par integrate(particles, dt)</code>) executes that <code>sys</code> concurrently across the runtime work-stealing thread pool, automatically splitting the row/slice range into SIMD-aligned chunks per worker with zero manual chunking.</div><h3>Parallel Loops (<code>par loop</code>) <span class="status-pill status-core">Core v1</span></h3><div class="syntax-box"><div class="syntax-title">SYNTAX</div><pre><code>ParallelLoopStmt :
+    "par" "loop" ParLoopTarget "in" Expr
+    ( "where" Expr )?
+    ( "with" ReductionList )? ":" NEWLINE
+    INDENT Statement+ DEDENT
+
+ParLoopTarget :
+      "mut"? Identifier
+    | "(" Identifier "," "mut"? Identifier ")"
+
+ReductionList :
+    Reduction ( "," Reduction )*
+
+Reduction :
+    ( "sum" | "prod" | "min" | "max" | "bit_or" | "bit_and" )
+    "(" Identifier ")"</code></pre></div><div class="rule" id="r-conc.parloop.disjoint"><p><code>par loop</code> distributes iterations across the runtime work-stealing thread pool (the runtime selects grain sizes automatically from hardware core count and SIMD width) and joins before the next statement executes. To guarantee data-race freedom without complex index analysis:</p><ul><li>The loop iterates over a source that yields provably disjoint work per iteration: <code>Table[T].rows</code>, <code>mut elem in slice</code>, or <code>(y, mut row) in fb.rows_mut(width)</code> for 2D scanline/tile iteration.</li><li>All other captured outer variables are read-only (shared borrows). Mutating an outer <code>mut</code> variable that is not declared in the <code>with</code> reduction clause is a compile-time error.</li></ul></div><div class="rule" id="r-conc.parloop.reduce"><p>The optional <code>with</code> reduction clause declares associative per-thread accumulators (<code>sum</code>, <code>prod</code>, <code>min</code>, <code>max</code>, <code>bit_or</code>, <code>bit_and</code>):</p><ul><li>Each worker thread accumulates into a private register initialized to the operator’s identity (<code>0</code>, <code>1</code>, <code>MAX</code>, <code>MIN</code>, <code>0</code>, <code>!0</code>) with zero locks or atomics in the hot loop, and partial results are combined in a deterministic tree order on join (so floating-point <code>sum</code> is reproducible across runs).</li><li>Inside the loop body, a reduced variable MAY only be updated with its matching associative operation (e.g., <code>+=</code> / <code>-=</code> for <code>sum</code>, <code>*=</code> for <code>prod</code>); non-associative mutations are a compile-time error.</li></ul></div><div class="note-box"><strong>Note:<span style="white-space: pre-wrap">&#x20;</span></strong> <strong>Deferred / v2 extensions:</strong> Parallel thread-local output collection (<code>with collect(out_vec)</code> for lock-free culling / draw-list generation) and GPU compute dispatch (<code>gpu par loop</code>) are planned for v2 and intentionally omitted from Core v1.</div></main><nav class="pager"><a href="07_tables_views_systems.html">← 07. Tables, Views &amp; Systems</a><a href="09_reflection_profiling_ffi.html">09. Reflection, Profiling &amp; FFI →</a></nav></div></body></html>

@@ -1,0 +1,123 @@
+#import "template.typ": *
+
+= Reflection, Profiling, and Interoperability
+
+== Reflection #status("Core v1")
+
+Neolang provides two tiers of reflection backed by the compiler's `TypeMeta` and flat
+binary descriptor tables (`NEOREFL2`):
+
+=== Compile-Time $O(1)$ Intrinsics
+
+#rule("refl.comptime")[
+  The following intrinsics evaluate to compile-time constants with zero runtime overhead
+  (available both as free functions and via UFCS on values):
+  - `type_name(T) -> str`, `size_of(T) -> u64`, `align_of(T) -> u64`, `type_id(T) -> u32`
+  - Structs: `field_count(T)`, `field_name(T, idx)`, `field_offset(T, idx)`
+  - Enums & Flags: `variant_count(T)`, `variant_name(T, idx)`, `variant_value(T, idx)`
+  - Tables: `column_count(T)`, `column_name(T, idx)`
+]
+
+=== Static Field Unrolling (`fields_of`)
+
+#rule("refl.unroll")[
+  `loop field in fields_of(val):` (or `fields_of(Type)`) is statically unrolled during
+  code generation with zero runtime metadata lookup and zero AST duplication, exposing
+  `field.name`, `field.offset`, and (for value targets) `field.value`.
+]
+
+=== Runtime Dynamic Reflection #status("Core v1")
+
+#rule("refl.runtime")[
+  `reflect_get(val, tid, field_idx)`, `reflect_set(mut val, tid, field_idx, new_val)`,
+  and `reflect_print(val, tid)` inspect compact binary descriptors (`NEOREFL2`) for
+  debugging, UI inspectors, and serialization:
+  - `reflect_set` MUST take a `mut` borrow on `val`; calling `reflect_set` on an
+    immutable binding is a compile-time error.
+  - Descriptor emission is *demand-driven*: the compiler emits a `NEOREFL2` runtime
+    descriptor for a type `T` only when `type_id(T)` (or a `reflect_*` intrinsic on `T`)
+    is referenced in the program, avoiding unused metadata overhead without requiring
+    annotations.
+]
+
+== Built-In Profiling #status("Core v1")
+
+#syntax[
+```
+ProfileAttr :
+    "@profile" ( "(" StringLiteral ")" )? NEWLINE
+
+ProfileStmt :
+    "profile" StringLiteral ":" NEWLINE
+    INDENT Statement+ DEDENT
+```
+]
+
+#rule("prof.block")[
+  Profiling is supported at both function and block granularity:
+  - `@profile` (or `@profile("tag")`) on a `fn`, `sys`, or `pipeline` automatically
+    records hardware cycle timestamps on entry and across all exit paths (using the
+    function name if no tag is given).
+  - A `profile "tag":` block records entry and exit timestamps around an arbitrary
+    statement block.
+  When compiled without profiling enabled, both `@profile` and `profile` blocks compile
+  to zero instructions.
+]
+
+#rule("prof.intrinsics")[
+  Hardware timing intrinsics `clock_cycles()`, `clock_nanos()`, `clock_frequency()`, and
+  `timer_overhead()` expose calibrated sub-nanosecond counters directly.
+]
+
+== Compilation Profiles (`sandbox` vs. `native`) & FFI #status("Core v1")
+
+Neolang supports both *fully memory-safe sandboxed applications* (e.g., untrusted code
+running inside a future browser platform) and *native desktop/host applications*
+interoperating with Rust or C libraries (such as `mu_core`) through two compiler profiles.
+
+=== Compilation Profiles
+
+#rule("ffi.profiles")[
+  Every compilation targets one of two profiles:
+  - *`sandbox` profile:* Guarantees complete memory safety. `extern:`, `unsafe:`, and
+    `Ptr[T]` are *rejected at compile time*. Programs interact with the outside world
+    exclusively through safe host packages (`use host.window`, `use host.http`).
+  - *`native` profile:* Permits `extern:` declarations, `unsafe:` blocks, and `Ptr[T]`
+    pointers strictly for calling platform C-ABI / Rust `extern "C"` functions and
+    wrapping them in safe `@drop` types.
+]
+
+=== Foreign Function Declarations (`extern:`)
+
+#syntax[
+```
+ExternDecl :
+    "extern" ":" NEWLINE
+    INDENT ExternFn+ DEDENT
+
+ExternFn :
+    "fn" Identifier "(" ParamList? ")" ( "->" Type )? NEWLINE
+
+UnsafeStmt :
+    "unsafe" ":" NEWLINE
+    INDENT Statement+ DEDENT
+```
+]
+
+#rule("ffi.extern.abi")[
+  Because Neolang targets 64-bit x86-64 and AArch64 exclusively, `extern:` always uses
+  the target platform's standard C ABI (SysV / Win64 on x86-64, AAPCS64 on AArch64).
+  Parameters and return types in `extern:` declarations MUST be C-ABI-compatible:
+  primitives, `@repr(c)` structs, or `Ptr[T]` / `Ptr[void]`.
+]
+
+#rule("ffi.ptr.quarantine")[
+  `Ptr[T]` (and opaque `Ptr[void]`) is an 8-byte raw pointer available *only* in the
+  `native` profile for crossing FFI boundaries:
+  - Pointer arithmetic is NOT supported.
+  - Invoking any `extern:` function or obtaining a raw pointer via `slice.as_ptr()` /
+    `str.as_ptr()` MUST occur inside an `unsafe:` block.
+  - Idiomatic native libraries quarantine all `extern:` and `unsafe:` code inside a small
+    wrapper module exposing safe `@drop` structs so application and UI code remains 100%
+    safe and portable to the `sandbox` profile.
+]

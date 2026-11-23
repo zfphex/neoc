@@ -1,0 +1,220 @@
+#import "template.typ": *
+
+= Type System
+
+Neolang is statically and nominally typed (with structural projection exclusively for
+`view` parameters). Every type has a statically known size and alignment recorded in a
+flat `TypeMeta` table.
+
+#syntax[
+```
+Type :
+      Identifier
+    | Identifier "[" TypeList "]"
+    | "[" Type "]"
+
+TypeList :
+    Type ( "," Type )* ","?
+```
+]
+
+== Primitive Types #status("Core v1")
+
+#table(
+  columns: (auto, auto, auto, 1fr),
+  inset: 5pt,
+  stroke: 0.5pt + luma(210),
+  [*Type*], [*Size*], [*Align*], [*Description*],
+  [`void`], [0], [1], [Unit / absence of return value.],
+  [`bool`], [1], [1], [Boolean (`0` = `false`, `1` = `true`).],
+  [`i8`, `i16`, `i32`, `i64`], [1, 2, 4, 8], [1, 2, 4, 8], [Two's-complement signed integers.],
+  [`u8`, `u16`, `u32`, `u64`], [1, 2, 4, 8], [1, 2, 4, 8], [Unsigned integers.],
+  [`f32`, `f64`], [4, 8], [4, 8], [IEEE-754 single and double precision floats.],
+  [`str`], [16], [8], [Immutable UTF-8 string slice `{ ptr: *u8, len: u64 }`.],
+)
+
+#rule("types.prim.widening")[
+  Lossless numeric widening (e.g., `i8 -> i16 -> i32 -> i64`, `u8 -> u16 -> u32 -> u64`,
+  `f32 -> f64`) MAY occur implicitly where unambiguous; narrowing or signed/unsigned
+  conversions MUST use an explicit `expr as TargetType` cast.
+]
+
+#rule("types.prim.targets")[
+  Neolang targets 64-bit x86-64 and AArch64 architectures. Accordingly, `str` and `[T]`
+  use 64-bit lengths (`u64`) for native pointer arithmetic and exact Rust FFI layout
+  compatibility, whereas `Table` row counts and `Handle[T]` fields use `u32` for dense
+  8-byte register packing and SIMD lane density.
+]
+
+== Structs, `@repr(c)`, and `@simd` Structs #status("Core v1")
+
+#syntax[
+```
+StructDecl :
+    Attribute*
+    "struct" Identifier ":" NEWLINE
+    INDENT StructField+ DEDENT
+
+StructField :
+    Identifier ":" Type ( "=" Expr )? NEWLINE
+```
+]
+
+#rule("types.struct.layout")[
+  A `struct` is a nominal product type. Fields MAY declare compile-time default
+  expressions.
+  - *Default layout:* The compiler MAY reorder fields (typically by descending alignment)
+    to minimize internal padding. Field offsets are computed during Pass 1 and remain
+    queryable via `field_offset(T, i)`, but default structs MUST NOT be assumed to match
+    C struct layout.
+  - *C-compatible layout (`@repr(c)`):* A struct annotated with `@repr(c)` is laid out in
+    exact declaration order with standard C natural alignment and tail padding, matching
+    C and Rust `#[repr(C)]` types across FFI boundaries.
+]
+
+#rule("types.struct.construct")[
+  A struct value is constructed using either positional arguments `T(e1, e2)`, named
+  arguments `T(a: e1, b: e2)`, or default-fill syntax `T(..default)` / `T(a: e1, ..default)`.
+  Any omitted field MUST have a default value or be zero-initialized under `..default`.
+]
+
+#rule("types.struct.simd")[
+  A struct annotated with `@simd` MUST consist of homogeneous numeric scalar fields whose
+  total size is exactly 16 bytes (128 bits), e.g., four `f32`s or four `i32`s.
+  `@simd` structs:
+  - Are aligned to 16 bytes and passed/returned directly in hardware vector registers
+    (`XMM0`–`XMM15` on x86-64, `Q0`–`Q31` on AArch64).
+  - Support component-wise `+`, `-`, `*`, `/` between two values of the same `@simd` type.
+  - Support commutative scalar broadcast `*` and `/` with the lane's scalar type.
+  - Support constant-time 16-byte `==` and `!=` comparisons.
+  - Support direct scalar field reads and in-place lane mutation (`v.x = 45.0`).
+]
+
+== Enums (Tagged Unions) #status("Core v1")
+
+#syntax[
+```
+EnumDecl :
+    "enum" Identifier ":" NEWLINE
+    INDENT EnumVariant+ DEDENT
+
+EnumVariant :
+    Identifier ( "(" TypeList ")" | "=" Expr )? NEWLINE
+```
+]
+
+#rule("types.enum.repr")[
+  An `enum` is a nominal sum type (tagged union). Each variant is accessed via qualified
+  syntax `EnumName.Variant` (or `EnumName.Variant(args...)`).
+  - Fieldless enums MAY assign explicit integer discriminants (`Variant = Expr`).
+  - Payload-carrying enums store a tag followed by the maximum aligned payload size.
+]
+
+#rule("types.enum.builtin")[
+  The standard library / compiler provides built-in generic enums `Option[T]`
+  (`Option.Some(T)`, `Option.None`) and `Result[T, E]` (`Result.Ok(T)`, `Result.Err(E)`).
+]
+
+== Flags (Typed Bitmasks) #status("Core v1")
+
+#syntax[
+```
+FlagsDecl :
+    "flags" Identifier ( ":" Type )? ":" NEWLINE
+    INDENT FlagVariant+ DEDENT
+
+FlagVariant :
+    Identifier ( "=" Expr )? NEWLINE
+```
+]
+
+#rule("types.flags.values")[
+  A `flags` declaration defines a strongly typed bitmask backed by an unsigned or signed
+  integer type (defaulting to `i32` if omitted).
+  - Variants without an explicit `= Expr` are assigned sequential powers of two
+    (`1 << 0`, `1 << 1`, `1 << 2`, ...).
+  - Variants with `= Expr` are evaluated at compile time and MAY reference earlier
+    variants via bitwise operators (`|`, `&`, `^`, `~`, `<<`, `>>`).
+]
+
+#rule("types.flags.typing")[
+  `flags` types are strictly typed:
+  - Bitwise operators `|`, `&`, `^`, and `~` on values of `FlagsType` yield `FlagsType`.
+  - Implicit coercion between a `flags` type and its underlying integer is forbidden.
+  - Extracting the raw integer representation requires an explicit cast (`f as u16`) or
+    `.bits()`. Testing membership supports `(f & FlagsType.Mask) != 0` or `f.has(FlagsType.Mask)`.
+]
+
+== Slices #status("Core v1")
+
+#syntax[
+```
+SliceType :
+    "[" Type "]"
+```
+]
+
+#rule("types.slice.repr")[
+  A slice `[T]` is a non-owning fat pointer `{ ptr: *T, len: u64 }` (16 bytes, passed and
+  returned in two 64-bit registers) referencing a contiguous sequence of elements of
+  type `T`.
+]
+
+#rule("types.slice.ops")[
+  - Sub-slicing `s[start..end]` produces a new `[T]` by pointer offset and length
+    subtraction without allocation, with bounds checks.
+  - `s.split_at(idx)` partitions a `mut [T]` into two provably disjoint mutable slices
+    `(mut [T], mut [T])` safe for concurrent use in `parallel:` blocks.
+  - Table columns coerce to slices via `table.col.as_slice()`, acquiring a read or write
+    borrow on that column's access bit.
+]
+
+#rule("types.slice.scope")[
+  Slices are *lexically scoped non-owning borrows* bound to the lifetime of their backing
+  storage (an array, table column, or `Region`):
+  - A slice CANNOT escape the lexical scope of its owner and CANNOT be stored in a
+    `struct`, `table`, global, or detached task (use `Handle[T]`, indices, or owned
+    buffers for persistent storage).
+  - While a `[T]` slice is live, its backing storage is immutably borrowed (and structural
+    table mutations such as `reserve`, `spawn`, `destroy`, or `push` are compile errors).
+    While a `mut [T]` slice is live, its backing storage is exclusively borrowed.
+  - Any function returning a slice (or tuple of slices) MUST declare its source via
+    `-> [T] from param_name` (or `-> mut [T] from param_name`), binding the returned
+    slice's lexical scope to the caller's argument for `param_name` (see Chapter 6).
+]
+
+== Built-In Containers (`Vec[T]`, `Table[T]`, `Map[K, V]`) #status("Core v1")
+
+#rule("types.vec")[
+  `Vec[T]` is a compiler built-in, owned, growable contiguous Array-of-Structures (AoS)
+  buffer `{ ptr: *T, len: u64, cap: u64 }` (24 bytes). It is intended for single-column
+  dynamic buffers (such as pixel buffers `Vec[u32]`, byte buffers `Vec[u8]`, or handle
+  queues `Vec[Handle[T]]`) where SoA layout is unnecessary.
+  - `Vec[T]` follows affine ownership and frees its backing buffer automatically on scope
+    exit (`Drop`).
+  - `Vec[T]` coerces to a lexically scoped slice `[T]` or `mut [T]` via `.as_slice()`;
+    mutating capacity (`push`, `pop`, `reserve`, `clear`) is a compile-time error while a
+    slice borrow is live.
+]
+
+#rule("types.table")[
+  `Table[T]` is a compiler built-in, owned, growable Structure-of-Arrays (SoA) container
+  for any plain-old-data `struct T` with at most 64 flattened scalar fields. Every row is
+  simply a value of type `T`; there is no separate `Row` wrapper type. Memory layout,
+  SIMD padding, `view` projections, and generational `Handle[T]` operations are defined
+  in Chapter 7.
+]
+
+#rule("types.map")[
+  `Map[K, V]` is a compiler built-in, owned hash map for associative lookups (e.g., widget
+  state caches, glyph atlases, asset tables).
+  - Key type `K` MUST be a hashable POD type (integers, `bool`, `flags`, `Handle[T]`,
+    `@simd` structs, or POD structs) or `str`.
+  - `Map[K, V]` follows affine ownership and frees its storage automatically on scope
+    exit (`Drop`). Lookup returns `Option[V]` (or a scoped borrow via `if v in m[k]:`).
+]
+
+== Views and Handles
+
+Structural column projections (`view`) and generational handles (`Handle[T]`) are
+first-class types defined normatively in Chapter 7.

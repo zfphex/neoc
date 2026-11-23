@@ -1,0 +1,455 @@
+/* Neolang Language Specification — Rust-Reference-inspired Web Theme */
+
+:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --fg-muted: #59636e;
+  --sidebar-bg: #f6f8fa;
+  --sidebar-border: #d8dee4;
+  --accent: #2b4c7e;
+  --accent-light: #eef3fa;
+  --code-bg: #f4f5f7;
+  --code-border: #dce1e7;
+  --syntax-bg: #f6f7f9;
+  --syntax-border: #c8d1dc;
+  --warn-bg: #fff8e6;
+  --warn-border: #d99b26;
+  --warn-fg: #7a4f01;
+  --note-bg: #f3f4f6;
+  --note-border: #6b7280;
+  --sidebar-width: 270px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Charter, Georgia, serif;
+  font-size: 16px;
+  line-height: 1.65;
+  display: flex;
+  min-height: 100vh;
+}
+
+/* Sidebar */
+.sidebar {
+  width: var(--sidebar-width);
+  flex-shrink: 0;
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--sidebar-border);
+  padding: 1.25rem 1rem 2rem;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.sidebar-header {
+  padding: 0 0.5rem 1rem;
+  margin-bottom: 0.75rem;
+  border-bottom: 1px solid var(--sidebar-border);
+}
+
+.sidebar-brand {
+  display: block;
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--accent);
+  text-decoration: none;
+  letter-spacing: -0.01em;
+}
+
+.sidebar-meta {
+  font-size: 0.78rem;
+  color: var(--fg-muted);
+  margin-top: 0.2rem;
+}
+
+.nav-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.nav-list li {
+  margin: 0.15rem 0;
+}
+
+.nav-list a {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 5px;
+  color: var(--fg);
+  text-decoration: none;
+  font-size: 0.9rem;
+  line-height: 1.35;
+  transition: background 0.12s, color 0.12s;
+}
+
+.nav-list a:hover {
+  background: var(--accent-light);
+  color: var(--accent);
+}
+
+.nav-list a.active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.nav-num {
+  font-family: "JetBrains Mono", Menlo, monospace;
+  font-size: 0.78rem;
+  opacity: 0.7;
+  min-width: 1.4rem;
+}
+
+/* Main content */
+.content-wrap {
+  flex: 1;
+  min-width: 0;
+  padding: 2.25rem 3rem 4rem;
+  max-width: 920px;
+}
+
+main {
+  max-width: 780px;
+}
+
+/* Headings */
+h1, h2, h3, h4 {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #111827;
+  line-height: 1.3;
+}
+
+h1, h2:first-child {
+  margin-top: 0;
+}
+
+h1 {
+  font-size: 2rem;
+  color: var(--accent);
+  border-bottom: 2px solid var(--accent);
+  padding-bottom: 0.45rem;
+  margin: 0 0 1.25rem;
+}
+
+h2 {
+  font-size: 1.4rem;
+  margin: 2rem 0 0.75rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid #eaeef2;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+h3 {
+  font-size: 1.12rem;
+  margin: 1.4rem 0 0.5rem;
+  color: #24292f;
+}
+
+p {
+  margin: 0.75rem 0;
+}
+
+a {
+  color: var(--accent);
+}
+
+/* Code */
+code {
+  font-family: "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  background: var(--code-bg);
+  padding: 0.12em 0.35em;
+  border-radius: 3px;
+}
+
+pre {
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  border-radius: 5px;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  line-height: 1.48;
+  margin: 0.9rem 0;
+}
+
+pre code {
+  background: none;
+  padding: 0;
+  font-size: 0.86rem;
+}
+
+/* Syntax EBNF Box */
+.syntax-box {
+  background: var(--syntax-bg);
+  border: 1px solid var(--syntax-border);
+  border-left: 4px solid var(--accent);
+  border-radius: 0 5px 5px 0;
+  padding: 0.75rem 1rem;
+  margin: 1rem 0;
+}
+
+.syntax-title {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  margin-bottom: 0.4rem;
+}
+
+.syntax-box pre {
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+
+/* Normative Rule */
+.rule {
+  margin: 0.75rem 0;
+}
+
+.rule:target {
+  background: var(--accent-light);
+  padding: 0.25rem 0.5rem;
+  border-radius: 4px;
+}
+
+.rule > p:first-child {
+  margin-top: 0;
+}
+
+.rule > p:last-child {
+  margin-bottom: 0;
+}
+
+/* Note Box */
+.note-box {
+  background: var(--note-bg);
+  border-left: 3px solid var(--note-border);
+  border-radius: 0 4px 4px 0;
+  padding: 0.7rem 1rem;
+  margin: 1rem 0;
+  font-size: 0.94rem;
+}
+
+/* Design Tension Callout */
+.tension-box {
+  background: var(--warn-bg);
+  border: 1px solid #edd19a;
+  border-left: 4px solid var(--warn-border);
+  border-radius: 0 5px 5px 0;
+  padding: 0.85rem 1rem;
+  margin: 1.15rem 0;
+}
+
+.tension-title {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--warn-fg);
+  margin-bottom: 0.35rem;
+}
+
+.tension-title a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.tension-title a:hover {
+  text-decoration: underline;
+}
+
+.tension-body {
+  font-size: 0.94rem;
+}
+
+.tension-body > p:first-child {
+  margin-top: 0;
+}
+
+.tension-body > p:last-child {
+  margin-bottom: 0;
+}
+
+/* Status Pills */
+.status-pill {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  vertical-align: middle;
+  letter-spacing: 0.02em;
+}
+
+.status-core {
+  background: #e6f4ea;
+  color: #137333;
+}
+
+.status-cleanup {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.status-deferred {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+/* Tables */
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 0.92rem;
+}
+
+th, td {
+  border: 1px solid #d8dee4;
+  padding: 0.5rem 0.7rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+tr:nth-child(even) {
+  background: #fafbfc;
+}
+
+/* Index hero & cards */
+.hero {
+  background: var(--accent-light);
+  border-left: 4px solid var(--accent);
+  border-radius: 0 6px 6px 0;
+  padding: 1.25rem 1.4rem;
+  margin: 1.25rem 0 1.75rem;
+}
+
+.chapter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 0.85rem;
+  margin: 1.25rem 0;
+}
+
+.chapter-card {
+  display: block;
+  padding: 0.95rem 1.05rem;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 6px;
+  text-decoration: none;
+  color: var(--fg);
+  background: #fff;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.chapter-card:hover {
+  border-color: var(--accent);
+  box-shadow: 0 2px 8px rgba(43, 76, 126, 0.09);
+}
+
+.chapter-card-num {
+  font-family: "JetBrains Mono", Menlo, monospace;
+  font-size: 0.75rem;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.chapter-card-title {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-weight: 700;
+  font-size: 1rem;
+  margin: 0.2rem 0 0.3rem;
+  color: #111827;
+}
+
+.chapter-card-desc {
+  font-size: 0.86rem;
+  color: var(--fg-muted);
+  line-height: 1.4;
+}
+
+/* Prev / Next chapter navigation */
+.pager {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 3rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--sidebar-border);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.pager a {
+  display: inline-block;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 5px;
+  text-decoration: none;
+  color: var(--accent);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.pager a:hover {
+  background: var(--accent-light);
+  border-color: var(--accent);
+}
+
+/* Math SVG frames */
+.math-inline {
+  display: inline-block;
+  vertical-align: -0.06em;
+  line-height: 1;
+}
+
+.math-inline svg {
+  display: block;
+}
+
+.math-block {
+  display: block;
+  margin: 0.9rem 0;
+  text-align: center;
+  overflow-x: auto;
+}
+
+/* Responsive */
+@media (max-width: 860px) {
+  body {
+    flex-direction: column;
+  }
+  .sidebar {
+    width: 100%;
+    height: auto;
+    position: static;
+    border-right: none;
+    border-bottom: 1px solid var(--sidebar-border);
+  }
+  .content-wrap {
+    padding: 1.5rem 1.25rem 3rem;
+  }
+  .rule {
+    grid-template-columns: 1fr;
+    gap: 0.2rem;
+  }
+}

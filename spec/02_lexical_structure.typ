@@ -1,0 +1,155 @@
+#import "template.typ": *
+
+= Lexical Structure
+
+== Input Encoding and Line Endings
+
+#rule("lex.encoding")[
+  Neolang source files MUST be valid UTF-8. Identifiers and keywords are restricted to
+  ASCII; string literals and comments MAY contain arbitrary UTF-8 byte sequences.
+]
+
+#rule("lex.newline")[
+  Line endings are `\n` (LF) or `\r\n` (CRLF). A logical line ends at a `NEWLINE` token
+  unless inside unclosed delimiters `( )`, `[ ]`, or `{ }`.
+]
+
+== Off-Side Indentation
+
+#syntax[
+```
+Block :
+    ":" NEWLINE INDENT Statement+ DEDENT
+```
+]
+
+#rule("lex.indent.stack")[
+  The lexer maintains an indentation stack initialized to `[0]`, supporting up to 32
+  nested indentation levels. At the start of each non-empty, non-comment logical line
+  (when delimiter nesting depth is zero):
+  - If the leading column count exceeds the top of the stack, it is pushed and one
+    `INDENT` token is emitted.
+  - If it equals the top of the stack, no layout token is emitted.
+  - If it is less than the top of the stack, values are popped and one `DEDENT` token is
+    emitted per popped level. If the resulting column does not match any level on the
+    stack, it is a lexical error.
+]
+
+#rule("lex.indent.delimiters")[
+  While inside parenthesized `(...)`, bracketed `[...]`, or braced `{...}` expressions
+  (`paren_depth > 0`), newlines and leading whitespace are ignored and do not emit
+  `NEWLINE`, `INDENT`, or `DEDENT` tokens.
+]
+
+#rule("lex.indent.eof")[
+  At end-of-file (`EOF`), one `DEDENT` token is emitted for every remaining non-zero
+  indentation level on the stack.
+]
+
+== Comments
+
+#syntax[
+```
+LineComment :
+    "#" [^\n]*
+```
+]
+
+#rule("lex.comment")[
+  Comments begin with `#` outside a string literal and extend to the end of the line.
+  Lines containing only whitespace and a comment do not affect the indentation stack.
+]
+
+== Identifiers
+
+#syntax[
+```
+Identifier :
+    [a-zA-Z_] [a-zA-Z0-9_]*
+```
+]
+
+#rule("lex.ident")[
+  An identifier begins with an ASCII letter or underscore `_` followed by zero or more
+  ASCII letters, digits, or underscores, and MUST NOT be a reserved keyword. A lone `_`
+  is tokenized as `Underscore` and serves as a wildcard pattern or discarded assignment
+  target.
+]
+
+== Keywords
+
+#rule("lex.keywords")[
+  The following identifiers are reserved keywords in the current compiler:
+]
+
+#table(
+  columns: (auto, 1fr),
+  inset: 5pt,
+  stroke: 0.5pt + luma(210),
+  [*Category*], [*Keywords*],
+  [Declarations], [`use`, `fn`, `const`, `struct`, `enum`, `flags`, `sys`, `view`, `pipeline`, `extern`],
+  [Control Flow], [`if`, `else`, `match`, `loop`, `in`, `break`, `continue`, `return`, `defer`, `with`, `unsafe`],
+  [Error Handling], [`or_return`, `or_else`],
+  [Ownership & Views], [`mut`, `own`, `from`, `as`, `set`],
+  [Data & Concurrency], [`where`, `spawn`, `parallel`, `par`],
+  [Diagnostics & Literals], [`profile`, `true`, `false`],
+)
+
+#note[
+  `parallel:` introduces a structured parallel block, whereas `par loop` introduces a
+  data-parallel loop. `ref` and `borrow` are intentionally omitted; borrowing is expressed
+  via default parameter mode (`x: T`), `mut`, and lexical `with` blocks.
+]
+
+== Literals
+
+#syntax[
+```
+Literal :
+      IntLiteral
+    | FloatLiteral
+    | StringLiteral
+    | BoolLiteral
+
+IntLiteral :
+      [0-9] [0-9_]*
+    | "0x" [0-9a-fA-F_]+
+    | "0b" [01_]+
+    | "0o" [0-7_]+
+
+FloatLiteral :
+    [0-9] [0-9_]* "." [0-9] [0-9_]* ([eE] [+-]? [0-9_]+)?
+
+StringLiteral :
+    '"' ( EscapeSeq | [^"\\] )* '"'
+
+BoolLiteral :
+    "true" | "false"
+```
+]
+
+#rule("lex.lit.int")[
+  Integer literals are parsed up to 128-bit precision (`i128` in the AST) and typed via
+  contextual inference, defaulting to `i32` (or `i64` if out of `i32` range).
+]
+
+#rule("lex.lit.float")[
+  Floating-point literals require digits on both sides of the decimal point (so `0..10`
+  lexes unambiguously as `IntLiteral` `DotDot` `IntLiteral`). Float literals default to
+  `f32` or `f64` according to context.
+]
+
+== Operators and Punctuation
+
+#table(
+  columns: (auto, 1fr),
+  inset: 5pt,
+  stroke: 0.5pt + luma(210),
+  [*Category*], [*Tokens*],
+  [Arithmetic], [`+`, `-`, `*`, `/`, `%`],
+  [Bitwise], [`&`, `|`, `^`, `~`, `<<`, `>>`],
+  [Logical], [`&&`, `||`, `!`],
+  [Comparison], [`==`, `!=`, `<`, `<=`, `>`, `>=`],
+  [Assignment], [`=`, `+=`, `-=`, `*=`, `/=`],
+  [Delimiters & Structural], [`(`, `)`, `[`, `]`, `{`, `}`, `:`, `,`, `.`, `..`, `->`, `?`, `@`, `_`],
+)
