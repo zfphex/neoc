@@ -97,6 +97,7 @@ pub fn format_sem_type(sema: &Sema, ty: SemType) -> String {
 pub struct LocalScopeItem {
     pub name: String,
     pub kind_label: &'static str,
+    pub ty: SemType,
     pub ty_str: String,
     pub span: (u32, u32),
     pub is_param: bool,
@@ -222,6 +223,7 @@ pub fn find_enclosing_function_scope(
         LocalScopeItem {
             name: sym.name,
             kind_label: sym.kind.label(),
+            ty: sym.ty,
             ty_str,
             span: sym.def_span,
             is_param,
