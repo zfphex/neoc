@@ -185,20 +185,43 @@ SliceType :
 ]
 
 #rule("types.slice.scope")[
-  Slices are *lexically scoped non-owning borrows* bound to the lifetime of their backing
-  storage (an array, table column, or `Region`):
-  - A slice CANNOT escape the lexical scope of its owner and CANNOT be stored in a
-    `struct`, `table`, global, or detached task (use `Handle[T]`, indices, or owned
-    buffers for persistent storage).
-  - While a `[T]` slice is live, its backing storage is immutably borrowed (and structural
-    table mutations such as `reserve`, `spawn`, `destroy`, or `push` are compile errors).
-    While a `mut [T]` slice is live, its backing storage is exclusively borrowed.
+  Slices (`[T]` and non-literal `str`) are *lexically scoped non-owning borrows* bound to
+  the lifetime of their backing storage (an array, `Vec[T]`, `String`, table column, or
+  `Region`):
+  - A borrowed slice CANNOT escape the lexical scope of its owner and CANNOT be stored in
+    a `struct`, `table`, global, or detached task (use `Handle[T]`, indices, or owned
+    containers such as `String` and `Vec[T]` for persistent storage). String literals have
+    static storage duration and MAY be used anywhere a `str` is expected.
+  - While a `[T]` or `str` slice is live, its backing storage is immutably borrowed (and
+    structural mutations such as `reserve`, `spawn`, `destroy`, `push`, or `clear` are
+    compile errors). While a `mut [T]` slice is live, its backing storage is exclusively
+    borrowed.
   - Any function returning a slice (or tuple of slices) MUST declare its source via
-    `-> [T] from param_name` (or `-> mut [T] from param_name`), binding the returned
-    slice's lexical scope to the caller's argument for `param_name` (see Chapter 6).
+    `-> [T] from param_name`, `-> mut [T] from param_name`, or `-> str from param_name`,
+    binding the returned slice's lexical scope to the caller's argument for `param_name`
+    (see Chapter 6).
 ]
 
-== Built-In Containers (`Vec[T]`, `Table[T]`, `Map[K, V]`) #status("Core v1")
+== Built-In Containers (`String`, `Vec[T]`, `Table[T]`, `Map[K, V]`) #status("Core v1")
+
+#rule("types.string")[
+  `String` is a compiler built-in, owned, growable, valid UTF-8 byte buffer
+  `{ ptr: *u8, len: u64, cap: u64 }` (24 bytes, layout-compatible with `Vec[u8]` and Rust's
+  `String`). Unlike non-owning `str` slices, `String` MAY be stored in `struct` fields,
+  `Vec[String]`, and `Map[K, V]` keys or values.
+  - *Ownership:* `String` follows affine ownership and frees its backing buffer
+    automatically on scope exit (`Drop`).
+  - *Construction & conversion:* `String()` (empty), `String.with_capacity(cap)`,
+    `String.from(s: str)` (clones a `str` slice), `String.from_utf8(own bytes: Vec[u8]) ->
+    Result[String, Utf8Error]`, and `s.into_bytes() -> Vec[u8]` (zero-copy ownership
+    transfer).
+  - *Mutation:* `s.push_str(text: str)`, `s.push_fmt(template, args...)`, `s.reserve(n)`,
+    and `s.clear()` mutate the buffer in place while preserving UTF-8 validity.
+  - *Borrowing:* `String` borrows as a lexically scoped `str` via `.as_str()` (and
+    implicitly borrows as `str` when passed to a `str` parameter) and as `[u8]` via
+    `.as_bytes()`. Mutating a `String` while a `str` or `[u8]` borrow is live is a
+    compile-time error.
+]
 
 #rule("types.vec")[
   `Vec[T]` is a compiler built-in, owned, growable contiguous Array-of-Structures (AoS)
@@ -224,7 +247,9 @@ SliceType :
   `Map[K, V]` is a compiler built-in, owned hash map for associative lookups (e.g., widget
   state caches, glyph atlases, asset tables).
   - Key type `K` MUST be a hashable POD type (integers, `bool`, `flags`, `Handle[T]`,
-    `@simd` structs, or POD structs) or `str`.
+    `@simd` structs, or POD structs) or `String`.
+  - `Map[String, V]` supports transparent lookup with borrowed `str` keys (e.g.,
+    `m["panel"]` or `if v in m[key_slice]:`) without allocating a `String`.
   - `Map[K, V]` follows affine ownership and frees its storage automatically on scope
     exit (`Drop`). Lookup returns `Option[V]` (or a scoped borrow via `if v in m[k]:`).
 ]

@@ -72,14 +72,19 @@ ProfileStmt :
 == Built-In I/O, Debug, and Math Intrinsics #status("Core v1")
 
 #rule("builtins.io")[
-  Neolang provides built-in formatted output and inline debugging:
+  Neolang provides built-in formatted output, string formatting, and inline debugging
+  sharing a single `%` template syntax (`%`, `%.2`, `%x`/`%X`, `%b`, `%05`,
+  `%<10`/`%>10`, `%?` for debug formatting, and `%%`/`\%` for a literal `%`):
   - `print(...)` writes to stdout followed by a newline; `write(...)` writes without a
-    newline. Multi-argument calls print space-separated values, or substitute into a
-    template string using `%` specifiers (`%`, `%.2`, `%x`/`%X`, `%b`, `%05`, `%<10`/`%>10`,
-    `%?` for debug formatting, and `%%`/`\%` for a literal `%`).
+    newline. Multi-argument calls print space-separated values or substitute into a
+    leading template string.
+  - `format(template, args...) -> String` formats into a newly allocated owned `String`.
+    `s.push_fmt(template, args...)` appends formatted output into an existing `mut String`
+    in place, and `arena.format(template, args...) -> str from arena` formats directly
+    into a `Region` without heap allocation.
   - `debug(expr)` (also callable via UFCS as `expr.debug()`) prints `[file:line:col]` and
-    a structural representation of `expr` (supporting primitives, structs, enums, and
-    slices) to stderr, and returns `expr` unchanged.
+    a structural representation of `expr` (supporting primitives, `str`, `String`,
+    structs, enums, and slices) to stderr, and returns `expr` unchanged.
 ]
 
 #rule("builtins.math")[

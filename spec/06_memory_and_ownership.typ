@@ -67,7 +67,9 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
 #rule("mem.region.bulk")[
   A `Region` (or linear arena) groups allocations sharing a common phase lifetime (such
   as a single UI frame) and releases all of them in $O(1)$ on scope exit, commonly via
-  `with arena.checkpoint():` (`@scope_exit`).
+  `with arena.checkpoint():` (`@scope_exit`). Regions also support zero-heap temporary
+  string construction via `arena.format(template, args...) -> str from arena`, returning
+  a lexically scoped `str` slice backed by the arena.
 ]
 
 #rule("mem.region.no-escape")[

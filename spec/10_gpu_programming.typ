@@ -50,8 +50,8 @@ GpuAttr :
 
 #rule("gpu.restrictions")[
   Inside any `@gpu` function:
-  - CPU heap containers (`Vec[T]`, `Map[K, V]`, `str`), dynamic allocation, `extern:`,
-    `unsafe:`, `defer`, `@drop`, and recursion are compile-time errors.
+  - CPU heap containers (`String`, `Vec[T]`, `Map[K, V]`, `str`), dynamic allocation,
+    `extern:`, `unsafe:`, `defer`, `@drop`, and recursion are compile-time errors.
   - Only POD structs, scalars, GPU vector/matrix types, device pointers/slices, bindless
     handles, and threadgroup-shared atomics are permitted.
 ]
