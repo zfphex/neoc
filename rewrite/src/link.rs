@@ -338,21 +338,67 @@ pub mod jit {
         fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     }
 
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
+        fn VirtualProtect(addr: *mut u8, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+        fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn FlushInstructionCache(process: *mut core::ffi::c_void, base: *const u8, size: usize) -> i32;
+        fn CreateFileMappingW(
+            file: *mut core::ffi::c_void,
+            attrs: *const core::ffi::c_void,
+            protect: u32,
+            max_high: u32,
+            max_low: u32,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn MapViewOfFile(
+            mapping: *mut core::ffi::c_void,
+            access: u32,
+            off_high: u32,
+            off_low: u32,
+            bytes: usize,
+        ) -> *const u8;
+        fn UnmapViewOfFile(base: *const u8) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    #[cfg(unix)]
     const PROT_READ: i32 = 0x1;
+    #[cfg(unix)]
     const PROT_WRITE: i32 = 0x2;
+    #[cfg(unix)]
     const PROT_EXEC: i32 = 0x4;
+    #[cfg(unix)]
     const MAP_PRIVATE: i32 = 0x0002;
     #[cfg(target_os = "macos")]
     const MAP_ANON: i32 = 0x1000;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     const MAP_ANON: i32 = 0x0020;
     #[cfg(target_os = "macos")]
     const MAP_JIT: i32 = 0x0800;
+    #[cfg(unix)]
     const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
+
+    #[cfg(windows)]
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    #[cfg(windows)]
+    const MEM_RELEASE: u32 = 0x8000;
+    #[cfg(windows)]
+    const PAGE_READONLY: u32 = 0x02;
+    #[cfg(windows)]
+    const PAGE_READWRITE: u32 = 0x04;
+    #[cfg(windows)]
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[cfg(windows)]
+    const FILE_MAP_READ: u32 = 0x0004;
 
     /// Owns an executable JIT memory region and unmaps it cleanly on drop.
     pub struct JitMemory {
         ptr: *mut u8,
+        #[allow(dead_code)]
         cap: usize,
         pub code_len: usize,
     }
@@ -390,8 +436,16 @@ pub mod jit {
                 )
             };
 
+            #[cfg(windows)]
+            let ptr = unsafe { VirtualAlloc(ptr::null_mut(), cap, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+
+            #[cfg(unix)]
             if ptr.is_null() || ptr == MAP_FAILED {
                 return Err("mmap failed for JIT memory".into());
+            }
+            #[cfg(windows)]
+            if ptr.is_null() {
+                return Err("VirtualAlloc failed for JIT memory".into());
             }
 
             unsafe {
@@ -413,6 +467,16 @@ pub mod jit {
                         return Err("mprotect RX failed for JIT memory".into());
                     }
                 }
+
+                #[cfg(windows)]
+                {
+                    let mut old_prot = 0u32;
+                    if VirtualProtect(ptr, cap, PAGE_EXECUTE_READ, &mut old_prot) == 0 {
+                        VirtualFree(ptr, 0, MEM_RELEASE);
+                        return Err("VirtualProtect RX failed for JIT memory".into());
+                    }
+                    FlushInstructionCache(GetCurrentProcess(), ptr, code.len());
+                }
             }
 
             Ok(Self {
@@ -422,7 +486,7 @@ pub mod jit {
             })
         }
 
-        /// Links worker code chunks DIRECTLY into executable `MAP_JIT` memory in a single
+        /// Links worker code chunks DIRECTLY into executable JIT memory in a single
         /// pass (eliminating the intermediate 21+ MB `Vec<u8>` allocation and double-copy!).
         pub fn link_worker_chunks(
             arch: crate::config::TargetArch,
@@ -479,8 +543,16 @@ pub mod jit {
                     0,
                 )
             };
+            #[cfg(windows)]
+            let ptr = unsafe { VirtualAlloc(ptr::null_mut(), cap, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+
+            #[cfg(unix)]
             if ptr.is_null() || ptr == MAP_FAILED {
                 return Err("mmap failed for JIT memory".into());
+            }
+            #[cfg(windows)]
+            if ptr.is_null() {
+                return Err("VirtualAlloc failed for JIT memory".into());
             }
 
             let patch_result: Result<(), String> = unsafe {
@@ -589,6 +661,15 @@ pub mod jit {
                         err = Some("mprotect RX failed for JIT memory".into());
                     }
                 }
+                #[cfg(windows)]
+                {
+                    let mut old_prot = 0u32;
+                    if VirtualProtect(ptr, cap, PAGE_EXECUTE_READ, &mut old_prot) == 0 {
+                        err = Some("VirtualProtect RX failed for JIT memory".into());
+                    } else {
+                        FlushInstructionCache(GetCurrentProcess(), ptr, total_len);
+                    }
+                }
 
                 match err {
                     Some(e) => Err(e),
@@ -597,8 +678,13 @@ pub mod jit {
             };
 
             if let Err(e) = patch_result {
+                #[cfg(unix)]
                 unsafe {
                     munmap(ptr, cap);
+                }
+                #[cfg(windows)]
+                unsafe {
+                    VirtualFree(ptr, 0, MEM_RELEASE);
                 }
                 return Err(e);
             }
@@ -641,10 +727,14 @@ pub mod jit {
             unsafe {
                 munmap(self.ptr, self.cap);
             }
+            #[cfg(windows)]
+            unsafe {
+                VirtualFree(self.ptr, 0, MEM_RELEASE);
+            }
         }
     }
 
-    /// Zero-copy read-only memory-mapped source file (`mmap`).
+    /// Zero-copy read-only memory-mapped source file (`mmap` / `MapViewOfFile`).
     pub struct MmapFile {
         ptr: *const u8,
         len: usize,
@@ -655,7 +745,6 @@ pub mod jit {
 
     impl MmapFile {
         pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
-            use std::os::unix::io::AsRawFd;
             let file = std::fs::File::open(path)?;
             let len = file.metadata()?.len() as usize;
             if len == 0 {
@@ -664,20 +753,49 @@ pub mod jit {
                     len: 0,
                 });
             }
-            let ptr = unsafe {
-                mmap(
-                    ptr::null_mut(),
-                    len,
-                    PROT_READ,
-                    MAP_PRIVATE,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if ptr.is_null() || ptr == MAP_FAILED {
-                return Err(std::io::Error::last_os_error());
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                let ptr = unsafe {
+                    mmap(
+                        ptr::null_mut(),
+                        len,
+                        PROT_READ,
+                        MAP_PRIVATE,
+                        file.as_raw_fd(),
+                        0,
+                    )
+                };
+                if ptr.is_null() || ptr == MAP_FAILED {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(Self { ptr, len })
             }
-            Ok(Self { ptr, len })
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                let mapping = unsafe {
+                    CreateFileMappingW(
+                        file.as_raw_handle(),
+                        ptr::null(),
+                        PAGE_READONLY,
+                        0,
+                        0,
+                        ptr::null(),
+                    )
+                };
+                if mapping.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+                unsafe {
+                    CloseHandle(mapping);
+                }
+                if ptr.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(Self { ptr, len })
+            }
         }
 
         pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
@@ -739,8 +857,13 @@ pub mod jit {
     impl Drop for MmapFile {
         fn drop(&mut self) {
             if !self.ptr.is_null() && self.len > 0 {
+                #[cfg(unix)]
                 unsafe {
                     munmap(self.ptr as *mut u8, self.len);
+                }
+                #[cfg(windows)]
+                unsafe {
+                    UnmapViewOfFile(self.ptr);
                 }
             }
         }

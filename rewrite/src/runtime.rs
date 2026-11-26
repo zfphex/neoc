@@ -204,11 +204,15 @@ pub extern "C" fn rt_vec_reserve(v: *mut NeoVec, elem_size: u64, new_cap: u64) {
 
 pub extern "C" fn rt_vec_push(v: *mut NeoVec, elem_size: u64, elem_ptr: *const u8) {
     unsafe {
-        let rv = &mut *v;
-        if rv.len == rv.cap {
-            let next = if rv.cap == 0 { 8 } else { rv.cap * 2 };
+        let (len, cap) = {
+            let rv = &*v;
+            (rv.len, rv.cap)
+        };
+        if len == cap {
+            let next = if cap == 0 { 8 } else { cap * 2 };
             rt_vec_reserve(v, elem_size, next);
         }
+        let rv = &mut *v;
         let esz = elem_size as usize;
         let dst = rv.ptr.add(rv.len as usize * esz);
         std::ptr::copy_nonoverlapping(elem_ptr, dst, esz);
@@ -470,10 +474,14 @@ pub extern "C" fn rt_table_push_row(
     field_offsets_ptr: *const u32,
 ) -> u32 {
     unsafe {
-        let t = &mut *(tbl as *mut NeoTable);
-        if t.count == t.capacity {
-            rt_table_reserve(tbl, t.count + 1);
+        let (count, capacity) = {
+            let t = &*(tbl as *const NeoTable);
+            (t.count, t.capacity)
+        };
+        if count == capacity {
+            rt_table_reserve(tbl, count + 1);
         }
+        let t = &mut *(tbl as *mut NeoTable);
         let idx = t.count as usize;
         let offsets = std::slice::from_raw_parts(field_offsets_ptr, t.num_cols as usize);
         for c in 0..t.num_cols as usize {

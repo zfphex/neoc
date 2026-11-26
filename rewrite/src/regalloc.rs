@@ -89,17 +89,47 @@ impl TargetDesc {
                 }
             }
             TargetArch::X86_64 => {
+                #[cfg(windows)]
+                const GP_CALLER: &[u8] = &[0, 1, 2, 8, 9];
+                #[cfg(windows)]
+                const GP_CALLEE: &[u8] = &[3, 6, 7, 12, 13, 14, 15];
+                #[cfg(windows)]
+                const FP_CALLER: &[u8] = &[0, 1, 2, 3];
+                #[cfg(windows)]
+                const FP_CALLEE: &[u8] = &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                #[cfg(windows)]
+                const GP_ARGS: &[u8] = &[1, 2, 8, 9];
+                #[cfg(windows)]
+                const FP_ARGS: &[u8] = &[0, 1, 2, 3];
+                #[cfg(windows)]
+                const FP_SCRATCH0: u8 = 4;
+                #[cfg(windows)]
+                const FP_SCRATCH1: u8 = 5;
+
+                #[cfg(not(windows))]
                 const GP_CALLER: &[u8] = &[0, 7, 6, 2, 1, 8, 9];
+                #[cfg(not(windows))]
                 const GP_CALLEE: &[u8] = &[3, 12, 13, 14, 15];
+                #[cfg(not(windows))]
                 const FP_CALLER: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+                #[cfg(not(windows))]
                 const FP_CALLEE: &[u8] = &[];
+                #[cfg(not(windows))]
+                const GP_ARGS: &[u8] = &[7, 6, 2, 1, 8, 9];
+                #[cfg(not(windows))]
+                const FP_ARGS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
+                #[cfg(not(windows))]
+                const FP_SCRATCH0: u8 = 14;
+                #[cfg(not(windows))]
+                const FP_SCRATCH1: u8 = 15;
+
                 Self {
                     arch,
                     gp_caller: GP_CALLER,
                     gp_callee: GP_CALLEE,
                     gp_caller_mask: regs_mask(GP_CALLER),
                     gp_callee_mask: regs_mask(GP_CALLEE),
-                    gp_args: &[7, 6, 2, 1, 8, 9],
+                    gp_args: GP_ARGS,
                     gp_rets: &[0, 2, 8, 9],
                     gp_ret: 0,
                     gp_scratch0: 10,
@@ -108,11 +138,11 @@ impl TargetDesc {
                     fp_callee: FP_CALLEE,
                     fp_caller_mask: regs_mask(FP_CALLER),
                     fp_callee_mask: regs_mask(FP_CALLEE),
-                    fp_args: &[0, 1, 2, 3, 4, 5, 6, 7],
+                    fp_args: FP_ARGS,
                     fp_rets: &[0, 1, 2, 3],
                     fp_ret: 0,
-                    fp_scratch0: 14,
-                    fp_scratch1: 15,
+                    fp_scratch0: FP_SCRATCH0,
+                    fp_scratch1: FP_SCRATCH1,
                 }
             }
         }
@@ -868,8 +898,10 @@ pub struct FramePlan {
     /// Total 16-byte-aligned stack frame size in bytes (excluding saved FP/LR pair on ARM64
     /// or return address on x86-64).
     pub stack_size: u32,
-    /// Byte offset from SP where spill slot `i` lives (`spill_base + i * 8`).
+    /// Byte offset from SP where spill slot `i` lives (`spill_base + i * spill_stride`).
     pub spill_base: u32,
+    pub spill_stride: u32,
+    pub fp_save_base: u32,
     /// Byte offset from SP for each IR `StackSlot`.
     pub slot_offsets: Vec<u32>,
     /// Callee-saved GP registers to save/restore.
@@ -904,7 +936,11 @@ pub fn plan_frame_into(
     cfg: &OptConfig,
     out: &mut FramePlan,
 ) {
-    let mut off = 0u32;
+    let mut off = if cfg!(windows) && target.arch == TargetArch::X86_64 && alloc.has_calls {
+        32u32
+    } else {
+        0u32
+    };
     out.slot_offsets.clear();
     for s in &func.slots {
         let a = s.align.max(1);
@@ -913,24 +949,38 @@ pub fn plan_frame_into(
         off += s.size;
     }
 
-    // Spill slots (8 bytes each, 8-byte aligned).
-    off = (off + 7) & !7;
+    // Spill slots (8 bytes each, or 16 bytes when V128 values are present).
+    let spill_stride = if func.value_types.iter().any(|t| matches!(t, IrType::V128(_))) {
+        16u32
+    } else {
+        8u32
+    };
+    off = (off + spill_stride - 1) & !(spill_stride - 1);
     let spill_base = off;
-    off += (alloc.num_spills as u32) * 8;
+    off += (alloc.num_spills as u32) * spill_stride;
 
     out.saved_gp.clear();
     out.saved_gp.extend_from_slice(&alloc.used_callee_gp);
     out.saved_fp.clear();
     out.saved_fp.extend_from_slice(&alloc.used_callee_fp);
 
-    // Space for callee-saved saves (paired on ARM64, pushed on x86-64).
+    // Space for callee-saved saves (paired on ARM64; GP pushed and FP saved on stack on x86-64).
+    let mut fp_save_base = 0u32;
     let save_bytes = match target.arch {
         TargetArch::AArch64 => {
             let gp_pairs = (out.saved_gp.len() + 1) / 2;
             let fp_pairs = (out.saved_fp.len() + 1) / 2;
             ((gp_pairs + fp_pairs) * 16) as u32
         }
-        TargetArch::X86_64 => 0, // pushed directly with `push`/`pop`
+        TargetArch::X86_64 => {
+            if !out.saved_fp.is_empty() {
+                off = (off + 15) & !15;
+                fp_save_base = off;
+                (out.saved_fp.len() as u32) * 16
+            } else {
+                0
+            }
+        }
     };
 
     let raw_stack = off + save_bytes;
@@ -953,6 +1003,8 @@ pub fn plan_frame_into(
     out.shrink_wrap = shrink_wrap;
     out.stack_size = stack_size;
     out.spill_base = spill_base;
+    out.spill_stride = spill_stride;
+    out.fp_save_base = fp_save_base;
 }
 
 fn detect_shrink_wrap(
@@ -966,8 +1018,28 @@ fn detect_shrink_wrap(
     let bb0 = &func.blocks[0];
     // Collect entry block parameters (live in ABI arg registers before prologue!).
     let entry_params = &func.block_params[bb0.params_range()];
-    if entry_params.len() > target.gp_args.len() {
-        return None;
+    let mut entry_gp_mask = 0u64;
+    let mut entry_fp_mask = 0u64;
+    let mut gp_i = 0usize;
+    let mut fp_i = 0usize;
+    for &pv in entry_params {
+        match TargetDesc::reg_class(func.val_ty(pv)) {
+            Some(RegClass::Gp) => {
+                if gp_i >= target.gp_args.len() {
+                    return None;
+                }
+                entry_gp_mask |= 1u64 << target.gp_args[gp_i];
+                gp_i += 1;
+            }
+            Some(RegClass::Fp) => {
+                if fp_i >= target.fp_args.len() {
+                    return None;
+                }
+                entry_fp_mask |= 1u64 << target.fp_args[fp_i];
+                fp_i += 1;
+            }
+            None => {}
+        }
     }
     let is_entry_param = |v: ValueId| entry_params.contains(&v);
 
@@ -975,7 +1047,15 @@ fn detect_shrink_wrap(
     // (never calls, stack slots, or spills). We execute them BEFORE the prologue using
     // incoming ABI arg registers directly, then copy entry params into their allocated
     // callee-saved regs at the start of `slow_entry_bb`!
-    if !block_is_shrink_wrap_safe(func, target, alloc, 0, &is_entry_param) {
+    if !block_is_shrink_wrap_safe(
+        func,
+        target,
+        alloc,
+        0,
+        &is_entry_param,
+        entry_gp_mask,
+        entry_fp_mask,
+    ) {
         return None;
     }
 
@@ -997,7 +1077,15 @@ fn detect_shrink_wrap(
     let is_fast_ret = |bb: BlockId| -> Option<BlockId> {
         let cbi = bb.0 as usize;
         if matches!(func.blocks[cbi].term, Term::Ret(_))
-            && block_is_shrink_wrap_safe(func, target, alloc, cbi, &is_entry_param)
+            && block_is_shrink_wrap_safe(
+                func,
+                target,
+                alloc,
+                cbi,
+                &is_entry_param,
+                entry_gp_mask,
+                entry_fp_mask,
+            )
             && count_predecessors(func, bb) == 1
         {
             Some(bb)
@@ -1031,16 +1119,33 @@ fn block_is_shrink_wrap_safe(
     alloc: &RegAllocation,
     bi: usize,
     is_entry_param: &impl Fn(ValueId) -> bool,
+    entry_gp_mask: u64,
+    entry_fp_mask: u64,
 ) -> bool {
     let b = &func.blocks[bi];
-    let ok_val = |v: ValueId| -> bool {
+    let ok_val = |v: ValueId, is_def: bool| -> bool {
         if v == ValueId::NONE || is_entry_param(v) {
             return true;
         }
         match alloc.loc(v) {
-            Loc::Reg(r) => TargetDesc::reg_class(func.val_ty(v))
-                .map(|c| target.is_caller_saved(c, r))
-                .unwrap_or(true),
+            Loc::Reg(r) => match TargetDesc::reg_class(func.val_ty(v)) {
+                Some(c) => {
+                    if !target.is_caller_saved(c, r) {
+                        return false;
+                    }
+                    if is_def {
+                        let mask = match c {
+                            RegClass::Gp => entry_gp_mask,
+                            RegClass::Fp => entry_fp_mask,
+                        };
+                        if (mask & (1u64 << r.0)) != 0 {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                None => true,
+            },
             Loc::Spill(_) => false,
             Loc::None => true,
         }
@@ -1049,12 +1154,12 @@ fn block_is_shrink_wrap_safe(
         if matches!(inst.op, Op::Call { .. } | Op::CallRuntime { .. } | Op::SlotAddr(_)) {
             return false;
         }
-        if !ok_val(inst.dst) {
+        if !ok_val(inst.dst, true) {
             return false;
         }
         let mut all_ok = true;
         func.for_each_op_use(inst.op, |u| {
-            if !ok_val(u) {
+            if !ok_val(u, false) {
                 all_ok = false;
             }
         });
@@ -1064,7 +1169,7 @@ fn block_is_shrink_wrap_safe(
     }
     let mut term_ok = true;
     func.for_each_term_use(b.term, |u| {
-        if !ok_val(u) {
+        if !ok_val(u, false) {
             term_ok = false;
         }
     });
