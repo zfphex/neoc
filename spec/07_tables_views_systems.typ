@@ -1,10 +1,11 @@
 #import "template.typ": *
 
-= Tables, Views, Systems, and Pipelines
+= Tables, Views, SIMD Loops, and Pipelines
 
 This chapter defines Neolang's data-oriented core: Structure-of-Arrays (SoA) storage
-(`Table[T]`), zero-monomorphization column projections (`view`), guaranteed-SIMD kernels
-(`sys`), and automatically batched parallel `pipeline`s.
+(`Table[T]`), zero-monomorphization column projections with per-column mutability
+(`view`), guaranteed-SIMD loops (`simd loop`), and automatically batched parallel
+`pipeline`s.
 
 == Tables (`Table[T]`) #status("Core v1")
 
@@ -45,7 +46,7 @@ TableType :
 #rule("data.table.simd-padding")[
   Every column buffer is padded past `count` up to a multiple of the target hardware SIMD
   lane width (e.g., 16/32/64 bytes). Padded lanes are zero-initialized and never exposed
-  to user code, eliminating scalar tail loops in `sys` kernels.
+  to user code, eliminating scalar tail loops in `simd loop`s.
 ]
 
 === Memory Layout, Access, and Handles
@@ -109,83 +110,71 @@ ViewDecl :
     INDENT ViewField+ DEDENT
 
 ViewField :
-    Identifier ( "." Identifier )* ":" Type NEWLINE
+    "mut"? Identifier ( "." Identifier )* ":" Type NEWLINE
 ```
 ]
 
 #rule("data.view.structural")[
-  A `view` declares a structural subset of named, typed columns. Fields MAY name either a
-  whole nested struct (`bounds: Rect`, projecting all `bounds.*` columns) or a specific
-  dotted sub-column (`bounds.x: f32`, restricting access strictly to that flattened
-  column). Any `Table[T]` containing all required columns coerces to that `view` with
+  A `view` declares a structural subset of named, typed columns along with per-column
+  mutability. Fields MAY name either a whole nested struct (`bounds: Rect`, projecting
+  all `bounds.*` columns) or a specific dotted sub-column (`bounds.x: f32`, restricting
+  access strictly to that flattened column). Prefixing a field with `mut` (e.g.,
+  `mut pos_x: f32`) grants read-write access to that column; fields without `mut` are
+  read-only. Any `Table[T]` containing all required columns coerces to that `view` with
   zero copy and zero monomorphization.
 ]
 
 #rule("data.view.usage")[
-  Both regular `fn` and `sys` declarations MAY accept `view` parameters:
-  - `v: Moving` borrows all projected columns immutably.
-  - `mut v: Moving` borrows all projected columns mutably (with `sys` still tracking
-    exact per-column `read_mask` / `write_mask`).
-  At the ABI level, passing a `Table[T]` to a `view` parameter passes
-  `{ count: u32, col_ptrs: [*void; K] }`. Accessing any column not declared in the `view`
-  is a compile-time error.
+  Any `fn` or `pipeline` MAY accept `view` parameters (`v: Integrate`):
+  - Per-column mutability lives directly on the `view` fields, so the compiler derives a
+    parameter's exact 64-bit `(read_mask, write_mask)` from its signature without
+    scanning the callee's body (preserving signature-only Pass 1 and parallel Pass 1.5).
+  - Passing a `Table[T]` to a `view` with any `mut` field borrows those columns mutably
+    and all remaining projected columns immutably; a `view` with no `mut` fields borrows
+    all projected columns immutably.
+  - At the ABI level, passing a `Table[T]` to a `view` parameter passes
+    `{ count: u32, col_ptrs: [*void; K] }`.
+  - Writing to a non-`mut` field, accessing any column not declared in the `view`,
+    performing structural mutations (`push`, `spawn`, `destroy`, `clear`, `reserve`,
+    `append`), or performing handle lookups (`t[h]`) through a `view` are compile-time
+    errors.
 ]
 
-== Systems (`sys`) #status("Core v1")
+== Guaranteed-SIMD Loops (`simd loop`) #status("Core v1")
 
 #syntax[
 ```
-SysDecl :
-    "sys" Identifier "(" ParamList? ")" ( "->" ReturnType )? ":" NEWLINE
+SimdLoopStmt :
+    "simd" "loop" Identifier "in" Expr ( "where" Expr )? ":" NEWLINE
     INDENT Statement+ DEDENT
 ```
 ]
 
-=== `fn` vs. `sys` Responsibilities
-
-#table(
-  columns: (1fr, auto, auto),
-  inset: 5pt,
-  stroke: 0.5pt + luma(210),
-  [*Capability*], [*Regular `fn`*], [*`sys`*],
-  [Structural mutations (`push`, `spawn`, `destroy`, `clear`, `reserve`, `append`)], [Yes], [No],
-  [Handle lookups (`if row in t[h]:`) & whole-row `get`/`set`], [Yes], [No],
-  [Column indexing (`t.x[i]`), `view` parameters, reductions (`.sum()`), `.as_slice()`], [Yes], [Yes],
-  [Guaranteed SIMD (compile error if loop cannot vectorize)], [No], [Yes],
-  [Tracks `read_mask` / `write_mask` for `parallel:` & `pipeline`], [No], [Yes],
-  [One-word multi-threaded dispatch (`par my_sys(...)`)], [No], [Yes],
-)
-
-#rule("data.sys.simd")[
-  A `sys` is a restricted data-parallel kernel over `Table[T]` columns, `view`
-  projections, scalar slices (`[T]` / `mut [T]`), and scalar arguments. Inside a `sys`:
-  - Allocations, I/O, structural table mutations, handle lookups (`t[h]`), raw pointers,
-    and non-inlinable calls are compile-time errors.
-  - A `sys` MAY return `void`, any POD value (scalar, `@simd` struct, or POD struct), or
-    a tuple of POD values (e.g., returning column reduction results). It CANNOT return
-    heap-allocated (`@drop`) types or borrowed slices.
-  - `loop i in t.rows where cond:` compiles `where` as a SIMD lane mask (masked-out lanes
-    are left untouched), not a control-flow branch.
-  - For `Table[T]` and `view` parameters, columns are 64-byte-aligned and SIMD-padded past
-    `count`, so `sys` emits a pure vector loop with no scalar tail.
+#rule("data.simd-loop")[
+  A `simd loop` is a guaranteed data-parallel vector loop that MAY appear inside any
+  regular `fn` or `pipeline` (with no separate function kind or function coloring). It
+  iterates over `Table[T].rows`, `view.rows`, or scalar slices (`[T]` / `mut [T]`):
+  - Normal control flow, early returns, allocations, and structural table mutations remain
+    legal in the enclosing `fn` before and after the loop.
+  - Inside a `simd loop` body, allocations, I/O, structural table mutations, handle
+    lookups (`t[h]`), raw pointers, and non-inlinable calls are compile-time errors.
+  - `simd loop i in t.rows where cond:` compiles `where` as a SIMD lane mask (masked-out
+    lanes are left untouched), not a control-flow branch.
+  - For `Table[T]` and `view` columns, buffers are 64-byte-aligned and SIMD-padded past
+    `count`, so `simd loop` emits a pure vector loop with no scalar tail.
   - For `[T]` and `mut [T]` slice parameters, non-aliasing is guaranteed by Neolang's
-    lexical `mut` borrow rules; `sys` emits unaligned SIMD loads/stores followed by a
-    scalar/masked tail loop for any remaining `len % lanes` elements.
-  - If the compiler cannot vectorize a `sys` loop, it MUST emit a compile-time error
+    lexical `mut` borrow rules; `simd loop` emits unaligned SIMD loads/stores followed by
+    a scalar/masked tail loop for any remaining `len % lanes` elements.
+  - If the compiler cannot vectorize a `simd loop`, it MUST emit a compile-time error
     rather than silently falling back to scalar code.
+  - Prefixing with `par` (`par simd loop`) additionally distributes SIMD-aligned row or
+    slice chunks across the runtime work-stealing thread pool (`conc.parloop.disjoint`).
 ]
 
-#rule("data.sys.reductions")[
+#rule("data.simd-loop.reductions")[
   Column reductions (`col.sum()`, `col.min()`, `col.max()`, `col.any()`, `col.all()`) use
   a fixed deterministic tree reduction order so floating-point results are identical
   across runs.
-]
-
-#rule("data.sys.masks")[
-  For each `Table[T]` or `view` parameter, the compiler computes two 64-bit column access
-  bitmasks (`read_mask: u64`, `write_mask: u64`) in a single top-down pass over the `sys`
-  body. Compound assignments (`+=`, `-=`, etc.) set both bits. Inlined helper calls OR
-  their masks into the caller.
 ]
 
 == Pipelines (`pipeline`) and Hazard Checking #status("Core v1")
@@ -198,19 +187,39 @@ PipelineDecl :
 ```
 ]
 
+#rule("data.pipeline.masks")[
+  Within a `pipeline` or `parallel:` block, the compiler computes per-table 64-bit access
+  bitmasks (`read_mask: u64`, `write_mask: u64`) for each statement without scanning
+  callee function bodies:
+  - *`fn` calls with `view` parameters:* Each `mut` field in the `view` sets both
+    `read_mask` and `write_mask` bits; each non-`mut` field sets its `read_mask` bit.
+  - *`fn` calls with column slices (`t.col` / `mut t.col`):* Sets that column's bit in
+    `read_mask` (and `write_mask` when `mut`).
+  - *`fn` calls with whole `Table[T]` parameters:* Immutable `t: Table[T]` sets
+    `read_mask = u64::MAX`, `write_mask = 0`; mutable `mut t: Table[T]` sets
+    `read_mask = u64::MAX`, `write_mask = u64::MAX` (acting as a full table barrier).
+  - *Inline loops (`simd loop`, `par simd loop`, `loop`, `par loop`):* Loops written
+    directly inside a `pipeline` or `parallel:` block have their `(read_mask, write_mask)`
+    computed locally in a single AST pass over the loop body during Pass 1.5, allowing
+    short passes to be written inline without wrapper functions or `view` declarations.
+  - *Other statements:* Structural mutations (`push`, `spawn`, `destroy`, `clear`,
+    `reserve`, `append`) and arbitrary statements flush the current batch and execute
+    sequentially as a barrier in `pipeline`.
+]
+
 #rule("data.pipeline.hazard")[
-  Given two `sys` invocations $A$ and $B$ operating on the same table within a `pipeline`
-  or `parallel:` block, a data hazard exists if and only if:
+  Given two statements $A$ and $B$ (function calls or inline loops) operating on the same
+  table within a `pipeline` or `parallel:` block, a data hazard exists if and only if:
   $ "conflict"(A, B) = (A_"write" and (B_"read" or B_"write")) or (B_"write" and A_"read") != 0 $
   - Read-against-read is NOT a conflict.
-  - Invocations on distinct tables NEVER conflict.
+  - Statements operating on distinct tables NEVER conflict.
 ]
 
 #rule("data.pipeline.vs-parallel")[
   `pipeline` and `parallel:` use the same conflict check with complementary intent:
   - *`parallel:`* asserts that all branches MUST be independent; any hazard
     (`conflict != 0`) is a *compile-time error*.
-  - *`pipeline`* executes `sys` calls in logical source order, automatically batching
-    consecutive non-conflicting calls concurrently on the thread pool and inserting a
-    synchronization barrier whenever `conflict != 0`.
+  - *`pipeline`* executes statements in logical source order, automatically batching
+    consecutive non-conflicting `fn` calls and inline loops concurrently on the thread
+    pool and inserting a synchronization barrier whenever `conflict != 0`.
 ]

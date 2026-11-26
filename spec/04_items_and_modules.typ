@@ -12,7 +12,7 @@ SourceFile :
 TopLevelItem :
     Attribute*
     ( UseDecl | ConstDecl | StructDecl | EnumDecl | FlagsDecl
-    | FunctionDecl | SysDecl | ViewDecl | PipelineDecl | ExternDecl )
+    | FunctionDecl | ViewDecl | PipelineDecl | ExternDecl )
 
 Attribute :
     "@" Identifier ( "(" AttrArg ( "," AttrArg )* ","? ")" )? NEWLINE
@@ -33,7 +33,7 @@ AttrArg :
     an owned `T` leaves scope without being moved.
   - `@scope_exit(fn_name)` — registers an exit hook `fn(mut x: T)` (or `fn(mut x: T, s: S)`)
     invoked automatically upon leaving a `with` container block.
-  - `@profile` / `@profile("tag")` — instruments a `fn`, `sys`, or `pipeline` with entry
+  - `@profile` / `@profile("tag")` — instruments a `fn` or `pipeline` with entry
     and exit profiler timestamps (defaulting to the function name; compiles to zero
     instructions when profiling is disabled).
   - `@allow(lint, ...)` — suppresses specified compiler warnings (such as

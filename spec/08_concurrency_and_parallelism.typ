@@ -33,7 +33,8 @@ ParallelStmt :
   MUST be provably disjoint at compile time via:
   - Distinct variables or distinct struct fields,
   - Disjoint mutable slices produced by `.split_at(idx)`, or
-  - Non-conflicting `sys` column access masks (`conflict(A, B) == 0`).
+  - Non-conflicting table column access masks from `view` signatures, column slices, or
+    inline table loops (`conflict(A, B) == 0`).
 ]
 
 == Background Tasks (`spawn`, `Task[T]`, `Channel[T]`) #status("Core v1")
@@ -69,28 +70,12 @@ SpawnExpr :
   lightweight fibers with zero changes to Neolang source code.
 ]
 
-== Parallel System Dispatch (`par sys_call`) #status("Core v1")
-
-#syntax[
-```
-ParSysCall :
-    "par" CallExpr NEWLINE
-```
-]
-
-#rule("conc.parsys")[
-  Prefixing any `sys` invocation with `par` (e.g., `par integrate(particles, dt)`)
-  executes that `sys` concurrently across the runtime work-stealing thread pool,
-  automatically splitting the row/slice range into SIMD-aligned chunks per worker with
-  zero manual chunking.
-]
-
-== Parallel Loops (`par loop`) #status("Core v1")
+== Parallel Loops (`par loop` and `par simd loop`) #status("Core v1")
 
 #syntax[
 ```
 ParallelLoopStmt :
-    "par" "loop" ParLoopTarget "in" Expr
+    "par" "simd"? "loop" ParLoopTarget "in" Expr
     ( "where" Expr )?
     ( "with" ReductionList )? ":" NEWLINE
     INDENT Statement+ DEDENT
@@ -114,11 +99,14 @@ Reduction :
   joins before the next statement executes. To guarantee data-race freedom without
   complex index analysis:
   - The loop iterates over a source that yields provably disjoint work per iteration:
-    `Table[T].rows`, `mut elem in slice`, or `(y, mut row) in fb.rows_mut(width)` for
+    `Table[T].rows`, `view.rows`, `mut elem in slice`, or `(y, mut row) in fb.rows_mut(width)` for
     2D scanline/tile iteration.
   - All other captured outer variables are read-only (shared borrows). Mutating an outer
     `mut` variable that is not declared in the `with` reduction clause is a compile-time
     error.
+  - Adding `simd` (`par simd loop`) combines thread-pool dispatch with guaranteed SIMD
+    (`data.simd-loop`): chunks are split on hardware SIMD lane boundaries, `where` lowers
+    to a SIMD lane mask, and any loop body that cannot vectorize is a compile-time error.
 ]
 
 #rule("conc.parloop.reduce")[

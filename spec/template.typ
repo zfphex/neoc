@@ -128,7 +128,7 @@
     radius: (right: 3pt),
   )[
     *About this document.* This specification defines the syntax, type system, memory model,
-    data-oriented primitives (`Table[T]`, `view`, `sys`, `pipeline`), concurrency semantics,
+    data-oriented constructs (`Table[T]`, `view`, `simd loop`, `pipeline`), concurrency semantics,
     and compilation profiles (`sandbox` / `native`) of Neolang.
   ]
 
