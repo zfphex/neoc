@@ -1777,6 +1777,7 @@ pub struct SemaScratch {
     move_states: Vec<MoveState>,
     borrows: Vec<ActiveBorrow>,
     saved_moves: Vec<MoveState>,
+    accesses: Vec<(LocalId, u64, u64)>,
 }
 
 impl SemaScratch {
@@ -1789,6 +1790,7 @@ impl SemaScratch {
         self.move_states.clear();
         self.borrows.clear();
         self.saved_moves.clear();
+        self.accesses.clear();
     }
 }
 
@@ -1877,6 +1879,8 @@ pub fn check_body_with_scratch<I: SymInterner>(
         scopes: &mut scratch.scopes,
         move_states: &mut scratch.move_states,
         borrows: &mut scratch.borrows,
+        accesses: &mut scratch.accesses,
+        track_accesses: false,
         has_non_copy,
         scope_depth: 0,
         loop_depth: 0,
@@ -1885,10 +1889,12 @@ pub fn check_body_with_scratch<I: SymInterner>(
         diags,
     };
 
-    let tail_ty = checker.check_block(body.stmts, Some(sig.ret_ty));
-    if sig.kind == CallableKind::Pipeline {
-        checker.compute_pipeline_batches(body.stmts);
-    }
+    let tail_ty = if sig.kind == CallableKind::Pipeline {
+        checker.check_hazard_block(body.stmts, true);
+        TypeId::VOID
+    } else {
+        checker.check_block(body.stmts, Some(sig.ret_ty))
+    };
     if sig.ret_ty != TypeId::VOID
         && tail_ty != TypeId::NEVER
         && tail_ty != TypeId::ERROR
@@ -1911,6 +1917,8 @@ struct BodyChecker<'a, I: SymInterner> {
     scopes: &'a mut Vec<(SymId, LocalId)>,
     move_states: &'a mut Vec<MoveState>,
     borrows: &'a mut Vec<ActiveBorrow>,
+    accesses: &'a mut Vec<(LocalId, u64, u64)>,
+    track_accesses: bool,
     has_non_copy: bool,
     scope_depth: usize,
     loop_depth: u32,
@@ -2629,8 +2637,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::VOID
             }
             StmtKind::Parallel { body } => {
-                // `data.pipeline.vs-parallel` & `conc.parallel.safety`: check disjointness / sys hazards!
-                self.check_parallel_block(*body);
+                // `data.pipeline.vs-parallel` & `conc.parallel.safety`: check column/place hazards.
+                self.check_hazard_block(*body, false);
                 TypeId::VOID
             }
             StmtKind::ParLoop {
@@ -2799,260 +2807,53 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         (rm, wm)
     }
 
-    fn merge_access(out: &mut Vec<(LocalId, u64, u64)>, lid: LocalId, rm: u64, wm: u64) {
-        if rm == 0 && wm == 0 {
-            return;
-        }
-        for entry in out.iter_mut() {
-            if entry.0 == lid {
-                entry.1 |= rm;
-                entry.2 |= wm;
-                return;
-            }
-        }
-        out.push((lid, rm, wm));
-    }
-
-    fn collect_expr_masks(&self, eid: ExprId, out: &mut Vec<(LocalId, u64, u64)>) {
-        match &self.ast.expr(eid).kind {
-            ExprKind::Index(base, idx) => {
-                match self.out.field_targets[base.0 as usize] {
-                    ResolvedField::TableCol { col_idx, .. }
-                    | ResolvedField::ViewCol { col_idx, .. } => {
-                        if let ExprKind::Field(tbl_base, _) = self.ast.expr(*base).kind {
-                            if let Some((lid, _)) = self.resolve_place(tbl_base) {
-                                Self::merge_access(out, lid, 1u64 << (col_idx & 63), 0);
-                            }
-                        }
-                    }
-                    _ => {
-                        self.collect_expr_masks(*base, out);
-                    }
-                }
-                self.collect_expr_masks(*idx, out);
-            }
-            ExprKind::Call { callee, args, .. } => {
-                match self.out.call_targets[eid.0 as usize] {
-                    ResolvedCall::DirectFn(fid) => {
-                        let target_sig = &self.index.fns[fid.0 as usize];
-                        for (ai, arg) in self.ast.call_args[args.as_usize()].iter().enumerate() {
-                            self.collect_call_arg_masks(arg.expr, target_sig.params.get(ai), out);
-                        }
-                    }
-                    ResolvedCall::UfcsFn { fid, receiver } => {
-                        let target_sig = &self.index.fns[fid.0 as usize];
-                        self.collect_call_arg_masks(receiver, target_sig.params.first(), out);
-                        for (ai, arg) in self.ast.call_args[args.as_usize()].iter().enumerate() {
-                            self.collect_call_arg_masks(arg.expr, target_sig.params.get(ai + 1), out);
-                        }
-                    }
-                    ResolvedCall::TableMethod { recv, op, .. } => {
-                        if let Some((lid, _)) = self.resolve_place(recv) {
-                            match op {
-                                TableOp::Count => Self::merge_access(out, lid, u64::MAX, 0),
-                                TableOp::Get => Self::merge_access(out, lid, u64::MAX, 0),
-                                TableOp::Push
-                                | TableOp::Spawn
-                                | TableOp::Destroy
-                                | TableOp::Clear
-                                | TableOp::Reserve
-                                | TableOp::Append
-                                | TableOp::Set => Self::merge_access(out, lid, u64::MAX, u64::MAX),
-                            }
-                        }
-                        for arg in &self.ast.call_args[args.as_usize()] {
-                            self.collect_expr_masks(arg.expr, out);
-                        }
-                    }
-                    _ => {
-                        self.collect_expr_masks(*callee, out);
-                        for arg in &self.ast.call_args[args.as_usize()] {
-                            self.collect_expr_masks(arg.expr, out);
-                        }
-                    }
-                }
-            }
-            ExprKind::Binary(_, l, r) => {
-                self.collect_expr_masks(*l, out);
-                self.collect_expr_masks(*r, out);
-            }
-            ExprKind::Unary(_, inner)
-            | ExprKind::Paren(inner)
-            | ExprKind::Cast(inner, _)
-            | ExprKind::Field(inner, _)
-            | ExprKind::Spawn(inner)
-            | ExprKind::OrReturn(inner, _) => {
-                self.collect_expr_masks(*inner, out);
-            }
-            ExprKind::OrElse(inner, fb) => {
-                self.collect_expr_masks(*inner, out);
-                self.collect_expr_masks(*fb, out);
-            }
-            ExprKind::If { cond, then_stmts, else_stmts } => {
-                self.collect_expr_masks(*cond, out);
-                self.collect_block_masks(*then_stmts, out);
-                self.collect_block_masks(*else_stmts, out);
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_call_arg_masks(
-        &self,
-        aexpr: ExprId,
-        param: Option<&ParamSig>,
-        out: &mut Vec<(LocalId, u64, u64)>,
-    ) {
-        let Some(p) = param else {
-            self.collect_expr_masks(aexpr, out);
-            return;
-        };
-        let aty = self.out.expr_types[aexpr.0 as usize];
-        if let Some((lid, _)) = self.resolve_place(aexpr) {
-            match (&self.tmeta(aty).kind, &self.tmeta(p.ty).kind) {
-                (TypeKind::Table(_), TypeKind::View(_)) => {
-                    let (rm, wm) = self.view_table_masks(aty, p.ty);
-                    Self::merge_access(out, lid, rm, wm);
-                    return;
-                }
-                (TypeKind::Table(_), TypeKind::Table(_)) => {
-                    let wm = if p.mode == ParamMode::Mut { u64::MAX } else { 0 };
-                    Self::merge_access(out, lid, u64::MAX, wm);
-                    return;
-                }
-                (TypeKind::View(vm), TypeKind::View(_)) => {
-                    let mut rm = 0u64;
-                    let mut wm = 0u64;
-                    for (ci, col) in vm.columns.iter().enumerate() {
-                        let bit = 1u64 << (ci & 63);
-                        rm |= bit;
-                        if col.is_mut {
-                            wm |= bit;
-                        }
-                    }
-                    Self::merge_access(out, lid, rm, wm);
-                    return;
-                }
-                _ => {
-                    if p.mode == ParamMode::Mut {
-                        Self::merge_access(out, lid, u64::MAX, u64::MAX);
-                    }
-                    return;
-                }
-            }
-        }
-        self.collect_expr_masks(aexpr, out);
-    }
-
-    fn collect_stmt_masks(&self, sid: StmtId, out: &mut Vec<(LocalId, u64, u64)>) {
-        match &self.ast.stmt(sid).kind {
-            StmtKind::Assign { op, target, value } => {
-                if let ExprKind::Index(col_expr, idx) = self.ast.expr(*target).kind {
-                    match self.out.field_targets[col_expr.0 as usize] {
-                        ResolvedField::TableCol { col_idx, .. }
-                        | ResolvedField::ViewCol { col_idx, .. } => {
-                            if let ExprKind::Field(tbl_base, _) = self.ast.expr(col_expr).kind {
-                                if let Some((lid, _)) = self.resolve_place(tbl_base) {
-                                    let bit = 1u64 << (col_idx & 63);
-                                    let rm = if *op != AssignOp::Assign { bit } else { 0 };
-                                    Self::merge_access(out, lid, rm, bit);
-                                }
-                            }
-                            self.collect_expr_masks(idx, out);
-                        }
-                        _ => self.collect_expr_masks(*target, out),
-                    }
-                } else if let Some((lid, _)) = self.resolve_place(*target) {
-                    let rm = if *op != AssignOp::Assign { u64::MAX } else { 0 };
-                    Self::merge_access(out, lid, rm, u64::MAX);
-                }
-                self.collect_expr_masks(*value, out);
-            }
-            StmtKind::VarDecl { init, .. } => self.collect_expr_masks(*init, out),
-            StmtKind::Expr(e) => self.collect_expr_masks(*e, out),
-            StmtKind::LoopFor { filter, body, .. } | StmtKind::ParLoop { filter, body, .. } => {
-                if let Some(f) = filter {
-                    self.collect_expr_masks(*f, out);
-                }
-                self.collect_block_masks(*body, out);
-            }
-            StmtKind::LoopCond { cond, body } => {
-                self.collect_expr_masks(*cond, out);
-                self.collect_block_masks(*body, out);
-            }
-            StmtKind::LoopInfinite { body }
-            | StmtKind::Unsafe { body }
-            | StmtKind::Profile { body, .. }
-            | StmtKind::Parallel { body }
-            | StmtKind::With { body, .. } => {
-                self.collect_block_masks(*body, out);
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_block_masks(&self, body: IdRange, out: &mut Vec<(LocalId, u64, u64)>) {
-        for &sid in &self.ast.stmt_ids[body.as_usize()] {
-            self.collect_stmt_masks(sid, out);
-        }
-    }
-
-    fn masks_conflict(a: &[(LocalId, u64, u64)], b: &[(LocalId, u64, u64)]) -> bool {
-        for &(la, ra, wa) in a {
-            for &(lb, rb, wb) in b {
-                if la == lb && ((wa & (rb | wb)) | (wb & ra)) != 0 {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn compute_pipeline_batches(&mut self, body: IdRange) {
-        let stmts: Vec<StmtId> = self.ast.stmt_ids[body.as_usize()].to_vec();
-        if stmts.is_empty() {
-            return;
-        }
+    /// Single-pass hazard checking for `parallel:` (error on conflict) and `pipeline` (batch barrier).
+    /// Reuses `self.accesses` populated directly while `check_stmt` runs—zero second AST walk!
+    fn check_hazard_block(&mut self, body: IdRange, is_pipeline: bool) {
+        let stmts = body.as_usize();
+        let prev_track = self.track_accesses;
+        self.track_accesses = true;
+        let base = self.accesses.len();
         let mut batch_start = 0u32;
-        let mut batch_masks: Vec<(LocalId, u64, u64)> = Vec::new();
-        let mut stmt_masks: Vec<(LocalId, u64, u64)> = Vec::new();
-        for (i, sid) in stmts.iter().enumerate() {
-            stmt_masks.clear();
-            self.collect_stmt_masks(*sid, &mut stmt_masks);
-            if i > batch_start as usize && Self::masks_conflict(&batch_masks, &stmt_masks) {
-                self.out.pipeline_batches.push((batch_start, i as u32));
-                batch_start = i as u32;
-                batch_masks.clear();
+        let mut batch_acc_start = base;
+        for i in 0..stmts.len() {
+            let sid = self.ast.stmt_ids[stmts.start + i];
+            let stmt_start = self.accesses.len();
+            self.check_stmt(sid, None);
+            let stmt_end = self.accesses.len();
+            let mut conflict = false;
+            'chk: for p in batch_acc_start..stmt_start {
+                let (la, ra, wa) = self.accesses[p];
+                for c in stmt_start..stmt_end {
+                    let (lb, rb, wb) = self.accesses[c];
+                    if la == lb && ((wa & (rb | wb)) | (wb & ra)) != 0 {
+                        conflict = true;
+                        break 'chk;
+                    }
+                }
             }
-            for &(lid, rm, wm) in &stmt_masks {
-                Self::merge_access(&mut batch_masks, lid, rm, wm);
+            if conflict {
+                if is_pipeline {
+                    self.out.pipeline_batches.push((batch_start, i as u32));
+                    batch_start = i as u32;
+                    batch_acc_start = stmt_start;
+                } else {
+                    self.diags.error(
+                        self.ast.stmt(sid).span,
+                        "data.pipeline.vs-parallel",
+                        "data hazard between parallel branches on the same table or mutable binding",
+                    );
+                }
             }
         }
-        self.out
-            .pipeline_batches
-            .push((batch_start, stmts.len() as u32));
-    }
-
-    fn check_parallel_block(&mut self, body: IdRange) {
-        // `data.pipeline.vs-parallel` & `conc.parallel.safety`: check column/place hazards
-        // across `fn` calls (via `view` signatures) and inline table loops in `parallel:`.
-        let stmts: Vec<StmtId> = self.ast.stmt_ids[body.as_usize()].to_vec();
-        let mut prior_accesses: Vec<(LocalId, u64, u64)> = Vec::new();
-        let mut stmt_accesses: Vec<(LocalId, u64, u64)> = Vec::new();
-        for sid in stmts {
-            self.check_stmt(sid, None);
-            stmt_accesses.clear();
-            self.collect_stmt_masks(sid, &mut stmt_accesses);
-            if Self::masks_conflict(&prior_accesses, &stmt_accesses) {
-                self.diags.error(
-                    self.ast.stmt(sid).span,
-                    "data.pipeline.vs-parallel",
-                    "data hazard between parallel branches on the same table or mutable binding",
-                );
-            }
-            for &(lid, rm, wm) in &stmt_accesses {
-                Self::merge_access(&mut prior_accesses, lid, rm, wm);
-            }
+        if is_pipeline && !stmts.is_empty() {
+            self.out
+                .pipeline_batches
+                .push((batch_start, stmts.len() as u32));
+        }
+        self.track_accesses = prev_track;
+        if !prev_track {
+            self.accesses.truncate(base);
         }
     }
 
@@ -3072,23 +2873,53 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                     self.check_borrow_conflict(lid, None, true, span);
+                    if self.track_accesses {
+                        self.accesses.push((lid, 0, u64::MAX));
+                    }
                     return info.ty;
                 }
             }
         }
         let lhs_ty = self.check_expr(target, None);
-        // Check per-column `mut` permission on `view` column writes (`data.view.usage`).
+        // Check per-column `mut` permission on `view` column writes (`data.view.usage`)
+        // and upgrade the column access entry from read to write when tracking hazards.
         let mut is_view_col_write = false;
+        let mut is_col_write = false;
         if let ExprKind::Index(col_expr, _) = self.ast.expr(target).kind {
-            if let ResolvedField::ViewCol { is_mut, .. } = self.out.field_targets[col_expr.0 as usize] {
-                is_view_col_write = true;
-                if !is_mut {
-                    self.diags.error(
-                        span,
-                        "data.view.usage",
-                        "cannot write to read-only column in `view` (declare field with `mut`)",
-                    );
+            match self.out.field_targets[col_expr.0 as usize] {
+                ResolvedField::ViewCol { col_idx, is_mut, .. } => {
+                    is_view_col_write = true;
+                    is_col_write = true;
+                    if !is_mut {
+                        self.diags.error(
+                            span,
+                            "data.view.usage",
+                            "cannot write to read-only column in `view` (declare field with `mut`)",
+                        );
+                    }
+                    if self.track_accesses {
+                        if let Some(last) = self.accesses.last_mut() {
+                            let bit = 1u64 << (col_idx & 63);
+                            if is_plain_assign {
+                                last.1 &= !bit;
+                            }
+                            last.2 |= bit;
+                        }
+                    }
                 }
+                ResolvedField::TableCol { col_idx, .. } => {
+                    is_col_write = true;
+                    if self.track_accesses {
+                        if let Some(last) = self.accesses.last_mut() {
+                            let bit = 1u64 << (col_idx & 63);
+                            if is_plain_assign {
+                                last.1 &= !bit;
+                            }
+                            last.2 |= bit;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         // Check slice mutability on `s[i] = v` (`types.slice`).
@@ -3114,6 +2945,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_not_moved(lid, span);
             }
             self.check_borrow_conflict(lid, field, true, span);
+            if self.track_accesses && !is_col_write {
+                self.accesses
+                    .push((lid, if is_plain_assign { 0 } else { u64::MAX }, u64::MAX));
+            }
         }
         lhs_ty
     }
@@ -3153,7 +2988,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if let Some(lid) = self.lookup_local(*sym) {
                     self.check_not_moved(lid, span);
                     self.out.expr_locals[eid.0 as usize] = Some(lid);
-                    self.out.locals[lid.0 as usize].ty
+                    let lty = self.out.locals[lid.0 as usize].ty;
+                    if self.track_accesses
+                        && !matches!(self.tmeta(lty).kind, TypeKind::Table(_) | TypeKind::View(_))
+                    {
+                        self.accesses.push((lid, u64::MAX, 0));
+                    }
+                    lty
                 } else if let Some(&(cty, cval)) = self.index.consts.get(sym) {
                     self.out.expr_consts[eid.0 as usize] = Some(cval);
                     cty
@@ -3202,9 +3043,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let bty = self.check_expr(*base, None);
                 // Table / View column indexing: `t.col[i]` or `v.col[i]`!
                 match self.out.field_targets[base.0 as usize] {
-                    ResolvedField::TableCol { col_ty, .. }
-                    | ResolvedField::ViewCol { col_ty, .. } => {
+                    ResolvedField::TableCol { col_idx, col_ty, .. }
+                    | ResolvedField::ViewCol { col_idx, col_ty, .. } => {
                         self.check_expr(*idx, Some(TypeId::U32));
+                        if self.track_accesses {
+                            if let ExprKind::Field(tbl_base, _) = self.ast.expr(*base).kind {
+                                if let Some((lid, _)) = self.resolve_place(tbl_base) {
+                                    self.accesses.push((lid, 1u64 << (col_idx & 63), 0));
+                                }
+                            }
+                        }
                         col_ty
                     }
                     _ => {
@@ -3874,6 +3722,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             format!("structural table mutation `.{mname}` is forbidden inside `simd loop`"),
                         );
                     }
+                    if self.track_accesses {
+                        if let Some((lid, _)) = self.resolve_place(base) {
+                            let wm = if matches!(mname, "count" | "get") { 0 } else { u64::MAX };
+                            self.accesses.push((lid, u64::MAX, wm));
+                        }
+                    }
                     match mname {
                         "push" if arg_list.len() == 1 => {
                             self.check_expr(arg_list[0].expr, Some(tm.row_ty));
@@ -4211,6 +4065,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 call_borrows[cb_len] = (lid, field, true, None);
                                 cb_len += 1;
                             }
+                            if self.track_accesses {
+                                self.accesses.push((lid, u64::MAX, u64::MAX));
+                            }
                         }
                         ParamMode::Borrow => {
                             let view_has_mut = matches!(&self.tmeta(p.ty).kind, TypeKind::View(vm) if vm.has_mut());
@@ -4250,6 +4107,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if cb_len < 16 {
                                 call_borrows[cb_len] = (lid, field, view_has_mut, view_mask);
                                 cb_len += 1;
+                            }
+                            if self.track_accesses {
+                                let (rm, wm) = match view_mask {
+                                    Some(m) => m,
+                                    None => match &self.tmeta(p.ty).kind {
+                                        TypeKind::View(vm) => {
+                                            let mut r = 0u64;
+                                            let mut w = 0u64;
+                                            for (ci, col) in vm.columns.iter().enumerate() {
+                                                let bit = 1u64 << (ci & 63);
+                                                r |= bit;
+                                                if col.is_mut {
+                                                    w |= bit;
+                                                }
+                                            }
+                                            (r, w)
+                                        }
+                                        _ => (u64::MAX, 0),
+                                    },
+                                };
+                                self.accesses.push((lid, rm, wm));
                             }
                         }
                     }
