@@ -82,7 +82,7 @@ function resolveBinary(workspaceRoot) {
   }
 
   const ext = process.platform === 'win32' ? '.exe' : '';
-  const bin = `neolang${ext}`;
+  const bin = `neoc${ext}`;
   const roots = [];
   if (workspaceRoot) roots.push(workspaceRoot);
   try {

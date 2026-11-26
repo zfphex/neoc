@@ -1,991 +1,972 @@
-use crate::token::{TokenKind, Tokens};
+//! Lexer implementing `spec/02_lexical_structure.typ` (Core v1):
+//! - UTF-8 source, ASCII identifiers/keywords (`lex.encoding`)
+//! - LF and CRLF line endings (`lex.newline`)
+//! - 32-level off-side indentation stack with delimiter depth suppression (`lex.indent.*`)
+//! - SoA `Tokens` storage reusable inside `WorkerScratch`
+//! - Fast column-0 byte scanner for Pass 1 (skips indented bodies without tokenizing)
 
-#[cfg(target_arch = "aarch64")]
-use std::arch::aarch64::*;
+use crate::span::{DiagBag, FileId, Span};
 
-const IS_SPACE: u8 = 1;
-const IS_IDENT_START: u8 = 2;
-const IS_IDENT_BODY: u8 = 4;
-const IS_DIGIT: u8 = 8;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TokKind {
+    // Layout & EOF
+    Newline,
+    Indent,
+    Dedent,
+    Eof,
 
-#[allow(dead_code)]
-const CLASS_OTHER: u8 = 0;
-const CLASS_IDENT: u8 = 1;
-const CLASS_DIGIT: u8 = 2;
-const CLASS_NEWLINE: u8 = 3;
-const CLASS_COMMENT: u8 = 4;
-const CLASS_STRING: u8 = 5;
-const CLASS_COLON: u8 = 6;
-const CLASS_LPAREN: u8 = 7;
-const CLASS_RPAREN: u8 = 8;
-const CLASS_COMMA: u8 = 9;
-const CLASS_LBRACE: u8 = 10;
-const CLASS_RBRACE: u8 = 11;
-const CLASS_LBRACKET: u8 = 12;
-const CLASS_RBRACKET: u8 = 13;
+    // Identifiers & Literals
+    Ident,
+    Underscore,
+    IntLit,
+    FloatLit,
+    StrLit,
 
-const BYTE_CLASS: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut i = 0;
-    while i < 256 {
-        let b = i as u8;
-        if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' {
-            table[i] = CLASS_IDENT;
-        } else if b >= b'0' && b <= b'9' {
-            table[i] = CLASS_DIGIT;
-        } else if b == b'\n' {
-            table[i] = CLASS_NEWLINE;
-        } else if b == b'#' {
-            table[i] = CLASS_COMMENT;
-        } else if b == b'"' {
-            table[i] = CLASS_STRING;
-        } else if b == b':' {
-            table[i] = CLASS_COLON;
-        } else if b == b'(' {
-            table[i] = CLASS_LPAREN;
-        } else if b == b')' {
-            table[i] = CLASS_RPAREN;
-        } else if b == b',' {
-            table[i] = CLASS_COMMA;
-        } else if b == b'{' {
-            table[i] = CLASS_LBRACE;
-        } else if b == b'}' {
-            table[i] = CLASS_RBRACE;
-        } else if b == b'[' {
-            table[i] = CLASS_LBRACKET;
-        } else if b == b']' {
-            table[i] = CLASS_RBRACKET;
-        }
-        i += 1;
+    // Keywords: Declarations
+    KwUse,
+    KwFn,
+    KwConst,
+    KwStruct,
+    KwEnum,
+    KwFlags,
+    KwView,
+    KwPipeline,
+    KwExtern,
+
+    // Keywords: Control Flow
+    KwIf,
+    KwElse,
+    KwMatch,
+    KwLoop,
+    KwIn,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwDefer,
+    KwWith,
+    KwUnsafe,
+
+    // Keywords: Error Handling
+    KwOrReturn,
+    KwOrElse,
+
+    // Keywords: Ownership & Views
+    KwMut,
+    KwOwn,
+    KwFrom,
+    KwAs,
+    KwSet,
+
+    // Keywords: Data & Concurrency
+    KwWhere,
+    KwSimd,
+    KwSpawn,
+    KwParallel,
+    KwPar,
+
+    // Keywords: Diagnostics & Literals
+    KwProfile,
+    KwTrue,
+    KwFalse,
+
+    // Arithmetic & Bitwise
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
+
+    // Logical & Comparison
+    AndAnd,
+    OrOr,
+    Bang,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+
+    // Assignment
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+
+    // Delimiters & Structural
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Colon,
+    Comma,
+    Dot,
+    DotDot,
+    Arrow,
+    Question,
+    At,
+}
+
+/// Compact 12-byte token record in a single contiguous vector (1 push, 1 cache line).
+#[derive(Clone, Copy, Debug)]
+pub struct Tok {
+    pub start: u32,
+    pub end: u32,
+    pub kind: TokKind,
+}
+
+/// Contiguous token stream reusable inside `WorkerScratch`.
+#[derive(Debug, Default)]
+pub struct Tokens {
+    pub items: Vec<Tok>,
+}
+
+impl Tokens {
+    pub fn new() -> Self {
+        Self::default()
     }
-    table
-};
 
-const CHAR_KIND: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut i = 0;
-    while i < 256 {
-        let b = i as u8;
-        if b == b' ' || b == b'\t' || b == b'\r' {
-            table[i] |= IS_SPACE;
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
         }
-        if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' {
-            table[i] |= IS_IDENT_START | IS_IDENT_BODY;
-        }
-        if b >= b'0' && b <= b'9' {
-            table[i] |= IS_DIGIT | IS_IDENT_BODY;
-        }
-        i += 1;
     }
-    table
-};
 
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn scan_ident_neon(bytes: *const u8, mut offset: usize, len: usize) -> usize {
-    unsafe {
-        let lower_min = vdup_n_u8(b'a');
-        let lower_max = vdup_n_u8(b'z');
-        let upper_min = vdup_n_u8(b'A');
-        let upper_max = vdup_n_u8(b'Z');
-        let digit_min = vdup_n_u8(b'0');
-        let digit_max = vdup_n_u8(b'9');
-        let underscore = vdup_n_u8(b'_');
+    #[inline]
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
 
-        while offset + 8 <= len {
-            let v = vld1_u8(bytes.add(offset));
-            let is_lower = vand_u8(vcge_u8(v, lower_min), vcle_u8(v, lower_max));
-            let is_upper = vand_u8(vcge_u8(v, upper_min), vcle_u8(v, upper_max));
-            let is_digit = vand_u8(vcge_u8(v, digit_min), vcle_u8(v, digit_max));
-            let is_under = vceq_u8(v, underscore);
-            let is_ident = vorr_u8(vorr_u8(is_lower, is_upper), vorr_u8(is_digit, is_under));
-            let not_ident = vmvn_u8(is_ident);
-            let mask = vget_lane_u64(vreinterpret_u64_u8(not_ident), 0);
-            if mask == 0 {
-                offset += 8;
-            } else {
-                let non_ident_idx = (mask.trailing_zeros() / 8) as usize;
-                return offset + non_ident_idx;
-            }
-        }
-        offset
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn push(&mut self, kind: TokKind, start: u32, end: u32) {
+        self.items.push(Tok { start, end, kind });
+    }
+
+    #[inline]
+    pub fn kind(&self, idx: usize) -> TokKind {
+        self.items[idx].kind
+    }
+
+    #[inline]
+    pub fn get_kind(&self, idx: usize) -> TokKind {
+        self.items.get(idx).map(|t| t.kind).unwrap_or(TokKind::Eof)
+    }
+
+    #[inline]
+    pub fn start(&self, idx: usize) -> u32 {
+        self.items[idx].start
+    }
+
+    #[inline]
+    pub fn end(&self, idx: usize) -> u32 {
+        self.items[idx].end
+    }
+
+    #[inline]
+    pub fn span(&self, idx: usize, file: FileId) -> Span {
+        let t = self.items[idx];
+        Span::new(file, t.start, t.end)
+    }
+
+    #[inline]
+    pub fn last_kind(&self) -> Option<TokKind> {
+        self.items.last().map(|t| t.kind)
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-#[inline(always)]
-fn scan_ident_swar(bytes: &[u8], mut offset: usize) -> usize {
-    while offset + 8 <= bytes.len() {
-        let b = &bytes[offset..offset + 8];
-        if (CHAR_KIND[b[0] as usize] & CHAR_KIND[b[1] as usize] & CHAR_KIND[b[2] as usize] & CHAR_KIND[b[3] as usize]
-            & CHAR_KIND[b[4] as usize] & CHAR_KIND[b[5] as usize] & CHAR_KIND[b[6] as usize] & CHAR_KIND[b[7] as usize]
-            & IS_IDENT_BODY) != 0 {
-            offset += 8;
+/// 256-byte ASCII identifier continuation LUT (`a-z`, `A-Z`, `0-9`, `_`).
+const IDENT_CONT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = b'a';
+    while b <= b'z' {
+        t[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'Z' {
+        t[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] = true;
+        b += 1;
+    }
+    t[b'_' as usize] = true;
+    t
+};
+
+/// Lexes `src[range]` into `out` starting at byte offset `base_offset`.
+///
+/// `base_indent` specifies the indentation column of the enclosing block
+/// (use `0` for top-level files; for a lazy function body slice starting on its
+/// first indented line, pass the parent's column—typically `0`—so the lexer
+/// emits `INDENT` on entry and matching `DEDENT` at EOF).
+pub fn lex_slice(
+    full_src: &str,
+    byte_start: u32,
+    byte_end: u32,
+    file: FileId,
+    base_indent: u16,
+    out: &mut Tokens,
+    diags: &mut DiagBag,
+) {
+    out.clear();
+    let bytes = full_src.as_bytes();
+    let end = (byte_end as usize).min(bytes.len());
+    let mut i = byte_start as usize;
+
+    let mut indent_stack = [0u16; 33];
+    indent_stack[0] = base_indent;
+    let mut indent_top: usize = 0;
+    let mut paren_depth: u32 = 0;
+    let mut at_line_start = true;
+
+    while i < end {
+        if at_line_start {
+            // Measure leading horizontal whitespace on a new logical line (fast 4-space stride).
+            let line_start = i;
+            let mut col: u16 = 0;
+            while i + 4 <= end
+                && bytes[i] == b' '
+                && bytes[i + 1] == b' '
+                && bytes[i + 2] == b' '
+                && bytes[i + 3] == b' '
+            {
+                col = col.saturating_add(4);
+                i += 4;
+            }
+            while i < end {
+                match bytes[i] {
+                    b' ' => {
+                        col = col.saturating_add(1);
+                        i += 1;
+                    }
+                    b'\t' => {
+                        col = col.saturating_add(4);
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if i >= end {
+                break;
+            }
+            // Blank lines and comment-only lines do not affect indentation (`lex.comment`).
+            if bytes[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\r' {
+                i += 1;
+                if i < end && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'#' {
+                while i < end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < end {
+                    i += 1;
+                }
+                continue;
+            }
+
+            at_line_start = false;
+
+            if paren_depth == 0 {
+                let top_col = indent_stack[indent_top];
+                if col > top_col {
+                    if indent_top + 1 >= indent_stack.len() {
+                        diags.error(
+                            Span::new(file, line_start as u32, i as u32),
+                            "lex.indent.stack",
+                            "maximum indentation depth of 32 exceeded",
+                        );
+                    } else {
+                        indent_top += 1;
+                        indent_stack[indent_top] = col;
+                        out.push(TokKind::Indent, line_start as u32, i as u32);
+                    }
+                } else if col < top_col {
+                    while indent_top > 0 && indent_stack[indent_top] > col {
+                        indent_top -= 1;
+                        out.push(TokKind::Dedent, line_start as u32, i as u32);
+                    }
+                    if indent_stack[indent_top] != col {
+                        diags.error(
+                            Span::new(file, line_start as u32, i as u32),
+                            "lex.indent.stack",
+                            format!(
+                                "inconsistent dedent to column {col}; expected column {}",
+                                indent_stack[indent_top]
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Fast inline horizontal whitespace skip (avoids outer loop + jump table on ~30% of bytes).
+        while i < end && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+
+        let b = bytes[i];
+        match b {
+            b'\t' => {
+                i += 1;
+            }
+            b'#' => {
+                while i < end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\n' | b'\r' => {
+                let start = i as u32;
+                if b == b'\r' && i + 1 < end && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                if paren_depth == 0 {
+                    // Avoid duplicate consecutive Newline tokens.
+                    if !matches!(
+                        out.last_kind(),
+                        None | Some(TokKind::Newline | TokKind::Indent | TokKind::Dedent)
+                    ) {
+                        out.push(TokKind::Newline, start, i as u32);
+                    }
+                    at_line_start = true;
+                }
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                i += 1;
+                while i < end && IDENT_CONT[bytes[i] as usize] {
+                    i += 1;
+                }
+                let word = &bytes[start..i];
+                let kind = classify_ident(word);
+                out.push(kind, start as u32, i as u32);
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                if b == b'0'
+                    && i + 1 < end
+                    && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+                {
+                    let prefix = bytes[i + 1];
+                    i += 2;
+                    let digits_start = i;
+                    match prefix {
+                        b'x' | b'X' => {
+                            while i < end && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                                i += 1;
+                            }
+                        }
+                        b'b' | b'B' => {
+                            while i < end && matches!(bytes[i], b'0' | b'1' | b'_') {
+                                i += 1;
+                            }
+                        }
+                        _ => {
+                            while i < end && matches!(bytes[i], b'0'..=b'7' | b'_') {
+                                i += 1;
+                            }
+                        }
+                    }
+                    if i == digits_start {
+                        diags.error(
+                            Span::new(file, start as u32, i as u32),
+                            "lex.lit.int",
+                            "expected digits after integer base prefix",
+                        );
+                    }
+                    out.push(TokKind::IntLit, start as u32, i as u32);
+                } else {
+                    i += 1;
+                    while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    // `lex.lit.float`: requires digits on both sides of `.` so `0..10` lexes cleanly.
+                    if i + 1 < end && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                        i += 2;
+                        while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        if i < end && matches!(bytes[i], b'e' | b'E') {
+                            let exp_start = i;
+                            i += 1;
+                            if i < end && matches!(bytes[i], b'+' | b'-') {
+                                i += 1;
+                            }
+                            let d_start = i;
+                            while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                                i += 1;
+                            }
+                            if i == d_start {
+                                diags.error(
+                                    Span::new(file, exp_start as u32, i as u32),
+                                    "lex.lit.float",
+                                    "expected exponent digits in float literal",
+                                );
+                            }
+                        }
+                        out.push(TokKind::FloatLit, start as u32, i as u32);
+                    } else {
+                        out.push(TokKind::IntLit, start as u32, i as u32);
+                    }
+                }
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < end {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 2;
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\n' => break,
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    diags.error(
+                        Span::new(file, start as u32, i.min(end) as u32),
+                        "lex.lit.str",
+                        "unterminated string literal",
+                    );
+                }
+                out.push(TokKind::StrLit, start as u32, i.min(end) as u32);
+            }
+            b'(' => {
+                paren_depth += 1;
+                out.push(TokKind::LParen, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                out.push(TokKind::RParen, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'[' => {
+                paren_depth += 1;
+                out.push(TokKind::LBracket, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b']' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                out.push(TokKind::RBracket, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'{' => {
+                paren_depth += 1;
+                out.push(TokKind::LBrace, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'}' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                out.push(TokKind::RBrace, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b':' => {
+                out.push(TokKind::Colon, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b',' => {
+                out.push(TokKind::Comma, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'?' => {
+                out.push(TokKind::Question, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'@' => {
+                out.push(TokKind::At, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'~' => {
+                out.push(TokKind::Tilde, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'^' => {
+                out.push(TokKind::Caret, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'%' => {
+                out.push(TokKind::Percent, i as u32, (i + 1) as u32);
+                i += 1;
+            }
+            b'.' => {
+                if i + 1 < end && bytes[i + 1] == b'.' {
+                    out.push(TokKind::DotDot, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Dot, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'+' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::PlusEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Plus, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'-' => {
+                if i + 1 < end && bytes[i + 1] == b'>' {
+                    out.push(TokKind::Arrow, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::MinusEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Minus, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'*' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::StarEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Star, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'/' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::SlashEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Slash, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'=' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::EqEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Eq, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'!' => {
+                if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::BangEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Bang, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if i + 1 < end && bytes[i + 1] == b'<' {
+                    out.push(TokKind::Shl, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::LtEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Lt, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < end && bytes[i + 1] == b'>' {
+                    out.push(TokKind::Shr, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'=' {
+                    out.push(TokKind::GtEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Gt, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'&' => {
+                if i + 1 < end && bytes[i + 1] == b'&' {
+                    out.push(TokKind::AndAnd, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Amp, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            b'|' => {
+                if i + 1 < end && bytes[i + 1] == b'|' {
+                    out.push(TokKind::OrOr, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Pipe, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
+            }
+            _ => {
+                diags.error(
+                    Span::new(file, i as u32, (i + 1) as u32),
+                    "lex.encoding",
+                    format!("unexpected character `{}`", b as char),
+                );
+                i += 1;
+            }
+        }
+    }
+
+    // Ensure logical line termination before closing dedents.
+    if !matches!(
+        out.last_kind(),
+        None | Some(TokKind::Newline | TokKind::Indent | TokKind::Dedent)
+    ) {
+        out.push(TokKind::Newline, end as u32, end as u32);
+    }
+
+    // `lex.indent.eof`: emit one DEDENT for every remaining open level.
+    while indent_top > 0 {
+        indent_top -= 1;
+        out.push(TokKind::Dedent, end as u32, end as u32);
+    }
+    out.push(TokKind::Eof, end as u32, end as u32);
+}
+
+#[inline]
+fn classify_ident(w: &[u8]) -> TokKind {
+    match w.len() {
+        1 => {
+            if w[0] == b'_' {
+                TokKind::Underscore
+            } else {
+                TokKind::Ident
+            }
+        }
+        2 => match w {
+            b"fn" => TokKind::KwFn,
+            b"if" => TokKind::KwIf,
+            b"in" => TokKind::KwIn,
+            b"as" => TokKind::KwAs,
+            _ => TokKind::Ident,
+        },
+        3 => match w {
+            b"mut" => TokKind::KwMut,
+            b"use" => TokKind::KwUse,
+            b"own" => TokKind::KwOwn,
+            b"set" => TokKind::KwSet,
+            b"par" => TokKind::KwPar,
+            _ => TokKind::Ident,
+        },
+        4 => match w {
+            b"else" => TokKind::KwElse,
+            b"loop" => TokKind::KwLoop,
+            b"simd" => TokKind::KwSimd,
+            b"true" => TokKind::KwTrue,
+            b"enum" => TokKind::KwEnum,
+            b"view" => TokKind::KwView,
+            b"with" => TokKind::KwWith,
+            b"from" => TokKind::KwFrom,
+            _ => TokKind::Ident,
+        },
+        5 => match w {
+            b"match" => TokKind::KwMatch,
+            b"false" => TokKind::KwFalse,
+            b"break" => TokKind::KwBreak,
+            b"const" => TokKind::KwConst,
+            b"flags" => TokKind::KwFlags,
+            b"defer" => TokKind::KwDefer,
+            b"where" => TokKind::KwWhere,
+            b"spawn" => TokKind::KwSpawn,
+            _ => TokKind::Ident,
+        },
+        6 => match w {
+            b"return" => TokKind::KwReturn,
+            b"struct" => TokKind::KwStruct,
+            b"extern" => TokKind::KwExtern,
+            b"unsafe" => TokKind::KwUnsafe,
+            _ => TokKind::Ident,
+        },
+        7 => match w {
+            b"or_else" => TokKind::KwOrElse,
+            b"profile" => TokKind::KwProfile,
+            _ => TokKind::Ident,
+        },
+        8 => match w {
+            b"continue" => TokKind::KwContinue,
+            b"pipeline" => TokKind::KwPipeline,
+            b"parallel" => TokKind::KwParallel,
+            _ => TokKind::Ident,
+        },
+        9 => {
+            if w == b"or_return" {
+                TokKind::KwOrReturn
+            } else {
+                TokKind::Ident
+            }
+        }
+        _ => TokKind::Ident,
+    }
+}
+
+/// Parses a Neolang integer literal token slice (`123`, `1_000`, `0xff`, `0b1010`, `0o77`)
+/// into `i128` per `lex.lit.int`. Fast-paths short decimal literals in 64-bit registers.
+#[inline]
+pub fn parse_int_literal(text: &str) -> Result<i128, &'static str> {
+    let bytes = text.as_bytes();
+    // Ultra-fast 64-bit path for common decimal literals (99.9% of literals in real code).
+    if !bytes.is_empty()
+        && bytes.len() <= 18
+        && !(bytes.len() >= 2 && bytes[0] == b'0' && !bytes[1].is_ascii_digit())
+    {
+        let mut acc: u64 = 0;
+        let mut ok = true;
+        for &b in bytes {
+            if b.is_ascii_digit() {
+                acc = acc * 10 + (b - b'0') as u64;
+            } else if b == b'_' {
+                continue;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Ok(acc as i128);
+        }
+    }
+    parse_int_literal_slow(bytes)
+}
+
+#[cold]
+fn parse_int_literal_slow(bytes: &[u8]) -> Result<i128, &'static str> {
+    let (radix, start) = if bytes.len() >= 2 && bytes[0] == b'0' {
+        match bytes[1] {
+            b'x' | b'X' => (16i128, 2),
+            b'b' | b'B' => (2i128, 2),
+            b'o' | b'O' => (8i128, 2),
+            _ => (10i128, 0),
+        }
+    } else {
+        (10i128, 0)
+    };
+    let mut acc: i128 = 0;
+    for &b in &bytes[start..] {
+        if b == b'_' {
+            continue;
+        }
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as i128,
+            b'a'..=b'f' => (b - b'a' + 10) as i128,
+            b'A'..=b'F' => (b - b'A' + 10) as i128,
+            _ => return Err("invalid digit in integer literal"),
+        };
+        if digit >= radix {
+            return Err("digit out of range for base");
+        }
+        acc = acc
+            .checked_mul(radix)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or("integer literal overflows i128")?;
+    }
+    Ok(acc)
+}
+
+/// Parses a Neolang float literal token slice (stripping `_`) into `f64`.
+pub fn parse_float_literal(text: &str) -> Result<f64, &'static str> {
+    if !text.as_bytes().contains(&b'_') {
+        text.parse::<f64>().map_err(|_| "invalid float literal")
+    } else {
+        let clean: String = text.chars().filter(|&c| c != '_').collect();
+        clean.parse::<f64>().map_err(|_| "invalid float literal")
+    }
+}
+
+/// Unescapes a Neolang string literal token slice (including surrounding `"`).
+pub fn unescape_string_literal(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('0') => out.push('\0'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('%') => {
+                    out.push('\\');
+                    out.push('%');
+                }
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Fast SWAR/slice newline finder starting from `pos`. Returns index of `\n` or `bytes.len()`.
+#[inline]
+pub fn find_newline(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    let len = bytes.len();
+    // 8-byte SWAR scan for 0x0A ('\n')
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        let x = word ^ NL;
+        let has_zero = x.wrapping_sub(LO) & !x & HI;
+        if has_zero != 0 {
+            let tz = if cfg!(target_endian = "little") {
+                has_zero.trailing_zeros() >> 3
+            } else {
+                has_zero.leading_zeros() >> 3
+            };
+            return i + (tz as usize);
+        }
+        i += 8;
+    }
+    while i < len {
+        if bytes[i] == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Skips an indented top-level block starting at `body_start` (immediately after
+/// the header's `\n`) at raw memory-bandwidth speed without tokenizing it.
+/// Returns the byte offset of the first non-blank, non-comment column-0 line
+/// (or `bytes.len()`).
+#[inline]
+pub fn skip_indented_body(bytes: &[u8], mut pos: usize) -> usize {
+    let len = bytes.len();
+    while pos < len {
+        let b = bytes[pos];
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'#' {
+            let nl = find_newline(bytes, pos);
+            pos = if nl < len { nl + 1 } else { len };
         } else {
             break;
         }
     }
-    offset
+    pos
 }
 
-pub struct Lexer<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    line: u32,
-    indent_stack: [usize; 32],
-    indent_depth: usize,
-    at_line_start: bool,
-    base_offset: u32,
-    paren_depth: usize,
-}
+/// Splits a large source buffer into `num_chunks` byte ranges aligned on
+/// column-0 top-level declaration boundaries (never splitting inside a body or
+/// between an `@attr` and its declaration).
+pub fn split_top_level_chunks(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
+    let len = bytes.len();
+    if len == 0 || num_chunks <= 1 {
+        return vec![(0, len)];
+    }
+    let chunk_size = len / num_chunks;
+    if chunk_size < 4096 {
+        return vec![(0, len)];
+    }
 
-const FN_U16: u16 = u16::from_le_bytes(*b"fn");
-const IF_U16: u16 = u16::from_le_bytes(*b"if");
-const IN_U16: u16 = u16::from_le_bytes(*b"in");
-const AS_U16: u16 = u16::from_le_bytes(*b"as");
+    let mut bounds = Vec::with_capacity(num_chunks + 1);
+    bounds.push(0usize);
 
-const USE_U32: u32 = (b'u' as u32) | ((b's' as u32) << 8) | ((b'e' as u32) << 16);
-const MUT_U32: u32 = (b'm' as u32) | ((b'u' as u32) << 8) | ((b't' as u32) << 16);
-const REF_U32: u32 = (b'r' as u32) | ((b'e' as u32) << 8) | ((b'f' as u32) << 16);
-const OWN_U32: u32 = (b'o' as u32) | ((b'w' as u32) << 8) | ((b'n' as u32) << 16);
-const SYS_U32: u32 = (b's' as u32) | ((b'y' as u32) << 8) | ((b's' as u32) << 16);
-const GPU_U32: u32 = (b'g' as u32) | ((b'p' as u32) << 8) | ((b'u' as u32) << 16);
-const SET_U32: u32 = (b's' as u32) | ((b'e' as u32) << 8) | ((b't' as u32) << 16);
-const PAR_U32: u32 = (b'p' as u32) | ((b'a' as u32) << 8) | ((b'r' as u32) << 16);
-
-const ELSE_U32: u32 = u32::from_le_bytes(*b"else");
-const LOOP_U32: u32 = u32::from_le_bytes(*b"loop");
-const TRUE_U32: u32 = u32::from_le_bytes(*b"true");
-const ENUM_U32: u32 = u32::from_le_bytes(*b"enum");
-const VIEW_U32: u32 = u32::from_le_bytes(*b"view");
-const BIND_U32: u32 = u32::from_le_bytes(*b"bind");
-const WITH_U32: u32 = u32::from_le_bytes(*b"with");
-const FROM_U32: u32 = u32::from_le_bytes(*b"from");
-
-const BREAK_U64: u64 = (u32::from_le_bytes(*b"brea") as u64) | ((b'k' as u64) << 32);
-const CONST_U64: u64 = (u32::from_le_bytes(*b"cons") as u64) | ((b't' as u64) << 32);
-const MATCH_U64: u64 = (u32::from_le_bytes(*b"matc") as u64) | ((b'h' as u64) << 32);
-const FALSE_U64: u64 = (u32::from_le_bytes(*b"fals") as u64) | ((b'e' as u64) << 32);
-const TABLE_U64: u64 = (u32::from_le_bytes(*b"tabl") as u64) | ((b'e' as u64) << 32);
-const PROTO_U64: u64 = (u32::from_le_bytes(*b"prot") as u64) | ((b'o' as u64) << 32);
-const WHERE_U64: u64 = (u32::from_le_bytes(*b"wher") as u64) | ((b'e' as u64) << 32);
-const SCOPE_U64: u64 = (u32::from_le_bytes(*b"scop") as u64) | ((b'e' as u64) << 32);
-const SPAWN_U64: u64 = (u32::from_le_bytes(*b"spaw") as u64) | ((b'n' as u64) << 32);
-const READS_U64: u64 = (u32::from_le_bytes(*b"read") as u64) | ((b's' as u64) << 32);
-const FLAGS_U64: u64 = (u32::from_le_bytes(*b"flag") as u64) | ((b's' as u64) << 32);
-const DEFER_U64: u64 = (u32::from_le_bytes(*b"defe") as u64) | ((b'r' as u64) << 32);
-
-const BORROW_U64: u64 = (u32::from_le_bytes(*b"borr") as u64) | ((u16::from_le_bytes(*b"ow") as u64) << 32);
-const STRUCT_U64: u64 = (u32::from_le_bytes(*b"stru") as u64) | ((u16::from_le_bytes(*b"ct") as u64) << 32);
-const RETURN_U64: u64 = (u32::from_le_bytes(*b"retu") as u64) | ((u16::from_le_bytes(*b"rn") as u64) << 32);
-const WRITES_U64: u64 = (u32::from_le_bytes(*b"writ") as u64) | ((u16::from_le_bytes(*b"es") as u64) << 32);
-const PROFILE_U64: u64 = (u32::from_le_bytes(*b"prof") as u64) | ((u16::from_le_bytes(*b"il") as u64) << 32) | ((b'e' as u64) << 48);
-const OR_ELSE_U64: u64 = (u32::from_le_bytes(*b"or_e") as u64) | ((u16::from_le_bytes(*b"ls") as u64) << 32) | ((b'e' as u64) << 48);
-
-const CONTINUE_U64: u64 = u64::from_le_bytes(*b"continue");
-const PARALLEL_U64: u64 = u64::from_le_bytes(*b"parallel");
-const PIPELINE_U64: u64 = u64::from_le_bytes(*b"pipeline");
-const OR_RETURN_PREFIX_U64: u64 = u64::from_le_bytes(*b"or_retur");
-
-const TOP_LEVEL_KEYWORDS: [&[u8]; 11] = [
-    b"fn",
-    b"struct",
-    b"enum",
-    b"flags",
-    b"table",
-    b"sys",
-    b"view",
-    b"proto",
-    b"bind",
-    b"use",
-    b"pipeline",
-];
-
-#[inline(always)]
-fn is_top_level_declaration_start(bytes: &[u8]) -> bool {
-    for kw in TOP_LEVEL_KEYWORDS.iter() {
-        if bytes.starts_with(kw) {
-            let next_byte = bytes.get(kw.len()).copied();
-            if next_byte == Some(b' ') || next_byte == Some(b'\t') {
-                return true;
-            }
+    for k in 1..num_chunks {
+        let approx = k * chunk_size;
+        let prev = *bounds.last().unwrap();
+        if approx <= prev {
+            continue;
         }
+        // Advance to next newline, then scan forward to a column-0 non-attribute item start.
+        let mut p = find_newline(bytes, approx);
+        if p < len {
+            p += 1;
+        }
+        while p < len {
+            let b = bytes[p];
+            // Only split at a column-0 non-whitespace, non-comment, non-attribute line
+            // whose previous non-blank line was NOT an attribute (`@`).
+            if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' && b != b'#' && b != b'@' {
+                // Check if this is safe (not immediately preceded by `@` attribute line).
+                if !prev_line_is_attr(bytes, p) {
+                    break;
+                }
+            }
+            let nl = find_newline(bytes, p);
+            p = if nl < len { nl + 1 } else { len };
+        }
+        if p > prev && p < len {
+            bounds.push(p);
+        }
+    }
+    bounds.push(len);
+
+    bounds.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+fn prev_line_is_attr(bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return false;
+    }
+    let mut end = pos;
+    while end > 0 {
+        // Step back over '\n' (and optional '\r')
+        let mut line_end = end - 1;
+        if line_end > 0 && bytes[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        let mut line_start = line_end;
+        while line_start > 0 && bytes[line_start - 1] != b'\n' {
+            line_start -= 1;
+        }
+        let line = &bytes[line_start..line_end];
+        if line.is_empty() || line.iter().all(|&b| b == b' ' || b == b'\t') {
+            end = line_start;
+            continue;
+        }
+        return line[0] == b'@';
     }
     false
-}
-
-impl<'a> Lexer<'a> {
-    pub fn new(src: &'a str) -> Self {
-        Self::new_with_offset(src, 0)
-    }
-
-    pub fn new_with_offset(src: &'a str, base_offset: u32) -> Self {
-        let indent_stack = [0usize; 32];
-        Self {
-            bytes: src.as_bytes(),
-            pos: 0,
-            line: 1,
-            indent_stack,
-            indent_depth: 1,
-            at_line_start: true,
-            base_offset,
-            paren_depth: 0,
-        }
-    }
-
-    pub fn find_chunk_boundaries(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
-        if bytes.len() < 64 * 1024 || num_chunks <= 1 {
-            return vec![(0, bytes.len())];
-        }
-
-        let target_chunk_size = bytes.len() / num_chunks;
-        let mut boundaries = Vec::with_capacity(num_chunks + 1);
-        boundaries.push(0);
-
-        for i in 1..num_chunks {
-            let target = i * target_chunk_size;
-            let prev = *boundaries.last().unwrap();
-            if target <= prev {
-                continue;
-            }
-
-            let mut pos = target;
-            let mut found = None;
-
-            while pos < bytes.len() {
-                if pos > 0 && bytes[pos - 1] == b'\n' {
-                    if is_top_level_declaration_start(&bytes[pos..]) {
-                        found = Some(pos);
-                        break;
-                    }
-                }
-                pos += 1;
-            }
-
-            if let Some(boundary) = found {
-                if boundary > prev && boundary < bytes.len() {
-                    boundaries.push(boundary);
-                }
-            }
-        }
-
-        boundaries.push(bytes.len());
-        boundaries.dedup();
-
-        let mut ranges = Vec::with_capacity(boundaries.len() - 1);
-        for i in 0..boundaries.len() - 1 {
-            ranges.push((boundaries[i], boundaries[i + 1]));
-        }
-        ranges
-    }
-
-    pub fn lex_parallel(src: &str, mut num_threads: usize) -> Tokens {
-        if num_threads == 0 {
-            num_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(8);
-        }
-
-        let bytes = src.as_bytes();
-        let ranges = Self::find_chunk_boundaries(bytes, num_threads);
-
-        if ranges.len() <= 1 {
-            let mut tokens = Tokens::with_capacity(src.len() / 4);
-            let mut lexer = Lexer::new(src);
-            lexer.lex(&mut tokens);
-            return tokens;
-        }
-
-        let num_ranges = ranges.len();
-        let mut chunk_tokens: Vec<Option<Tokens>> = (0..num_ranges).map(|_| None).collect();
-
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(num_ranges);
-
-            for (i, &(start, end)) in ranges.iter().enumerate() {
-                let is_last = i == num_ranges - 1;
-                let chunk_src = &src[start..end];
-                let base_offset = start as u32;
-
-                handles.push(s.spawn(move || {
-                    #[cfg(unix)]
-                    unsafe {
-                        unsafe extern "C" {
-                            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-                        }
-                        const MADV_WILLNEED: i32 = 3;
-                        madvise(chunk_src.as_ptr() as *mut std::ffi::c_void, chunk_src.len(), MADV_WILLNEED);
-                    }
-
-                    let mut tokens = Tokens::with_capacity(chunk_src.len() * 3 / 8 + 64);
-                    let mut lexer = Lexer::new_with_offset(chunk_src, base_offset);
-                    lexer.lex_chunk(&mut tokens, is_last);
-                    tokens
-                }));
-            }
-
-            for (i, handle) in handles.into_iter().enumerate() {
-                chunk_tokens[i] = Some(handle.join().expect("Worker thread panicked in lex_parallel"));
-            }
-        });
-
-        let chunks: Vec<Tokens> = chunk_tokens.into_iter().map(|c| c.unwrap()).collect();
-        Tokens::merge(chunks)
-    }
-
-    pub fn lex_and_parse_parallel(
-        src: &str,
-        master_arena: &mut crate::ast::AstArena,
-        mut num_threads: usize,
-    ) -> (Tokens, crate::ast::List<crate::ast::DeclId>, Vec<crate::diagnostic::Diagnostic>) {
-        if num_threads == 0 {
-            num_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(8);
-        }
-
-        let bytes = src.as_bytes();
-        let ranges = Self::find_chunk_boundaries(bytes, num_threads);
-
-        if ranges.len() <= 1 {
-            let mut tokens = Tokens::with_capacity(src.len() / 4);
-            let mut lexer = Lexer::new(src);
-            lexer.lex(&mut tokens);
-            let (decls, diags) = {
-                let slice = unsafe { std::slice::from_raw_parts(tokens.as_slice().as_ptr(), tokens.len()) };
-                let mut parser = crate::parser::Parser::new(slice, src).with_lazy_bodies(true);
-                let decls = parser.parse_program(master_arena);
-                (decls, parser.diagnostics)
-            };
-            return (tokens, decls, diags);
-        }
-
-        let num_ranges = ranges.len();
-        struct WorkerResult {
-            tokens: Tokens,
-            arena: crate::ast::AstArena,
-            diagnostics: Vec<crate::diagnostic::Diagnostic>,
-        }
-        let mut worker_results: Vec<Option<WorkerResult>> = (0..num_ranges).map(|_| None).collect();
-
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(num_ranges);
-
-            for (i, &(start, end)) in ranges.iter().enumerate() {
-                let is_last = i == num_ranges - 1;
-                let chunk_src = &src[start..end];
-                let base_offset = start as u32;
-
-                handles.push(s.spawn(move || {
-                    #[cfg(unix)]
-                    unsafe {
-                        unsafe extern "C" {
-                            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-                        }
-                        const MADV_WILLNEED: i32 = 3;
-                        madvise(chunk_src.as_ptr() as *mut std::ffi::c_void, chunk_src.len(), MADV_WILLNEED);
-                    }
-
-                    let mut tokens = Tokens::with_capacity(chunk_src.len() * 3 / 8 + 64);
-                    let mut lexer = Lexer::new_with_offset(chunk_src, base_offset);
-                    lexer.lex_chunk(&mut tokens, is_last);
-
-                    let mut local_arena = crate::ast::AstArena::new();
-                    let diags = {
-                        let slice = unsafe { std::slice::from_raw_parts(tokens.as_slice().as_ptr(), tokens.len()) };
-                        let mut parser = crate::parser::Parser::new(slice, src).with_lazy_bodies(true);
-                        parser.parse_program(&mut local_arena);
-                        parser.diagnostics
-                    };
-
-                    WorkerResult {
-                        tokens,
-                        arena: local_arena,
-                        diagnostics: diags,
-                    }
-                }));
-            }
-
-            for (i, handle) in handles.into_iter().enumerate() {
-                worker_results[i] = Some(handle.join().expect("Worker thread panicked in lex_and_parse_parallel"));
-            }
-        });
-
-        let mut chunks = Vec::with_capacity(num_ranges);
-        let mut local_arenas = Vec::with_capacity(num_ranges);
-        let mut all_diagnostics = Vec::new();
-
-        for res in worker_results.into_iter().map(|r| r.unwrap()) {
-            chunks.push(res.tokens);
-            local_arenas.push(res.arena);
-            all_diagnostics.extend(res.diagnostics);
-        }
-
-        let (merged_tokens, token_offsets) = Tokens::merge_with_offsets(chunks);
-
-        let initial_len = master_arena.decl_list.len() as u32;
-        for (i, local_arena) in local_arenas.into_iter().enumerate() {
-            let base_tok = token_offsets[i] as u32;
-            master_arena.merge_with_token_offset(local_arena, base_tok);
-        }
-        let final_len = master_arena.decl_list.len() as u32;
-        let decls = crate::ast::List::new(initial_len, final_len - initial_len);
-
-        (merged_tokens, decls, all_diagnostics)
-    }
-
-    #[inline(always)]
-    fn push_tok(&self, tokens: &mut Tokens, kind: TokenKind, start: usize, len: usize, _line: u32) {
-        tokens.push(kind, start as u32 + self.base_offset, len as u32);
-    }
-
-    pub fn lex(&mut self, tokens: &mut Tokens) {
-        tokens.clear();
-        self.lex_append(tokens);
-    }
-
-    pub fn lex_append(&mut self, tokens: &mut Tokens) {
-        self.lex_chunk(tokens, true);
-    }
-
-    pub fn lex_chunk(&mut self, tokens: &mut Tokens, is_last_chunk: bool) {
-        while self.pos < self.bytes.len() {
-            if self.at_line_start {
-                self.handle_indentation(tokens);
-                if self.pos >= self.bytes.len() {
-                    break;
-                }
-            }
-
-            self.skip_whitespace();
-            if self.pos >= self.bytes.len() {
-                break;
-            }
-
-            let start = self.pos;
-            let b = self.bytes[self.pos];
-
-            match BYTE_CLASS[b as usize] {
-                CLASS_IDENT => self.lex_ident_or_keyword(tokens),
-                CLASS_COLON => {
-                    self.push_tok(tokens, TokenKind::Colon, start, 1, self.line);
-                    self.pos += 1;
-                }
-                CLASS_LPAREN => {
-                    self.paren_depth += 1;
-                    self.push_tok(tokens, TokenKind::LParen, start, 1, self.line);
-                    self.pos += 1;
-                }
-                CLASS_RPAREN => {
-                    if self.paren_depth > 0 {
-                        self.paren_depth -= 1;
-                    }
-                    self.push_tok(tokens, TokenKind::RParen, start, 1, self.line);
-                    self.pos += 1;
-                }
-                CLASS_COMMA => {
-                    self.push_tok(tokens, TokenKind::Comma, start, 1, self.line);
-                    self.pos += 1;
-                }
-                CLASS_NEWLINE => {
-                    self.pos += 1;
-                    self.line += 1;
-                    tokens.record_newline(self.pos as u32 + self.base_offset);
-                    if self.paren_depth == 0 {
-                        self.at_line_start = true;
-                        self.push_tok(tokens, TokenKind::Newline, start, 1, self.line - 1);
-                    }
-                }
-                CLASS_DIGIT => self.lex_number(tokens),
-                CLASS_COMMENT => self.skip_comment(),
-                CLASS_STRING => self.lex_string(tokens),
-                CLASS_LBRACE => {
-                    self.paren_depth += 1;
-                    self.push_tok(tokens, TokenKind::LBrace, start, 1, self.line);
-                    self.pos += 1;
-                }
-                CLASS_RBRACE => {
-                    if self.paren_depth > 0 {
-                        self.paren_depth -= 1;
-                    }
-                    self.push_tok(tokens, TokenKind::RBrace, start, 1, self.line);
-                    self.pos += 1;
-                }
-                CLASS_LBRACKET => {
-                    self.paren_depth += 1;
-                    self.push_tok(tokens, TokenKind::LBracket, start, 1, self.line);
-                    self.pos += 1;
-                }
-                CLASS_RBRACKET => {
-                    if self.paren_depth > 0 {
-                        self.paren_depth -= 1;
-                    }
-                    self.push_tok(tokens, TokenKind::RBracket, start, 1, self.line);
-                    self.pos += 1;
-                }
-                _ => self.lex_operator_or_punct(tokens),
-            }
-        }
-
-        while self.indent_depth > 1 {
-            self.indent_depth -= 1;
-            self.push_tok(tokens, TokenKind::Dedent, self.pos, 0, self.line);
-        }
-        if is_last_chunk {
-            self.push_tok(tokens, TokenKind::Eof, self.pos, 0, self.line);
-        }
-    }
-
-    #[inline(always)]
-    fn skip_whitespace(&mut self) {
-        if self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b' ' {
-                self.pos += 1;
-                if self.pos < self.bytes.len() && self.bytes[self.pos] != b' ' {
-                    return;
-                }
-            } else if (CHAR_KIND[b as usize] & IS_SPACE) == 0 {
-                return;
-            }
-        }
-        while self.pos < self.bytes.len() && (CHAR_KIND[self.bytes[self.pos] as usize] & IS_SPACE) != 0 {
-            self.pos += 1;
-        }
-    }
-
-    #[inline(always)]
-    fn skip_comment(&mut self) {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            let nl = vdupq_n_u8(b'\n');
-            while self.pos + 16 <= self.bytes.len() {
-                let chunk = vld1q_u8(self.bytes.as_ptr().add(self.pos));
-                let eq_nl = vceqq_u8(chunk, nl);
-                if vmaxvq_u8(eq_nl) == 0 {
-                    self.pos += 16;
-                } else {
-                    break;
-                }
-            }
-        }
-        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
-            self.pos += 1;
-        }
-    }
-
-    fn handle_indentation(&mut self, tokens: &mut Tokens) {
-        self.at_line_start = false;
-        let mut indent_spaces = 0;
-        let mut p = self.pos;
-
-        while p + 4 <= self.bytes.len() {
-            let chunk = unsafe { std::ptr::read_unaligned(self.bytes.as_ptr().add(p) as *const u32) };
-            if chunk == 0x20202020 {
-                indent_spaces += 4;
-                p += 4;
-            } else {
-                break;
-            }
-        }
-
-        while p < self.bytes.len() && self.bytes[p] == b' ' {
-            indent_spaces += 1;
-            p += 1;
-        }
-
-        while p < self.bytes.len() {
-            let b = self.bytes[p];
-            if b == b' ' {
-                indent_spaces += 1;
-                p += 1;
-            } else if b == b'\t' {
-                indent_spaces += 4;
-                p += 1;
-            } else {
-                break;
-            }
-        }
-
-        if p < self.bytes.len() {
-            let b = self.bytes[p];
-            if b == b'\n' || b == b'#' || b == b'\r' {
-                self.pos = p;
-                return;
-            }
-        }
-
-        self.pos = p;
-        let current_indent = self.indent_stack[self.indent_depth - 1];
-        if indent_spaces > current_indent {
-            if self.indent_depth < self.indent_stack.len() {
-                self.indent_stack[self.indent_depth] = indent_spaces;
-                self.indent_depth += 1;
-            }
-            self.push_tok(tokens, TokenKind::Indent, self.pos, 0, self.line);
-        } else if indent_spaces < current_indent {
-            while self.indent_depth > 1 && self.indent_stack[self.indent_depth - 1] > indent_spaces {
-                self.indent_depth -= 1;
-                self.push_tok(tokens, TokenKind::Dedent, self.pos, 0, self.line);
-            }
-        }
-    }
-
-    fn lex_string(&mut self, tokens: &mut Tokens) {
-        let start = self.pos;
-        self.pos += 1;
-
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            let quote = vdupq_n_u8(b'"');
-            let backslash = vdupq_n_u8(b'\\');
-            let newline = vdupq_n_u8(b'\n');
-            while self.pos + 16 <= self.bytes.len() {
-                let chunk = vld1q_u8(self.bytes.as_ptr().add(self.pos));
-                let has_quote = vceqq_u8(chunk, quote);
-                let has_slash = vceqq_u8(chunk, backslash);
-                let has_nl = vceqq_u8(chunk, newline);
-                let combined = vorrq_u8(vorrq_u8(has_quote, has_slash), has_nl);
-                if vmaxvq_u8(combined) == 0 {
-                    self.pos += 16;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                break;
-            }
-            if b == b'\\' {
-                self.pos += 2;
-            } else {
-                if b == b'\n' {
-                    self.line += 1;
-                    tokens.record_newline((self.pos + 1) as u32 + self.base_offset);
-                }
-                self.pos += 1;
-            }
-        }
-        let len = self.pos - start;
-        self.push_tok(tokens, TokenKind::StringLit, start, len, self.line);
-    }
-
-    fn lex_number(&mut self, tokens: &mut Tokens) {
-        let start = self.pos;
-        if self.bytes[self.pos] == b'0' && self.pos + 1 < self.bytes.len() && (self.bytes[self.pos + 1] == b'x' || self.bytes[self.pos + 1] == b'X') {
-            self.pos += 2;
-            while self.pos < self.bytes.len() {
-                let b = self.bytes[self.pos];
-                if b.is_ascii_hexdigit() || b == b'_' {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-            let len = self.pos - start;
-            self.push_tok(tokens, TokenKind::IntLit, start, len, self.line);
-            return;
-        }
-
-        let mut is_float = false;
-
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if (CHAR_KIND[b as usize] & IS_DIGIT) != 0 || b == b'_' {
-                self.pos += 1;
-            } else if b == b'.' && !is_float && self.pos + 1 < self.bytes.len() && (CHAR_KIND[self.bytes[self.pos + 1] as usize] & IS_DIGIT) != 0 {
-                is_float = true;
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-
-        let len = self.pos - start;
-        let kind = if is_float {
-            TokenKind::FloatLit
-        } else {
-            TokenKind::IntLit
-        };
-        self.push_tok(tokens, kind, start, len, self.line);
-    }
-
-    #[inline(always)]
-    fn lex_ident_or_keyword(&mut self, tokens: &mut Tokens) {
-        let start = self.pos;
-        let mut p = self.pos;
-
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            if p + 8 <= self.bytes.len() {
-                p = scan_ident_neon(self.bytes.as_ptr(), p, self.bytes.len());
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            p = scan_ident_swar(self.bytes, p);
-        }
-
-        while p < self.bytes.len() && (CHAR_KIND[self.bytes[p] as usize] & IS_IDENT_BODY) != 0 {
-            p += 1;
-        }
-        self.pos = p;
-
-        let len = self.pos - start;
-        let word = &self.bytes[start..self.pos];
-
-        let kind = match len {
-            1 => {
-                if word[0] == b'_' {
-                    TokenKind::Underscore
-                } else {
-                    TokenKind::Ident
-                }
-            }
-            2 => {
-                let w = u16::from_le_bytes([word[0], word[1]]);
-                match w {
-                    FN_U16 => TokenKind::Fn,
-                    IF_U16 => TokenKind::If,
-                    IN_U16 => TokenKind::In,
-                    AS_U16 => TokenKind::As,
-                    _ => TokenKind::Ident,
-                }
-            }
-            3 => {
-                let w = (word[0] as u32) | ((word[1] as u32) << 8) | ((word[2] as u32) << 16);
-                match w {
-                    USE_U32 => TokenKind::Use,
-                    MUT_U32 => TokenKind::Mut,
-                    REF_U32 => TokenKind::Ref,
-                    OWN_U32 => TokenKind::Own,
-                    SYS_U32 => TokenKind::Sys,
-                    GPU_U32 => TokenKind::Gpu,
-                    SET_U32 => TokenKind::Set,
-                    PAR_U32 => TokenKind::Par,
-                    _ => TokenKind::Ident,
-                }
-            }
-            4 => {
-                let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                match w {
-                    ELSE_U32 => TokenKind::Else,
-                    LOOP_U32 => TokenKind::Loop,
-                    TRUE_U32 => TokenKind::True,
-                    ENUM_U32 => TokenKind::Enum,
-                    VIEW_U32 => TokenKind::View,
-                    BIND_U32 => TokenKind::Bind,
-                    WITH_U32 => TokenKind::With,
-                    FROM_U32 => TokenKind::From,
-                    _ => TokenKind::Ident,
-                }
-            }
-            5 => {
-                let w4 = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                let w = (w4 as u64) | ((word[4] as u64) << 32);
-                match w {
-                    BREAK_U64 => TokenKind::Break,
-                    CONST_U64 => TokenKind::Const,
-                    MATCH_U64 => TokenKind::Match,
-                    FALSE_U64 => TokenKind::False,
-                    TABLE_U64 => TokenKind::Table,
-                    PROTO_U64 => TokenKind::Proto,
-                    WHERE_U64 => TokenKind::Where,
-                    SCOPE_U64 => TokenKind::Scope,
-                    SPAWN_U64 => TokenKind::Spawn,
-                    READS_U64 => TokenKind::Reads,
-                    FLAGS_U64 => TokenKind::Flags,
-                    DEFER_U64 => TokenKind::Defer,
-                    _ => TokenKind::Ident,
-                }
-            }
-            6 => {
-                let w4 = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                let w2 = u16::from_le_bytes([word[4], word[5]]);
-                let w = (w4 as u64) | ((w2 as u64) << 32);
-                match w {
-                    BORROW_U64 => TokenKind::Borrow,
-                    STRUCT_U64 => TokenKind::Struct,
-                    RETURN_U64 => TokenKind::Return,
-                    WRITES_U64 => TokenKind::Writes,
-                    _ => TokenKind::Ident,
-                }
-            }
-            7 => {
-                let w4 = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                let w2 = u16::from_le_bytes([word[4], word[5]]);
-                let w1 = word[6] as u64;
-                let w = (w4 as u64) | ((w2 as u64) << 32) | (w1 << 48);
-                match w {
-                    PROFILE_U64 => TokenKind::Profile,
-                    OR_ELSE_U64 => TokenKind::OrElse,
-                    _ => TokenKind::Ident,
-                }
-            }
-            8 => {
-                let w = u64::from_le_bytes([word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7]]);
-                match w {
-                    CONTINUE_U64 => TokenKind::Continue,
-                    PARALLEL_U64 => TokenKind::Parallel,
-                    PIPELINE_U64 => TokenKind::Pipeline,
-                    _ => TokenKind::Ident,
-                }
-            }
-            9 => {
-                let w8 = u64::from_le_bytes([word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7]]);
-                if w8 == OR_RETURN_PREFIX_U64 && word[8] == b'n' {
-                    TokenKind::OrReturn
-                } else {
-                    TokenKind::Ident
-                }
-            }
-            _ => TokenKind::Ident,
-        };
-
-        self.push_tok(tokens, kind, start, len, self.line);
-    }
-
-    fn lex_operator_or_punct(&mut self, tokens: &mut Tokens) {
-        let start = self.pos;
-        let b = self.bytes[self.pos];
-        let has_next = self.pos + 1 < self.bytes.len();
-
-        let (kind, len) = match b {
-            b'(' => {
-                self.paren_depth += 1;
-                (TokenKind::LParen, 1)
-            }
-            b')' => {
-                if self.paren_depth > 0 {
-                    self.paren_depth -= 1;
-                }
-                (TokenKind::RParen, 1)
-            }
-            b'{' => {
-                self.paren_depth += 1;
-                (TokenKind::LBrace, 1)
-            }
-            b'}' => {
-                if self.paren_depth > 0 {
-                    self.paren_depth -= 1;
-                }
-                (TokenKind::RBrace, 1)
-            }
-            b'[' => {
-                self.paren_depth += 1;
-                (TokenKind::LBracket, 1)
-            }
-            b']' => {
-                if self.paren_depth > 0 {
-                    self.paren_depth -= 1;
-                }
-                (TokenKind::RBracket, 1)
-            }
-            b':' => (TokenKind::Colon, 1),
-            b',' => (TokenKind::Comma, 1),
-            b'?' => (TokenKind::Question, 1),
-            b'%' => (TokenKind::Percent, 1),
-            b'-' => {
-                if has_next {
-                    let next = self.bytes[self.pos + 1];
-                    if next == b'>' {
-                        (TokenKind::Arrow, 2)
-                    } else if next == b'=' {
-                        (TokenKind::MinusEq, 2)
-                    } else {
-                        (TokenKind::Minus, 1)
-                    }
-                } else {
-                    (TokenKind::Minus, 1)
-                }
-            }
-            b'=' => {
-                if has_next && self.bytes[self.pos + 1] == b'=' {
-                    (TokenKind::EqEq, 2)
-                } else {
-                    (TokenKind::Eq, 1)
-                }
-            }
-            b'!' => {
-                if has_next && self.bytes[self.pos + 1] == b'=' {
-                    (TokenKind::NotEq, 2)
-                } else {
-                    (TokenKind::Bang, 1)
-                }
-            }
-            b'<' => {
-                if has_next && self.bytes[self.pos + 1] == b'=' {
-                    (TokenKind::LtEq, 2)
-                } else if has_next && self.bytes[self.pos + 1] == b'<' {
-                    (TokenKind::LtLt, 2)
-                } else {
-                    (TokenKind::Lt, 1)
-                }
-            }
-            b'>' => {
-                if has_next && self.bytes[self.pos + 1] == b'=' {
-                    (TokenKind::GtEq, 2)
-                } else if has_next && self.bytes[self.pos + 1] == b'>' {
-                    (TokenKind::GtGt, 2)
-                } else {
-                    (TokenKind::Gt, 1)
-                }
-            }
-            b'+' => {
-                if has_next && self.bytes[self.pos + 1] == b'=' {
-                    (TokenKind::PlusEq, 2)
-                } else {
-                    (TokenKind::Plus, 1)
-                }
-            }
-            b'*' => {
-                if has_next && self.bytes[self.pos + 1] == b'=' {
-                    (TokenKind::StarEq, 2)
-                } else {
-                    (TokenKind::Star, 1)
-                }
-            }
-            b'/' => {
-                if has_next && self.bytes[self.pos + 1] == b'=' {
-                    (TokenKind::SlashEq, 2)
-                } else {
-                    (TokenKind::Slash, 1)
-                }
-            }
-            b'.' => {
-                if has_next && self.bytes[self.pos + 1] == b'.' {
-                    (TokenKind::DotDot, 2)
-                } else {
-                    (TokenKind::Dot, 1)
-                }
-            }
-            b'&' => {
-                if has_next && self.bytes[self.pos + 1] == b'&' {
-                    (TokenKind::AmpAmp, 2)
-                } else {
-                    (TokenKind::Amp, 1)
-                }
-            }
-            b'|' => {
-                if has_next && self.bytes[self.pos + 1] == b'|' {
-                    (TokenKind::PipePipe, 2)
-                } else {
-                    (TokenKind::Pipe, 1)
-                }
-            }
-            b'^' => (TokenKind::Caret, 1),
-            b'~' => (TokenKind::Tilde, 1),
-            b'@' => (TokenKind::At, 1),
-            _ => (TokenKind::Error, 1),
-        };
-
-        self.pos += len;
-        self.push_tok(tokens, kind, start, len, self.line);
-    }
 }
 
 #[cfg(test)]
@@ -993,170 +974,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_vector_string_scanning() {
-        // Strings spanning less than 16 bytes, exactly 16 bytes, and multiple 16-byte NEON chunks
-        let src = r#"
-            "short"
-            "exact_16_bytes_"
-            "longer string spanning multiple vector chunks with \n escape and \" quotes"
-        "#;
-        let mut tokens = Tokens::new();
-        let mut lexer = Lexer::new(src);
-        lexer.lex(&mut tokens);
-
-        let string_tokens: Vec<&str> = tokens.as_slice().iter()
-            .filter(|t| t.kind() == TokenKind::StringLit)
-            .map(|t| t.as_str(src))
-            .collect();
-
-        assert_eq!(string_tokens.len(), 3);
-        assert_eq!(string_tokens[0], "\"short\"");
-        assert_eq!(string_tokens[1], "\"exact_16_bytes_\"");
-        assert_eq!(string_tokens[2], "\"longer string spanning multiple vector chunks with \\n escape and \\\" quotes\"");
-    }
-
-    #[test]
-    fn test_swar_indentation_levels() {
-        let src = "fn main():\n    let x = 1\n        let y = 2\n    let z = 3\n";
-        let mut tokens = Tokens::new();
-        let mut lexer = Lexer::new(src);
-        lexer.lex(&mut tokens);
-
-        let kinds: Vec<TokenKind> = tokens.as_slice().iter().map(|t| t.kind()).collect();
-        assert!(kinds.contains(&TokenKind::Indent));
-        assert!(kinds.contains(&TokenKind::Dedent));
-    }
-
-    #[test]
-    fn test_jump_table_delimiters() {
-        let src = ": ( ) [ ] { } ,";
-        let mut tokens = Tokens::new();
-        let mut lexer = Lexer::new(src);
-        lexer.lex(&mut tokens);
-
-        let kinds: Vec<TokenKind> = tokens.as_slice().iter().map(|t| t.kind()).collect();
-        assert_eq!(kinds, vec![
-            TokenKind::Colon,
-            TokenKind::LParen,
-            TokenKind::RParen,
-            TokenKind::LBracket,
-            TokenKind::RBracket,
-            TokenKind::LBrace,
-            TokenKind::RBrace,
-            TokenKind::Comma,
-            TokenKind::Eof,
-        ]);
-    }
-
-    #[test]
-    fn test_keyword_swar_recognition() {
-        let src = "fn const if in as use mut ref own sys gpu set else loop true enum flags view bind with from break match false table proto where scope spawn reads borrow struct return writes continue parallel pipeline par or_else or_return";
-        let mut tokens = Tokens::new();
-        let mut lexer = Lexer::new(src);
-        lexer.lex(&mut tokens);
-
-        for tok in tokens.as_slice() {
-            if tok.kind() != TokenKind::Eof {
-                assert_ne!(tok.kind(), TokenKind::Ident, "Keyword '{}' was misclassified as an Ident", tok.as_str(src));
-            }
-        }
-
-        // 'for' keyword was removed from the language; it must now be classified as an Ident
-        let mut for_tokens = Tokens::new();
-        let mut for_lexer = Lexer::new("for");
-        for_lexer.lex(&mut for_tokens);
-        assert_eq!(for_tokens[0].kind(), TokenKind::Ident, "'for' should be recognized as an Ident");
-    }
-
-    #[test]
-    fn test_logical_and_pattern_operators() {
-        let src = "&& || | & ^ ~ << >> _";
-        let mut tokens = Tokens::new();
-        let mut lexer = Lexer::new(src);
-        lexer.lex(&mut tokens);
-
-        let kinds: Vec<TokenKind> = tokens.as_slice().iter().map(|t| t.kind()).collect();
-        assert_eq!(kinds, vec![
-            TokenKind::AmpAmp,
-            TokenKind::PipePipe,
-            TokenKind::Pipe,
-            TokenKind::Amp,
-            TokenKind::Caret,
-            TokenKind::Tilde,
-            TokenKind::LtLt,
-            TokenKind::GtGt,
-            TokenKind::Underscore,
-            TokenKind::Eof,
-        ]);
-    }
-
-    #[test]
-    fn test_parallel_chunked_lexer_equivalence() {
-        // Generate a synthetic program with 2000 functions (> 100 KB) to trigger chunking
-        let mut src = String::new();
-        for i in 0..2000 {
-            src.push_str(&format!(
-                "fn func_{}(a: i32, b: i32) -> i32:\n    let x = a + {}\n    let y = b * {}\n    return x + y\n\n",
-                i, i, i
-            ));
-        }
-
-        let mut single_tokens = Tokens::new();
-        let mut lexer = Lexer::new(&src);
-        lexer.lex(&mut single_tokens);
-
-        let parallel_tokens = Lexer::lex_parallel(&src, 4);
-
-        assert_eq!(single_tokens.len(), parallel_tokens.len(), "Token count must match exactly");
-        for i in 0..single_tokens.len() {
-            let t1 = single_tokens[i];
-            let t2 = parallel_tokens[i];
-            assert_eq!(t1.kind(), t2.kind(), "Token {} kind mismatch", i);
-            assert_eq!(t1.start(), t2.start(), "Token {} start offset mismatch", i);
-            assert_eq!(t1.len(), t2.len(), "Token {} length mismatch", i);
-        }
-
-        assert_eq!(
-            single_tokens.source_map.line_starts,
-            parallel_tokens.source_map.line_starts,
-            "SourceMap line_starts must match exactly"
+    fn lex_offside_indent_and_range_disambiguation() {
+        let src = "fn main():\n    # comment\n    loop i in 0..10:\n        x = (1 +\n            2)\n    return 0\n";
+        let mut toks = Tokens::new();
+        let mut diags = DiagBag::new();
+        lex_slice(
+            src,
+            0,
+            src.len() as u32,
+            FileId(0),
+            0,
+            &mut toks,
+            &mut diags,
         );
+        assert!(!diags.has_errors(), "{:?}", diags.items());
+
+        // `0..10` must lex as IntLit DotDot IntLit (not FloatLit!)
+        assert!(toks.items.windows(3).any(|w| {
+            [w[0].kind, w[1].kind, w[2].kind] == [TokKind::IntLit, TokKind::DotDot, TokKind::IntLit]
+        }));
+        // Indents and dedents must be balanced.
+        let indents = toks
+            .items
+            .iter()
+            .filter(|t| t.kind == TokKind::Indent)
+            .count();
+        let dedents = toks
+            .items
+            .iter()
+            .filter(|t| t.kind == TokKind::Dedent)
+            .count();
+        assert_eq!(indents, 2);
+        assert_eq!(dedents, 2);
     }
 
     #[test]
-    fn test_implicit_line_continuation_in_delimiters() {
-        let src = "call(\n    a,\n    b,\n)\nnext_stmt = 1\n";
-        let mut tokens = Tokens::new();
-        let mut lexer = Lexer::new(src);
-        lexer.lex(&mut tokens);
-
-        let kinds: Vec<TokenKind> = tokens.as_slice().iter().map(|t| t.kind()).collect();
-        // Inside parens, newlines and indents are ignored (implicit line continuation).
-        assert_eq!(kinds, vec![
-            TokenKind::Ident,
-            TokenKind::LParen,
-            TokenKind::Ident,
-            TokenKind::Comma,
-            TokenKind::Ident,
-            TokenKind::Comma,
-            TokenKind::RParen,
-            TokenKind::Newline,
-            TokenKind::Ident,
-            TokenKind::Eq,
-            TokenKind::IntLit,
-            TokenKind::Newline,
-            TokenKind::Eof,
-        ]);
+    fn lex_inconsistent_dedent_reports_spec_rule() {
+        let src = "fn f():\n    x = 1\n  y = 2\n";
+        let mut toks = Tokens::new();
+        let mut diags = DiagBag::new();
+        lex_slice(
+            src,
+            0,
+            src.len() as u32,
+            FileId(0),
+            0,
+            &mut toks,
+            &mut diags,
+        );
+        assert!(diags.has_rule("lex.indent.stack"));
     }
 
     #[test]
-    fn test_at_simd_token() {
-        let src = "@simd\nstruct Vec2:\n    x: f32\n    y: f32\n";
-        let mut tokens = Tokens::new();
-        let mut lexer = Lexer::new(src);
-        lexer.lex(&mut tokens);
-        assert_eq!(tokens[0].kind(), TokenKind::At);
-        assert_eq!(tokens[1].kind(), TokenKind::Ident);
-        assert_eq!(tokens[1].as_str(src), "simd");
+    fn lex_literals_all_bases() {
+        assert_eq!(parse_int_literal("1_000_000").unwrap(), 1_000_000);
+        assert_eq!(parse_int_literal("0xFF_00").unwrap(), 0xFF00);
+        assert_eq!(parse_int_literal("0b1010_0101").unwrap(), 0xA5);
+        assert_eq!(parse_int_literal("0o755").unwrap(), 0o755);
+        assert_eq!(parse_float_literal("3.14_15e2").unwrap(), 314.15);
+    }
+
+    #[test]
+    fn skip_body_and_chunk_splitting() {
+        let src =
+            "@profile\nfn a() -> i32:\n    x = 1\n    return x\n\nfn b() -> i32:\n    return 2\n";
+        let b = src.as_bytes();
+        let body_start = src.find("    x = 1").unwrap();
+        let next = skip_indented_body(b, body_start);
+        assert!(src[next..].starts_with("fn b()"));
     }
 }

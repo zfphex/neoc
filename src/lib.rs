@@ -1,28 +1,24 @@
+//! Neolang compiler (`neoc`) — built strictly from `spec/` (Core v1).
+//!
+//! Flat module structure: one file per compiler stage, no nested module folders.
+//! Safety invariant: the compiler core is 100% safe Rust (`#![deny(unsafe_code)]`),
+//! with `unsafe` quarantined strictly to JIT executable mapping, mmap, and runtime.
+
+#![deny(unsafe_code)]
+
 pub mod aarch64;
 pub mod ast;
-pub mod bench_generator;
-pub mod compiler;
-pub mod compiler_arm64;
-pub mod diagnostic;
-pub mod disasm;
-pub mod fiber;
-pub mod jit;
+pub mod config;
+pub mod driver;
+pub mod ir;
 pub mod lexer;
-pub mod macho;
-pub mod micro_ir;
-pub mod mmap;
-pub mod parallel;
-pub mod parser;
-pub mod pe;
-pub mod profiler;
-pub mod reflection;
-pub mod region;
-pub mod runtime;
-#[cfg(feature = "window")]
-pub mod runtime_window;
-pub mod sema;
-pub mod table;
-pub mod threadpool;
-pub mod token;
-pub mod x86_64;
+pub mod link;
+pub mod lower;
 pub mod lsp;
+pub mod opt;
+pub mod parser;
+pub mod regalloc;
+pub mod runtime;
+pub mod sema;
+pub mod span;
+pub mod x86_64;

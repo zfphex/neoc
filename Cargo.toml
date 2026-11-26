@@ -1,52 +1,23 @@
 [package]
-name = "neolang"
+name = "neoc"
 version = "0.1.0"
 edition = "2024"
 autobenches = false
-default-run = "neolang"
-
-[profile.release]
-debug = true
+default-run = "neoc"
 
 [dependencies]
 rustc-hash = "2.1.3"
-minwin = { path = "../minwin", optional = true }
-
-[features]
-default = ["window"]
-window = ["dep:minwin"]
-
-[dev-dependencies]
-criterion = { version = "0.5.1", features = ["html_reports"] }
+jzon = "0.12"
 
 [[bin]]
-name = "generate_massive_bench"
-path = "benches/generate_massive_bench.rs"
+name = "ab_bench"
+path = "benches/ab_bench.rs"
 
 [[bin]]
-name = "massive_benchmark_runner"
-path = "benches/massive_benchmark_runner.rs"
+name = "massive_bench"
+path = "benches/massive_bench.rs"
 
-[[bin]]
-name = "test_mmap_madvise"
-path = "benches/test_mmap_madvise.rs"
-
-[[bin]]
-name = "workload_runner"
-path = "benches/workload_runner.rs"
-
-[[bin]]
-name = "scaling_runner"
-path = "benches/scaling_runner.rs"
-
-[[bench]]
-name = "frontend_benchmarks"
-harness = false
-
-[[bench]]
-name = "workload_benchmarks"
-harness = false
-
-[[bench]]
-name = "scaling_bench"
-harness = false
+[profile.release]
+debug = true
+lto = "thin"
+codegen-units = 1

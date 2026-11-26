@@ -1,7873 +1,4974 @@
-use rustc_hash::{FxHashMap, FxHashSet};
+//! Semantic analysis (`sema.rs`) — strictly implementing `spec/` Core v1 (Chapters 1–9):
+//! - Pass 1 (`ProgramIndex`): immutable `TypeMeta` table, struct layouts (default reordered,
+//!   `@repr(c)`, `@simd`), `enum` (implicit-tag & explicit-discriminant), `flags` bitmasks,
+//!   `const` eval, `Table[T]` <=64 column flattening, `view` definitions, `set` param headers,
+//!   `@drop`/`@scope_exit`/`@profile` hooks, and O(1) symbol maps.
+//! - Pass 1.5 (`check_body`): type checking, UFCS, `set` chains, `match` exhaustiveness,
+//!   affine ownership & drop flags, lexical borrow + `from` origin checking, `sys` masks,
+//!   `parallel:`/`pipeline` hazard checks, and `sandbox`/`native` profile enforcement.
+
 use crate::ast::*;
+use crate::config::CompileProfile;
+use crate::lexer::{TokKind, Tokens, lex_slice};
+use crate::parser::parse_expr_span;
+use crate::runtime::RuntimeFn;
+use crate::span::{DiagBag, Interner, Span, SymId, SymInterner};
+use rustc_hash::FxHashMap;
 
-pub const TYPE_VOID: u32 = 0;
-pub const TYPE_BOOL: u32 = 1;
-pub const TYPE_I8: u32 = 2;
-pub const TYPE_I16: u32 = 3;
-pub const TYPE_I32: u32 = 4;
-pub const TYPE_I64: u32 = 5;
-pub const TYPE_U8: u32 = 6;
-pub const TYPE_U16: u32 = 7;
-pub const TYPE_U32: u32 = 8;
-pub const TYPE_U64: u32 = 9;
-pub const TYPE_F32: u32 = 10;
-pub const TYPE_F64: u32 = 11;
-pub const TYPE_STR: u32 = 12;
+// ---------------------------------------------------------------------------
+// Type System (`TypeId` & `TypeMeta`)
+// ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SemType {
-    Void,
-    Bool,
-    I8,
-    I16,
-    I32,
-    I64,
-    U8,
-    U16,
-    U32,
-    U64,
-    F32,
-    F64,
-    Str,
-    Slice(u32),
-    Handle(u32),
-    Struct(u32),
-    Enum(u32),
-    Table(u32),
-    View(u32),
-    Flags(u32),
-    FieldRef(u32),
-    Multi(u32),
-    Error,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TypeId(pub u32);
+
+impl TypeId {
+    pub const VOID: Self = Self(0);
+    pub const BOOL: Self = Self(1);
+    pub const I8: Self = Self(2);
+    pub const I16: Self = Self(3);
+    pub const I32: Self = Self(4);
+    pub const I64: Self = Self(5);
+    pub const U8: Self = Self(6);
+    pub const U16: Self = Self(7);
+    pub const U32: Self = Self(8);
+    pub const U64: Self = Self(9);
+    pub const F32: Self = Self(10);
+    pub const F64: Self = Self(11);
+    pub const STR: Self = Self(12);
+    pub const REGION: Self = Self(13);
+    pub const ERROR: Self = Self(14);
+    pub const NEVER: Self = Self(15);
+
+    #[inline]
+    pub const fn is_signed_int(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+
+    #[inline]
+    pub const fn is_unsigned_int(self) -> bool {
+        matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64)
+    }
+
+    #[inline]
+    pub const fn is_int(self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
+    }
+
+    #[inline]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+
+    #[inline]
+    pub const fn is_numeric(self) -> bool {
+        self.is_int() || self.is_float()
+    }
+
+    /// `types.prim.widening`: lossless implicit numeric widening.
+    pub const fn can_widen_to(self, target: Self) -> bool {
+        if self.0 == target.0 {
+            return true;
+        }
+        matches!(
+            (self, target),
+            (Self::I8, Self::I16 | Self::I32 | Self::I64)
+                | (Self::I16, Self::I32 | Self::I64)
+                | (Self::I32, Self::I64)
+                | (Self::U8, Self::U16 | Self::U32 | Self::U64)
+                | (Self::U16, Self::U32 | Self::U64)
+                | (Self::U32, Self::U64)
+                | (Self::F32, Self::F64)
+        )
+    }
 }
 
-impl SemType {
-    pub fn size_bytes(self, sema: &Sema) -> usize {
-        match self {
-            SemType::Void | SemType::Error => 0,
-            SemType::Bool | SemType::I8 | SemType::U8 => 1,
-            SemType::I16 | SemType::U16 => 2,
-            SemType::I32 | SemType::U32 | SemType::F32 => 4,
-            SemType::I64 | SemType::U64 | SemType::F64 | SemType::Str | SemType::FieldRef(_) => 8,
-            SemType::Slice(_) => 16,
-            SemType::Handle(_) => 8,
-            SemType::Struct(id) => {
-                let s = &sema.structs[id as usize];
-                s.total_size
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConstVal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeMeta {
+    pub name: SymId,
+    pub size: u32,
+    pub align: u32,
+    pub is_copy: bool,
+    pub kind: TypeKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeKind {
+    Primitive,
+    Region,
+    Struct(StructMeta),
+    Enum(EnumMeta),
+    Flags(FlagsMeta),
+    View(ViewMeta),
+    Slice { elem: TypeId, is_mut: bool },
+    Vec(TypeId),
+    Table(TableMeta),
+    Map(TypeId, TypeId),
+    Option(TypeId),
+    Result(TypeId, TypeId),
+    Handle(TypeId),
+    Task(TypeId),
+    Channel(TypeId),
+    Ptr(TypeId),
+    Tuple(Vec<TypeId>),
+    Error,
+    Never,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructFieldMeta {
+    pub name: SymId,
+    pub ty: TypeId,
+    pub offset: u32,
+    pub decl_index: u32,
+    pub default_val: Option<ConstVal>,
+    pub default_span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructMeta {
+    pub fields: Vec<StructFieldMeta>,
+    pub repr_c: bool,
+    pub is_simd: bool,
+    pub simd_lane: Option<TypeId>,
+    pub drop_fn: Option<FnId>,
+    pub scope_exit_fn: Option<FnId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumVariantMeta {
+    pub name: SymId,
+    pub tag: i64,
+    pub payload: Vec<TypeId>,
+    pub payload_offsets: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumMeta {
+    pub repr_ty: TypeId,
+    pub option_ty: TypeId,
+    pub has_explicit_discriminants: bool,
+    pub has_payload: bool,
+    pub payload_offset: u32,
+    pub variants: Vec<EnumVariantMeta>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlagsMeta {
+    pub repr_ty: TypeId,
+    pub variants: Vec<(SymId, i64)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlatCol {
+    pub path: Vec<SymId>,
+    pub ty: TypeId,
+    pub struct_offset: u32,
+    pub elem_size: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct TableMeta {
+    pub row_ty: TypeId,
+    pub cols: Vec<FlatCol>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ViewColMeta {
+    pub path: Vec<SymId>,
+    pub ty: TypeId,
+    pub is_mut: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ViewMeta {
+    pub columns: Vec<ViewColMeta>,
+}
+
+impl ViewMeta {
+    #[inline]
+    pub fn has_mut(&self) -> bool {
+        self.columns.iter().any(|c| c.is_mut)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1 Immutable ProgramIndex
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FnId(pub u32);
+
+#[derive(Clone, Debug)]
+pub struct ParamSig {
+    pub mode: ParamMode,
+    pub name: SymId,
+    pub ty: TypeId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct SetFieldSig {
+    pub name: SymId,
+    pub ty: TypeId,
+    pub default_val: ConstVal,
+    pub spread_alias: Option<SymId>,
+    pub spread_struct: Option<TypeId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnSig {
+    pub id: FnId,
+    pub kind: CallableKind,
+    pub owner_type: Option<TypeId>,
+    pub name: SymId,
+    pub params: Vec<ParamSig>,
+    pub set_fields: Vec<SetFieldSig>,
+    pub ret_ty: TypeId,
+    pub origin_param: Option<u32>,
+    pub is_extern: bool,
+    pub profile_tag: Option<String>,
+    pub allow_set_collision: bool,
+    pub header_span: Span,
+    pub body_span: Span,
+}
+
+#[derive(Debug)]
+pub struct ProgramIndex {
+    pub interner: Interner,
+    pub types: Vec<TypeMeta>,
+    pub type_by_name: FxHashMap<SymId, TypeId>,
+    pub consts: FxHashMap<SymId, (TypeId, ConstVal)>,
+    pub fns: Vec<FnSig>,
+    pub fn_by_name: FxHashMap<SymId, FnId>,
+    pub method_by_key: FxHashMap<(TypeId, SymId), FnId>,
+    pub entry_fn: Option<FnId>,
+    pub profile: CompileProfile,
+    /// Composite type deduplication cache (Option[T], Result[T,E], Slice[T], etc.).
+    composite_cache: FxHashMap<CompositeKey, TypeId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CompositeKey {
+    Slice(TypeId, bool),
+    Vec(TypeId),
+    Table(TypeId),
+    Map(TypeId, TypeId),
+    Option(TypeId),
+    Result(TypeId, TypeId),
+    Handle(TypeId),
+    Task(TypeId),
+    Channel(TypeId),
+    Ptr(TypeId),
+}
+
+impl ProgramIndex {
+    pub fn new(mut interner: Interner, profile: CompileProfile) -> Self {
+        let mut types = Vec::with_capacity(64);
+        let mut type_by_name = FxHashMap::default();
+
+        let builtins: [(&str, u32, u32, bool, TypeKind); 16] = [
+            ("void", 0, 1, true, TypeKind::Primitive),
+            ("bool", 1, 1, true, TypeKind::Primitive),
+            ("i8", 1, 1, true, TypeKind::Primitive),
+            ("i16", 2, 2, true, TypeKind::Primitive),
+            ("i32", 4, 4, true, TypeKind::Primitive),
+            ("i64", 8, 8, true, TypeKind::Primitive),
+            ("u8", 1, 1, true, TypeKind::Primitive),
+            ("u16", 2, 2, true, TypeKind::Primitive),
+            ("u32", 4, 4, true, TypeKind::Primitive),
+            ("u64", 8, 8, true, TypeKind::Primitive),
+            ("f32", 4, 4, true, TypeKind::Primitive),
+            ("f64", 8, 8, true, TypeKind::Primitive),
+            ("str", 16, 8, true, TypeKind::Primitive),
+            ("Region", 8, 8, false, TypeKind::Region),
+            ("<error>", 0, 1, true, TypeKind::Error),
+            ("<never>", 0, 1, true, TypeKind::Never),
+        ];
+
+        for (i, (name, size, align, is_copy, kind)) in builtins.into_iter().enumerate() {
+            let sym = interner.intern(name);
+            types.push(TypeMeta {
+                name: sym,
+                size,
+                align,
+                is_copy,
+                kind,
+            });
+            if i < 14 {
+                type_by_name.insert(sym, TypeId(i as u32));
             }
-            SemType::Enum(eid) => {
-                if sema.enums.get(eid as usize).map_or(false, |e| e.is_unit()) {
-                    4
-                } else {
-                    16
-                }
-            }
-            SemType::Table(_) => 8,
-            SemType::View(_) => 8,
-            SemType::Flags(fid) => {
-                let f = &sema.flags[fid as usize];
-                f.underlying_ty.size_bytes(sema)
-            }
-            SemType::Multi(fid) => {
-                if let Some(f) = sema.functions.get(fid as usize) {
-                    f.ret_types.iter().map(|t| t.size_bytes(sema)).sum()
-                } else {
-                    0
-                }
-            }
+        }
+
+        Self {
+            interner,
+            types,
+            type_by_name,
+            consts: FxHashMap::default(),
+            fns: Vec::new(),
+            fn_by_name: FxHashMap::default(),
+            method_by_key: FxHashMap::default(),
+            entry_fn: None,
+            profile,
+            composite_cache: FxHashMap::default(),
         }
     }
 
-    #[inline(always)]
-    pub fn is_integer(self) -> bool {
+    #[inline]
+    pub fn type_meta(&self, id: TypeId) -> &TypeMeta {
+        &self.types[id.0 as usize]
+    }
+
+    /// True if `ty` lives in a single scalar SSA register (no `StackSlot` needed).
+    pub fn is_scalar_ir(&self, ty: TypeId) -> bool {
+        if ty.is_numeric() || ty == TypeId::BOOL || ty == TypeId::VOID || ty == TypeId::REGION {
+            return true;
+        }
+        match &self.type_meta(ty).kind {
+            TypeKind::Enum(em) => !em.has_payload,
+            TypeKind::Flags(_)
+            | TypeKind::Handle(_)
+            | TypeKind::Ptr(_)
+            | TypeKind::Table(_)
+            | TypeKind::Map(..)
+            | TypeKind::Task(_)
+            | TypeKind::Channel(_)
+            | TypeKind::Region => true,
+            _ => false,
+        }
+    }
+
+    /// True if `ty` is a slice (`[T]` or `mut [T]`) or `view` (lexically borrowed).
+    pub fn is_borrowed_type(&self, ty: TypeId) -> bool {
         matches!(
-            self,
-            SemType::I8
-                | SemType::I16
-                | SemType::I32
-                | SemType::I64
-                | SemType::U8
-                | SemType::U16
-                | SemType::U32
-                | SemType::U64
-                | SemType::Flags(_)
+            self.type_meta(ty).kind,
+            TypeKind::Slice { .. } | TypeKind::View(_)
         )
     }
 
-    #[inline(always)]
-    pub fn is_signed_int(self) -> bool {
-        matches!(self, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64)
-    }
-
-    #[inline(always)]
-    pub fn is_unsigned_int(self) -> bool {
-        matches!(self, SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64)
-    }
-
-    #[inline(always)]
-    pub fn is_float(self) -> bool {
-        matches!(self, SemType::F32 | SemType::F64)
-    }
-
-    #[inline(always)]
-    pub fn is_numeric(self) -> bool {
-        self.is_integer() || self.is_float()
-    }
-
-    #[inline(always)]
-    pub fn can_cast_to(self, target: SemType) -> bool {
-        if self == target {
-            return true;
-        }
-        if self.is_numeric() && target.is_numeric() {
-            return true;
-        }
-        if self == SemType::Bool && target.is_integer() {
-            return true;
-        }
-        if matches!(self, SemType::Enum(_) | SemType::Flags(_)) && target.is_integer() {
-            return true;
-        }
-        false
-    }
-
-    pub fn can_implicitly_widen_to(self, target: SemType, sema: &Sema) -> bool {
-        if self == target {
-            return true;
-        }
-        if self == SemType::Error || target == SemType::Error {
-            return false;
-        }
-
-        // Flags coerce to underlying type and then widen
-        if let SemType::Flags(fid) = self {
-            if (fid as usize) < sema.flags.len() {
-                let uty = sema.flags[fid as usize].underlying_ty;
-                if uty == target || uty.can_implicitly_widen_to(target, sema) {
-                    return true;
-                }
-                if target.is_integer() && uty.size_bytes(sema) <= target.size_bytes(sema) {
-                    return true;
-                }
-            }
-        }
-
-        // Unit Enum (all variants have empty payloads) coerces to integer
-        if let SemType::Enum(eid) = self {
-            if target.is_integer() && (eid as usize) < sema.enums.len() {
-                let edef = &sema.enums[eid as usize];
-                if edef.variants.iter().all(|v| v.payload_types.is_empty()) {
-                    return true;
-                }
-            }
-        }
-
-        // Signed integer widening: i8 -> i16 -> i32 -> i64
-        if self.is_signed_int() && target.is_signed_int() {
-            return self.size_bytes(sema) <= target.size_bytes(sema);
-        }
-
-        // Unsigned integer widening: u8 -> u16 -> u32 -> u64
-        if self.is_unsigned_int() && target.is_unsigned_int() {
-            return self.size_bytes(sema) <= target.size_bytes(sema);
-        }
-
-        // Unsigned to strictly larger signed integer: u8 -> i16, i32, i64; u16 -> i32, i64; u32 -> i64
-        if self.is_unsigned_int() && target.is_signed_int() {
-            return self.size_bytes(sema) < target.size_bytes(sema);
-        }
-
-        // Integer to floating-point widening: any int -> f32 or f64
-        if self.is_integer() && target.is_float() {
-            return true;
-        }
-
-        // Float widening: f32 -> f64
-        if self == SemType::F32 && target == SemType::F64 {
-            return true;
-        }
-
-        false
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct StructFieldInfo {
-    pub offset: usize,
-    pub size: usize,
-    pub ty: SemType,
-    pub default_val: Option<ExprId>,
-}
-
-pub struct StructField {
-    pub name: std::sync::Arc<str>,
-    pub span: (u32, u32),
-    pub ty: SemType,
-    pub offset: usize,
-    pub default_val: Option<ExprId>,
-}
-
-pub struct StructDef {
-    pub name: String,
-    pub fields: Vec<StructField>,
-    pub field_map: FxHashMap<String, StructFieldInfo>,
-    pub total_size: usize,
-    pub is_simd: bool,
-    pub simd_lane_type: Option<SemType>,
-    pub simd_lane_count: usize,
-}
-
-impl StructDef {
-    #[inline(always)]
-    pub fn get_field(&self, name: &str) -> Option<StructFieldInfo> {
-        self.field_map.get(name).copied()
-    }
-}
-
-pub struct EnumVariantDef {
-    pub name: String,
-    pub discriminant: u32,
-    pub payload_types: Vec<SemType>,
-}
-
-pub struct EnumDef {
-    pub name: String,
-    pub variants: Vec<EnumVariantDef>,
-    pub variant_map: FxHashMap<String, u32>,
-}
-
-impl EnumDef {
-    #[inline]
-    pub fn variant_discriminant(&self, name: &str) -> Option<u32> {
-        self.variant_map
-            .get(name)
-            .map(|&idx| self.variants[idx as usize].discriminant)
-    }
-
-    #[inline]
-    pub fn is_unit(&self) -> bool {
-        self.variants.iter().all(|v| v.payload_types.is_empty())
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct FlagVariantDef {
-    pub name: String,
-    pub value: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct FlagDef {
-    pub name: String,
-    pub underlying_ty: SemType,
-    pub variants: Vec<FlagVariantDef>,
-    pub variant_map: FxHashMap<String, u64>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ConstValue {
-    Int(i128),
-    Float(f64),
-    Bool(bool),
-    Str(String),
-}
-
-#[derive(Clone, Debug)]
-pub struct ConstDef {
-    pub name: String,
-    pub span: (u32, u32),
-    pub ty: SemType,
-    pub val: ConstValue,
-    pub value_expr: ExprId,
-}
-
-pub struct TableColumn {
-    pub name: String,
-    pub ty: SemType,
-    pub bit_idx: u8,
-    pub default_val: Option<ExprId>,
-}
-
-pub struct TableDef {
-    pub name: String,
-    pub cap: Option<u64>,
-    pub columns: Vec<TableColumn>,
-    pub column_map: FxHashMap<String, u8>,
-    pub struct_columns: FxHashMap<String, u32>,
-    pub row_struct_size: usize,
-    pub row_offsets: Vec<usize>,
-    pub row_struct_id: u32,
-}
-
-impl TableDef {
-    #[inline]
-    pub fn find_column_by_spans<'a>(
-        &'a self,
-        src: &str,
-        spans: &[(u32, u32)],
-    ) -> Option<&'a TableColumn> {
-        self.columns.iter().find(|c| {
-            let col_name = &c.name;
-            let mut offset = 0;
-            for (idx, &(s, l)) in spans.iter().enumerate() {
-                if idx > 0 {
-                    if !col_name[offset..].starts_with('.') {
-                        return false;
-                    }
-                    offset += 1;
-                }
-                let part = &src[s as usize..s as usize + l as usize];
-                if !col_name[offset..].starts_with(part) {
-                    return false;
-                }
-                offset += part.len();
-            }
-            offset == col_name.len()
-        })
-    }
-
-    #[inline]
-    pub fn find_struct_column_by_spans(&self, src: &str, spans: &[(u32, u32)]) -> Option<u32> {
-        if spans.is_empty() {
-            return None;
-        }
-        let mut name = String::new();
-        for (idx, &(s, l)) in spans.iter().enumerate() {
-            if idx > 0 {
-                name.push('.');
-            }
-            name.push_str(&src[s as usize..s as usize + l as usize]);
-        }
-        self.struct_columns.get(&name).copied()
-    }
-}
-
-#[derive(Clone, Copy, Default, Debug)]
-pub struct TableAccessMask {
-    pub read_mask: u64,
-    pub write_mask: u64,
-}
-
-impl TableAccessMask {
-    #[inline(always)]
-    pub fn conflicts_with(self, other: TableAccessMask) -> bool {
-        let hazard_a = self.write_mask & (other.read_mask | other.write_mask);
-        let hazard_b = other.write_mask & self.read_mask;
-        (hazard_a | hazard_b) != 0
-    }
-}
-
-pub struct SysDef {
-    pub name: String,
-    pub table_param: String,
-    pub table_id: u32,
-    pub params: Vec<(String, SemType)>,
-    pub body: FunctionBody,
-    pub access_mask: TableAccessMask,
-    pub memoized_mask: std::sync::RwLock<Option<TableAccessMask>>,
-}
-
-pub struct ViewDef {
-    pub name: String,
-    pub fields: Vec<(String, SemType)>,
-}
-
-#[derive(Clone, Debug)]
-pub struct PipelineBatch {
-    pub call_stmts: Vec<StmtId>,
-    pub read_mask: u64,
-    pub write_mask: u64,
-}
-
-pub struct PipelineDef {
-    pub name: String,
-    pub params: Vec<(String, SemType)>,
-    pub body: FunctionBody,
-    pub batches: Vec<PipelineBatch>,
-}
-
-pub struct ProtoSlotDef {
-    pub name: String,
-    pub read_cols: Vec<String>,
-    pub write_cols: Vec<String>,
-}
-
-pub struct ProtoDef {
-    pub name: String,
-    pub slots: Vec<ProtoSlotDef>,
-}
-
-pub struct BindDef {
-    pub name: String,
-    pub proto_name: String,
-    pub mappings: Vec<(String, String)>,
-}
-
-impl BindDef {
-    pub fn resolve_exit_for_method(&self, method_name: Option<&str>) -> Option<&str> {
-        if let Some(m) = method_name {
-            if let Some((_, f)) = self.mappings.iter().find(|(slot, _)| slot == m) {
-                return Some(f.as_str());
-            }
-        }
-        if let Some((_, f)) = self.mappings.iter().find(|(slot, _)| slot == "exit" || slot == "pop" || slot == "restore" || slot == "unlock") {
-            return Some(f.as_str());
-        }
-        if self.mappings.len() == 1 {
-            return Some(self.mappings[0].1.as_str());
-        }
-        None
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SetParamDef {
-    pub name: String,
-    pub span: (u32, u32),
-    pub ty: SemType,
-    pub offset: u32,
-    pub default_expr: ExprId,
-    pub hidden_in_body: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct SetStructBinding {
-    pub alias: String,
-    pub span: (u32, u32),
-    pub struct_id: u32,
-    pub first_param_idx: usize,
-    pub field_count: usize,
-}
-
-pub struct FnDef {
-    pub name: String,
-    pub name_span: (u32, u32),
-    pub params: Vec<((u32, u32), SemType, PassMode)>,
-    pub ret_type: SemType,
-    pub ret_types: Vec<SemType>,
-    pub from_source: Option<(u32, u32)>,
-    pub set_params: Vec<SetParamDef>,
-    pub set_struct_bindings: Vec<SetStructBinding>,
-    pub set_block_size: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PassMode {
-    Borrow,
-    BorrowMut,
-    Own,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum VarState {
-    Uninit,
-    Init,
-    Moved,
-    ConditionallyMoved,
-}
-
-#[inline(always)]
-pub fn hash_name(s: &[u8]) -> u32 {
-    use std::hash::Hasher;
-    let mut hasher = rustc_hash::FxHasher::default();
-    hasher.write(s);
-    hasher.finish() as u32
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct VarInfo {
-    pub span: (u32, u32),
-    pub name_hash: u32,
-    pub ty: SemType,
-    pub mode: PassMode,
-    pub state: VarState,
-    pub borrow_count: u32,
-}
-
-impl VarInfo {
-    #[inline(always)]
-    pub fn new(src: &str, span: (u32, u32), ty: SemType, mode: PassMode) -> Self {
-        let name_bytes = &src.as_bytes()[span.0 as usize..(span.0 + span.1) as usize];
-        let name_hash = hash_name(name_bytes);
-        Self {
-            span,
-            name_hash,
-            ty,
-            mode,
-            state: VarState::Init,
-            borrow_count: 0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalSymbolKind {
-    Parameter,
-    SetParameter,
-    Variable,
-    LoopVariable,
-    PatternBinding,
-}
-
-impl LocalSymbolKind {
-    pub fn label(&self) -> &'static str {
-        match self {
-            LocalSymbolKind::Parameter => "parameter",
-            LocalSymbolKind::SetParameter => "set parameter",
-            LocalSymbolKind::Variable => "local variable",
-            LocalSymbolKind::LoopVariable => "loop variable",
-            LocalSymbolKind::PatternBinding => "pattern variable",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct LocalSymbol {
-    pub name: String,
-    pub def_span: (u32, u32),
-    pub scope_range: (u32, u32),
-    pub ty: SemType,
-    pub mode: PassMode,
-    pub kind: LocalSymbolKind,
-}
-
-pub struct Sema {
-    pub types: Vec<SemType>,
-    pub structs: Vec<StructDef>,
-    pub struct_map: FxHashMap<String, u32>,
-    pub enums: Vec<EnumDef>,
-    pub enum_map: FxHashMap<String, u32>,
-    pub flags: Vec<FlagDef>,
-    pub flag_map: FxHashMap<String, u32>,
-    pub tables: Vec<TableDef>,
-    pub table_map: FxHashMap<String, u32>,
-    pub sys_funcs: Vec<SysDef>,
-    pub sys_map: FxHashMap<String, u32>,
-    pub views: Vec<ViewDef>,
-    pub view_map: FxHashMap<String, u32>,
-    pub protos: Vec<ProtoDef>,
-    pub proto_map: FxHashMap<String, u32>,
-    pub binds: Vec<BindDef>,
-    pub bind_map: FxHashMap<String, u32>,
-    pub pipelines: Vec<PipelineDef>,
-    pub pipeline_map: FxHashMap<String, u32>,
-    pub functions: Vec<FnDef>,
-    pub fn_map: FxHashMap<String, u32>,
-    pub constants: Vec<ConstDef>,
-    pub const_map: FxHashMap<String, u32>,
-    pub field_map: FxHashMap<String, (usize, usize)>,
-    pub table_column_map: FxHashMap<String, u8>,
-    pub errors: Vec<String>,
-    pub file_name: Option<String>,
-    pub source_map: Option<crate::token::SourceMap>,
-    pub has_debug_calls: bool,
-}
-
-impl Sema {
-    pub fn collect_struct_column_leaves(
-        &self,
-        tid: u32,
-        sid: u32,
-        prefix: &str,
-        base_offset: usize,
-    ) -> Vec<(u8, usize, usize)> {
-        let mut out = Vec::new();
-        let tdef = &self.tables[tid as usize];
-        let sdef = &self.structs[sid as usize];
-        for f in &sdef.fields {
-            let sub_name = format!("{}.{}", prefix, f.name);
-            let sub_off = base_offset + f.offset;
-            if let SemType::Struct(sub_sid) = f.ty {
-                out.extend(self.collect_struct_column_leaves(tid, sub_sid, &sub_name, sub_off));
-            } else if let Some(&bit_idx) = tdef.column_map.get(&sub_name) {
-                out.push((bit_idx, sub_off, f.ty.size_bytes(self)));
-            }
-        }
-        out
-    }
-
-    pub fn resolve_view_field_path(&self, vdef: &ViewDef, src: &str, spans: &[(u32, u32)]) -> Option<SemType> {
-        if spans.is_empty() {
-            return None;
-        }
-        let mut full = String::new();
-        for (idx, &(s, l)) in spans.iter().enumerate() {
-            if idx > 0 {
-                full.push('.');
-            }
-            full.push_str(&src[s as usize..s as usize + l as usize]);
-        }
-        if let Some((_, ty)) = vdef.fields.iter().find(|(name, _)| name == &full) {
-            return Some(*ty);
-        }
-        // Check if the first segment is a struct field in the view (e.g., `rect: Rect` accessed as `rect.x`)
-        let first = &src[spans[0].0 as usize..spans[0].0 as usize + spans[0].1 as usize];
-        if let Some((_, ty)) = vdef.fields.iter().find(|(name, _)| name == first) {
-            let mut curr_ty = *ty;
-            for &(s, l) in &spans[1..] {
-                let part = &src[s as usize..s as usize + l as usize];
-                if let SemType::Struct(sid) = curr_ty {
-                    curr_ty = self.structs.get(sid as usize)?.get_field(part)?.ty;
-                } else {
-                    return None;
-                }
-            }
-            return Some(curr_ty);
-        }
-        None
-    }
-
-    pub fn table_matches_view(&self, tdef: &TableDef, vdef: &ViewDef) -> bool {
-        vdef.fields.iter().all(|(vfname, vfty)| {
-            if let Some(col) = tdef.columns.iter().find(|c| &c.name == vfname) {
-                return col.ty == *vfty;
-            }
-            if let Some(&sid) = tdef.struct_columns.get(vfname) {
-                return SemType::Struct(sid) == *vfty;
-            }
-            false
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn flatten_struct_table_field(
-        &mut self,
-        arena: &AstArena,
-        src: &str,
-        tname: &str,
-        table_span: (u32, u32),
-        field_span: (u32, u32),
-        prefix: &str,
-        sid: u32,
-        base_row_offset: usize,
-        default_val: Option<ExprId>,
-        columns: &mut Vec<TableColumn>,
-        column_map: &mut FxHashMap<String, u8>,
-        struct_columns: &mut FxHashMap<String, u32>,
-        row_offsets: &mut Vec<usize>,
-        bit_idx: &mut u8,
-    ) {
-        struct_columns.insert(prefix.to_string(), sid);
-        let s_fields: Vec<(String, SemType, usize, Option<ExprId>)> = self.structs[sid as usize]
-            .fields
-            .iter()
-            .map(|f| (f.name.to_string(), f.ty, f.offset, f.default_val))
-            .collect();
-
-        let mut field_defaults: Vec<Option<ExprId>> = s_fields.iter().map(|f| f.3).collect();
-        if let Some(def_e) = default_val {
-            if (def_e.0 as usize) < arena.exprs.len() {
-                match arena.exprs[def_e.0 as usize] {
-                    ExprKind::NamedCall(_, named_args) => {
-                        let args = arena.named_arg_slice(named_args);
-                        let mut pos_idx = 0usize;
-                        for a in args {
-                            if a.name.1 == 0 {
-                                if pos_idx < field_defaults.len() {
-                                    field_defaults[pos_idx] = Some(a.value);
-                                }
-                                pos_idx += 1;
-                            } else {
-                                let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
-                                if !aname.starts_with("..") {
-                                    if let Some(idx) = s_fields.iter().position(|f| f.0 == aname) {
-                                        field_defaults[idx] = Some(a.value);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ExprKind::Call(_, args) => {
-                        for (idx, &val_e) in arena.expr_slice(args).iter().enumerate() {
-                            if idx < field_defaults.len() {
-                                field_defaults[idx] = Some(val_e);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        for (i, (sf_name, sf_ty, sf_offset, _)) in s_fields.into_iter().enumerate() {
-            let sub_name = format!("{}.{}", prefix, sf_name);
-            let sub_row_offset = base_row_offset + sf_offset;
-            let sub_default = field_defaults[i];
-            if let SemType::Struct(sub_sid) = sf_ty {
-                self.flatten_struct_table_field(
-                    arena,
-                    src,
-                    tname,
-                    table_span,
-                    field_span,
-                    &sub_name,
-                    sub_sid,
-                    sub_row_offset,
-                    sub_default,
-                    columns,
-                    column_map,
-                    struct_columns,
-                    row_offsets,
-                    bit_idx,
-                );
-            } else {
-                if *bit_idx >= 64 {
-                    self.push_error_at(src, table_span, format!("Table {} exceeds maximum of 64 columns", tname));
-                    break;
-                }
-                if column_map.contains_key(&sub_name) {
-                    self.push_error_at(src, field_span, format!("Duplicate column '{}' in table '{}'", sub_name, tname));
-                }
-                if !self.table_column_map.contains_key(&sub_name) {
-                    self.table_column_map.insert(sub_name.clone(), *bit_idx);
-                }
-                columns.push(TableColumn {
-                    name: sub_name.clone(),
-                    ty: sf_ty,
-                    bit_idx: *bit_idx,
-                    default_val: sub_default,
-                });
-                column_map.insert(sub_name, *bit_idx);
-                row_offsets.push(sub_row_offset);
-                *bit_idx += 1;
-            }
-        }
-    }
-
-    pub fn new() -> Self {
-        let mut sema = Self {
-            types: Vec::with_capacity(64),
-            structs: Vec::with_capacity(32),
-            struct_map: FxHashMap::default(),
-            enums: Vec::with_capacity(32),
-            enum_map: FxHashMap::default(),
-            flags: Vec::with_capacity(32),
-            flag_map: FxHashMap::default(),
-            tables: Vec::with_capacity(32),
-            table_map: FxHashMap::default(),
-            sys_funcs: Vec::with_capacity(32),
-            sys_map: FxHashMap::default(),
-            views: Vec::with_capacity(32),
-            view_map: FxHashMap::default(),
-            protos: Vec::with_capacity(32),
-            proto_map: FxHashMap::default(),
-            binds: Vec::with_capacity(32),
-            bind_map: FxHashMap::default(),
-            pipelines: Vec::with_capacity(16),
-            pipeline_map: FxHashMap::default(),
-            functions: Vec::with_capacity(64),
-            fn_map: FxHashMap::default(),
-            constants: Vec::with_capacity(32),
-            const_map: FxHashMap::default(),
-            field_map: FxHashMap::default(),
-            table_column_map: FxHashMap::default(),
-            errors: Vec::new(),
-            file_name: None,
-            source_map: None,
-            has_debug_calls: false,
-        };
-
-        sema.types.push(SemType::Void);
-        sema.types.push(SemType::Bool);
-        sema.types.push(SemType::I8);
-        sema.types.push(SemType::I16);
-        sema.types.push(SemType::I32);
-        sema.types.push(SemType::I64);
-        sema.types.push(SemType::U8);
-        sema.types.push(SemType::U16);
-        sema.types.push(SemType::U32);
-        sema.types.push(SemType::U64);
-        sema.types.push(SemType::F32);
-        sema.types.push(SemType::F64);
-        sema.types.push(SemType::Str);
-
-        let opt_variants = vec![
-            EnumVariantDef { name: "None".to_string(), discriminant: 0, payload_types: Vec::new() },
-            EnumVariantDef { name: "Some".to_string(), discriminant: 1, payload_types: vec![SemType::I64] },
-        ];
-        let mut opt_map = FxHashMap::default();
-        opt_map.insert("None".to_string(), 0);
-        opt_map.insert("Some".to_string(), 1);
-        let opt_id = sema.enums.len() as u32;
-        sema.enums.push(EnumDef { name: "Option".to_string(), variants: opt_variants, variant_map: opt_map });
-        sema.enum_map.insert("Option".to_string(), opt_id);
-
-        let res_variants = vec![
-            EnumVariantDef { name: "Ok".to_string(), discriminant: 0, payload_types: vec![SemType::I64] },
-            EnumVariantDef { name: "Err".to_string(), discriminant: 1, payload_types: vec![SemType::I64] },
-        ];
-        let mut res_map = FxHashMap::default();
-        res_map.insert("Ok".to_string(), 0);
-        res_map.insert("Err".to_string(), 1);
-        let res_id = sema.enums.len() as u32;
-        sema.enums.push(EnumDef { name: "Result".to_string(), variants: res_variants, variant_map: res_map });
-        sema.enum_map.insert("Result".to_string(), res_id);
-
-        // Built-in prelude protocols
-        let scope_slots = vec![
-            ProtoSlotDef {
-                name: "exit".to_string(),
-                read_cols: Vec::new(),
-                write_cols: Vec::new(),
-            },
-        ];
-        let scope_id = sema.protos.len() as u32;
-        sema.protos.push(ProtoDef {
-            name: "Scope".to_string(),
-            slots: scope_slots,
-        });
-        sema.proto_map.insert("Scope".to_string(), scope_id);
-        sema.proto_map.insert("scope".to_string(), scope_id);
-
-        let drop_slots = vec![
-            ProtoSlotDef {
-                name: "drop".to_string(),
-                read_cols: Vec::new(),
-                write_cols: Vec::new(),
-            },
-        ];
-        let drop_id = sema.protos.len() as u32;
-        sema.protos.push(ProtoDef {
-            name: "Drop".to_string(),
-            slots: drop_slots,
-        });
-        sema.proto_map.insert("Drop".to_string(), drop_id);
-        sema.proto_map.insert("drop".to_string(), drop_id);
-
-        sema
-    }
-
-    pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
-        self.file_name = Some(file_name.into());
-        self
-    }
-
-    pub fn with_source_map(mut self, source_map: crate::token::SourceMap) -> Self {
-        self.source_map = Some(source_map);
-        self
-    }
-
-    pub fn push_error_at(&mut self, src: &str, span: (u32, u32), msg: impl Into<String>) {
-        let msg = msg.into();
-        if span.1 == 0 {
-            if !self.errors.contains(&msg) {
-                self.errors.push(msg);
-            }
-            return;
-        }
-        let diag = crate::diagnostic::Diagnostic::error(&msg, span);
-        let default_sm = crate::token::SourceMap::new();
-        let sm = self.source_map.as_ref().unwrap_or(&default_sm);
-        let formatted = diag.format(src, sm, self.file_name.as_deref());
-        if !self.errors.contains(&formatted) {
-            self.errors.push(formatted);
-        }
-    }
-
-    pub fn resolve_type_name(&self, name: &str) -> Option<SemType> {
-        match name {
-            "void" => Some(SemType::Void),
-            "bool" => Some(SemType::Bool),
-            "i8" => Some(SemType::I8),
-            "i16" => Some(SemType::I16),
-            "i32" => Some(SemType::I32),
-            "i64" => Some(SemType::I64),
-            "u8" => Some(SemType::U8),
-            "u16" => Some(SemType::U16),
-            "u32" => Some(SemType::U32),
-            "u64" => Some(SemType::U64),
-            "f32" => Some(SemType::F32),
-            "f64" => Some(SemType::F64),
-            "str" => Some(SemType::Str),
-            _ => {
-                if let Some(&id) = self.struct_map.get(name) {
-                    Some(SemType::Struct(id))
-                } else if let Some(&id) = self.enum_map.get(name) {
-                    Some(SemType::Enum(id))
-                } else if let Some(&id) = self.table_map.get(name) {
-                    Some(SemType::Table(id))
-                } else if let Some(&id) = self.view_map.get(name) {
-                    Some(SemType::View(id))
-                } else if let Some(&id) = self.flag_map.get(name) {
-                    Some(SemType::Flags(id))
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    pub fn find_scope_binding(&self, type_name: &str) -> Option<&BindDef> {
-        self.binds.iter().find(|b| {
-            if !b.proto_name.eq_ignore_ascii_case("scope") {
-                return false;
-            }
-            if b.name == type_name {
-                return true;
-            }
-            if let Some(stripped) = b.name.strip_prefix("&mut ") {
-                if stripped == type_name {
-                    return true;
-                }
-            }
-            false
-        })
-    }
-
-    pub fn find_drop_binding(&self, type_name: &str) -> Option<&BindDef> {
-        self.binds.iter().find(|b| {
-            if !b.proto_name.eq_ignore_ascii_case("drop") {
-                return false;
-            }
-            if b.name == type_name {
-                return true;
-            }
-            if let Some(stripped) = b.name.strip_prefix("&mut ") {
-                if stripped == type_name {
-                    return true;
-                }
-            }
-            false
-        })
-    }
-
-    #[inline]
-    pub fn is_unit_enum(&self, ty: SemType) -> bool {
-        matches!(ty, SemType::Enum(eid) if self.enums.get(eid as usize).map_or(false, |e| e.is_unit()))
-    }
-
-    #[inline]
-    pub fn is_tagged_enum(&self, ty: SemType) -> bool {
-        matches!(ty, SemType::Enum(eid) if self.enums.get(eid as usize).map_or(true, |e| !e.is_unit()))
-    }
-
-    #[inline]
-    pub fn is_two_word_type(&self, ty: SemType) -> bool {
-        self.is_tagged_enum(ty) || matches!(ty, SemType::Slice(_))
-    }
-
-    pub fn type_name_of(&self, ty: SemType) -> Option<&str> {
-        match ty {
-            SemType::Struct(sid) => self.structs.get(sid as usize).map(|s| s.name.as_str()),
-            SemType::Enum(eid) => self.enums.get(eid as usize).map(|e| e.name.as_str()),
-            SemType::Flags(fid) => self.flags.get(fid as usize).map(|f| f.name.as_str()),
-            SemType::Table(tid) => self.tables.get(tid as usize).map(|t| t.name.as_str()),
-            SemType::View(vid) => self.views.get(vid as usize).map(|v| v.name.as_str()),
-            SemType::I8 => Some("i8"),
-            SemType::I16 => Some("i16"),
-            SemType::I32 => Some("i32"),
-            SemType::I64 => Some("i64"),
-            SemType::U8 => Some("u8"),
-            SemType::U16 => Some("u16"),
-            SemType::U32 => Some("u32"),
-            SemType::U64 => Some("u64"),
-            SemType::F32 => Some("f32"),
-            SemType::F64 => Some("f64"),
-            SemType::Bool => Some("bool"),
-            SemType::Str => Some("str"),
-            _ => None,
-        }
-    }
-
-    pub fn qualified_fn_name<'a>(
-        src: &'a str,
-        owner_type: Option<(u32, u32)>,
-        name: (u32, u32),
-    ) -> std::borrow::Cow<'a, str> {
-        let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-        if let Some(ot) = owner_type {
-            let tname = &src[ot.0 as usize..ot.0 as usize + ot.1 as usize];
-            std::borrow::Cow::Owned(format!("{}.{}", tname, fname))
-        } else {
-            std::borrow::Cow::Borrowed(fname)
-        }
-    }
-
-    pub fn validate_fn_owner(
-        &self,
-        src: &str,
-        owner_type: (u32, u32),
-        name: (u32, u32),
-    ) -> Option<String> {
-        let tname = &src[owner_type.0 as usize..owner_type.0 as usize + owner_type.1 as usize];
-        let fname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-        if self.resolve_type_name(tname).is_none() {
-            return Some(format!(
-                "Function '{}.{}' references unknown type '{}'",
-                tname, fname, tname
-            ));
-        }
-        if let Some(&eid) = self.enum_map.get(tname) {
-            if self.enums[eid as usize].variant_map.contains_key(fname) {
-                return Some(format!(
-                    "Function '{}.{}' collides with enum variant '{}.{}'",
-                    tname, fname, tname, fname
-                ));
-            }
-        }
-        if let Some(&fid) = self.flag_map.get(tname) {
-            if self.flags[fid as usize].variant_map.contains_key(fname) {
-                return Some(format!(
-                    "Function '{}.{}' collides with flag variant '{}.{}'",
-                    tname, fname, tname, fname
-                ));
-            }
-        }
-        if self.table_map.contains_key(tname) && fname == "Row" {
-            return Some(format!(
-                "Function '{}.Row' collides with table row type '{}.Row'",
-                tname, tname
-            ));
-        }
-        None
-    }
-
-    pub fn type_display_name(&self, ty: SemType) -> String {
-        match ty {
-            SemType::Void => "void".to_string(),
-            SemType::Bool => "bool".to_string(),
-            SemType::I8 => "i8".to_string(),
-            SemType::I16 => "i16".to_string(),
-            SemType::I32 => "i32".to_string(),
-            SemType::I64 => "i64".to_string(),
-            SemType::U8 => "u8".to_string(),
-            SemType::U16 => "u16".to_string(),
-            SemType::U32 => "u32".to_string(),
-            SemType::U64 => "u64".to_string(),
-            SemType::F32 => "f32".to_string(),
-            SemType::F64 => "f64".to_string(),
-            SemType::Str => "str".to_string(),
-            SemType::Slice(elem_id) => {
-                if let Some(&elem_ty) = self.types.get(elem_id as usize) {
-                    format!("[{}]", self.type_display_name(elem_ty))
-                } else {
-                    "[]".to_string()
-                }
-            }
-            SemType::Handle(inner_id) => {
-                if let Some(&inner_ty) = self.types.get(inner_id as usize) {
-                    format!("Handle[{}]", self.type_display_name(inner_ty))
-                } else {
-                    "Handle".to_string()
-                }
-            }
-            SemType::Struct(sid) => {
-                self.structs.get(sid as usize).map(|s| s.name.clone()).unwrap_or_else(|| "struct".to_string())
-            }
-            SemType::Enum(eid) => {
-                self.enums.get(eid as usize).map(|e| e.name.clone()).unwrap_or_else(|| "enum".to_string())
-            }
-            SemType::Table(tid) => {
-                self.tables.get(tid as usize).map(|t| t.name.clone()).unwrap_or_else(|| "table".to_string())
-            }
-            SemType::View(vid) => {
-                self.views.get(vid as usize).map(|v| v.name.clone()).unwrap_or_else(|| "view".to_string())
-            }
-            SemType::Flags(fid) => {
-                self.flags.get(fid as usize).map(|f| f.name.clone()).unwrap_or_else(|| "flags".to_string())
-            }
-            SemType::FieldRef(sid) => {
-                if let Some(sdef) = self.structs.get(sid as usize) {
-                    format!("FieldRef[{}]", sdef.name)
-                } else {
-                    "FieldRef".to_string()
-                }
-            }
-            SemType::Multi(fid) => {
-                if let Some(fdef) = self.functions.get(fid as usize) {
-                    let parts: Vec<_> = fdef.ret_types.iter().map(|&t| self.type_display_name(t)).collect();
-                    format!("({})", parts.join(", "))
-                } else {
-                    "(...)".to_string()
-                }
-            }
-            SemType::Error => "<error>".to_string(),
-        }
-    }
-
-    pub fn resolve_ast_type(&self, arena: &AstArena, src: &str, ty_id: TypeId) -> SemType {
-        match arena.types[ty_id.0 as usize] {
-            TypeKind::Named(span) => {
-                let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                self.resolve_type_name(name).unwrap_or(SemType::Error)
-            }
-            TypeKind::Generic(span, args) => {
-                let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                let arg_slice = arena.type_slice(args);
-                if name == "Handle" && !arg_slice.is_empty() {
-                    let inner = self.resolve_ast_type(arena, src, arg_slice[0]);
-                    let inner_id = self.type_id_of(inner);
-                    SemType::Handle(inner_id)
-                } else if (name == "Slice" || name == "Vec") && !arg_slice.is_empty() {
-                    let inner = self.resolve_ast_type(arena, src, arg_slice[0]);
-                    let inner_id = self.type_id_of(inner);
-                    SemType::Slice(inner_id)
-                } else if name == "Result" && !arg_slice.is_empty() {
-                    let t = self.resolve_ast_type(arena, src, arg_slice[0]);
-                    let e = if arg_slice.len() >= 2 {
-                        self.resolve_ast_type(arena, src, arg_slice[1])
-                    } else {
-                        SemType::I64
-                    };
-                    let key = format!("Result[{}, {}]", self.type_display_name(t), self.type_display_name(e));
-                    if let Some(&eid) = self.enum_map.get(&key) {
-                        SemType::Enum(eid)
-                    } else {
-                        self.resolve_type_name("Result").unwrap_or(SemType::Error)
-                    }
-                } else {
-                    self.resolve_type_name(name).unwrap_or(SemType::Error)
-                }
-            }
-            TypeKind::Slice(inner_id) => {
-                let inner = self.resolve_ast_type(arena, src, inner_id);
-                let id = self.type_id_of(inner);
-                SemType::Slice(id)
-            }
-        }
-    }
-
-    pub fn type_id_of(&self, ty: SemType) -> u32 {
-        for (i, &t) in self.types.iter().enumerate() {
-            if t == ty {
-                return i as u32;
-            }
-        }
-        self.types.len() as u32
-    }
-
-    pub fn register_decls(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
-        self.register_signatures(arena, src, decls);
-        self.validate_all_functions(arena, src, decls);
-        for i in 0..self.binds.len() {
-            if let Err(e) = self.check_bind_with_context(i, Some(arena), Some(src), None) {
-                let bname = &self.binds[i].name;
-                self.push_error_at(src, (0, 0), format!("Binding '{}': {}", bname, e));
-            }
-        }
-    }
-
-    pub fn register_generic_types(&mut self, arena: &AstArena, src: &str) {
-        // Pre-register common primitive slices so they have stable reflection IDs
-        for prim_tid in 1..=12 {
-            let slice_ty = SemType::Slice(prim_tid);
-            if !self.types.contains(&slice_ty) {
-                self.types.push(slice_ty);
-            }
-        }
-
-        for ty in &arena.types {
-            match ty {
-                TypeKind::Slice(inner_id) => {
-                    let inner = self.resolve_ast_type(arena, src, *inner_id);
-                    let inner_tid = self.type_id_of(inner);
-                    let slice_ty = SemType::Slice(inner_tid);
-                    if !self.types.contains(&slice_ty) {
-                        self.types.push(slice_ty);
-                    }
-                }
-                TypeKind::Generic(span, args) => {
-                    let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                    if (name == "Slice" || name == "Vec") && !args.is_empty() {
-                        let arg_slice = arena.type_slice(*args);
-                        let inner = self.resolve_ast_type(arena, src, arg_slice[0]);
-                        let inner_tid = self.type_id_of(inner);
-                        let slice_ty = SemType::Slice(inner_tid);
-                        if !self.types.contains(&slice_ty) {
-                            self.types.push(slice_ty);
-                        }
-                    } else if name == "Result" {
-                        let arg_slice = arena.type_slice(*args);
-                        if !arg_slice.is_empty() {
-                            let t = self.resolve_ast_type(arena, src, arg_slice[0]);
-                            let e = if arg_slice.len() >= 2 {
-                                self.resolve_ast_type(arena, src, arg_slice[1])
-                            } else {
-                                SemType::I64
-                            };
-                            let type_key = format!("Result[{}, {}]", self.type_display_name(t), self.type_display_name(e));
-                            if t != SemType::Error && e != SemType::Error && !self.enum_map.contains_key(&type_key) {
-                                let eid = self.enums.len() as u32;
-                                let mut vmap = FxHashMap::default();
-                                vmap.insert("Ok".to_string(), 0);
-                                vmap.insert("Err".to_string(), 1);
-                                self.enums.push(EnumDef {
-                                    name: type_key.clone(),
-                                    variants: vec![
-                                        EnumVariantDef {
-                                            name: "Ok".to_string(),
-                                            discriminant: 0,
-                                            payload_types: vec![t],
-                                        },
-                                        EnumVariantDef {
-                                            name: "Err".to_string(),
-                                            discriminant: 1,
-                                            payload_types: vec![e],
-                                        },
-                                    ],
-                                    variant_map: vmap,
-                                });
-                                self.enum_map.insert(type_key, eid);
-                                self.types.push(SemType::Enum(eid));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    pub fn eval_const_expr(
-        &self,
-        arena: &AstArena,
-        src: &str,
-        expr_id: ExprId,
-    ) -> Result<ConstValue, String> {
-        if (expr_id.0 as usize) >= arena.exprs.len() {
-            return Err("Invalid expression ID in constant".to_string());
-        }
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::IntLit(val) => Ok(ConstValue::Int(val)),
-            ExprKind::FloatLit(f) => Ok(ConstValue::Float(f)),
-            ExprKind::BoolLit(b) => Ok(ConstValue::Bool(b)),
-            ExprKind::StringLit(s, l) => {
-                let raw = &src[s as usize..s as usize + l as usize];
-                let clean = raw.trim_matches('"');
-                Ok(ConstValue::Str(clean.to_string()))
-            }
-            ExprKind::Ident(s, l) => {
-                let name = &src[s as usize..s as usize + l as usize];
-                if let Some(&cid) = self.const_map.get(name) {
-                    Ok(self.constants[cid as usize].val.clone())
-                } else {
-                    Err(format!("Unknown or unresolvable identifier '{}' in constant expression", name))
-                }
-            }
-            ExprKind::Unary(op, sub) => {
-                let sub_val = self.eval_const_expr(arena, src, sub)?;
-                match (op, sub_val) {
-                    (crate::ast::UnaryOp::Neg, ConstValue::Int(i)) => Ok(ConstValue::Int(-i)),
-                    (crate::ast::UnaryOp::Neg, ConstValue::Float(f)) => Ok(ConstValue::Float(-f)),
-                    (crate::ast::UnaryOp::Not, ConstValue::Bool(b)) => Ok(ConstValue::Bool(!b)),
-                    (crate::ast::UnaryOp::BitNot, ConstValue::Int(i)) => Ok(ConstValue::Int(!i)),
-                    _ => Err("Invalid unary operator on constant value".to_string()),
-                }
-            }
-            ExprKind::Binary(op, lhs, rhs) => {
-                let l_val = self.eval_const_expr(arena, src, lhs)?;
-                let r_val = self.eval_const_expr(arena, src, rhs)?;
-                use crate::ast::BinaryOp;
-                match (l_val, r_val) {
-                    (ConstValue::Int(a), ConstValue::Int(b)) => match op {
-                        BinaryOp::Add => Ok(ConstValue::Int(a + b)),
-                        BinaryOp::Sub => Ok(ConstValue::Int(a - b)),
-                        BinaryOp::Mul => Ok(ConstValue::Int(a * b)),
-                        BinaryOp::Div => {
-                            if b == 0 {
-                                Err("Division by zero in constant expression".to_string())
-                            } else {
-                                Ok(ConstValue::Int(a / b))
-                            }
-                        }
-                        BinaryOp::Mod => {
-                            if b == 0 {
-                                Err("Division by zero in constant expression".to_string())
-                            } else {
-                                Ok(ConstValue::Int(a % b))
-                            }
-                        }
-                        BinaryOp::BitAnd => Ok(ConstValue::Int(a & b)),
-                        BinaryOp::BitOr => Ok(ConstValue::Int(a | b)),
-                        BinaryOp::BitXor => Ok(ConstValue::Int(a ^ b)),
-                        BinaryOp::Shl => Ok(ConstValue::Int(a << (b as u32))),
-                        BinaryOp::Shr => Ok(ConstValue::Int(a >> (b as u32))),
-                        BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
-                        BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
-                        BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
-                        BinaryOp::LtEq => Ok(ConstValue::Bool(a <= b)),
-                        BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
-                        BinaryOp::GtEq => Ok(ConstValue::Bool(a >= b)),
-                        _ => Err(format!("Unsupported binary operator {:?} on constant integers", op)),
-                    },
-                    (ConstValue::Float(a), ConstValue::Float(b)) => match op {
-                        BinaryOp::Add => Ok(ConstValue::Float(a + b)),
-                        BinaryOp::Sub => Ok(ConstValue::Float(a - b)),
-                        BinaryOp::Mul => Ok(ConstValue::Float(a * b)),
-                        BinaryOp::Div => Ok(ConstValue::Float(a / b)),
-                        BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
-                        BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
-                        BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
-                        BinaryOp::LtEq => Ok(ConstValue::Bool(a <= b)),
-                        BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
-                        BinaryOp::GtEq => Ok(ConstValue::Bool(a >= b)),
-                        _ => Err(format!("Unsupported binary operator {:?} on constant floats", op)),
-                    },
-                    (ConstValue::Int(a), ConstValue::Float(b)) => {
-                        let a = a as f64;
-                        match op {
-                            BinaryOp::Add => Ok(ConstValue::Float(a + b)),
-                            BinaryOp::Sub => Ok(ConstValue::Float(a - b)),
-                            BinaryOp::Mul => Ok(ConstValue::Float(a * b)),
-                            BinaryOp::Div => Ok(ConstValue::Float(a / b)),
-                            BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
-                            BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
-                            BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
-                            BinaryOp::LtEq => Ok(ConstValue::Bool(a <= b)),
-                            BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
-                            BinaryOp::GtEq => Ok(ConstValue::Bool(a >= b)),
-                            _ => Err(format!("Unsupported binary operator {:?} on mixed constant numbers", op)),
-                        }
-                    }
-                    (ConstValue::Float(a), ConstValue::Int(b)) => {
-                        let b = b as f64;
-                        match op {
-                            BinaryOp::Add => Ok(ConstValue::Float(a + b)),
-                            BinaryOp::Sub => Ok(ConstValue::Float(a - b)),
-                            BinaryOp::Mul => Ok(ConstValue::Float(a * b)),
-                            BinaryOp::Div => Ok(ConstValue::Float(a / b)),
-                            BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
-                            BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
-                            BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
-                            BinaryOp::LtEq => Ok(ConstValue::Bool(a <= b)),
-                            BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
-                            BinaryOp::GtEq => Ok(ConstValue::Bool(a >= b)),
-                            _ => Err(format!("Unsupported binary operator {:?} on mixed constant numbers", op)),
-                        }
-                    }
-                    (ConstValue::Bool(a), ConstValue::Bool(b)) => match op {
-                        BinaryOp::LogicalAnd => Ok(ConstValue::Bool(a && b)),
-                        BinaryOp::LogicalOr => Ok(ConstValue::Bool(a || b)),
-                        BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
-                        BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
-                        _ => Err(format!("Unsupported binary operator {:?} on constant booleans", op)),
-                    },
-                    (ConstValue::Str(a), ConstValue::Str(b)) => match op {
-                        BinaryOp::Add => Ok(ConstValue::Str(format!("{}{}", a, b))),
-                        BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
-                        BinaryOp::NotEq => Ok(ConstValue::Bool(a != b)),
-                        _ => Err(format!("Unsupported binary operator {:?} on constant strings", op)),
-                    },
-                    _ => Err("Incompatible operand types in constant expression".to_string()),
-                }
-            }
-            ExprKind::Cast(sub, target_type_id) => {
-                let sub_val = self.eval_const_expr(arena, src, sub)?;
-                let target_ty = self.resolve_ast_type(arena, src, target_type_id);
-                match (sub_val, target_ty) {
-                    (ConstValue::Int(i), SemType::F32 | SemType::F64) => Ok(ConstValue::Float(i as f64)),
-                    (ConstValue::Float(f), t) if t.is_integer() => Ok(ConstValue::Int(f as i128)),
-                    (ConstValue::Float(f), SemType::F32 | SemType::F64) => Ok(ConstValue::Float(f)),
-                    (ConstValue::Int(i), t) if t.is_integer() => Ok(ConstValue::Int(i)),
-                    (ConstValue::Int(i), SemType::Bool) => Ok(ConstValue::Bool(i != 0)),
-                    (ConstValue::Bool(b), t) if t.is_integer() => Ok(ConstValue::Int(if b { 1 } else { 0 })),
-                    _ => Err(format!("Unsupported cast to {:?} in constant expression", target_ty)),
-                }
-            }
-            _ => Err("Constant expression must be evaluatable at compile time".to_string()),
-        }
-    }
-
-    pub fn expand_set_params(
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        fname: &str,
-        set_slice: &[SetParam],
-        fset_params: &mut Vec<SetParamDef>,
-        fset_struct_bindings: &mut Vec<SetStructBinding>,
-        set_offset: &mut usize,
-        out_errors: &mut Vec<String>,
-        validator: &mut FunctionValidator,
-    ) {
-        let push_err = |out_errors: &mut Vec<String>, msg: String, span: (u32, u32)| {
-            let diag = crate::diagnostic::Diagnostic::error(msg, span);
-            let default_sm = crate::token::SourceMap::new();
-            let sm = sema.source_map.as_ref().unwrap_or(&default_sm);
-            out_errors.push(diag.format(src, sm, sema.file_name.as_deref()));
-        };
-
-        for sp in set_slice {
-            match sp {
-                SetParam::Field { name, ty, default_val } => {
-                    let sp_name = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                    let sp_ty = sema.resolve_ast_type(arena, src, *ty);
-                    if fset_params.iter().any(|p: &SetParamDef| p.name.as_str() == sp_name) {
-                        push_err(out_errors, format!("Duplicate set parameter '{}' in function '{}'", sp_name, fname), *name);
-                        continue;
-                    }
-                    if (default_val.0 as usize) < arena.exprs.len() {
-                        let dty = validator.infer_expr_type_with_expected(sema, arena, src, *default_val, Some(sp_ty));
-                        if dty != SemType::Error && !validator.types_compatible(sema, dty, sp_ty) {
-                            push_err(out_errors, format!("Default value for setter '{}' has type {:?}, expected {:?}", sp_name, dty, sp_ty), validator.expr_span(arena, *default_val));
-                        }
-                        if !validator.errors.is_empty() {
-                            out_errors.extend(validator.errors.drain(..));
-                        }
-                    }
-                    fset_params.push(SetParamDef {
-                        name: sp_name.to_string(),
-                        span: *name,
-                        ty: sp_ty,
-                        offset: *set_offset as u32,
-                        default_expr: *default_val,
-                        hidden_in_body: false,
+    /// Pass 1 registration: populates `TypeMeta`, `consts`, and `FnSig` tables in O(N).
+    pub fn register_items(&mut self, full_src: &str, items: &[TopItem], diags: &mut DiagBag) {
+        // Pre-reserve tables once to eliminate 15+ huge hash-table rehashes on large codebases!
+        let est_types = (items.len() / 5).max(64);
+        let est_fns = items.len();
+        self.types.reserve(est_types);
+        self.type_by_name.reserve(est_types);
+        self.fns.reserve(est_fns);
+        self.fn_by_name.reserve(est_fns);
+
+        // Sub-pass 1a: Register named type shells (forward references per `intro.compile.forward-ref`).
+        for item in items {
+            match item {
+                TopItem::Struct(s) => {
+                    let tid = TypeId(self.types.len() as u32);
+                    let repr_c = has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
+                    let is_simd = has_attr_arg(&s.attrs, &self.interner, "simd", None);
+                    let has_drop = find_attr_ident(&s.attrs, &self.interner, "drop").is_some();
+                    self.types.push(TypeMeta {
+                        name: s.name,
+                        size: 0,
+                        align: 1,
+                        is_copy: !has_drop,
+                        kind: TypeKind::Struct(StructMeta {
+                            fields: Vec::new(),
+                            repr_c,
+                            is_simd,
+                            simd_lane: None,
+                            drop_fn: None,
+                            scope_exit_fn: None,
+                        }),
                     });
-                    *set_offset += 8;
+                    self.type_by_name.insert(s.name, tid);
                 }
-                SetParam::StructSpread { name, overrides, alias } => {
-                    let sname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                    if let Some(&struct_id) = sema.struct_map.get(sname) {
-                        let st = &sema.structs[struct_id as usize];
-                        let override_slice = arena.named_arg_slice(*overrides);
-
-                        // 1. Verify all overrides exist as fields in the struct
-                        for ov in override_slice {
-                            let ov_name = &src[ov.name.0 as usize..ov.name.0 as usize + ov.name.1 as usize];
-                            if !st.fields.iter().any(|f| f.name.as_ref() == ov_name) {
-                                push_err(out_errors, format!("Struct '{}' has no field '{}' to override in set block", sname, ov_name), ov.name);
-                            }
-                        }
-
-                        let first_param_idx = fset_params.len();
-                        let hidden_in_body = alias.is_some();
-
-                        // 2. Expand each struct field into fset_params
-                        for sf in &st.fields {
-                            let sf_name = sf.name.as_ref();
-                            if fset_params.iter().any(|p: &SetParamDef| p.name.as_str() == sf_name) {
-                                push_err(out_errors, format!("Duplicate set parameter '{}' in function '{}'", sf_name, fname), *name);
-                                continue;
-                            }
-
-                            let ov_opt = override_slice.iter().find(|ov| {
-                                &src[ov.name.0 as usize..ov.name.0 as usize + ov.name.1 as usize] == sf_name
-                            });
-
-                            let def_expr = match ov_opt {
-                                Some(ov) => ov.value,
-                                None => match sf.default_val {
-                                    Some(d) => d,
-                                    None => {
-                                        push_err(out_errors, format!("Field '{}' of struct '{}' has no default value and was not overridden in set block", sf_name, sname), *name);
-                                        continue;
-                                    }
-                                }
-                            };
-
-                            if (def_expr.0 as usize) < arena.exprs.len() {
-                                let dty = validator.infer_expr_type_with_expected(sema, arena, src, def_expr, Some(sf.ty));
-                                if dty != SemType::Error && !validator.types_compatible(sema, dty, sf.ty) {
-                                    let err_span = if let Some(ov) = ov_opt {
-                                        validator.expr_span(arena, ov.value)
-                                    } else {
-                                        validator.expr_span(arena, def_expr)
-                                    };
-                                    push_err(out_errors, format!("Default value for setter '{}' has type {:?}, expected {:?}", sf_name, dty, sf.ty), err_span);
-                                }
-                                if !validator.errors.is_empty() {
-                                    out_errors.extend(validator.errors.drain(..));
-                                }
-                            }
-
-                            let field_span = ov_opt.map(|ov| ov.name).unwrap_or(sf.span);
-                            fset_params.push(SetParamDef {
-                                name: sf.name.to_string(),
-                                span: field_span,
-                                ty: sf.ty,
-                                offset: *set_offset as u32,
-                                default_expr: def_expr,
-                                hidden_in_body,
-                            });
-                            *set_offset += 8;
-                        }
-
-                        if let Some(alias_span) = alias {
-                            let alias_name = &src[alias_span.0 as usize..alias_span.0 as usize + alias_span.1 as usize];
-                            if fset_struct_bindings.iter().any(|b| b.alias.as_str() == alias_name)
-                                || fset_params.iter().any(|p| !p.hidden_in_body && p.name.as_str() == alias_name)
-                            {
-                                push_err(out_errors, format!("Duplicate set binding '{}' in function '{}'", alias_name, fname), *alias_span);
-                            } else {
-                                fset_struct_bindings.push(SetStructBinding {
-                                    alias: alias_name.to_string(),
-                                    span: *alias_span,
-                                    struct_id,
-                                    first_param_idx,
-                                    field_count: fset_params.len().saturating_sub(first_param_idx),
-                                });
-                            }
-                        }
-                    } else {
-                        push_err(out_errors, format!("Undefined struct '{}' in set declaration", sname), *name);
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn register_signatures(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
-        let decl_slice = arena.decl_slice(decls);
-        let n = decl_slice.len();
-        self.structs.reserve(n / 4);
-        self.struct_map.reserve(n / 4);
-        self.enums.reserve(n / 4);
-        self.enum_map.reserve(n / 4);
-        self.functions.reserve(n / 2);
-        self.fn_map.reserve(n / 2);
-        self.field_map.reserve(n);
-
-        let mut func_decls = Vec::with_capacity(n / 2);
-        let mut const_decls = Vec::new();
-        let mut field_interner: FxHashMap<&str, std::sync::Arc<str>> = FxHashMap::default();
-
-        for &decl_id in decl_slice {
-            match arena.decls[decl_id.0 as usize] {
-                DeclKind::Const { name, ty, value } => {
-                    const_decls.push((name, ty, value));
-                }
-                DeclKind::Function { .. } => {
-                    func_decls.push(decl_id);
-                }
-                DeclKind::Struct { name, fields, is_simd } => {
-                    let sname_str = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                    if let Some(&_prev) = self.struct_map.get(sname_str) {
-                        self.push_error_at(src, name, format!("Struct '{}' is already defined", sname_str));
-                        continue;
-                    }
-                    let field_slice = arena.param_slice(fields);
-                    let mut sfields = Vec::with_capacity(field_slice.len());
-                    let mut offset = 0;
-                    for p in field_slice {
-                        let fname_str = &src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
-                        if sfields.iter().any(|sf: &StructField| sf.name.as_ref() == fname_str) {
-                            self.push_error_at(src, p.name, format!("Duplicate field '{}' in struct '{}'", fname_str, sname_str));
-                        }
-                        if p.is_ref || p.is_mut {
-                            self.push_error_at(src, p.name, format!("Struct {} field {} cannot be a borrow", sname_str, fname_str));
-                        }
-                        let fty = self.resolve_ast_type(arena, src, p.ty);
-                        if fty == SemType::Error {
-                            self.push_error_at(src, p.name, format!("Struct '{}' field '{}' has unknown type", sname_str, fname_str));
-                        }
-                        let size = fty.size_bytes(self);
-                        if let Some(def_e) = p.default_val {
-                            let mut val = FunctionValidator::new();
-                            val.file_name = self.file_name.clone();
-                            val.source_map = self.source_map.clone();
-                            let dty = val.infer_expr_type_with_expected(self, arena, src, def_e, Some(fty));
-                            if dty != SemType::Error && !val.types_compatible(self, dty, fty) {
-                                self.push_error_at(src, val.expr_span(arena, def_e), format!("Default value for field '{}' has type {:?}, expected {:?}", fname_str, dty, fty));
-                            }
-                            self.errors.extend(val.errors);
-                        }
-                        let align = match fty {
-                            SemType::I8 | SemType::U8 | SemType::Bool => 1,
-                            SemType::I16 | SemType::U16 => 2,
-                            SemType::I32 | SemType::U32 | SemType::F32 => 4,
-                            _ => 8,
-                        };
-                        offset = (offset + align - 1) & !(align - 1);
-                        let mut is_new = false;
-                        let fname_arc = field_interner
-                            .entry(fname_str)
-                            .or_insert_with(|| {
-                                is_new = true;
-                                std::sync::Arc::from(fname_str)
-                            })
-                            .clone();
-                        if is_new {
-                            self.field_map.insert(fname_str.to_string(), (offset, size));
-                        }
-                        sfields.push(StructField {
-                            name: fname_arc,
-                            span: p.name,
-                            ty: fty,
-                            offset,
-                            default_val: p.default_val,
-                        });
-                        offset += size;
-                    }
-                    let mut simd_lane_type = None;
-                    let mut simd_lane_count = 0;
-                    if is_simd {
-                        if sfields.is_empty() {
-                            self.push_error_at(src, name, format!("@simd struct '{}' must have at least one field", sname_str));
-                        } else {
-                            let first_ty = sfields[0].ty;
-                            let is_valid_primitive = matches!(
-                                first_ty,
-                                SemType::F32
-                                    | SemType::I32
-                                    | SemType::U32
-                                    | SemType::F64
-                                    | SemType::I64
-                                    | SemType::U64
-                                    | SemType::I16
-                                    | SemType::U16
-                                    | SemType::I8
-                                    | SemType::U8
-                            );
-                            if !is_valid_primitive {
-                                self.push_error_at(
-                                    src,
-                                    sfields[0].span,
-                                    format!("@simd struct '{}' fields must be scalar numeric primitives, found {:?}", sname_str, first_ty),
-                                );
-                            }
-                            for sf in &sfields {
-                                if sf.ty != first_ty {
-                                    self.push_error_at(
-                                        src,
-                                        sf.span,
-                                        format!(
-                                            "@simd struct '{}' must consist of homogeneous primitive types (found {:?} and {:?})",
-                                            sname_str, first_ty, sf.ty
-                                        ),
-                                    );
-                                }
-                            }
-                            if offset != 8 && offset != 16 {
-                                self.push_error_at(
-                                    src,
-                                    name,
-                                    format!(
-                                        "@simd struct '{}' has {} fields ({} bytes); @simd requires 8 or 16 bytes total size",
-                                        sname_str,
-                                        sfields.len(),
-                                        offset
-                                    ),
-                                );
-                            }
-                            simd_lane_type = Some(first_ty);
-                            simd_lane_count = sfields.len();
-                        }
-                    }
-                    let sid = self.structs.len() as u32;
-                    let sname = sname_str.to_string();
-                    let mut sfield_map = FxHashMap::default();
-                    sfield_map.reserve(sfields.len());
-                    for sf in &sfields {
-                        let sz = sf.ty.size_bytes(self);
-                        sfield_map.insert(sf.name.to_string(), StructFieldInfo {
-                            offset: sf.offset,
-                            size: sz,
-                            ty: sf.ty,
-                            default_val: sf.default_val,
-                        });
-                    }
-                    self.structs.push(StructDef {
-                        name: sname.clone(),
-                        fields: sfields,
-                        field_map: sfield_map,
-                        total_size: offset,
-                        is_simd,
-                        simd_lane_type,
-                        simd_lane_count,
+                TopItem::Enum(e) => {
+                    let tid = TypeId(self.types.len() as u32);
+                    self.types.push(TypeMeta {
+                        name: e.name,
+                        size: 4,
+                        align: 4,
+                        is_copy: true,
+                        kind: TypeKind::Enum(EnumMeta {
+                            repr_ty: TypeId::I32,
+                            option_ty: TypeId::ERROR,
+                            has_explicit_discriminants: false,
+                            has_payload: false,
+                            payload_offset: 4,
+                            variants: Vec::new(),
+                        }),
                     });
-                    self.struct_map.insert(sname, sid);
-                    self.types.push(SemType::Struct(sid));
+                    self.type_by_name.insert(e.name, tid);
                 }
-                DeclKind::Enum { name, variants } => {
-                    let ename = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    let var_slice = arena.variant_slice(variants);
-                    let mut evariants = Vec::with_capacity(var_slice.len());
-                    let mut variant_map = FxHashMap::default();
-                    let mut disc_map: FxHashMap<String, u64> = FxHashMap::default();
-                    let mut next_disc: u64 = 0;
-                    for (i, v) in var_slice.iter().enumerate() {
-                        let vname = src[v.name.0 as usize..v.name.0 as usize + v.name.1 as usize].to_string();
-                        if variant_map.contains_key(&vname) {
-                            self.push_error_at(src, v.name, format!("Duplicate variant '{}' in enum '{}'", vname, ename));
-                        }
-                        let mut payload_types = Vec::new();
-                        if let Some(payload_list) = v.payload {
-                            for &ty_id in arena.type_slice(payload_list) {
-                                let pty = self.resolve_ast_type(arena, src, ty_id);
-                                if pty == SemType::Error {
-                                    self.push_error_at(src, v.name, format!("Enum '{}' variant '{}' payload has unknown type", ename, vname));
-                                }
-                                payload_types.push(pty);
-                            }
-                        }
-                        let disc = if let Some(expr_id) = v.value {
-                            if !payload_types.is_empty() {
-                                self.push_error_at(src, v.name, format!("Enum '{}' variant '{}' cannot have both a payload and an explicit discriminant", ename, vname));
-                            }
-                            if let Some(val) = self.eval_flag_const_expr(arena, src, expr_id, &disc_map) {
-                                if val > u32::MAX as u64 {
-                                    self.push_error_at(src, v.name, format!("Enum '{}' variant '{}' discriminant {} exceeds u32 range", ename, vname, val));
-                                }
-                                next_disc = val.wrapping_add(1);
-                                val as u32
-                            } else {
-                                self.push_error_at(src, v.name, format!("Enum '{}' variant '{}' discriminant must be a constant integer expression", ename, vname));
-                                let d = next_disc as u32;
-                                next_disc = next_disc.wrapping_add(1);
-                                d
-                            }
-                        } else {
-                            let d = next_disc as u32;
-                            next_disc = next_disc.wrapping_add(1);
-                            d
-                        };
-                        disc_map.insert(vname.clone(), disc as u64);
-                        evariants.push(EnumVariantDef {
-                            name: vname.clone(),
-                            discriminant: disc,
-                            payload_types,
-                        });
-                        variant_map.insert(vname, i as u32);
-                    }
-                    if let Some(&_prev) = self.enum_map.get(&ename) {
-                        if _prev >= 2 {
-                            self.push_error_at(src, name, format!("Enum '{}' is already defined", ename));
-                            continue;
-                        }
-                        self.enums[_prev as usize] = EnumDef {
-                            name: ename,
-                            variants: evariants,
-                            variant_map,
-                        };
-                        continue;
-                    }
-                    let eid = self.enums.len() as u32;
-                    self.enums.push(EnumDef {
-                        name: ename.clone(),
-                        variants: evariants,
-                        variant_map,
+                TopItem::Flags(f) => {
+                    let tid = TypeId(self.types.len() as u32);
+                    self.types.push(TypeMeta {
+                        name: f.name,
+                        size: 4,
+                        align: 4,
+                        is_copy: true,
+                        kind: TypeKind::Flags(FlagsMeta {
+                            repr_ty: TypeId::I32,
+                            variants: Vec::new(),
+                        }),
                     });
-                    self.enum_map.insert(ename, eid);
-                    self.types.push(SemType::Enum(eid));
+                    self.type_by_name.insert(f.name, tid);
                 }
-                DeclKind::Flags { name, underlying_type, variants } => {
-                    let fname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    if let Some(&_prev) = self.flag_map.get(&fname) {
-                        self.push_error_at(src, name, format!("Flags '{}' is already defined", fname));
-                        continue;
-                    }
-                    let uty = if let Some(uty_id) = underlying_type {
-                        let ty = self.resolve_ast_type(arena, src, uty_id);
-                        if ty == SemType::Error {
-                            self.push_error_at(src, name, format!("Flags '{}' has unknown underlying type", fname));
-                        }
-                        ty
-                    } else {
-                        SemType::I32
-                    };
-                    let var_slice = arena.flag_variant_slice(variants);
-                    let mut fvariants = Vec::with_capacity(var_slice.len());
-                    let mut variant_map = FxHashMap::default();
-                    for (i, v) in var_slice.iter().enumerate() {
-                        let vname = src[v.name.0 as usize..v.name.0 as usize + v.name.1 as usize].to_string();
-                        let val = if let Some(expr_id) = v.value {
-                            self.eval_flag_const_expr(arena, src, expr_id, &variant_map).unwrap_or(1u64 << (i as u64))
-                        } else {
-                            1u64 << (i as u64)
-                        };
-                        fvariants.push(FlagVariantDef {
-                            name: vname.clone(),
-                            value: val,
-                        });
-                        variant_map.insert(vname, val);
-                    }
-                    let fid = self.flags.len() as u32;
-                    self.flags.push(FlagDef {
-                        name: fname.clone(),
-                        underlying_ty: uty,
-                        variants: fvariants,
-                        variant_map,
+                TopItem::View(v) => {
+                    let tid = TypeId(self.types.len() as u32);
+                    self.types.push(TypeMeta {
+                        name: v.name,
+                        size: 16,
+                        align: 8,
+                        is_copy: true,
+                        kind: TypeKind::View(ViewMeta {
+                            columns: Vec::new(),
+                        }),
                     });
-                    self.flag_map.insert(fname, fid);
-                    self.types.push(SemType::Flags(fid));
-                }
-                DeclKind::Table { name, cap, fields } => {
-                    let tname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    if let Some(&_prev) = self.table_map.get(&tname) {
-                        self.push_error_at(src, name, format!("Table '{}' is already defined", tname));
-                        continue;
-                    }
-                    let field_slice = arena.table_field_slice(fields);
-                    let mut columns = Vec::new();
-                    let mut column_map = FxHashMap::default();
-                    let mut struct_columns = FxHashMap::default();
-                    let mut bit_idx = 0;
-
-                    let mut row_sfields = Vec::with_capacity(field_slice.len());
-                    let mut row_sfield_map = FxHashMap::default();
-                    let mut row_curr_offset = 0usize;
-                    let mut row_offsets = Vec::new();
-
-                    for p in field_slice {
-                        let fname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
-                        let fty = self.resolve_ast_type(arena, src, p.ty);
-                        if fty == SemType::Error {
-                            self.push_error_at(src, p.name, format!("Table '{}' column '{}' has unknown type", tname, fname));
-                        }
-                        if let Some(def_e) = p.default_val {
-                            let mut val = FunctionValidator::new();
-                            val.file_name = self.file_name.clone();
-                            val.source_map = self.source_map.clone();
-                            let dty = val.infer_expr_type_with_expected(self, arena, src, def_e, Some(fty));
-                            if dty != SemType::Error && !val.types_compatible(self, dty, fty) {
-                                self.push_error_at(src, val.expr_span(arena, def_e), format!("Default value for column '{}' has type {:?}, expected {:?}", fname, dty, fty));
-                            }
-                            self.errors.extend(val.errors);
-                        }
-
-                        let f_size = fty.size_bytes(self);
-                        let f_align = match fty {
-                            SemType::Struct(sid) if self.structs[sid as usize].is_simd => 16,
-                            SemType::Struct(_) => 8,
-                            _ => f_size.clamp(1, 8),
-                        };
-                        row_curr_offset = (row_curr_offset + f_align - 1) & !(f_align - 1);
-                        let field_row_offset = row_curr_offset;
-                        row_curr_offset += f_size;
-
-                        row_sfields.push(StructField {
-                            name: std::sync::Arc::from(fname.as_str()),
-                            span: p.name,
-                            ty: fty,
-                            offset: field_row_offset,
-                            default_val: p.default_val,
-                        });
-                        row_sfield_map.insert(fname.clone(), StructFieldInfo {
-                            offset: field_row_offset,
-                            size: f_size,
-                            ty: fty,
-                            default_val: p.default_val,
-                        });
-
-                        if let SemType::Struct(sid) = fty {
-                            self.flatten_struct_table_field(
-                                arena,
-                                src,
-                                &tname,
-                                name,
-                                p.name,
-                                &fname,
-                                sid,
-                                field_row_offset,
-                                p.default_val,
-                                &mut columns,
-                                &mut column_map,
-                                &mut struct_columns,
-                                &mut row_offsets,
-                                &mut bit_idx,
-                            );
-                        } else {
-                            if bit_idx >= 64 {
-                                self.push_error_at(src, name, format!("Table {} exceeds maximum of 64 columns", tname));
-                                break;
-                            }
-                            if column_map.contains_key(&fname) {
-                                self.push_error_at(src, p.name, format!("Duplicate column '{}' in table '{}'", fname, tname));
-                            }
-                            if !self.table_column_map.contains_key(&fname) {
-                                self.table_column_map.insert(fname.clone(), bit_idx);
-                            }
-                            columns.push(TableColumn {
-                                name: fname.clone(),
-                                ty: fty,
-                                bit_idx,
-                                default_val: p.default_val,
-                            });
-                            column_map.insert(fname, bit_idx);
-                            row_offsets.push(field_row_offset);
-                            bit_idx += 1;
-                        }
-                    }
-
-                    let row_struct_size = (row_curr_offset + 15) & !15;
-                    let row_struct_name = format!("{}.Row", tname);
-                    let sid = self.structs.len() as u32;
-                    self.structs.push(StructDef {
-                        name: row_struct_name.clone(),
-                        fields: row_sfields,
-                        field_map: row_sfield_map,
-                        total_size: row_struct_size,
-                        is_simd: false,
-                        simd_lane_type: None,
-                        simd_lane_count: 0,
-                    });
-                    self.struct_map.insert(row_struct_name, sid);
-                    self.struct_map.insert(format!("{}Row", tname), sid);
-                    self.types.push(SemType::Struct(sid));
-
-                    let tid = self.tables.len() as u32;
-                    self.tables.push(TableDef {
-                        name: tname.clone(),
-                        cap,
-                        columns,
-                        column_map,
-                        struct_columns,
-                        row_struct_size,
-                        row_offsets,
-                        row_struct_id: sid,
-                    });
-                    self.table_map.insert(tname, tid);
-                    self.types.push(SemType::Table(tid));
-                }
-                DeclKind::View { name, fields } => {
-                    let vname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    let field_slice = arena.param_slice(fields);
-                    let mut vfields = Vec::with_capacity(field_slice.len());
-                    for p in field_slice {
-                        let fname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
-                        let fty = self.resolve_ast_type(arena, src, p.ty);
-                        if fty == SemType::Error {
-                            self.push_error_at(src, p.name, format!("View '{}' field '{}' has unknown type", vname, fname));
-                        }
-                        vfields.push((fname, fty));
-                    }
-                    let vid = self.views.len() as u32;
-                    self.views.push(ViewDef {
-                        name: vname.clone(),
-                        fields: vfields,
-                    });
-                    self.view_map.insert(vname, vid);
-                }
-                DeclKind::Proto { name, slots } => {
-                    let pname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    let slot_slice = arena.proto_slot_slice(slots);
-                    let mut pslots = Vec::with_capacity(slot_slice.len());
-                    for s in slot_slice {
-                        let sname = src[s.name.0 as usize..s.name.0 as usize + s.name.1 as usize].to_string();
-                        let read_slice = arena.span_slice(s.reads);
-                        let write_slice = arena.span_slice(s.writes);
-                        let rcols = read_slice.iter().map(|sp| src[sp.0 as usize..sp.0 as usize + sp.1 as usize].to_string()).collect();
-                        let wcols = write_slice.iter().map(|sp| src[sp.0 as usize..sp.0 as usize + sp.1 as usize].to_string()).collect();
-                        pslots.push(ProtoSlotDef {
-                            name: sname,
-                            read_cols: rcols,
-                            write_cols: wcols,
-                        });
-                    }
-                    if let Some(&existing_id) = self.proto_map.get(&pname) {
-                        self.protos[existing_id as usize] = ProtoDef {
-                            name: pname.clone(),
-                            slots: pslots,
-                        };
-                    } else {
-                        let pid = self.protos.len() as u32;
-                        self.protos.push(ProtoDef {
-                            name: pname.clone(),
-                            slots: pslots,
-                        });
-                        self.proto_map.insert(pname, pid);
-                    }
-                }
-                DeclKind::Sys { name, params, body } => {
-                    let sys_name = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    if let Some(&_prev) = self.sys_map.get(&sys_name) {
-                        self.push_error_at(src, name, format!("Sys '{}' is already defined", sys_name));
-                        continue;
-                    }
-                    let param_slice = arena.param_slice(params);
-                    let mut table_param = String::new();
-                    let mut table_id = 0;
-                    let mut view_id = None;
-                    let mut sparams = Vec::with_capacity(param_slice.len());
-                    for (i, p) in param_slice.iter().enumerate() {
-                        let pname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
-                        let pty = self.resolve_ast_type(arena, src, p.ty);
-                        if pty == SemType::Error {
-                            self.push_error_at(src, p.name, format!("System '{}' parameter '{}' has unknown type", sys_name, pname));
-                        }
-                        if i == 0 {
-                            table_param = pname.clone();
-                            if let SemType::Table(tid) = pty {
-                                table_id = tid;
-                            } else if let SemType::View(vid) = pty {
-                                view_id = Some(vid);
-                                if (vid as usize) < self.views.len() {
-                                    let vdef = &self.views[vid as usize];
-                                    for (tid_candidate, t) in self.tables.iter().enumerate() {
-                                        if self.table_matches_view(t, vdef) {
-                                            table_id = tid_candidate as u32;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        sparams.push((pname, pty));
-                    }
-
-                    let (mask, memoized) = match body {
-                        crate::ast::FunctionBody::Parsed(stmts) => {
-                            let m = self.compute_sys_mask(arena, src, table_id, &table_param, stmts);
-                            (m, Some(m))
-                        }
-                        crate::ast::FunctionBody::LazyTokens { .. } => (TableAccessMask::default(), None),
-                    };
-
-                    if let Some(vid) = view_id {
-                        let mut view_mask: u64 = 0;
-                        if (vid as usize) < self.views.len() && (table_id as usize) < self.tables.len() {
-                            let vdef = &self.views[vid as usize];
-                            let tdef = &self.tables[table_id as usize];
-                            for (vfname, _) in &vdef.fields {
-                                for (col_idx, col) in tdef.columns.iter().enumerate() {
-                                    if &col.name == vfname || col.name.starts_with(&(format!("{}.", vfname))) {
-                                        let bit = self.table_column_map.get(&col.name).copied().unwrap_or(col_idx as u8);
-                                        view_mask |= 1u64 << bit;
-                                    }
-                                }
-                            }
-                        }
-                        let touched = mask.read_mask | mask.write_mask;
-                        if (touched & !view_mask) != 0 {
-                            let vname = if (vid as usize) < self.views.len() {
-                                &self.views[vid as usize].name
-                            } else {
-                                "View"
-                            };
-                            self.push_error_at(
-                                src,
-                                name,
-                                format!(
-                                    "System '{}' accesses table columns outside of declared view '{}'",
-                                    sys_name, vname
-                                ),
-                            );
-                        }
-                    }
-
-                    let sys_id = self.sys_funcs.len() as u32;
-                    self.sys_funcs.push(SysDef {
-                        name: sys_name.clone(),
-                        table_param,
-                        table_id,
-                        params: sparams,
-                        body,
-                        access_mask: mask,
-                        memoized_mask: std::sync::RwLock::new(memoized),
-                    });
-                    self.sys_map.insert(sys_name, sys_id);
-                }
-                DeclKind::Bind { name, proto, mappings } => {
-                    let bname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    let pname = src[proto.0 as usize..proto.0 as usize + proto.1 as usize].to_string();
-                    let map_slice = arena.bind_mapping_slice(mappings);
-                    let mut bmappings = Vec::with_capacity(map_slice.len());
-                    for m in map_slice {
-                        let slot_name = src[m.slot.0 as usize..m.slot.0 as usize + m.slot.1 as usize].to_string();
-                        let sys_name = src[m.sys_fn.0 as usize..m.sys_fn.0 as usize + m.sys_fn.1 as usize].to_string();
-                        bmappings.push((slot_name, sys_name));
-                    }
-                    let bid = self.binds.len() as u32;
-                    self.binds.push(BindDef {
-                        name: bname.clone(),
-                        proto_name: pname,
-                        mappings: bmappings,
-                    });
-                    self.bind_map.insert(bname, bid);
-                }
-                DeclKind::Pipeline { name, params, body } => {
-                    let pipe_name = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                    if let Some(&_prev) = self.pipeline_map.get(&pipe_name) {
-                        self.push_error_at(src, name, format!("Pipeline '{}' is already defined", pipe_name));
-                        continue;
-                    }
-                    if let Some(&_prev) = self.fn_map.get(&pipe_name) {
-                        self.push_error_at(src, name, format!("Pipeline '{}' is already defined", pipe_name));
-                        continue;
-                    }
-                    let param_slice = arena.param_slice(params);
-                    let mut sparams = Vec::with_capacity(param_slice.len());
-                    let mut fparams = Vec::with_capacity(param_slice.len());
-                    for p in param_slice {
-                        let pname = src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize].to_string();
-                        let pty = self.resolve_ast_type(arena, src, p.ty);
-                        sparams.push((pname, pty));
-                        fparams.push((p.name, pty, PassMode::Borrow));
-                    }
-                    let batches = match body {
-                        crate::ast::FunctionBody::Parsed(stmts) => {
-                            self.compute_pipeline_batches(arena, src, stmts)
-                        }
-                        crate::ast::FunctionBody::LazyTokens { .. } => Vec::new(),
-                    };
-                    let pipe_id = self.pipelines.len() as u32;
-                    self.pipelines.push(PipelineDef {
-                        name: pipe_name.clone(),
-                        params: sparams,
-                        body,
-                        batches,
-                    });
-                    self.pipeline_map.insert(pipe_name.clone(), pipe_id);
-
-                    let fid = self.functions.len() as u32;
-                    self.functions.push(FnDef {
-                        name: pipe_name.clone(),
-                        name_span: name,
-                        params: fparams,
-                        ret_type: SemType::Void,
-                        ret_types: vec![SemType::Void],
-                        from_source: None,
-                        set_params: Vec::new(),
-                        set_struct_bindings: Vec::new(),
-                        set_block_size: 16,
-                    });
-                    self.fn_map.insert(pipe_name, fid);
+                    self.type_by_name.insert(v.name, tid);
                 }
                 _ => {}
             }
         }
 
-        self.register_generic_types(arena, src);
-
-        // Resolve constant declarations
-        let mut pending = const_decls;
-        let mut made_progress = true;
-        let mut last_error_map: FxHashMap<String, String> = FxHashMap::default();
-
-        while !pending.is_empty() && made_progress {
-            made_progress = false;
-            let mut still_pending = Vec::new();
-            for (name, ty, value) in pending {
-                let cname_str = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                if self.const_map.contains_key(cname_str) {
-                    self.push_error_at(src, name, format!("Constant '{}' is already defined", cname_str));
-                    continue;
-                }
-                match self.eval_const_expr(arena, src, value) {
-                    Ok(cval) => {
-                        let inferred_ty = match &cval {
-                            ConstValue::Int(_) => SemType::I32,
-                            ConstValue::Float(_) => SemType::F64,
-                            ConstValue::Bool(_) => SemType::Bool,
-                            ConstValue::Str(_) => SemType::Str,
-                        };
-                        let final_ty = if let Some(annotated_ty_id) = ty {
-                            let annot_ty = self.resolve_ast_type(arena, src, annotated_ty_id);
-                            if annot_ty == SemType::Error {
-                                self.push_error_at(src, name, format!("Constant '{}' has unknown type", cname_str));
-                                annot_ty
-                            } else {
-                                let is_compat = match (&cval, annot_ty) {
-                                    (ConstValue::Float(_), t) if t.is_float() => true,
-                                    (ConstValue::Int(_), t) if t.is_integer() => true,
-                                    (ConstValue::Bool(_), SemType::Bool) => true,
-                                    (ConstValue::Str(_), SemType::Str) => true,
-                                    _ => false,
-                                };
-                                if !is_compat {
-                                    self.push_error_at(src, name, format!("Type mismatch in constant '{}': declared as {:?}, but value is {:?}", cname_str, annot_ty, inferred_ty));
-                                }
-                                annot_ty
-                            }
-                        } else {
-                            inferred_ty
-                        };
-
-                        let cid = self.constants.len() as u32;
-                        self.constants.push(ConstDef {
-                            name: cname_str.to_string(),
-                            span: name,
-                            ty: final_ty,
-                            val: cval,
-                            value_expr: value,
-                        });
-                        self.const_map.insert(cname_str.to_string(), cid);
-                        made_progress = true;
-                    }
-                    Err(e) => {
-                        last_error_map.insert(cname_str.to_string(), e);
-                        still_pending.push((name, ty, value));
-                    }
-                }
-            }
-            pending = still_pending;
-        }
-
-        for (name, _, _) in pending {
-            let cname_str = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-            let err = last_error_map.get(cname_str).cloned().unwrap_or_else(|| "Cycle or unresolvable expression in constant definition".to_string());
-            self.push_error_at(src, name, format!("Failed to evaluate constant '{}': {}", cname_str, err));
-        }
-
-        // Pass 1B: Function Signatures (Parallel across worker threads when large)
-        let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(func_decls.len()).max(1);
-        if func_decls.len() >= 128 && num_threads > 1 {
-            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-            const CHUNK_SIZE: usize = 256;
-            let sema_ref = &*self;
-            let func_decls_ref = &func_decls;
-
-            struct WorkerOutput {
-                funcs: Vec<(usize, FnDef)>,
-                errors: Vec<String>,
-            }
-
-            let mut worker_outputs = Vec::with_capacity(num_threads);
-
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(num_threads);
-                for _ in 0..num_threads {
-                    let handle = s.spawn(|| {
-                        let mut local_funcs = Vec::with_capacity(func_decls_ref.len() / num_threads + 32);
-                        let mut local_errors = Vec::new();
-                        let mut validator = FunctionValidator::new();
-                        validator.file_name = sema_ref.file_name.clone();
-                        validator.source_map = sema_ref.source_map.clone();
-
-                        loop {
-                            let start_idx = next_chunk.fetch_add(CHUNK_SIZE, std::sync::atomic::Ordering::Relaxed);
-                            if start_idx >= func_decls_ref.len() {
-                                break;
-                            }
-                            let end_idx = (start_idx + CHUNK_SIZE).min(func_decls_ref.len());
-
-                            for idx in start_idx..end_idx {
-                                let decl_id = func_decls_ref[idx];
-                                if let DeclKind::Function { owner_type, name, params, return_types, from_source, set_params, body: _ } = arena.decls[decl_id.0 as usize] {
-                                    if let Some(ot) = owner_type {
-                                        if let Some(err_msg) = sema_ref.validate_fn_owner(src, ot, name) {
-                                            let diag = crate::diagnostic::Diagnostic::error(err_msg, name);
-                                            let default_sm = crate::token::SourceMap::new();
-                                            let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
-                                            local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
-                                        }
-                                    }
-                                    let fname = Sema::qualified_fn_name(src, owner_type, name).into_owned();
-                                    let param_slice = arena.param_slice(params);
-                                    let mut fparams = Vec::with_capacity(param_slice.len());
-                                    for p in param_slice {
-                                        let pty = sema_ref.resolve_ast_type(arena, src, p.ty);
-                                        let mode = if p.is_own {
-                                            PassMode::Own
-                                        } else if p.is_mut {
-                                            PassMode::BorrowMut
-                                        } else {
-                                            PassMode::Borrow
-                                        };
-                                        if pty == SemType::Error {
-                                            let pname = &src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
-                                            let diag = crate::diagnostic::Diagnostic::error(format!("Function {} parameter {} has unknown type", fname, pname), p.name);
-                                            let default_sm = crate::token::SourceMap::new();
-                                            let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
-                                            local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
-                                        }
-                                        fparams.push((p.name, pty, mode));
-                                    }
-                                    let ret_types_slice = arena.type_slice(return_types);
-                                    let mut f_ret_types = Vec::with_capacity(ret_types_slice.len());
-                                    for &rt in ret_types_slice {
-                                        let ty = sema_ref.resolve_ast_type(arena, src, rt);
-                                        if ty == SemType::Error {
-                                            let diag = crate::diagnostic::Diagnostic::error(format!("Function {} has unknown return type", fname), name);
-                                            let default_sm = crate::token::SourceMap::new();
-                                            let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
-                                            local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
-                                        }
-                                        f_ret_types.push(ty);
-                                    }
-                                    let ret_ty = if f_ret_types.is_empty() {
-                                        SemType::Void
-                                    } else if f_ret_types.len() == 1 {
-                                        f_ret_types[0]
-                                    } else {
-                                        SemType::Multi(0)
-                                    };
-                                    let from_src = from_source;
-                                    let has_slice_return = match ret_ty {
-                                        SemType::Slice(_) => true,
-                                        SemType::Struct(sid) => {
-                                            if (sid as usize) < sema_ref.structs.len() {
-                                                sema_ref.structs[sid as usize].fields.iter().any(|f| matches!(f.ty, SemType::Slice(_)))
-                                            } else {
-                                                false
-                                            }
-                                        }
-                                        _ => false,
-                                    };
-                                    if has_slice_return && from_src.is_none() {
-                                        let diag = crate::diagnostic::Diagnostic::error(format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname), name);
-                                        let default_sm = crate::token::SourceMap::new();
-                                        let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
-                                        local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
-                                    }
-
-                                    let set_slice = arena.set_param_slice(set_params);
-                                    let mut fset_params = Vec::with_capacity(set_slice.len());
-                                    let mut fset_struct_bindings = Vec::new();
-                                    let mut set_offset = 0;
-                                    Self::expand_set_params(sema_ref, arena, src, &fname, set_slice, &mut fset_params, &mut fset_struct_bindings, &mut set_offset, &mut local_errors, &mut validator);
-                                    let total_set_size = ((set_offset + 15) & !15) as u32;
-                                    let set_block_size = total_set_size.max(16);
-
-                                    if fparams.len() > 64 {
-                                        let diag = crate::diagnostic::Diagnostic::error(
-                                            format!("Function '{}' has {} parameters (maximum supported is 64). Group parameters into a struct or table.", fname, fparams.len()),
-                                            name,
-                                        );
-                                        let default_sm = crate::token::SourceMap::new();
-                                        let sm = sema_ref.source_map.as_ref().unwrap_or(&default_sm);
-                                        local_errors.push(diag.format(src, sm, sema_ref.file_name.as_deref()));
-                                    }
-
-                                    local_funcs.push((idx, FnDef {
-                                        name: fname,
-                                        name_span: name,
-                                        params: fparams,
-                                        ret_type: ret_ty,
-                                        ret_types: f_ret_types,
-                                        from_source: from_src,
-                                        set_params: fset_params,
-                                        set_struct_bindings: fset_struct_bindings,
-                                        set_block_size,
-                                    }));
-                                }
-                            }
-                        }
-
-                        WorkerOutput {
-                            funcs: local_funcs,
-                            errors: local_errors,
-                        }
-                    });
-                    handles.push(handle);
-                }
-
-                for handle in handles {
-                    if let Ok(out) = handle.join() {
-                        worker_outputs.push(out);
-                    }
-                }
-            });
-
-            let mut sorted_funcs: Vec<Option<FnDef>> = (0..func_decls.len()).map(|_| None).collect();
-            for out in worker_outputs {
-                self.errors.extend(out.errors);
-                for (idx, fdef) in out.funcs {
-                    sorted_funcs[idx] = Some(fdef);
-                }
-            }
-
-            for opt in sorted_funcs {
-                if let Some(mut fdef) = opt {
-                    if let Some(&_prev_fid) = self.fn_map.get(&fdef.name) {
-                        self.push_error_at(src, fdef.name_span, format!("Function '{}' is already defined", fdef.name));
-                        continue;
-                    }
-                    let fid = self.functions.len() as u32;
-                    if fdef.ret_types.len() > 1 {
-                        fdef.ret_type = SemType::Multi(fid);
-                    }
-                    self.fn_map.insert(fdef.name.clone(), fid);
-                    self.functions.push(fdef);
-                }
-            }
-        } else {
-            let mut validator = FunctionValidator::new();
-            validator.file_name = self.file_name.clone();
-            validator.source_map = self.source_map.clone();
-            let mut set_errors = Vec::new();
-            for &decl_id in &func_decls {
-                if let DeclKind::Function { owner_type, name, params, return_types, from_source, set_params, body: _ } = arena.decls[decl_id.0 as usize] {
-                    if let Some(ot) = owner_type {
-                        if let Some(err_msg) = self.validate_fn_owner(src, ot, name) {
-                            self.push_error_at(src, name, err_msg);
-                        }
-                    }
-                    let fname = Sema::qualified_fn_name(src, owner_type, name).into_owned();
-                    if let Some(&_prev_fid) = self.fn_map.get(&fname) {
-                        self.push_error_at(src, name, format!("Function '{}' is already defined", fname));
-                        continue;
-                    }
-                    let param_slice = arena.param_slice(params);
-                    let mut fparams = Vec::with_capacity(param_slice.len());
-                    for p in param_slice {
-                        let pty = self.resolve_ast_type(arena, src, p.ty);
-                        let mode = if p.is_own {
-                            PassMode::Own
-                        } else if p.is_mut {
-                            PassMode::BorrowMut
-                        } else {
-                            PassMode::Borrow
-                        };
-                        if pty == SemType::Error {
-                            let pname = &src[p.name.0 as usize..p.name.0 as usize + p.name.1 as usize];
-                            self.push_error_at(src, p.name, format!("Function {} parameter {} has unknown type", fname, pname));
-                        }
-                        fparams.push((p.name, pty, mode));
-                    }
-                    let ret_types_slice = arena.type_slice(return_types);
-                    let mut f_ret_types = Vec::with_capacity(ret_types_slice.len());
-                    for &rt in ret_types_slice {
-                        let ty = self.resolve_ast_type(arena, src, rt);
-                        if ty == SemType::Error {
-                            self.push_error_at(src, name, format!("Function {} has unknown return type", fname));
-                        }
-                        f_ret_types.push(ty);
-                    }
-                    let fid = self.functions.len() as u32;
-                    let ret_ty = if f_ret_types.is_empty() {
-                        SemType::Void
-                    } else if f_ret_types.len() == 1 {
-                        f_ret_types[0]
+        // Sub-pass 1b: Evaluate top-level `const` items.
+        let mut scratch_toks = Tokens::with_capacity(32);
+        let mut scratch_ast = AstArena::new();
+        for item in items {
+            if let TopItem::Const(c) = item {
+                let ann = c.ty.as_ref().map(|tr| self.resolve_type_ref(tr, diags));
+                scratch_ast.clear();
+                if let Some(eid) = parse_expr_span(
+                    full_src,
+                    c.expr_span,
+                    &mut scratch_toks,
+                    &mut scratch_ast,
+                    &mut self.interner,
+                    diags,
+                ) {
+                    if let Some((ty, val)) =
+                        eval_const_expr(self, &scratch_ast, eid, ann, &FxHashMap::default())
+                    {
+                        self.consts.insert(c.name, (ann.unwrap_or(ty), val));
                     } else {
-                        SemType::Multi(fid)
-                    };
-                    let from_src = from_source;
-                    let has_slice_return = match ret_ty {
-                        SemType::Slice(_) => true,
-                        SemType::Struct(sid) => {
-                            if (sid as usize) < self.structs.len() {
-                                self.structs[sid as usize].fields.iter().any(|f| matches!(f.ty, SemType::Slice(_)))
-                            } else {
-                                false
-                            }
-                        }
-                        _ => false,
-                    };
-                    if has_slice_return && from_src.is_none() {
-                        self.push_error_at(src, name, format!("Function {} returning a slice must declare its source parameter via 'from <param>'", fname));
+                        diags.error(
+                            c.span,
+                            "items.const",
+                            "const initializer must be a compile-time constant",
+                        );
                     }
+                }
+            }
+        }
 
-                    let set_slice = arena.set_param_slice(set_params);
-                    let mut fset_params = Vec::with_capacity(set_slice.len());
-                    let mut fset_struct_bindings = Vec::new();
-                    let mut set_offset = 0;
-                    set_errors.clear();
-                    Self::expand_set_params(self, arena, src, &fname, set_slice, &mut fset_params, &mut fset_struct_bindings, &mut set_offset, &mut set_errors, &mut validator);
-                    self.errors.extend(set_errors.drain(..));
-                    let total_set_size = ((set_offset + 15) & !15) as u32;
-                    let set_block_size = total_set_size.max(16);
+        // Sub-pass 1c: Resolve enums, flags, structs, and views.
+        for item in items {
+            match item {
+                TopItem::Enum(e) => {
+                    self.finish_enum(full_src, e, &mut scratch_toks, &mut scratch_ast, diags);
+                }
+                TopItem::Flags(f) => {
+                    self.finish_flags(full_src, f, &mut scratch_toks, &mut scratch_ast, diags);
+                }
+                _ => {}
+            }
+        }
+        for item in items {
+            if let TopItem::Struct(s) = item {
+                self.finish_struct(full_src, s, &mut scratch_toks, &mut scratch_ast, diags);
+            }
+        }
+        // Re-layout payload enums now that all structs have final `(size, align)` (handles
+        // `enum Shape: At(Point)` declared before `struct Point`), then refresh any structs
+        // containing payload enums.
+        self.recompute_payload_enum_layouts();
+        for item in items {
+            if let TopItem::Struct(s) = item {
+                let tid = self.type_by_name[&s.name];
+                if let TypeKind::Struct(sm) = &self.types[tid.0 as usize].kind {
+                    let has_enum_field = sm
+                        .fields
+                        .iter()
+                        .any(|f| matches!(self.types[f.ty.0 as usize].kind, TypeKind::Enum(ref em) if em.has_payload));
+                    if has_enum_field {
+                        let fields = sm.fields.clone();
+                        self.compute_struct_layout(tid, fields, s.span, diags);
+                    }
+                }
+            }
+        }
+        for item in items {
+            if let TopItem::View(v) = item {
+                let tid = self.type_by_name[&v.name];
+                let mut cols = Vec::with_capacity(v.fields.len());
+                for vf in &v.fields {
+                    let fty = self.resolve_type_ref(&vf.ty, diags);
+                    cols.push(ViewColMeta {
+                        path: vf.path.clone(),
+                        ty: fty,
+                        is_mut: vf.is_mut,
+                    });
+                }
+                let size = 8 + (cols.len() as u32) * 8;
+                let meta = &mut self.types[tid.0 as usize];
+                meta.size = size;
+                meta.align = 8;
+                if let TypeKind::View(vm) = &mut meta.kind {
+                    vm.columns = cols;
+                }
+            }
+        }
 
-                    if fparams.len() > 64 {
-                        self.push_error_at(
-                            src,
-                            name,
-                            format!(
-                                "Function '{}' has {} parameters (maximum supported is 64). Group parameters into a struct or table.",
-                                fname,
-                                fparams.len()
-                            ),
+        // Sub-pass 1d: Register all function / sys / pipeline / extern signatures.
+        let main_sym = self.interner.lookup("main");
+        for item in items {
+            match item {
+                TopItem::Callable(hdr) => {
+                    let fid = FnId(self.fns.len() as u32);
+                    let owner_type = hdr
+                        .owner_type
+                        .and_then(|sym| self.type_by_name.get(&sym).copied());
+                    let mut params = Vec::with_capacity(hdr.params.len());
+                    for p in &hdr.params {
+                        let pty = self.resolve_type_ref(&p.ty, diags);
+                        if p.mode == ParamMode::Mut
+                            && matches!(self.type_meta(pty).kind, TypeKind::View(_))
+                        {
+                            diags.error(
+                                p.span,
+                                "data.view.usage",
+                                "`view` parameters must not be prefixed with `mut`; declare `mut` on individual `view` fields",
+                            );
+                        }
+                        params.push(ParamSig {
+                            mode: p.mode,
+                            name: p.name,
+                            ty: pty,
+                            span: p.span,
+                        });
+                    }
+                    let ret_ty = match &hdr.ret_ty {
+                        Some(tr) => self.resolve_type_ref(tr, diags),
+                        None => TypeId::VOID,
+                    };
+                    let origin_param = hdr.origin_param.and_then(|orig| {
+                        params
+                            .iter()
+                            .position(|p| p.name == orig)
+                            .map(|idx| idx as u32)
+                    });
+                    if hdr.origin_param.is_some() && origin_param.is_none() {
+                        diags.error(
+                            hdr.header_span,
+                            "items.fn.from",
+                            "origin parameter in `from` does not match any parameter name",
+                        );
+                    }
+                    // `types.slice.scope` & `items.fn.from`: returning a slice requires `from param`.
+                    if self.type_contains_slice(ret_ty) && origin_param.is_none() {
+                        diags.error(
+                            hdr.header_span,
+                            "items.fn.from",
+                            "function returning a slice must declare its origin via `-> ... from param_name`",
                         );
                     }
 
-                    self.functions.push(FnDef {
-                        name: fname.clone(),
-                        name_span: name,
-                        params: fparams,
-                        ret_type: ret_ty,
-                        ret_types: f_ret_types,
-                        from_source: from_src,
-                        set_params: fset_params,
-                        set_struct_bindings: fset_struct_bindings,
-                        set_block_size,
+                    let profile_tag = extract_profile_tag(&hdr.attrs, &self.interner, hdr.name);
+                    let allow_set_collision =
+                        has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
+
+                    // Fast Pass 1 peek for leading `set` builder declarations in the body!
+                    let set_fields = self.scan_leading_set_params(
+                        full_src,
+                        hdr.body_span,
+                        &mut scratch_toks,
+                        &mut scratch_ast,
+                        diags,
+                    );
+
+                    self.fns.push(FnSig {
+                        id: fid,
+                        kind: hdr.kind,
+                        owner_type,
+                        name: hdr.name,
+                        params,
+                        set_fields,
+                        ret_ty,
+                        origin_param,
+                        is_extern: false,
+                        profile_tag,
+                        allow_set_collision,
+                        header_span: hdr.header_span,
+                        body_span: hdr.body_span,
                     });
-                    self.fn_map.insert(fname, fid);
-                }
-            }
-        }
-    }
 
-    fn eval_flag_const_expr(&self, arena: &AstArena, src: &str, expr_id: ExprId, current_variants: &FxHashMap<String, u64>) -> Option<u64> {
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::IntLit(v) => Some(v as u64),
-            ExprKind::Ident(s, l) => {
-                let name = &src[s as usize..s as usize + l as usize];
-                current_variants.get(name).copied()
-            }
-            ExprKind::FieldAccess(base, field_span) => {
-                let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                if let ExprKind::Ident(s, l) = arena.exprs[base.0 as usize] {
-                    let bname = &src[s as usize..s as usize + l as usize];
-                    if let Some(&fid) = self.flag_map.get(bname) {
-                        return self.flags[fid as usize].variant_map.get(fname).copied();
-                    }
-                    if let Some(&eid) = self.enum_map.get(bname) {
-                        return self.enums[eid as usize].variant_discriminant(fname).map(|d| d as u64);
-                    }
-                }
-                current_variants.get(fname).copied()
-            }
-            ExprKind::Path(spans) => {
-                let slice = arena.span_slice(spans);
-                if slice.len() == 2 {
-                    let bname = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                    let fname = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                    if let Some(&fid) = self.flag_map.get(bname) {
-                        return self.flags[fid as usize].variant_map.get(fname).copied();
-                    }
-                    if let Some(&eid) = self.enum_map.get(bname) {
-                        return self.enums[eid as usize].variant_discriminant(fname).map(|d| d as u64);
-                    }
-                    return current_variants.get(fname).copied();
-                } else if slice.len() == 1 {
-                    let name = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                    return current_variants.get(name).copied();
-                }
-                None
-            }
-            ExprKind::Binary(op, lhs, rhs) => {
-                let l = self.eval_flag_const_expr(arena, src, lhs, current_variants)?;
-                let r = self.eval_flag_const_expr(arena, src, rhs, current_variants)?;
-                match op {
-                    BinaryOp::Add => Some(l.wrapping_add(r)),
-                    BinaryOp::Sub => Some(l.wrapping_sub(r)),
-                    BinaryOp::Mul => Some(l.wrapping_mul(r)),
-                    BinaryOp::BitOr => Some(l | r),
-                    BinaryOp::BitAnd => Some(l & r),
-                    BinaryOp::BitXor => Some(l ^ r),
-                    BinaryOp::Shl => Some(l.wrapping_shl(r as u32)),
-                    BinaryOp::Shr => Some(l.wrapping_shr(r as u32)),
-                    _ => None,
-                }
-            }
-            ExprKind::Unary(UnaryOp::BitNot, sub) => {
-                let v = self.eval_flag_const_expr(arena, src, sub, current_variants)?;
-                Some(!v)
-            }
-            _ => None,
-        }
-    }
-
-    pub fn validate_all_functions(&mut self, arena: &AstArena, src: &str, decls: List<DeclId>) {
-        let mut validator = FunctionValidator::new();
-        validator.file_name = self.file_name.clone();
-        validator.source_map = self.source_map.clone();
-        let decl_slice = arena.decl_slice(decls);
-        for &decl_id in decl_slice {
-            match arena.decls[decl_id.0 as usize] {
-                DeclKind::Function { owner_type, name, body, .. } => {
-                    if let crate::ast::FunctionBody::Parsed(stmts) = body {
-                        let fname = Sema::qualified_fn_name(src, owner_type, name);
-                        if let Some(&fid) = self.fn_map.get(fname.as_ref()) {
-                            validator.validate_function(self, arena, src, fid, stmts);
+                    if let Some(ot) = owner_type {
+                        self.method_by_key.insert((ot, hdr.name), fid);
+                    } else {
+                        self.fn_by_name.insert(hdr.name, fid);
+                        if main_sym == Some(hdr.name) && hdr.kind == CallableKind::Fn {
+                            self.entry_fn = Some(fid);
                         }
                     }
                 }
-                DeclKind::Sys { name, params, body } => {
-                    if let crate::ast::FunctionBody::Parsed(stmts) = body {
-                        let sys_name = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                        validator.vars.clear();
-                        let param_slice = arena.param_slice(params);
-                        for p in param_slice {
-                            let pty = self.resolve_ast_type(arena, src, p.ty);
-                            let mode = if p.is_own {
-                                PassMode::Own
-                            } else if p.is_mut {
-                                PassMode::BorrowMut
-                            } else {
-                                PassMode::Borrow
-                            };
-                            validator.vars.push(VarInfo::new(src, p.name, pty, mode));
-                        }
-                        validator.current_ret_type = Some(SemType::Void);
-                        let _ = validator.check_stmts(self, arena, src, stmts, SemType::Void, None, false, sys_name);
-                        validator.current_ret_type = None;
+                TopItem::ExternBlock(fns, sp) => {
+                    if self.profile == CompileProfile::Sandbox {
+                        diags.error(
+                            *sp,
+                            "ffi.profiles",
+                            "`extern:` declarations are forbidden in the `sandbox` profile",
+                        );
+                        continue;
                     }
-                }
-                DeclKind::Pipeline { name, body, .. } => {
-                    if let crate::ast::FunctionBody::Parsed(stmts) = body {
-                        let pipe_name = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                        if let Some(&fid) = self.fn_map.get(pipe_name) {
-                            validator.validate_function(self, arena, src, fid, stmts);
-                        }
+                    for ef in fns {
+                        let fid = FnId(self.fns.len() as u32);
+                        let params: Vec<ParamSig> = ef
+                            .params
+                            .iter()
+                            .map(|p| {
+                                let ty = self.resolve_type_ref(&p.ty, diags);
+                                if !self.is_c_abi_compatible(ty) {
+                                    diags.error(
+                                        p.span,
+                                        "ffi.extern.abi",
+                                        "extern parameter must be primitive, @repr(c) struct, or Ptr[T]",
+                                    );
+                                }
+                                ParamSig {
+                                    mode: p.mode,
+                                    name: p.name,
+                                    ty,
+                                    span: p.span,
+                                }
+                            })
+                            .collect();
+                        let ret_ty = ef
+                            .ret_ty
+                            .as_ref()
+                            .map(|tr| {
+                                let ty = self.resolve_type_ref(tr, diags);
+                                if !self.is_c_abi_compatible(ty) {
+                                    diags.error(
+                                        tr.span,
+                                        "ffi.extern.abi",
+                                        "extern return type must be primitive, @repr(c) struct, or Ptr[T]",
+                                    );
+                                }
+                                ty
+                            })
+                            .unwrap_or(TypeId::VOID);
+                        self.fns.push(FnSig {
+                            id: fid,
+                            kind: CallableKind::Fn,
+                            owner_type: None,
+                            name: ef.name,
+                            params,
+                            set_fields: Vec::new(),
+                            ret_ty,
+                            origin_param: None,
+                            is_extern: true,
+                            profile_tag: None,
+                            allow_set_collision: false,
+                            header_span: ef.span,
+                            body_span: Span::DUMMY,
+                        });
+                        self.fn_by_name.insert(ef.name, fid);
                     }
                 }
                 _ => {}
             }
         }
-        self.has_debug_calls |= validator.has_debug_calls;
-        self.errors.extend(validator.errors);
-    }
 
-    pub fn validate_function(
-        &mut self,
-        arena: &AstArena,
-        src: &str,
-        fn_id: u32,
-        body: List<StmtId>,
-    ) {
-        let mut validator = FunctionValidator::new();
-        validator.file_name = self.file_name.clone();
-        validator.source_map = self.source_map.clone();
-        validator.validate_function(self, arena, src, fn_id, body);
-        self.has_debug_calls |= validator.has_debug_calls;
-        self.errors.extend(validator.errors);
-    }
-
-    pub fn get_or_compute_sys_mask(
-        &self,
-        sys_id: u32,
-        arena: &AstArena,
-        src: &str,
-        tokens: Option<&[crate::token::Token]>,
-    ) -> TableAccessMask {
-        if let Some(sys) = self.sys_funcs.get(sys_id as usize) {
-            if let Some(m) = *sys.memoized_mask.read().unwrap() {
-                return m;
-            }
-            let mask = match sys.body {
-                crate::ast::FunctionBody::Parsed(stmts) => {
-                    self.compute_sys_mask(arena, src, sys.table_id, &sys.table_param, stmts)
-                }
-                crate::ast::FunctionBody::LazyTokens { start_token, token_count } => {
-                    if let Some(toks) = tokens {
-                        let slice = &toks[start_token as usize..(start_token + token_count) as usize];
-                        let mut scratch_arena = AstArena::new();
-                        let mut parser = crate::parser::Parser::new(slice, src);
-                        let stmts = parser.parse_block_from_tokens(&mut scratch_arena, slice);
-                        self.compute_sys_mask(&scratch_arena, src, sys.table_id, &sys.table_param, stmts)
+        // Sub-pass 1e: Wire `@drop(fn_name)` and `@scope_exit(fn_name)` hooks on structs.
+        for item in items {
+            if let TopItem::Struct(s) = item {
+                let tid = self.type_by_name[&s.name];
+                if let Some(drop_sym) = find_attr_ident(&s.attrs, &self.interner, "drop") {
+                    if let Some(&fid) = self.fn_by_name.get(&drop_sym) {
+                        let sig = &self.fns[fid.0 as usize];
+                        let ok = sig.params.len() == 1
+                            && sig.params[0].mode == ParamMode::Mut
+                            && sig.params[0].ty == tid;
+                        if !ok {
+                            diags.error(
+                                s.span,
+                                "items.hooks.drop",
+                                "@drop function must have signature `fn(mut x: T)`",
+                            );
+                        } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
+                            sm.drop_fn = Some(fid);
+                            self.types[tid.0 as usize].is_copy = false;
+                        }
                     } else {
-                        TableAccessMask::default()
+                        diags.error(
+                            s.span,
+                            "items.hooks.drop",
+                            "@drop target function not found",
+                        );
                     }
                 }
-            };
-            *sys.memoized_mask.write().unwrap() = Some(mask);
-            mask
-        } else {
-            TableAccessMask::default()
-        }
-    }
-
-    pub fn check_bind(&self, bind_idx: usize) -> Result<(), String> {
-        self.check_bind_with_context(bind_idx, None, None, None)
-    }
-
-    pub fn check_bind_with_context(
-        &self,
-        bind_idx: usize,
-        arena: Option<&AstArena>,
-        src: Option<&str>,
-        tokens: Option<&[crate::token::Token]>,
-    ) -> Result<(), String> {
-        let bind = &self.binds[bind_idx];
-        if bind.proto_name.eq_ignore_ascii_case("scope") || bind.proto_name.eq_ignore_ascii_case("drop") {
-            for (_, fn_name) in &bind.mappings {
-                if !self.fn_map.contains_key(fn_name) {
-                    return Err(format!("Function {} not found for {} binding {}", fn_name, bind.proto_name, bind.name));
-                }
-            }
-            return Ok(());
-        }
-
-        let proto_id = *self.proto_map.get(&bind.proto_name).ok_or_else(|| {
-            format!("Protocol {} not found for bind {}", bind.proto_name, bind.name)
-        })?;
-        let proto = &self.protos[proto_id as usize];
-
-        for slot in &proto.slots {
-            let sys_name = bind.mappings.iter().find(|(s, _)| s == &slot.name).map(|(_, m)| m).ok_or_else(|| {
-                format!("Bind {} missing implementation for slot {}", bind.name, slot.name)
-            })?;
-            let sys_id = *self.sys_map.get(sys_name).ok_or_else(|| {
-                format!("Sys function {} not found for slot {}", sys_name, slot.name)
-            })?;
-            let sys = &self.sys_funcs[sys_id as usize];
-
-            let mut proto_read_mask = 0u64;
-            let mut proto_write_mask = 0u64;
-            if (sys.table_id as usize) < self.tables.len() {
-                let table = &self.tables[sys.table_id as usize];
-                for col in &slot.read_cols {
-                    if let Some(&bit) = table.column_map.get(col) {
-                        proto_read_mask |= 1 << bit;
-                    }
-                }
-                for col in &slot.write_cols {
-                    if let Some(&bit) = table.column_map.get(col) {
-                        proto_write_mask |= 1 << bit;
+                if let Some(exit_sym) = find_attr_ident(&s.attrs, &self.interner, "scope_exit") {
+                    if let Some(&fid) = self.fn_by_name.get(&exit_sym) {
+                        if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
+                            sm.scope_exit_fn = Some(fid);
+                        }
+                    } else {
+                        diags.error(
+                            s.span,
+                            "items.hooks.scope",
+                            "@scope_exit target function not found",
+                        );
                     }
                 }
             }
+        }
+    }
 
-            let mask = if let (Some(a), Some(s)) = (arena, src) {
-                self.get_or_compute_sys_mask(sys_id, a, s, tokens)
-            } else if let Some(m) = *sys.memoized_mask.read().unwrap() {
-                m
+    fn finish_enum(
+        &mut self,
+        full_src: &str,
+        e: &EnumHeader,
+        toks: &mut Tokens,
+        ast: &mut AstArena,
+        diags: &mut DiagBag,
+    ) {
+        let tid = self.type_by_name[&e.name];
+        let repr_ty = e
+            .repr_ty
+            .as_ref()
+            .map(|tr| self.resolve_type_ref(tr, diags))
+            .unwrap_or(TypeId::I32);
+        let any_explicit = e.variants.iter().any(|v| v.explicit_value_span.is_some());
+        let all_explicit = e.variants.iter().all(|v| v.explicit_value_span.is_some());
+        if any_explicit && !all_explicit {
+            diags.error(
+                e.span,
+                "types.enum.repr",
+                "if any enum variant has an explicit `= Expr` discriminant, every variant must specify one",
+            );
+        }
+        let has_payload = e.variants.iter().any(|v| !v.payload.is_empty());
+        if any_explicit && has_payload {
+            diags.error(
+                e.span,
+                "types.enum.repr",
+                "explicit discriminants are only permitted on fieldless enums",
+            );
+        }
+
+        let mut variants = Vec::with_capacity(e.variants.len());
+        let mut max_payload_size = 0u32;
+        let mut max_payload_align = 1u32;
+        let mut is_copy = true;
+
+        for (idx, v) in e.variants.iter().enumerate() {
+            let tag = if let Some(sp) = v.explicit_value_span {
+                ast.clear();
+                parse_expr_span(full_src, sp, toks, ast, &mut self.interner, diags)
+                    .and_then(|eid| {
+                        eval_const_expr(self, ast, eid, Some(repr_ty), &FxHashMap::default())
+                    })
+                    .and_then(|(_, cv)| match cv {
+                        ConstVal::Int(n) => Some(n),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        diags.error(
+                            v.span,
+                            "types.enum.repr",
+                            "enum discriminant must be an integer constant",
+                        );
+                        idx as i64
+                    })
             } else {
-                sys.access_mask
+                idx as i64
             };
 
-            let s_read = mask.read_mask;
-            let s_write = mask.write_mask;
-            let violation = (s_read & !proto_read_mask) | (s_write & !proto_write_mask);
-            if violation != 0 {
-                return Err(format!(
-                    "Mask check failed for {} in bind {}: sys access exceeds proto slot declaration",
-                    sys_name, bind.name
-                ));
+            let mut p_tys = Vec::with_capacity(v.payload.len());
+            let mut p_offs = Vec::with_capacity(v.payload.len());
+            let mut off = 0u32;
+            for pt in &v.payload {
+                let pty = self.resolve_type_ref(pt, diags);
+                let pm = self.type_meta(pty);
+                max_payload_align = max_payload_align.max(pm.align);
+                is_copy &= pm.is_copy;
+                off = align_up(off, pm.align);
+                p_offs.push(off);
+                off += pm.size;
+                p_tys.push(pty);
+            }
+            max_payload_size = max_payload_size.max(off);
+            variants.push(EnumVariantMeta {
+                name: v.name,
+                tag,
+                payload: p_tys,
+                payload_offsets: p_offs,
+            });
+        }
+
+        let (size, align, payload_offset) = if has_payload {
+            let tag_size = 4u32;
+            let align = max_payload_align.max(4);
+            let p_off = align_up(tag_size, max_payload_align);
+            let total = align_up(p_off + max_payload_size, align);
+            (total, align, p_off)
+        } else {
+            let rm = self.type_meta(repr_ty);
+            (rm.size, rm.align, 0)
+        };
+
+        let is_explicit = all_explicit && !e.variants.is_empty();
+        let meta = &mut self.types[tid.0 as usize];
+        meta.size = size;
+        meta.align = align;
+        meta.is_copy = is_copy;
+        if let TypeKind::Enum(em) = &mut meta.kind {
+            em.repr_ty = repr_ty;
+            em.has_explicit_discriminants = is_explicit;
+            em.has_payload = has_payload;
+            em.payload_offset = payload_offset;
+            em.variants = variants;
+        }
+        if is_explicit {
+            let opt_tid = self.intern_option(tid);
+            if let TypeKind::Enum(em) = &mut self.types[tid.0 as usize].kind {
+                em.option_ty = opt_tid;
             }
         }
-        Ok(())
     }
 
-    pub fn compute_sys_mask(
-        &self,
-        arena: &AstArena,
-        src: &str,
-        table_id: u32,
-        table_param: &str,
-        body: List<StmtId>,
-    ) -> TableAccessMask {
-        let mut mask = TableAccessMask::default();
-        if (table_id as usize) >= self.tables.len() {
-            return mask;
+    fn recompute_payload_enum_layouts(&mut self) {
+        let n = self.types.len();
+        for ti in 0..n {
+            let variants_snap = match &self.types[ti].kind {
+                TypeKind::Enum(em) if em.has_payload => em.variants.clone(),
+                _ => continue,
+            };
+            let mut max_payload_align = 1u32;
+            let mut max_payload_size = 0u32;
+            let mut is_copy = true;
+            let mut new_variants = Vec::with_capacity(variants_snap.len());
+            for mut v in variants_snap {
+                let mut off = 0u32;
+                v.payload_offsets.clear();
+                for &pty in &v.payload {
+                    let pm = &self.types[pty.0 as usize];
+                    max_payload_align = max_payload_align.max(pm.align);
+                    is_copy &= pm.is_copy;
+                    off = align_up(off, pm.align);
+                    v.payload_offsets.push(off);
+                    off += pm.size;
+                }
+                max_payload_size = max_payload_size.max(off);
+                new_variants.push(v);
+            }
+            let align = max_payload_align.max(4);
+            let p_off = align_up(4, max_payload_align);
+            let total = align_up(p_off + max_payload_size, align);
+            let meta = &mut self.types[ti];
+            meta.size = total;
+            meta.align = align;
+            meta.is_copy = is_copy;
+            if let TypeKind::Enum(em) = &mut meta.kind {
+                em.payload_offset = p_off;
+                em.variants = new_variants;
+            }
         }
-        let table = &self.tables[table_id as usize];
-        let stmts = arena.stmt_slice(body);
-
-        for &stmt_id in stmts {
-            self.walk_stmt_for_mask(arena, src, table, table_param, stmt_id, &mut mask);
-        }
-        mask
     }
 
-    fn walk_stmt_for_mask(
-        &self,
-        arena: &AstArena,
-        src: &str,
-        table: &TableDef,
-        table_param: &str,
-        stmt_id: StmtId,
-        mask: &mut TableAccessMask,
+    fn finish_flags(
+        &mut self,
+        full_src: &str,
+        f: &FlagsHeader,
+        toks: &mut Tokens,
+        ast: &mut AstArena,
+        diags: &mut DiagBag,
     ) {
-        match arena.stmts[stmt_id.0 as usize] {
-            StmtKind::Assign { target, op, value } => {
-                if let Some(col_bit) = self.extract_table_column(arena, src, table_param, target) {
-                    mask.write_mask |= 1 << col_bit;
-                    if op.is_some() {
-                        mask.read_mask |= 1 << col_bit;
+        let tid = self.type_by_name[&f.name];
+        let repr_ty = f
+            .repr_ty
+            .as_ref()
+            .map(|tr| self.resolve_type_ref(tr, diags))
+            .unwrap_or(TypeId::I32);
+        let mut variants = Vec::with_capacity(f.variants.len());
+        let mut prev_vals: FxHashMap<SymId, ConstVal> = FxHashMap::default();
+        let mut next_bit = 0u32;
+
+        for fv in &f.variants {
+            let val = if let Some(sp) = fv.value_span {
+                ast.clear();
+                parse_expr_span(full_src, sp, toks, ast, &mut self.interner, diags)
+                    .and_then(|eid| eval_const_expr(self, ast, eid, Some(repr_ty), &prev_vals))
+                    .and_then(|(_, cv)| match cv {
+                        ConstVal::Int(n) => Some(n),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        diags.error(
+                            fv.span,
+                            "types.flags.values",
+                            "flag value must be a compile-time integer",
+                        );
+                        0
+                    })
+            } else {
+                let v = 1i64.wrapping_shl(next_bit);
+                next_bit += 1;
+                v
+            };
+            prev_vals.insert(fv.name, ConstVal::Int(val));
+            variants.push((fv.name, val));
+        }
+
+        let rm = self.type_meta(repr_ty);
+        let (sz, al) = (rm.size, rm.align);
+        let meta = &mut self.types[tid.0 as usize];
+        meta.size = sz;
+        meta.align = al;
+        meta.is_copy = true;
+        if let TypeKind::Flags(fm) = &mut meta.kind {
+            fm.repr_ty = repr_ty;
+            fm.variants = variants;
+        }
+    }
+
+    fn finish_struct(
+        &mut self,
+        full_src: &str,
+        s: &StructHeader,
+        toks: &mut Tokens,
+        ast: &mut AstArena,
+        diags: &mut DiagBag,
+    ) {
+        let tid = self.type_by_name[&s.name];
+        let mut fields = Vec::with_capacity(s.fields.len());
+        for (i, f) in s.fields.iter().enumerate() {
+            let fty = self.resolve_type_ref(&f.ty, diags);
+            // `types.slice.scope`: slices CANNOT be stored in structs!
+            if self.type_contains_slice(fty) {
+                diags.error(
+                    f.span,
+                    "types.slice.scope",
+                    "lexically borrowed slice `[T]` cannot be stored in a `struct`",
+                );
+            }
+            let default_val = f.default_span.and_then(|sp| {
+                let raw = &full_src[sp.start as usize..sp.end as usize];
+                if let Some(cv) = fast_eval_simple_const(raw, fty) {
+                    return Some(cv);
+                }
+                ast.clear();
+                parse_expr_span(full_src, sp, toks, ast, &mut self.interner, diags)
+                    .and_then(|eid| {
+                        eval_const_expr(self, ast, eid, Some(fty), &FxHashMap::default())
+                    })
+                    .map(|(_, cv)| cv)
+            });
+            fields.push(StructFieldMeta {
+                name: f.name,
+                ty: fty,
+                offset: 0,
+                decl_index: i as u32,
+                default_val,
+                default_span: f.default_span,
+            });
+        }
+        self.compute_struct_layout(tid, fields, s.span, diags);
+    }
+
+    fn scan_leading_set_params(
+        &mut self,
+        full_src: &str,
+        body_span: Span,
+        toks: &mut Tokens,
+        ast: &mut AstArena,
+        diags: &mut DiagBag,
+    ) -> Vec<SetFieldSig> {
+        let bytes = full_src.as_bytes();
+        let mut pos = body_span.start as usize;
+        let end = (body_span.end as usize).min(bytes.len());
+        let mut out = Vec::new();
+        let mut seen: Vec<SymId> = Vec::new();
+
+        while pos < end {
+            // Skip leading whitespace/blank lines/comments
+            while pos < end && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            if pos >= end {
+                break;
+            }
+            if bytes[pos] == b'\n' || bytes[pos] == b'\r' || bytes[pos] == b'#' {
+                let nl = crate::lexer::find_newline(bytes, pos);
+                pos = if nl < end { nl + 1 } else { end };
+                continue;
+            }
+            // Only peek lines starting with `set `
+            if !(pos + 4 <= end && &bytes[pos..pos + 4] == b"set ") {
+                break;
+            }
+            let nl = crate::lexer::find_newline(bytes, pos);
+            let line_end = nl.min(end);
+            // Zero-lex fast path for `set name: Type = literal` (99.9% of `set` declarations!).
+            let rest = &full_src[pos + 4..line_end];
+            let rest_trimmed = rest.trim();
+            if !rest_trimmed.starts_with("..") {
+                if let Some((lhs, rhs)) = rest_trimmed.split_once('=') {
+                    if let Some((name_part, ty_part)) = lhs.split_once(':') {
+                        let fname_str = name_part.trim();
+                        let ty_str = ty_part.trim();
+                        if !fname_str.is_empty() && !ty_str.is_empty() {
+                            let ty_sym = self.interner.intern(ty_str);
+                            let fty = self
+                                .type_by_name
+                                .get(&ty_sym)
+                                .copied()
+                                .unwrap_or(TypeId::I32);
+                            if let Some(val) = fast_eval_simple_const(rhs, fty) {
+                                let fname = self.interner.intern(fname_str);
+                                if seen.contains(&fname) {
+                                    diags.error(
+                                        Span::new(body_span.file, pos as u32, line_end as u32),
+                                        "items.fn.set.errors",
+                                        "duplicate `set` parameter name",
+                                    );
+                                } else {
+                                    seen.push(fname);
+                                    out.push(SetFieldSig {
+                                        name: fname,
+                                        ty: fty,
+                                        default_val: val,
+                                        spread_alias: None,
+                                        spread_struct: None,
+                                    });
+                                }
+                                pos = if nl < end { nl + 1 } else { end };
+                                continue;
+                            }
+                        }
                     }
                 }
-                self.walk_expr_for_mask(arena, src, table, table_param, value, mask);
             }
-            StmtKind::Expr(expr_id) => {
-                self.walk_expr_for_mask(arena, src, table, table_param, expr_id, mask);
-            }
-            StmtKind::Scope { body } | StmtKind::Profile { body, .. } => {
-                for &s in arena.stmt_slice(body) {
-                    self.walk_stmt_for_mask(arena, src, table, table_param, s, mask);
-                }
-            }
-            StmtKind::Loop { var: _, range, where_cond, body } | StmtKind::ParallelLoop { var: _, range, where_cond, body, .. } => {
-                self.walk_expr_for_mask(arena, src, table, table_param, range, mask);
-                if let Some(wc) = where_cond {
-                    self.walk_expr_for_mask(arena, src, table, table_param, wc, mask);
-                }
-                for &s in arena.stmt_slice(body) {
-                    self.walk_stmt_for_mask(arena, src, table, table_param, s, mask);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn walk_expr_for_mask(
-        &self,
-        arena: &AstArena,
-        src: &str,
-        table: &TableDef,
-        table_param: &str,
-        expr_id: ExprId,
-        mask: &mut TableAccessMask,
-    ) {
-        if let Some(col_bit) = self.extract_table_column(arena, src, table_param, expr_id) {
-            mask.read_mask |= 1 << col_bit;
-            return;
-        }
-
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::Binary(_, lhs, rhs) => {
-                self.walk_expr_for_mask(arena, src, table, table_param, lhs, mask);
-                self.walk_expr_for_mask(arena, src, table, table_param, rhs, mask);
-            }
-            ExprKind::Unary(_, sub) | ExprKind::Cast(sub, _) => {
-                self.walk_expr_for_mask(arena, src, table, table_param, sub, mask);
-            }
-            ExprKind::IndexAccess(base, idx) => {
-                self.walk_expr_for_mask(arena, src, table, table_param, base, mask);
-                self.walk_expr_for_mask(arena, src, table, table_param, idx, mask);
-            }
-            ExprKind::FieldAccess(base, _) => {
-                self.walk_expr_for_mask(arena, src, table, table_param, base, mask);
-            }
-            ExprKind::OrReturn { expr, error_override } => {
-                self.walk_expr_for_mask(arena, src, table, table_param, expr, mask);
-                if let Some(oe) = error_override {
-                    self.walk_expr_for_mask(arena, src, table, table_param, oe, mask);
-                }
-            }
-            ExprKind::OrElse { expr, fallback } => {
-                self.walk_expr_for_mask(arena, src, table, table_param, expr, mask);
-                self.walk_expr_for_mask(arena, src, table, table_param, fallback, mask);
-            }
-            _ => {}
-        }
-    }
-
-    #[inline(always)]
-    pub fn find_field_by_id(&self, sid: u32, field_name: &str) -> (usize, usize) {
-        if let Some(sdef) = self.structs.get(sid as usize) {
-            if let Some(f) = sdef.get_field(field_name) {
-                return (f.offset, f.size);
-            }
-        }
-        (0, 8)
-    }
-
-    pub fn find_field(&self, struct_name: Option<&str>, field_name: &str) -> (usize, usize) {
-        if let Some(sname) = struct_name {
-            if let Some(&sid) = self.struct_map.get(sname) {
-                return self.find_field_by_id(sid, field_name);
-            }
-        }
-        if let Some(&(off, sz)) = self.field_map.get(field_name) {
-            return (off, sz);
-        }
-        (0, 8)
-    }
-
-    pub fn extract_table_column(
-        &self,
-        arena: &AstArena,
-        src: &str,
-        table_param: &str,
-        expr_id: ExprId,
-    ) -> Option<u8> {
-        let mut path = Vec::new();
-        let mut curr = expr_id;
-
-        loop {
-            match arena.exprs[curr.0 as usize] {
-                ExprKind::IndexAccess(base, _) => {
-                    curr = base;
-                }
-                ExprKind::Path(spans) => {
-                    let slice = arena.span_slice(spans);
-                    if !slice.is_empty() {
-                        let first = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                        if first == table_param {
-                            if slice.len() == 2 {
-                                let col = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                                if let Some(&bit) = self.table_column_map.get(col) {
-                                    return Some(bit);
-                                }
-                            } else {
-                                let mut col_parts = Vec::new();
-                                for sp in &slice[1..] {
-                                    col_parts.push(&src[sp.0 as usize..sp.0 as usize + sp.1 as usize]);
-                                }
-                                let col_name = col_parts.join(".");
-                                if let Some(&bit) = self.table_column_map.get(&col_name) {
-                                    return Some(bit);
+            lex_slice(
+                full_src,
+                pos as u32,
+                line_end as u32,
+                body_span.file,
+                0,
+                toks,
+                diags,
+            );
+            // Parse `set name: Type = const_expr` or `set ..Struct(...) as alias`
+            if toks.len() >= 2 && toks.kind(0) == TokKind::KwSet {
+                if toks.kind(1) == TokKind::DotDot
+                    && toks.len() >= 3
+                    && toks.kind(2) == TokKind::Ident
+                {
+                    let sname_str = &full_src[toks.start(2) as usize..toks.end(2) as usize];
+                    let sname = self.interner.intern(sname_str);
+                    if let Some(&stid) = self.type_by_name.get(&sname) {
+                        // Optional `as alias`
+                        let mut alias = None;
+                        for ti in 3..toks.len() {
+                            if toks.kind(ti) == TokKind::KwAs
+                                && ti + 1 < toks.len()
+                                && toks.kind(ti + 1) == TokKind::Ident
+                            {
+                                let a = &full_src
+                                    [toks.start(ti + 1) as usize..toks.end(ti + 1) as usize];
+                                alias = Some(self.interner.intern(a));
+                            }
+                        }
+                        if let TypeKind::Struct(sm) = self.type_meta(stid).kind.clone() {
+                            for sf in &sm.fields {
+                                if seen.contains(&sf.name) {
+                                    diags.error(
+                                        Span::new(body_span.file, pos as u32, line_end as u32),
+                                        "items.fn.set.errors",
+                                        "duplicate `set` parameter name exposed by spread",
+                                    );
+                                } else {
+                                    seen.push(sf.name);
+                                    out.push(SetFieldSig {
+                                        name: sf.name,
+                                        ty: sf.ty,
+                                        default_val: sf.default_val.unwrap_or(ConstVal::Int(0)),
+                                        spread_alias: alias,
+                                        spread_struct: Some(stid),
+                                    });
                                 }
                             }
                         }
                     }
-                    break;
-                }
-                ExprKind::FieldAccess(base, span) => {
-                    let field = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                    path.push(field);
-                    curr = base;
-                }
-                ExprKind::Ident(s, l) => {
-                    let ident = &src[s as usize..s as usize + l as usize];
-                    if ident == table_param {
-                        if path.len() == 1 {
-                            if let Some(&bit) = self.table_column_map.get(path[0]) {
-                                return Some(bit);
-                            }
+                } else if toks.kind(1) == TokKind::Ident {
+                    let fname_str = &full_src[toks.start(1) as usize..toks.end(1) as usize];
+                    let fname = self.interner.intern(fname_str);
+                    // Find `:` and `=`
+                    if let (Some(colon_i), Some(eq_i)) = (
+                        toks.items.iter().position(|t| t.kind == TokKind::Colon),
+                        toks.items.iter().position(|t| t.kind == TokKind::Eq),
+                    ) {
+                        let ty_str = &full_src
+                            [toks.start(colon_i + 1) as usize..toks.end(colon_i + 1) as usize];
+                        let ty_sym = self.interner.intern(ty_str);
+                        let fty = self
+                            .type_by_name
+                            .get(&ty_sym)
+                            .copied()
+                            .unwrap_or(TypeId::I32);
+                        let expr_start = toks.start(eq_i + 1);
+                        let raw = &full_src[expr_start as usize..line_end];
+                        let val = if let Some(cv) = fast_eval_simple_const(raw, fty) {
+                            cv
                         } else {
-                            path.reverse();
-                            let col_name = path.join(".");
-                            if let Some(&bit) = self.table_column_map.get(&col_name) {
-                                return Some(bit);
-                            }
+                            ast.clear();
+                            parse_expr_span(
+                                full_src,
+                                Span::new(body_span.file, expr_start, line_end as u32),
+                                toks,
+                                ast,
+                                &mut self.interner,
+                                diags,
+                            )
+                            .and_then(|eid| {
+                                eval_const_expr(self, ast, eid, Some(fty), &FxHashMap::default())
+                            })
+                            .map(|(_, cv)| cv)
+                            .unwrap_or(ConstVal::Int(0))
+                        };
+                        if seen.contains(&fname) {
+                            diags.error(
+                                Span::new(body_span.file, pos as u32, line_end as u32),
+                                "items.fn.set.errors",
+                                "duplicate `set` parameter name",
+                            );
+                        } else {
+                            seen.push(fname);
+                            out.push(SetFieldSig {
+                                name: fname,
+                                ty: fty,
+                                default_val: val,
+                                spread_alias: None,
+                                spread_struct: None,
+                            });
                         }
                     }
-                    break;
                 }
-                _ => break,
+            }
+            pos = if nl < end { nl + 1 } else { end };
+        }
+
+        out
+    }
+
+    pub fn type_contains_slice(&self, ty: TypeId) -> bool {
+        match &self.type_meta(ty).kind {
+            TypeKind::Slice { .. } | TypeKind::View(_) => true,
+            TypeKind::Tuple(elems) => elems.iter().any(|&e| self.type_contains_slice(e)),
+            TypeKind::Option(t) => self.type_contains_slice(*t),
+            TypeKind::Result(t, e) => self.type_contains_slice(*t) || self.type_contains_slice(*e),
+            _ => false,
+        }
+    }
+
+    pub fn is_c_abi_compatible(&self, ty: TypeId) -> bool {
+        if ty == TypeId::VOID || ty == TypeId::BOOL || ty.is_numeric() {
+            return true;
+        }
+        match &self.type_meta(ty).kind {
+            TypeKind::Ptr(_) => true,
+            TypeKind::Struct(sm) => sm.repr_c,
+            TypeKind::Enum(em) => em.has_explicit_discriminants && !em.has_payload,
+            TypeKind::Flags(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn intern_option(&mut self, elem: TypeId) -> TypeId {
+        let key = CompositeKey::Option(elem);
+        if let Some(&tid) = self.composite_cache.get(&key) {
+            return tid;
+        }
+        let m = self.type_meta(elem);
+        let align = m.align.max(1);
+        let size = align_up(align_up(1, align) + m.size, align);
+        let is_copy = m.is_copy;
+        let tid = self.intern_composite(TypeKind::Option(elem), size, align, is_copy);
+        self.composite_cache.insert(key, tid);
+        tid
+    }
+
+    pub fn intern_result(&mut self, ok: TypeId, err: TypeId) -> TypeId {
+        let key = CompositeKey::Result(ok, err);
+        if let Some(&tid) = self.composite_cache.get(&key) {
+            return tid;
+        }
+        let om = self.type_meta(ok);
+        let em = self.type_meta(err);
+        let align = om.align.max(em.align).max(1);
+        let payload = om.size.max(em.size);
+        let size = align_up(align_up(1, align) + payload, align);
+        let is_copy = om.is_copy && em.is_copy;
+        let tid = self.intern_composite(TypeKind::Result(ok, err), size, align, is_copy);
+        self.composite_cache.insert(key, tid);
+        tid
+    }
+
+    pub fn intern_slice(&mut self, elem: TypeId, is_mut: bool) -> TypeId {
+        let key = CompositeKey::Slice(elem, is_mut);
+        if let Some(&tid) = self.composite_cache.get(&key) {
+            return tid;
+        }
+        let tid = self.intern_composite(TypeKind::Slice { elem, is_mut }, 16, 8, !is_mut);
+        self.composite_cache.insert(key, tid);
+        tid
+    }
+
+    pub fn resolve_type_ref(&mut self, tr: &TypeRef, diags: &mut DiagBag) -> TypeId {
+        match &tr.kind {
+            TypeRefKind::Named(sym) => {
+                if let Some(&tid) = self.type_by_name.get(sym) {
+                    tid
+                } else {
+                    let name = self.interner.resolve(*sym).to_string();
+                    diags.error(tr.span, "types.resolve", format!("unknown type `{name}`"));
+                    TypeId::ERROR
+                }
+            }
+            TypeRefKind::Slice(inner) => {
+                let elem = self.resolve_type_ref(inner, diags);
+                self.intern_slice(elem, false)
+            }
+            TypeRefKind::MutSlice(inner) => {
+                let elem = self.resolve_type_ref(inner, diags);
+                self.intern_slice(elem, true)
+            }
+            TypeRefKind::Tuple(elems) => {
+                let tids: Vec<TypeId> = elems
+                    .iter()
+                    .map(|e| self.resolve_type_ref(e, diags))
+                    .collect();
+                let mut offset = 0u32;
+                let mut max_align = 1u32;
+                let mut is_copy = true;
+                for &t in &tids {
+                    let m = self.type_meta(t);
+                    max_align = max_align.max(m.align);
+                    offset = align_up(offset, m.align) + m.size;
+                    is_copy &= m.is_copy;
+                }
+                let size = align_up(offset, max_align);
+                self.intern_composite(TypeKind::Tuple(tids), size, max_align, is_copy)
+            }
+            TypeRefKind::Generic(name, args) => {
+                let gname = self.interner.resolve(*name).to_string();
+                let arg_tids: Vec<TypeId> = args
+                    .iter()
+                    .map(|a| self.resolve_type_ref(a, diags))
+                    .collect();
+                match gname.as_str() {
+                    "Vec" if arg_tids.len() == 1 => {
+                        let k = CompositeKey::Vec(arg_tids[0]);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::Vec(arg_tids[0]), 24, 8, false);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "Table" if arg_tids.len() == 1 => {
+                        let k = CompositeKey::Table(arg_tids[0]);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let row_ty = arg_tids[0];
+                        if !self.type_meta(row_ty).is_copy {
+                            diags.error(
+                                tr.span,
+                                "data.table.pod",
+                                "`Table[T]` element type `T` must be POD with no `@drop` destructor",
+                            );
+                        }
+                        let mut cols = Vec::new();
+                        self.flatten_table_columns(row_ty, 0, &mut Vec::new(), &mut cols);
+                        if cols.len() > 64 {
+                            diags.error(
+                                tr.span,
+                                "data.table.col-limit",
+                                format!(
+                                    "`Table[T]` has {} flattened columns (maximum is 64)",
+                                    cols.len()
+                                ),
+                            );
+                        }
+                        let t = self.intern_composite(
+                            TypeKind::Table(TableMeta { row_ty, cols }),
+                            8,
+                            8,
+                            false,
+                        );
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "Map" if arg_tids.len() == 2 => {
+                        let k = CompositeKey::Map(arg_tids[0], arg_tids[1]);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(
+                            TypeKind::Map(arg_tids[0], arg_tids[1]),
+                            8,
+                            8,
+                            false,
+                        );
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "Option" if arg_tids.len() == 1 => self.intern_option(arg_tids[0]),
+                    "Result" if arg_tids.len() == 2 => self.intern_result(arg_tids[0], arg_tids[1]),
+                    "Handle" if arg_tids.len() == 1 => {
+                        let k = CompositeKey::Handle(arg_tids[0]);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::Handle(arg_tids[0]), 8, 4, true);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "Task" if arg_tids.len() == 1 => {
+                        let k = CompositeKey::Task(arg_tids[0]);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::Task(arg_tids[0]), 8, 8, false);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "Channel" if arg_tids.len() == 1 => {
+                        let k = CompositeKey::Channel(arg_tids[0]);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::Channel(arg_tids[0]), 8, 8, false);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "Ptr" if arg_tids.len() == 1 => {
+                        if self.profile == CompileProfile::Sandbox {
+                            diags.error(
+                                tr.span,
+                                "ffi.profiles",
+                                "`Ptr[T]` is forbidden in the `sandbox` profile",
+                            );
+                        }
+                        let k = CompositeKey::Ptr(arg_tids[0]);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::Ptr(arg_tids[0]), 8, 8, true);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    _ => {
+                        diags.error(
+                            tr.span,
+                            "items.generics.builtins",
+                            format!("unsupported generic type `{gname}`"),
+                        );
+                        TypeId::ERROR
+                    }
+                }
+            }
+        }
+    }
+
+    fn flatten_table_columns(
+        &self,
+        ty: TypeId,
+        base_offset: u32,
+        prefix: &mut Vec<SymId>,
+        out: &mut Vec<FlatCol>,
+    ) {
+        if let TypeKind::Struct(sm) = &self.type_meta(ty).kind {
+            for f in &sm.fields {
+                prefix.push(f.name);
+                self.flatten_table_columns(f.ty, base_offset + f.offset, prefix, out);
+                prefix.pop();
+            }
+        } else {
+            out.push(FlatCol {
+                path: prefix.clone(),
+                ty,
+                struct_offset: base_offset,
+                elem_size: self.type_meta(ty).size,
+            });
+        }
+    }
+
+    fn intern_composite(&mut self, kind: TypeKind, size: u32, align: u32, is_copy: bool) -> TypeId {
+        let tid = TypeId(self.types.len() as u32);
+        self.types.push(TypeMeta {
+            name: SymId::INVALID,
+            size,
+            align,
+            is_copy,
+            kind,
+        });
+        tid
+    }
+
+    fn compute_struct_layout(
+        &mut self,
+        tid: TypeId,
+        mut fields: Vec<StructFieldMeta>,
+        span: Span,
+        diags: &mut DiagBag,
+    ) {
+        let (repr_c, is_simd, already_non_copy) = {
+            let m = &self.types[tid.0 as usize];
+            match &m.kind {
+                TypeKind::Struct(sm) => (sm.repr_c, sm.is_simd, !m.is_copy),
+                _ => return,
+            }
+        };
+
+        if !repr_c && !is_simd {
+            fields.sort_by(|a, b| {
+                let aa = self.types[a.ty.0 as usize].align;
+                let ba = self.types[b.ty.0 as usize].align;
+                ba.cmp(&aa).then(a.decl_index.cmp(&b.decl_index))
+            });
+        }
+
+        let mut offset = 0u32;
+        let mut max_align = if is_simd { 16 } else { 1 };
+        let mut is_copy = !already_non_copy;
+        for f in &mut fields {
+            let fm = &self.types[f.ty.0 as usize];
+            max_align = max_align.max(fm.align);
+            offset = align_up(offset, fm.align);
+            f.offset = offset;
+            offset += fm.size;
+            is_copy &= fm.is_copy;
+        }
+        let total_size = align_up(offset, max_align);
+
+        let mut simd_lane = None;
+        if is_simd {
+            let first_ty = fields.first().map(|f| f.ty);
+            let homogeneous =
+                first_ty.is_some_and(|ft| ft.is_numeric() && fields.iter().all(|f| f.ty == ft));
+            if !homogeneous || total_size != 16 {
+                diags.error(
+                    span,
+                    "types.struct.simd",
+                    "@simd struct must consist of homogeneous numeric scalar fields totaling 16 bytes",
+                );
+            } else {
+                simd_lane = first_ty;
+            }
+        }
+
+        let meta = &mut self.types[tid.0 as usize];
+        meta.size = total_size;
+        meta.align = max_align;
+        meta.is_copy = is_copy;
+        if let TypeKind::Struct(sm) = &mut meta.kind {
+            sm.fields = fields;
+            sm.simd_lane = simd_lane;
+        }
+    }
+}
+
+fn eval_const_expr(
+    index: &ProgramIndex,
+    ast: &AstArena,
+    eid: ExprId,
+    expected: Option<TypeId>,
+    local_consts: &FxHashMap<SymId, ConstVal>,
+) -> Option<(TypeId, ConstVal)> {
+    match &ast.expr(eid).kind {
+        ExprKind::Int(v) => {
+            if expected.is_some_and(|t| t.is_float()) {
+                Some((expected.unwrap(), ConstVal::Float(*v as f64)))
+            } else {
+                Some((expected.unwrap_or(TypeId::I32), ConstVal::Int(*v as i64)))
+            }
+        }
+        ExprKind::Float(v) => Some((expected.unwrap_or(TypeId::F64), ConstVal::Float(*v))),
+        ExprKind::Bool(b) => Some((TypeId::BOOL, ConstVal::Bool(*b))),
+        ExprKind::Ident(sym) => {
+            if let Some(&cv) = local_consts.get(sym) {
+                Some((expected.unwrap_or(TypeId::I32), cv))
+            } else {
+                index.consts.get(sym).copied()
+            }
+        }
+        ExprKind::Unary(op, inner) => {
+            let (ty, val) = eval_const_expr(index, ast, *inner, expected, local_consts)?;
+            match (op, val) {
+                (UnOp::Neg, ConstVal::Int(n)) => Some((ty, ConstVal::Int(n.wrapping_neg()))),
+                (UnOp::Neg, ConstVal::Float(f)) => Some((ty, ConstVal::Float(-f))),
+                (UnOp::BitNot, ConstVal::Int(n)) => Some((ty, ConstVal::Int(!n))),
+                (UnOp::Not, ConstVal::Bool(b)) => Some((TypeId::BOOL, ConstVal::Bool(!b))),
+                _ => None,
+            }
+        }
+        ExprKind::Binary(op, l, r) => {
+            let (lt, lv) = eval_const_expr(index, ast, *l, expected, local_consts)?;
+            let (_, rv) = eval_const_expr(index, ast, *r, Some(lt), local_consts)?;
+            match (lv, rv) {
+                (ConstVal::Int(a), ConstVal::Int(b)) => {
+                    let res = match op {
+                        BinOp::Add => a.wrapping_add(b),
+                        BinOp::Sub => a.wrapping_sub(b),
+                        BinOp::Mul => a.wrapping_mul(b),
+                        BinOp::Div if b != 0 => a.wrapping_div(b),
+                        BinOp::Rem if b != 0 => a.wrapping_rem(b),
+                        BinOp::BitAnd => a & b,
+                        BinOp::BitOr => a | b,
+                        BinOp::BitXor => a ^ b,
+                        BinOp::Shl => a.wrapping_shl(b as u32),
+                        BinOp::Shr => a.wrapping_shr(b as u32),
+                        _ => return None,
+                    };
+                    Some((lt, ConstVal::Int(res)))
+                }
+                (ConstVal::Float(a), ConstVal::Float(b)) => {
+                    let res = match op {
+                        BinOp::Add => a + b,
+                        BinOp::Sub => a - b,
+                        BinOp::Mul => a * b,
+                        BinOp::Div => a / b,
+                        _ => return None,
+                    };
+                    Some((lt, ConstVal::Float(res)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn has_attr_arg(attrs: &[Attr], interner: &Interner, name: &str, arg: Option<&str>) -> bool {
+    attrs.iter().any(|a| {
+        if interner.resolve(a.name) != name {
+            return false;
+        }
+        match arg {
+            None => true,
+            Some(expected) => a.args.iter().any(|aa| match aa {
+                AttrArg::Ident(id) => interner.resolve(*id) == expected,
+                AttrArg::Str(s) => s == expected,
+            }),
+        }
+    })
+}
+
+fn find_attr_ident(attrs: &[Attr], interner: &Interner, name: &str) -> Option<SymId> {
+    for a in attrs {
+        if interner.resolve(a.name) == name {
+            for aa in &a.args {
+                if let AttrArg::Ident(id) = aa {
+                    return Some(*id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_profile_tag(attrs: &[Attr], interner: &Interner, fn_name: SymId) -> Option<String> {
+    for a in attrs {
+        if interner.resolve(a.name) == "profile" {
+            for aa in &a.args {
+                if let AttrArg::Str(s) = aa {
+                    return Some(s.clone());
+                }
+            }
+            return Some(interner.resolve(fn_name).to_string());
+        }
+    }
+    None
+}
+
+#[inline]
+pub const fn align_up(val: u32, align: u32) -> u32 {
+    if align <= 1 {
+        val
+    } else {
+        (val + align - 1) & !(align - 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1.5 Per-Function Type, Borrow, Move & Sys Checking (`TypedBody`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LocalId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveState {
+    Live,
+    Moved,
+    MaybeMoved,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LocalInfo {
+    pub name: SymId,
+    pub ty: TypeId,
+    pub is_mut: bool,
+    pub is_param: bool,
+    pub needs_drop_flag: bool,
+    /// Optional origin param index if this local holds a borrowed slice (`from param`).
+    pub slice_origin: Option<u32>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VecOp {
+    Push,
+    Pop,
+    Len,
+    Clear,
+    Reserve,
+    AsSlice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapOp {
+    Insert,
+    Get,
+    Contains,
+    Remove,
+    Len,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionOp {
+    Checkpoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceOp {
+    Len,
+    SplitAt,
+    Fill,
+    CopyFrom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableOp {
+    Push,
+    Spawn,
+    Destroy,
+    Clear,
+    Reserve,
+    Append,
+    Get,
+    Set,
+    Count,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChanOp {
+    Send,
+    Recv,
+    TryRecv,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedCall {
+    None,
+    DirectFn(FnId),
+    /// UFCS method call: receiver expression is prepended as arg 0.
+    UfcsFn {
+        fid: FnId,
+        receiver: ExprId,
+    },
+    /// `set` parameter builder override: `base.prop(val)` (`items.fn.set.lowering`).
+    SetOverride {
+        root_fn: FnId,
+        field_idx: u16,
+        base_expr: ExprId,
+    },
+    /// Built-in container constructor (`Vec[T]()`, `Map[K, V]()`, `Table[T]()`, `Channel[T]()`, `Region(cap)`).
+    ContainerInit(TypeId),
+    VecMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: VecOp,
+    },
+    MapMethod {
+        recv: ExprId,
+        key_ty: TypeId,
+        val_ty: TypeId,
+        op: MapOp,
+    },
+    RegionMethod {
+        recv: ExprId,
+        op: RegionOp,
+    },
+    SliceMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: SliceOp,
+    },
+    TableMethod {
+        recv: ExprId,
+        tbl_ty: TypeId,
+        op: TableOp,
+    },
+    ChannelMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: ChanOp,
+    },
+    /// Struct constructor `T(...)`
+    StructInit(TypeId),
+    /// Enum variant constructor `E.V(...)`
+    EnumInit {
+        enum_ty: TypeId,
+        variant_idx: u32,
+    },
+    /// `Enum.from_int(val)` -> `Option[Enum]`
+    EnumFromInt(TypeId),
+    /// Built-in `Option.Some(v)`
+    OptionSome(TypeId),
+    /// Built-in `Result.Ok(v)` / `Result.Err(e)`
+    ResultOk(TypeId),
+    ResultErr(TypeId),
+    /// Flags `.bits()` or `.has(mask)`
+    FlagsBits(ExprId),
+    FlagsHas(ExprId),
+    /// `Task[T].join()` / `.await()`
+    TaskJoin(ExprId),
+    /// Math / Clock / IO runtime intrinsic
+    Runtime(RuntimeFn),
+    /// UFCS math intrinsic (`rad.cos()`, `y.atan2(x)`) where receiver is arg 0
+    UfcsRuntime {
+        func: RuntimeFn,
+        receiver: ExprId,
+    },
+    /// `sincos(x) -> (f64, f64)` multi-return math intrinsic
+    MathSinCos,
+    /// `print` / `write` / `debug`
+    BuiltinPrint {
+        newline: bool,
+    },
+    BuiltinDebug,
+    UfcsDebug(ExprId),
+    /// Comptime reflection constant result
+    ComptimeInt(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedField {
+    None,
+    StructField {
+        offset: u32,
+        field_ty: TypeId,
+    },
+    EnumUnitVariant {
+        enum_ty: TypeId,
+        tag: i64,
+    },
+    FlagVariant {
+        flag_ty: TypeId,
+        value: i64,
+    },
+    OptionNone(TypeId),
+    SliceLen,
+    TableCount,
+    TableRows,
+    TableCol {
+        tbl_ty: TypeId,
+        col_idx: u16,
+        col_ty: TypeId,
+    },
+    ViewCol {
+        view_ty: TypeId,
+        col_idx: u16,
+        col_ty: TypeId,
+        is_mut: bool,
+    },
+}
+
+/// Active lexical borrow tracked in `BodyChecker`.
+#[derive(Clone, Debug)]
+struct ActiveBorrow {
+    local: LocalId,
+    field: Option<SymId>,
+    is_mut: bool,
+    scope_depth: usize,
+}
+
+/// Reusable typed metadata for a single function body inside `WorkerScratch`.
+#[derive(Debug, Default)]
+pub struct TypedBody {
+    pub expr_types: Vec<TypeId>,
+    pub expr_locals: Vec<Option<LocalId>>,
+    pub expr_consts: Vec<Option<ConstVal>>,
+    pub call_targets: Vec<ResolvedCall>,
+    pub field_targets: Vec<ResolvedField>,
+    pub stmt_locals: Vec<Option<LocalId>>,
+    pub locals: Vec<LocalInfo>,
+    /// Body-local composite types synthesized without mutating `ProgramIndex`.
+    pub extra_types: Vec<TypeMeta>,
+    /// Computed concurrent batch `(start_stmt_idx, end_stmt_idx)` ranges for `pipeline` bodies.
+    pub pipeline_batches: Vec<(u32, u32)>,
+}
+
+impl TypedBody {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.expr_types.clear();
+        self.expr_locals.clear();
+        self.expr_consts.clear();
+        self.call_targets.clear();
+        self.field_targets.clear();
+        self.stmt_locals.clear();
+        self.locals.clear();
+        self.extra_types.clear();
+        self.pipeline_batches.clear();
+    }
+
+    #[inline]
+    pub fn type_meta<'a>(&'a self, index: &'a ProgramIndex, tid: TypeId) -> &'a TypeMeta {
+        let i = tid.0 as usize;
+        if i < index.types.len() {
+            &index.types[i]
+        } else {
+            &self.extra_types[i - index.types.len()]
+        }
+    }
+
+    #[inline]
+    pub fn is_scalar_ir(&self, index: &ProgramIndex, tid: TypeId) -> bool {
+        if (tid.0 as usize) < index.types.len() {
+            index.is_scalar_ir(tid)
+        } else {
+            matches!(
+                self.type_meta(index, tid).kind,
+                TypeKind::Handle(_)
+                    | TypeKind::Table(_)
+                    | TypeKind::Map(..)
+                    | TypeKind::Task(_)
+                    | TypeKind::Channel(_)
+                    | TypeKind::Ptr(_)
+                    | TypeKind::Region
+            )
+        }
+    }
+}
+
+/// Reusable scratch buffers for Pass 1.5 body type/borrow/move checking.
+#[derive(Debug, Default)]
+pub struct SemaScratch {
+    scopes: Vec<(SymId, LocalId)>,
+    move_states: Vec<MoveState>,
+    borrows: Vec<ActiveBorrow>,
+    saved_moves: Vec<MoveState>,
+    accesses: Vec<(LocalId, u64, u64)>,
+}
+
+impl SemaScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.scopes.clear();
+        self.move_states.clear();
+        self.borrows.clear();
+        self.saved_moves.clear();
+        self.accesses.clear();
+    }
+}
+
+/// Type-checks, borrow-checks, and validates a parsed function body into `out`.
+pub fn check_body<I: SymInterner>(
+    index: &ProgramIndex,
+    interner: &I,
+    fn_id: FnId,
+    ast: &AstArena,
+    body: ParsedBody,
+    out: &mut TypedBody,
+    diags: &mut DiagBag,
+) {
+    let mut scratch = SemaScratch::new();
+    check_body_with_scratch(index, interner, fn_id, ast, body, &mut scratch, out, diags);
+}
+
+/// Zero-allocation version of `check_body` reusing `WorkerScratch::sema`.
+pub fn check_body_with_scratch<I: SymInterner>(
+    index: &ProgramIndex,
+    interner: &I,
+    fn_id: FnId,
+    ast: &AstArena,
+    body: ParsedBody,
+    scratch: &mut SemaScratch,
+    out: &mut TypedBody,
+    diags: &mut DiagBag,
+) {
+    out.clear();
+    scratch.clear();
+    out.expr_types.resize(ast.exprs.len(), TypeId::ERROR);
+    out.expr_locals.resize(ast.exprs.len(), None);
+    out.expr_consts.resize(ast.exprs.len(), None);
+    out.call_targets.resize(ast.exprs.len(), ResolvedCall::None);
+    out.field_targets
+        .resize(ast.exprs.len(), ResolvedField::None);
+    out.stmt_locals.resize(ast.stmts.len(), None);
+
+    let sig = &index.fns[fn_id.0 as usize];
+
+    let mut has_non_copy = false;
+    for (pi, p) in sig.params.iter().enumerate() {
+        let lid = LocalId(out.locals.len() as u32);
+        if !index.type_meta(p.ty).is_copy {
+            has_non_copy = true;
+        }
+        out.locals.push(LocalInfo {
+            name: p.name,
+            ty: p.ty,
+            is_mut: p.mode == ParamMode::Mut || p.mode == ParamMode::Own,
+            is_param: true,
+            needs_drop_flag: false,
+            slice_origin: Some(pi as u32),
+            span: p.span,
+        });
+        scratch.move_states.push(MoveState::Live);
+        scratch.scopes.push((p.name, lid));
+    }
+
+    // Bind `set` parameters into local scope inside the function body.
+    for sf in &sig.set_fields {
+        if sf.spread_alias.is_none() {
+            let lid = LocalId(out.locals.len() as u32);
+            if !index.type_meta(sf.ty).is_copy {
+                has_non_copy = true;
+            }
+            out.locals.push(LocalInfo {
+                name: sf.name,
+                ty: sf.ty,
+                is_mut: false,
+                is_param: true,
+                needs_drop_flag: false,
+                slice_origin: None,
+                span: sig.header_span,
+            });
+            scratch.move_states.push(MoveState::Live);
+            scratch.scopes.push((sf.name, lid));
+        }
+    }
+
+    let mut checker = BodyChecker {
+        index,
+        interner,
+        sig,
+        ast,
+        out,
+        scopes: &mut scratch.scopes,
+        move_states: &mut scratch.move_states,
+        borrows: &mut scratch.borrows,
+        accesses: &mut scratch.accesses,
+        track_accesses: false,
+        has_non_copy,
+        scope_depth: 0,
+        loop_depth: 0,
+        simd_loop_depth: 0,
+        unsafe_depth: 0,
+        diags,
+    };
+
+    let tail_ty = if sig.kind == CallableKind::Pipeline {
+        checker.check_hazard_block(body.stmts, true);
+        TypeId::VOID
+    } else {
+        checker.check_block(body.stmts, Some(sig.ret_ty))
+    };
+    if sig.ret_ty != TypeId::VOID
+        && tail_ty != TypeId::NEVER
+        && tail_ty != TypeId::ERROR
+        && !checker.types_compatible(tail_ty, sig.ret_ty)
+    {
+        checker.diags.error(
+            sig.header_span,
+            "items.fn.tail-return",
+            format!(
+                "function body yields {:?}, expected {:?}",
+                tail_ty, sig.ret_ty
+            ),
+        );
+    }
+}
+
+struct BodyChecker<'a, I: SymInterner> {
+    index: &'a ProgramIndex,
+    interner: &'a I,
+    sig: &'a FnSig,
+    ast: &'a AstArena,
+    out: &'a mut TypedBody,
+    scopes: &'a mut Vec<(SymId, LocalId)>,
+    move_states: &'a mut Vec<MoveState>,
+    borrows: &'a mut Vec<ActiveBorrow>,
+    accesses: &'a mut Vec<(LocalId, u64, u64)>,
+    track_accesses: bool,
+    has_non_copy: bool,
+    scope_depth: usize,
+    loop_depth: u32,
+    simd_loop_depth: u32,
+    unsafe_depth: u32,
+    diags: &'a mut DiagBag,
+}
+
+impl<'a, I: SymInterner> BodyChecker<'a, I> {
+    #[inline]
+    fn lookup_local(&self, sym: SymId) -> Option<LocalId> {
+        for &(s, lid) in self.scopes.iter().rev() {
+            if s == sym {
+                return Some(lid);
             }
         }
         None
     }
 
-    pub fn compute_pipeline_batches(
-        &self,
-        arena: &AstArena,
-        src: &str,
-        body: List<StmtId>,
-    ) -> Vec<PipelineBatch> {
-        let mut batches = Vec::new();
-        let stmts = arena.stmt_slice(body);
-
-        let mut current_calls = Vec::new();
-        let mut current_mask = TableAccessMask::default();
-
-        for &stmt_id in stmts {
-            let call_expr = match arena.stmts[stmt_id.0 as usize] {
-                StmtKind::Expr(e) => Some(e),
-                _ => None,
-            };
-
-            let mut sys_info = None;
-            if let Some(e) = call_expr {
-                let inner_call = match arena.exprs[e.0 as usize] {
-                    ExprKind::Call(callee, _) => Some(callee),
-                    ExprKind::Spawn(sub) => match arena.exprs[sub.0 as usize] {
-                        ExprKind::Call(callee, _) => Some(callee),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(callee) = inner_call {
-                    if let ExprKind::Ident(cs, cl) = arena.exprs[callee.0 as usize] {
-                        let cname = &src[cs as usize..cs as usize + cl as usize];
-                        if let Some(&sys_id) = self.sys_map.get(cname) {
-                            let mask = self.get_or_compute_sys_mask(sys_id, arena, src, None);
-                            sys_info = Some(mask);
-                        }
-                    }
-                }
+    fn types_compatible(&self, src: TypeId, dst: TypeId) -> bool {
+        if src == dst || src == TypeId::ERROR || dst == TypeId::ERROR || src == TypeId::NEVER {
+            return true;
+        }
+        if src.can_widen_to(dst) {
+            return true;
+        }
+        // Structural equivalence for body-local synthesized composites and `Table[T]` -> `view` coercion!
+        match (&self.tmeta(src).kind, &self.tmeta(dst).kind) {
+            (
+                TypeKind::Slice {
+                    elem: e1,
+                    is_mut: m1,
+                },
+                TypeKind::Slice {
+                    elem: e2,
+                    is_mut: m2,
+                },
+            ) => e1 == e2 && (*m1 == *m2 || (*m1 && !*m2)),
+            (TypeKind::Vec(e1), TypeKind::Vec(e2)) => e1 == e2,
+            (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => k1 == k2 && v1 == v2,
+            (TypeKind::Option(a), TypeKind::Option(b)) => a == b,
+            (TypeKind::Result(o1, e1), TypeKind::Result(o2, e2)) => o1 == o2 && e1 == e2,
+            (TypeKind::Handle(a), TypeKind::Handle(b)) => a == b,
+            (TypeKind::Table(t1), TypeKind::Table(t2)) => t1.row_ty == t2.row_ty,
+            (TypeKind::Channel(a), TypeKind::Channel(b)) => a == b,
+            (TypeKind::Table(tm), TypeKind::View(vm)) => {
+                // `data.view.usage`: structural coercion if table contains all view columns with matching types!
+                vm.columns.iter().all(|vcol| {
+                    tm.cols
+                        .iter()
+                        .any(|c| c.path == vcol.path && c.ty == vcol.ty)
+                })
             }
-
-            if let Some(mask) = sys_info {
-                if !current_calls.is_empty() && current_mask.conflicts_with(mask) {
-                    batches.push(PipelineBatch {
-                        call_stmts: std::mem::take(&mut current_calls),
-                        read_mask: current_mask.read_mask,
-                        write_mask: current_mask.write_mask,
-                    });
-                    current_mask = TableAccessMask::default();
-                }
-                current_calls.push(stmt_id);
-                current_mask.read_mask |= mask.read_mask;
-                current_mask.write_mask |= mask.write_mask;
-            } else {
-                if !current_calls.is_empty() {
-                    batches.push(PipelineBatch {
-                        call_stmts: std::mem::take(&mut current_calls),
-                        read_mask: current_mask.read_mask,
-                        write_mask: current_mask.write_mask,
-                    });
-                    current_mask = TableAccessMask::default();
-                }
-                batches.push(PipelineBatch {
-                    call_stmts: vec![stmt_id],
-                    read_mask: 0,
-                    write_mask: 0,
-                });
-            }
-        }
-
-        if !current_calls.is_empty() {
-            batches.push(PipelineBatch {
-                call_stmts: current_calls,
-                read_mask: current_mask.read_mask,
-                write_mask: current_mask.write_mask,
-            });
-        }
-
-        batches
-    }
-
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum FlowStatus {
-    Fallthrough = 0,
-    Returns = 1,
-    Diverges = 2,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum MathIntrinsic {
-    Sqrt,
-    Min,
-    Max,
-    Abs,
-    Clamp,
-    Sin,
-    Cos,
-    Tan,
-    Asin,
-    Acos,
-    Atan,
-    Atan2,
-    SinCos,
-}
-
-#[inline(always)]
-pub fn match_math_intrinsic(name: &str) -> Option<MathIntrinsic> {
-    match name {
-        "sqrt" => Some(MathIntrinsic::Sqrt),
-        "min" => Some(MathIntrinsic::Min),
-        "max" => Some(MathIntrinsic::Max),
-        "abs" => Some(MathIntrinsic::Abs),
-        "clamp" => Some(MathIntrinsic::Clamp),
-        "sin" => Some(MathIntrinsic::Sin),
-        "cos" => Some(MathIntrinsic::Cos),
-        "tan" => Some(MathIntrinsic::Tan),
-        "asin" => Some(MathIntrinsic::Asin),
-        "acos" => Some(MathIntrinsic::Acos),
-        "atan" => Some(MathIntrinsic::Atan),
-        "atan2" => Some(MathIntrinsic::Atan2),
-        "sincos" => Some(MathIntrinsic::SinCos),
-        _ => None,
-    }
-}
-
-#[inline(always)]
-pub fn is_len_intrinsic(name: &str) -> bool {
-    name == "len"
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum ReflectIntrinsic {
-    TypeName,
-    TypeId,
-    SizeOf,
-    AlignOf,
-    FieldCount,
-    FieldName,
-    FieldOffset,
-    FieldType,
-    FieldsOf,
-    VariantCount,
-    VariantName,
-    VariantValue,
-    ColumnCount,
-    ColumnName,
-    ColumnSize,
-}
-
-#[inline(always)]
-pub fn match_reflect_intrinsic(name: &str) -> Option<ReflectIntrinsic> {
-    match name {
-        "type_name" => Some(ReflectIntrinsic::TypeName),
-        "type_id" => Some(ReflectIntrinsic::TypeId),
-        "size_of" => Some(ReflectIntrinsic::SizeOf),
-        "align_of" => Some(ReflectIntrinsic::AlignOf),
-        "field_count" => Some(ReflectIntrinsic::FieldCount),
-        "field_name" => Some(ReflectIntrinsic::FieldName),
-        "field_offset" => Some(ReflectIntrinsic::FieldOffset),
-        "field_type" => Some(ReflectIntrinsic::FieldType),
-        "fields_of" => Some(ReflectIntrinsic::FieldsOf),
-        "variant_count" => Some(ReflectIntrinsic::VariantCount),
-        "variant_name" => Some(ReflectIntrinsic::VariantName),
-        "variant_value" => Some(ReflectIntrinsic::VariantValue),
-        "column_count" => Some(ReflectIntrinsic::ColumnCount),
-        "column_name" => Some(ReflectIntrinsic::ColumnName),
-        "column_size" => Some(ReflectIntrinsic::ColumnSize),
-        _ => None,
-    }
-}
-
-#[inline(always)]
-pub fn reflect_intrinsic_return_type(intrinsic: ReflectIntrinsic) -> SemType {
-    match intrinsic {
-        ReflectIntrinsic::TypeName
-        | ReflectIntrinsic::FieldName
-        | ReflectIntrinsic::VariantName
-        | ReflectIntrinsic::ColumnName => SemType::Str,
-        ReflectIntrinsic::VariantValue => SemType::I64,
-        ReflectIntrinsic::FieldsOf => SemType::FieldRef(0),
-        _ => SemType::I32,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FormatSpec {
-    Default,                             // %
-    Debug,                               // %?
-    HexLower,                            // %x
-    HexUpper,                            // %X
-    Binary,                              // %b
-    Float { precision: u8 },             // %.2 or %.2f
-    ZeroPad { width: u8, is_hex: bool }, // %04 or %08x
-    Align { width: u8, left: bool },     // %<10 or %>10
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FormatPart {
-    Literal(String),
-    Placeholder(FormatSpec),
-}
-
-pub fn parse_format_parts(s: &str) -> Vec<FormatPart> {
-    let bytes = s.as_bytes();
-    let mut parts = Vec::new();
-    let mut current_lit = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-            current_lit.push('%');
-            i += 2;
-        } else if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-            current_lit.push('%');
-            i += 2;
-        } else if bytes[i] == b'%' {
-            if !current_lit.is_empty() {
-                parts.push(FormatPart::Literal(std::mem::take(&mut current_lit)));
-            }
-            i += 1;
-            let spec = if i < bytes.len() && bytes[i] == b'?' {
-                i += 1;
-                FormatSpec::Debug
-            } else if i < bytes.len() && (bytes[i] == b'x' || bytes[i] == b'X') {
-                let is_upper = bytes[i] == b'X';
-                i += 1;
-                if is_upper { FormatSpec::HexUpper } else { FormatSpec::HexLower }
-            } else if i < bytes.len() && bytes[i] == b'b' {
-                i += 1;
-                FormatSpec::Binary
-            } else if i < bytes.len() && bytes[i] == b'.' {
-                i += 1;
-                let mut prec = 0u8;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    prec = prec.saturating_mul(10).saturating_add(bytes[i] - b'0');
-                    i += 1;
-                }
-                if i < bytes.len() && (bytes[i] == b'f' || bytes[i] == b'F') {
-                    i += 1;
-                }
-                FormatSpec::Float { precision: prec }
-            } else if i < bytes.len() && bytes[i] == b'0' {
-                i += 1;
-                let mut width = 0u8;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    width = width.saturating_mul(10).saturating_add(bytes[i] - b'0');
-                    i += 1;
-                }
-                let mut is_hex = false;
-                if i < bytes.len() && (bytes[i] == b'x' || bytes[i] == b'X') {
-                    is_hex = true;
-                    i += 1;
-                }
-                FormatSpec::ZeroPad { width, is_hex }
-            } else if i < bytes.len() && (bytes[i] == b'<' || bytes[i] == b'>') {
-                let left = bytes[i] == b'<';
-                i += 1;
-                let mut width = 0u8;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    width = width.saturating_mul(10).saturating_add(bytes[i] - b'0');
-                    i += 1;
-                }
-                FormatSpec::Align { width, left }
-            } else {
-                FormatSpec::Default
-            };
-            parts.push(FormatPart::Placeholder(spec));
-        } else {
-            current_lit.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    if !current_lit.is_empty() {
-        parts.push(FormatPart::Literal(current_lit));
-    }
-    parts
-}
-
-pub fn format_placeholders(parts: &[FormatPart]) -> Vec<FormatSpec> {
-    parts
-        .iter()
-        .filter_map(|p| match p {
-            FormatPart::Placeholder(spec) => Some(*spec),
-            FormatPart::Literal(_) => None,
-        })
-        .collect()
-}
-
-pub fn is_runtime_builtin(name: &str) -> bool {
-    name.starts_with("neolang_")
-        || matches!(
-            name,
-            "print"
-                | "write"
-                | "debug"
-                | "print_i64"
-                | "print_f64"
-                | "print_f32"
-                | "print_str"
-                | "neolang_str_len"
-                | "str_len"
-                | "neolang_str_byte"
-                | "str_byte"
-                | "println"
-                | "assert_eq"
-                | "alloc_bytes"
-                | "alloc_slice"
-                | "reflect_get"
-                | "reflect_set"
-                | "reflect_print"
-                | "reflect_field_ptr"
-                | "clock_cycles"
-                | "clock_nanos"
-                | "clock_frequency"
-                | "timer_overhead"
-                | "profile_start"
-                | "profile_stop"
-                | "profile_dump_summary"
-                | "profile_dump_chrome_trace"
-                | "profile_dump_flamegraph"
-                | "profile_is_active"
-                | "profile_enter"
-                | "profile_exit"
-        )
-}
-
-pub fn runtime_builtin_return_type(name: &str) -> SemType {
-    if matches!(
-        name,
-        "neolang_clock_cycles"
-            | "clock_cycles"
-            | "neolang_clock_nanos"
-            | "clock_nanos"
-            | "neolang_clock_frequency"
-            | "clock_frequency"
-            | "neolang_timer_overhead"
-            | "timer_overhead"
-    ) {
-        SemType::I64
-    } else if matches!(name, "neolang_profile_is_active" | "profile_is_active") {
-        SemType::I32
-    } else if name.starts_with("neolang_window_") {
-        match name {
-            "neolang_window_scale_factor"
-            | "neolang_window_width"
-            | "neolang_window_height"
-            | "neolang_window_scaled_width"
-            | "neolang_window_scaled_height"
-            | "neolang_window_mouse_x"
-            | "neolang_window_mouse_y"
-            | "neolang_window_scroll_dx"
-            | "neolang_window_scroll_dy"
-            | "neolang_window_is_open"
-            | "neolang_window_key_down" => SemType::I32,
-            "neolang_window_framebuffer" => SemType::Slice(TYPE_U32),
-            "neolang_window_destroy"
-            | "neolang_window_close"
-            | "neolang_window_poll_events"
-            | "neolang_window_present"
-            | "neolang_window_present_rect"
-            | "neolang_window_wait_for_vsync"
-            | "neolang_window_clear"
-            | "neolang_window_set_pixel"
-            | "neolang_window_fill_rect" => SemType::Void,
-            _ => SemType::I64,
-        }
-    } else if name == "neolang_str_len" || name == "str_len" || name == "neolang_str_byte" || name == "str_byte" || name == "reflect_get" || name == "reflect_field_ptr" {
-        SemType::I64
-    } else if name == "neolang_region_restore" || name == "neolang_table_free" || name == "neolang_fb_fill_rect" {
-        SemType::Void
-    } else if name == "neolang_table_destroy" {
-        SemType::Bool
-    } else if name == "neolang_spawn_task" || name == "neolang_region_checkpoint" || name == "neolang_table_create" || name == "neolang_table_spawn" {
-        SemType::I64
-    } else if name == "neolang_alloc" || name == "neolang_alloc_bytes" || name == "alloc_bytes" {
-        SemType::Slice(TYPE_U8)
-    } else if name == "neolang_alloc_slice" || name == "alloc_slice" {
-        SemType::Slice(TYPE_I32)
-    } else {
-        SemType::Void
-    }
-}
-
-#[derive(Default, Clone)]
-pub struct FunctionValidator {
-    pub vars: Vec<VarInfo>,
-    pub errors: Vec<String>,
-    pub file_name: Option<String>,
-    pub source_map: Option<crate::token::SourceMap>,
-    pub current_ret_type: Option<SemType>,
-    pub has_debug_calls: bool,
-    pub record_symbols: bool,
-    pub collected_symbols: Vec<LocalSymbol>,
-    pub scope_stack: Vec<u32>,
-}
-
-impl FunctionValidator {
-    pub fn new() -> Self {
-        Self {
-            vars: Vec::with_capacity(64),
-            errors: Vec::new(),
-            file_name: None,
-            source_map: None,
-            current_ret_type: None,
-            has_debug_calls: false,
-            record_symbols: false,
-            collected_symbols: Vec::new(),
-            scope_stack: Vec::new(),
-        }
-    }
-
-    #[inline]
-    pub fn push_symbol(
-        &mut self,
-        name: impl Into<String>,
-        def_span: (u32, u32),
-        scope_range: (u32, u32),
-        ty: SemType,
-        mode: PassMode,
-        kind: LocalSymbolKind,
-    ) {
-        if self.record_symbols {
-            self.collected_symbols.push(LocalSymbol {
-                name: name.into(),
-                def_span,
-                scope_range,
-                ty,
-                mode,
-                kind,
-            });
-        }
-    }
-
-    #[inline]
-    pub fn current_scope_end(&self, fallback: u32) -> u32 {
-        self.scope_stack.last().copied().unwrap_or(fallback)
-    }
-
-    pub fn block_end_offset(&self, arena: &AstArena, stmts: List<StmtId>, fallback: u32) -> u32 {
-        let slice = arena.stmt_slice(stmts);
-        if let Some(&last_s) = slice.last() {
-            let sp = self.stmt_span(arena, last_s);
-            if sp.1 > 0 {
-                sp.0 + sp.1
-            } else {
-                fallback
-            }
-        } else {
-            fallback
-        }
-    }
-
-    pub fn block_terminates(&self, arena: &AstArena, stmts: List<StmtId>) -> bool {
-        let slice = arena.stmt_slice(stmts);
-        for &s in slice {
-            if (s.0 as usize) < arena.stmts.len() {
-                match arena.stmts[s.0 as usize] {
-                    StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
-                    StmtKind::Expr(e) => {
-                        if self.expr_terminates(arena, e) {
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        false
-    }
-
-    pub fn expr_terminates(&self, arena: &AstArena, expr_id: ExprId) -> bool {
-        if (expr_id.0 as usize) >= arena.exprs.len() {
-            return false;
-        }
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::If(_, then_b, else_b) => {
-                let else_slice = arena.stmt_slice(else_b);
-                if else_slice.is_empty() {
-                    false
-                } else {
-                    self.block_terminates(arena, then_b) && self.block_terminates(arena, else_b)
-                }
-            }
-            ExprKind::Match(_, arms) => {
-                let arm_slice = arena.match_arm_slice(arms);
-                if arm_slice.is_empty() {
-                    false
-                } else {
-                    arm_slice.iter().all(|arm| self.block_terminates(arena, arm.body))
-                }
+            (TypeKind::View(va), TypeKind::View(vb)) => {
+                // `data.view.structural`: zero-copy view-to-view narrowing + `mut` -> read-only downgrade.
+                vb.columns.iter().all(|bcol| {
+                    va.columns.iter().any(|acol| {
+                        acol.path == bcol.path
+                            && acol.ty == bcol.ty
+                            && (!bcol.is_mut || acol.is_mut)
+                    })
+                })
             }
             _ => false,
         }
     }
 
-    pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
-        self.file_name = Some(file_name.into());
-        self
+    fn check_not_moved(&mut self, lid: LocalId, span: Span) {
+        if matches!(
+            self.move_states[lid.0 as usize],
+            MoveState::Moved | MoveState::MaybeMoved
+        ) {
+            self.diags.error(
+                span,
+                "mem.own.affine",
+                "use of moved value (re-assign before using again)",
+            );
+        }
     }
 
-    pub fn with_source_map(mut self, source_map: crate::token::SourceMap) -> Self {
-        self.source_map = Some(source_map);
-        self
-    }
-
-    pub fn push_error_at(&mut self, src: &str, span: (u32, u32), msg: impl Into<String>) {
-        let msg = msg.into();
-        if span.1 == 0 {
-            if !self.errors.contains(&msg) {
-                self.errors.push(msg);
-            }
+    fn record_move(&mut self, lid: LocalId, span: Span) {
+        let ty = self.out.locals[lid.0 as usize].ty;
+        if self.tmeta(ty).is_copy {
             return;
         }
-        let diag = crate::diagnostic::Diagnostic::error(&msg, span);
-        let default_sm = crate::token::SourceMap::new();
-        let sm = self.source_map.as_ref().unwrap_or(&default_sm);
-        let formatted = diag.format(src, sm, self.file_name.as_deref());
-        if !self.errors.contains(&formatted) {
-            self.errors.push(formatted);
+        self.check_not_moved(lid, span);
+        if self.borrows.iter().any(|b| b.local == lid) {
+            self.diags.error(
+                span,
+                "mem.borrow.aliasing",
+                "cannot move value while it is lexically borrowed",
+            );
         }
+        self.move_states[lid.0 as usize] = MoveState::Moved;
     }
 
-    pub fn expr_span(&self, arena: &AstArena, expr_id: ExprId) -> (u32, u32) {
-        if (expr_id.0 as usize) >= arena.exprs.len() {
-            return (0, 0);
-        }
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::Ident(s, l) => (s, l),
-            ExprKind::StringLit(s, l) => (s, l),
-            ExprKind::FieldAccess(base, field_span) => {
-                let base_span = self.expr_span(arena, base);
-                if base_span.1 > 0 {
-                    let start = base_span.0;
-                    let end = field_span.0 + field_span.1;
-                    (start, end.saturating_sub(start).max(1))
-                } else {
-                    field_span
-                }
-            }
-            ExprKind::MethodCall(base, method_span, _) => {
-                let base_span = self.expr_span(arena, base);
-                if base_span.1 > 0 {
-                    let start = base_span.0;
-                    let end = method_span.0 + method_span.1;
-                    (start, end.saturating_sub(start).max(1))
-                } else {
-                    method_span
-                }
-            }
-            ExprKind::Binary(_, lhs, rhs) => {
-                let l_span = self.expr_span(arena, lhs);
-                let r_span = self.expr_span(arena, rhs);
-                if l_span.1 > 0 && r_span.1 > 0 {
-                    let start = l_span.0.min(r_span.0);
-                    let end = (l_span.0 + l_span.1).max(r_span.0 + r_span.1);
-                    (start, end.saturating_sub(start).max(1))
-                } else if l_span.1 > 0 {
-                    l_span
-                } else if r_span.1 > 0 {
-                    r_span
-                } else {
-                    (0, 0)
-                }
-            }
-            ExprKind::Unary(_, sub) => self.expr_span(arena, sub),
-            ExprKind::Call(callee, args) => {
-                let c_span = self.expr_span(arena, callee);
-                let arg_slice = arena.expr_slice(args);
-                if let Some(&last) = arg_slice.last() {
-                    let last_span = self.expr_span(arena, last);
-                    if c_span.1 > 0 && last_span.1 > 0 {
-                        let start = c_span.0;
-                        let end = last_span.0 + last_span.1;
-                        (start, end.saturating_sub(start).max(1))
-                    } else if c_span.1 > 0 {
-                        c_span
-                    } else {
-                        last_span
-                    }
-                } else {
-                    c_span
-                }
-            }
-            ExprKind::NamedCall(callee, args) => {
-                let c_span = self.expr_span(arena, callee);
-                let arg_slice = arena.named_arg_slice(args);
-                if let Some(last) = arg_slice.last() {
-                    let last_span = if last.name.1 > 0 && self.expr_span(arena, last.value).1 == 0 {
-                        last.name
-                    } else {
-                        self.expr_span(arena, last.value)
-                    };
-                    if c_span.1 > 0 && last_span.1 > 0 {
-                        let start = c_span.0;
-                        let end = last_span.0 + last_span.1;
-                        (start, end.saturating_sub(start).max(1))
-                    } else if c_span.1 > 0 {
-                        c_span
-                    } else {
-                        last_span
-                    }
-                } else {
-                    c_span
-                }
-            }
-            ExprKind::IndexAccess(base, idx) => {
-                let b_span = self.expr_span(arena, base);
-                let i_span = self.expr_span(arena, idx);
-                if b_span.1 > 0 && i_span.1 > 0 {
-                    let start = b_span.0;
-                    let end = i_span.0 + i_span.1;
-                    (start, end.saturating_sub(start).max(1))
-                } else if b_span.1 > 0 {
-                    b_span
-                } else {
-                    i_span
-                }
-            }
-            ExprKind::Path(spans) => {
-                let slice = arena.span_slice(spans);
-                if let (Some(first), Some(last)) = (slice.first(), slice.last()) {
-                    let start = first.0;
-                    let end = last.0 + last.1;
-                    (start, end.saturating_sub(start).max(1))
-                } else {
-                    (0, 0)
-                }
-            }
-            ExprKind::Cast(sub, _) => self.expr_span(arena, sub),
-            ExprKind::OrReturn { expr, error_override } => {
-                let start = self.expr_span(arena, expr);
-                if let Some(err_e) = error_override {
-                    let end = self.expr_span(arena, err_e);
-                    (start.0, (end.0 + end.1).saturating_sub(start.0))
-                } else {
-                    start
-                }
-            }
-            ExprKind::OrElse { expr, fallback } => {
-                let start = self.expr_span(arena, expr);
-                let end = self.expr_span(arena, fallback);
-                (start.0, (end.0 + end.1).saturating_sub(start.0))
-            }
-            ExprKind::GenericInst(base, _) => self.expr_span(arena, base),
-            ExprKind::Spawn(sub) => self.expr_span(arena, sub),
-            ExprKind::If(cond, then_body, else_body) => {
-                let c_span = self.expr_span(arena, cond);
-                let target_body = if !else_body.is_empty() { else_body } else { then_body };
-                let b_slice = arena.stmt_slice(target_body);
-                let b_end = if let Some(&last_b) = b_slice.last() {
-                    let sp = self.stmt_span(arena, last_b);
-                    sp.0 + sp.1
-                } else {
-                    c_span.0 + c_span.1
-                };
-                (c_span.0, b_end.saturating_sub(c_span.0).max(c_span.1))
-            }
-            ExprKind::IfLet(pat, _expr, then_body, else_body) => {
-                let p_span = self.pattern_span(arena, pat);
-                let target_body = if !else_body.is_empty() { else_body } else { then_body };
-                let b_slice = arena.stmt_slice(target_body);
-                let b_end = if let Some(&last_b) = b_slice.last() {
-                    let sp = self.stmt_span(arena, last_b);
-                    sp.0 + sp.1
-                } else {
-                    p_span.0 + p_span.1
-                };
-                (p_span.0, b_end.saturating_sub(p_span.0).max(p_span.1))
-            }
-            ExprKind::Match(expr, arms) => {
-                let e_span = self.expr_span(arena, expr);
-                let a_slice = arena.match_arm_slice(arms);
-                let a_end = if let Some(last_arm) = a_slice.last() {
-                    let b_slice = arena.stmt_slice(last_arm.body);
-                    if let Some(&last_b) = b_slice.last() {
-                        let sp = self.stmt_span(arena, last_b);
-                        sp.0 + sp.1
-                    } else {
-                        e_span.0 + e_span.1
-                    }
-                } else {
-                    e_span.0 + e_span.1
-                };
-                (e_span.0, a_end.saturating_sub(e_span.0).max(e_span.1))
-            }
-            ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) => (0, 0),
-        }
-    }
-
-    pub fn pattern_span(&self, arena: &AstArena, pat_id: PatternId) -> (u32, u32) {
-        if (pat_id.0 as usize) >= arena.patterns.len() {
-            return (0, 0);
-        }
-        match arena.patterns[pat_id.0 as usize] {
-            PatternKind::Wildcard => (0, 0),
-            PatternKind::LitInt(_) | PatternKind::LitBool(_) | PatternKind::Range(_, _) => (0, 0),
-            PatternKind::LitString(s, l) => (s, l),
-            PatternKind::Ident(span) => span,
-            PatternKind::Path(s1, s2) => {
-                let start = s1.0;
-                let end = s2.0 + s2.1;
-                (start, end.saturating_sub(start).max(1))
-            }
-            PatternKind::TupleOrCall(span, _) => span,
-            PatternKind::Typed(span, _) => span,
-            PatternKind::Or(sub_pats) => {
-                let slice = arena.pattern_slice(sub_pats);
-                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
-                    let s1 = self.pattern_span(arena, first);
-                    let s2 = self.pattern_span(arena, last);
-                    if s1.1 > 0 && s2.1 > 0 {
-                        let start = s1.0.min(s2.0);
-                        let end = (s1.0 + s1.1).max(s2.0 + s2.1);
-                        (start, end.saturating_sub(start).max(1))
-                    } else if s1.1 > 0 {
-                        s1
-                    } else {
-                        s2
-                    }
-                } else {
-                    (0, 0)
-                }
-            }
-        }
-    }
-
-    pub fn stmt_span(&self, arena: &AstArena, stmt_id: StmtId) -> (u32, u32) {
-        if (stmt_id.0 as usize) >= arena.stmts.len() {
-            return (0, 0);
-        }
-        match arena.stmts[stmt_id.0 as usize] {
-            StmtKind::VarDecl { name, init, .. } => {
-                if let Some(ie) = init {
-                    let ispan = self.expr_span(arena, ie);
-                    if ispan.1 > 0 {
-                        let end = ispan.0 + ispan.1;
-                        (name.0, end.saturating_sub(name.0).max(name.1))
-                    } else {
-                        name
-                    }
-                } else {
-                    name
-                }
-            }
-            StmtKind::Assign { target, value, .. } => {
-                let tspan = self.expr_span(arena, target);
-                let vspan = self.expr_span(arena, value);
-                if tspan.1 > 0 && vspan.1 > 0 {
-                    let start = tspan.0;
-                    let end = vspan.0 + vspan.1;
-                    (start, end.saturating_sub(start).max(1))
-                } else if tspan.1 > 0 {
-                    tspan
-                } else {
-                    vspan
-                }
-            }
-            StmtKind::Expr(e) => self.expr_span(arena, e),
-            StmtKind::Return(expr_list) => {
-                let slice = arena.expr_slice(expr_list);
-                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
-                    let sp1 = self.expr_span(arena, first);
-                    let sp2 = self.expr_span(arena, last);
-                    (sp1.0, (sp2.0 + sp2.1).saturating_sub(sp1.0).max(1))
-                } else {
-                    (0, 0)
-                }
-            }
-            StmtKind::MultiAssign { values, .. } => {
-                let slice = arena.expr_slice(values);
-                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
-                    let sp1 = self.expr_span(arena, first);
-                    let sp2 = self.expr_span(arena, last);
-                    (sp1.0, (sp2.0 + sp2.1).saturating_sub(sp1.0).max(1))
-                } else {
-                    (0, 0)
-                }
-            }
-            StmtKind::Loop { var, range, body, .. } | StmtKind::ParallelLoop { var, range, body, .. } => {
-                let rspan = self.expr_span(arena, range);
-                let body_slice = arena.stmt_slice(body);
-                let body_end = if let Some(&last_b) = body_slice.last() {
-                    let sp = self.stmt_span(arena, last_b);
-                    sp.0 + sp.1
-                } else if rspan.1 > 0 {
-                    rspan.0 + rspan.1
-                } else {
-                    var.0 + var.1
-                };
-                (var.0, body_end.saturating_sub(var.0).max(var.1))
-            }
-            StmtKind::Scope { body } => {
-                let slice = arena.stmt_slice(body);
-                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
-                    let f_sp = self.stmt_span(arena, first);
-                    let l_sp = self.stmt_span(arena, last);
-                    (f_sp.0, (l_sp.0 + l_sp.1).saturating_sub(f_sp.0).max(1))
-                } else {
-                    (0, 0)
-                }
-            }
-            StmtKind::Parallel { body } => {
-                let slice = arena.stmt_slice(body);
-                if let (Some(&first), Some(&last)) = (slice.first(), slice.last()) {
-                    let f_sp = self.stmt_span(arena, first);
-                    let l_sp = self.stmt_span(arena, last);
-                    (f_sp.0, (l_sp.0 + l_sp.1).saturating_sub(f_sp.0).max(1))
-                } else {
-                    (0, 0)
-                }
-            }
-            StmtKind::With { target, body, .. } => {
-                let t_sp = self.expr_span(arena, target);
-                let slice = arena.stmt_slice(body);
-                let b_end = if let Some(&last) = slice.last() {
-                    let sp = self.stmt_span(arena, last);
-                    sp.0 + sp.1
-                } else {
-                    t_sp.0 + t_sp.1
-                };
-                (t_sp.0, b_end.saturating_sub(t_sp.0).max(t_sp.1))
-            }
-            StmtKind::Defer(e) => self.expr_span(arena, e),
-            StmtKind::Profile { name, body } => {
-                let slice = arena.stmt_slice(body);
-                let b_end = if let Some(&last) = slice.last() {
-                    let sp = self.stmt_span(arena, last);
-                    sp.0 + sp.1
-                } else {
-                    name.0 + name.1
-                };
-                if name.1 > 0 {
-                    (name.0, b_end.saturating_sub(name.0).max(name.1))
-                } else {
-                    (0, 0)
-                }
-            }
-            _ => (0, 0),
-        }
-    }
-
-    pub fn validate_printable_type(
+    fn check_borrow_conflict(
         &mut self,
-        sema: &Sema,
-        src: &str,
-        span: (u32, u32),
-        ty: SemType,
-        fn_name: &str,
-    ) -> bool {
-        match ty {
-            SemType::Str
-            | SemType::Bool
-            | SemType::I8
-            | SemType::I16
-            | SemType::I32
-            | SemType::I64
-            | SemType::U8
-            | SemType::U16
-            | SemType::U32
-            | SemType::U64
-            | SemType::F32
-            | SemType::F64
-            | SemType::Flags(_) => true,
-            SemType::Struct(sid) => {
-                let sname = sema
-                    .structs
-                    .get(sid as usize)
-                    .map(|s| s.name.as_str())
-                    .unwrap_or("struct");
-                self.push_error_at(
-                    src,
-                    span,
-                    format!(
-                        "Cannot print struct '{}' with '{}'. Use 'debug()' to inspect complex types, or format with '%?'.",
-                        sname, fn_name
-                    ),
-                );
-                false
-            }
-            SemType::Slice(elem_id) => {
-                let elem_name = sema
-                    .types
-                    .get(elem_id as usize)
-                    .map(|&t| sema.type_display_name(t))
-                    .unwrap_or_else(|| "element".into());
-                self.push_error_at(
-                    src,
-                    span,
-                    format!(
-                        "Cannot print slice '[{}]' with '{}'. Use 'debug()' to inspect slices, or loop over its elements.",
-                        elem_name, fn_name
-                    ),
-                );
-                false
-            }
-            SemType::Enum(eid) => {
-                let ename = sema
-                    .enums
-                    .get(eid as usize)
-                    .map(|e| e.name.as_str())
-                    .unwrap_or("enum");
-                self.push_error_at(
-                    src,
-                    span,
-                    format!(
-                        "Cannot print enum '{}' with '{}'. Use 'debug()' to inspect enum variants, or match on variants.",
-                        ename, fn_name
-                    ),
-                );
-                false
-            }
-            SemType::Table(tid) => {
-                let tname = sema
-                    .tables
-                    .get(tid as usize)
-                    .map(|t| t.name.as_str())
-                    .unwrap_or("table");
-                self.push_error_at(
-                    src,
-                    span,
-                    format!(
-                        "Cannot print table '{}' with '{}'. Use 'debug()' to inspect tables.",
-                        tname, fn_name
-                    ),
-                );
-                false
-            }
-            SemType::Handle(_) => {
-                self.push_error_at(
-                    src,
-                    span,
-                    format!(
-                        "Cannot print entity handle with '{}'. Use 'debug()' to inspect handles.",
-                        fn_name
-                    ),
-                );
-                false
-            }
-            SemType::View(vid) => {
-                let vname = sema
-                    .views
-                    .get(vid as usize)
-                    .map(|v| v.name.as_str())
-                    .unwrap_or("view");
-                self.push_error_at(
-                    src,
-                    span,
-                    format!(
-                        "Cannot print view '{}' with '{}'. Use 'debug()' to inspect views.",
-                        vname, fn_name
-                    ),
-                );
-                false
-            }
-            SemType::Void => {
-                self.push_error_at(src, span, "Cannot print void expression.".to_string());
-                false
-            }
-            SemType::Error => false,
-            SemType::FieldRef(_) => {
-                self.push_error_at(
-                    src,
-                    span,
-                    "Internal field reference cannot be printed.".to_string(),
-                );
-                false
-            }
-            SemType::Multi(_) => {
-                self.push_error_at(
-                    src,
-                    span,
-                    "Cannot print multiple return values directly. Unpack them into variables first.".to_string(),
-                );
-                false
-            }
-        }
-    }
-
-    pub fn validate_format_arg(
-        &mut self,
-        sema: &Sema,
-        src: &str,
-        span: (u32, u32),
-        ty: SemType,
-        spec: FormatSpec,
-    ) -> bool {
-        match spec {
-            FormatSpec::Debug => {
-                self.has_debug_calls = true;
-                if ty == SemType::Void {
-                    self.push_error_at(src, span, "Cannot debug void expression.".to_string());
-                    false
-                } else {
-                    true
-                }
-            }
-            FormatSpec::HexLower | FormatSpec::HexUpper | FormatSpec::Binary => {
-                if ty.is_integer() || matches!(ty, SemType::Flags(_)) {
-                    true
-                } else {
-                    let spec_name = match spec {
-                        FormatSpec::HexLower => "x",
-                        FormatSpec::HexUpper => "X",
-                        FormatSpec::Binary => "b",
-                        _ => "",
-                    };
-                    self.push_error_at(
-                        src,
-                        span,
-                        format!(
-                            "Format specifier '%{}' requires an integer or flags type, found '{}'",
-                            spec_name,
-                            sema.type_display_name(ty)
-                        ),
-                    );
-                    false
-                }
-            }
-            FormatSpec::Float { .. } => {
-                if ty.is_float() {
-                    true
-                } else {
-                    self.push_error_at(
-                        src,
-                        span,
-                        format!(
-                            "Float precision modifier requires a float type, found '{}'",
-                            sema.type_display_name(ty)
-                        ),
-                    );
-                    false
-                }
-            }
-            FormatSpec::ZeroPad { .. } => {
-                if ty.is_integer() || matches!(ty, SemType::Flags(_)) {
-                    true
-                } else {
-                    self.push_error_at(
-                        src,
-                        span,
-                        format!(
-                            "Zero-padding specifier requires an integer type, found '{}'",
-                            sema.type_display_name(ty)
-                        ),
-                    );
-                    false
-                }
-            }
-            FormatSpec::Align { .. } => self.validate_printable_type(sema, src, span, ty, "print"),
-            FormatSpec::Default => match ty {
-                SemType::Struct(sid) => {
-                    let sname = sema
-                        .structs
-                        .get(sid as usize)
-                        .map(|s| s.name.as_str())
-                        .unwrap_or("struct");
-                    self.push_error_at(
-                        src,
-                        span,
-                        format!(
-                            "Cannot format struct '{}' with '%'. Use '%?' to format complex data structures.",
-                            sname
-                        ),
-                    );
-                    false
-                }
-                SemType::Slice(_) => {
-                    self.push_error_at(
-                        src,
-                        span,
-                        "Cannot format slice with '%'. Use '%?' to format complex data structures."
-                            .to_string(),
-                    );
-                    false
-                }
-                SemType::Enum(eid) => {
-                    let ename = sema
-                        .enums
-                        .get(eid as usize)
-                        .map(|e| e.name.as_str())
-                        .unwrap_or("enum");
-                    self.push_error_at(
-                        src,
-                        span,
-                        format!(
-                            "Cannot format enum '{}' with '%'. Use '%?' to format complex data structures.",
-                            ename
-                        ),
-                    );
-                    false
-                }
-                SemType::Table(tid) => {
-                    let tname = sema
-                        .tables
-                        .get(tid as usize)
-                        .map(|t| t.name.as_str())
-                        .unwrap_or("table");
-                    self.push_error_at(
-                        src,
-                        span,
-                        format!(
-                            "Cannot format table '{}' with '%'. Use '%?' to format complex data structures.",
-                            tname
-                        ),
-                    );
-                    false
-                }
-                _ => self.validate_printable_type(sema, src, span, ty, "print"),
-            },
-        }
-    }
-
-    pub fn check_borrow_move(&mut self, src: &str, var_idx: usize) -> Result<(), String> {
-        if var_idx >= self.vars.len() {
-            return Ok(());
-        }
-        let var = &mut self.vars[var_idx];
-        if var.state == VarState::Moved {
-            let vname = &src[var.span.0 as usize..var.span.0 as usize + var.span.1 as usize];
-            return Err(format!("Use of moved value: {}", vname));
-        }
-        if var.state == VarState::ConditionallyMoved {
-            let vname = &src[var.span.0 as usize..var.span.0 as usize + var.span.1 as usize];
-            return Err(format!("Use of conditionally moved value: {}", vname));
-        }
-        if var.borrow_count > 0 {
-            let vname = &src[var.span.0 as usize..var.span.0 as usize + var.span.1 as usize];
-            return Err(format!("Cannot move borrowed value: {}", vname));
-        }
-        var.state = VarState::Moved;
-        Ok(())
-    }
-
-    pub fn check_borrow_mut(&mut self, src: &str, var_idx: usize) -> Result<(), String> {
-        if var_idx >= self.vars.len() {
-            return Ok(());
-        }
-        let var = &mut self.vars[var_idx];
-        if var.state == VarState::Moved {
-            let vname = &src[var.span.0 as usize..var.span.0 as usize + var.span.1 as usize];
-            return Err(format!("Use of moved value: {}", vname));
-        }
-        if var.state == VarState::ConditionallyMoved {
-            let vname = &src[var.span.0 as usize..var.span.0 as usize + var.span.1 as usize];
-            return Err(format!("Use of conditionally moved value: {}", vname));
-        }
-        if var.borrow_count > 0 {
-            let vname = &src[var.span.0 as usize..var.span.0 as usize + var.span.1 as usize];
-            return Err(format!("Cannot borrow {} as mutable while already borrowed", vname));
-        }
-        var.borrow_count += 1;
-        Ok(())
-    }
-
-    pub fn check_suspension_safety(&self, src: &str) -> Result<(), String> {
-        for v in &self.vars {
-            if v.borrow_count > 0 {
-                let vname = &src[v.span.0 as usize..v.span.0 as usize + v.span.1 as usize];
-                return Err(format!("Active borrow of {} cannot cross suspension point", vname));
-            }
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub fn find_var(&self, src: &str, name: &str) -> Option<usize> {
-        let nbytes = name.as_bytes();
-        let nhash = hash_name(nbytes);
-        let nlen = name.len() as u32;
-        let sbytes = src.as_bytes();
-        self.vars.iter().rposition(|v| {
-            v.name_hash == nhash && v.span.1 == nlen && &sbytes[v.span.0 as usize..(v.span.0 + nlen) as usize] == nbytes
-        })
-    }
-
-    fn resolve_path_from_var(
-        &mut self,
-        sema: &Sema,
-        src: &str,
-        var_idx: usize,
-        slice: &[(u32, u32)],
-        var_name: &str,
-    ) -> SemType {
-        let mut curr_ty = self.vars[var_idx].ty;
-        let mut i = 1;
-        while i < slice.len() {
-            if let SemType::Struct(sid) = curr_ty {
-                let fname = &src[slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
-                let sdef = &sema.structs[sid as usize];
-                if let Some(f) = sdef.get_field(fname) {
-                    curr_ty = f.ty;
-                    i += 1;
-                } else {
-                    self.push_error_at(src, slice[i], format!("Struct '{}' has no field '{}'", sdef.name, fname));
-                    return SemType::Error;
-                }
-            } else {
-                break;
-            }
-        }
-        if i < slice.len() {
-            if let SemType::Table(tid) = curr_ty {
-                let tdef = &sema.tables[tid as usize];
-                let remaining = &slice[i..];
-                if remaining.len() == 1 {
-                    let col_name = &src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
-                    if col_name == "rows" || col_name == "count" || col_name == "capacity" || col_name == "len" {
-                        return SemType::I32;
-                    }
-                }
-                if let Some(col) = tdef.find_column_by_spans(src, remaining) {
-                    let elem_id = sema.type_id_of(col.ty);
-                    return SemType::Slice(elem_id);
-                } else if let Some(sid) = tdef.find_struct_column_by_spans(src, remaining) {
-                    let elem_id = sema.type_id_of(SemType::Struct(sid));
-                    return SemType::Slice(elem_id);
-                } else if remaining.len() > 1 {
-                    let last_sp = remaining.last().unwrap();
-                    let last = &src[last_sp.0 as usize..last_sp.0 as usize + last_sp.1 as usize];
-                    if (last == "len" || last == "ptr")
-                        && tdef.find_column_by_spans(src, &remaining[..remaining.len() - 1]).is_some()
-                    {
-                        return if last == "len" { SemType::I32 } else { SemType::I64 };
-                    }
-                }
-                let bad_name = &src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
-                self.push_error_at(src, slice[i], format!("Table '{}' has no column '{}'", tdef.name, bad_name));
-                return SemType::Error;
-            } else if let SemType::View(vid) = curr_ty {
-                let vdef = &sema.views[vid as usize];
-                let remaining = &slice[i..];
-                if remaining.len() == 1 {
-                    let col_name = &src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
-                    if col_name == "rows" || col_name == "count" || col_name == "capacity" || col_name == "len" {
-                        return SemType::I32;
-                    }
-                }
-                if let Some(fty) = sema.resolve_view_field_path(vdef, src, remaining) {
-                    let elem_id = sema.type_id_of(fty);
-                    return SemType::Slice(elem_id);
-                } else if remaining.len() > 1 {
-                    let last_sp = remaining.last().unwrap();
-                    let last = &src[last_sp.0 as usize..last_sp.0 as usize + last_sp.1 as usize];
-                    if (last == "len" || last == "ptr")
-                        && sema.resolve_view_field_path(vdef, src, &remaining[..remaining.len() - 1]).is_some()
-                    {
-                        return if last == "len" { SemType::I32 } else { SemType::I64 };
-                    }
-                }
-                let bad_name = &src[remaining[0].0 as usize..remaining[0].0 as usize + remaining[0].1 as usize];
-                self.push_error_at(src, slice[i], format!("View '{}' has no field '{}'", vdef.name, bad_name));
-                return SemType::Error;
-            } else if let SemType::Slice(_) = curr_ty {
-                let fname = &src[slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
-                if fname == "ptr" {
-                    return SemType::I64;
-                } else if fname == "len" {
-                    return SemType::I32;
-                } else {
-                    self.push_error_at(src, slice[i], format!("Cannot access field '{}' on slice", fname));
-                    return SemType::Error;
-                }
-            } else {
-                let fname = &src[slice[i].0 as usize..slice[i].0 as usize + slice[i].1 as usize];
-                self.push_error_at(src, slice[i], format!("Cannot access field '{}' on variable '{}' of type {:?}", fname, var_name, curr_ty));
-                return SemType::Error;
-            }
-        } else {
-            curr_ty
-        }
-    }
-
-    fn is_place_expr(&self, arena: &AstArena, expr_id: ExprId) -> bool {
-        let mut curr = expr_id;
-        loop {
-            if (curr.0 as usize) >= arena.exprs.len() {
-                return false;
-            }
-            match arena.exprs[curr.0 as usize] {
-                ExprKind::Ident(..) | ExprKind::Path(..) => return true,
-                ExprKind::FieldAccess(base, _) | ExprKind::IndexAccess(base, _) => curr = base,
-                _ => return false,
-            }
-        }
-    }
-
-    fn get_expr_root_ident<'a>(&self, arena: &AstArena, src: &'a str, expr_id: ExprId) -> Option<&'a str> {
-        let mut curr = expr_id;
-        loop {
-            if (curr.0 as usize) >= arena.exprs.len() {
-                return None;
-            }
-            match arena.exprs[curr.0 as usize] {
-                ExprKind::Ident(s, l) => return Some(&src[s as usize..s as usize + l as usize]),
-                ExprKind::FieldAccess(base, _) => curr = base,
-                ExprKind::IndexAccess(base, _) => curr = base,
-                _ => return None,
-            }
-        }
-    }
-
-    fn get_scope_root_ident<'a>(&self, arena: &AstArena, src: &'a str, expr_id: ExprId) -> Option<&'a str> {
-        let mut curr = expr_id;
-        loop {
-            if (curr.0 as usize) >= arena.exprs.len() {
-                return None;
-            }
-            match arena.exprs[curr.0 as usize] {
-                ExprKind::Ident(s, l) => return Some(&src[s as usize..s as usize + l as usize]),
-                ExprKind::FieldAccess(base, _) => curr = base,
-                ExprKind::IndexAccess(base, _) => curr = base,
-                ExprKind::MethodCall(base, _, _) => curr = base,
-                _ => return None,
-            }
-        }
-    }
-
-    fn extract_scope_info<'a>(&self, arena: &AstArena, src: &'a str, expr_id: ExprId) -> (Option<ExprId>, Option<&'a str>) {
-        if (expr_id.0 as usize) >= arena.exprs.len() {
-            return (None, None);
-        }
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::MethodCall(base, mspan, _) => {
-                let mname = &src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize];
-                let mut curr_base = base;
-                let mut enter_method = mname;
-                while (curr_base.0 as usize) < arena.exprs.len() {
-                    match arena.exprs[curr_base.0 as usize] {
-                        ExprKind::MethodCall(inner_base, inner_span, _) => {
-                            enter_method = &src[inner_span.0 as usize..inner_span.0 as usize + inner_span.1 as usize];
-                            curr_base = inner_base;
-                        }
-                        _ => break,
-                    }
-                }
-                (Some(curr_base), Some(enter_method))
-            }
-            ExprKind::Call(callee, _) => {
-                if (callee.0 as usize) < arena.exprs.len() {
-                    if let ExprKind::Ident(s, l) = arena.exprs[callee.0 as usize] {
-                        let fname = &src[s as usize..s as usize + l as usize];
-                        return (None, Some(fname));
-                    }
-                }
-                (None, None)
-            }
-            ExprKind::Ident(..) => (Some(expr_id), None),
-            _ => (None, None),
-        }
-    }
-
-    fn expr_references_ident(&self, arena: &AstArena, src: &str, expr_id: ExprId, target: &str) -> bool {
-        let mut stack = [ExprId(0); 32];
-        let mut top = 1;
-        stack[0] = expr_id;
-        while top > 0 {
-            top -= 1;
-            let curr = stack[top];
-            if (curr.0 as usize) >= arena.exprs.len() {
+        lid: LocalId,
+        field: Option<SymId>,
+        is_mut: bool,
+        span: Span,
+    ) {
+        for b in self.borrows.iter() {
+            if b.local != lid {
                 continue;
             }
-            match arena.exprs[curr.0 as usize] {
-                ExprKind::Ident(s, l) => {
-                    if &src[s as usize..s as usize + l as usize] == target {
-                        return true;
+            // Disjoint struct fields may be borrowed simultaneously (`mem.borrow.aliasing`).
+            let disjoint = match (b.field, field) {
+                (Some(f1), Some(f2)) => f1 != f2,
+                _ => false,
+            };
+            if !disjoint && (b.is_mut || is_mut) {
+                self.diags.error(
+                    span,
+                    "mem.borrow.aliasing",
+                    if is_mut {
+                        "cannot take exclusive `mut` borrow while value is already borrowed"
+                    } else {
+                        "cannot borrow value while an exclusive `mut` borrow is active"
+                    },
+                );
+                return;
+            }
+        }
+    }
+
+    fn resolve_place(&self, eid: ExprId) -> Option<(LocalId, Option<SymId>)> {
+        match self.ast.expr(eid).kind {
+            ExprKind::Ident(sym) => self.lookup_local(sym).map(|l| (l, None)),
+            ExprKind::Field(base, field) => {
+                let (l, _) = self.resolve_place(base)?;
+                Some((l, Some(field)))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn tmeta(&self, tid: TypeId) -> &TypeMeta {
+        self.out.type_meta(self.index, tid)
+    }
+
+    fn intern_local_type(
+        &mut self,
+        kind: TypeKind,
+        size: u32,
+        align: u32,
+        is_copy: bool,
+    ) -> TypeId {
+        let base = self.index.types.len();
+        let tid = TypeId((base + self.out.extra_types.len()) as u32);
+        self.out.extra_types.push(TypeMeta {
+            name: SymId::INVALID,
+            size,
+            align,
+            is_copy,
+            kind,
+        });
+        tid
+    }
+
+    fn intern_local_option(&mut self, inner: TypeId) -> TypeId {
+        if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Option(inner)) {
+            return t;
+        }
+        let m = self.tmeta(inner);
+        let align = m.align.max(1);
+        let size = align_up(align_up(1, align) + m.size, align);
+        let is_copy = m.is_copy;
+        self.intern_local_type(TypeKind::Option(inner), size, align, is_copy)
+    }
+
+    fn intern_local_slice(&mut self, elem: TypeId, is_mut: bool) -> TypeId {
+        if let Some(&t) = self
+            .index
+            .composite_cache
+            .get(&CompositeKey::Slice(elem, is_mut))
+        {
+            return t;
+        }
+        self.intern_local_type(TypeKind::Slice { elem, is_mut }, 16, 8, !is_mut)
+    }
+
+    fn intern_local_handle(&mut self, row_ty: TypeId) -> TypeId {
+        if let Some(&t) = self
+            .index
+            .composite_cache
+            .get(&CompositeKey::Handle(row_ty))
+        {
+            return t;
+        }
+        self.intern_local_type(TypeKind::Handle(row_ty), 8, 4, true)
+    }
+
+    fn resolve_local_type_ref(&mut self, tid: TypeRefId) -> TypeId {
+        let tr = self.ast.type_ref(tid).clone();
+        self.resolve_local_type_ref_node(&tr)
+    }
+
+    fn resolve_local_type_ref_node(&mut self, tr: &TypeRef) -> TypeId {
+        match &tr.kind {
+            TypeRefKind::Named(sym) => {
+                self.index
+                    .type_by_name
+                    .get(sym)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        self.diags
+                            .error(tr.span, "types.resolve", "unknown type annotation");
+                        TypeId::ERROR
+                    })
+            }
+            TypeRefKind::Slice(inner) => {
+                let elem = self.resolve_local_type_ref_node(inner);
+                self.intern_local_slice(elem, false)
+            }
+            TypeRefKind::MutSlice(inner) => {
+                let elem = self.resolve_local_type_ref_node(inner);
+                self.intern_local_slice(elem, true)
+            }
+            TypeRefKind::Tuple(elems) => {
+                let tids: Vec<TypeId> = elems
+                    .iter()
+                    .map(|e| self.resolve_local_type_ref_node(e))
+                    .collect();
+                let mut offset = 0u32;
+                let mut max_align = 1u32;
+                let mut is_copy = true;
+                for &t in &tids {
+                    let m = self.tmeta(t);
+                    max_align = max_align.max(m.align);
+                    offset = align_up(offset, m.align) + m.size;
+                    is_copy &= m.is_copy;
+                }
+                let size = align_up(offset, max_align);
+                self.intern_local_type(TypeKind::Tuple(tids), size, max_align, is_copy)
+            }
+            TypeRefKind::Generic(name, args) => {
+                let gname = self.interner.resolve_sym(*name).to_string();
+                let arg_tids: Vec<TypeId> = args
+                    .iter()
+                    .map(|a| self.resolve_local_type_ref_node(a))
+                    .collect();
+                match gname.as_str() {
+                    "Vec" if arg_tids.len() == 1 => {
+                        if let Some(&t) = self
+                            .index
+                            .composite_cache
+                            .get(&CompositeKey::Vec(arg_tids[0]))
+                        {
+                            return t;
+                        }
+                        self.intern_local_type(TypeKind::Vec(arg_tids[0]), 24, 8, false)
+                    }
+                    "Map" if arg_tids.len() == 2 => {
+                        if let Some(&t) = self
+                            .index
+                            .composite_cache
+                            .get(&CompositeKey::Map(arg_tids[0], arg_tids[1]))
+                        {
+                            return t;
+                        }
+                        self.intern_local_type(TypeKind::Map(arg_tids[0], arg_tids[1]), 8, 8, false)
+                    }
+                    "Table" if arg_tids.len() == 1 => {
+                        let row_ty = arg_tids[0];
+                        if let Some(&t) =
+                            self.index.composite_cache.get(&CompositeKey::Table(row_ty))
+                        {
+                            return t;
+                        }
+                        if !self.tmeta(row_ty).is_copy {
+                            self.diags.error(
+                                tr.span,
+                                "data.table.pod",
+                                "`Table[T]` element type `T` must be POD with no `@drop` destructor",
+                            );
+                        }
+                        let mut cols = Vec::new();
+                        self.index
+                            .flatten_table_columns(row_ty, 0, &mut Vec::new(), &mut cols);
+                        if cols.len() > 64 {
+                            self.diags.error(
+                                tr.span,
+                                "data.table.col-limit",
+                                format!(
+                                    "`Table[T]` has {} flattened columns (maximum is 64)",
+                                    cols.len()
+                                ),
+                            );
+                        }
+                        self.intern_local_type(
+                            TypeKind::Table(TableMeta { row_ty, cols }),
+                            8,
+                            8,
+                            false,
+                        )
+                    }
+                    "Option" if arg_tids.len() == 1 => self.intern_local_option(arg_tids[0]),
+                    "Result" if arg_tids.len() == 2 => {
+                        if let Some(&t) = self
+                            .index
+                            .composite_cache
+                            .get(&CompositeKey::Result(arg_tids[0], arg_tids[1]))
+                        {
+                            return t;
+                        }
+                        let om = self.tmeta(arg_tids[0]);
+                        let em = self.tmeta(arg_tids[1]);
+                        let align = om.align.max(em.align).max(1);
+                        let payload = om.size.max(em.size);
+                        let size = align_up(align_up(1, align) + payload, align);
+                        let is_copy = om.is_copy && em.is_copy;
+                        self.intern_local_type(
+                            TypeKind::Result(arg_tids[0], arg_tids[1]),
+                            size,
+                            align,
+                            is_copy,
+                        )
+                    }
+                    "Handle" if arg_tids.len() == 1 => self.intern_local_handle(arg_tids[0]),
+                    "Task" if arg_tids.len() == 1 => {
+                        self.intern_local_type(TypeKind::Task(arg_tids[0]), 8, 8, false)
+                    }
+                    "Channel" if arg_tids.len() == 1 => {
+                        self.intern_local_type(TypeKind::Channel(arg_tids[0]), 8, 8, false)
+                    }
+                    "Ptr" if arg_tids.len() == 1 => {
+                        if self.index.profile == CompileProfile::Sandbox {
+                            self.diags.error(
+                                tr.span,
+                                "ffi.profiles",
+                                "`Ptr[T]` is forbidden in the `sandbox` profile",
+                            );
+                        }
+                        self.intern_local_type(TypeKind::Ptr(arg_tids[0]), 8, 8, true)
+                    }
+                    _ => {
+                        self.diags.error(
+                            tr.span,
+                            "items.generics.builtins",
+                            format!("unsupported generic type `{gname}`"),
+                        );
+                        TypeId::ERROR
                     }
                 }
-                ExprKind::Path(path) => {
-                    for &(s, l) in arena.span_slice(path) {
-                        if &src[s as usize..s as usize + l as usize] == target {
-                            return true;
+            }
+        }
+    }
+
+    fn check_block(&mut self, stmts: IdRange, expected_tail: Option<TypeId>) -> TypeId {
+        self.scope_depth += 1;
+        let mark = self.scopes.len();
+        let start = stmts.start as usize;
+        let len = stmts.len as usize;
+        let mut last_ty = TypeId::VOID;
+        for i in 0..len {
+            let sid = self.ast.stmt_ids[start + i];
+            let is_last = i + 1 == len;
+            last_ty = self.check_stmt(sid, if is_last { expected_tail } else { None });
+        }
+        self.scopes.truncate(mark);
+        if !self.borrows.is_empty() {
+            self.borrows.retain(|b| b.scope_depth < self.scope_depth);
+        }
+        self.scope_depth -= 1;
+        last_ty
+    }
+
+    fn check_stmt(&mut self, sid: StmtId, expected_tail: Option<TypeId>) -> TypeId {
+        let stmt = self.ast.stmt(sid);
+        let span = stmt.span;
+        match &stmt.kind {
+            StmtKind::VarDecl {
+                is_mut,
+                name,
+                ty,
+                init,
+            } => {
+                let annotated = ty.map(|tr| self.resolve_local_type_ref(tr));
+                let init_ty = self.check_expr(*init, annotated);
+                let final_ty = match annotated {
+                    Some(t) => {
+                        if !self.types_compatible(init_ty, t) {
+                            self.diags.error(
+                                span,
+                                "types.prim.widening",
+                                format!(
+                                    "cannot initialize variable of type {:?} with {:?}",
+                                    t, init_ty
+                                ),
+                            );
+                        }
+                        t
+                    }
+                    None => init_ty,
+                };
+                if !self.tmeta(final_ty).is_copy {
+                    self.has_non_copy = true;
+                }
+                let lid = LocalId(self.out.locals.len() as u32);
+                self.out.locals.push(LocalInfo {
+                    name: *name,
+                    ty: final_ty,
+                    is_mut: *is_mut,
+                    is_param: false,
+                    needs_drop_flag: false,
+                    slice_origin: self.infer_slice_origin(*init),
+                    span,
+                });
+                self.move_states.push(MoveState::Live);
+                self.out.stmt_locals[sid.0 as usize] = Some(lid);
+                self.scopes.push((*name, lid));
+                TypeId::VOID
+            }
+            StmtKind::Assign { op, target, value } => {
+                let target_expr = self.ast.expr(*target);
+                // `stmt.var.shadowing`: plain `ident = expr` on undeclared ident creates immutable local.
+                if *op == AssignOp::Assign {
+                    if let ExprKind::Ident(sym) = target_expr.kind {
+                        if self.lookup_local(sym).is_none() {
+                            let val_ty = self.check_expr(*value, None);
+                            if !self.tmeta(val_ty).is_copy {
+                                self.has_non_copy = true;
+                            }
+                            let lid = LocalId(self.out.locals.len() as u32);
+                            self.out.locals.push(LocalInfo {
+                                name: sym,
+                                ty: val_ty,
+                                is_mut: false,
+                                is_param: false,
+                                needs_drop_flag: false,
+                                slice_origin: self.infer_slice_origin(*value),
+                                span,
+                            });
+                            self.move_states.push(MoveState::Live);
+                            self.out.expr_types[target.0 as usize] = val_ty;
+                            self.out.expr_locals[target.0 as usize] = Some(lid);
+                            self.out.stmt_locals[sid.0 as usize] = Some(lid);
+                            self.scopes.push((sym, lid));
+                            return TypeId::VOID;
                         }
                     }
                 }
-                ExprKind::FieldAccess(base, _) | ExprKind::Unary(_, base) | ExprKind::Cast(base, _) => {
-                    if top < stack.len() {
-                        stack[top] = base;
-                        top += 1;
+                let lhs_ty = self.check_lvalue(*target, *op == AssignOp::Assign, span);
+                let rhs_ty = self.check_expr(*value, Some(lhs_ty));
+                if !self.types_compatible(rhs_ty, lhs_ty) {
+                    self.diags.error(
+                        span,
+                        "types.prim.widening",
+                        format!("cannot assign {:?} to {:?}", rhs_ty, lhs_ty),
+                    );
+                }
+                // Reassigning a moved local re-arms it (`mem.own.affine`).
+                if *op == AssignOp::Assign {
+                    if let ExprKind::Ident(_) = target_expr.kind {
+                        if let Some(lid) = self.out.expr_locals[target.0 as usize] {
+                            self.move_states[lid.0 as usize] = MoveState::Live;
+                            self.out.stmt_locals[sid.0 as usize] = Some(lid);
+                        }
+                    }
+                } else if let Some(lid) = self.out.expr_locals[target.0 as usize] {
+                    self.out.stmt_locals[sid.0 as usize] = Some(lid);
+                }
+                TypeId::VOID
+            }
+            StmtKind::MultiAssign { targets, values } => {
+                let tlist: Vec<MultiTarget> = self.ast.multi_targets[targets.as_usize()].to_vec();
+                let vlist: Vec<ExprId> = self.ast.expr_ids[values.as_usize()].to_vec();
+                let mut rhs_types = Vec::new();
+                if vlist.len() == 1 && tlist.len() > 1 {
+                    let vt = self.check_expr(vlist[0], None);
+                    if let TypeKind::Tuple(elems) = &self.tmeta(vt).kind {
+                        rhs_types.extend_from_slice(elems);
+                    } else {
+                        self.diags.error(
+                            span,
+                            "items.fn.multi-return",
+                            "multi-assign requires a tuple/multi-return expression",
+                        );
+                    }
+                } else {
+                    for &ve in &vlist {
+                        rhs_types.push(self.check_expr(ve, None));
                     }
                 }
-                ExprKind::OrReturn { expr, error_override } => {
-                    if top < stack.len() {
-                        stack[top] = expr;
-                        top += 1;
+                if !rhs_types.is_empty() && rhs_types.len() != tlist.len() {
+                    self.diags.error(
+                        span,
+                        "items.fn.multi-return",
+                        format!(
+                            "multi-assign arity mismatch: {} targets vs {} values",
+                            tlist.len(),
+                            rhs_types.len()
+                        ),
+                    );
+                }
+                for (i, t) in tlist.iter().enumerate() {
+                    if t.is_wildcard {
+                        continue;
                     }
-                    if let Some(oe) = error_override {
-                        if top < stack.len() {
-                            stack[top] = oe;
-                            top += 1;
+                    let inferred = rhs_types.get(i).copied().unwrap_or(TypeId::ERROR);
+                    let final_ty =
+                        t.ty.map(|tr| self.resolve_local_type_ref(tr))
+                            .unwrap_or(inferred);
+                    let lid = LocalId(self.out.locals.len() as u32);
+                    self.out.locals.push(LocalInfo {
+                        name: t.name,
+                        ty: final_ty,
+                        is_mut: t.is_mut,
+                        is_param: false,
+                        needs_drop_flag: false,
+                        slice_origin: None,
+                        span: t.span,
+                    });
+                    self.move_states.push(MoveState::Live);
+                    self.scopes.push((t.name, lid));
+                }
+                TypeId::VOID
+            }
+            StmtKind::Return(vals) => {
+                let vstart = vals.start as usize;
+                let vlen = vals.len as usize;
+                if vlen == 0 {
+                    if self.sig.ret_ty != TypeId::VOID {
+                        self.diags.error(
+                            span,
+                            "items.fn.tail-return",
+                            "missing return value in non-void function",
+                        );
+                    }
+                } else if vlen == 1 {
+                    let v0 = self.ast.expr_ids[vstart];
+                    let t = self.check_expr(v0, Some(self.sig.ret_ty));
+                    if !self.types_compatible(t, self.sig.ret_ty) {
+                        self.diags.error(
+                            span,
+                            "items.fn.tail-return",
+                            format!(
+                                "return type mismatch: got {:?}, expected {:?}",
+                                t, self.sig.ret_ty
+                            ),
+                        );
+                    }
+                    // Verify `from param_name` origin if returning a slice.
+                    if let Some(req_origin) = self.sig.origin_param {
+                        if self.infer_slice_origin(v0) != Some(req_origin) {
+                            self.diags.error(
+                                span,
+                                "mem.borrow.origin",
+                                "returned slice does not originate from the declared `from` parameter",
+                            );
+                        }
+                    }
+                } else {
+                    // Multi-return: `return e1, e2, ...`
+                    let expected_elems = match &self.index.type_meta(self.sig.ret_ty).kind {
+                        TypeKind::Tuple(es) => es.clone(),
+                        _ => {
+                            self.diags.error(
+                                span,
+                                "items.fn.multi-return",
+                                "multi-value `return` in function without tuple return type",
+                            );
+                            Vec::new()
+                        }
+                    };
+                    for i in 0..vlen {
+                        let vid = self.ast.expr_ids[vstart + i];
+                        let exp = expected_elems.get(i).copied();
+                        let t = self.check_expr(vid, exp);
+                        if let Some(et) = exp {
+                            if !self.types_compatible(t, et) {
+                                self.diags.error(
+                                    span,
+                                    "items.fn.multi-return",
+                                    format!("multi-return element {i} mismatch: got {:?}, expected {:?}", t, et),
+                                );
+                            }
                         }
                     }
                 }
-                ExprKind::OrElse { expr, fallback } => {
-                    if top + 1 < stack.len() {
-                        stack[top] = expr;
-                        stack[top + 1] = fallback;
-                        top += 2;
+                TypeId::NEVER
+            }
+            StmtKind::LoopInfinite { body } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "nested loops are forbidden inside `simd loop`",
+                    );
+                }
+                self.loop_depth += 1;
+                self.check_block(*body, None);
+                self.loop_depth -= 1;
+                TypeId::VOID
+            }
+            StmtKind::LoopCond { cond, body } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "nested loops are forbidden inside `simd loop`",
+                    );
+                }
+                let ct = self.check_expr(*cond, Some(TypeId::BOOL));
+                if ct != TypeId::BOOL && ct != TypeId::ERROR {
+                    self.diags.error(
+                        self.ast.expr(*cond).span,
+                        "stmt.loop.unified",
+                        "loop condition must have type `bool`",
+                    );
+                }
+                self.loop_depth += 1;
+                self.check_block(*body, None);
+                self.loop_depth -= 1;
+                TypeId::VOID
+            }
+            StmtKind::LoopFor {
+                is_simd,
+                var,
+                iter,
+                filter,
+                body,
+            } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "nested loops are forbidden inside `simd loop`",
+                    );
+                }
+                let iter_ty = self.check_expr(*iter, None);
+                let is_table_rows = matches!(
+                    self.out.field_targets[iter.0 as usize],
+                    ResolvedField::TableRows
+                );
+                let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
+                if *is_simd && !is_table_rows && !is_slice {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`simd loop` must iterate over `Table.rows`, `view.rows`, or a slice",
+                    );
+                }
+                let elem_ty = match &self.tmeta(iter_ty).kind {
+                    TypeKind::Slice { elem, .. } => *elem,
+                    _ => {
+                        if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
+                            self.out.expr_types[l.0 as usize]
+                        } else if is_table_rows {
+                            TypeId::U32
+                        } else {
+                            TypeId::I32
+                        }
+                    }
+                };
+                self.scope_depth += 1;
+                let mark = self.scopes.len();
+                let lid = LocalId(self.out.locals.len() as u32);
+                self.out.locals.push(LocalInfo {
+                    name: *var,
+                    ty: elem_ty,
+                    is_mut: false,
+                    is_param: false,
+                    needs_drop_flag: false,
+                    slice_origin: None,
+                    span,
+                });
+                self.move_states.push(MoveState::Live);
+                self.out.stmt_locals[sid.0 as usize] = Some(lid);
+                self.scopes.push((*var, lid));
+                if *is_simd {
+                    self.simd_loop_depth += 1;
+                }
+                if let Some(flt) = filter {
+                    self.check_expr(*flt, Some(TypeId::BOOL));
+                }
+                self.loop_depth += 1;
+                self.check_block(*body, None);
+                self.loop_depth -= 1;
+                if *is_simd {
+                    self.simd_loop_depth -= 1;
+                }
+                self.scopes.truncate(mark);
+                self.borrows.retain(|b| b.scope_depth < self.scope_depth);
+                self.scope_depth -= 1;
+                TypeId::VOID
+            }
+            StmtKind::With {
+                is_mut,
+                expr,
+                alias,
+                body,
+            } => {
+                self.scope_depth += 1;
+                let mark = self.scopes.len();
+                if let Some((lid, field)) = self.resolve_place(*expr) {
+                    // Form 1: Lexical borrow block (`stmt.with.modes`)
+                    self.check_not_moved(lid, span);
+                    if *is_mut && !self.out.locals[lid.0 as usize].is_mut {
+                        self.diags.error(
+                            span,
+                            "stmt.with.modes",
+                            "cannot take `with mut` borrow of an immutable binding",
+                        );
+                    }
+                    self.check_borrow_conflict(lid, field, *is_mut, span);
+                    let place_ty = self.check_expr(*expr, None);
+                    if let Some(a) = alias {
+                        // Lock the original place while aliased via `with [mut] x as a:` (`stmt.with.modes`).
+                        self.borrows.push(ActiveBorrow {
+                            local: lid,
+                            field,
+                            is_mut: *is_mut,
+                            scope_depth: self.scope_depth,
+                        });
+                        let alid = LocalId(self.out.locals.len() as u32);
+                        self.out.locals.push(LocalInfo {
+                            name: *a,
+                            ty: place_ty,
+                            is_mut: *is_mut,
+                            is_param: false,
+                            needs_drop_flag: false,
+                            slice_origin: None,
+                            span,
+                        });
+                        self.move_states.push(MoveState::Live);
+                        self.out.stmt_locals[sid.0 as usize] = Some(alid);
+                        self.scopes.push((*a, alid));
+                    }
+                } else {
+                    // Form 2: Scoped container / `@scope_exit` call
+                    if *is_mut {
+                        self.diags.error(
+                            span,
+                            "stmt.with.modes",
+                            "`mut` is not permitted before a scoped container call in `with`",
+                        );
+                    }
+                    let ret_ty = self.check_expr(*expr, None);
+                    if let Some(a) = alias {
+                        let alid = LocalId(self.out.locals.len() as u32);
+                        self.out.locals.push(LocalInfo {
+                            name: *a,
+                            ty: ret_ty,
+                            is_mut: false,
+                            is_param: false,
+                            needs_drop_flag: false,
+                            slice_origin: None,
+                            span,
+                        });
+                        self.move_states.push(MoveState::Live);
+                        self.out.stmt_locals[sid.0 as usize] = Some(alid);
+                        self.scopes.push((*a, alid));
                     }
                 }
-                ExprKind::IndexAccess(base, idx) => {
-                    if top + 1 < stack.len() {
-                        stack[top] = base;
-                        stack[top + 1] = idx;
-                        top += 2;
+                self.check_block(*body, None);
+                self.scopes.truncate(mark);
+                self.borrows.retain(|b| b.scope_depth < self.scope_depth);
+                self.scope_depth -= 1;
+                TypeId::VOID
+            }
+            StmtKind::Unsafe { body } => {
+                if self.index.profile == CompileProfile::Sandbox {
+                    self.diags.error(
+                        span,
+                        "ffi.profiles",
+                        "`unsafe:` blocks are forbidden in the `sandbox` profile",
+                    );
+                }
+                self.unsafe_depth += 1;
+                self.check_block(*body, None);
+                self.unsafe_depth -= 1;
+                TypeId::VOID
+            }
+            StmtKind::Profile { body, .. } => {
+                self.check_block(*body, None);
+                TypeId::VOID
+            }
+            StmtKind::Defer(e) => {
+                self.check_expr(*e, None);
+                TypeId::VOID
+            }
+            StmtKind::Parallel { body } => {
+                // `data.pipeline.vs-parallel` & `conc.parallel.safety`: check column/place hazards.
+                self.check_hazard_block(*body, false);
+                TypeId::VOID
+            }
+            StmtKind::ParLoop {
+                is_simd,
+                index_var,
+                var_mut,
+                var,
+                iter,
+                filter,
+                reductions,
+                body,
+            } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "nested loops are forbidden inside `simd loop`",
+                    );
+                }
+                if *is_simd && index_var.is_some() {
+                    self.diags.error(
+                        span,
+                        "conc.parloop.disjoint",
+                        "`par simd loop` requires a single loop target, not a 2D tuple",
+                    );
+                }
+                let iter_ty = self.check_expr(*iter, None);
+                let is_table_rows = matches!(
+                    self.out.field_targets[iter.0 as usize],
+                    ResolvedField::TableRows
+                );
+                let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
+                if *is_simd && !is_table_rows && !is_slice {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`par simd loop` must iterate over `Table.rows`, `view.rows`, or a slice",
+                    );
+                }
+                let elem_ty = match self.tmeta(iter_ty).kind {
+                    TypeKind::Slice { elem, .. } => elem,
+                    _ => {
+                        if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
+                            self.out.expr_types[l.0 as usize]
+                        } else if is_table_rows {
+                            TypeId::U32
+                        } else {
+                            TypeId::I32
+                        }
+                    }
+                };
+                // Collect declared reduction locals (`conc.parloop.reduce`).
+                let mut red_locals: Vec<LocalId> = Vec::new();
+                for red in &self.ast.reductions[reductions.as_usize()] {
+                    if let Some(rlid) = self.lookup_local(red.var) {
+                        if !self.out.locals[rlid.0 as usize].is_mut {
+                            self.diags.error(
+                                red.span,
+                                "conc.parloop.reduce",
+                                "reduction target variable must be declared `mut`",
+                            );
+                        }
+                        red_locals.push(rlid);
+                    } else {
+                        self.diags.error(
+                            red.span,
+                            "conc.parloop.reduce",
+                            "unknown reduction variable",
+                        );
                     }
                 }
-                ExprKind::Binary(_, lhs, rhs) => {
-                    if top + 1 < stack.len() {
-                        stack[top] = lhs;
-                        stack[top + 1] = rhs;
-                        top += 2;
-                    }
+                let outer_local_limit = self.out.locals.len() as u32;
+                self.scope_depth += 1;
+                let mark = self.scopes.len();
+                if let Some(iv) = index_var {
+                    let ilid = LocalId(self.out.locals.len() as u32);
+                    self.out.locals.push(LocalInfo {
+                        name: *iv,
+                        ty: TypeId::U64,
+                        is_mut: false,
+                        is_param: false,
+                        needs_drop_flag: false,
+                        slice_origin: None,
+                        span,
+                    });
+                    self.move_states.push(MoveState::Live);
+                    self.scopes.push((*iv, ilid));
                 }
-                ExprKind::Call(callee, args) => {
-                    if top < stack.len() {
-                        stack[top] = callee;
-                        top += 1;
-                    }
-                    for &a in arena.expr_slice(args) {
-                        if top < stack.len() {
-                            stack[top] = a;
-                            top += 1;
+                let vlid = LocalId(self.out.locals.len() as u32);
+                self.out.locals.push(LocalInfo {
+                    name: *var,
+                    ty: elem_ty,
+                    is_mut: *var_mut,
+                    is_param: false,
+                    needs_drop_flag: false,
+                    slice_origin: None,
+                    span,
+                });
+                self.move_states.push(MoveState::Live);
+                self.out.stmt_locals[sid.0 as usize] = Some(vlid);
+                self.scopes.push((*var, vlid));
+                if *is_simd {
+                    self.simd_loop_depth += 1;
+                }
+                if let Some(f) = filter {
+                    self.check_expr(*f, Some(TypeId::BOOL));
+                }
+                self.check_block(*body, None);
+                if *is_simd {
+                    self.simd_loop_depth -= 1;
+                }
+                // `conc.parloop.disjoint`: reject mutation of outer `mut` locals not in `reductions`!
+                for &bsid in &self.ast.stmt_ids[body.as_usize()] {
+                    if let StmtKind::Assign { target, .. } = self.ast.stmt(bsid).kind {
+                        if let ExprKind::Ident(_) = self.ast.expr(target).kind {
+                            if let Some(alid) = self.out.stmt_locals[bsid.0 as usize] {
+                                if alid.0 < outer_local_limit && !red_locals.contains(&alid) {
+                                    self.diags.error(
+                                        self.ast.stmt(bsid).span,
+                                        "conc.parloop.disjoint",
+                                        "mutating an outer `mut` variable inside `par loop` requires a `with` reduction clause",
+                                    );
+                                }
+                            }
                         }
                     }
                 }
-                ExprKind::NamedCall(callee, args) => {
-                    if top < stack.len() {
-                        stack[top] = callee;
-                        top += 1;
+                self.scopes.truncate(mark);
+                self.scope_depth -= 1;
+                TypeId::VOID
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    self.diags.error(
+                        span,
+                        "stmt.loop.unified",
+                        "`break`/`continue` outside of loop",
+                    );
+                }
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`break`/`continue` are forbidden inside `simd loop`",
+                    );
+                }
+                TypeId::NEVER
+            }
+            StmtKind::Expr(e) => self.check_expr(*e, expected_tail),
+        }
+    }
+
+    /// Computes `(read_mask, write_mask)` for a `Table[T]` coerced to a `ViewMeta` (`data.view.usage`).
+    fn view_table_masks(&self, tbl_ty: TypeId, view_ty: TypeId) -> (u64, u64) {
+        let (TypeKind::Table(tm), TypeKind::View(vm)) =
+            (&self.tmeta(tbl_ty).kind, &self.tmeta(view_ty).kind)
+        else {
+            return (0, 0);
+        };
+        let mut rm = 0u64;
+        let mut wm = 0u64;
+        for vcol in &vm.columns {
+            if let Some(ci) = tm.cols.iter().position(|c| c.path == vcol.path) {
+                let bit = 1u64 << (ci & 63);
+                rm |= bit;
+                if vcol.is_mut {
+                    wm |= bit;
+                }
+            }
+        }
+        (rm, wm)
+    }
+
+    /// Single-pass hazard checking for `parallel:` (error on conflict) and `pipeline` (batch barrier).
+    /// Reuses `self.accesses` populated directly while `check_stmt` runs—zero second AST walk!
+    fn check_hazard_block(&mut self, body: IdRange, is_pipeline: bool) {
+        let stmts = body.as_usize();
+        let prev_track = self.track_accesses;
+        self.track_accesses = true;
+        let base = self.accesses.len();
+        let mut batch_start = 0u32;
+        let mut batch_acc_start = base;
+        for i in 0..stmts.len() {
+            let sid = self.ast.stmt_ids[stmts.start + i];
+            let stmt_start = self.accesses.len();
+            self.check_stmt(sid, None);
+            let stmt_end = self.accesses.len();
+            let mut conflict = false;
+            'chk: for p in batch_acc_start..stmt_start {
+                let (la, ra, wa) = self.accesses[p];
+                for c in stmt_start..stmt_end {
+                    let (lb, rb, wb) = self.accesses[c];
+                    if la == lb && ((wa & (rb | wb)) | (wb & ra)) != 0 {
+                        conflict = true;
+                        break 'chk;
                     }
-                    for na in arena.named_arg_slice(args) {
-                        if top < stack.len() {
-                            stack[top] = na.value;
-                            top += 1;
+                }
+            }
+            if conflict {
+                if is_pipeline {
+                    self.out.pipeline_batches.push((batch_start, i as u32));
+                    batch_start = i as u32;
+                    batch_acc_start = stmt_start;
+                } else {
+                    self.diags.error(
+                        self.ast.stmt(sid).span,
+                        "data.pipeline.vs-parallel",
+                        "data hazard between parallel branches on the same table or mutable binding",
+                    );
+                }
+            }
+        }
+        if is_pipeline && !stmts.is_empty() {
+            self.out
+                .pipeline_batches
+                .push((batch_start, stmts.len() as u32));
+        }
+        self.track_accesses = prev_track;
+        if !prev_track {
+            self.accesses.truncate(base);
+        }
+    }
+
+    fn check_lvalue(&mut self, target: ExprId, is_plain_assign: bool, span: Span) -> TypeId {
+        // Plain reassignment to a moved `mut` local (`f = new_val`) re-initializes it (`mem.own.affine`).
+        if is_plain_assign {
+            if let ExprKind::Ident(sym) = self.ast.expr(target).kind {
+                if let Some(lid) = self.lookup_local(sym) {
+                    let info = self.out.locals[lid.0 as usize];
+                    self.out.expr_types[target.0 as usize] = info.ty;
+                    self.out.expr_locals[target.0 as usize] = Some(lid);
+                    if !info.is_mut {
+                        self.diags.error(
+                            span,
+                            "stmt.var.immutable",
+                            "cannot assign to immutable binding (declare with `mut`)",
+                        );
+                    }
+                    self.check_borrow_conflict(lid, None, true, span);
+                    if self.track_accesses {
+                        self.accesses.push((lid, 0, u64::MAX));
+                    }
+                    return info.ty;
+                }
+            }
+        }
+        let lhs_ty = self.check_expr(target, None);
+        // Check per-column `mut` permission on `view` column writes (`data.view.usage`)
+        // and upgrade the column access entry from read to write when tracking hazards.
+        let mut is_view_col_write = false;
+        let mut is_col_write = false;
+        if let ExprKind::Index(col_expr, _) = self.ast.expr(target).kind {
+            match self.out.field_targets[col_expr.0 as usize] {
+                ResolvedField::ViewCol {
+                    col_idx, is_mut, ..
+                } => {
+                    is_view_col_write = true;
+                    is_col_write = true;
+                    if !is_mut {
+                        self.diags.error(
+                            span,
+                            "data.view.usage",
+                            "cannot write to read-only column in `view` (declare field with `mut`)",
+                        );
+                    }
+                    if self.track_accesses {
+                        if let Some(last) = self.accesses.last_mut() {
+                            let bit = 1u64 << (col_idx & 63);
+                            if is_plain_assign {
+                                last.1 &= !bit;
+                            }
+                            last.2 |= bit;
                         }
                     }
                 }
-                ExprKind::MethodCall(base, _, args) => {
-                    if top < stack.len() {
-                        stack[top] = base;
-                        top += 1;
-                    }
-                    for &a in arena.expr_slice(args) {
-                        if top < stack.len() {
-                            stack[top] = a;
-                            top += 1;
+                ResolvedField::TableCol { col_idx, .. } => {
+                    is_col_write = true;
+                    if self.track_accesses {
+                        if let Some(last) = self.accesses.last_mut() {
+                            let bit = 1u64 << (col_idx & 63);
+                            if is_plain_assign {
+                                last.1 &= !bit;
+                            }
+                            last.2 |= bit;
                         }
-                    }
-                }
-                ExprKind::GenericInst(base, _) => {
-                    if top < stack.len() {
-                        stack[top] = base;
-                        top += 1;
                     }
                 }
                 _ => {}
             }
         }
-        false
+        // Check slice mutability on `s[i] = v` (`types.slice`).
+        if let ExprKind::Index(base, _) = self.ast.expr(target).kind {
+            let bty = self.out.expr_types[base.0 as usize];
+            if let TypeKind::Slice { is_mut: false, .. } = self.tmeta(bty).kind {
+                self.diags.error(
+                    span,
+                    "types.slice",
+                    "cannot mutate elements through an immutable slice `[T]` (requires `mut [T]`)",
+                );
+            }
+        }
+        if let Some((lid, field)) = self.resolve_place(target) {
+            if !is_view_col_write && !self.out.locals[lid.0 as usize].is_mut {
+                self.diags.error(
+                    span,
+                    "stmt.var.immutable",
+                    "cannot assign to immutable binding (declare with `mut`)",
+                );
+            }
+            if !is_plain_assign {
+                self.check_not_moved(lid, span);
+            }
+            self.check_borrow_conflict(lid, field, true, span);
+            if self.track_accesses && !is_col_write {
+                self.accesses
+                    .push((lid, if is_plain_assign { 0 } else { u64::MAX }, u64::MAX));
+            }
+        }
+        lhs_ty
     }
 
-    fn get_enum_id(&self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) -> Option<u32> {
-        if (expr_id.0 as usize) >= arena.exprs.len() {
-            return None;
-        }
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::Ident(s, l) => {
-                let name = &src[s as usize..s as usize + l as usize];
-                if name == "Result" {
-                    if let Some(ret_ty) = self.current_ret_type {
-                        if let SemType::Enum(ret_eid) = ret_ty {
-                            if (ret_eid as usize) < sema.enums.len() && sema.enums[ret_eid as usize].name.starts_with("Result[") {
-                                return Some(ret_eid);
-                            }
-                        }
-                    }
-                }
-                if name == "Option" {
-                    if let Some(ret_ty) = self.current_ret_type {
-                        if let SemType::Enum(ret_eid) = ret_ty {
-                            if (ret_eid as usize) < sema.enums.len() && sema.enums[ret_eid as usize].name.starts_with("Option[") {
-                                return Some(ret_eid);
-                            }
-                        }
-                    }
-                }
-                sema.enum_map.get(name).copied()
+    fn infer_slice_origin(&self, eid: ExprId) -> Option<u32> {
+        match self.ast.expr(eid).kind {
+            ExprKind::Ident(sym) => {
+                let lid = self.lookup_local(sym)?;
+                self.out.locals[lid.0 as usize].slice_origin
             }
-            ExprKind::Path(spans) => {
-                let slice = arena.span_slice(spans);
-                if let Some(first) = slice.first() {
-                    let name = &src[first.0 as usize..first.0 as usize + first.1 as usize];
-                    if name == "Result" {
-                        if let Some(ret_ty) = self.current_ret_type {
-                            if let SemType::Enum(ret_eid) = ret_ty {
-                                if (ret_eid as usize) < sema.enums.len() && sema.enums[ret_eid as usize].name.starts_with("Result[") {
-                                    return Some(ret_eid);
-                                }
-                            }
-                        }
-                    }
-                    if name == "Option" {
-                        if let Some(ret_ty) = self.current_ret_type {
-                            if let SemType::Enum(ret_eid) = ret_ty {
-                                if (ret_eid as usize) < sema.enums.len() && sema.enums[ret_eid as usize].name.starts_with("Option[") {
-                                    return Some(ret_eid);
-                                }
-                            }
-                        }
-                    }
-                    sema.enum_map.get(name).copied()
-                } else {
-                    None
-                }
-            }
+            ExprKind::Index(base, _) | ExprKind::Field(base, _) => self.infer_slice_origin(base),
             _ => None,
         }
     }
 
-    fn get_flags_id(&self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) -> Option<u32> {
-        if (expr_id.0 as usize) >= arena.exprs.len() {
-            return None;
-        }
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::Ident(s, l) => {
-                let name = &src[s as usize..s as usize + l as usize];
-                sema.flag_map.get(name).copied()
-            }
-            ExprKind::Path(spans) => {
-                let slice = arena.span_slice(spans);
-                if let Some(first) = slice.first() {
-                    let name = &src[first.0 as usize..first.0 as usize + first.1 as usize];
-                    sema.flag_map.get(name).copied()
+    fn check_expr(&mut self, eid: ExprId, expected: Option<TypeId>) -> TypeId {
+        let expr = self.ast.expr(eid);
+        let span = expr.span;
+        let ty = match &expr.kind {
+            ExprKind::Int(val) => match expected {
+                Some(t) if t.is_numeric() => t,
+                _ => {
+                    if *val >= i32::MIN as i128 && *val <= i32::MAX as i128 {
+                        TypeId::I32
+                    } else {
+                        TypeId::I64
+                    }
+                }
+            },
+            ExprKind::Float(_) => match expected {
+                Some(TypeId::F32) => TypeId::F32,
+                _ => TypeId::F64,
+            },
+            ExprKind::Bool(_) => TypeId::BOOL,
+            ExprKind::Str(_) => TypeId::STR,
+            ExprKind::Ident(sym) => {
+                if let Some(lid) = self.lookup_local(*sym) {
+                    self.check_not_moved(lid, span);
+                    self.out.expr_locals[eid.0 as usize] = Some(lid);
+                    let lty = self.out.locals[lid.0 as usize].ty;
+                    if self.track_accesses
+                        && !matches!(self.tmeta(lty).kind, TypeKind::Table(_) | TypeKind::View(_))
+                    {
+                        self.accesses.push((lid, u64::MAX, 0));
+                    }
+                    lty
+                } else if let Some(&(cty, cval)) = self.index.consts.get(sym) {
+                    self.out.expr_consts[eid.0 as usize] = Some(cval);
+                    cty
+                } else if let Some(&tid) = self.index.type_by_name.get(sym) {
+                    tid
                 } else {
-                    None
+                    self.diags
+                        .error(span, "sema.resolve", "undefined identifier");
+                    TypeId::ERROR
                 }
             }
-            _ => None,
-        }
-    }
-
-    fn types_compatible(&self, sema: &Sema, actual: SemType, expected: SemType) -> bool {
-        if actual == expected || actual == SemType::Error || expected == SemType::Error {
-            return true;
-        }
-        if actual.can_implicitly_widen_to(expected, sema) {
-            return true;
-        }
-        if matches!(expected, SemType::Slice(_)) {
-            if let SemType::Struct(sid) = actual {
-                if (sid as usize) < sema.structs.len() {
-                    let sdef = &sema.structs[sid as usize];
-                    if sdef.fields.len() == 2 && (sdef.fields[0].name.as_ref() == "ptr" || sdef.name.contains("Slice")) {
-                        return true;
+            ExprKind::Unary(op, inner) => {
+                let it = self.check_expr(*inner, expected);
+                match op {
+                    UnOp::Neg => it,
+                    UnOp::Not => TypeId::BOOL,
+                    UnOp::BitNot => it,
+                }
+            }
+            ExprKind::Binary(BinOp::Range, l, r) => {
+                let lt = self.check_expr(*l, None);
+                self.check_expr(*r, Some(lt));
+                lt
+            }
+            ExprKind::Binary(op, lhs, rhs) => self.check_binary(*op, *lhs, *rhs, expected, span),
+            ExprKind::Field(base, field_sym) => {
+                self.check_field(eid, *base, *field_sym, expected, span)
+            }
+            ExprKind::Paren(inner) => self.check_expr(*inner, expected),
+            ExprKind::GenericInit { type_ref, args } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "allocations are forbidden inside `simd loop`",
+                    );
+                }
+                let tid = self.resolve_local_type_ref(*type_ref);
+                let astart = args.start as usize;
+                let alen = args.len as usize;
+                for i in 0..alen {
+                    let a = self.ast.call_args[astart + i];
+                    self.check_expr(a.expr, None);
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::ContainerInit(tid);
+                tid
+            }
+            ExprKind::Index(base, idx) => {
+                let bty = self.check_expr(*base, None);
+                // Table / View column indexing: `t.col[i]` or `v.col[i]`!
+                match self.out.field_targets[base.0 as usize] {
+                    ResolvedField::TableCol {
+                        col_idx, col_ty, ..
+                    }
+                    | ResolvedField::ViewCol {
+                        col_idx, col_ty, ..
+                    } => {
+                        self.check_expr(*idx, Some(TypeId::U32));
+                        if self.track_accesses {
+                            if let ExprKind::Field(tbl_base, _) = self.ast.expr(*base).kind {
+                                if let Some((lid, _)) = self.resolve_place(tbl_base) {
+                                    self.accesses.push((lid, 1u64 << (col_idx & 63), 0));
+                                }
+                            }
+                        }
+                        col_ty
+                    }
+                    _ => {
+                        if let TypeKind::Table(tm) = self.tmeta(bty).kind.clone() {
+                            let it = self.check_expr(*idx, None);
+                            if it.is_int() {
+                                // `data.table.access`: bare `t[i]` with integer index is disallowed!
+                                self.diags.error(
+                                    span,
+                                    "data.table.access",
+                                    "bare integer indexing `t[i]` on `Table[T]` is disallowed; use `t.col[i]` or `t.get(i)`",
+                                );
+                                TypeId::ERROR
+                            } else {
+                                if self.simd_loop_depth > 0 {
+                                    self.diags.error(
+                                        span,
+                                        "data.simd-loop",
+                                        "handle lookup `t[h]` is forbidden inside `simd loop`",
+                                    );
+                                }
+                                self.intern_local_option(tm.row_ty)
+                            }
+                        } else if matches!(self.tmeta(bty).kind, TypeKind::View(_)) {
+                            self.check_expr(*idx, None);
+                            self.diags.error(
+                                span,
+                                "data.view.usage",
+                                "handle or row indexing is forbidden on a `view`; use `v.col[i]`",
+                            );
+                            TypeId::ERROR
+                        } else if let ExprKind::Binary(BinOp::Range, l, r) =
+                            self.ast.expr(*idx).kind
+                        {
+                            self.check_expr(l, Some(TypeId::U64));
+                            self.check_expr(r, Some(TypeId::U64));
+                            match self.tmeta(bty).kind {
+                                TypeKind::Vec(elem) => self.intern_local_slice(elem, false),
+                                _ => bty,
+                            }
+                        } else {
+                            self.check_expr(*idx, Some(TypeId::U64));
+                            match self.tmeta(bty).kind {
+                                TypeKind::Slice { elem, .. } | TypeKind::Vec(elem) => elem,
+                                TypeKind::Primitive if bty == TypeId::STR => TypeId::U8,
+                                _ => TypeId::I32,
+                            }
+                        }
                     }
                 }
             }
-        }
-        if matches!(actual, SemType::Struct(_)) && expected == SemType::I64 {
-            return true;
-        }
-        if matches!(expected, SemType::Table(_)) {
-            if let SemType::Struct(sid) = actual {
-                if (sid as usize) < sema.structs.len() {
-                    let sdef = &sema.structs[sid as usize];
-                    if sdef.name.contains("Table") || sdef.name.contains("Mock") {
-                        return true;
+            ExprKind::Cast(inner, tr) => {
+                let src_ty = self.check_expr(*inner, None);
+                let dst_ty = self.resolve_local_type_ref(*tr);
+                // `types.enum.cast`: check enum cast rules strictly!
+                if let TypeKind::Enum(em) = &self.tmeta(src_ty).kind {
+                    if !em.has_explicit_discriminants || em.has_payload {
+                        self.diags.error(
+                            span,
+                            "types.enum.cast",
+                            "only fieldless explicit-discriminant enums may be cast to integers",
+                        );
                     }
                 }
+                if matches!(self.tmeta(dst_ty).kind, TypeKind::Enum(_)) {
+                    self.diags.error(
+                        span,
+                        "types.enum.cast",
+                        "raw integer-to-enum casts are forbidden; use `EnumName.from_int(val)`",
+                    );
+                }
+                dst_ty
             }
-        }
-        if let SemType::View(vid) = expected {
-            if let SemType::Table(tid) = actual {
-                if (vid as usize) < sema.views.len() && (tid as usize) < sema.tables.len() {
-                    let vdef = &sema.views[vid as usize];
-                    let tdef = &sema.tables[tid as usize];
-                    if sema.table_matches_view(tdef, vdef) {
-                        return true;
+            ExprKind::Call {
+                callee,
+                args,
+                has_default_fill,
+            } => self.check_call(eid, *callee, *args, *has_default_fill, expected, span),
+            ExprKind::Try(inner) => self.check_error_prop(*inner, None, span),
+            ExprKind::OrReturn(inner, ov) => self.check_error_prop(*inner, *ov, span),
+            ExprKind::OrElse(inner, fallback) => {
+                let ity = self.check_expr(*inner, None);
+                let ok_ty = match self.tmeta(ity).kind {
+                    TypeKind::Option(t) | TypeKind::Result(t, _) => t,
+                    _ => {
+                        self.diags.error(
+                            span,
+                            "expr.error.propagate",
+                            "`or_else` requires an `Option[T]` or `Result[T, E]` operand",
+                        );
+                        TypeId::ERROR
+                    }
+                };
+                let ft = self.check_expr(*fallback, Some(ok_ty));
+                if !self.types_compatible(ft, ok_ty) {
+                    self.diags.error(
+                        span,
+                        "expr.error.propagate",
+                        "`or_else` fallback type must match success payload type",
+                    );
+                }
+                ok_ty
+            }
+            ExprKind::Spawn(inner) => {
+                // `conc.spawn.owned`: verify no borrowed args escape into `spawn`.
+                if let ExprKind::Call { args, .. } = self.ast.expr(*inner).kind {
+                    for arg in &self.ast.call_args[args.as_usize()] {
+                        let at = self.check_expr(arg.expr, None);
+                        if self.index.is_borrowed_type(at) {
+                            self.diags.error(
+                                arg.span,
+                                "conc.spawn.owned",
+                                "lexical borrows cannot be passed to `spawn`",
+                            );
+                        }
                     }
                 }
+                let inner_ty = self.check_expr(*inner, None);
+                self.intern_local_type(TypeKind::Task(inner_ty), 8, 8, false)
             }
-        }
-        if let (SemType::Enum(e1), SemType::Enum(e2)) = (actual, expected) {
-            if (e1 as usize) < sema.enums.len() && (e2 as usize) < sema.enums.len() {
-                let edef1 = &sema.enums[e1 as usize];
-                let edef2 = &sema.enums[e2 as usize];
-                if (edef1.name == "Result" || edef1.name.starts_with("Result["))
-                    && (edef2.name == "Result" || edef2.name.starts_with("Result["))
-                {
-                    if edef1.name == "Result" || edef2.name == "Result" {
-                        return true;
-                    }
-                    let ok1 = edef1.variant_map.get("Ok").and_then(|&i| edef1.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
-                    let ok2 = edef2.variant_map.get("Ok").and_then(|&i| edef2.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
-                    let err1 = edef1.variant_map.get("Err").and_then(|&i| edef1.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
-                    let err2 = edef2.variant_map.get("Err").and_then(|&i| edef2.variants.get(i as usize)).and_then(|v| v.payload_types.first().copied());
-
-                    let ok_compat = match (ok1, ok2) {
-                        (Some(t1), Some(t2)) => self.types_compatible(sema, t1, t2),
-                        _ => true,
-                    };
-                    let err_compat = match (err1, err2) {
-                        (Some(t1), Some(t2)) => self.types_compatible(sema, t1, t2),
-                        _ => true,
-                    };
-                    if ok_compat && err_compat {
-                        return true;
-                    }
+            ExprKind::Tuple(elems) => {
+                for &e in &self.ast.expr_ids[elems.as_usize()] {
+                    self.check_expr(e, None);
                 }
+                expected.unwrap_or(TypeId::VOID)
             }
-        }
-        false
-    }
-
-    fn common_branch_type(&self, sema: &Sema, a: SemType, b: SemType) -> Option<SemType> {
-        if a == b {
-            return Some(a);
-        }
-        if a == SemType::Error || b == SemType::Error {
-            return Some(SemType::Error);
-        }
-        if a.can_implicitly_widen_to(b, sema) {
-            return Some(b);
-        }
-        if b.can_implicitly_widen_to(a, sema) {
-            return Some(a);
-        }
-        if self.types_compatible(sema, a, b) {
-            return Some(b);
-        }
-        if self.types_compatible(sema, b, a) {
-            return Some(a);
-        }
-        None
-    }
-
-    fn block_tail_literal_expr(arena: &AstArena, stmts: List<StmtId>) -> Option<ExprId> {
-        let stmt_slice = arena.stmt_slice(stmts);
-        let &last = stmt_slice.last()?;
-        if (last.0 as usize) < arena.stmts.len() {
-            if let StmtKind::Expr(e) = arena.stmts[last.0 as usize] {
-                if (e.0 as usize) < arena.exprs.len()
-                    && matches!(arena.exprs[e.0 as usize], ExprKind::IntLit(_) | ExprKind::FloatLit(_))
-                {
-                    return Some(e);
-                }
+            ExprKind::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => self.check_if(*cond, *then_stmts, *else_stmts, expected),
+            ExprKind::IfLet {
+                pat,
+                scrutinee,
+                then_stmts,
+                else_stmts,
+            } => self.check_if_let(*pat, *scrutinee, *then_stmts, *else_stmts, expected),
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_match(*scrutinee, *arms, expected, span)
             }
-        }
-        None
-    }
-
-    fn infer_scoped_block(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        stmts: List<StmtId>,
-        cur_end: u32,
-        expected_ty: Option<SemType>,
-    ) -> SemType {
-        let end = self.block_end_offset(arena, stmts, cur_end);
-        let mark = self.vars.len();
-        self.scope_stack.push(end);
-        let ty = self.infer_block_type_with_expected(sema, arena, src, stmts, expected_ty);
-        self.scope_stack.pop();
-        self.vars.truncate(mark);
+        };
+        self.out.expr_types[eid.0 as usize] = ty;
         ty
     }
 
-    fn join_two_branches(
+    fn check_binary(
         &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        expr_id: ExprId,
-        label: &str,
-        then_body: List<StmtId>,
-        else_body: List<StmtId>,
-        mut then_ty: SemType,
-        mut else_ty: SemType,
-        expected_ty: Option<SemType>,
-    ) -> SemType {
-        let then_term = self.block_terminates(arena, then_body);
-        let else_term = self.block_terminates(arena, else_body);
-        if expected_ty.is_none() {
-            let then_lit = Self::block_tail_literal_expr(arena, then_body);
-            let else_lit = Self::block_tail_literal_expr(arena, else_body);
-            if let (Some(lit_e), None) = (then_lit, else_lit) {
-                if !else_term && else_ty != SemType::Void && else_ty != SemType::Error {
-                    then_ty = self.infer_expr_type_with_expected(sema, arena, src, lit_e, Some(else_ty));
-                }
-            } else if let (None, Some(lit_e)) = (then_lit, else_lit) {
-                if !then_term && then_ty != SemType::Void && then_ty != SemType::Error {
-                    else_ty = self.infer_expr_type_with_expected(sema, arena, src, lit_e, Some(then_ty));
-                }
+        op: BinOp,
+        lhs: ExprId,
+        rhs: ExprId,
+        expected: Option<TypeId>,
+        span: Span,
+    ) -> TypeId {
+        match op {
+            BinOp::And | BinOp::Or => {
+                self.check_expr(lhs, Some(TypeId::BOOL));
+                self.check_expr(rhs, Some(TypeId::BOOL));
+                TypeId::BOOL
             }
-        }
-        if then_term && !else_term {
-            else_ty
-        } else if else_term && !then_term {
-            then_ty
-        } else if let Some(joined) = self.common_branch_type(sema, then_ty, else_ty) {
-            joined
-        } else {
-            self.push_error_at(
-                src,
-                self.expr_span(arena, expr_id),
-                format!("{label} branch type mismatch: then branch has {then_ty:?}, else branch has {else_ty:?}"),
-            );
-            SemType::Error
-        }
-    }
-
-    fn infer_block_type_with_expected(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        stmts: List<StmtId>,
-        expected_ty: Option<SemType>,
-    ) -> SemType {
-        let stmt_slice = arena.stmt_slice(stmts);
-        if stmt_slice.is_empty() {
-            return SemType::Void;
-        }
-        let mut last_ty = SemType::Void;
-        for (i, &s) in stmt_slice.iter().enumerate() {
-            let is_last = i + 1 == stmt_slice.len();
-            if (s.0 as usize) < arena.stmts.len() {
-                match arena.stmts[s.0 as usize] {
-                    StmtKind::Return(expr_list) => {
-                        let slice = arena.expr_slice(expr_list);
-                        if slice.is_empty() {
-                            return SemType::Void;
-                        } else if slice.len() == 1 {
-                            return self.infer_expr_type(sema, arena, src, slice[0]);
-                        } else {
-                            return self.current_ret_type.unwrap_or(SemType::Void);
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let lt = self.check_expr(lhs, None);
+                // Allow `(flags & mask) != 0` per `types.flags.typing`!
+                let rhs_exp = if matches!(self.tmeta(lt).kind, TypeKind::Flags(_) if matches!(op, BinOp::Eq | BinOp::Ne))
+                {
+                    if let ExprKind::Int(0) = self.ast.expr(rhs).kind {
+                        Some(match &self.tmeta(lt).kind {
+                            TypeKind::Flags(fm) => fm.repr_ty,
+                            _ => lt,
+                        })
+                    } else {
+                        Some(lt)
+                    }
+                } else {
+                    Some(lt)
+                };
+                self.check_expr(rhs, rhs_exp);
+                TypeId::BOOL
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let lt = self.check_expr(lhs, expected);
+                let rt = self.check_expr(rhs, Some(lt));
+                if matches!(self.tmeta(lt).kind, TypeKind::Flags(_)) {
+                    if rt != lt {
+                        self.diags.error(
+                            span,
+                            "types.flags.typing",
+                            "bitwise operators on `flags` require matching `flags` types (no implicit int coercion)",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    return lt;
+                }
+                common_numeric(lt, rt).unwrap_or(TypeId::ERROR)
+            }
+            _ => {
+                let mut lt = self.check_expr(lhs, expected);
+                let rhs_exp = if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
+                    if sm.is_simd && matches!(op, BinOp::Mul | BinOp::Div) {
+                        sm.simd_lane.or(Some(lt))
+                    } else {
+                        Some(lt)
+                    }
+                } else {
+                    Some(lt)
+                };
+                let rt = self.check_expr(rhs, rhs_exp);
+                // Handle commutative `@simd` scalar-on-left (`0.5 * vec4`) where untyped literal
+                // defaulted to `f64`/`i32` before seeing the RHS `@simd` lane type!
+                if let TypeKind::Struct(sm) = &self.tmeta(rt).kind {
+                    if sm.is_simd && matches!(op, BinOp::Mul | BinOp::Div) {
+                        if let Some(lane) = sm.simd_lane {
+                            if lt != lane
+                                && matches!(
+                                    self.ast.expr(lhs).kind,
+                                    ExprKind::Int(_) | ExprKind::Float(_)
+                                )
+                            {
+                                lt = self.check_expr(lhs, Some(lane));
+                            }
                         }
                     }
-                    StmtKind::Expr(e) if is_last => {
-                        last_ty = self.infer_expr_type_with_expected(sema, arena, src, e, expected_ty);
+                }
+                if lt == TypeId::ERROR || rt == TypeId::ERROR {
+                    TypeId::ERROR
+                } else if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
+                    if sm.is_simd
+                        && (rt == lt
+                            || (matches!(op, BinOp::Mul | BinOp::Div) && Some(rt) == sm.simd_lane))
+                    {
+                        lt
+                    } else {
+                        self.diags.error(
+                            span,
+                            "types.struct.simd",
+                            "invalid @simd binary operands",
+                        );
+                        TypeId::ERROR
                     }
-                    _ => {
-                        let ret_ty = self.current_ret_type.unwrap_or(SemType::Void);
-                        self.check_stmt(sema, arena, src, s, ret_ty, None, false, "");
+                } else if let TypeKind::Struct(sm) = &self.tmeta(rt).kind {
+                    if sm.is_simd
+                        && matches!(op, BinOp::Mul | BinOp::Div)
+                        && Some(lt) == sm.simd_lane
+                    {
+                        rt
+                    } else {
+                        self.diags.error(
+                            span,
+                            "types.struct.simd",
+                            "invalid @simd scalar broadcast operands",
+                        );
+                        TypeId::ERROR
                     }
+                } else {
+                    common_numeric(lt, rt).unwrap_or_else(|| {
+                        self.diags.error(
+                            span,
+                            "types.prim.widening",
+                            format!("incompatible binary operand types {:?} and {:?}", lt, rt),
+                        );
+                        TypeId::ERROR
+                    })
                 }
             }
         }
-        last_ty
     }
 
-    /// Validates argument counts and types for runtime built-in functions.
-    pub fn validate_runtime_builtin_args(
+    fn check_field(
         &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        span: (u32, u32),
-        name: &str,
-        args: &[ExprId],
-    ) {
-        let mut arg_tys = Vec::with_capacity(args.len());
-        for &arg in args {
-            arg_tys.push(self.infer_expr_type(sema, arena, src, arg));
+        eid: ExprId,
+        base: ExprId,
+        field_sym: SymId,
+        expected: Option<TypeId>,
+        span: Span,
+    ) -> TypeId {
+        let field_name = self.interner.resolve_sym(field_sym);
+
+        // Check `Option.None`
+        if let ExprKind::Ident(bsym) = self.ast.expr(base).kind {
+            if self.interner.resolve_sym(bsym) == "Option" && field_name == "None" {
+                let ty = expected.unwrap_or(TypeId::ERROR);
+                self.out.field_targets[eid.0 as usize] = ResolvedField::OptionNone(ty);
+                return ty;
+            }
+            // Check `EnumName.Variant` or `FlagsName.Bit`
+            if let Some(&tid) = self.index.type_by_name.get(&bsym) {
+                match &self.index.type_meta(tid).kind {
+                    TypeKind::Enum(em) => {
+                        if let Some(v) = em.variants.iter().find(|v| v.name == field_sym) {
+                            self.out.field_targets[eid.0 as usize] =
+                                ResolvedField::EnumUnitVariant {
+                                    enum_ty: tid,
+                                    tag: v.tag,
+                                };
+                            return tid;
+                        }
+                    }
+                    TypeKind::Flags(fm) => {
+                        if let Some(&(_, val)) = fm.variants.iter().find(|(n, _)| *n == field_sym) {
+                            self.out.field_targets[eid.0 as usize] = ResolvedField::FlagVariant {
+                                flag_ty: tid,
+                                value: val,
+                            };
+                            return tid;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
-        let check_arity = |this: &mut Self, expected: usize, sig: &str| -> bool {
-            if args.len() != expected {
-                this.push_error_at(
-                    src,
-                    span,
-                    format!("{} expects {} argument{} ({}), found {}", name, expected, if expected == 1 { "" } else { "s" }, sig, args.len()),
-                );
-                false
-            } else {
-                true
+
+        let bty = self.check_expr(base, None);
+        let found_res: Option<(ResolvedField, TypeId)> = match &self.tmeta(bty).kind {
+            TypeKind::Struct(sm) => sm.fields.iter().find(|f| f.name == field_sym).map(|f| {
+                (
+                    ResolvedField::StructField {
+                        offset: f.offset,
+                        field_ty: f.ty,
+                    },
+                    f.ty,
+                )
+            }),
+            TypeKind::Table(tm) => {
+                if field_name == "count" {
+                    Some((ResolvedField::TableCount, TypeId::U32))
+                } else if field_name == "rows" {
+                    Some((ResolvedField::TableRows, TypeId::U32))
+                } else {
+                    tm.cols
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.path.last() == Some(&field_sym))
+                        .map(|(ci, col)| {
+                            (
+                                ResolvedField::TableCol {
+                                    tbl_ty: bty,
+                                    col_idx: ci as u16,
+                                    col_ty: col.ty,
+                                },
+                                col.ty,
+                            )
+                        })
+                }
             }
+            TypeKind::View(vm) => {
+                if field_name == "count" {
+                    Some((ResolvedField::TableCount, TypeId::U32))
+                } else if field_name == "rows" {
+                    Some((ResolvedField::TableRows, TypeId::U32))
+                } else {
+                    vm.columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, vcol)| vcol.path.last() == Some(&field_sym))
+                        .map(|(ci, vcol)| {
+                            (
+                                ResolvedField::ViewCol {
+                                    view_ty: bty,
+                                    col_idx: ci as u16,
+                                    col_ty: vcol.ty,
+                                    is_mut: vcol.is_mut,
+                                },
+                                vcol.ty,
+                            )
+                        })
+                }
+            }
+            TypeKind::Slice { .. } | TypeKind::Vec(_) if field_name == "len" => {
+                Some((ResolvedField::SliceLen, TypeId::U64))
+            }
+            TypeKind::Primitive if bty == TypeId::STR && field_name == "len" => {
+                Some((ResolvedField::SliceLen, TypeId::U64))
+            }
+            _ => None,
         };
+        if let Some((rf, rty)) = found_res {
+            self.out.field_targets[eid.0 as usize] = rf;
+            return rty;
+        }
+        match &self.tmeta(bty).kind {
+            TypeKind::Struct(_) => self.diags.error(
+                span,
+                "types.struct.layout",
+                format!("unknown field `{field_name}`"),
+            ),
+            TypeKind::Table(_) => self.diags.error(
+                span,
+                "data.table.access",
+                format!("unknown column `{field_name}` on `Table`"),
+            ),
+            TypeKind::View(_) => self.diags.error(
+                span,
+                "data.view.usage",
+                format!("column `{field_name}` is not declared in `view`"),
+            ),
+            _ => self.diags.error(
+                span,
+                "sema.field",
+                format!("type {:?} has no field `{field_name}`", bty),
+            ),
+        }
+        TypeId::ERROR
+    }
+
+    fn check_call(
+        &mut self,
+        eid: ExprId,
+        callee: ExprId,
+        args: IdRange,
+        has_default_fill: bool,
+        expected: Option<TypeId>,
+        span: Span,
+    ) -> TypeId {
+        let arg_list: &[CallArg] = &self.ast.call_args[args.as_usize()];
+
+        // Case 1: Qualified call `Base.method(args...)` (enum ctor, from_int, Option/Result, Type.fn, UFCS!)
+        if let ExprKind::Field(base, method_sym) = self.ast.expr(callee).kind {
+            let mname = self.interner.resolve_sym(method_sym);
+            if let ExprKind::Ident(bsym) = self.ast.expr(base).kind {
+                let bname = self.interner.resolve_sym(bsym);
+                // Built-in `Option.Some(v)`, `Result.Ok(v)`, `Result.Err(e)`
+                if bname == "Option" && mname == "Some" && arg_list.len() == 1 {
+                    let inner_exp = expected.and_then(|t| match self.index.type_meta(t).kind {
+                        TypeKind::Option(inner) => Some(inner),
+                        _ => None,
+                    });
+                    self.check_expr(arg_list[0].expr, inner_exp);
+                    let opt_ty = expected.unwrap_or(TypeId::ERROR);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::OptionSome(opt_ty);
+                    return opt_ty;
+                }
+                let is_user_result = self.index.type_by_name.contains_key(&bsym);
+                if bname == "Result"
+                    && (mname == "Ok" || mname == "Err")
+                    && arg_list.len() == 1
+                    && (!is_user_result
+                        || matches!(
+                            expected.map(|t| &self.tmeta(t).kind),
+                            Some(TypeKind::Result(..))
+                        ))
+                {
+                    let (ok_exp, err_exp) = match expected.map(|t| &self.tmeta(t).kind) {
+                        Some(TypeKind::Result(ok, err)) => (Some(*ok), Some(*err)),
+                        _ => (None, None),
+                    };
+                    if mname == "Ok" {
+                        self.check_expr(arg_list[0].expr, ok_exp);
+                        let rt = expected.unwrap_or(TypeId::ERROR);
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultOk(rt);
+                        return rt;
+                    } else {
+                        self.check_expr(arg_list[0].expr, err_exp);
+                        let rt = expected.unwrap_or(TypeId::ERROR);
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultErr(rt);
+                        return rt;
+                    }
+                }
+                // Static type-qualified `Type.method(...)` or `Enum.Variant(...)` or `Enum.from_int(...)`
+                if self.lookup_local(bsym).is_none() {
+                    if let Some(&tid) = self.index.type_by_name.get(&bsym) {
+                        if let Some(&fid) = self.index.method_by_key.get(&(tid, method_sym)) {
+                            return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
+                        }
+                        if let TypeKind::Enum(em) = &self.index.type_meta(tid).kind {
+                            if mname == "from_int"
+                                && em.has_explicit_discriminants
+                                && arg_list.len() == 1
+                            {
+                                let repr_ty = em.repr_ty;
+                                let opt_ty = em.option_ty;
+                                self.check_expr(arg_list[0].expr, Some(repr_ty));
+                                self.out.call_targets[eid.0 as usize] =
+                                    ResolvedCall::EnumFromInt(tid);
+                                return opt_ty;
+                            }
+                            if let Some((vi, v)) = em
+                                .variants
+                                .iter()
+                                .enumerate()
+                                .find(|(_, v)| v.name == method_sym)
+                            {
+                                for (i, a) in arg_list.iter().enumerate() {
+                                    self.check_expr(a.expr, v.payload.get(i).copied());
+                                }
+                                self.out.call_targets[eid.0 as usize] = ResolvedCall::EnumInit {
+                                    enum_ty: tid,
+                                    variant_idx: vi as u32,
+                                };
+                                return tid;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // UFCS, `set` builder chains, or built-in container methods on receiver `base.method(args...)`
+            let recv_ty = self.check_expr(base, None);
+
+            // Check `set` builder chain (`items.fn.set.lowering`, `items.fn.set.finalize`, `items.fn.set.errors`).
+            // Note: `ExprKind::Paren(...)` breaks the chain and forces finalization!
+            if !matches!(self.ast.expr(base).kind, ExprKind::Paren(_)) {
+                let chain_root = match self.out.call_targets[base.0 as usize] {
+                    ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
+                        if !self.index.fns[fid.0 as usize].set_fields.is_empty() {
+                            Some(fid)
+                        } else {
+                            None
+                        }
+                    }
+                    ResolvedCall::SetOverride { root_fn, .. } => Some(root_fn),
+                    _ => None,
+                };
+                if let Some(root_fid) = chain_root {
+                    let root_sig = &self.index.fns[root_fid.0 as usize];
+                    if let Some((fi, sf)) = root_sig
+                        .set_fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.name == method_sym)
+                    {
+                        // Check duplicate override in chain (`items.fn.set.errors`)
+                        let mut cur = base;
+                        while let ResolvedCall::SetOverride {
+                            field_idx,
+                            base_expr,
+                            ..
+                        } = self.out.call_targets[cur.0 as usize]
+                        {
+                            if field_idx == fi as u16 {
+                                self.diags.error(
+                                    span,
+                                    "items.fn.set.errors",
+                                    format!(
+                                        "duplicate `set` override `.{mname}(...)` in call chain"
+                                    ),
+                                );
+                                break;
+                            }
+                            cur = base_expr;
+                        }
+                        // Warn on `set_collision` if return type also has a method with this name.
+                        if self
+                            .index
+                            .method_by_key
+                            .contains_key(&(root_sig.ret_ty, method_sym))
+                        {
+                            self.diags.warning(
+                                span,
+                                "items.fn.set.finalize",
+                                format!(
+                                    "`.{mname}(...)` collides with a method on the return type; wrap call in parentheses to invoke the method"
+                                ),
+                            );
+                        }
+                        if arg_list.len() != 1 {
+                            self.diags.error(
+                                span,
+                                "items.fn.set.errors",
+                                format!(
+                                    "`set` override `.{mname}(...)` expects exactly 1 argument"
+                                ),
+                            );
+                        } else {
+                            let at = self.check_expr(arg_list[0].expr, Some(sf.ty));
+                            if !self.types_compatible(at, sf.ty) {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "items.fn.set.errors",
+                                    format!(
+                                        "`set` override type mismatch: got {:?}, expected {:?}",
+                                        at, sf.ty
+                                    ),
+                                );
+                            }
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SetOverride {
+                            root_fn: root_fid,
+                            field_idx: fi as u16,
+                            base_expr: base,
+                        };
+                        return root_sig.ret_ty;
+                    }
+                }
+            }
+
+            // Built-in container & slice methods (`Vec`, `Map`, `Region`, `Slice`, `Table`, `Channel`)
+            match self.tmeta(recv_ty).kind.clone() {
+                TypeKind::Vec(elem_ty) => {
+                    let is_mut_op = matches!(mname, "push" | "pop" | "clear" | "reserve");
+                    if is_mut_op {
+                        if let Some((lid, _)) = self.resolve_place(base) {
+                            if !self.out.locals[lid.0 as usize].is_mut {
+                                self.diags.error(
+                                    span,
+                                    "types.vec",
+                                    "mutating `Vec` requires a `mut` binding",
+                                );
+                            }
+                            self.check_borrow_conflict(lid, None, true, span);
+                        }
+                    }
+                    match mname {
+                        "push" if arg_list.len() == 1 => {
+                            let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                            if !self.types_compatible(at, elem_ty) {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.vec",
+                                    "Vec.push element type mismatch",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Push,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "pop" if arg_list.is_empty() => {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Pop,
+                            };
+                            return self.intern_local_option(elem_ty);
+                        }
+                        "len" if arg_list.is_empty() => {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Len,
+                            };
+                            return TypeId::U64;
+                        }
+                        "clear" if arg_list.is_empty() => {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Clear,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "reserve" if arg_list.len() == 1 => {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Reserve,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "as_slice" if arg_list.is_empty() => {
+                            // Live slice locks `Vec` against structural mutation (`types.vec`)!
+                            if let Some((lid, _)) = self.resolve_place(base) {
+                                self.borrows.push(ActiveBorrow {
+                                    local: lid,
+                                    field: None,
+                                    is_mut: false,
+                                    scope_depth: self.scope_depth,
+                                });
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::AsSlice,
+                            };
+                            return self.intern_local_slice(elem_ty, false);
+                        }
+                        _ => {}
+                    }
+                }
+                TypeKind::Map(key_ty, val_ty) => match mname {
+                    "insert" if arg_list.len() == 2 => {
+                        self.check_expr(arg_list[0].expr, Some(key_ty));
+                        self.check_expr(arg_list[1].expr, Some(val_ty));
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                            recv: base,
+                            key_ty,
+                            val_ty,
+                            op: MapOp::Insert,
+                        };
+                        return TypeId::VOID;
+                    }
+                    "get" if arg_list.len() == 1 => {
+                        self.check_expr(arg_list[0].expr, Some(key_ty));
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                            recv: base,
+                            key_ty,
+                            val_ty,
+                            op: MapOp::Get,
+                        };
+                        return self.intern_local_option(val_ty);
+                    }
+                    "contains" if arg_list.len() == 1 => {
+                        self.check_expr(arg_list[0].expr, Some(key_ty));
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                            recv: base,
+                            key_ty,
+                            val_ty,
+                            op: MapOp::Contains,
+                        };
+                        return TypeId::BOOL;
+                    }
+                    "remove" if arg_list.len() == 1 => {
+                        self.check_expr(arg_list[0].expr, Some(key_ty));
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                            recv: base,
+                            key_ty,
+                            val_ty,
+                            op: MapOp::Remove,
+                        };
+                        return TypeId::BOOL;
+                    }
+                    "len" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                            recv: base,
+                            key_ty,
+                            val_ty,
+                            op: MapOp::Len,
+                        };
+                        return TypeId::U64;
+                    }
+                    _ => {}
+                },
+                TypeKind::Region => {
+                    if mname == "checkpoint" && arg_list.is_empty() {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::RegionMethod {
+                            recv: base,
+                            op: RegionOp::Checkpoint,
+                        };
+                        return TypeId::U64;
+                    }
+                }
+                TypeKind::Slice { elem, is_mut } => match mname {
+                    "len" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: SliceOp::Len,
+                        };
+                        return TypeId::U64;
+                    }
+                    "fill" if arg_list.len() == 1 => {
+                        if !is_mut {
+                            self.diags.error(
+                                span,
+                                "types.slice",
+                                "`slice.fill` requires `mut [T]`",
+                            );
+                        }
+                        self.check_expr(arg_list[0].expr, Some(elem));
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: SliceOp::Fill,
+                        };
+                        return TypeId::VOID;
+                    }
+                    "copy_from" if arg_list.len() == 1 => {
+                        if !is_mut {
+                            self.diags.error(
+                                span,
+                                "types.slice",
+                                "`slice.copy_from` requires `mut [T]`",
+                            );
+                        }
+                        self.check_expr(arg_list[0].expr, None);
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: SliceOp::CopyFrom,
+                        };
+                        return TypeId::VOID;
+                    }
+                    "split_at" if arg_list.len() == 1 => {
+                        self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: SliceOp::SplitAt,
+                        };
+                        let s = self.intern_local_slice(elem, is_mut);
+                        return self.intern_local_type(TypeKind::Tuple(vec![s, s]), 32, 8, !is_mut);
+                    }
+                    _ => {}
+                },
+                TypeKind::Table(tm) => {
+                    if self.simd_loop_depth > 0
+                        && matches!(
+                            mname,
+                            "push" | "spawn" | "destroy" | "clear" | "reserve" | "append"
+                        )
+                    {
+                        self.diags.error(
+                            span,
+                            "data.simd-loop",
+                            format!("structural table mutation `.{mname}` is forbidden inside `simd loop`"),
+                        );
+                    }
+                    if self.track_accesses {
+                        if let Some((lid, _)) = self.resolve_place(base) {
+                            let wm = if matches!(mname, "count" | "get") {
+                                0
+                            } else {
+                                u64::MAX
+                            };
+                            self.accesses.push((lid, u64::MAX, wm));
+                        }
+                    }
+                    match mname {
+                        "push" if arg_list.len() == 1 => {
+                            self.check_expr(arg_list[0].expr, Some(tm.row_ty));
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
+                                recv: base,
+                                tbl_ty: recv_ty,
+                                op: TableOp::Push,
+                            };
+                            return TypeId::U32;
+                        }
+                        "spawn" if arg_list.len() == 1 => {
+                            self.check_expr(arg_list[0].expr, Some(tm.row_ty));
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
+                                recv: base,
+                                tbl_ty: recv_ty,
+                                op: TableOp::Spawn,
+                            };
+                            return self.intern_local_handle(tm.row_ty);
+                        }
+                        "destroy" if arg_list.len() == 1 => {
+                            self.check_expr(arg_list[0].expr, None);
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
+                                recv: base,
+                                tbl_ty: recv_ty,
+                                op: TableOp::Destroy,
+                            };
+                            return TypeId::BOOL;
+                        }
+                        "clear" if arg_list.is_empty() => {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
+                                recv: base,
+                                tbl_ty: recv_ty,
+                                op: TableOp::Clear,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "reserve" if arg_list.len() == 1 => {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
+                                recv: base,
+                                tbl_ty: recv_ty,
+                                op: TableOp::Reserve,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "append" if arg_list.len() == 1 => {
+                            self.check_expr(arg_list[0].expr, Some(recv_ty));
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
+                                recv: base,
+                                tbl_ty: recv_ty,
+                                op: TableOp::Append,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "get" if arg_list.len() == 1 => {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
+                                recv: base,
+                                tbl_ty: recv_ty,
+                                op: TableOp::Get,
+                            };
+                            return tm.row_ty;
+                        }
+                        "set" if arg_list.len() == 2 => {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            self.check_expr(arg_list[1].expr, Some(tm.row_ty));
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
+                                recv: base,
+                                tbl_ty: recv_ty,
+                                op: TableOp::Set,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "count" if arg_list.is_empty() => {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
+                                recv: base,
+                                tbl_ty: recv_ty,
+                                op: TableOp::Count,
+                            };
+                            return TypeId::U32;
+                        }
+                        _ => {}
+                    }
+                }
+                TypeKind::View(_) => {
+                    if matches!(
+                        mname,
+                        "push" | "spawn" | "destroy" | "clear" | "reserve" | "append"
+                    ) {
+                        self.diags.error(
+                            span,
+                            "data.view.usage",
+                            format!(
+                                "structural table mutation `.{mname}` is forbidden on a `view`"
+                            ),
+                        );
+                        return TypeId::ERROR;
+                    }
+                }
+                TypeKind::Channel(elem_ty) => match mname {
+                    "send" if arg_list.len() == 1 => {
+                        self.check_expr(arg_list[0].expr, Some(elem_ty));
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ChannelMethod {
+                            recv: base,
+                            elem_ty,
+                            op: ChanOp::Send,
+                        };
+                        return TypeId::VOID;
+                    }
+                    "recv" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ChannelMethod {
+                            recv: base,
+                            elem_ty,
+                            op: ChanOp::Recv,
+                        };
+                        return elem_ty;
+                    }
+                    "try_recv" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ChannelMethod {
+                            recv: base,
+                            elem_ty,
+                            op: ChanOp::TryRecv,
+                        };
+                        return self.intern_local_option(elem_ty);
+                    }
+                    _ => {}
+                },
+                TypeKind::Task(inner) => {
+                    if matches!(mname, "join" | "await") && arg_list.is_empty() {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskJoin(base);
+                        return inner;
+                    }
+                }
+                TypeKind::Flags(fm) => {
+                    if mname == "bits" && arg_list.is_empty() {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::FlagsBits(base);
+                        return fm.repr_ty;
+                    }
+                    if mname == "has" && arg_list.len() == 1 {
+                        self.check_expr(arg_list[0].expr, Some(recv_ty));
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::FlagsHas(base);
+                        return TypeId::BOOL;
+                    }
+                }
+                _ => {}
+            }
+            // Check `Type.method(receiver, args...)` first (`items.fn.qualified`), then free `method(receiver, args...)` (`items.fn.ufcs`).
+            if let Some(&fid) = self.index.method_by_key.get(&(recv_ty, method_sym)) {
+                return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
+            }
+            if let Some(&fid) = self.index.fn_by_name.get(&method_sym) {
+                return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
+            }
+            if mname == "debug" && arg_list.is_empty() {
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsDebug(base);
+                return recv_ty;
+            }
+            if let Some(rt) = lookup_math_intrinsic(mname) {
+                for a in arg_list {
+                    self.check_expr(a.expr, Some(TypeId::F64));
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsRuntime {
+                    func: rt,
+                    receiver: base,
+                };
+                return TypeId::F64;
+            }
+            self.diags.error(
+                span,
+                "items.fn.ufcs",
+                format!("no method or UFCS function `{mname}`"),
+            );
+            return TypeId::ERROR;
+        }
+
+        // Case 2: Simple identifier call `foo(args...)` (free fn, struct ctor, or builtin intrinsic)
+        if let ExprKind::Ident(sym) = self.ast.expr(callee).kind {
+            let name = self.interner.resolve_sym(sym);
+
+            // Comptime reflection intrinsics (`refl.comptime`)
+            if let Some(val) = self.try_comptime_reflection(name, &arg_list) {
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeInt(val);
+                return TypeId::U64;
+            }
+            // Runtime reflection `reflect_set` mutability check (`refl.runtime`)
+            if name == "reflect_set" && arg_list.len() >= 1 {
+                if let Some((lid, _)) = self.resolve_place(arg_list[0].expr) {
+                    if !self.out.locals[lid.0 as usize].is_mut {
+                        self.diags.error(
+                            span,
+                            "refl.runtime",
+                            "`reflect_set` requires a `mut` target binding",
+                        );
+                    }
+                }
+                for a in arg_list {
+                    self.check_expr(a.expr, None);
+                }
+                return TypeId::BOOL;
+            }
+            if name == "reflect_print" && arg_list.len() == 1 {
+                self.check_expr(arg_list[0].expr, None);
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::BuiltinPrint { newline: true };
+                return TypeId::VOID;
+            }
+            // Built-in I/O & Debug (`builtins.io`)
+            if name == "print" || name == "write" {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "I/O (`print`/`write`) is forbidden inside `simd loop`",
+                    );
+                }
+                for a in arg_list {
+                    self.check_expr(a.expr, None);
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinPrint {
+                    newline: name == "print",
+                };
+                return TypeId::VOID;
+            }
+            if name == "debug" && arg_list.len() == 1 {
+                let t = self.check_expr(arg_list[0].expr, None);
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinDebug;
+                return t;
+            }
+            // `Region(cap)` constructor (`mem.region`) and `sincos(x) -> (f64, f64)` intrinsic
+            if name == "Region" {
+                for a in arg_list {
+                    self.check_expr(a.expr, Some(TypeId::U64));
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::ContainerInit(TypeId::REGION);
+                return TypeId::REGION;
+            }
+            if name == "sincos" && arg_list.len() == 1 {
+                self.check_expr(arg_list[0].expr, Some(TypeId::F64));
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::MathSinCos;
+                return self.intern_local_type(
+                    TypeKind::Tuple(vec![TypeId::F64, TypeId::F64]),
+                    16,
+                    8,
+                    true,
+                );
+            }
+            // Hardware math & clock intrinsics
+            if let Some(rt) = lookup_math_intrinsic(name) {
+                for a in arg_list {
+                    self.check_expr(a.expr, Some(TypeId::F64));
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
+                return TypeId::F64;
+            }
+            if let Some(rt) = lookup_clock_intrinsic(name) {
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
+                return TypeId::U64;
+            }
+            // Struct constructor `T(args...)`
+            if let Some(&tid) = self.index.type_by_name.get(&sym) {
+                if let TypeKind::Struct(sm) = self.index.type_meta(tid).kind.clone() {
+                    let named = arg_list.iter().any(|a| a.name.is_some());
+                    for (i, a) in arg_list.iter().enumerate() {
+                        let fty = if let Some(n) = a.name {
+                            sm.fields.iter().find(|f| f.name == n).map(|f| f.ty)
+                        } else {
+                            sm.fields
+                                .iter()
+                                .find(|f| f.decl_index == i as u32)
+                                .map(|f| f.ty)
+                        };
+                        let at = self.check_expr(a.expr, fty);
+                        if let Some(ft) = fty {
+                            if !self.types_compatible(at, ft) {
+                                self.diags.error(
+                                    a.span,
+                                    "types.struct.construct",
+                                    format!(
+                                        "struct field type mismatch: got {:?}, expected {:?}",
+                                        at, ft
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    if !has_default_fill && !named {
+                        for f in &sm.fields {
+                            if (f.decl_index as usize) >= arg_list.len() && f.default_val.is_none()
+                            {
+                                self.diags.error(
+                                    span,
+                                    "types.struct.construct",
+                                    "missing required struct field (no default value and no `..default`)",
+                                );
+                            }
+                        }
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::StructInit(tid);
+                    return tid;
+                }
+            }
+            // Direct free function call
+            if let Some(&fid) = self.index.fn_by_name.get(&sym) {
+                return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
+            }
+        }
+
+        self.diags
+            .error(span, "sema.resolve", "unknown function or constructor");
+        TypeId::ERROR
+    }
+
+    fn check_direct_fn_call(
+        &mut self,
+        eid: ExprId,
+        fid: FnId,
+        ufcs_recv: Option<ExprId>,
+        args: &[CallArg],
+        span: Span,
+    ) -> TypeId {
+        let target_sig = &self.index.fns[fid.0 as usize];
+        if target_sig.is_extern && self.unsafe_depth == 0 {
+            self.diags.error(
+                span,
+                "ffi.ptr.quarantine",
+                "calling an `extern:` function requires an `unsafe:` block",
+            );
+        }
+        self.out.call_targets[eid.0 as usize] = match ufcs_recv {
+            Some(r) => ResolvedCall::UfcsFn { fid, receiver: r },
+            None => ResolvedCall::DirectFn(fid),
+        };
+
+        let total_args = args.len() + usize::from(ufcs_recv.is_some());
+        if total_args != target_sig.params.len() {
+            self.diags.error(
+                span,
+                "items.fn",
+                format!(
+                    "expected {} arguments, found {}",
+                    target_sig.params.len(),
+                    total_args
+                ),
+            );
+        }
+
+        // Call-scoped borrow aliasing check across arguments (`mem.borrow.call-scoped`, `mem.borrow.aliasing`).
+        // Stack-allocated for <= 16 args (zero heap allocation per call!).
+        let mut call_borrows: [(LocalId, Option<SymId>, bool, Option<(u64, u64)>); 16] =
+            [(LocalId(0), None, false, None); 16];
+        let mut cb_len = 0usize;
+        let n_recv = usize::from(ufcs_recv.is_some());
+
+        for i in 0..total_args {
+            let (aexpr, aspan) = if i == 0 && ufcs_recv.is_some() {
+                let r = ufcs_recv.unwrap();
+                (r, self.ast.expr(r).span)
+            } else {
+                let a = args[i - n_recv];
+                (a.expr, a.span)
+            };
+            let param = target_sig.params.get(i);
+            let pt = param.map(|p| p.ty);
+            let at = if ufcs_recv == Some(aexpr) {
+                self.out.expr_types[aexpr.0 as usize]
+            } else {
+                self.check_expr(aexpr, pt)
+            };
+            if let Some(p) = param {
+                if !self.types_compatible(at, p.ty) {
+                    self.diags.error(
+                        aspan,
+                        "types.prim.widening",
+                        format!("argument type {:?} cannot widen to {:?}", at, p.ty),
+                    );
+                }
+                if let Some((lid, field)) = self.resolve_place(aexpr) {
+                    match p.mode {
+                        ParamMode::Own => self.record_move(lid, aspan),
+                        ParamMode::Mut => {
+                            if !self.out.locals[lid.0 as usize].is_mut {
+                                self.diags.error(
+                                    aspan,
+                                    "mem.borrow.call-scoped",
+                                    "cannot pass immutable binding to `mut` parameter",
+                                );
+                            }
+                            self.check_borrow_conflict(lid, field, true, aspan);
+                            for &(bl, bf, _, _) in &call_borrows[..cb_len] {
+                                let disjoint =
+                                    matches!((bf, field), (Some(f1), Some(f2)) if f1 != f2);
+                                if bl == lid && !disjoint {
+                                    self.diags.error(
+                                        aspan,
+                                        "mem.borrow.aliasing",
+                                        "conflicting `mut` borrow in same call expression",
+                                    );
+                                }
+                            }
+                            if cb_len < 16 {
+                                call_borrows[cb_len] = (lid, field, true, None);
+                                cb_len += 1;
+                            }
+                            if self.track_accesses {
+                                self.accesses.push((lid, u64::MAX, u64::MAX));
+                            }
+                        }
+                        ParamMode::Borrow => {
+                            let view_has_mut = matches!(&self.tmeta(p.ty).kind, TypeKind::View(vm) if vm.has_mut());
+                            let view_mask = if matches!(self.tmeta(at).kind, TypeKind::Table(_))
+                                && matches!(self.tmeta(p.ty).kind, TypeKind::View(_))
+                            {
+                                Some(self.view_table_masks(at, p.ty))
+                            } else {
+                                None
+                            };
+                            if view_has_mut
+                                && matches!(self.tmeta(at).kind, TypeKind::Table(_))
+                                && !self.out.locals[lid.0 as usize].is_mut
+                            {
+                                self.diags.error(
+                                    aspan,
+                                    "data.view.usage",
+                                    "cannot pass immutable table to `view` with `mut` columns",
+                                );
+                            }
+                            self.check_borrow_conflict(lid, field, view_has_mut, aspan);
+                            for &(bl, bf, bmut, bmask) in &call_borrows[..cb_len] {
+                                let disjoint = match (bmask, view_mask) {
+                                    (Some((pr, pw)), Some((rm, wm))) => {
+                                        ((wm & (pr | pw)) | (pw & rm)) == 0
+                                    }
+                                    _ => matches!((bf, field), (Some(f1), Some(f2)) if f1 != f2),
+                                };
+                                if bl == lid && !disjoint && (bmut || view_has_mut) {
+                                    self.diags.error(
+                                        aspan,
+                                        "mem.borrow.aliasing",
+                                        "cannot pass conflicting borrows of same place in call expression",
+                                    );
+                                }
+                            }
+                            if cb_len < 16 {
+                                call_borrows[cb_len] = (lid, field, view_has_mut, view_mask);
+                                cb_len += 1;
+                            }
+                            if self.track_accesses {
+                                let (rm, wm) = match view_mask {
+                                    Some(m) => m,
+                                    None => match &self.tmeta(p.ty).kind {
+                                        TypeKind::View(vm) => {
+                                            let mut r = 0u64;
+                                            let mut w = 0u64;
+                                            for (ci, col) in vm.columns.iter().enumerate() {
+                                                let bit = 1u64 << (ci & 63);
+                                                r |= bit;
+                                                if col.is_mut {
+                                                    w |= bit;
+                                                }
+                                            }
+                                            (r, w)
+                                        }
+                                        _ => (u64::MAX, 0),
+                                    },
+                                };
+                                self.accesses.push((lid, rm, wm));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        target_sig.ret_ty
+    }
+
+    fn try_comptime_reflection(&self, name: &str, args: &[CallArg]) -> Option<i64> {
+        if args.is_empty() {
+            return None;
+        }
+        let ExprKind::Ident(sym) = self.ast.expr(args[0].expr).kind else {
+            return None;
+        };
+        let tid = *self.index.type_by_name.get(&sym)?;
+        let meta = self.index.type_meta(tid);
         match name {
-            "alloc_bytes" | "neolang_alloc_bytes" => {
-                if check_arity(self, 1, "size: int") && !arg_tys[0].is_integer() && arg_tys[0] != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects an integer byte count, found {:?}", name, arg_tys[0]));
+            "size_of" => Some(meta.size as i64),
+            "align_of" => Some(meta.align as i64),
+            "type_id" => Some(tid.0 as i64),
+            "field_count" => match &meta.kind {
+                TypeKind::Struct(sm) => Some(sm.fields.len() as i64),
+                _ => None,
+            },
+            "field_offset" if args.len() == 2 => {
+                let ExprKind::Int(idx) = self.ast.expr(args[1].expr).kind else {
+                    return None;
+                };
+                match &meta.kind {
+                    TypeKind::Struct(sm) => sm
+                        .fields
+                        .iter()
+                        .find(|f| f.decl_index == idx as u32)
+                        .map(|f| f.offset as i64),
+                    _ => None,
                 }
             }
-            "assert_eq" => {
-                if check_arity(self, 2, "actual, expected") && arg_tys[0] != SemType::Error && arg_tys[1] != SemType::Error && !self.types_compatible(sema, arg_tys[0], arg_tys[1]) {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in assert_eq: expected {:?}, found {:?}", arg_tys[0], arg_tys[1]));
+            "variant_count" => match &meta.kind {
+                TypeKind::Enum(em) => Some(em.variants.len() as i64),
+                TypeKind::Flags(fm) => Some(fm.variants.len() as i64),
+                _ => None,
+            },
+            "variant_value" if args.len() == 2 => {
+                let ExprKind::Int(idx) = self.ast.expr(args[1].expr).kind else {
+                    return None;
+                };
+                match &meta.kind {
+                    TypeKind::Enum(em) => em.variants.get(idx as usize).map(|v| v.tag),
+                    TypeKind::Flags(fm) => fm.variants.get(idx as usize).map(|(_, v)| *v),
+                    _ => None,
                 }
             }
-            "str_len" | "neolang_str_len" => {
-                if check_arity(self, 1, "s: str") && arg_tys[0] != SemType::Str && arg_tys[0] != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects a string argument, found {:?} (hint: use 'len(x)' for slices/tables)", name, arg_tys[0]));
+            _ => None,
+        }
+    }
+
+    fn check_error_prop(
+        &mut self,
+        inner: ExprId,
+        override_err: Option<ExprId>,
+        span: Span,
+    ) -> TypeId {
+        let ity = self.check_expr(inner, None);
+        if let Some(ov) = override_err {
+            self.check_expr(ov, None);
+        }
+        match self.tmeta(ity).kind {
+            TypeKind::Option(ok) => ok,
+            TypeKind::Result(ok, _) => ok,
+            _ => {
+                self.diags.error(
+                    span,
+                    "expr.error.propagate",
+                    "`?` / `or_return` requires an `Option[T]` or `Result[T, E]` operand",
+                );
+                TypeId::ERROR
+            }
+        }
+    }
+
+    fn check_if(
+        &mut self,
+        cond: ExprId,
+        then_stmts: IdRange,
+        else_stmts: IdRange,
+        expected: Option<TypeId>,
+    ) -> TypeId {
+        let ct = self.check_expr(cond, Some(TypeId::BOOL));
+        if ct != TypeId::BOOL && ct != TypeId::ERROR {
+            self.diags.error(
+                self.ast.expr(cond).span,
+                "expr.control.value",
+                "`if` condition must have type `bool`",
+            );
+        }
+        let (tt, et) = if self.has_non_copy {
+            let saved_moves = self.move_states.clone();
+            let tt = self.check_block(then_stmts, expected);
+            let then_moves = self.move_states.clone();
+            *self.move_states = saved_moves;
+
+            let et = if else_stmts.len > 0 {
+                self.check_block(else_stmts, expected.or(Some(tt)))
+            } else {
+                TypeId::VOID
+            };
+
+            // Merge move states (`mem.own.drop-flags`): moved on one path -> `MaybeMoved` + drop flag!
+            for i in 0..then_moves.len().min(self.move_states.len()) {
+                if then_moves[i] != self.move_states[i] {
+                    self.move_states[i] = MoveState::MaybeMoved;
+                    self.out.locals[i].needs_drop_flag = true;
                 }
             }
-            "str_byte" | "neolang_str_byte" => {
-                if check_arity(self, 2, "s: str, index: int") {
-                    if arg_tys[0] != SemType::Str && arg_tys[0] != SemType::Error {
-                        self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects a string as first argument, found {:?}", name, arg_tys[0]));
+            (tt, et)
+        } else {
+            let tt = self.check_block(then_stmts, expected);
+            let et = if else_stmts.len > 0 {
+                self.check_block(else_stmts, expected.or(Some(tt)))
+            } else {
+                TypeId::VOID
+            };
+            (tt, et)
+        };
+
+        if else_stmts.len == 0 {
+            TypeId::VOID
+        } else if tt == TypeId::NEVER {
+            et
+        } else if et == TypeId::NEVER {
+            tt
+        } else if tt == et {
+            tt
+        } else if tt.can_widen_to(et) {
+            et
+        } else if et.can_widen_to(tt) {
+            tt
+        } else {
+            TypeId::VOID
+        }
+    }
+
+    fn check_if_let(
+        &mut self,
+        pat: PatId,
+        scrutinee: ExprId,
+        then_stmts: IdRange,
+        else_stmts: IdRange,
+        expected: Option<TypeId>,
+    ) -> TypeId {
+        let sty = self.check_expr(scrutinee, None);
+        self.scope_depth += 1;
+        let mark = self.scopes.len();
+        // `expr.if-let.handles`: bare `if row in opt_expr:` unwraps `Option[T]`!
+        let bind_ty = if matches!(self.ast.pat(pat).kind, PatKind::Ident(_)) {
+            match self.tmeta(sty).kind {
+                TypeKind::Option(inner) => inner,
+                _ => sty,
+            }
+        } else {
+            sty
+        };
+        self.bind_pattern(pat, bind_ty);
+        let tt = self.check_block(then_stmts, expected);
+        self.scopes.truncate(mark);
+        self.scope_depth -= 1;
+
+        if else_stmts.len == 0 {
+            TypeId::VOID
+        } else {
+            let et = self.check_block(else_stmts, expected.or(Some(tt)));
+            if tt == TypeId::NEVER {
+                et
+            } else if et == TypeId::NEVER {
+                tt
+            } else {
+                tt
+            }
+        }
+    }
+
+    fn check_match(
+        &mut self,
+        scrutinee: ExprId,
+        arms: IdRange,
+        expected: Option<TypeId>,
+        span: Span,
+    ) -> TypeId {
+        let sty = self.check_expr(scrutinee, None);
+        let astart = arms.start as usize;
+        let alen = arms.len as usize;
+        let mut has_wildcard = false;
+        let mut cov_arr = [SymId::INVALID; 16];
+        let mut cov_len = 0usize;
+        let mut cov_extra: Vec<SymId> = Vec::new();
+        let mut covered_bools = [false; 2];
+        let mut result_ty = expected;
+
+        for i in 0..alen {
+            let arm = self.ast.match_arms[astart + i];
+            self.scope_depth += 1;
+            let mark = self.scopes.len();
+            self.bind_pattern(arm.pat, sty);
+            if let Some(g) = arm.guard {
+                self.check_expr(g, Some(TypeId::BOOL));
+            } else {
+                self.record_pattern_coverage(
+                    arm.pat,
+                    &mut has_wildcard,
+                    &mut cov_arr,
+                    &mut cov_len,
+                    &mut cov_extra,
+                    &mut covered_bools,
+                );
+            }
+            let aty = self.check_block(arm.body, result_ty);
+            if result_ty.is_none() && aty != TypeId::NEVER && aty != TypeId::ERROR {
+                result_ty = Some(aty);
+            }
+            self.scopes.truncate(mark);
+            self.scope_depth -= 1;
+        }
+
+        // `pat.exhaustiveness`: verify enum/Option/Result/bool exhaustiveness!
+        if !has_wildcard {
+            let has_cov = |sym: SymId| -> bool {
+                cov_arr[..cov_len].contains(&sym) || cov_extra.contains(&sym)
+            };
+            let has_cov_name = |name: &str| -> bool {
+                cov_arr[..cov_len]
+                    .iter()
+                    .chain(cov_extra.iter())
+                    .any(|s| self.interner.resolve_sym(*s) == name)
+            };
+            let missing_err: Option<String> = match &self.tmeta(sty).kind {
+                TypeKind::Enum(em) => em.variants.iter().find(|v| !has_cov(v.name)).map(|v| {
+                    let vname = self.index.interner.resolve(v.name);
+                    format!("non-exhaustive `match`: missing variant `{vname}`")
+                }),
+                TypeKind::Option(_) => {
+                    if !(has_cov_name("Some") && has_cov_name("None")) {
+                        Some("non-exhaustive `match` on `Option[T]`".to_string())
+                    } else {
+                        None
                     }
-                    if !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
-                        self.push_error_at(src, self.expr_span(arena, args[1]), format!("{} index must be an integer, found {:?}", name, arg_tys[1]));
+                }
+                TypeKind::Result(..) => {
+                    if !(has_cov_name("Ok") && has_cov_name("Err")) {
+                        Some("non-exhaustive `match` on `Result[T, E]`".to_string())
+                    } else {
+                        None
                     }
                 }
-            }
-            "print_i64" => {
-                if check_arity(self, 1, "val: int") && !arg_tys[0].is_integer() && arg_tys[0] != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("print_i64 expects an integer, found {:?}", arg_tys[0]));
-                }
-            }
-            "print_f64" | "print_f32" => {
-                if check_arity(self, 1, "val: float") && !arg_tys[0].is_float() && arg_tys[0] != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects a float, found {:?}", name, arg_tys[0]));
-                }
-            }
-            "print_str" => {
-                if check_arity(self, 2, "s: str, len: int") {
-                    if arg_tys[0] != SemType::Str && arg_tys[0] != SemType::Error {
-                        self.push_error_at(src, self.expr_span(arena, args[0]), format!("print_str expects a string as first argument, found {:?}", arg_tys[0]));
-                    }
-                    if !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
-                        self.push_error_at(src, self.expr_span(arena, args[1]), format!("print_str length must be an integer, found {:?}", arg_tys[1]));
+                TypeKind::Primitive if sty == TypeId::BOOL => {
+                    if !(covered_bools[0] && covered_bools[1]) {
+                        Some("non-exhaustive `match` on `bool`".to_string())
+                    } else {
+                        None
                     }
                 }
+                _ => None,
+            };
+            if let Some(msg) = missing_err {
+                self.diags.error(span, "pat.exhaustiveness", msg);
             }
-            "clock_cycles" | "neolang_clock_cycles" | "clock_nanos" | "neolang_clock_nanos" | "clock_frequency" | "neolang_clock_frequency" | "timer_overhead" | "neolang_timer_overhead" | "profile_start" | "profile_stop" | "profile_dump_summary" | "profile_is_active" | "neolang_profile_is_active" | "profile_exit" => {
-                if !args.is_empty() {
-                    self.push_error_at(src, span, format!("{} expects 0 arguments, found {}", name, args.len()));
-                }
+        }
+
+        result_ty.unwrap_or(TypeId::VOID)
+    }
+
+    fn bind_pattern(&mut self, pid: PatId, scrutinee_ty: TypeId) {
+        let pat = self.ast.pat(pid).clone();
+        match pat.kind {
+            PatKind::Ident(sym) => {
+                let lid = LocalId(self.out.locals.len() as u32);
+                self.out.locals.push(LocalInfo {
+                    name: sym,
+                    ty: scrutinee_ty,
+                    is_mut: false,
+                    is_param: false,
+                    needs_drop_flag: false,
+                    slice_origin: None,
+                    span: pat.span,
+                });
+                self.move_states.push(MoveState::Live);
+                self.scopes.push((sym, lid));
             }
-            "profile_dump_chrome_trace" | "profile_dump_flamegraph" | "profile_enter" => {
-                if check_arity(self, 1, "label_or_path: str") && arg_tys[0] != SemType::Str && arg_tys[0] != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects a string argument, found {:?}", name, arg_tys[0]));
-                }
-            }
-            "reflect_print" => {
-                if check_arity(self, 2, "target, type_id") && !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("reflect_print type_id must be an integer, found {:?}", arg_tys[1]));
-                }
-            }
-            "reflect_get" | "reflect_field_ptr" => {
-                if check_arity(self, 3, "target, type_id, field_index") {
-                    if !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
-                        self.push_error_at(src, self.expr_span(arena, args[1]), format!("{} type_id must be an integer, found {:?}", name, arg_tys[1]));
+            PatKind::Call(first, second, sub_range) => {
+                let vname_sym = second.unwrap_or(first);
+                let vname = self.interner.resolve_sym(vname_sym);
+                let mut payload_arr = [TypeId::ERROR; 8];
+                let mut payload_len = 0usize;
+                match &self.tmeta(scrutinee_ty).kind {
+                    TypeKind::Option(t) if vname == "Some" => {
+                        payload_arr[0] = *t;
+                        payload_len = 1;
                     }
-                    if !arg_tys[2].is_integer() && arg_tys[2] != SemType::Error {
-                        self.push_error_at(src, self.expr_span(arena, args[2]), format!("{} field index must be an integer, found {:?}", name, arg_tys[2]));
+                    TypeKind::Result(ok, _) if vname == "Ok" => {
+                        payload_arr[0] = *ok;
+                        payload_len = 1;
                     }
+                    TypeKind::Result(_, err) if vname == "Err" => {
+                        payload_arr[0] = *err;
+                        payload_len = 1;
+                    }
+                    TypeKind::Enum(em) => {
+                        if let Some(v) = em.variants.iter().find(|v| v.name == vname_sym) {
+                            payload_len = v.payload.len().min(8);
+                            payload_arr[..payload_len].copy_from_slice(&v.payload[..payload_len]);
+                        }
+                    }
+                    _ => {}
+                }
+                let sstart = sub_range.start as usize;
+                let slen = sub_range.len as usize;
+                for i in 0..slen {
+                    let sp = self.ast.pat_ids[sstart + i];
+                    let pt = if i < payload_len {
+                        payload_arr[i]
+                    } else {
+                        TypeId::ERROR
+                    };
+                    self.bind_pattern(sp, pt);
                 }
             }
-            "reflect_set" => {
-                if check_arity(self, 4, "target, type_id, field_index, value") {
-                    if !arg_tys[1].is_integer() && arg_tys[1] != SemType::Error {
-                        self.push_error_at(src, self.expr_span(arena, args[1]), format!("reflect_set type_id must be an integer, found {:?}", arg_tys[1]));
-                    }
-                    if !arg_tys[2].is_integer() && arg_tys[2] != SemType::Error {
-                        self.push_error_at(src, self.expr_span(arena, args[2]), format!("reflect_set field index must be an integer, found {:?}", arg_tys[2]));
-                    }
-                }
+            PatKind::Or(alts) => {
+                let first = self.ast.pat_ids[alts.as_usize()][0];
+                self.bind_pattern(first, scrutinee_ty);
             }
             _ => {}
         }
     }
 
-    pub fn infer_math_intrinsic(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        intrinsic: MathIntrinsic,
-        span: (u32, u32),
-        args: &[ExprId],
-    ) -> SemType {
-        match intrinsic {
-            MathIntrinsic::Sqrt => {
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("sqrt expects 1 argument, found {}", args.len()));
-                    return SemType::Error;
-                }
-                let ty = self.infer_expr_type(sema, arena, src, args[0]);
-                if ty == SemType::Error {
-                    return SemType::Error;
-                }
-                if ty.is_float() {
-                    ty
-                } else if ty.is_integer() {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("sqrt expects f32 or f64, found {:?} (cast to float, e.g. 'x as f64')", ty));
-                    SemType::Error
-                } else {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("sqrt expects f32 or f64, found {:?}", ty));
-                    SemType::Error
-                }
-            }
-            MathIntrinsic::Abs => {
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("abs expects 1 argument, found {}", args.len()));
-                    return SemType::Error;
-                }
-                let ty = self.infer_expr_type(sema, arena, src, args[0]);
-                if ty == SemType::Error {
-                    return SemType::Error;
-                }
-                if ty.is_signed_int() || ty.is_float() {
-                    ty
-                } else if ty.is_integer() {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("abs expects signed numeric type, found unsigned type {:?} (abs is unnecessary for unsigned values)", ty));
-                    SemType::Error
-                } else {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("abs expects signed numeric type (i8..i64, f32, f64), found {:?}", ty));
-                    SemType::Error
-                }
-            }
-            MathIntrinsic::Min | MathIntrinsic::Max => {
-                let name = if intrinsic == MathIntrinsic::Min { "min" } else { "max" };
-                if args.len() != 2 {
-                    let hint = match args.len() {
-                        0 => format!(" (note: 'col.{}()' is only for table column reductions)", name),
-                        n if n > 2 => format!(" (hint: chain calls like 'a.{}(b).{}(c)')", name, name),
-                        _ => String::new(),
-                    };
-                    self.push_error_at(src, span, format!("{} expects 2 arguments, found {}{}", name, args.len(), hint));
-                    return SemType::Error;
-                }
-                let ty0 = self.infer_expr_type(sema, arena, src, args[0]);
-                let ty1 = self.infer_expr_type(sema, arena, src, args[1]);
-                if ty0 == SemType::Error || ty1 == SemType::Error {
-                    return SemType::Error;
-                }
-                if !ty0.is_numeric() {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} operand must be numeric, found {:?}", name, ty0));
-                    return SemType::Error;
-                }
-                if ty0 != ty1 {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in {}: expected {:?}, found {:?} (cast with 'as {:?}')", name, ty0, ty1, ty0));
-                    return SemType::Error;
-                }
-                ty0
-            }
-            MathIntrinsic::Clamp => {
-                if args.len() != 3 {
-                    self.push_error_at(src, span, format!("clamp expects 3 arguments (val, low, high), found {} (or 'val.clamp(low, high)')", args.len()));
-                    return SemType::Error;
-                }
-                let ty0 = self.infer_expr_type(sema, arena, src, args[0]);
-                let ty1 = self.infer_expr_type(sema, arena, src, args[1]);
-                let ty2 = self.infer_expr_type(sema, arena, src, args[2]);
-                if ty0 == SemType::Error || ty1 == SemType::Error || ty2 == SemType::Error {
-                    return SemType::Error;
-                }
-                if !ty0.is_numeric() {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("clamp operand must be numeric, found {:?}", ty0));
-                    return SemType::Error;
-                }
-                if ty0 != ty1 {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in clamp 'low' bound: expected {:?}, found {:?} (cast with 'as {:?}')", ty0, ty1, ty0));
-                    return SemType::Error;
-                }
-                if ty0 != ty2 {
-                    self.push_error_at(src, self.expr_span(arena, args[2]), format!("Type mismatch in clamp 'high' bound: expected {:?}, found {:?} (cast with 'as {:?}')", ty0, ty2, ty0));
-                    return SemType::Error;
-                }
-                ty0
-            }
-            MathIntrinsic::Sin
-            | MathIntrinsic::Cos
-            | MathIntrinsic::Tan
-            | MathIntrinsic::Asin
-            | MathIntrinsic::Acos
-            | MathIntrinsic::Atan => {
-                let name = match intrinsic {
-                    MathIntrinsic::Sin => "sin",
-                    MathIntrinsic::Cos => "cos",
-                    MathIntrinsic::Tan => "tan",
-                    MathIntrinsic::Asin => "asin",
-                    MathIntrinsic::Acos => "acos",
-                    MathIntrinsic::Atan => "atan",
-                    _ => unreachable!(),
-                };
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("{} expects 1 argument (angle in radians), found {}", name, args.len()));
-                    return SemType::Error;
-                }
-                let ty = self.infer_expr_type(sema, arena, src, args[0]);
-                if ty == SemType::Error {
-                    return SemType::Error;
-                }
-                if ty.is_float() {
-                    ty
-                } else if ty.is_integer() {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects f32 or f64 (in radians), found {:?} (cast to float, e.g. 'x as f64')", name, ty));
-                    SemType::Error
-                } else {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects f32 or f64, found {:?}", name, ty));
-                    SemType::Error
-                }
-            }
-            MathIntrinsic::Atan2 => {
-                if args.len() != 2 {
-                    self.push_error_at(src, span, format!("atan2 expects 2 arguments (y, x), found {}", args.len()));
-                    return SemType::Error;
-                }
-                let ty0 = self.infer_expr_type(sema, arena, src, args[0]);
-                let ty1 = self.infer_expr_type(sema, arena, src, args[1]);
-                if ty0 == SemType::Error || ty1 == SemType::Error {
-                    return SemType::Error;
-                }
-                if !ty0.is_float() {
-                    let hint = if ty0.is_integer() { " (cast to float, e.g. 'y as f64')" } else { "" };
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("atan2 operand must be f32 or f64, found {:?}{}", ty0, hint));
-                    return SemType::Error;
-                }
-                if ty0 != ty1 {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Type mismatch in atan2: expected {:?}, found {:?} (cast with 'as {:?}')", ty0, ty1, ty0));
-                    return SemType::Error;
-                }
-                ty0
-            }
-            MathIntrinsic::SinCos => {
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("sincos expects 1 argument (angle in radians), found {}", args.len()));
-                    return SemType::Error;
-                }
-                let ty = self.infer_expr_type(sema, arena, src, args[0]);
-                if ty == SemType::Error {
-                    return SemType::Error;
-                }
-                if ty.is_float() {
-                    ty
-                } else if ty.is_integer() {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("sincos expects f32 or f64 (in radians), found {:?} (cast to float, e.g. 'x as f64')", ty));
-                    SemType::Error
-                } else {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("sincos expects f32 or f64, found {:?}", ty));
-                    SemType::Error
-                }
-            }
-        }
-    }
-
-    pub fn infer_len_intrinsic(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        span: (u32, u32),
-        args: &[ExprId],
-    ) -> SemType {
-        let iname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-        if args.len() != 1 {
-            self.push_error_at(src, span, format!("Built-in function '{}' expects 1 argument, found {}", iname, args.len()));
-            return SemType::Error;
-        }
-        let ty = self.infer_expr_type(sema, arena, src, args[0]);
-        if ty == SemType::Error {
-            return SemType::Error;
-        }
-        match ty {
-            SemType::Str | SemType::Slice(_) | SemType::Table(_) | SemType::View(_) => SemType::I32,
-            SemType::Struct(sid) => {
-                if (sid as usize) < sema.structs.len() {
-                    let sdef = &sema.structs[sid as usize];
-                    if let Some(f) = sdef.fields.iter().find(|f| f.name.as_ref() == "len") {
-                        return f.ty;
-                    }
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("Built-in function '{}' cannot be applied to struct '{}' without a 'len' field", iname, sdef.name));
-                    return SemType::Error;
-                }
-                SemType::I32
-            }
-            other => {
-                self.push_error_at(src, self.expr_span(arena, args[0]), format!("Built-in function '{}' expects an argument of type str, slice, table, or struct with len field, found {:?}", iname, other));
-                SemType::Error
-            }
-        }
-    }
-
-    pub fn resolve_reflect_target(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        expr_id: ExprId,
-    ) -> SemType {
-        if let ExprKind::Ident(s, l) = arena.exprs[expr_id.0 as usize] {
-            let name = &src[s as usize..s as usize + l as usize];
-            if let Some(ty) = sema.resolve_type_name(name) {
-                return ty;
-            }
-            if let Some(&sid) = sema.struct_map.get(name) {
-                return SemType::Struct(sid);
-            }
-            if let Some(&eid) = sema.enum_map.get(name) {
-                return SemType::Enum(eid);
-            }
-            if let Some(&fid) = sema.flag_map.get(name) {
-                return SemType::Flags(fid);
-            }
-            if let Some(&tid) = sema.table_map.get(name) {
-                return SemType::Table(tid);
-            }
-        }
-        self.infer_expr_type(sema, arena, src, expr_id)
-    }
-
-    pub fn infer_reflect_intrinsic(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        intrinsic: ReflectIntrinsic,
-        span: (u32, u32),
-        args: &[ExprId],
-    ) -> SemType {
-        let iname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-        if args.is_empty() {
-            self.push_error_at(src, span, format!("Reflection intrinsic '{}' expects at least 1 argument", iname));
-            return SemType::Error;
-        }
-        let target_ty = self.resolve_reflect_target(sema, arena, src, args[0]);
-        if target_ty == SemType::Error {
-            return SemType::Error;
-        }
-
-        match intrinsic {
-            ReflectIntrinsic::TypeName => {
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("type_name expects 1 argument, found {}", args.len()));
-                    return SemType::Error;
-                }
-                SemType::Str
-            }
-            ReflectIntrinsic::TypeId | ReflectIntrinsic::SizeOf | ReflectIntrinsic::AlignOf => {
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("{} expects 1 argument, found {}", iname, args.len()));
-                    return SemType::Error;
-                }
-                SemType::I32
-            }
-            ReflectIntrinsic::FieldCount => {
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("field_count expects 1 argument, found {}", args.len()));
-                    return SemType::Error;
-                }
-                if !matches!(target_ty, SemType::Struct(_) | SemType::Table(_)) {
-                    self.push_error_at(src, span, format!("field_count expects struct or table, found {:?}", target_ty));
-                    return SemType::Error;
-                }
-                SemType::I32
-            }
-            ReflectIntrinsic::FieldName => {
-                if args.len() != 2 {
-                    self.push_error_at(src, span, format!("field_name expects 2 arguments (target, index), found {}", args.len()));
-                    return SemType::Error;
-                }
-                if !matches!(target_ty, SemType::Struct(_) | SemType::Table(_)) {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("field_name expects struct or table target, found {:?}", target_ty));
-                    return SemType::Error;
-                }
-                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
-                if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Field index must be an integer, found {:?}", idx_ty));
-                    return SemType::Error;
-                }
-                SemType::Str
-            }
-            ReflectIntrinsic::FieldOffset | ReflectIntrinsic::FieldType => {
-                if args.len() != 2 {
-                    self.push_error_at(src, span, format!("{} expects 2 arguments (target, index), found {}", iname, args.len()));
-                    return SemType::Error;
-                }
-                if !matches!(target_ty, SemType::Struct(_) | SemType::Table(_)) {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("{} expects struct or table target, found {:?}", iname, target_ty));
-                    return SemType::Error;
-                }
-                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
-                if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Field index must be an integer, found {:?}", idx_ty));
-                    return SemType::Error;
-                }
-                SemType::I32
-            }
-            ReflectIntrinsic::FieldsOf => {
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("fields_of expects 1 argument, found {}", args.len()));
-                    return SemType::Error;
-                }
-                match target_ty {
-                    SemType::Struct(sid) => SemType::FieldRef(sid),
-                    _ => {
-                        self.push_error_at(src, span, format!("fields_of expects a struct type or instance, found {:?}", target_ty));
-                        SemType::Error
-                    }
-                }
-            }
-            ReflectIntrinsic::VariantCount => {
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("variant_count expects 1 argument, found {}", args.len()));
-                    return SemType::Error;
-                }
-                if !matches!(target_ty, SemType::Enum(_) | SemType::Flags(_)) {
-                    self.push_error_at(src, span, format!("variant_count expects enum or flags, found {:?}", target_ty));
-                    return SemType::Error;
-                }
-                SemType::I32
-            }
-            ReflectIntrinsic::VariantName => {
-                if args.len() != 2 {
-                    self.push_error_at(src, span, format!("variant_name expects 2 arguments (target, index), found {}", args.len()));
-                    return SemType::Error;
-                }
-                if !matches!(target_ty, SemType::Enum(_) | SemType::Flags(_)) {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("variant_name expects enum or flags target, found {:?}", target_ty));
-                    return SemType::Error;
-                }
-                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
-                if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Variant index must be an integer, found {:?}", idx_ty));
-                    return SemType::Error;
-                }
-                SemType::Str
-            }
-            ReflectIntrinsic::VariantValue => {
-                if args.len() != 2 {
-                    self.push_error_at(src, span, format!("variant_value expects 2 arguments (target, index), found {}", args.len()));
-                    return SemType::Error;
-                }
-                if !matches!(target_ty, SemType::Enum(_) | SemType::Flags(_)) {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("variant_value expects enum or flags target, found {:?}", target_ty));
-                    return SemType::Error;
-                }
-                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
-                if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Variant index must be an integer, found {:?}", idx_ty));
-                    return SemType::Error;
-                }
-                SemType::I64
-            }
-            ReflectIntrinsic::ColumnCount => {
-                if args.len() != 1 {
-                    self.push_error_at(src, span, format!("column_count expects 1 argument, found {}", args.len()));
-                    return SemType::Error;
-                }
-                if !matches!(target_ty, SemType::Table(_)) {
-                    self.push_error_at(src, span, format!("column_count expects table, found {:?}", target_ty));
-                    return SemType::Error;
-                }
-                SemType::I32
-            }
-            ReflectIntrinsic::ColumnName => {
-                if args.len() != 2 {
-                    self.push_error_at(src, span, format!("column_name expects 2 arguments (target, index), found {}", args.len()));
-                    return SemType::Error;
-                }
-                if !matches!(target_ty, SemType::Table(_)) {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("column_name expects table target, found {:?}", target_ty));
-                    return SemType::Error;
-                }
-                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
-                if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Column index must be an integer, found {:?}", idx_ty));
-                    return SemType::Error;
-                }
-                SemType::Str
-            }
-            ReflectIntrinsic::ColumnSize => {
-                if args.len() != 2 {
-                    self.push_error_at(src, span, format!("column_size expects 2 arguments (target, index), found {}", args.len()));
-                    return SemType::Error;
-                }
-                if !matches!(target_ty, SemType::Table(_)) {
-                    self.push_error_at(src, self.expr_span(arena, args[0]), format!("column_size expects table target, found {:?}", target_ty));
-                    return SemType::Error;
-                }
-                let idx_ty = self.infer_expr_type(sema, arena, src, args[1]);
-                if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                    self.push_error_at(src, self.expr_span(arena, args[1]), format!("Column index must be an integer, found {:?}", idx_ty));
-                    return SemType::Error;
-                }
-                SemType::I32
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub fn infer_expr_type(&mut self, sema: &Sema, arena: &AstArena, src: &str, expr_id: ExprId) -> SemType {
-        self.infer_expr_type_with_expected(sema, arena, src, expr_id, None)
-    }
-
-    pub fn infer_expr_type_with_expected(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        expr_id: ExprId,
-        expected_ty: Option<SemType>,
-    ) -> SemType {
-        if (expr_id.0 as usize) >= arena.exprs.len() {
-            return SemType::Error;
-        }
-        match arena.exprs[expr_id.0 as usize] {
-            ExprKind::IntLit(val) => {
-                if let Some(exp) = expected_ty {
-                    match exp {
-                        SemType::U8 if (0..=u8::MAX as i128).contains(&val) => return SemType::U8,
-                        SemType::U16 if (0..=u16::MAX as i128).contains(&val) => return SemType::U16,
-                        SemType::U32 if (0..=u32::MAX as i128).contains(&val) => return SemType::U32,
-                        SemType::U64 if val >= 0 => return SemType::U64,
-                        SemType::I8 if (i8::MIN as i128..=i8::MAX as i128).contains(&val) => return SemType::I8,
-                        SemType::I16 if (i16::MIN as i128..=i16::MAX as i128).contains(&val) => return SemType::I16,
-                        SemType::I32 if (i32::MIN as i128..=i32::MAX as i128).contains(&val) => return SemType::I32,
-                        SemType::I64 if (i64::MIN as i128..=i64::MAX as i128).contains(&val) => return SemType::I64,
-                        SemType::F32 => return SemType::F32,
-                        SemType::F64 => return SemType::F64,
-                        SemType::Flags(fid) => {
-                            if (fid as usize) < sema.flags.len() {
-                                let uty = sema.flags[fid as usize].underlying_ty;
-                                let fits = match uty {
-                                    SemType::U8 => (0..=u8::MAX as i128).contains(&val),
-                                    SemType::U16 => (0..=u16::MAX as i128).contains(&val),
-                                    SemType::U32 => (0..=u32::MAX as i128).contains(&val),
-                                    SemType::I8 => (i8::MIN as i128..=i8::MAX as i128).contains(&val),
-                                    SemType::I16 => (i16::MIN as i128..=i16::MAX as i128).contains(&val),
-                                    SemType::I32 => (i32::MIN as i128..=i32::MAX as i128).contains(&val),
-                                    _ => true,
-                                };
-                                if fits {
-                                    return SemType::Flags(fid);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if val >= i32::MIN as i128 && val <= i32::MAX as i128 {
-                    SemType::I32
-                } else if val >= 0 && val <= u32::MAX as i128 {
-                    SemType::U32
-                } else if val >= i64::MIN as i128 && val <= i64::MAX as i128 {
-                    SemType::I64
-                } else {
-                    SemType::U64
-                }
-            }
-            ExprKind::FloatLit(_) => {
-                if expected_ty == Some(SemType::F64) {
-                    SemType::F64
-                } else {
-                    SemType::F32
-                }
-            }
-            ExprKind::StringLit(_, _) => SemType::Str,
-            ExprKind::BoolLit(_) => SemType::Bool,
-            ExprKind::Ident(s, l) => {
-                let name = &src[s as usize..s as usize + l as usize];
-                if let Some(idx) = self.find_var(src, name) {
-                    if self.vars[idx].state == VarState::Moved {
-                        self.push_error_at(src, (s, l), format!("Use of moved value: {}", name));
-                    } else if self.vars[idx].state == VarState::ConditionallyMoved {
-                        self.push_error_at(src, (s, l), format!("Use of conditionally moved value: {}", name));
-                    }
-                    self.vars[idx].ty
-                } else if let Some(&cid) = sema.const_map.get(name) {
-                    sema.constants[cid as usize].ty
-                } else if let Some(&_fid) = sema.fn_map.get(name) {
-                    self.push_error_at(src, (s, l), format!("Function '{}' cannot be used as a value without calling it", name));
-                    SemType::Error
-                } else if let Some(&_sid) = sema.struct_map.get(name) {
-                    self.push_error_at(src, (s, l), format!("Struct '{}' cannot be used as a value; instantiate it via '{}(...)'", name, name));
-                    SemType::Error
-                } else if let Some(&_eid) = sema.enum_map.get(name) {
-                    self.push_error_at(src, (s, l), format!("Enum '{}' cannot be used as a value; construct a variant via '{}.<variant>(...)'", name, name));
-                    SemType::Error
-                } else if let Some(&_tid) = sema.table_map.get(name) {
-                    self.push_error_at(src, (s, l), format!("Table '{}' cannot be used as a value; instantiate it via '{}(...)'", name, name));
-                    SemType::Error
-                } else if is_runtime_builtin(name) {
-                    self.push_error_at(src, (s, l), format!("Builtin '{}' cannot be used as a value without calling it", name));
-                    SemType::Error
-                } else {
-                    self.push_error_at(src, (s, l), format!("Cannot find value '{}' in this scope", name));
-                    SemType::Error
-                }
-            }
-            ExprKind::Binary(op, lhs, rhs) => {
-                let is_lhs_lit = matches!(arena.exprs[lhs.0 as usize], ExprKind::IntLit(_) | ExprKind::FloatLit(_));
-                let is_rhs_lit = matches!(arena.exprs[rhs.0 as usize], ExprKind::IntLit(_) | ExprKind::FloatLit(_));
-                let (l_ty, r_ty) = if !is_lhs_lit && is_rhs_lit {
-                    let l = self.infer_expr_type(sema, arena, src, lhs);
-                    let exp = if l != SemType::Void && l != SemType::Error { Some(l) } else { expected_ty };
-                    let r = self.infer_expr_type_with_expected(sema, arena, src, rhs, exp);
-                    (l, r)
-                } else if is_lhs_lit && !is_rhs_lit {
-                    let r = self.infer_expr_type(sema, arena, src, rhs);
-                    let exp = if r != SemType::Void && r != SemType::Error { Some(r) } else { expected_ty };
-                    let l = self.infer_expr_type_with_expected(sema, arena, src, lhs, exp);
-                    (l, r)
-                } else {
-                    let l = self.infer_expr_type_with_expected(sema, arena, src, lhs, expected_ty);
-                    let r = self.infer_expr_type_with_expected(sema, arena, src, rhs, expected_ty);
-                    (l, r)
-                };
-                if l_ty == SemType::Error || r_ty == SemType::Error {
-                    return SemType::Error;
-                }
-                let span = self.expr_span(arena, expr_id);
-                if (matches!(l_ty, SemType::Slice(_)) || matches!(r_ty, SemType::Slice(_))) && !matches!(op, BinaryOp::Range) {
-                    self.push_error_at(src, span, format!("Binary operation {:?} is not allowed on slice type", op));
-                    return SemType::Error;
-                }
-                if matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr) {
-                    if l_ty != SemType::Bool || r_ty != SemType::Bool {
-                        self.push_error_at(src, span, format!("Logical operator '{:?}' requires Bool operands, found {:?} and {:?}", op, l_ty, r_ty));
-                        return SemType::Error;
-                    }
-                    return SemType::Bool;
-                }
-                if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr) {
-                    let is_l_int = matches!(l_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
-                    let is_r_int = matches!(r_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
-                    if !is_l_int || !is_r_int {
-                        self.push_error_at(src, span, format!("Bitwise operator '{:?}' requires integer or flag operands, found {:?} and {:?}", op, l_ty, r_ty));
-                        return SemType::Error;
-                    }
-                    if let SemType::Flags(fid) = l_ty {
-                        return SemType::Flags(fid);
-                    } else if let SemType::Flags(fid) = r_ty {
-                        return SemType::Flags(fid);
-                    } else if l_ty == SemType::I64 || r_ty == SemType::I64 || l_ty == SemType::U64 || r_ty == SemType::U64 {
-                        return SemType::I64;
-                    } else if l_ty == SemType::U32 || r_ty == SemType::U32 {
-                        return SemType::U32;
-                    } else {
-                        return SemType::I32;
-                    }
-                }
-                // Check SIMD scalar broadcast operations (e.g. rect * 2.0 or 2.0 * rect, rect / 2.0)
-                if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
-                    if let SemType::Struct(sid) = l_ty {
-                        let sdef = &sema.structs[sid as usize];
-                        if sdef.is_simd && sdef.simd_lane_type == Some(r_ty) {
-                            return l_ty;
-                        }
-                    }
-                    if let SemType::Struct(sid) = r_ty {
-                        let sdef = &sema.structs[sid as usize];
-                        if sdef.is_simd && sdef.simd_lane_type == Some(l_ty) && op == BinaryOp::Mul {
-                            return r_ty;
-                        }
-                    }
-                }
-
-                if !self.types_compatible(sema, l_ty, r_ty) && !self.types_compatible(sema, r_ty, l_ty) {
-                    self.push_error_at(src, span, format!("Mismatched operand types for '{:?}': expected {:?}, found {:?}", op, l_ty, r_ty));
-                    return SemType::Error;
-                }
-
-                // Check struct operations
-                if let SemType::Struct(sid) = l_ty {
-                    let sdef = &sema.structs[sid as usize];
-                    if sdef.is_simd {
-                        match op {
-                            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                                return l_ty;
-                            }
-                            BinaryOp::Eq | BinaryOp::NotEq => {
-                                return SemType::Bool;
-                            }
-                            _ => {
-                                self.push_error_at(
-                                    src,
-                                    span,
-                                    format!("Binary operator '{:?}' is not supported for @simd struct '{}'", op, sdef.name),
-                                );
-                                return SemType::Error;
-                            }
-                        }
-                    } else if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
-                        self.push_error_at(
-                            src,
-                            span,
-                            format!("Binary operator '{:?}' is not supported for struct '{}'", op, sdef.name),
-                        );
-                        return SemType::Error;
-                    }
-                }
-                match op {
-                    BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
-                        SemType::Bool
-                    }
-                    _ => {
-                        let is_l_int = matches!(l_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
-                        let is_r_int = matches!(r_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
-                        if is_l_int && is_r_int {
-                            if l_ty == SemType::I64 || r_ty == SemType::I64 || l_ty == SemType::U64 || r_ty == SemType::U64 {
-                                SemType::I64
-                            } else if l_ty == SemType::U32 || r_ty == SemType::U32 {
-                                SemType::U32
-                            } else {
-                                SemType::I32
-                            }
-                        } else if l_ty == SemType::F64 || r_ty == SemType::F64 {
-                            SemType::F64
-                        } else if l_ty == SemType::F32 || r_ty == SemType::F32 {
-                            SemType::F32
-                        } else {
-                            l_ty
-                        }
-                    }
-                }
-            }
-            ExprKind::Unary(op, sub) => {
-                let sub_ty = self.infer_expr_type_with_expected(sema, arena, src, sub, expected_ty);
-                if sub_ty == SemType::Error {
-                    return SemType::Error;
-                }
-                let span = self.expr_span(arena, expr_id);
-                match op {
-                    UnaryOp::Not => {
-                        if sub_ty != SemType::Bool && !matches!(sub_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
-                            self.push_error_at(src, span, format!("Cannot apply 'not' to type {:?}", sub_ty));
-                            SemType::Error
-                        } else {
-                            sub_ty
-                        }
-                    }
-                    UnaryOp::Neg => {
-                        if !matches!(sub_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::F32 | SemType::F64) {
-                            self.push_error_at(src, span, format!("Cannot negate non-numeric type {:?}", sub_ty));
-                            SemType::Error
-                        } else {
-                            sub_ty
-                        }
-                    }
-                    UnaryOp::BitNot => {
-                        let is_sub_int = matches!(sub_ty, SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::I8 | SemType::I16 | SemType::Flags(_));
-                        if !is_sub_int {
-                            self.push_error_at(src, span, format!("Cannot apply '~' to non-integer type {:?}", sub_ty));
-                            SemType::Error
-                        } else {
-                            sub_ty
-                        }
-                    }
-                    UnaryOp::Ref | UnaryOp::Mut => sub_ty,
-                }
-            }
-            ExprKind::Path(spans) => {
-                let slice = arena.span_slice(spans);
-                if slice.len() == 1 {
-                    let first = &slice[0];
-                    let name = &src[first.0 as usize..first.0 as usize + first.1 as usize];
-                    if let Some(idx) = self.find_var(src, name) {
-                        self.vars[idx].ty
-                    } else if let Some(&eid) = sema.enum_map.get(name) {
-                        SemType::Enum(eid)
-                    } else if let Some(&fid) = sema.flag_map.get(name) {
-                        SemType::Flags(fid)
-                    } else if let Some(&sid) = sema.struct_map.get(name) {
-                        SemType::Struct(sid)
-                    } else if let Some(&tid) = sema.table_map.get(name) {
-                        SemType::Table(tid)
-                    } else {
-                        self.push_error_at(src, *first, format!("Cannot find symbol '{}' in this scope", name));
-                        SemType::Error
-                    }
-                } else if slice.len() == 2 {
-                    let name0 = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                    let name1 = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                    let combined = format!("{}.{}", name0, name1);
-                    if let Some(&sid) = sema.struct_map.get(&combined) {
-                        SemType::Struct(sid)
-                    } else if let Some(&eid) = sema.enum_map.get(name0) {
-                        let edef = &sema.enums[eid as usize];
-                        if edef.variant_map.contains_key(name1) {
-                            SemType::Enum(eid)
-                        } else {
-                            self.push_error_at(src, slice[1], format!("Enum '{}' has no variant '{}'", name0, name1));
-                            SemType::Error
-                        }
-                    } else if let Some(&fid) = sema.flag_map.get(name0) {
-                        let fdef = &sema.flags[fid as usize];
-                        if fdef.variant_map.contains_key(name1) {
-                            SemType::Flags(fid)
-                        } else {
-                            self.push_error_at(src, slice[1], format!("Flags '{}' has no variant '{}'", name0, name1));
-                            SemType::Error
-                        }
-                    } else if let Some(idx) = self.find_var(src, name0) {
-                        let var_ty = self.vars[idx].ty;
-                        if let SemType::FieldRef(sid) = var_ty {
-                            match name1 {
-                                "name" => SemType::Str,
-                                "offset" | "size" => SemType::I32,
-                                "type_id" => SemType::U32,
-                                "value" => {
-                                    if (sid as usize) < sema.structs.len() && !sema.structs[sid as usize].fields.is_empty() {
-                                        let sdef = &sema.structs[sid as usize];
-                                        let first_ty = sdef.fields[0].ty;
-                                        if sdef.fields.iter().all(|f| f.ty == first_ty) {
-                                            first_ty
-                                        } else {
-                                            SemType::I64
-                                        }
-                                    } else {
-                                        SemType::I64
-                                    }
-                                }
-                                _ => {
-                                    self.push_error_at(src, slice[1], format!("Cannot access field '{}' on variable '{}' of type {:?}", name1, name0, var_ty));
-                                    SemType::Error
-                                }
-                            }
-                        } else {
-                            self.resolve_path_from_var(sema, src, idx, slice, name0)
-                        }
-                    } else {
-                        self.push_error_at(src, slice[0], format!("Unknown identifier '{}' in path '{}.{}'", name0, name0, name1));
-                        SemType::Error
-                    }
-                } else {
-                    let name0 = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                    if let Some(idx) = self.find_var(src, name0) {
-                        self.resolve_path_from_var(sema, src, idx, slice, name0)
-                    } else {
-                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("Unrecognized path expression with {} components", slice.len()));
-                        SemType::Error
-                    }
-                }
-            }
-            ExprKind::Call(callee, _) | ExprKind::NamedCall(callee, _) => {
-                if let ExprKind::Ident(s, l) = arena.exprs[callee.0 as usize] {
-                    let name = &src[s as usize..s as usize + l as usize];
-                    if sema.const_map.contains_key(name) {
-                        self.push_error_at(src, (s, l), format!("Cannot call constant '{}' as a function", name));
-                        return SemType::Error;
-                    }
-                }
-                if let Some(eid) = self.get_enum_id(sema, arena, src, callee) {
-                    self.push_error_at(src, self.expr_span(arena, callee), format!("Enum '{}' is not callable; construct a variant via '{}.<variant>(...)'", sema.enums[eid as usize].name, sema.enums[eid as usize].name));
-                    return SemType::Error;
-                }
-                if let ExprKind::FieldAccess(base, field_span) = arena.exprs[callee.0 as usize] {
-                    if let Some(eid) = self.get_enum_id(sema, arena, src, base) {
-                        let edef = &sema.enums[eid as usize];
-                        let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                        if let Some(&vidx) = edef.variant_map.get(fname) {
-                            let vdef = &edef.variants[vidx as usize];
-                            if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                                let actual_args = arena.expr_slice(args);
-                                if actual_args.len() != vdef.payload_types.len() {
-                                    self.push_error_at(src, self.expr_span(arena, expr_id), format!("Enum variant '{}.{}' expects {} arguments, found {}", edef.name, fname, vdef.payload_types.len(), actual_args.len()));
-                                }
-                                for (i, &arg) in actual_args.iter().enumerate() {
-                                    let exp_ty = vdef.payload_types.get(i).copied();
-                                    let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg, exp_ty);
-                                    if let Some(exp_ty) = exp_ty {
-                                        if !self.types_compatible(sema, arg_ty, exp_ty) {
-                                            self.push_error_at(src, self.expr_span(arena, arg), format!("Argument {} to variant '{}.{}' has type {:?}, expected {:?}", i + 1, edef.name, fname, arg_ty, exp_ty));
-                                        }
-                                    }
-                                }
-                            }
-                            return SemType::Enum(eid);
-                        } else {
-                            self.push_error_at(src, field_span, format!("Enum '{}' has no variant '{}'", edef.name, fname));
-                            return SemType::Error;
-                        }
-                    }
-                    let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                    let bname_opt = match arena.exprs[base.0 as usize] {
-                        ExprKind::Ident(bs, bl) => Some(&src[bs as usize..bs as usize + bl as usize]),
-                        ExprKind::Path(spans) => {
-                            let sl = arena.span_slice(spans);
-                            if sl.len() == 1 {
-                                Some(&src[sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize])
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(bname) = bname_opt {
-                        let combined = format!("{}.{}", bname, fname);
-                        if let Some(&sid) = sema.struct_map.get(&combined) {
-                            let sdef = &sema.structs[sid as usize];
-                            if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
-                                let named_slice = arena.named_arg_slice(named_args);
-                                let has_default = named_slice.iter().any(|a| a.name.1 > 0 && src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize].starts_with(".."));
-                                let mut provided_mask = 0u64;
-                                let mut pos_idx = 0usize;
-                                for a in named_slice {
-                                    if a.name.1 == 0 {
-                                        if let Some(f) = sdef.fields.get(pos_idx) {
-                                            let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, Some(f.ty));
-                                            if !self.types_compatible(sema, val_ty, f.ty) {
-                                                self.push_error_at(src, self.expr_span(arena, a.value), format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, val_ty));
-                                            }
-                                            if pos_idx < 64 {
-                                                provided_mask |= 1u64 << pos_idx;
-                                            }
-                                        } else {
-                                            self.push_error_at(src, self.expr_span(arena, a.value), format!("Too many positional arguments for struct '{}'", sdef.name));
-                                        }
-                                        pos_idx += 1;
-                                        continue;
-                                    }
-                                    let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
-                                    if aname.starts_with("..") {
-                                        let trimmed = aname.trim();
-                                        if trimmed != ".." && trimmed != "..default" {
-                                            self.push_error_at(src, a.name, format!("Unknown spread modifier '{}' in struct constructor (expected '..default' or '..')", trimmed));
-                                        }
-                                        continue;
-                                    }
-                                    if let Some(f) = sdef.get_field(aname) {
-                                        let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, Some(f.ty));
-                                        if !self.types_compatible(sema, val_ty, f.ty) {
-                                            self.push_error_at(src, a.name, format!("Field '{}' of struct '{}' expects {:?}, found {:?}", aname, sdef.name, f.ty, val_ty));
-                                        }
-                                        if let Some(idx) = sdef.fields.iter().position(|sf| sf.name.as_ref() == aname) {
-                                            if idx < 64 {
-                                                provided_mask |= 1u64 << idx;
-                                            }
-                                        }
-                                    } else {
-                                        self.push_error_at(src, a.name, format!("Struct '{}' has no field '{}'", sdef.name, aname));
-                                    }
-                                }
-                                if !has_default {
-                                    let all_mask = if sdef.fields.len() >= 64 { !0u64 } else { (1u64 << sdef.fields.len()) - 1 };
-                                    if provided_mask != all_mask {
-                                        for sf in &sdef.fields {
-                                            if let Some(idx) = sdef.fields.iter().position(|f| f.name == sf.name) {
-                                                if (provided_mask & (1u64 << idx)) == 0 {
-                                                    self.push_error_at(src, self.expr_span(arena, expr_id), format!("Field '{}' of struct '{}' not specified in constructor (specify all fields or use '..default')", sf.name, sdef.name));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            return SemType::Struct(sid);
-                        }
-                    }
-                }
-                if let ExprKind::Ident(cs, cl) = arena.exprs[callee.0 as usize] {
-                    let cname = &src[cs as usize..cs as usize + cl as usize];
-                    if let Some(&fid) = sema.fn_map.get(cname) {
-                        let fdef = &sema.functions[fid as usize];
-                        if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                            let arg_slice = arena.expr_slice(args);
-                            if arg_slice.len() != fdef.params.len() {
-                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Function '{}' expects {} arguments, found {}", cname, fdef.params.len(), arg_slice.len()));
-                            }
-                            let mut temporary_borrows = [0usize; 8];
-                            let mut temp_borrow_count = 0;
-                            for (i, &arg) in arg_slice.iter().enumerate() {
-                                let exp_ty = fdef.params.get(i).map(|p| p.1);
-                                let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg, exp_ty);
-                                if let Some(param) = fdef.params.get(i) {
-                                    if !self.types_compatible(sema, arg_ty, param.1) {
-                                        self.push_error_at(src, self.expr_span(arena, arg), format!("Argument {} to function '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, param.1));
-                                    }
-                                    let mode = param.2;
-                                    if let Some(root) = self.get_expr_root_ident(arena, src, arg) {
-                                        if let Some(vidx) = self.find_var(src, root) {
-                                            match mode {
-                                                PassMode::Own => {
-                                                    if let Err(e) = self.check_borrow_move(src, vidx) {
-                                                        self.push_error_at(src, self.expr_span(arena, arg), e);
-                                                    }
-                                                }
-                                                PassMode::BorrowMut => {
-                                                    if let Err(e) = self.check_borrow_mut(src, vidx) {
-                                                        self.push_error_at(src, self.expr_span(arena, arg), e);
-                                                    } else if temp_borrow_count < 8 {
-                                                        temporary_borrows[temp_borrow_count] = vidx;
-                                                        temp_borrow_count += 1;
-                                                    }
-                                                }
-                                                PassMode::Borrow => {
-                                                    if vidx < self.vars.len() {
-                                                        if self.vars[vidx].state == VarState::Moved {
-                                                            let vname = &src[self.vars[vidx].span.0 as usize..self.vars[vidx].span.0 as usize + self.vars[vidx].span.1 as usize];
-                                                            self.push_error_at(src, self.expr_span(arena, arg), format!("Use of moved value: {}", vname));
-                                                        } else if self.vars[vidx].state == VarState::ConditionallyMoved {
-                                                            let vname = &src[self.vars[vidx].span.0 as usize..self.vars[vidx].span.0 as usize + self.vars[vidx].span.1 as usize];
-                                                            self.push_error_at(src, self.expr_span(arena, arg), format!("Use of conditionally moved value: {}", vname));
-                                                        } else {
-                                                            self.vars[vidx].borrow_count += 1;
-                                                            if temp_borrow_count < 8 {
-                                                                temporary_borrows[temp_borrow_count] = vidx;
-                                                                temp_borrow_count += 1;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            for &vidx in &temporary_borrows[..temp_borrow_count] {
-                                if vidx < self.vars.len() && self.vars[vidx].borrow_count > 0 {
-                                    self.vars[vidx].borrow_count -= 1;
-                                }
-                            }
-                        } else if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
-                            let named_slice = arena.named_arg_slice(named_args);
-                            for a in named_slice {
-                                let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
-                                let param_opt = fdef.params.iter().find(|(pspan, _, _)| &src[pspan.0 as usize..pspan.0 as usize + pspan.1 as usize] == aname);
-                                let exp_ty = param_opt.map(|p| p.1);
-                                let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, exp_ty);
-                                if let Some(param) = param_opt {
-                                    if !self.types_compatible(sema, val_ty, param.1) {
-                                        self.push_error_at(src, a.name, format!("Argument '{}' to function '{}' has type {:?}, expected {:?}", aname, cname, val_ty, param.1));
-                                    }
-                                } else if !fdef.set_params.iter().any(|sp| sp.name == aname) {
-                                    self.push_error_at(src, a.name, format!("Function '{}' has no parameter '{}'", cname, aname));
-                                }
-                            }
-                        }
-                        return fdef.ret_type;
-                    } else if let Some(&sid) = sema.struct_map.get(cname) {
-                        let sdef = &sema.structs[sid as usize];
-                        if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                            let arg_slice = arena.expr_slice(args);
-                            if arg_slice.len() != sdef.fields.len() {
-                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Struct '{}' expects {} fields, found {}", cname, sdef.fields.len(), arg_slice.len()));
-                            }
-                            for (i, &arg) in arg_slice.iter().enumerate() {
-                                let exp_ty = sdef.fields.get(i).map(|f| f.ty);
-                                let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg, exp_ty);
-                                if let Some(f) = sdef.fields.get(i) {
-                                    if !self.types_compatible(sema, arg_ty, f.ty) {
-                                        self.push_error_at(src, self.expr_span(arena, arg), format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, arg_ty));
-                                    }
-                                }
-                            }
-                        } else if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
-                            let named_slice = arena.named_arg_slice(named_args);
-                            let has_default = named_slice.iter().any(|a| a.name.1 > 0 && src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize].starts_with(".."));
-                            let mut provided_mask = 0u64;
-                            let mut pos_idx = 0usize;
-                            for a in named_slice {
-                                if a.name.1 == 0 {
-                                    if let Some(f) = sdef.fields.get(pos_idx) {
-                                        let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, Some(f.ty));
-                                        if !self.types_compatible(sema, val_ty, f.ty) {
-                                            self.push_error_at(src, self.expr_span(arena, a.value), format!("Field '{}' of struct '{}' expects {:?}, found {:?}", f.name, sdef.name, f.ty, val_ty));
-                                        }
-                                        if pos_idx < 64 {
-                                            provided_mask |= 1u64 << pos_idx;
-                                        }
-                                    } else {
-                                        self.push_error_at(src, self.expr_span(arena, a.value), format!("Too many positional arguments for struct '{}'", sdef.name));
-                                    }
-                                    pos_idx += 1;
-                                    continue;
-                                }
-                                let aname = &src[a.name.0 as usize..a.name.0 as usize + a.name.1 as usize];
-                                if aname.starts_with("..") {
-                                    let trimmed = aname.trim();
-                                    if trimmed != ".." && trimmed != "..default" {
-                                        self.push_error_at(src, a.name, format!("Unknown spread modifier '{}' in struct constructor (expected '..default' or '..')", trimmed));
-                                    }
-                                    continue;
-                                }
-                                if let Some(f) = sdef.get_field(aname) {
-                                    let val_ty = self.infer_expr_type_with_expected(sema, arena, src, a.value, Some(f.ty));
-                                    if !self.types_compatible(sema, val_ty, f.ty) {
-                                        self.push_error_at(src, a.name, format!("Field '{}' of struct '{}' expects {:?}, found {:?}", aname, sdef.name, f.ty, val_ty));
-                                    }
-                                    if let Some(idx) = sdef.fields.iter().position(|sf| sf.name.as_ref() == aname) {
-                                        if idx < 64 {
-                                            provided_mask |= 1u64 << idx;
-                                        }
-                                    }
-                                } else {
-                                    self.push_error_at(src, a.name, format!("Struct '{}' has no field '{}'", sdef.name, aname));
-                                }
-                            }
-                            if !has_default {
-                                let all_mask = if sdef.fields.len() >= 64 { !0u64 } else { (1u64 << sdef.fields.len()) - 1 };
-                                if provided_mask != all_mask {
-                                    for sf in &sdef.fields {
-                                        if let Some(idx) = sdef.fields.iter().position(|f| f.name == sf.name) {
-                                            if (provided_mask & (1u64 << idx)) == 0 {
-                                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Field '{}' of struct '{}' not specified in constructor (specify all fields or use '..default')", sf.name, sdef.name));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        return SemType::Struct(sid);
-                    } else if let Some(&_eid) = sema.enum_map.get(cname) {
-                        self.push_error_at(src, (cs, cl), format!("Enum '{}' is not callable; construct a variant via '{}.<variant>(...)'", cname, cname));
-                        return SemType::Error;
-                    } else if let Some(&tid) = sema.table_map.get(cname) {
-                        if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                            let arg_slice = arena.expr_slice(args);
-                            if arg_slice.len() == 1 {
-                                let arg_ty = self.infer_expr_type(sema, arena, src, arg_slice[0]);
-                                if !matches!(arg_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
-                                    self.push_error_at(src, self.expr_span(arena, arg_slice[0]), format!("Table '{}' capacity argument must be an integer, found {:?}", cname, arg_ty));
-                                }
-                            } else if arg_slice.len() > 1 {
-                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Table '{}' constructor expects 0 args or 1 arg (capacity), found {}", cname, arg_slice.len()));
-                            }
-                        } else if let ExprKind::NamedCall(_, named_args) = arena.exprs[expr_id.0 as usize] {
-                            let named_slice = arena.named_arg_slice(named_args);
-                            if named_slice.len() == 1 {
-                                let aname = &src[named_slice[0].name.0 as usize..named_slice[0].name.0 as usize + named_slice[0].name.1 as usize];
-                                if aname == "cap" || aname == "capacity" {
-                                    let val_ty = self.infer_expr_type(sema, arena, src, named_slice[0].value);
-                                    if !matches!(val_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64) {
-                                        self.push_error_at(src, named_slice[0].name, format!("Table '{}' capacity argument must be an integer, found {:?}", cname, val_ty));
-                                    }
-                                }
-                            }
-                        }
-                        return SemType::Table(tid);
-                    } else if let Some(&sys_id) = sema.sys_map.get(cname) {
-                        let sys_def = &sema.sys_funcs[sys_id as usize];
-                        if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                            let arg_slice = arena.expr_slice(args);
-                            if !arg_slice.is_empty() && arg_slice.len() == sys_def.params.len() {
-                                for (i, &arg) in arg_slice.iter().enumerate() {
-                                    let expected_ty = sys_def.params[i].1;
-                                    let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg, Some(expected_ty));
-                                    if !self.types_compatible(sema, arg_ty, expected_ty) {
-                                        self.push_error_at(src, self.expr_span(arena, arg), format!("Argument {} to sys '{}' has type {:?}, expected {:?}", i + 1, cname, arg_ty, expected_ty));
-                                    }
-                                }
-                            } else if !arg_slice.is_empty() {
-                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Sys '{}' expects {} arguments, found {}", cname, sys_def.params.len(), arg_slice.len()));
-                            }
-                        }
-                        return SemType::Void;
-                    } else if is_len_intrinsic(cname) {
-                        let arg_slice = if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                            arena.expr_slice(args)
-                        } else {
-                            &[]
-                        };
-                        return self.infer_len_intrinsic(sema, arena, src, (cs, cl), arg_slice);
-                    } else if let Some(intrinsic) = match_math_intrinsic(cname) {
-                        let arg_slice = if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                            arena.expr_slice(args)
-                        } else {
-                            &[]
-                        };
-                        return self.infer_math_intrinsic(sema, arena, src, intrinsic, (cs, cl), arg_slice);
-                    } else if let Some(intrinsic) = match_reflect_intrinsic(cname) {
-                        let arg_slice = if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                            arena.expr_slice(args)
-                        } else {
-                            &[]
-                        };
-                        return self.infer_reflect_intrinsic(sema, arena, src, intrinsic, (cs, cl), arg_slice);
-                    } else if is_runtime_builtin(cname) {
-                        if cname == "println" {
-                            let span = self.expr_span(arena, expr_id);
-                            self.push_error_at(
-                                src,
-                                span,
-                                "'println' has been removed; use 'print' (which appends a newline) or 'write' (no newline)",
-                            );
-                            if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                                for &arg in arena.expr_slice(args) {
-                                    self.infer_expr_type(sema, arena, src, arg);
-                                }
-                            }
-                            return SemType::Void;
-                        }
-                        if cname == "debug" {
-                            self.has_debug_calls = true;
-                            if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                                let arg_slice = arena.expr_slice(args);
-                                if arg_slice.len() != 1 {
-                                    let span = self.expr_span(arena, expr_id);
-                                    self.push_error_at(
-                                        src,
-                                        span,
-                                        format!("debug() expects exactly 1 argument, found {}", arg_slice.len()),
-                                    );
-                                    return SemType::Error;
-                                }
-                                return self.infer_expr_type(sema, arena, src, arg_slice[0]);
-                            }
-                            return SemType::Void;
-                        }
-                        if cname == "print" || cname == "write" {
-                            if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                                let arg_slice = arena.expr_slice(args);
-                                if !arg_slice.is_empty() {
-                                    if let ExprKind::StringLit(s_start, s_len) = arena.exprs[arg_slice[0].0 as usize] {
-                                        let raw_str = &src[s_start as usize..s_start as usize + s_len as usize];
-                                        let inner_str = if raw_str.starts_with('"') && raw_str.ends_with('"') && raw_str.len() >= 2 {
-                                            &raw_str[1..raw_str.len() - 1]
-                                        } else {
-                                            raw_str
-                                        };
-                                        let parts = crate::sema::parse_format_parts(inner_str);
-                                        let placeholders = crate::sema::format_placeholders(&parts);
-                                        if !placeholders.is_empty() {
-                                            let trailing_args = &arg_slice[1..];
-                                            if trailing_args.len() != placeholders.len() {
-                                                let span = self.expr_span(arena, expr_id);
-                                                self.push_error_at(
-                                                    src,
-                                                    span,
-                                                    format!(
-                                                        "Format string expects {} argument{}, but {} {} provided",
-                                                        placeholders.len(),
-                                                        if placeholders.len() == 1 { "" } else { "s" },
-                                                        trailing_args.len(),
-                                                        if trailing_args.len() == 1 { "was" } else { "were" }
-                                                    ),
-                                                );
-                                            }
-                                            for (i, &t_arg) in trailing_args.iter().enumerate() {
-                                                let arg_ty = self.infer_expr_type(sema, arena, src, t_arg);
-                                                if let Some(&spec) = placeholders.get(i) {
-                                                    let arg_span = self.expr_span(arena, t_arg);
-                                                    self.validate_format_arg(sema, src, arg_span, arg_ty, spec);
-                                                }
-                                            }
-                                            return SemType::Void;
-                                        }
-                                    }
-                                }
-                                for &arg in arg_slice {
-                                    let arg_ty = self.infer_expr_type(sema, arena, src, arg);
-                                    let arg_span = self.expr_span(arena, arg);
-                                    self.validate_printable_type(sema, src, arg_span, arg_ty, cname);
-                                }
-                            }
-                            return SemType::Void;
-                        }
-                        if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                            let arg_slice = arena.expr_slice(args);
-                            let call_span = self.expr_span(arena, expr_id);
-                            if cname == "alloc_slice" || cname == "neolang_alloc_slice" {
-                                if arg_slice.len() != 2 {
-                                    self.push_error_at(
-                                        src,
-                                        call_span,
-                                        format!("{} expects 2 arguments (Type, count), found {}", cname, arg_slice.len()),
-                                    );
-                                    for &arg in arg_slice {
-                                        self.infer_expr_type(sema, arena, src, arg);
-                                    }
-                                    return SemType::Slice(TYPE_I32);
-                                }
-                                let type_expr = arg_slice[0];
-                                let count_expr = arg_slice[1];
-                                let count_ty = self.infer_expr_type(sema, arena, src, count_expr);
-                                if !count_ty.is_integer() && count_ty != SemType::Error {
-                                    self.push_error_at(
-                                        src,
-                                        self.expr_span(arena, count_expr),
-                                        format!("{} count must be an integer, found {:?}", cname, count_ty),
-                                    );
-                                }
-                                if let ExprKind::Ident(s, l) = arena.exprs[type_expr.0 as usize] {
-                                    let tname = &src[s as usize..s as usize + l as usize];
-                                    if let Some(elem_ty) = sema.resolve_type_name(tname) {
-                                        let tid = sema.type_id_of(elem_ty);
-                                        return SemType::Slice(tid);
-                                    }
-                                    self.push_error_at(
-                                        src,
-                                        self.expr_span(arena, type_expr),
-                                        format!("Unknown element type '{}' in {}", tname, cname),
-                                    );
-                                } else {
-                                    self.push_error_at(
-                                        src,
-                                        self.expr_span(arena, type_expr),
-                                        format!("{} first argument must be a type name (e.g. alloc_slice(i32, 16))", cname),
-                                    );
-                                }
-                                return SemType::Slice(TYPE_I32);
-                            }
-                            self.validate_runtime_builtin_args(sema, arena, src, call_span, cname, arg_slice);
-                        }
-                        return runtime_builtin_return_type(cname);
-                    } else {
-                        self.push_error_at(src, (cs, cl), format!("Unknown function or type '{}'", cname));
-                        return SemType::Error;
-                    }
-                } else if let ExprKind::GenericInst(g_base, g_types) = arena.exprs[callee.0 as usize] {
-                    if let ExprKind::Ident(s, l) = arena.exprs[g_base.0 as usize] {
-                        let cname = &src[s as usize..s as usize + l as usize];
-                        if let Some(intrinsic) = match_reflect_intrinsic(cname) {
-                            return reflect_intrinsic_return_type(intrinsic);
-                        }
-                        if cname == "alloc_slice" || cname == "neolang_alloc_slice" {
-                            let g_slice = arena.type_slice(g_types);
-                            if !g_slice.is_empty() {
-                                let elem_ty = sema.resolve_ast_type(arena, src, g_slice[0]);
-                                let tid = sema.type_id_of(elem_ty);
-                                return SemType::Slice(tid);
-                            }
-                        }
-                    }
-                    return self.infer_expr_type(sema, arena, src, g_base);
-                } else if let ExprKind::Path(spans) = arena.exprs[callee.0 as usize] {
-                    let slice = arena.span_slice(spans);
-                    if slice.len() == 2 {
-                        let ename = &src[slice[0].0 as usize..slice[0].0 as usize + slice[0].1 as usize];
-                        let vname = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                        if let Some(&eid) = sema.enum_map.get(ename) {
-                            let edef = &sema.enums[eid as usize];
-                            if let Some(&vidx) = edef.variant_map.get(vname) {
-                                let vdef = &edef.variants[vidx as usize];
-                                if let ExprKind::Call(_, args) = arena.exprs[expr_id.0 as usize] {
-                                    let actual_args = arena.expr_slice(args);
-                                    if actual_args.len() != vdef.payload_types.len() {
-                                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("Enum variant '{}.{}' expects {} arguments, found {}", ename, vname, vdef.payload_types.len(), actual_args.len()));
-                                    }
-                                    for (i, &arg) in actual_args.iter().enumerate() {
-                                        let arg_ty = self.infer_expr_type(sema, arena, src, arg);
-                                        if let Some(&exp_ty) = vdef.payload_types.get(i) {
-                                            if !self.types_compatible(sema, arg_ty, exp_ty) {
-                                                self.push_error_at(src, self.expr_span(arena, arg), format!("Argument {} to variant '{}.{}' has type {:?}, expected {:?}", i + 1, ename, vname, arg_ty, exp_ty));
-                                            }
-                                        }
-                                    }
-                                }
-                                return SemType::Enum(eid);
-                            } else {
-                                self.push_error_at(src, slice[1], format!("Enum '{}' has no variant '{}'", ename, vname));
-                                return SemType::Error;
-                            }
-                        }
-                    }
-                    if let Some(last) = slice.last() {
-                        let cname = &src[last.0 as usize..last.0 as usize + last.1 as usize];
-                        if let Some(&fid) = sema.fn_map.get(cname) {
-                            return sema.functions[fid as usize].ret_type;
-                        } else if let Some(&sid) = sema.struct_map.get(cname) {
-                            return SemType::Struct(sid);
-                        } else if let Some(&_eid) = sema.enum_map.get(cname) {
-                            self.push_error_at(src, *last, format!("Enum '{}' is not callable; construct a variant via '{}.<variant>(...)'", cname, cname));
-                            return SemType::Error;
-                        } else if let Some(&tid) = sema.table_map.get(cname) {
-                            return SemType::Table(tid);
-                        }
-                    }
-                    self.push_error_at(src, self.expr_span(arena, callee), "Unknown function in path call".to_string());
-                    return SemType::Error;
-                } else {
-                    self.push_error_at(src, self.expr_span(arena, callee), "Expression is not callable".to_string());
-                    return SemType::Error;
-                }
-            }
-            ExprKind::IndexAccess(base, idx) => {
-                let base_ty = self.infer_expr_type(sema, arena, src, base);
-                match base_ty {
-                    SemType::Slice(elem_id) => {
-                        if (idx.0 as usize) < arena.exprs.len() {
-                            if let ExprKind::Binary(BinaryOp::Range, start, end) = arena.exprs[idx.0 as usize] {
-                                let s_ty = self.infer_expr_type(sema, arena, src, start);
-                                let e_ty = self.infer_expr_type(sema, arena, src, end);
-                                if !s_ty.is_integer() && s_ty != SemType::Error {
-                                    self.push_error_at(src, self.expr_span(arena, start), format!("Range start must be an integer, found {:?}", s_ty));
-                                }
-                                if !e_ty.is_integer() && e_ty != SemType::Error {
-                                    self.push_error_at(src, self.expr_span(arena, end), format!("Range end must be an integer, found {:?}", e_ty));
-                                }
-                                return SemType::Slice(elem_id);
-                            }
-                        }
-                        let idx_ty = self.infer_expr_type(sema, arena, src, idx);
-                        if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                            self.push_error_at(src, self.expr_span(arena, idx), format!("Index must be an integer, found {:?}", idx_ty));
-                        }
-                        if (elem_id as usize) < sema.types.len() {
-                            return sema.types[elem_id as usize];
-                        }
-                        SemType::I32
-                    }
-                    SemType::Table(tid) => {
-                        let tdef = &sema.tables[tid as usize];
-                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("Direct row indexing on table '{}' is not supported; access columns directly as '{}.column[i]' for optimal SoA performance", tdef.name, tdef.name));
-                        SemType::Error
-                    }
-                    SemType::Struct(sid) => {
-                        if (sid as usize) < sema.structs.len() {
-                            let sdef = &sema.structs[sid as usize];
-                            if sdef.name.contains("Slice") || (sdef.fields.len() == 2 && sdef.fields[0].name.as_ref() == "ptr") {
-                                if (idx.0 as usize) < arena.exprs.len() {
-                                    if let ExprKind::Binary(BinaryOp::Range, start, end) = arena.exprs[idx.0 as usize] {
-                                        let s_ty = self.infer_expr_type(sema, arena, src, start);
-                                        let e_ty = self.infer_expr_type(sema, arena, src, end);
-                                        if !s_ty.is_integer() && s_ty != SemType::Error {
-                                            self.push_error_at(src, self.expr_span(arena, start), format!("Range start must be an integer, found {:?}", s_ty));
-                                        }
-                                        if !e_ty.is_integer() && e_ty != SemType::Error {
-                                            self.push_error_at(src, self.expr_span(arena, end), format!("Range end must be an integer, found {:?}", e_ty));
-                                        }
-                                        return SemType::Slice(0);
-                                    }
-                                }
-                                let idx_ty = self.infer_expr_type(sema, arena, src, idx);
-                                if !idx_ty.is_integer() && idx_ty != SemType::Error {
-                                    self.push_error_at(src, self.expr_span(arena, idx), format!("Index must be an integer, found {:?}", idx_ty));
-                                }
-                                return SemType::I32;
-                            }
-                            if sdef.name.contains("Table") || sdef.name.contains("Mock") {
-                                return SemType::Struct(sid);
-                            }
-                        }
-                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot index into struct '{}'", sema.structs[sid as usize].name));
-                        SemType::Error
-                    }
-                    SemType::Error => SemType::Error,
-                    other => {
-                        self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot index expression of type {:?}", other));
-                        SemType::Error
-                    }
-                }
-            }
-            ExprKind::FieldAccess(base, field_span) => {
-                if let Some(eid) = self.get_enum_id(sema, arena, src, base) {
-                    let edef = &sema.enums[eid as usize];
-                    let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                    if edef.variant_map.contains_key(fname) {
-                        return SemType::Enum(eid);
-                    } else {
-                        self.push_error_at(src, field_span, format!("Enum '{}' has no variant '{}'", edef.name, fname));
-                        return SemType::Error;
-                    }
-                }
-                if let Some(fid) = self.get_flags_id(sema, arena, src, base) {
-                    let fdef = &sema.flags[fid as usize];
-                    let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                    if fdef.variant_map.contains_key(fname) {
-                        return SemType::Flags(fid);
-                    } else {
-                        self.push_error_at(src, field_span, format!("Flags '{}' has no variant '{}'", fdef.name, fname));
-                        return SemType::Error;
-                    }
-                }
-                let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                let base_ty = self.infer_expr_type(sema, arena, src, base);
-                match base_ty {
-                    SemType::Struct(sid) => {
-                        let sdef = &sema.structs[sid as usize];
-                        if let Some(f) = sdef.get_field(fname) {
-                            f.ty
-                        } else {
-                            self.push_error_at(src, field_span, format!("Struct '{}' has no field '{}'", sdef.name, fname));
-                            SemType::Error
-                        }
-                    }
-                    SemType::Table(tid) => {
-                        if fname == "rows" || fname == "count" || fname == "capacity" || fname == "len" {
-                            return SemType::I32;
-                        }
-                        let tdef = &sema.tables[tid as usize];
-                        if let Some(col) = tdef.columns.iter().find(|c| c.name == fname) {
-                            let elem_id = sema.type_id_of(col.ty);
-                            return SemType::Slice(elem_id);
-                        } else if let Some(&sid) = tdef.struct_columns.get(fname) {
-                            let elem_id = sema.type_id_of(SemType::Struct(sid));
-                            return SemType::Slice(elem_id);
-                        } else {
-                            self.push_error_at(src, field_span, format!("Table '{}' has no column '{}'", tdef.name, fname));
-                            SemType::Error
-                        }
-                    }
-                    SemType::Slice(_) => {
-                        if fname == "len" {
-                            SemType::I32
-                        } else if fname == "ptr" {
-                            SemType::I64
-                        } else {
-                            self.push_error_at(src, field_span, format!("Slice has no field '{}'", fname));
-                            SemType::Error
-                        }
-                    }
-                    SemType::Enum(eid) => {
-                        let edef = &sema.enums[eid as usize];
-                        if edef.variant_map.contains_key(fname) {
-                            SemType::Enum(eid)
-                        } else {
-                            self.push_error_at(src, field_span, format!("Enum '{}' has no variant '{}'", edef.name, fname));
-                            SemType::Error
-                        }
-                    }
-                    SemType::Flags(fid) => {
-                        let fdef = &sema.flags[fid as usize];
-                        if fdef.variant_map.contains_key(fname) {
-                            SemType::Flags(fid)
-                        } else {
-                            self.push_error_at(src, field_span, format!("Flags '{}' has no variant '{}'", fdef.name, fname));
-                            SemType::Error
-                        }
-                    }
-                    SemType::FieldRef(sid) => {
-                        match fname {
-                            "name" => SemType::Str,
-                            "offset" | "size" => SemType::I32,
-                            "type_id" => SemType::U32,
-                            "value" => {
-                                if (sid as usize) < sema.structs.len() && !sema.structs[sid as usize].fields.is_empty() {
-                                    let sdef = &sema.structs[sid as usize];
-                                    let first_ty = sdef.fields[0].ty;
-                                    if sdef.fields.iter().all(|f| f.ty == first_ty) {
-                                        first_ty
-                                    } else {
-                                        SemType::I64
-                                    }
-                                } else {
-                                    SemType::I64
-                                }
-                            }
-                            _ => {
-                                self.push_error_at(src, field_span, format!("FieldRef has no property '{}'", fname));
-                                SemType::Error
-                            }
-                        }
-                    }
-                    SemType::Error => SemType::Error,
-                    other => {
-                        self.push_error_at(src, field_span, format!("Cannot access field '{}' on type {:?}", fname, other));
-                        SemType::Error
-                    }
-                }
-            }
-            ExprKind::MethodCall(base, field_span, args) => {
-                let mname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                let static_bname = match arena.exprs[base.0 as usize] {
-                    ExprKind::Ident(bs, bl) => {
-                        let bn = &src[bs as usize..bs as usize + bl as usize];
-                        let is_var = self.vars.iter().any(|v| &src[v.span.0 as usize..v.span.0 as usize + v.span.1 as usize] == bn);
-                        if !is_var && !sema.const_map.contains_key(bn) {
-                            Some(bn)
-                        } else {
-                            None
-                        }
-                    }
-                    ExprKind::Path(spans) => {
-                        let sl = arena.span_slice(spans);
-                        if sl.len() == 1 {
-                            let bn = &src[sl[0].0 as usize..sl[0].0 as usize + sl[0].1 as usize];
-                            let is_var = self.vars.iter().any(|v| &src[v.span.0 as usize..v.span.0 as usize + v.span.1 as usize] == bn);
-                            if !is_var && !sema.const_map.contains_key(bn) {
-                                Some(bn)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(eid) = self.get_enum_id(sema, arena, src, base) {
-                    let edef = &sema.enums[eid as usize];
-                    if let Some(&vidx) = edef.variant_map.get(mname) {
-                        let vdef = &edef.variants[vidx as usize];
-                        let actual_args = arena.expr_slice(args);
-                        if actual_args.len() != vdef.payload_types.len() {
-                            self.push_error_at(src, field_span, format!("Enum variant '{}.{}' expects {} argument(s), found {}", edef.name, mname, vdef.payload_types.len(), actual_args.len()));
-                        }
-                        for (i, &a) in actual_args.iter().enumerate() {
-                            let aty = self.infer_expr_type(sema, arena, src, a);
-                            if let Some(&exp_ty) = vdef.payload_types.get(i) {
-                                if !self.types_compatible(sema, aty, exp_ty) && aty != SemType::Error && exp_ty != SemType::Error {
-                                    self.push_error_at(src, self.expr_span(arena, a), format!("Argument {} to variant '{}.{}' has type {:?}, expected {:?}", i + 1, edef.name, mname, aty, exp_ty));
-                                }
-                            }
-                        }
-                        return SemType::Enum(eid);
-                    } else if let Some(&fid) = sema.fn_map.get(&format!("{}.{}", edef.name, mname)) {
-                        let f = &sema.functions[fid as usize];
-                        let actual_args = arena.expr_slice(args);
-                        if actual_args.len() != f.params.len() {
-                            self.push_error_at(src, field_span, format!("Function '{}.{}' expects {} argument(s), found {}", edef.name, mname, f.params.len(), actual_args.len()));
-                        }
-                        for (i, &a) in actual_args.iter().enumerate() {
-                            let exp_ty = f.params.get(i).map(|p| p.1);
-                            let aty = self.infer_expr_type_with_expected(sema, arena, src, a, exp_ty);
-                            if let Some(exp_ty) = exp_ty {
-                                if !self.types_compatible(sema, aty, exp_ty) && aty != SemType::Error && exp_ty != SemType::Error {
-                                    self.push_error_at(src, self.expr_span(arena, a), format!("Argument {} of '{}.{}' has type {:?}, expected {:?}", i + 1, edef.name, mname, aty, exp_ty));
-                                }
-                            }
-                        }
-                        return f.ret_type;
-                    } else {
-                        self.push_error_at(src, field_span, format!("Enum '{}' has no variant '{}'", edef.name, mname));
-                        return SemType::Error;
-                    }
-                }
-                if let Some(bname) = static_bname {
-                    if sema.resolve_type_name(bname).is_some() {
-                        let qualified = format!("{}.{}", bname, mname);
-                        if let Some(&fid) = sema.fn_map.get(&qualified) {
-                            let f = &sema.functions[fid as usize];
-                            let actual_args = arena.expr_slice(args);
-                            if actual_args.len() != f.params.len() {
-                                self.push_error_at(src, field_span, format!("Function '{}' expects {} argument(s), found {}", qualified, f.params.len(), actual_args.len()));
-                            }
-                            for (i, &a) in actual_args.iter().enumerate() {
-                                let exp_ty = f.params.get(i).map(|p| p.1);
-                                let aty = self.infer_expr_type_with_expected(sema, arena, src, a, exp_ty);
-                                if let Some(exp_ty) = exp_ty {
-                                    if !self.types_compatible(sema, aty, exp_ty) && aty != SemType::Error && exp_ty != SemType::Error {
-                                        self.push_error_at(src, self.expr_span(arena, a), format!("Argument {} of '{}' has type {:?}, expected {:?}", i + 1, qualified, aty, exp_ty));
-                                    }
-                                }
-                            }
-                            return f.ret_type;
-                        } else {
-                            self.push_error_at(src, field_span, format!("Type '{}' has no function '{}'", bname, mname));
-                            return SemType::Error;
-                        }
-                    }
-                }
-                let base_ty = self.infer_expr_type(sema, arena, src, base);
-                if let SemType::Table(tid) = base_ty {
-                    if mname == "spawn" {
-                        return SemType::I64;
-                    } else if mname == "push" {
-                        let arg_slice = arena.expr_slice(args);
-                        if arg_slice.len() != 1 {
-                            self.push_error_at(src, field_span, format!("Method 'push' on table expects 1 argument (row), found {}", arg_slice.len()));
-                        } else {
-                            let tdef = &sema.tables[tid as usize];
-                            let arg_ty = self.infer_expr_type_with_expected(sema, arena, src, arg_slice[0], Some(SemType::Struct(tdef.row_struct_id)));
-                            if arg_ty != SemType::Struct(tdef.row_struct_id) && arg_ty != SemType::Error {
-                                self.push_error_at(src, self.expr_span(arena, arg_slice[0]), format!("Method 'push' on table '{}' expects row of type '{}.Row', found {:?}", tdef.name, tdef.name, arg_ty));
-                            }
-                        }
-                        return SemType::I32;
-                    } else if mname == "destroy" {
-                        for &a in arena.expr_slice(args) {
-                            self.infer_expr_type(sema, arena, src, a);
-                        }
-                        return SemType::Bool;
-                    } else if mname == "append_all" || mname == "splice" {
-                        let arg_slice = arena.expr_slice(args);
-                        if arg_slice.len() != 1 {
-                            self.push_error_at(src, field_span, format!("Method '{}' expects 1 argument (other table), found {}", mname, arg_slice.len()));
-                        } else {
-                            let arg_ty = self.infer_expr_type(sema, arena, src, arg_slice[0]);
-                            if arg_ty != SemType::Table(tid) && arg_ty != SemType::Error {
-                                self.push_error_at(src, self.expr_span(arena, arg_slice[0]), format!("Method '{}' expects table of same type, found {:?}", mname, arg_ty));
-                            }
-                        }
-                        return SemType::Void;
-                    } else if mname == "count" || mname == "rows" || mname == "capacity" {
-                        return SemType::I32;
-                    }
-                }
-                let actual_args = arena.expr_slice(args);
-                if is_len_intrinsic(mname) {
-                    let mut all_args = [base; 4];
-                    let total_len = 1 + actual_args.len();
-                    if total_len <= 4 {
-                        for (i, &arg) in actual_args.iter().enumerate() {
-                            all_args[1 + i] = arg;
-                        }
-                        let res = self.infer_len_intrinsic(sema, arena, src, field_span, &all_args[..total_len]);
-                        if !actual_args.is_empty() {
-                            self.push_error_at(
-                                src,
-                                field_span,
-                                format!("Method '.len()' takes 0 arguments, found {} (use 'x.len()')", actual_args.len()),
-                            );
-                        }
-                        return res;
-                    } else {
-                        self.push_error_at(src, field_span, format!("Too many arguments to method '{}'", mname));
-                        return SemType::Error;
-                    }
-                }
-                if mname == "sum" || mname == "any" || mname == "all" || ((mname == "min" || mname == "max") && actual_args.is_empty()) {
-                    let base_ty = self.infer_expr_type(sema, arena, src, base);
-                    if base_ty != SemType::Error && !matches!(base_ty, SemType::Slice(_)) {
-                        self.push_error_at(
-                            src,
-                            field_span,
-                            format!(
-                                "'.{}()' is a table column reduction and cannot be called on {:?}{}",
-                                mname,
-                                base_ty,
-                                if mname == "min" || mname == "max" {
-                                    format!(" (for two values, use '{}(a, b)' or 'a.{}(b)')", mname, mname)
-                                } else {
-                                    String::new()
-                                }
-                            ),
-                        );
-                        return SemType::Error;
-                    }
-                    if !actual_args.is_empty() {
-                        self.push_error_at(
-                            src,
-                            field_span,
-                            format!("Table column reduction '.{}()' expects 0 arguments, found {}", mname, actual_args.len()),
-                        );
-                        for &a in actual_args {
-                            self.infer_expr_type(sema, arena, src, a);
-                        }
-                        return SemType::Error;
-                    }
-                    return SemType::I32;
-                }
-                if let Some(intrinsic) = match_math_intrinsic(mname) {
-                    let mut all_args = [base; 4];
-                    let total_len = 1 + actual_args.len();
-                    if total_len <= 4 {
-                        for (i, &arg) in actual_args.iter().enumerate() {
-                            all_args[1 + i] = arg;
-                        }
-                        return self.infer_math_intrinsic(sema, arena, src, intrinsic, field_span, &all_args[..total_len]);
-                    } else {
-                        self.push_error_at(src, field_span, format!("Too many arguments to method '{}'", mname));
-                        return SemType::Error;
-                    }
-                }
-                if let Some(intrinsic) = match_reflect_intrinsic(mname) {
-                    let mut all_args = [base; 4];
-                    let total_len = 1 + actual_args.len();
-                    if total_len <= 4 {
-                        for (i, &arg) in actual_args.iter().enumerate() {
-                            all_args[1 + i] = arg;
-                        }
-                        return self.infer_reflect_intrinsic(sema, arena, src, intrinsic, field_span, &all_args[..total_len]);
-                    } else {
-                        self.push_error_at(src, field_span, format!("Too many arguments to method '{}'", mname));
-                        return SemType::Error;
-                    }
-                }
-                if mname == "alloc_bytes" {
-                    let _ = self.infer_expr_type(sema, arena, src, base);
-                    let actual_args = arena.expr_slice(args);
-                    if !actual_args.is_empty() {
-                        self.infer_expr_type(sema, arena, src, actual_args[0]);
-                    }
-                    return SemType::Slice(TYPE_U8);
-                }
-                if mname == "alloc_slice" {
-                    let _ = self.infer_expr_type(sema, arena, src, base);
-                    let actual_args = arena.expr_slice(args);
-                    if actual_args.len() >= 2 {
-                        let type_expr = actual_args[0];
-                        let count_expr = actual_args[1];
-                        self.infer_expr_type(sema, arena, src, count_expr);
-                        if let ExprKind::Ident(s, l) = arena.exprs[type_expr.0 as usize] {
-                            let tname = &src[s as usize..s as usize + l as usize];
-                            if let Some(elem_ty) = sema.resolve_type_name(tname) {
-                                let tid = sema.type_id_of(elem_ty);
-                                return SemType::Slice(tid);
-                            }
-                        }
-                    } else if !actual_args.is_empty() {
-                        self.infer_expr_type(sema, arena, src, actual_args[0]);
-                    }
-                    return SemType::Slice(TYPE_I32);
-                }
-                if is_runtime_builtin(mname) {
-                    let base_ty = self.infer_expr_type(sema, arena, src, base);
-                    if mname == "debug" {
-                        self.has_debug_calls = true;
-                        if !actual_args.is_empty() {
-                            self.push_error_at(
-                                src,
-                                field_span,
-                                format!("Method '.debug()' takes 0 arguments, found {}", actual_args.len()),
-                            );
-                            for &a in actual_args {
-                                self.infer_expr_type(sema, arena, src, a);
-                            }
-                            return SemType::Error;
-                        }
-                        return base_ty;
-                    }
-                    if mname == "print" || mname == "write" {
-                        let base_span = self.expr_span(arena, base);
-                        self.validate_printable_type(sema, src, base_span, base_ty, mname);
-                        for &a in arena.expr_slice(args) {
-                            let arg_ty = self.infer_expr_type(sema, arena, src, a);
-                            let arg_span = self.expr_span(arena, a);
-                            self.validate_printable_type(sema, src, arg_span, arg_ty, mname);
-                        }
-                        return SemType::Void;
-                    }
-                    for &a in arena.expr_slice(args) {
-                        self.infer_expr_type(sema, arena, src, a);
-                    }
-                    return runtime_builtin_return_type(mname);
-                }
-                let mut curr = base;
-                let mut target_fid = None;
-                loop {
-                    match arena.exprs[curr.0 as usize] {
-                        ExprKind::MethodCall(inner_base, inner_mspan, _) => {
-                            let inner_mname = &src[inner_mspan.0 as usize..inner_mspan.0 as usize + inner_mspan.1 as usize];
-                            let mut resolved_fid = None;
-                            if let ExprKind::Ident(bs, bl) = arena.exprs[inner_base.0 as usize] {
-                                let bn = &src[bs as usize..bs as usize + bl as usize];
-                                let is_var = self.vars.iter().any(|v| &src[v.span.0 as usize..v.span.0 as usize + v.span.1 as usize] == bn);
-                                if !is_var && !sema.const_map.contains_key(bn) && sema.resolve_type_name(bn).is_some() {
-                                    resolved_fid = sema.fn_map.get(&format!("{}.{}", bn, inner_mname)).copied();
-                                }
-                            }
-                            if resolved_fid.is_none() {
-                                resolved_fid = sema.fn_map.get(inner_mname).copied();
-                            }
-                            if let Some(fid) = resolved_fid {
-                                let f = &sema.functions[fid as usize];
-                                if f.set_params.iter().any(|sp| sp.name == mname) {
-                                    target_fid = Some(fid);
-                                    break;
-                                }
-                            }
-                            curr = inner_base;
-                        }
-                        ExprKind::Call(callee, _) => {
-                            if let ExprKind::Ident(cs, cl) = arena.exprs[callee.0 as usize] {
-                                let cname = &src[cs as usize..cs as usize + cl as usize];
-                                if let Some(&fid) = sema.fn_map.get(cname) {
-                                    let f = &sema.functions[fid as usize];
-                                    if f.set_params.iter().any(|sp| sp.name == mname) {
-                                        target_fid = Some(fid);
-                                        break;
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-                if let Some(fid) = target_fid {
-                    let f = &sema.functions[fid as usize];
-                    if let Some(sp) = f.set_params.iter().find(|sp| sp.name == mname) {
-                        let actual_args = arena.expr_slice(args);
-                        if actual_args.len() != 1 {
-                            self.push_error_at(src, field_span, format!("Setter method '{}' expects 1 argument, found {}", mname, actual_args.len()));
-                        } else {
-                            let aty = self.infer_expr_type_with_expected(sema, arena, src, actual_args[0], Some(sp.ty));
-                            if !self.types_compatible(sema, aty, sp.ty) && aty != SemType::Error && sp.ty != SemType::Error {
-                                self.push_error_at(src, self.expr_span(arena, actual_args[0]), format!("Setter method '{}' expects argument of type {:?}, found {:?}", mname, sp.ty, aty));
-                            }
-                        }
-                    }
-                    return sema.functions[fid as usize].ret_type;
-                }
-                let ufcs_fid = sema
-                    .type_name_of(base_ty)
-                    .and_then(|tname| sema.fn_map.get(&format!("{}.{}", tname, mname)).copied())
-                    .or_else(|| sema.fn_map.get(mname).copied());
-                if let Some(fid) = ufcs_fid {
-                    let f = &sema.functions[fid as usize];
-                    let actual_args = arena.expr_slice(args);
-                    if 1 + actual_args.len() != f.params.len() {
-                        self.push_error_at(src, field_span, format!("Method '{}' expects {} argument(s), found {}", mname, f.params.len().saturating_sub(1), actual_args.len()));
-                    }
-                    if !f.params.is_empty() {
-                        let exp_base_ty = f.params[0].1;
-                        if !self.types_compatible(sema, base_ty, exp_base_ty) && base_ty != SemType::Error && exp_base_ty != SemType::Error {
-                            self.push_error_at(src, self.expr_span(arena, base), format!("Receiver for method '{}' has type {:?}, expected {:?}", mname, base_ty, exp_base_ty));
-                        }
-                    }
-                    for (i, &a) in actual_args.iter().enumerate() {
-                        let exp_ty = if 1 + i < f.params.len() { Some(f.params[1 + i].1) } else { None };
-                        let aty = self.infer_expr_type_with_expected(sema, arena, src, a, exp_ty);
-                        if let Some(exp_ty) = exp_ty {
-                            if !self.types_compatible(sema, aty, exp_ty) && aty != SemType::Error && exp_ty != SemType::Error {
-                                self.push_error_at(src, self.expr_span(arena, a), format!("Argument {} of method '{}' has type {:?}, expected {:?}", i + 1, mname, aty, exp_ty));
-                            }
-                        }
-                    }
-                    return f.ret_type;
-                }
-                for f in &sema.functions {
-                    if let Some(sp) = f.set_params.iter().find(|sp| sp.name == mname) {
-                        let actual_args = arena.expr_slice(args);
-                        if actual_args.len() != 1 {
-                            self.push_error_at(src, field_span, format!("Setter method '{}' expects 1 argument, found {}", mname, actual_args.len()));
-                        } else {
-                            let aty = self.infer_expr_type_with_expected(sema, arena, src, actual_args[0], Some(sp.ty));
-                            if !self.types_compatible(sema, aty, sp.ty) && aty != SemType::Error && sp.ty != SemType::Error {
-                                self.push_error_at(src, self.expr_span(arena, actual_args[0]), format!("Setter method '{}' expects argument of type {:?}, found {:?}", mname, sp.ty, aty));
-                            }
-                        }
-                        return f.ret_type;
-                    }
-                }
-                self.push_error_at(src, field_span, format!("Unknown method '{}' on type {:?}", mname, base_ty));
-                SemType::Error
-            }
-            ExprKind::OrReturn { expr, error_override } => {
-                let expr_ty = self.infer_expr_type(sema, arena, src, expr);
-                if expr_ty == SemType::Error {
-                    return SemType::Error;
-                }
-                let (ok_ty, err_ty) = match expr_ty {
-                    SemType::Enum(eid) if (eid as usize) < sema.enums.len() => {
-                        let edef = &sema.enums[eid as usize];
-                        if edef.name == "Result" || edef.name.starts_with("Result[") {
-                            let ok_t = edef.variant_map.get("Ok")
-                                .and_then(|&idx| edef.variants.get(idx as usize))
-                                .and_then(|v| v.payload_types.first().copied())
-                                .unwrap_or(SemType::I64);
-                            let err_e = edef.variant_map.get("Err")
-                                .and_then(|&idx| edef.variants.get(idx as usize))
-                                .and_then(|v| v.payload_types.first().copied())
-                                .unwrap_or(SemType::I64);
-                            (ok_t, err_e)
-                        } else {
-                            self.push_error_at(src, self.expr_span(arena, expr), format!("'or_return' expects a Result type, found enum '{}'", edef.name));
-                            return SemType::Error;
-                        }
-                    }
-                    other => {
-                        self.push_error_at(src, self.expr_span(arena, expr), format!("'or_return' expects a Result type, found {:?}", other));
-                        return SemType::Error;
-                    }
-                };
-
-                if let Some(caller_ret) = self.current_ret_type {
-                    if caller_ret != SemType::Error {
-                        let caller_err_ty = match caller_ret {
-                            SemType::Enum(ret_eid) if (ret_eid as usize) < sema.enums.len() => {
-                                let ret_edef = &sema.enums[ret_eid as usize];
-                                if ret_edef.name == "Result" || ret_edef.name.starts_with("Result[") {
-                                    ret_edef.variant_map.get("Err")
-                                        .and_then(|&idx| ret_edef.variants.get(idx as usize))
-                                        .and_then(|v| v.payload_types.first().copied())
-                                        .unwrap_or(SemType::I64)
-                                } else {
-                                    self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot use 'or_return' in function returning non-Result type {:?}", caller_ret));
-                                    return SemType::Error;
-                                }
-                            }
-                            other => {
-                                self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot use 'or_return' in function returning non-Result type {:?}", other));
-                                return SemType::Error;
-                            }
-                        };
-
-                        if let Some(override_e) = error_override {
-                            let override_ty = self.infer_expr_type(sema, arena, src, override_e);
-                            if override_ty != SemType::Error && !self.types_compatible(sema, override_ty, caller_err_ty) {
-                                self.push_error_at(src, self.expr_span(arena, override_e), format!("Error override type {:?} is incompatible with function error return type {:?}", override_ty, caller_err_ty));
-                            }
-                        } else if !self.types_compatible(sema, err_ty, caller_err_ty) {
-                            self.push_error_at(src, self.expr_span(arena, expr), format!("Result error type {:?} is incompatible with function error return type {:?}", err_ty, caller_err_ty));
-                        }
-                    }
-                } else {
-                    self.push_error_at(src, self.expr_span(arena, expr_id), "Cannot use 'or_return' outside of a function returning Result".to_string());
-                    return SemType::Error;
-                }
-
-                ok_ty
-            }
-            ExprKind::OrElse { expr, fallback } => {
-                let expr_ty = self.infer_expr_type(sema, arena, src, expr);
-                if expr_ty == SemType::Error {
-                    return SemType::Error;
-                }
-                let ok_ty = match expr_ty {
-                    SemType::Enum(eid) if (eid as usize) < sema.enums.len() => {
-                        let edef = &sema.enums[eid as usize];
-                        if edef.name == "Result" || edef.name.starts_with("Result[") {
-                            edef.variant_map.get("Ok")
-                                .and_then(|&idx| edef.variants.get(idx as usize))
-                                .and_then(|v| v.payload_types.first().copied())
-                                .unwrap_or(SemType::I64)
-                        } else {
-                            self.push_error_at(src, self.expr_span(arena, expr), format!("'or_else' expects a Result type, found enum '{}'", edef.name));
-                            return SemType::Error;
-                        }
-                    }
-                    other => {
-                        self.push_error_at(src, self.expr_span(arena, expr), format!("'or_else' expects a Result type, found {:?}", other));
-                        return SemType::Error;
-                    }
-                };
-
-                let fallback_ty = self.infer_expr_type(sema, arena, src, fallback);
-                if fallback_ty != SemType::Error && !self.types_compatible(sema, fallback_ty, ok_ty) {
-                    self.push_error_at(src, self.expr_span(arena, fallback), format!("Fallback expression of type {:?} is incompatible with Result Ok type {:?}", fallback_ty, ok_ty));
-                }
-
-                ok_ty
-            }
-            ExprKind::If(cond, then_body, else_body) => {
-                let cond_ty = self.infer_expr_type(sema, arena, src, cond);
-                if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
-                    self.push_error_at(src, self.expr_span(arena, cond), "If condition must be a bool".to_string());
-                }
-                let cur_end = self.current_scope_end(0);
-                if else_body.is_empty() {
-                    let _ = self.infer_scoped_block(sema, arena, src, then_body, cur_end, None);
-                    return SemType::Void;
-                }
-                let then_ty = self.infer_scoped_block(sema, arena, src, then_body, cur_end, expected_ty);
-                let else_ty = self.infer_scoped_block(sema, arena, src, else_body, cur_end, expected_ty);
-                self.join_two_branches(sema, arena, src, expr_id, "If-else", then_body, else_body, then_ty, else_ty, expected_ty)
-            }
-            ExprKind::IfLet(pat, expr, then_body, else_body) => {
-                let expr_ty = if (expr.0 as usize) < arena.exprs.len() && matches!(arena.exprs[expr.0 as usize], ExprKind::IndexAccess(..)) {
-                    if let ExprKind::IndexAccess(tbl_expr, h_expr) = arena.exprs[expr.0 as usize] {
-                        let _tbl_ty = self.infer_expr_type(sema, arena, src, tbl_expr);
-                        let h_ty = self.infer_expr_type(sema, arena, src, h_expr);
-                        if !matches!(h_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::Error | SemType::Void) {
-                            self.push_error_at(src, self.expr_span(arena, h_expr), format!("Table handle index must be an integer, found {:?}", h_ty));
-                        }
-                        SemType::I32
-                    } else {
-                        SemType::I32
-                    }
-                } else {
-                    self.infer_expr_type(sema, arena, src, expr)
-                };
-                let cur_end = self.current_scope_end(0);
-                let then_end = self.block_end_offset(arena, then_body, cur_end);
-                let var_mark = self.vars.len();
-                self.scope_stack.push(then_end);
-                self.register_pattern_vars(sema, arena, src, pat, expr_ty);
-                self.check_pattern_type(sema, arena, src, pat, expr_ty);
-                let then_ty = self.infer_block_type_with_expected(sema, arena, src, then_body, expected_ty);
-                self.scope_stack.pop();
-                self.vars.truncate(var_mark);
-                if else_body.is_empty() {
-                    return SemType::Void;
-                }
-                let else_ty = self.infer_scoped_block(sema, arena, src, else_body, cur_end, expected_ty);
-                self.join_two_branches(sema, arena, src, expr_id, "If-let", then_body, else_body, then_ty, else_ty, expected_ty)
-            }
-            ExprKind::Match(expr, arms) => {
-                let expr_ty = self.infer_expr_type(sema, arena, src, expr);
-                let arm_slice = arena.match_arm_slice(arms);
-                if arm_slice.is_empty() {
-                    self.push_error_at(src, self.expr_span(arena, expr_id), "Match expression must have at least one arm".to_string());
-                    return SemType::Error;
-                }
-                let cur_end = self.current_scope_end(0);
-                let mut arm_results: Vec<(SemType, bool, Option<ExprId>)> = Vec::with_capacity(arm_slice.len());
-                let mut concrete_non_lit_ty: Option<SemType> = None;
-
-                for arm in arm_slice {
-                    let arm_end = self.block_end_offset(arena, arm.body, cur_end);
-                    let var_mark = self.vars.len();
-                    self.scope_stack.push(arm_end);
-                    self.register_pattern_vars(sema, arena, src, arm.pat, expr_ty);
-                    self.check_pattern_type(sema, arena, src, arm.pat, expr_ty);
-                    if let Some(guard) = arm.guard {
-                        let guard_ty = self.infer_expr_type(sema, arena, src, guard);
-                        if guard_ty != SemType::Bool && guard_ty != SemType::Error {
-                            self.push_error_at(src, self.expr_span(arena, guard), format!("Match guard expression must have type Bool, found {:?}", guard_ty));
-                        }
-                    }
-                    let arm_lit = Self::block_tail_literal_expr(arena, arm.body);
-                    let arm_ty = self.infer_block_type_with_expected(sema, arena, src, arm.body, expected_ty);
-                    let arm_term = self.block_terminates(arena, arm.body);
-                    self.scope_stack.pop();
-                    self.vars.truncate(var_mark);
-
-                    if !arm_term && arm_lit.is_none() && arm_ty != SemType::Void && arm_ty != SemType::Error {
-                        concrete_non_lit_ty = match concrete_non_lit_ty {
-                            Some(prev) => self.common_branch_type(sema, prev, arm_ty).or(Some(prev)),
-                            None => Some(arm_ty),
-                        };
-                    }
-                    arm_results.push((arm_ty, arm_term, arm_lit));
-                }
-
-                let mut joined_ty: Option<SemType> = None;
-                for (mut arm_ty, arm_term, arm_lit) in arm_results {
-                    if arm_term {
-                        continue;
-                    }
-                    if expected_ty.is_none() {
-                        if let (Some(lit_e), Some(target)) = (arm_lit, concrete_non_lit_ty) {
-                            arm_ty = self.infer_expr_type_with_expected(sema, arena, src, lit_e, Some(target));
-                        }
-                    }
-                    if let Some(exp) = joined_ty {
-                        if let Some(next) = self.common_branch_type(sema, exp, arm_ty) {
-                            joined_ty = Some(next);
-                        } else {
-                            self.push_error_at(src, self.expr_span(arena, expr_id), format!("Match arm type mismatch: expected {:?}, found {:?}", exp, arm_ty));
-                        }
-                    } else {
-                        joined_ty = Some(arm_ty);
-                    }
-                }
-                self.check_match_exhaustiveness(sema, arena, src, expr_ty, arms, self.expr_span(arena, expr_id));
-                joined_ty.unwrap_or(SemType::Void)
-            }
-            ExprKind::GenericInst(base, _) => self.infer_expr_type(sema, arena, src, base),
-            ExprKind::Spawn(sub) => {
-                if let Err(e) = self.check_suspension_safety(src) {
-                    self.push_error_at(src, self.expr_span(arena, sub), e);
-                }
-                let _ = self.infer_expr_type(sema, arena, src, sub);
-                SemType::I64
-            }
-            ExprKind::Cast(sub, target_type_id) => {
-                let from_ty = self.infer_expr_type(sema, arena, src, sub);
-                let to_ty = sema.resolve_ast_type(arena, src, target_type_id);
-                if from_ty == SemType::Error || to_ty == SemType::Error {
-                    return SemType::Error;
-                }
-                if !from_ty.can_cast_to(to_ty) {
-                    self.push_error_at(src, self.expr_span(arena, expr_id), format!("Cannot cast type {:?} to {:?}", from_ty, to_ty));
-                    return SemType::Error;
-                }
-                to_ty
-            }
-        }
-    }
-
-    fn check_pattern_type(&mut self, sema: &Sema, arena: &AstArena, src: &str, pat_id: PatternId, expr_ty: SemType) {
-        if (pat_id.0 as usize) >= arena.patterns.len() || expr_ty == SemType::Error {
-            return;
-        }
-        let pspan = self.pattern_span(arena, pat_id);
-        match arena.patterns[pat_id.0 as usize] {
-            PatternKind::Wildcard => {}
-            PatternKind::LitInt(_) | PatternKind::Range(_, _) => {
-                let is_int = matches!(expr_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64);
-                if !is_int {
-                    self.push_error_at(src, pspan, format!("Integer pattern cannot match expression of type {:?}", expr_ty));
-                }
-            }
-            PatternKind::LitString(_, _) => {
-                if expr_ty != SemType::Str {
-                    self.push_error_at(src, pspan, format!("String pattern cannot match expression of type {:?}", expr_ty));
-                }
-            }
-            PatternKind::LitBool(_) => {
-                if expr_ty != SemType::Bool {
-                    self.push_error_at(src, pspan, format!("Boolean pattern cannot match expression of type {:?}", expr_ty));
-                }
-            }
-            PatternKind::Ident(span) => {
-                let pname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                if pname == "_" {
-                    return;
-                }
-                if let SemType::Enum(eid) = expr_ty {
-                    let edef = &sema.enums[eid as usize];
-                    if !edef.variant_map.contains_key(pname) {
-                        // Catch-all variable
-                    }
-                }
-            }
-            PatternKind::Path(s1, s2) => {
-                if let SemType::Enum(eid) = expr_ty {
-                    let edef = &sema.enums[eid as usize];
-                    let vname = &src[s2.0 as usize..s2.0 as usize + s2.1 as usize];
-                    if !edef.variant_map.contains_key(vname) {
-                        self.push_error_at(src, s2, format!("Enum '{}' has no variant '{}'", edef.name, vname));
-                    }
-                } else if expr_ty.is_integer() {
-                    let ename = &src[s1.0 as usize..s1.0 as usize + s1.1 as usize];
-                    let vname = &src[s2.0 as usize..s2.0 as usize + s2.1 as usize];
-                    if let Some(&eid) = sema.enum_map.get(ename) {
-                        let edef = &sema.enums[eid as usize];
-                        if !edef.is_unit() {
-                            self.push_error_at(src, pspan, format!("Enum pattern '{}' with payload cannot match integer type {:?}", ename, expr_ty));
-                        } else if !edef.variant_map.contains_key(vname) {
-                            self.push_error_at(src, s2, format!("Enum '{}' has no variant '{}'", edef.name, vname));
-                        }
-                    } else {
-                        self.push_error_at(src, pspan, format!("Enum pattern cannot match expression of type {:?}", expr_ty));
-                    }
-                } else {
-                    self.push_error_at(src, pspan, format!("Enum pattern cannot match expression of type {:?}", expr_ty));
-                }
-            }
-            PatternKind::TupleOrCall(vspan, sub_pats) => {
-                if let SemType::Enum(eid) = expr_ty {
-                    let edef = &sema.enums[eid as usize];
-                    let raw = &src[vspan.0 as usize..vspan.0 as usize + vspan.1 as usize];
-                    let vname = if let Some(dot_idx) = raw.rfind('.') {
-                        &raw[dot_idx + 1..]
-                    } else {
-                        raw
-                    };
-                    if let Some(&vidx) = edef.variant_map.get(vname) {
-                        let vdef = &edef.variants[vidx as usize];
-                        let subs = arena.pattern_slice(sub_pats);
-                        if subs.len() != vdef.payload_types.len() {
-                            self.push_error_at(src, vspan, format!("Enum variant '{}.{}' expects {} pattern argument(s), found {}", edef.name, vname, vdef.payload_types.len(), subs.len()));
-                        } else {
-                            for (i, &sub) in subs.iter().enumerate() {
-                                self.check_pattern_type(sema, arena, src, sub, vdef.payload_types[i]);
-                            }
-                        }
-                    } else {
-                        self.push_error_at(src, vspan, format!("Enum '{}' has no variant '{}'", edef.name, vname));
-                    }
-                } else {
-                    self.push_error_at(src, pspan, format!("Enum pattern cannot match expression of type {:?}", expr_ty));
-                }
-            }
-            PatternKind::Typed(_, _) => {}
-            PatternKind::Or(sub_pats) => {
-                for &sub in arena.pattern_slice(sub_pats) {
-                    self.check_pattern_type(sema, arena, src, sub, expr_ty);
-                }
-            }
-        }
-    }
-
-    fn check_match_exhaustiveness(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        expr_ty: SemType,
-        arms: List<MatchArm>,
-        match_span: (u32, u32),
+    fn record_pattern_coverage(
+        &self,
+        pid: PatId,
+        has_wildcard: &mut bool,
+        cov_arr: &mut [SymId; 16],
+        cov_len: &mut usize,
+        cov_extra: &mut Vec<SymId>,
+        bools: &mut [bool; 2],
     ) {
-        if let SemType::Enum(eid) = expr_ty {
-            if (eid as usize) >= sema.enums.len() {
-                return;
+        let mut push_sym = |s: SymId| {
+            if *cov_len < 16 {
+                cov_arr[*cov_len] = s;
+                *cov_len += 1;
+            } else {
+                cov_extra.push(s);
             }
-            let edef = &sema.enums[eid as usize];
-            let mut has_catchall = false;
-            let mut matched_variants = FxHashSet::default();
-            for arm in arena.match_arm_slice(arms) {
-                if arm.guard.is_some() {
-                    continue;
-                }
-                if (arm.pat.0 as usize) < arena.patterns.len() {
-                    match arena.patterns[arm.pat.0 as usize] {
-                        PatternKind::Wildcard => {
-                            has_catchall = true;
-                        }
-                        PatternKind::Ident(span) => {
-                            let pname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                            if pname == "_" {
-                                has_catchall = true;
-                            } else if edef.variant_map.contains_key(pname) {
-                                matched_variants.insert(pname);
-                            } else {
-                                has_catchall = true;
-                            }
-                        }
-                        PatternKind::Path(_, vspan) => {
-                            let raw = &src[vspan.0 as usize..vspan.0 as usize + vspan.1 as usize];
-                            let vname = if let Some(dot_idx) = raw.rfind('.') {
-                                &raw[dot_idx + 1..]
-                            } else {
-                                raw
-                            };
-                            matched_variants.insert(vname);
-                        }
-                        PatternKind::TupleOrCall(vspan, _) => {
-                            let raw = &src[vspan.0 as usize..vspan.0 as usize + vspan.1 as usize];
-                            let vname = if let Some(dot_idx) = raw.rfind('.') {
-                                &raw[dot_idx + 1..]
-                            } else {
-                                raw
-                            };
-                            matched_variants.insert(vname);
-                        }
-                        PatternKind::Typed(_, _) => {
-                            has_catchall = true;
-                        }
-                        PatternKind::Or(sub_pats) => {
-                            for &sub in arena.pattern_slice(sub_pats) {
-                                if (sub.0 as usize) < arena.patterns.len() {
-                                    match arena.patterns[sub.0 as usize] {
-                                        PatternKind::Wildcard => has_catchall = true,
-                                        PatternKind::Ident(span) => {
-                                            let pname = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                                            if pname == "_" {
-                                                has_catchall = true;
-                                            } else if edef.variant_map.contains_key(pname) {
-                                                matched_variants.insert(pname);
-                                            } else {
-                                                has_catchall = true;
-                                            }
-                                        }
-                                        PatternKind::Path(_, vspan) | PatternKind::TupleOrCall(vspan, _) => {
-                                            let raw = &src[vspan.0 as usize..vspan.0 as usize + vspan.1 as usize];
-                                            let vname = if let Some(dot_idx) = raw.rfind('.') {
-                                                &raw[dot_idx + 1..]
-                                            } else {
-                                                raw
-                                            };
-                                            matched_variants.insert(vname);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        PatternKind::LitInt(_) | PatternKind::LitString(_, _) | PatternKind::LitBool(_) | PatternKind::Range(_, _) => {}
-                    }
+        };
+        match &self.ast.pat(pid).kind {
+            PatKind::Wildcard | PatKind::Ident(_) => *has_wildcard = true,
+            PatKind::Bool(b) => bools[*b as usize] = true,
+            PatKind::Qualified(_, v) => push_sym(*v),
+            PatKind::Call(first, second, _) => push_sym(second.unwrap_or(*first)),
+            PatKind::Or(alts) => {
+                for &a in &self.ast.pat_ids[alts.as_usize()] {
+                    self.record_pattern_coverage(
+                        a,
+                        has_wildcard,
+                        cov_arr,
+                        cov_len,
+                        cov_extra,
+                        bools,
+                    );
                 }
             }
-            if !has_catchall {
-                let mut matched_discs = FxHashSet::default();
-                for &vname in &matched_variants {
-                    if let Some(d) = edef.variant_discriminant(vname) {
-                        matched_discs.insert(d);
-                    }
-                }
-                for v in &edef.variants {
-                    if !matched_variants.contains(v.name.as_str()) && !matched_discs.contains(&v.discriminant) {
-                        self.push_error_at(src, match_span, format!("Non-exhaustive match: variant '{}.{}' not covered", edef.name, v.name));
-                    }
-                }
-            }
+            _ => {}
         }
     }
+}
 
-    fn register_pattern_vars(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        pat_id: PatternId,
-        expected_ty: SemType,
-    ) {
-        if (pat_id.0 as usize) >= arena.patterns.len() {
-            return;
+/// Zero-allocation fast path for simple literal const defaults (`0`, `-1`, `true`, `false`, `1.0`)
+/// used in Pass 1 struct field defaults and `set` parameter defaults.
+#[inline]
+fn fast_eval_simple_const(raw: &str, expected: TypeId) -> Option<ConstVal> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if expected == TypeId::BOOL {
+        return match s {
+            "true" => Some(ConstVal::Bool(true)),
+            "false" => Some(ConstVal::Bool(false)),
+            _ => None,
+        };
+    }
+    if expected.is_float() {
+        let bytes = s.as_bytes();
+        let first = bytes[0];
+        if (first.is_ascii_digit() || first == b'-')
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
+        {
+            return s.parse::<f64>().ok().map(ConstVal::Float);
         }
-        match arena.patterns[pat_id.0 as usize] {
-            PatternKind::Wildcard
-            | PatternKind::LitInt(_)
-            | PatternKind::LitString(_, _)
-            | PatternKind::LitBool(_)
-            | PatternKind::Range(_, _) => {}
-            PatternKind::Ident(span) => {
-                let name = &src[span.0 as usize..span.0 as usize + span.1 as usize];
-                if name == "_" {
-                    return;
-                }
-                if let SemType::Enum(eid) = expected_ty {
-                    if (eid as usize) < sema.enums.len() {
-                        let edef = &sema.enums[eid as usize];
-                        if edef.variant_map.contains_key(name) {
-                            return;
-                        }
-                    }
-                }
-                let var_ty = if expected_ty != SemType::Error && expected_ty != SemType::Void {
-                    expected_ty
-                } else {
-                    SemType::I32
-                };
-                self.vars.push(VarInfo::new(src, span, var_ty, PassMode::Own));
-                let scope_end = self.current_scope_end(span.0 + span.1);
-                self.push_symbol(name.to_string(), span, (span.0, scope_end), var_ty, PassMode::Own, LocalSymbolKind::PatternBinding);
+        return None;
+    }
+    if expected.is_int() {
+        let (neg, digits) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else {
+            (false, s)
+        };
+        let bytes = digits.as_bytes();
+        if !bytes.is_empty() && bytes.len() <= 18 && bytes.iter().all(|b| b.is_ascii_digit()) {
+            let mut acc: i64 = 0;
+            for &b in bytes {
+                acc = acc * 10 + (b - b'0') as i64;
             }
-            PatternKind::Path(_, _) => {}
-            PatternKind::TupleOrCall(vspan, sub_pats) => {
-                let subs = arena.pattern_slice(sub_pats);
-                let raw = &src[vspan.0 as usize..vspan.0 as usize + vspan.1 as usize];
-                let vname = if let Some(dot_idx) = raw.rfind('.') {
-                    &raw[dot_idx + 1..]
-                } else {
-                    raw
-                };
-                let mut payload_types: Option<&Vec<SemType>> = None;
-                if let SemType::Enum(eid) = expected_ty {
-                    if (eid as usize) < sema.enums.len() {
-                        let edef = &sema.enums[eid as usize];
-                        if let Some(&vidx) = edef.variant_map.get(vname) {
-                            payload_types = Some(&edef.variants[vidx as usize].payload_types);
-                        }
-                    }
-                }
-                if payload_types.is_none() {
-                    for e in &sema.enums {
-                        if let Some(&vidx) = e.variant_map.get(vname) {
-                            payload_types = Some(&e.variants[vidx as usize].payload_types);
-                            break;
-                        }
-                    }
-                }
-                for (i, &sub) in subs.iter().enumerate() {
-                    let sub_ty = payload_types
-                        .and_then(|pt| pt.get(i).copied())
-                        .unwrap_or(SemType::I32);
-                    self.register_pattern_vars(sema, arena, src, sub, sub_ty);
-                }
-            }
-            PatternKind::Typed(span, ty_id) => {
-                let ty = sema.resolve_ast_type(arena, src, ty_id);
-                self.vars.push(VarInfo::new(src, span, ty, PassMode::Own));
-            }
-            PatternKind::Or(sub_pats) => {
-                let subs = arena.pattern_slice(sub_pats);
-                if !subs.is_empty() {
-                    self.register_pattern_vars(sema, arena, src, subs[0], expected_ty);
-                }
-            }
+            return Some(ConstVal::Int(if neg { -acc } else { acc }));
         }
     }
+    None
+}
 
-    pub fn check_stmts(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        stmts: List<StmtId>,
-        ret_type: SemType,
-        from_source: Option<&str>,
-        is_outer_last: bool,
-        fname: &str,
-    ) -> FlowStatus {
-        let mut status = FlowStatus::Fallthrough;
-        let stmt_slice = arena.stmt_slice(stmts);
-        for (i, &s) in stmt_slice.iter().enumerate() {
-            let is_last = is_outer_last && (i + 1 == stmt_slice.len());
-            let s_status = self.check_stmt(sema, arena, src, s, ret_type, from_source, is_last, fname);
-            if status == FlowStatus::Fallthrough {
-                status = s_status;
-            }
-        }
-        status
+fn lookup_math_intrinsic(name: &str) -> Option<RuntimeFn> {
+    Some(match name {
+        "sin" => RuntimeFn::MathSin,
+        "cos" => RuntimeFn::MathCos,
+        "tan" => RuntimeFn::MathTan,
+        "asin" => RuntimeFn::MathAsin,
+        "acos" => RuntimeFn::MathAcos,
+        "atan" => RuntimeFn::MathAtan,
+        "atan2" => RuntimeFn::MathAtan2,
+        "sqrt" => RuntimeFn::MathSqrt,
+        "pow" => RuntimeFn::MathPow,
+        _ => return None,
+    })
+}
+
+fn lookup_clock_intrinsic(name: &str) -> Option<RuntimeFn> {
+    Some(match name {
+        "clock_cycles" => RuntimeFn::ClockCycles,
+        "clock_nanos" => RuntimeFn::ClockNanos,
+        "clock_frequency" => RuntimeFn::ClockFrequency,
+        "timer_overhead" => RuntimeFn::TimerOverhead,
+        _ => return None,
+    })
+}
+
+fn common_numeric(a: TypeId, b: TypeId) -> Option<TypeId> {
+    if a == b {
+        Some(a)
+    } else if a.can_widen_to(b) {
+        Some(b)
+    } else if b.can_widen_to(a) {
+        Some(a)
+    } else {
+        None
     }
-
-    pub fn validate_function(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        fn_id: u32,
-        body: List<StmtId>,
-    ) {
-        let from_source_span = sema.functions[fn_id as usize].from_source;
-        let from_source = from_source_span.map(|sp| &src[sp.0 as usize..sp.0 as usize + sp.1 as usize]);
-        self.vars.clear();
-
-        let fdef = &sema.functions[fn_id as usize];
-        let func_end = self.scope_stack.last().copied().unwrap_or_else(|| {
-            self.block_end_offset(arena, body, fdef.name_span.0 + fdef.name_span.1)
-        });
-
-        for (pspan, pty, mode) in &fdef.params {
-            self.vars.push(VarInfo::new(src, *pspan, *pty, *mode));
-            let pname = src[pspan.0 as usize..pspan.0 as usize + pspan.1 as usize].to_string();
-            self.push_symbol(pname, *pspan, (fdef.name_span.0, func_end), *pty, *mode, LocalSymbolKind::Parameter);
-        }
-
-        for sp in &fdef.set_params {
-            if sp.hidden_in_body {
-                continue;
-            }
-            self.vars.push(VarInfo::new(src, sp.span, sp.ty, PassMode::Borrow));
-            let spname = sp.name.clone();
-            self.push_symbol(spname, sp.span, (fdef.name_span.0, func_end), sp.ty, PassMode::Borrow, LocalSymbolKind::SetParameter);
-        }
-
-        for binding in &fdef.set_struct_bindings {
-            let bty = SemType::Struct(binding.struct_id);
-            self.vars.push(VarInfo::new(src, binding.span, bty, PassMode::Borrow));
-            self.push_symbol(
-                binding.alias.clone(),
-                binding.span,
-                (fdef.name_span.0, func_end),
-                bty,
-                PassMode::Borrow,
-                LocalSymbolKind::SetParameter,
-            );
-        }
-
-        let ret_type = fdef.ret_type;
-        let fname = fdef.name.as_ref();
-        let name_span = fdef.name_span;
-        self.current_ret_type = Some(ret_type);
-
-        self.scope_stack.push(func_end);
-        let flow_status = self.check_stmts(sema, arena, src, body, ret_type, from_source, true, fname);
-        self.scope_stack.pop();
-        self.current_ret_type = None;
-        if ret_type != SemType::Void && flow_status != FlowStatus::Returns && flow_status != FlowStatus::Diverges {
-            self.push_error_at(
-                src,
-                name_span,
-                format!(
-                    "Function '{}' declared to return '{:?}' does not return a value on all code paths",
-                    fname, ret_type
-                ),
-            );
-        }
-        self.errors.dedup();
-    }
-
-    fn check_stmt(
-        &mut self,
-        sema: &Sema,
-        arena: &AstArena,
-        src: &str,
-        stmt_id: StmtId,
-        ret_type: SemType,
-        from_source: Option<&str>,
-        is_last: bool,
-        fname: &str,
-    ) -> FlowStatus {
-        match arena.stmts[stmt_id.0 as usize] {
-            StmtKind::VarDecl { name, init, ty, is_ref, is_mut } => {
-                let declared_ty = ty.map(|t| sema.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
-                if declared_ty == SemType::Error {
-                    let vname = &src[name.0 as usize..name.0 as usize + name.1 as usize];
-                    self.push_error_at(src, name, format!("Variable '{}' has unknown declared type", vname));
-                }
-                let mut actual_ty = declared_ty;
-                if let Some(ie) = init {
-                    let exp = if declared_ty != SemType::Void && declared_ty != SemType::Error { Some(declared_ty) } else { None };
-                    let init_ty = self.infer_expr_type_with_expected(sema, arena, src, ie, exp);
-                    if declared_ty != SemType::Void && !self.types_compatible(sema, init_ty, declared_ty) && init_ty != SemType::Error && declared_ty != SemType::Error {
-                        self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Type mismatch in variable declaration: declared {:?}, initializer has {:?}", declared_ty, init_ty));
-                    }
-                    if declared_ty == SemType::Void {
-                        actual_ty = init_ty;
-                    }
-                }
-                let mode = if is_mut {
-                    PassMode::BorrowMut
-                } else if is_ref {
-                    PassMode::Borrow
-                } else {
-                    PassMode::Own
-                };
-                self.vars.push(VarInfo::new(src, name, actual_ty, mode));
-                let vname = src[name.0 as usize..name.0 as usize + name.1 as usize].to_string();
-                let scope_end = self.current_scope_end(name.0 + name.1);
-                self.push_symbol(vname, name, (name.0, scope_end), actual_ty, mode, LocalSymbolKind::Variable);
-                FlowStatus::Fallthrough
-            }
-            StmtKind::Assign { target, op, value } => {
-                let target_ty = match arena.exprs[target.0 as usize] {
-                    ExprKind::Ident(s, l) => {
-                        let name = &src[s as usize..s as usize + l as usize];
-                        self.find_var(src, name).map(|idx| self.vars[idx].ty)
-                    }
-                    _ => {
-                        let t = self.infer_expr_type(sema, arena, src, target);
-                        if t != SemType::Void && t != SemType::Error {
-                            Some(t)
-                        } else {
-                            None
-                        }
-                    }
-                };
-                let val_ty = self.infer_expr_type_with_expected(sema, arena, src, value, target_ty);
-                if let ExprKind::Ident(s, l) = arena.exprs[target.0 as usize] {
-                    let name = &src[s as usize..s as usize + l as usize];
-                    if let Some(idx) = self.find_var(src, name) {
-                        let target_ty = self.vars[idx].ty;
-                        if target_ty != SemType::Void && val_ty != target_ty && val_ty != SemType::Error && target_ty != SemType::Error {
-                            if !(op.is_some() && target_ty == SemType::I32 && val_ty == SemType::Bool) && !self.types_compatible(sema, val_ty, target_ty) {
-                                self.push_error_at(src, (s, l), format!("Cannot assign {:?} to variable '{}' of type {:?}", val_ty, name, target_ty));
-                            }
-                        }
-                        self.vars[idx].state = VarState::Init;
-                    } else if sema.const_map.contains_key(name) {
-                        self.push_error_at(src, (s, l), format!("Cannot assign to constant '{}'", name));
-                    } else {
-                        self.vars.push(VarInfo::new(src, (s, l), val_ty, PassMode::Own));
-                        let scope_end = self.current_scope_end(s + l);
-                        self.push_symbol(name.to_string(), (s, l), (s, scope_end), val_ty, PassMode::Own, LocalSymbolKind::Variable);
-                    }
-                } else if let ExprKind::FieldAccess(_base, field_span) = arena.exprs[target.0 as usize] {
-                    let target_ty = self.infer_expr_type(sema, arena, src, target);
-                    if target_ty != SemType::Void && target_ty != SemType::Error && val_ty != SemType::Error {
-                        if !self.types_compatible(sema, val_ty, target_ty) {
-                            let fname = &src[field_span.0 as usize..field_span.0 as usize + field_span.1 as usize];
-                            self.push_error_at(src, field_span, format!("Cannot assign {:?} to field '{}' of type {:?}", val_ty, fname, target_ty));
-                        }
-                    }
-                } else if let ExprKind::Path(spans) = arena.exprs[target.0 as usize] {
-                    let target_ty = self.infer_expr_type(sema, arena, src, target);
-                    if target_ty != SemType::Void && target_ty != SemType::Error && val_ty != SemType::Error {
-                        if !self.types_compatible(sema, val_ty, target_ty) {
-                            let slice = arena.span_slice(spans);
-                            if slice.len() == 2 {
-                                let fname = &src[slice[1].0 as usize..slice[1].0 as usize + slice[1].1 as usize];
-                                self.push_error_at(src, slice[1], format!("Cannot assign {:?} to field '{}' of type {:?}", val_ty, fname, target_ty));
-                            } else {
-                                self.push_error_at(src, self.expr_span(arena, target), format!("Cannot assign {:?} to path of type {:?}", val_ty, target_ty));
-                            }
-                        }
-                    }
-                } else if let ExprKind::IndexAccess(_, _) = arena.exprs[target.0 as usize] {
-                    let elem_ty = self.infer_expr_type(sema, arena, src, target);
-                    if elem_ty != SemType::Void && elem_ty != SemType::Error && val_ty != SemType::Error {
-                        if !self.types_compatible(sema, val_ty, elem_ty) {
-                            self.push_error_at(src, self.expr_span(arena, target), format!("Cannot assign {:?} to indexed element of type {:?}", val_ty, elem_ty));
-                        }
-                    }
-                } else {
-                    self.push_error_at(src, self.expr_span(arena, target), "Invalid assignment target (left-hand side must be a variable, field, or index expression)".to_string());
-                }
-                FlowStatus::Fallthrough
-            }
-            StmtKind::With { is_mut, target, alias, body } => {
-                let is_bare_ident = matches!(arena.exprs[target.0 as usize], ExprKind::Ident(..));
-                let is_place = self.is_place_expr(arena, target);
-                let root_opt = self.get_scope_root_ident(arena, src, target);
-                let var_idx = root_opt.and_then(|r| self.find_var(src, r));
-                let var_ty = var_idx.map(|idx| self.vars[idx].ty);
-                let var_type_name = var_ty.and_then(|ty| sema.type_name_of(ty));
-                let var_scope_bind = var_type_name.and_then(|tn| sema.find_scope_binding(tn));
-
-                let mut inferred_place_ty = None;
-                let is_borrow_block = if is_bare_ident {
-                    var_scope_bind.is_none()
-                } else if is_place {
-                    let tty = self.infer_expr_type(sema, arena, src, target);
-                    inferred_place_ty = Some(tty);
-                    let t_scope_bind = sema.type_name_of(tty).and_then(|tn| sema.find_scope_binding(tn));
-                    t_scope_bind.is_none()
-                } else {
-                    false
-                };
-
-                if is_borrow_block {
-                    let target_ty = inferred_place_ty.unwrap_or_else(|| self.infer_expr_type(sema, arena, src, target));
-                    let mut target_idx = None;
-                    if let Some(idx) = var_idx {
-                        if is_mut {
-                            if let Err(e) = self.check_borrow_mut(src, idx) {
-                                self.push_error_at(src, self.expr_span(arena, target), e);
-                            } else {
-                                target_idx = Some(idx);
-                            }
-                        } else {
-                            if self.vars[idx].state == VarState::Moved {
-                                let vname = &src[self.vars[idx].span.0 as usize..self.vars[idx].span.0 as usize + self.vars[idx].span.1 as usize];
-                                self.push_error_at(src, self.expr_span(arena, target), format!("Use of moved value: {}", vname));
-                            } else if self.vars[idx].state == VarState::ConditionallyMoved {
-                                let vname = &src[self.vars[idx].span.0 as usize..self.vars[idx].span.0 as usize + self.vars[idx].span.1 as usize];
-                                self.push_error_at(src, self.expr_span(arena, target), format!("Use of conditionally moved value: {}", vname));
-                            } else {
-                                self.vars[idx].borrow_count += 1;
-                                target_idx = Some(idx);
-                            }
-                        }
-                    }
-                    let var_mark = self.vars.len();
-                    let mut pushed_scope = false;
-                    if let Some(alias_span) = alias {
-                        if is_mut && !matches!(target_ty, SemType::Struct(_)) && target_ty != SemType::Error && target_ty != SemType::Void {
-                            self.push_error_at(src, alias_span, "with mut ... as alias requires a struct place expression".to_string());
-                        }
-                        let mode = if is_mut { PassMode::BorrowMut } else { PassMode::Borrow };
-                        self.vars.push(VarInfo::new(src, alias_span, target_ty, mode));
-                        let aname = src[alias_span.0 as usize..alias_span.0 as usize + alias_span.1 as usize].to_string();
-                        let cur_end = self.current_scope_end(alias_span.0 + alias_span.1);
-                        let b_end = self.block_end_offset(arena, body, cur_end);
-                        self.push_symbol(aname, alias_span, (alias_span.0, b_end), target_ty, mode, LocalSymbolKind::Variable);
-                        self.scope_stack.push(b_end);
-                        pushed_scope = true;
-                    }
-                    let body_status = self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
-                    if pushed_scope {
-                        self.scope_stack.pop();
-                        self.vars.truncate(var_mark);
-                    }
-                    if let Some(idx) = target_idx {
-                        if self.vars[idx].borrow_count > 0 {
-                            self.vars[idx].borrow_count -= 1;
-                        }
-                    }
-                    body_status
-                } else {
-                    if let Some(alias_span) = alias {
-                        self.push_error_at(src, alias_span, "with ... as alias is only supported on place expressions".to_string());
-                    }
-                    let (receiver_expr, enter_fname) = self.extract_scope_info(arena, src, target);
-                    let recv_ty = receiver_expr.map(|r| self.infer_expr_type(sema, arena, src, r));
-                    let recv_type_name = recv_ty.and_then(|ty| sema.type_name_of(ty));
-                    let target_ty = self.infer_expr_type(sema, arena, src, target);
-                    let target_type_name = sema.type_name_of(target_ty);
-
-                    let (type_name_to_check, scope_bind) = if let Some(tname) = recv_type_name {
-                        if let Some(bind) = sema.find_scope_binding(tname) {
-                            (Some(tname), Some(bind))
-                        } else {
-                            (Some(tname), target_type_name.and_then(|tn| sema.find_scope_binding(tn)))
-                        }
-                    } else if let Some(tname) = target_type_name {
-                        (Some(tname), sema.find_scope_binding(tname))
-                    } else {
-                        (None, None)
-                    };
-
-                    if let Some(bind) = scope_bind {
-                        let exit_fn_opt = bind.resolve_exit_for_method(enter_fname);
-                        if let Some(exit_fn) = exit_fn_opt {
-                            if let Some(&exit_fid) = sema.fn_map.get(exit_fn) {
-                                let fdef = &sema.functions[exit_fid as usize];
-                                if fdef.params.is_empty() && receiver_expr.is_some() {
-                                    self.push_error_at(src, self.expr_span(arena, target), format!("Scope exit function '{}' expects at least 1 parameter for receiver", exit_fn));
-                                }
-                            } else {
-                                self.push_error_at(src, self.expr_span(arena, target), format!(
-                                    "Scope exit function '{}' specified in binding '{} as Scope' not found",
-                                    exit_fn, bind.name
-                                ));
-                            }
-                        } else {
-                            self.push_error_at(src, self.expr_span(arena, target), format!(
-                                "Binding '{} as Scope' does not map an exit function for method '{}'",
-                                bind.name, enter_fname.unwrap_or("exit")
-                            ));
-                        }
-                    } else {
-                        let type_display = type_name_to_check
-                            .or(target_type_name)
-                            .or(recv_type_name)
-                            .unwrap_or("unknown");
-                        self.push_error_at(src, self.expr_span(arena, target), format!(
-                            "Type '{}' does not implement protocol 'Scope'. Bind it using 'bind {} as Scope: exit = ...'",
-                            type_display, type_display
-                        ));
-                    }
-
-                    let mut target_idx = None;
-                    if let Some(root) = root_opt {
-                        if let Some(idx) = self.find_var(src, root) {
-                            if let Err(e) = self.check_borrow_mut(src, idx) {
-                                self.push_error_at(src, self.expr_span(arena, target), e);
-                            } else {
-                                target_idx = Some(idx);
-                            }
-                        }
-                    }
-                    let body_status = self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
-                    if let Some(idx) = target_idx {
-                        if self.vars[idx].borrow_count > 0 {
-                            self.vars[idx].borrow_count -= 1;
-                        }
-                    }
-                    body_status
-                }
-            }
-            StmtKind::Scope { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
-                if matches!(arena.stmts[stmt_id.0 as usize], StmtKind::Parallel { .. }) {
-                    if let Err(e) = self.check_suspension_safety(src) {
-                        self.push_error_at(src, (0, 0), e);
-                    }
-                }
-                let cur_end = self.current_scope_end(0);
-                let b_end = self.block_end_offset(arena, body, cur_end);
-                self.scope_stack.push(b_end);
-                let st = self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
-                self.scope_stack.pop();
-                st
-            }
-            StmtKind::Loop { var, where_cond, body, range, .. } | StmtKind::ParallelLoop { var, where_cond, body, range, .. } => {
-                let cur_end = self.current_scope_end(0);
-                let loop_body_end = self.block_end_offset(arena, body, cur_end);
-                if var.1 == 0 && range.0 != u32::MAX {
-                    let cond_ty = self.infer_expr_type(sema, arena, src, range);
-                    if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
-                        self.push_error_at(src, self.expr_span(arena, range), format!("Loop condition must be a bool, found {:?}", cond_ty));
-                    }
-                    self.scope_stack.push(loop_body_end);
-                    self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
-                    self.scope_stack.pop();
-                } else if var.1 == 0 && range.0 == u32::MAX {
-                    self.scope_stack.push(loop_body_end);
-                    self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
-                    self.scope_stack.pop();
-                } else {
-                    let range_ty = self.infer_expr_type(sema, arena, src, range);
-                    let is_int_range = matches!(range_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64);
-                    let is_range_expr = (range.0 as usize) < arena.exprs.len() && matches!(arena.exprs[range.0 as usize], ExprKind::Binary(crate::ast::BinaryOp::Range, _, _));
-                    let is_slice = matches!(range_ty, SemType::Slice(_));
-                    let is_field_ref = matches!(range_ty, SemType::FieldRef(_));
-                    let is_slice_struct = if let SemType::Struct(sid) = range_ty {
-                        if (sid as usize) < sema.structs.len() {
-                            let sdef = &sema.structs[sid as usize];
-                            sdef.name.contains("Slice") || (sdef.fields.len() == 2 && sdef.fields[0].name.as_ref() == "ptr")
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if !is_int_range && !is_range_expr && !is_slice && !is_field_ref && !is_slice_struct && range_ty != SemType::Error && range_ty != SemType::Void {
-                        self.push_error_at(src, self.expr_span(arena, range), format!("Cannot iterate over expression of type {:?}", range_ty));
-                    }
-                    let loop_var_ty = match range_ty {
-                        SemType::FieldRef(sid) => SemType::FieldRef(sid),
-                        SemType::Slice(elem_id) => {
-                            if (elem_id as usize) < sema.types.len() {
-                                sema.types[elem_id as usize]
-                            } else {
-                                SemType::I32
-                            }
-                        }
-                        _ => SemType::I32,
-                    };
-                    let var_mark = self.vars.len();
-                    self.vars.push(VarInfo::new(src, var, loop_var_ty, PassMode::Own));
-                    let vname = src[var.0 as usize..var.0 as usize + var.1 as usize].to_string();
-                    self.push_symbol(vname, var, (var.0, loop_body_end), loop_var_ty, PassMode::Own, LocalSymbolKind::LoopVariable);
-                    self.scope_stack.push(loop_body_end);
-                    if let Some(wc) = where_cond {
-                        let cond_ty = self.infer_expr_type(sema, arena, src, wc);
-                        if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
-                            self.push_error_at(src, self.expr_span(arena, wc), "Loop where condition must be a bool".to_string());
-                        }
-                    }
-                    self.check_stmts(sema, arena, src, body, ret_type, from_source, false, fname);
-                    self.scope_stack.pop();
-                    self.vars.truncate(var_mark);
-                }
-                FlowStatus::Fallthrough
-            }
-            StmtKind::Defer(e) => {
-                let _ = self.infer_expr_type(sema, arena, src, e);
-                FlowStatus::Fallthrough
-            }
-            StmtKind::Return(expr_list) => {
-                let slice = arena.expr_slice(expr_list);
-                if let SemType::Multi(fid) = ret_type {
-                    let expected_types = &sema.functions[fid as usize].ret_types;
-                    if slice.is_empty() {
-                        self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Function '{}' declared to return {} values requires return expressions", fname, expected_types.len()));
-                    } else if slice.len() != expected_types.len() {
-                        self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Function '{}' returns {} values, expected {}", fname, slice.len(), expected_types.len()));
-                    } else {
-                        for (i, &ret_e) in slice.iter().enumerate() {
-                            let ret_ty_actual = self.infer_expr_type_with_expected(sema, arena, src, ret_e, Some(expected_types[i]));
-                            let rspan = self.expr_span(arena, ret_e);
-                            if !self.types_compatible(sema, ret_ty_actual, expected_types[i]) {
-                                self.push_error_at(src, rspan, format!("Function '{}' return value {} type mismatch: expected {:?}, found {:?}", fname, i + 1, expected_types[i], ret_ty_actual));
-                            }
-                        }
-                    }
-                } else if let Some(&ret_e) = slice.first() {
-                    let exp_ret = if ret_type != SemType::Void && ret_type != SemType::Error { Some(ret_type) } else { None };
-                    let ret_ty_actual = self.infer_expr_type_with_expected(sema, arena, src, ret_e, exp_ret);
-                    let rspan = self.expr_span(arena, ret_e);
-                    if let Some(source_name) = from_source {
-                        if !self.expr_references_ident(arena, src, ret_e, source_name) {
-                            self.push_error_at(src, rspan, format!(
-                                "Return expression does not derive from source parameter: {}",
-                                source_name
-                            ));
-                        }
-                    }
-                    if ret_type == SemType::Void {
-                        self.push_error_at(src, rspan, format!("Function '{}' has void return type but returns a value", fname));
-                    } else if !self.types_compatible(sema, ret_ty_actual, ret_type) {
-                        self.push_error_at(src, rspan, format!("Function '{}' returns mismatched type: expected {:?}, found {:?}", fname, ret_type, ret_ty_actual));
-                    }
-                } else if ret_type != SemType::Void && from_source.is_none() {
-                    self.push_error_at(src, self.stmt_span(arena, stmt_id), format!("Function '{}' declared to return {:?} requires a return expression", fname, ret_type));
-                }
-                FlowStatus::Returns
-            }
-            StmtKind::MultiAssign { targets, values } => {
-                let val_slice = arena.expr_slice(values);
-                let target_slice = arena.multi_target_slice(targets);
-                let elem_types: Option<Vec<SemType>> = if val_slice.len() > 1 {
-                    let rhs_tys: Vec<SemType> = val_slice
-                        .iter()
-                        .map(|&v| self.infer_expr_type(sema, arena, src, v))
-                        .collect();
-                    if target_slice.len() != rhs_tys.len() {
-                        self.push_error_at(
-                            src,
-                            self.stmt_span(arena, stmt_id),
-                            format!(
-                                "Assignment mismatch: {} variables but {} values provided",
-                                target_slice.len(),
-                                rhs_tys.len()
-                            ),
-                        );
-                        None
-                    } else {
-                        Some(rhs_tys)
-                    }
-                } else if let Some(&value) = val_slice.first() {
-                    let val_ty = self.infer_expr_type(sema, arena, src, value);
-                    let multi_info = match val_ty {
-                        SemType::Multi(fid) => {
-                            let fdef = &sema.functions[fid as usize];
-                            Some((fdef.name.clone(), fdef.ret_types.clone()))
-                        }
-                        _ => {
-                            let is_sincos = if (value.0 as usize) < arena.exprs.len() {
-                                match arena.exprs[value.0 as usize] {
-                                    ExprKind::Call(callee, _) => {
-                                        if let ExprKind::Ident(s, l) = arena.exprs[callee.0 as usize] {
-                                            &src[s as usize..s as usize + l as usize] == "sincos"
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    ExprKind::MethodCall(_, mspan, _) => {
-                                        &src[mspan.0 as usize..mspan.0 as usize + mspan.1 as usize] == "sincos"
-                                    }
-                                    _ => false,
-                                }
-                            } else {
-                                false
-                            };
-                            if is_sincos && val_ty.is_float() {
-                                Some(("sincos".to_string(), vec![val_ty, val_ty]))
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    match multi_info {
-                        Some((name, ret_types)) => {
-                            if target_slice.len() != ret_types.len() {
-                                self.push_error_at(
-                                    src,
-                                    self.expr_span(arena, value),
-                                    format!(
-                                        "Assignment mismatch: {} variables but function '{}' returns {} values",
-                                        target_slice.len(),
-                                        name,
-                                        ret_types.len()
-                                    ),
-                                );
-                                None
-                            } else {
-                                Some(ret_types)
-                            }
-                        }
-                        None if val_ty != SemType::Error => {
-                            self.push_error_at(
-                                src,
-                                self.expr_span(arena, value),
-                                format!("Cannot unpack non-multiple return value of type {:?} into multiple variables", val_ty),
-                            );
-                            None
-                        }
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(elem_types) = elem_types {
-                    for (i, target) in target_slice.iter().enumerate() {
-                        let elem_ty = elem_types[i];
-                        if target.is_wildcard {
-                            continue;
-                        }
-                        let vname = &src[target.name.0 as usize..target.name.0 as usize + target.name.1 as usize];
-                        let declared_ty = target.ty.map(|t| sema.resolve_ast_type(arena, src, t)).unwrap_or(SemType::Void);
-                        if declared_ty != SemType::Void && !self.types_compatible(sema, elem_ty, declared_ty) && declared_ty != SemType::Error {
-                            self.push_error_at(src, target.name, format!("Cannot assign {:?} to variable '{}' declared as {:?}", elem_ty, vname, declared_ty));
-                        }
-                        let actual_ty = if declared_ty != SemType::Void { declared_ty } else { elem_ty };
-                        if let Some(idx) = self.find_var(src, vname) {
-                            let target_ty = self.vars[idx].ty;
-                            if target_ty != SemType::Void && !self.types_compatible(sema, actual_ty, target_ty) {
-                                self.push_error_at(src, target.name, format!("Cannot assign {:?} to variable '{}' of type {:?}", actual_ty, vname, target_ty));
-                            }
-                            self.vars[idx].state = VarState::Init;
-                        } else {
-                            let mode = if target.is_mut {
-                                PassMode::BorrowMut
-                            } else if target.is_ref {
-                                PassMode::Borrow
-                            } else {
-                                PassMode::Own
-                            };
-                            self.vars.push(VarInfo::new(src, target.name, actual_ty, mode));
-                            let scope_end = self.current_scope_end(target.name.0 + target.name.1);
-                            self.push_symbol(vname.to_string(), target.name, (target.name.0, scope_end), actual_ty, mode, LocalSymbolKind::Variable);
-                        }
-                    }
-                }
-                FlowStatus::Fallthrough
-            }
-            StmtKind::Break | StmtKind::Continue => FlowStatus::Diverges,
-            StmtKind::Expr(e) => {
-                let mut status = FlowStatus::Fallthrough;
-                if (e.0 as usize) < arena.exprs.len() {
-                    match arena.exprs[e.0 as usize] {
-                        ExprKind::If(cond, then_body, else_body) => {
-                            let cond_ty = self.infer_expr_type(sema, arena, src, cond);
-                            if cond_ty != SemType::Bool && cond_ty != SemType::Error && cond_ty != SemType::Void {
-                                self.push_error_at(src, self.expr_span(arena, cond), "If condition must be a bool".to_string());
-                            }
-                            let cur_end = self.current_scope_end(0);
-                            let then_end = self.block_end_offset(arena, then_body, cur_end);
-                            let var_mark = self.vars.len();
-                            let mut saved_states = [VarState::Init; 64];
-                            let use_stack = var_mark <= 64;
-                            let saved_vec = if !use_stack { self.vars.clone() } else { Vec::new() };
-                            if use_stack {
-                                for i in 0..var_mark {
-                                    saved_states[i] = self.vars[i].state;
-                                }
-                            }
-                            self.scope_stack.push(then_end);
-                            let then_status = self.check_stmts(sema, arena, src, then_body, ret_type, from_source, is_last, fname);
-                            self.scope_stack.pop();
-                            self.vars.truncate(var_mark);
-                            let mut then_states = [VarState::Init; 64];
-                            let then_vec = if !use_stack { self.vars.clone() } else { Vec::new() };
-                            if use_stack {
-                                for i in 0..var_mark {
-                                    then_states[i] = self.vars[i].state;
-                                    self.vars[i].state = saved_states[i];
-                                }
-                            } else {
-                                self.vars = saved_vec.clone();
-                            }
-                            let else_status = if !else_body.is_empty() {
-                                let else_end = self.block_end_offset(arena, else_body, cur_end);
-                                self.scope_stack.push(else_end);
-                                let st = self.check_stmts(sema, arena, src, else_body, ret_type, from_source, is_last, fname);
-                                self.scope_stack.pop();
-                                self.vars.truncate(var_mark);
-                                st
-                            } else {
-                                FlowStatus::Fallthrough
-                            };
-                            if use_stack {
-                                for i in 0..var_mark {
-                                    if else_body.is_empty() {
-                                        if then_states[i] == VarState::Moved || then_states[i] == VarState::ConditionallyMoved {
-                                            self.vars[i].state = VarState::ConditionallyMoved;
-                                        }
-                                    } else {
-                                        let moved_then = then_states[i] == VarState::Moved || then_states[i] == VarState::ConditionallyMoved;
-                                        let moved_else = self.vars[i].state == VarState::Moved || self.vars[i].state == VarState::ConditionallyMoved;
-                                        if moved_then && moved_else {
-                                            self.vars[i].state = VarState::Moved;
-                                        } else if moved_then || moved_else {
-                                            self.vars[i].state = VarState::ConditionallyMoved;
-                                        }
-                                    }
-                                }
-                            } else {
-                                for i in 0..self.vars.len() {
-                                    if i < then_vec.len() {
-                                        if else_body.is_empty() {
-                                            if then_vec[i].state == VarState::Moved || then_vec[i].state == VarState::ConditionallyMoved {
-                                                self.vars[i].state = VarState::ConditionallyMoved;
-                                            }
-                                        } else {
-                                            let moved_then = then_vec[i].state == VarState::Moved || then_vec[i].state == VarState::ConditionallyMoved;
-                                            let moved_else = self.vars[i].state == VarState::Moved || self.vars[i].state == VarState::ConditionallyMoved;
-                                            if moved_then && moved_else {
-                                                self.vars[i].state = VarState::Moved;
-                                            } else if moved_then || moved_else {
-                                                self.vars[i].state = VarState::ConditionallyMoved;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if (then_status == FlowStatus::Returns || then_status == FlowStatus::Diverges)
-                                && (else_status == FlowStatus::Returns || else_status == FlowStatus::Diverges)
-                            {
-                                status = FlowStatus::Returns;
-                            }
-                        }
-                        ExprKind::IfLet(pat, expr, then_body, else_body) => {
-                            let expr_ty = if (expr.0 as usize) < arena.exprs.len() && matches!(arena.exprs[expr.0 as usize], ExprKind::IndexAccess(..)) {
-                                if let ExprKind::IndexAccess(tbl_expr, h_expr) = arena.exprs[expr.0 as usize] {
-                                    let _tbl_ty = self.infer_expr_type(sema, arena, src, tbl_expr);
-                                    let h_ty = self.infer_expr_type(sema, arena, src, h_expr);
-                                    if !matches!(h_ty, SemType::I8 | SemType::I16 | SemType::I32 | SemType::I64 | SemType::U8 | SemType::U16 | SemType::U32 | SemType::U64 | SemType::Error | SemType::Void) {
-                                        self.push_error_at(src, self.expr_span(arena, h_expr), format!("Table handle index must be an integer, found {:?}", h_ty));
-                                    }
-                                    SemType::I32
-                                } else {
-                                    SemType::I32
-                                }
-                            } else {
-                                self.infer_expr_type(sema, arena, src, expr)
-                            };
-                            let cur_end = self.current_scope_end(0);
-                            let then_end = self.block_end_offset(arena, then_body, cur_end);
-                            let var_mark = self.vars.len();
-                            self.scope_stack.push(then_end);
-                            self.register_pattern_vars(sema, arena, src, pat, expr_ty);
-                            self.check_pattern_type(sema, arena, src, pat, expr_ty);
-                            let then_status = self.check_stmts(sema, arena, src, then_body, ret_type, from_source, is_last, fname);
-                            self.scope_stack.pop();
-                            self.vars.truncate(var_mark);
-                            let else_status = if !else_body.is_empty() {
-                                let else_end = self.block_end_offset(arena, else_body, cur_end);
-                                let else_mark = self.vars.len();
-                                self.scope_stack.push(else_end);
-                                let st = self.check_stmts(sema, arena, src, else_body, ret_type, from_source, is_last, fname);
-                                self.scope_stack.pop();
-                                self.vars.truncate(else_mark);
-                                st
-                            } else {
-                                FlowStatus::Fallthrough
-                            };
-                            if (then_status == FlowStatus::Returns || then_status == FlowStatus::Diverges)
-                                && (else_status == FlowStatus::Returns || else_status == FlowStatus::Diverges)
-                            {
-                                status = FlowStatus::Returns;
-                            }
-                        }
-                        ExprKind::Match(expr, arms) => {
-                            let expr_ty = self.infer_expr_type(sema, arena, src, expr);
-                            let arm_slice = arena.match_arm_slice(arms);
-                            let mut all_return = !arm_slice.is_empty();
-                            let cur_end = self.current_scope_end(0);
-                            for arm in arm_slice {
-                                let arm_end = self.block_end_offset(arena, arm.body, cur_end);
-                                let var_mark = self.vars.len();
-                                self.scope_stack.push(arm_end);
-                                self.register_pattern_vars(sema, arena, src, arm.pat, expr_ty);
-                                self.check_pattern_type(sema, arena, src, arm.pat, expr_ty);
-                                if let Some(guard) = arm.guard {
-                                    let guard_ty = self.infer_expr_type(sema, arena, src, guard);
-                                    if guard_ty != SemType::Bool && guard_ty != SemType::Error {
-                                        self.push_error_at(src, self.expr_span(arena, guard), format!("Match guard expression must have type Bool, found {:?}", guard_ty));
-                                    }
-                                }
-                                let arm_status = self.check_stmts(sema, arena, src, arm.body, ret_type, from_source, is_last, fname);
-                                self.scope_stack.pop();
-                                self.vars.truncate(var_mark);
-                                if arm_status != FlowStatus::Returns && arm_status != FlowStatus::Diverges {
-                                    all_return = false;
-                                }
-                            }
-                            self.check_match_exhaustiveness(sema, arena, src, expr_ty, arms, self.expr_span(arena, expr));
-                            if all_return {
-                                status = FlowStatus::Returns;
-                            }
-                        }
-                        _ => {
-                            let exp = if is_last && ret_type != SemType::Void && ret_type != SemType::Error {
-                                Some(ret_type)
-                            } else {
-                                None
-                            };
-                            let expr_ty = self.infer_expr_type_with_expected(sema, arena, src, e, exp);
-                            if is_last && ret_type != SemType::Void && from_source.is_none() {
-                                if !self.types_compatible(sema, expr_ty, ret_type) {
-                                    self.push_error_at(src, self.expr_span(arena, e), format!("Function '{}' returns mismatched type: expected {:?}, found {:?}", fname, ret_type, expr_ty));
-                                }
-                                status = FlowStatus::Returns;
-                            }
-                        }
-                    }
-                }
-                if is_last {
-                    if let Some(source_name) = from_source {
-                        if !self.expr_references_ident(arena, src, e, source_name) {
-                            self.push_error_at(src, self.expr_span(arena, e), format!(
-                                "Return expression does not derive from source parameter: {}",
-                                source_name
-                            ));
-                        }
-                    }
-                }
-                status
-            }
-        }
-    }
-
 }
