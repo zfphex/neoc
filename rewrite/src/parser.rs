@@ -73,7 +73,7 @@ pub fn scan_top_level(
         let attrs = std::mem::take(&mut pending_attrs);
 
         match kw {
-            b"fn" | b"sys" | b"pipeline" => {
+            b"fn" | b"pipeline" => {
                 // Header may span multiple lines inside `(...)` before `:`.
                 let hdr_end = find_header_colon_eol(bytes, pos, end);
                 let body_start = hdr_end;
@@ -344,11 +344,16 @@ impl<'a> TokCursor<'a> {
 
     fn parse_attr(&mut self) -> Option<Attr> {
         let start = self.expect(TokKind::At, "items.attr")?;
-        let (name, mut end_sp) = if self.peek() == TokKind::KwProfile {
-            let sp = self.bump().1;
-            (self.interner.intern("profile"), sp)
-        } else {
-            self.expect_ident("items.attr")?
+        let (name, mut end_sp) = match self.peek() {
+            TokKind::KwProfile => {
+                let sp = self.bump().1;
+                (self.interner.intern("profile"), sp)
+            }
+            TokKind::KwSimd => {
+                let sp = self.bump().1;
+                (self.interner.intern("simd"), sp)
+            }
+            _ => self.expect_ident("items.attr")?,
         };
         let mut args = Vec::new();
         if self.eat(TokKind::LParen) {
@@ -488,7 +493,6 @@ impl<'a> TokCursor<'a> {
         let (kw, start) = self.bump();
         let kind = match kw {
             TokKind::KwFn => CallableKind::Fn,
-            TokKind::KwSys => CallableKind::Sys,
             TokKind::KwPipeline => CallableKind::Pipeline,
             _ => return None,
         };
@@ -688,6 +692,11 @@ impl<'a> TokCursor<'a> {
             if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
                 break;
             }
+            let mut_sp = if self.peek() == TokKind::KwMut {
+                Some(self.bump().1)
+            } else {
+                None
+            };
             let (first, fstart) = self.expect_ident("data.view.structural")?;
             let mut path = vec![first];
             while self.eat(TokKind::Dot) {
@@ -698,9 +707,10 @@ impl<'a> TokCursor<'a> {
             let ty = self.parse_type_ref()?;
             let fend = ty.span;
             fields.push(ViewFieldDecl {
+                is_mut: mut_sp.is_some(),
                 path,
                 ty,
-                span: fstart.merge(fend),
+                span: mut_sp.unwrap_or(fstart).merge(fend),
             });
             self.skip_newlines();
         }
@@ -1233,6 +1243,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 Some(self.arena.alloc_stmt(StmtKind::Defer(e), start.merge(end)))
             }
             TokKind::KwLoop => self.parse_loop_stmt(),
+            TokKind::KwSimd => self.parse_simd_loop_stmt(),
             TokKind::KwPar => self.parse_par_stmt(),
             TokKind::KwParallel => {
                 self.bump();
@@ -1560,6 +1571,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             let end = self.cur_span();
             return Some(self.arena.alloc_stmt(
                 StmtKind::LoopFor {
+                    is_simd: false,
                     var,
                     iter,
                     filter,
@@ -1579,81 +1591,105 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         )
     }
 
+    fn parse_simd_loop_stmt(&mut self) -> Option<StmtId> {
+        let start = self.expect(TokKind::KwSimd, "data.simd-loop")?;
+        self.expect(TokKind::KwLoop, "data.simd-loop")?;
+        let (var, _) = self.expect_ident("data.simd-loop")?;
+        self.expect(TokKind::KwIn, "data.simd-loop")?;
+        let iter = self.parse_expr(0)?;
+        let filter = if self.eat(TokKind::KwWhere) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        self.expect(TokKind::Colon, "data.simd-loop")?;
+        let body = self.parse_block()?;
+        let end = self.cur_span();
+        Some(self.arena.alloc_stmt(
+            StmtKind::LoopFor {
+                is_simd: true,
+                var,
+                iter,
+                filter,
+                body,
+            },
+            start.merge(end),
+        ))
+    }
+
     fn parse_par_stmt(&mut self) -> Option<StmtId> {
-        let start = self.expect(TokKind::KwPar, "conc.parsys")?;
-        if self.eat(TokKind::KwLoop) {
-            let (index_var, var_mut, var) = if self.eat(TokKind::LParen) {
-                let (idx, _) = self.expect_ident("conc.parloop.disjoint")?;
-                self.expect(TokKind::Comma, "conc.parloop.disjoint")?;
-                let vm = self.eat(TokKind::KwMut);
-                let (v, _) = self.expect_ident("conc.parloop.disjoint")?;
-                self.expect(TokKind::RParen, "conc.parloop.disjoint")?;
-                (Some(idx), vm, v)
-            } else {
-                let vm = self.eat(TokKind::KwMut);
-                let (v, _) = self.expect_ident("conc.parloop.disjoint")?;
-                (None, vm, v)
-            };
-            self.expect(TokKind::KwIn, "conc.parloop.disjoint")?;
-            let iter = self.parse_expr(0)?;
-            let filter = if self.eat(TokKind::KwWhere) {
-                Some(self.parse_expr(0)?)
-            } else {
-                None
-            };
-            let mut reds = Vec::new();
-            if self.eat(TokKind::KwWith) {
-                loop {
-                    let (op_sym, op_sp) = self.expect_ident("conc.parloop.reduce")?;
-                    let op = match self.interner.resolve_sym(op_sym) {
-                        "sum" => ReduceOp::Sum,
-                        "prod" => ReduceOp::Prod,
-                        "min" => ReduceOp::Min,
-                        "max" => ReduceOp::Max,
-                        "bit_or" => ReduceOp::BitOr,
-                        "bit_and" => ReduceOp::BitAnd,
-                        other => {
-                            self.diags.error(
-                                op_sp,
-                                "conc.parloop.reduce",
-                                format!("unknown reduction operator `{other}`"),
-                            );
-                            ReduceOp::Sum
-                        }
-                    };
-                    self.expect(TokKind::LParen, "conc.parloop.reduce")?;
-                    let (v, _) = self.expect_ident("conc.parloop.reduce")?;
-                    let rp = self.expect(TokKind::RParen, "conc.parloop.reduce")?;
-                    reds.push(ReductionSpec {
-                        op,
-                        var: v,
-                        span: op_sp.merge(rp),
-                    });
-                    if !self.eat(TokKind::Comma) {
-                        break;
+        let start = self.expect(TokKind::KwPar, "conc.parloop.disjoint")?;
+        let is_simd = self.eat(TokKind::KwSimd);
+        self.expect(TokKind::KwLoop, "conc.parloop.disjoint")?;
+        let (index_var, var_mut, var) = if self.eat(TokKind::LParen) {
+            let (idx, _) = self.expect_ident("conc.parloop.disjoint")?;
+            self.expect(TokKind::Comma, "conc.parloop.disjoint")?;
+            let vm = self.eat(TokKind::KwMut);
+            let (v, _) = self.expect_ident("conc.parloop.disjoint")?;
+            self.expect(TokKind::RParen, "conc.parloop.disjoint")?;
+            (Some(idx), vm, v)
+        } else {
+            let vm = self.eat(TokKind::KwMut);
+            let (v, _) = self.expect_ident("conc.parloop.disjoint")?;
+            (None, vm, v)
+        };
+        self.expect(TokKind::KwIn, "conc.parloop.disjoint")?;
+        let iter = self.parse_expr(0)?;
+        let filter = if self.eat(TokKind::KwWhere) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        let mut reds = Vec::new();
+        if self.eat(TokKind::KwWith) {
+            loop {
+                let (op_sym, op_sp) = self.expect_ident("conc.parloop.reduce")?;
+                let op = match self.interner.resolve_sym(op_sym) {
+                    "sum" => ReduceOp::Sum,
+                    "prod" => ReduceOp::Prod,
+                    "min" => ReduceOp::Min,
+                    "max" => ReduceOp::Max,
+                    "bit_or" => ReduceOp::BitOr,
+                    "bit_and" => ReduceOp::BitAnd,
+                    other => {
+                        self.diags.error(
+                            op_sp,
+                            "conc.parloop.reduce",
+                            format!("unknown reduction operator `{other}`"),
+                        );
+                        ReduceOp::Sum
                     }
+                };
+                self.expect(TokKind::LParen, "conc.parloop.reduce")?;
+                let (v, _) = self.expect_ident("conc.parloop.reduce")?;
+                let rp = self.expect(TokKind::RParen, "conc.parloop.reduce")?;
+                reds.push(ReductionSpec {
+                    op,
+                    var: v,
+                    span: op_sp.merge(rp),
+                });
+                if !self.eat(TokKind::Comma) {
+                    break;
                 }
             }
-            self.expect(TokKind::Colon, "conc.parloop.disjoint")?;
-            let body = self.parse_block()?;
-            let end = self.cur_span();
-            let reductions = self.arena.push_reductions(&reds);
-            return Some(self.arena.alloc_stmt(
-                StmtKind::ParLoop {
-                    index_var,
-                    var_mut,
-                    var,
-                    iter,
-                    filter,
-                    reductions,
-                    body,
-                },
-                start.merge(end),
-            ));
         }
-        let call = self.parse_expr(0)?;
-        let end = self.arena.expr(call).span;
-        Some(self.arena.alloc_stmt(StmtKind::ParCall(call), start.merge(end)))
+        self.expect(TokKind::Colon, "conc.parloop.disjoint")?;
+        let body = self.parse_block()?;
+        let end = self.cur_span();
+        let reductions = self.arena.push_reductions(&reds);
+        Some(self.arena.alloc_stmt(
+            StmtKind::ParLoop {
+                is_simd,
+                index_var,
+                var_mut,
+                var,
+                iter,
+                filter,
+                reductions,
+                body,
+            },
+            start.merge(end),
+        ))
     }
 
     fn parse_with_stmt(&mut self) -> Option<StmtId> {

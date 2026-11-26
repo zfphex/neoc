@@ -565,7 +565,7 @@ fn main() -> i32:
 }
 
 #[test]
-fn phase4_simd_table_view_sys_and_concurrency() {
+fn phase4_simd_table_view_simd_loop_and_concurrency() {
     // 1. `@simd` 128-bit struct arithmetic + broadcast + equality on native NEON!
     let simd_src = r#"
 @simd
@@ -588,25 +588,32 @@ fn main() -> i32:
     let simd_res = run_jit_i32(simd_src, CompileOptions::default()).expect("JIT @simd");
     assert_eq!(simd_res, 221);
 
-    // 2. `Table[T]`, `view`, `sys`, `Handle[T]`, `if row in t[h]:`, `par loop`, `Channel[T]`!
+    // 2. `Table[T]`, `view` with per-field `mut`, `simd loop`, `par simd loop`, `pipeline`, `Handle[T]`, `Channel[T]`!
     let data_src = r#"
 struct Particle:
     px: i32
     vx: i32
 
 view MoveView:
-    px: i32
+    mut px: i32
     vx: i32
 
-sys step(mut v: MoveView, dt: i32):
-    loop i in v.rows:
+fn step(v: MoveView, dt: i32):
+    if dt == 0:
+        return
+    simd loop i in v.rows:
         v.px[i] += v.vx[i] * dt
+
+pipeline frame(mut t: Table[Particle], dt: i32):
+    step(t, dt)
+    par simd loop i in t.rows:
+        t.px[i] += 1
 
 fn main() -> i32:
     mut t = Table[Particle]()
     t.push(Particle(10, 2))
     h = t.spawn(Particle(100, 5))
-    step(t, 3)
+    frame(t, 3)
 
     mut found: i32 = 0
     if row in t[h]:
@@ -627,23 +634,27 @@ fn main() -> i32:
 
     return found + stale + total + got_ch
 "#;
-    // row 0: px = 10 + 2*3 = 16; row 1 (h): px = 100 + 5*3 = 115 -> found = 115
-    // destroy(h) -> stale = 0; remaining row 0 has px = 16 -> total = 16; got_ch = 77 => 208
-    let data_res = run_jit_i32(data_src, CompileOptions::default()).expect("JIT Table/view/sys/Channel");
-    assert_eq!(data_res, 208);
+    // row 0: px = 10 + 2*3 + 1 = 17; row 1 (h): px = 100 + 5*3 + 1 = 116 -> found = 116
+    // destroy(h) -> stale = 0; remaining row 0 has px = 17 -> total = 17; got_ch = 77 => 210
+    let data_res = run_jit_i32(data_src, CompileOptions::default()).expect("JIT Table/view/simd loop/pipeline/Channel");
+    assert_eq!(data_res, 210);
 
-    // 3. `data.pipeline.vs-parallel`: conflicting `sys` writes in `parallel:` MUST FAIL!
+    // 3. `data.pipeline.vs-parallel`: conflicting `view` signatures in `parallel:` MUST FAIL!
     expect_error_rule(
         r#"
 struct P:
     x: i32
     y: i32
-sys write_x(mut t: Table[P]):
-    loop i in t.rows:
-        t.x[i] += 1
-sys read_x(t: Table[P]):
-    loop i in t.rows:
-        v = t.x[i]
+view WriteX:
+    mut x: i32
+view ReadX:
+    x: i32
+fn write_x(v: WriteX):
+    simd loop i in v.rows:
+        v.x[i] += 1
+fn read_x(v: ReadX):
+    simd loop i in v.rows:
+        val = v.x[i]
 fn main() -> i32:
     mut t = Table[P]()
     parallel:
@@ -654,17 +665,21 @@ fn main() -> i32:
         "data.pipeline.vs-parallel",
     );
 
-    // 4. `data.pipeline.vs-parallel`: disjoint column writes in `parallel:` MUST SUCCEED!
+    // 4. `data.pipeline.vs-parallel`: disjoint `view` signatures in `parallel:` MUST SUCCEED!
     let disjoint_par = r#"
 struct P:
     x: i32
     y: i32
-sys inc_x(mut t: Table[P]):
-    loop i in t.rows:
-        t.x[i] += 10
-sys inc_y(mut t: Table[P]):
-    loop i in t.rows:
-        t.y[i] += 20
+view WriteX:
+    mut x: i32
+view WriteY:
+    mut y: i32
+fn inc_x(v: WriteX):
+    simd loop i in v.rows:
+        v.x[i] += 10
+fn inc_y(v: WriteY):
+    simd loop i in v.rows:
+        v.y[i] += 20
 fn main() -> i32:
     mut t = Table[P]()
     t.push(P(1, 2))
@@ -675,7 +690,41 @@ fn main() -> i32:
 "#;
     assert_eq!(run_jit_i32(disjoint_par, CompileOptions::default()).unwrap(), 33);
 
-    // 5. `conc.parloop.disjoint`: mutating outer `mut` without `with` reduction MUST FAIL!
+    // 5. `data.pipeline.vs-parallel`: inline `simd loop`s in `parallel:` (disjoint succeeds, conflicting fails)!
+    let inline_par_ok = r#"
+struct P:
+    x: i32
+    y: i32
+fn main() -> i32:
+    mut t = Table[P]()
+    t.push(P(1, 2))
+    parallel:
+        simd loop i in t.rows:
+            t.x[i] += 10
+        simd loop i in t.rows:
+            t.y[i] += 20
+    return t.x[0] + t.y[0]
+"#;
+    assert_eq!(run_jit_i32(inline_par_ok, CompileOptions::default()).unwrap(), 33);
+
+    expect_error_rule(
+        r#"
+struct P:
+    x: i32
+    y: i32
+fn main() -> i32:
+    mut t = Table[P]()
+    parallel:
+        simd loop i in t.rows:
+            t.x[i] += 1
+        simd loop i in t.rows:
+            t.y[i] = t.x[i]
+    return 0
+"#,
+        "data.pipeline.vs-parallel",
+    );
+
+    // 6. `conc.parloop.disjoint`: mutating outer `mut` without `with` reduction MUST FAIL!
     expect_error_rule(
         r#"
 fn main() -> i32:
@@ -687,19 +736,118 @@ fn main() -> i32:
         "conc.parloop.disjoint",
     );
 
-    // 6. `data.view.usage`: accessing column not in `view` MUST FAIL!
+    // 7. `data.view.usage`: undeclared column, writing to read-only column, and immutable table -> mut view MUST FAIL!
     expect_error_rule(
         r#"
 view OnlyX:
     x: i32
-sys bad(v: OnlyX):
-    loop i in v.rows:
+fn bad(v: OnlyX):
+    simd loop i in v.rows:
         a = v.y[i]
 fn main() -> i32:
     return 0
 "#,
         "data.view.usage",
     );
+
+    expect_error_rule(
+        r#"
+view ReadOnlyX:
+    x: i32
+fn bad_write(v: ReadOnlyX):
+    simd loop i in v.rows:
+        v.x[i] += 1
+fn main() -> i32:
+    return 0
+"#,
+        "data.view.usage",
+    );
+
+    expect_error_rule(
+        r#"
+struct P:
+    x: i32
+view WriteX:
+    mut x: i32
+fn inc(v: WriteX):
+    simd loop i in v.rows:
+        v.x[i] += 1
+fn main() -> i32:
+    t = Table[P]()
+    inc(t)
+    return 0
+"#,
+        "data.view.usage",
+    );
+
+    // 8. `data.simd-loop`: I/O and structural mutation inside `simd loop` MUST FAIL!
+    expect_error_rule(
+        r#"
+struct P:
+    x: i32
+fn main() -> i32:
+    mut t = Table[P]()
+    simd loop i in t.rows:
+        print(t.x[i])
+    return 0
+"#,
+        "data.simd-loop",
+    );
+
+    expect_error_rule(
+        r#"
+struct P:
+    x: i32
+fn main() -> i32:
+    mut t = Table[P]()
+    simd loop i in t.rows:
+        t.push(P(1))
+    return 0
+"#,
+        "data.simd-loop",
+    );
+
+    // 9. `data.view.usage`: parameter-level `mut` on `view` parameter MUST FAIL!
+    expect_error_rule(
+        r#"
+view WriteX:
+    mut x: i32
+fn bad_param(mut v: WriteX):
+    return
+fn main() -> i32:
+    return 0
+"#,
+        "data.view.usage",
+    );
+
+    // 10. `data.view.structural` & `mem.borrow.aliasing`: view-to-view narrowing + disjoint views in one call!
+    let view_narrow_and_disjoint = r#"
+struct P:
+    x: i32
+    y: i32
+view ReadX:
+    x: i32
+view WriteY:
+    mut y: i32
+view BothXY:
+    mut x: i32
+    mut y: i32
+fn copy_x_to_y(src: ReadX, dst: WriteY):
+    simd loop i in src.rows:
+        dst.y[i] = src.x[i] + 5
+fn bump_y_only(v: WriteY):
+    simd loop i in v.rows:
+        v.y[i] += 10
+fn via_wider(v: BothXY):
+    bump_y_only(v)
+fn main() -> i32:
+    mut t = Table[P]()
+    t.push(P(7, 0))
+    copy_x_to_y(t, t)
+    via_wider(t)
+    return t.y[0]
+"#;
+    assert_eq!(run_jit_i32(view_narrow_and_disjoint, CompileOptions::default()).unwrap(), 22);
 }
 
 #[test]

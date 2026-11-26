@@ -102,7 +102,6 @@ pub struct FnHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallableKind {
     Fn,
-    Sys,
     Pipeline,
 }
 
@@ -158,6 +157,7 @@ pub struct FlagsHeader {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewFieldDecl {
+    pub is_mut: bool,
     pub path: Vec<SymId>,
     pub ty: TypeRef,
     pub span: Span,
@@ -550,12 +550,14 @@ pub enum StmtKind {
         body: IdRange,
     },
     LoopFor {
+        is_simd: bool,
         var: SymId,
         iter: ExprId,
         filter: Option<ExprId>,
         body: IdRange,
     },
     ParLoop {
+        is_simd: bool,
         index_var: Option<SymId>,
         var_mut: bool,
         var: SymId,
@@ -583,7 +585,6 @@ pub enum StmtKind {
     Defer(ExprId),
     Break,
     Continue,
-    ParCall(ExprId),
     Expr(ExprId),
 }
 

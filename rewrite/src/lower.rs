@@ -1069,10 +1069,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 None
             }
-            StmtKind::ParCall(call) => {
-                self.lower_expr(*call);
-                None
-            }
             StmtKind::ParLoop {
                 iter, filter, body, ..
             } => {
@@ -2946,7 +2942,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                         let a_ty = self.typed.expr_types[aexpr.0 as usize];
                         let v = self.lower_expr(aexpr);
-                        // Zero-monomorphization `Table[T]` -> `view` structural coercion (`data.view.usage`)!
+                        // Zero-monomorphization `Table[T]` -> `view` and `view` -> narrower `view` coercion!
                         let v = if matches!(self.tmeta(a_ty).kind, TypeKind::Table(_))
                             && matches!(self.tmeta(p.ty).kind, TypeKind::View(_))
                         {
@@ -2960,11 +2956,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             let vp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
                             let cnt = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: v, offset: 0 });
                             self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: vp, offset: 0, val: cnt });
-                            for (vi, (vpath, _)) in vm_meta.columns.iter().enumerate() {
+                            for (vi, vcol) in vm_meta.columns.iter().enumerate() {
                                 let ci = tm
                                     .cols
                                     .iter()
-                                    .position(|c| &c.path == vpath)
+                                    .position(|c| c.path == vcol.path)
                                     .unwrap_or(0);
                                 let ci_v = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(ci as i64));
                                 let cargs = self.ir.push_args(&[v, ci_v]);
@@ -2982,6 +2978,45 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     Op::Store {
                                         ptr: vp,
                                         offset: 8 + (vi as i32) * 8,
+                                        val: cp,
+                                    },
+                                );
+                            }
+                            vp
+                        } else if a_ty != p.ty
+                            && matches!(self.tmeta(a_ty).kind, TypeKind::View(_))
+                            && matches!(self.tmeta(p.ty).kind, TypeKind::View(_))
+                        {
+                            let (TypeKind::View(src_vm), TypeKind::View(dst_vm)) =
+                                (self.tmeta(a_ty).kind.clone(), self.tmeta(p.ty).kind.clone())
+                            else {
+                                unreachable!()
+                            };
+                            let slot_sz = (8 + dst_vm.columns.len() * 8) as u32;
+                            let slot = self.ir.new_slot(slot_sz, 8);
+                            let vp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                            let cnt = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: v, offset: 0 });
+                            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: vp, offset: 0, val: cnt });
+                            for (di, dcol) in dst_vm.columns.iter().enumerate() {
+                                let si = src_vm
+                                    .columns
+                                    .iter()
+                                    .position(|c| c.path == dcol.path)
+                                    .unwrap_or(0);
+                                let cp = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Load {
+                                        ptr: v,
+                                        offset: 8 + (si as i32) * 8,
+                                    },
+                                );
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Store {
+                                        ptr: vp,
+                                        offset: 8 + (di as i32) * 8,
                                         val: cp,
                                     },
                                 );

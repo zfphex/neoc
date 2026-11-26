@@ -46,7 +46,10 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
   disjoint slice partition) MAY have either:
   - Any number of active immutable borrows, OR
   - Exactly one active mutable (`mut`) borrow.
-  Distinct struct fields and distinct table columns MAY be borrowed independently.
+  Distinct struct fields, distinct table columns, and `view` projections of the same
+  `Table[T]` whose column `(read_mask, write_mask)` bitmasks satisfy `conflict(A, B) == 0`
+  MAY be borrowed simultaneously (including as separate arguments in the same call
+  expression).
 ]
 
 #rule("mem.borrow.lexical")[

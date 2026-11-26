@@ -165,7 +165,7 @@ fn generate_spec_2m_benchmark(output_path: &Path) -> io::Result<usize> {
             emit!("    Done(i32)");
         }
 
-        // 3. 50 flags + 50 views + 100 sys kernels per domain
+        // 3. 50 flags + 50 views + 100 simd-loop functions per domain
         for i in 0..50 {
             emit!("flags Mask_d{d}_{i}: u32:");
             emit!("    Read");
@@ -175,13 +175,13 @@ fn generate_spec_2m_benchmark(output_path: &Path) -> io::Result<usize> {
         }
         for i in 0..50 {
             emit!("view PosView_d{d}_{i}:");
-            emit!("    pos_x: i32");
+            emit!("    mut pos_x: i32");
             emit!("    pos_y: i32");
         }
         for i in 0..100 {
             let vi = i % 50;
-            emit!("sys step_d{d}_{i}(mut v: PosView_d{d}_{vi}, dt: i32):");
-            emit!("    loop i in v.rows:");
+            emit!("fn step_d{d}_{i}(v: PosView_d{d}_{vi}, dt: i32):");
+            emit!("    simd loop i in v.rows:");
             emit!("        v.pos_x[i] += v.pos_y[i] * dt");
         }
 

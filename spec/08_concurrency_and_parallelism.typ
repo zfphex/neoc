@@ -105,8 +105,11 @@ Reduction :
     `mut` variable that is not declared in the `with` reduction clause is a compile-time
     error.
   - Adding `simd` (`par simd loop`) combines thread-pool dispatch with guaranteed SIMD
-    (`data.simd-loop`): chunks are split on hardware SIMD lane boundaries, `where` lowers
-    to a SIMD lane mask, and any loop body that cannot vectorize is a compile-time error.
+    (`data.simd-loop`): it iterates over `Table[T].rows`, `view.rows`, or scalar slices
+    with a single loop target (not a 2D `(y, mut row)` tuple), obeys all `data.simd-loop`
+    body restrictions, splits chunks on hardware SIMD lane boundaries, lowers `where` to a
+    SIMD lane mask, and supports `with` associative reductions (accumulating per vector
+    lane on each worker and combining lanes and workers in deterministic tree order).
 ]
 
 #rule("conc.parloop.reduce")[

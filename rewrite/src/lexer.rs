@@ -30,7 +30,6 @@ pub enum TokKind {
     KwStruct,
     KwEnum,
     KwFlags,
-    KwSys,
     KwView,
     KwPipeline,
     KwExtern,
@@ -61,6 +60,7 @@ pub enum TokKind {
 
     // Keywords: Data & Concurrency
     KwWhere,
+    KwSimd,
     KwSpawn,
     KwParallel,
     KwPar,
@@ -686,13 +686,13 @@ fn classify_ident(w: &[u8]) -> TokKind {
             b"use" => TokKind::KwUse,
             b"own" => TokKind::KwOwn,
             b"set" => TokKind::KwSet,
-            b"sys" => TokKind::KwSys,
             b"par" => TokKind::KwPar,
             _ => TokKind::Ident,
         },
         4 => match w {
             b"else" => TokKind::KwElse,
             b"loop" => TokKind::KwLoop,
+            b"simd" => TokKind::KwSimd,
             b"true" => TokKind::KwTrue,
             b"enum" => TokKind::KwEnum,
             b"view" => TokKind::KwView,

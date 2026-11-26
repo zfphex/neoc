@@ -75,10 +75,14 @@ Table[T]:
 ]
 
 #rule("data.table.borrowing")[
-  Column slices (`t.pos.x.as_slice()`) borrow *only that column's bit*, allowing disjoint
-  columns of the same table (e.g., `mut t.pos.x` and `t.vel.x`) to be borrowed
-  simultaneously. Structural mutations (`push`, `spawn`, `destroy`, `clear`, `reserve`,
-  `append`) are compile-time errors while any column slice or `view` borrow is live.
+  Column slices borrow *only that column's bit*:
+  - `t.col.as_slice() -> [T]` borrows `col` immutably.
+  - `t.col.as_mut_slice() -> mut [T]` borrows `col` mutably (requiring a `mut` table
+    binding).
+  Disjoint columns of the same table (e.g., `t.pos.x.as_mut_slice()` and
+  `t.vel.x.as_slice()`) MAY be borrowed simultaneously. Structural mutations (`push`,
+  `spawn`, `destroy`, `clear`, `reserve`, `append`) are compile-time errors while any
+  column slice or `view` borrow is live.
 ]
 
 #rule("data.table.push-vs-spawn")[
@@ -120,19 +124,28 @@ ViewField :
   all `bounds.*` columns) or a specific dotted sub-column (`bounds.x: f32`, restricting
   access strictly to that flattened column). Prefixing a field with `mut` (e.g.,
   `mut pos_x: f32`) grants read-write access to that column; fields without `mut` are
-  read-only. Any `Table[T]` containing all required columns coerces to that `view` with
-  zero copy and zero monomorphization.
+  read-only.
+  - *Table-to-view coercion:* Any `Table[T]` containing all required columns with matching
+    types coerces to that `view` with zero copy and zero monomorphization.
+  - *View-to-view coercion:* A `view` $A$ coerces with zero copy to a narrower `view` $B$
+    when $A$ declares every column required by $B$ with matching types and compatible
+    mutability (`mut` in $A$ MAY coerce to read-only or `mut` in $B$, whereas a read-only
+    column in $A$ CANNOT coerce to a `mut` column in $B$).
 ]
 
 #rule("data.view.usage")[
   Any `fn` or `pipeline` MAY accept `view` parameters (`v: Integrate`):
-  - Per-column mutability lives directly on the `view` fields, so the compiler derives a
-    parameter's exact 64-bit `(read_mask, write_mask)` from its signature without
-    scanning the callee's body (preserving signature-only Pass 1 and parallel Pass 1.5).
-  - Passing a `Table[T]` to a `view` with any `mut` field borrows those columns mutably
-    and all remaining projected columns immutably; a `view` with no `mut` fields borrows
-    all projected columns immutably.
-  - At the ABI level, passing a `Table[T]` to a `view` parameter passes
+  - Per-column mutability lives solely on the `view` fields, so `view` parameters MUST NOT
+    be prefixed with parameter-level `mut` (writing `mut v: Integrate` is a compile-time
+    error). The compiler derives a parameter's exact 64-bit `(read_mask, write_mask)` from
+    its signature without scanning the callee's body (preserving signature-only Pass 1 and
+    parallel Pass 1.5).
+  - Passing a `Table[T]` to a `view` with any `mut` field requires a `mut` table binding,
+    borrowing the `mut` columns mutably and all remaining projected columns immutably. A
+    `view` with no `mut` fields borrows all projected columns immutably.
+  - Multiple `view` arguments derived from the same `Table[T]` MAY be passed in a single
+    call expression when their column masks do not conflict (`conflict(A, B) == 0`).
+  - At the ABI level, passing a `Table[T]` or wider `view` to a `view` parameter passes
     `{ count: u32, col_ptrs: [*void; K] }`.
   - Writing to a non-`mut` field, accessing any column not declared in the `view`,
     performing structural mutations (`push`, `spawn`, `destroy`, `clear`, `reserve`,
@@ -156,10 +169,14 @@ SimdLoopStmt :
   iterates over `Table[T].rows`, `view.rows`, or scalar slices (`[T]` / `mut [T]`):
   - Normal control flow, early returns, allocations, and structural table mutations remain
     legal in the enclosing `fn` before and after the loop.
-  - Inside a `simd loop` body, allocations, I/O, structural table mutations, handle
-    lookups (`t[h]`), raw pointers, and non-inlinable calls are compile-time errors.
-  - `simd loop i in t.rows where cond:` compiles `where` as a SIMD lane mask (masked-out
-    lanes are left untouched), not a control-flow branch.
+  - Inside a `simd loop` body, the following are compile-time errors: allocations, I/O,
+    structural table mutations, handle lookups (`t[h]`), raw pointers, `unsafe:` blocks,
+    non-inlinable calls, early exits (`break`, `continue`, `return`), nested loops,
+    statement-level branching (`if`/`match` blocks with side effects), and data-dependent
+    indirect indexing (gather/scatter such as `t.x[t.idx[i]]`).
+  - `simd loop i in t.rows where cond:` and pure expression-form `if cond: a else: b`
+    compile to SIMD lane masks and vector selects (masked-out lanes are left untouched),
+    not control-flow branches.
   - For `Table[T]` and `view` columns, buffers are 64-byte-aligned and SIMD-padded past
     `count`, so `simd loop` emits a pure vector loop with no scalar tail.
   - For `[T]` and `mut [T]` slice parameters, non-aliasing is guaranteed by Neolang's
@@ -189,30 +206,39 @@ PipelineDecl :
 
 #rule("data.pipeline.masks")[
   Within a `pipeline` or `parallel:` block, the compiler computes per-table 64-bit access
-  bitmasks (`read_mask: u64`, `write_mask: u64`) for each statement without scanning
-  callee function bodies:
+  bitmasks (`read_mask: u64`, `write_mask: u64`) and non-table binding access sets for
+  each statement without scanning callee function bodies:
   - *`fn` calls with `view` parameters:* Each `mut` field in the `view` sets both
     `read_mask` and `write_mask` bits; each non-`mut` field sets its `read_mask` bit.
-  - *`fn` calls with column slices (`t.col` / `mut t.col`):* Sets that column's bit in
-    `read_mask` (and `write_mask` when `mut`).
+  - *`fn` calls with column slices (`t.col.as_slice()` / `t.col.as_mut_slice()`):* Sets
+    that column's bit in `read_mask` (and `write_mask` for `as_mut_slice()`).
   - *`fn` calls with whole `Table[T]` parameters:* Immutable `t: Table[T]` sets
     `read_mask = u64::MAX`, `write_mask = 0`; mutable `mut t: Table[T]` sets
     `read_mask = u64::MAX`, `write_mask = u64::MAX` (acting as a full table barrier).
+  - *Non-table bindings:* Passing a non-table binding (or struct field) as a `mut`
+    argument or assigning to it marks that binding (or field) as written; reading it marks
+    it as read. Any read/write or write/write overlap on the same non-table binding or
+    struct field is a conflict.
   - *Inline loops (`simd loop`, `par simd loop`, `loop`, `par loop`):* Loops written
-    directly inside a `pipeline` or `parallel:` block have their `(read_mask, write_mask)`
-    computed locally in a single AST pass over the loop body during Pass 1.5, allowing
-    short passes to be written inline without wrapper functions or `view` declarations.
+    directly inside a `pipeline` or `parallel:` block have their table masks and local
+    accesses computed locally in a single AST pass over the loop body during Pass 1.5,
+    allowing short passes to be written inline without wrapper functions or `view`
+    declarations.
   - *Other statements:* Structural mutations (`push`, `spawn`, `destroy`, `clear`,
-    `reserve`, `append`) and arbitrary statements flush the current batch and execute
-    sequentially as a barrier in `pipeline`.
+    `reserve`, `append`) set `write_mask = u64::MAX` on that table; any statement with
+    untracked effects flushes the current batch and executes sequentially as a barrier in
+    `pipeline`.
 ]
 
 #rule("data.pipeline.hazard")[
-  Given two statements $A$ and $B$ (function calls or inline loops) operating on the same
-  table within a `pipeline` or `parallel:` block, a data hazard exists if and only if:
-  $ "conflict"(A, B) = (A_"write" and (B_"read" or B_"write")) or (B_"write" and A_"read") != 0 $
-  - Read-against-read is NOT a conflict.
-  - Statements operating on distinct tables NEVER conflict.
+  Given two statements $A$ and $B$ (function calls or inline loops) within a `pipeline` or
+  `parallel:` block, a data hazard exists if and only if either:
+  - For any shared `Table[T]`:
+    $ "conflict"(A, B) = (A_"write" and (B_"read" or B_"write")) or (B_"write" and A_"read") != 0 $
+  - Or both statements access the same non-table binding (or overlapping struct field)
+    with at least one write.
+  Read-against-read is NOT a conflict, and statements operating on distinct tables and
+  distinct bindings NEVER conflict.
 ]
 
 #rule("data.pipeline.vs-parallel")[
@@ -222,4 +248,6 @@ PipelineDecl :
   - *`pipeline`* executes statements in logical source order, automatically batching
     consecutive non-conflicting `fn` calls and inline loops concurrently on the thread
     pool and inserting a synchronization barrier whenever `conflict != 0`.
+  - Both constructs guarantee data-race freedom; observable I/O (such as `print`) inside
+    concurrently executing calls MAY interleave within a batch.
 ]

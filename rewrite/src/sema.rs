@@ -181,8 +181,22 @@ pub struct TableMeta {
 }
 
 #[derive(Clone, Debug)]
+pub struct ViewColMeta {
+    pub path: Vec<SymId>,
+    pub ty: TypeId,
+    pub is_mut: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct ViewMeta {
-    pub columns: Vec<(Vec<SymId>, TypeId)>,
+    pub columns: Vec<ViewColMeta>,
+}
+
+impl ViewMeta {
+    #[inline]
+    pub fn has_mut(&self) -> bool {
+        self.columns.iter().any(|c| c.is_mut)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -224,8 +238,6 @@ pub struct FnSig {
     pub allow_set_collision: bool,
     pub header_span: Span,
     pub body_span: Span,
-    /// Per-parameter `(read_mask, write_mask)` computed for `sys` kernels.
-    pub sys_masks: Vec<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -492,7 +504,11 @@ impl ProgramIndex {
                 let mut cols = Vec::with_capacity(v.fields.len());
                 for vf in &v.fields {
                     let fty = self.resolve_type_ref(&vf.ty, diags);
-                    cols.push((vf.path.clone(), fty));
+                    cols.push(ViewColMeta {
+                        path: vf.path.clone(),
+                        ty: fty,
+                        is_mut: vf.is_mut,
+                    });
                 }
                 let size = 8 + (cols.len() as u32) * 8;
                 let meta = &mut self.types[tid.0 as usize];
@@ -516,6 +532,15 @@ impl ProgramIndex {
                     let mut params = Vec::with_capacity(hdr.params.len());
                     for p in &hdr.params {
                         let pty = self.resolve_type_ref(&p.ty, diags);
+                        if p.mode == ParamMode::Mut
+                            && matches!(self.type_meta(pty).kind, TypeKind::View(_))
+                        {
+                            diags.error(
+                                p.span,
+                                "data.view.usage",
+                                "`view` parameters must not be prefixed with `mut`; declare `mut` on individual `view` fields",
+                            );
+                        }
                         params.push(ParamSig {
                             mode: p.mode,
                             name: p.name,
@@ -562,11 +587,6 @@ impl ProgramIndex {
                         diags,
                     );
 
-                    let sys_masks = if hdr.kind == CallableKind::Sys {
-                        self.scan_sys_masks(full_src, hdr.body_span, &params, &mut scratch_toks, diags)
-                    } else {
-                        Vec::new()
-                    };
                     self.fns.push(FnSig {
                         id: fid,
                         kind: hdr.kind,
@@ -581,7 +601,6 @@ impl ProgramIndex {
                         allow_set_collision,
                         header_span: hdr.header_span,
                         body_span: hdr.body_span,
-                        sys_masks,
                     });
 
                     if let Some(ot) = owner_type {
@@ -653,7 +672,6 @@ impl ProgramIndex {
                             allow_set_collision: false,
                             header_span: ef.span,
                             body_span: Span::DUMMY,
-                            sys_masks: Vec::new(),
                         });
                         self.fn_by_name.insert(ef.name, fid);
                     }
@@ -1100,81 +1118,6 @@ impl ProgramIndex {
         }
 
         out
-    }
-
-    /// Fast Pass-1 scan of a `sys` body to compute exact 64-bit `(read_mask, write_mask)`
-    /// per table/view parameter so `parallel:` and `pipeline` hazard checks work in parallel Pass 1.5!
-    fn scan_sys_masks(
-        &self,
-        full_src: &str,
-        body_span: Span,
-        params: &[ParamSig],
-        toks: &mut Tokens,
-        diags: &mut DiagBag,
-    ) -> Vec<(u64, u64)> {
-        let mut masks = vec![(0u64, 0u64); params.len()];
-        if body_span.start >= body_span.end {
-            return masks;
-        }
-        lex_slice(full_src, body_span.start, body_span.end, body_span.file, 0, toks, diags);
-        let n = toks.len();
-        let mut i = 0;
-        while i + 2 < n {
-            if toks.kind(i) == TokKind::Ident
-                && toks.kind(i + 1) == TokKind::Dot
-                && toks.kind(i + 2) == TokKind::Ident
-            {
-                let pname = &full_src[toks.start(i) as usize..toks.end(i) as usize];
-                let cname = &full_src[toks.start(i + 2) as usize..toks.end(i + 2) as usize];
-                if let Some((pi, p)) = params
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| self.interner.resolve(p.name) == pname)
-                {
-                    let col_idx = match &self.type_meta(p.ty).kind {
-                        TypeKind::Table(tm) => tm.cols.iter().position(|c| {
-                            c.path.last().is_some_and(|s| self.interner.resolve(*s) == cname)
-                        }),
-                        TypeKind::View(vm) => vm.columns.iter().position(|(path, _)| {
-                            path.last().is_some_and(|s| self.interner.resolve(*s) == cname)
-                        }),
-                        _ => None,
-                    };
-                    if let Some(ci) = col_idx {
-                        // Look ahead past optional `[...]` index to detect assignment (`=`, `+=`, `-=`, `*=`, `/=`).
-                        let mut k = i + 3;
-                        if k < n && toks.kind(k) == TokKind::LBracket {
-                            let mut depth = 0i32;
-                            while k < n {
-                                match toks.kind(k) {
-                                    TokKind::LBracket => depth += 1,
-                                    TokKind::RBracket => {
-                                        depth -= 1;
-                                        if depth == 0 {
-                                            k += 1;
-                                            break;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                k += 1;
-                            }
-                        }
-                        let bit = 1u64 << (ci & 63);
-                        match toks.get_kind(k) {
-                            TokKind::Eq => masks[pi].1 |= bit,
-                            TokKind::PlusEq | TokKind::MinusEq | TokKind::StarEq | TokKind::SlashEq => {
-                                masks[pi].0 |= bit;
-                                masks[pi].1 |= bit;
-                            }
-                            _ => masks[pi].0 |= bit,
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-        masks
     }
 
     pub fn type_contains_slice(&self, ty: TypeId) -> bool {
@@ -1753,7 +1696,7 @@ pub enum ResolvedField {
     TableCount,
     TableRows,
     TableCol { tbl_ty: TypeId, col_idx: u16, col_ty: TypeId },
-    ViewCol { view_ty: TypeId, col_idx: u16, col_ty: TypeId },
+    ViewCol { view_ty: TypeId, col_idx: u16, col_ty: TypeId, is_mut: bool },
 }
 
 /// Active lexical borrow tracked in `BodyChecker`.
@@ -1777,8 +1720,8 @@ pub struct TypedBody {
     pub locals: Vec<LocalInfo>,
     /// Body-local composite types synthesized without mutating `ProgramIndex`.
     pub extra_types: Vec<TypeMeta>,
-    /// Computed `(read_mask, write_mask)` per parameter when checking a `sys`.
-    pub sys_masks: Vec<(u64, u64)>,
+    /// Computed concurrent batch `(start_stmt_idx, end_stmt_idx)` ranges for `pipeline` bodies.
+    pub pipeline_batches: Vec<(u32, u32)>,
 }
 
 impl TypedBody {
@@ -1795,7 +1738,7 @@ impl TypedBody {
         self.stmt_locals.clear();
         self.locals.clear();
         self.extra_types.clear();
-        self.sys_masks.clear();
+        self.pipeline_batches.clear();
     }
 
     #[inline]
@@ -1884,7 +1827,6 @@ pub fn check_body_with_scratch<I: SymInterner>(
     out.stmt_locals.resize(ast.stmts.len(), None);
 
     let sig = &index.fns[fn_id.0 as usize];
-    out.sys_masks.resize(sig.params.len(), (0, 0));
 
     let mut has_non_copy = false;
     for (pi, p) in sig.params.iter().enumerate() {
@@ -1938,11 +1880,15 @@ pub fn check_body_with_scratch<I: SymInterner>(
         has_non_copy,
         scope_depth: 0,
         loop_depth: 0,
+        simd_loop_depth: 0,
         unsafe_depth: 0,
         diags,
     };
 
     let tail_ty = checker.check_block(body.stmts, Some(sig.ret_ty));
+    if sig.kind == CallableKind::Pipeline {
+        checker.compute_pipeline_batches(body.stmts);
+    }
     if sig.ret_ty != TypeId::VOID
         && tail_ty != TypeId::NEVER
         && tail_ty != TypeId::ERROR
@@ -1968,6 +1914,7 @@ struct BodyChecker<'a, I: SymInterner> {
     has_non_copy: bool,
     scope_depth: usize,
     loop_depth: u32,
+    simd_loop_depth: u32,
     unsafe_depth: u32,
     diags: &'a mut DiagBag,
 }
@@ -2004,10 +1951,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (TypeKind::Channel(a), TypeKind::Channel(b)) => a == b,
             (TypeKind::Table(tm), TypeKind::View(vm)) => {
                 // `data.view.usage`: structural coercion if table contains all view columns with matching types!
-                vm.columns.iter().all(|(vpath, vty)| {
+                vm.columns.iter().all(|vcol| {
                     tm.cols
                         .iter()
-                        .any(|c| &c.path == vpath && c.ty == *vty)
+                        .any(|c| c.path == vcol.path && c.ty == vcol.ty)
+                })
+            }
+            (TypeKind::View(va), TypeKind::View(vb)) => {
+                // `data.view.structural`: zero-copy view-to-view narrowing + `mut` -> read-only downgrade.
+                vb.columns.iter().all(|bcol| {
+                    va.columns.iter().any(|acol| {
+                        acol.path == bcol.path && acol.ty == bcol.ty && (!bcol.is_mut || acol.is_mut)
+                    })
                 })
             }
             _ => false,
@@ -2476,12 +2431,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::NEVER
             }
             StmtKind::LoopInfinite { body } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "nested loops are forbidden inside `simd loop`",
+                    );
+                }
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
                 TypeId::VOID
             }
             StmtKind::LoopCond { cond, body } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "nested loops are forbidden inside `simd loop`",
+                    );
+                }
                 let ct = self.check_expr(*cond, Some(TypeId::BOOL));
                 if ct != TypeId::BOOL && ct != TypeId::ERROR {
                     self.diags.error(
@@ -2496,18 +2465,36 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::VOID
             }
             StmtKind::LoopFor {
+                is_simd,
                 var,
                 iter,
                 filter,
                 body,
             } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "nested loops are forbidden inside `simd loop`",
+                    );
+                }
                 let iter_ty = self.check_expr(*iter, None);
+                let is_table_rows =
+                    matches!(self.out.field_targets[iter.0 as usize], ResolvedField::TableRows);
+                let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
+                if *is_simd && !is_table_rows && !is_slice {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`simd loop` must iterate over `Table.rows`, `view.rows`, or a slice",
+                    );
+                }
                 let elem_ty = match &self.tmeta(iter_ty).kind {
                     TypeKind::Slice { elem, .. } => *elem,
                     _ => {
                         if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
                             self.out.expr_types[l.0 as usize]
-                        } else if matches!(self.out.field_targets[iter.0 as usize], ResolvedField::TableRows) {
+                        } else if is_table_rows {
                             TypeId::U32
                         } else {
                             TypeId::I32
@@ -2529,12 +2516,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.move_states.push(MoveState::Live);
                 self.out.stmt_locals[sid.0 as usize] = Some(lid);
                 self.scopes.push((*var, lid));
+                if *is_simd {
+                    self.simd_loop_depth += 1;
+                }
                 if let Some(flt) = filter {
                     self.check_expr(*flt, Some(TypeId::BOOL));
                 }
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
+                if *is_simd {
+                    self.simd_loop_depth -= 1;
+                }
                 self.scopes.truncate(mark);
                 self.borrows.retain(|b| b.scope_depth < self.scope_depth);
                 self.scope_depth -= 1;
@@ -2641,6 +2634,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::VOID
             }
             StmtKind::ParLoop {
+                is_simd,
                 index_var,
                 var_mut,
                 var,
@@ -2649,13 +2643,37 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 reductions,
                 body,
             } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "nested loops are forbidden inside `simd loop`",
+                    );
+                }
+                if *is_simd && index_var.is_some() {
+                    self.diags.error(
+                        span,
+                        "conc.parloop.disjoint",
+                        "`par simd loop` requires a single loop target, not a 2D tuple",
+                    );
+                }
                 let iter_ty = self.check_expr(*iter, None);
+                let is_table_rows =
+                    matches!(self.out.field_targets[iter.0 as usize], ResolvedField::TableRows);
+                let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
+                if *is_simd && !is_table_rows && !is_slice {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`par simd loop` must iterate over `Table.rows`, `view.rows`, or a slice",
+                    );
+                }
                 let elem_ty = match self.tmeta(iter_ty).kind {
                     TypeKind::Slice { elem, .. } => elem,
                     _ => {
                         if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
                             self.out.expr_types[l.0 as usize]
-                        } else if matches!(self.out.field_targets[iter.0 as usize], ResolvedField::TableRows) {
+                        } else if is_table_rows {
                             TypeId::U32
                         } else {
                             TypeId::I32
@@ -2712,10 +2730,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.move_states.push(MoveState::Live);
                 self.out.stmt_locals[sid.0 as usize] = Some(vlid);
                 self.scopes.push((*var, vlid));
+                if *is_simd {
+                    self.simd_loop_depth += 1;
+                }
                 if let Some(f) = filter {
                     self.check_expr(*f, Some(TypeId::BOOL));
                 }
                 self.check_block(*body, None);
+                if *is_simd {
+                    self.simd_loop_depth -= 1;
+                }
                 // `conc.parloop.disjoint`: reject mutation of outer `mut` locals not in `reductions`!
                 for &bsid in &self.ast.stmt_ids[body.as_usize()] {
                     if let StmtKind::Assign { target, .. } = self.ast.stmt(bsid).kind {
@@ -2736,14 +2760,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.scope_depth -= 1;
                 TypeId::VOID
             }
-            StmtKind::ParCall(e) => {
-                self.check_expr(*e, None);
-                TypeId::VOID
-            }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loop_depth == 0 {
                     self.diags
                         .error(span, "stmt.loop.unified", "`break`/`continue` outside of loop");
+                }
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`break`/`continue` are forbidden inside `simd loop`",
+                    );
                 }
                 TypeId::NEVER
             }
@@ -2751,38 +2778,280 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
-    fn check_parallel_block(&mut self, body: IdRange) {
-        // Check `sys` hazard conflicts (`conflict(A, B) != 0`) across branches in `parallel:`.
-        let stmts: Vec<StmtId> = self.ast.stmt_ids[body.as_usize()].to_vec();
-        let mut sys_accesses: Vec<(LocalId, u64, u64, Span)> = Vec::new();
-        for sid in stmts {
-            self.check_stmt(sid, None);
-            if let StmtKind::Expr(e) = self.ast.stmt(sid).kind {
-                if let ResolvedCall::DirectFn(fid) = self.out.call_targets[e.0 as usize] {
-                    let target_sig = &self.index.fns[fid.0 as usize];
-                    if target_sig.kind == CallableKind::Sys {
-                        if let ExprKind::Call { args, .. } = self.ast.expr(e).kind {
-                            for (ai, arg) in self.ast.call_args[args.as_usize()].iter().enumerate() {
-                                if let Some((lid, _)) = self.resolve_place(arg.expr) {
-                                    let (rm, wm) = target_sig.sys_masks.get(ai).copied().unwrap_or((0, 0));
-                                    for &(prev_l, pr, pw, _) in &sys_accesses {
-                                        if prev_l == lid {
-                                            let conflict = (wm & (pr | pw)) | (pw & rm);
-                                            if conflict != 0 {
-                                                self.diags.error(
-                                                    self.ast.expr(e).span,
-                                                    "data.pipeline.vs-parallel",
-                                                    "data hazard between parallel `sys` invocations on the same table",
-                                                );
-                                            }
-                                        }
-                                    }
-                                    sys_accesses.push((lid, rm, wm, self.ast.expr(e).span));
-                                }
+    /// Computes `(read_mask, write_mask)` for a `Table[T]` coerced to a `ViewMeta` (`data.view.usage`).
+    fn view_table_masks(&self, tbl_ty: TypeId, view_ty: TypeId) -> (u64, u64) {
+        let (TypeKind::Table(tm), TypeKind::View(vm)) =
+            (&self.tmeta(tbl_ty).kind, &self.tmeta(view_ty).kind)
+        else {
+            return (0, 0);
+        };
+        let mut rm = 0u64;
+        let mut wm = 0u64;
+        for vcol in &vm.columns {
+            if let Some(ci) = tm.cols.iter().position(|c| c.path == vcol.path) {
+                let bit = 1u64 << (ci & 63);
+                rm |= bit;
+                if vcol.is_mut {
+                    wm |= bit;
+                }
+            }
+        }
+        (rm, wm)
+    }
+
+    fn merge_access(out: &mut Vec<(LocalId, u64, u64)>, lid: LocalId, rm: u64, wm: u64) {
+        if rm == 0 && wm == 0 {
+            return;
+        }
+        for entry in out.iter_mut() {
+            if entry.0 == lid {
+                entry.1 |= rm;
+                entry.2 |= wm;
+                return;
+            }
+        }
+        out.push((lid, rm, wm));
+    }
+
+    fn collect_expr_masks(&self, eid: ExprId, out: &mut Vec<(LocalId, u64, u64)>) {
+        match &self.ast.expr(eid).kind {
+            ExprKind::Index(base, idx) => {
+                match self.out.field_targets[base.0 as usize] {
+                    ResolvedField::TableCol { col_idx, .. }
+                    | ResolvedField::ViewCol { col_idx, .. } => {
+                        if let ExprKind::Field(tbl_base, _) = self.ast.expr(*base).kind {
+                            if let Some((lid, _)) = self.resolve_place(tbl_base) {
+                                Self::merge_access(out, lid, 1u64 << (col_idx & 63), 0);
                             }
                         }
                     }
+                    _ => {
+                        self.collect_expr_masks(*base, out);
+                    }
                 }
+                self.collect_expr_masks(*idx, out);
+            }
+            ExprKind::Call { callee, args, .. } => {
+                match self.out.call_targets[eid.0 as usize] {
+                    ResolvedCall::DirectFn(fid) => {
+                        let target_sig = &self.index.fns[fid.0 as usize];
+                        for (ai, arg) in self.ast.call_args[args.as_usize()].iter().enumerate() {
+                            self.collect_call_arg_masks(arg.expr, target_sig.params.get(ai), out);
+                        }
+                    }
+                    ResolvedCall::UfcsFn { fid, receiver } => {
+                        let target_sig = &self.index.fns[fid.0 as usize];
+                        self.collect_call_arg_masks(receiver, target_sig.params.first(), out);
+                        for (ai, arg) in self.ast.call_args[args.as_usize()].iter().enumerate() {
+                            self.collect_call_arg_masks(arg.expr, target_sig.params.get(ai + 1), out);
+                        }
+                    }
+                    ResolvedCall::TableMethod { recv, op, .. } => {
+                        if let Some((lid, _)) = self.resolve_place(recv) {
+                            match op {
+                                TableOp::Count => Self::merge_access(out, lid, u64::MAX, 0),
+                                TableOp::Get => Self::merge_access(out, lid, u64::MAX, 0),
+                                TableOp::Push
+                                | TableOp::Spawn
+                                | TableOp::Destroy
+                                | TableOp::Clear
+                                | TableOp::Reserve
+                                | TableOp::Append
+                                | TableOp::Set => Self::merge_access(out, lid, u64::MAX, u64::MAX),
+                            }
+                        }
+                        for arg in &self.ast.call_args[args.as_usize()] {
+                            self.collect_expr_masks(arg.expr, out);
+                        }
+                    }
+                    _ => {
+                        self.collect_expr_masks(*callee, out);
+                        for arg in &self.ast.call_args[args.as_usize()] {
+                            self.collect_expr_masks(arg.expr, out);
+                        }
+                    }
+                }
+            }
+            ExprKind::Binary(_, l, r) => {
+                self.collect_expr_masks(*l, out);
+                self.collect_expr_masks(*r, out);
+            }
+            ExprKind::Unary(_, inner)
+            | ExprKind::Paren(inner)
+            | ExprKind::Cast(inner, _)
+            | ExprKind::Field(inner, _)
+            | ExprKind::Spawn(inner)
+            | ExprKind::OrReturn(inner, _) => {
+                self.collect_expr_masks(*inner, out);
+            }
+            ExprKind::OrElse(inner, fb) => {
+                self.collect_expr_masks(*inner, out);
+                self.collect_expr_masks(*fb, out);
+            }
+            ExprKind::If { cond, then_stmts, else_stmts } => {
+                self.collect_expr_masks(*cond, out);
+                self.collect_block_masks(*then_stmts, out);
+                self.collect_block_masks(*else_stmts, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_call_arg_masks(
+        &self,
+        aexpr: ExprId,
+        param: Option<&ParamSig>,
+        out: &mut Vec<(LocalId, u64, u64)>,
+    ) {
+        let Some(p) = param else {
+            self.collect_expr_masks(aexpr, out);
+            return;
+        };
+        let aty = self.out.expr_types[aexpr.0 as usize];
+        if let Some((lid, _)) = self.resolve_place(aexpr) {
+            match (&self.tmeta(aty).kind, &self.tmeta(p.ty).kind) {
+                (TypeKind::Table(_), TypeKind::View(_)) => {
+                    let (rm, wm) = self.view_table_masks(aty, p.ty);
+                    Self::merge_access(out, lid, rm, wm);
+                    return;
+                }
+                (TypeKind::Table(_), TypeKind::Table(_)) => {
+                    let wm = if p.mode == ParamMode::Mut { u64::MAX } else { 0 };
+                    Self::merge_access(out, lid, u64::MAX, wm);
+                    return;
+                }
+                (TypeKind::View(vm), TypeKind::View(_)) => {
+                    let mut rm = 0u64;
+                    let mut wm = 0u64;
+                    for (ci, col) in vm.columns.iter().enumerate() {
+                        let bit = 1u64 << (ci & 63);
+                        rm |= bit;
+                        if col.is_mut {
+                            wm |= bit;
+                        }
+                    }
+                    Self::merge_access(out, lid, rm, wm);
+                    return;
+                }
+                _ => {
+                    if p.mode == ParamMode::Mut {
+                        Self::merge_access(out, lid, u64::MAX, u64::MAX);
+                    }
+                    return;
+                }
+            }
+        }
+        self.collect_expr_masks(aexpr, out);
+    }
+
+    fn collect_stmt_masks(&self, sid: StmtId, out: &mut Vec<(LocalId, u64, u64)>) {
+        match &self.ast.stmt(sid).kind {
+            StmtKind::Assign { op, target, value } => {
+                if let ExprKind::Index(col_expr, idx) = self.ast.expr(*target).kind {
+                    match self.out.field_targets[col_expr.0 as usize] {
+                        ResolvedField::TableCol { col_idx, .. }
+                        | ResolvedField::ViewCol { col_idx, .. } => {
+                            if let ExprKind::Field(tbl_base, _) = self.ast.expr(col_expr).kind {
+                                if let Some((lid, _)) = self.resolve_place(tbl_base) {
+                                    let bit = 1u64 << (col_idx & 63);
+                                    let rm = if *op != AssignOp::Assign { bit } else { 0 };
+                                    Self::merge_access(out, lid, rm, bit);
+                                }
+                            }
+                            self.collect_expr_masks(idx, out);
+                        }
+                        _ => self.collect_expr_masks(*target, out),
+                    }
+                } else if let Some((lid, _)) = self.resolve_place(*target) {
+                    let rm = if *op != AssignOp::Assign { u64::MAX } else { 0 };
+                    Self::merge_access(out, lid, rm, u64::MAX);
+                }
+                self.collect_expr_masks(*value, out);
+            }
+            StmtKind::VarDecl { init, .. } => self.collect_expr_masks(*init, out),
+            StmtKind::Expr(e) => self.collect_expr_masks(*e, out),
+            StmtKind::LoopFor { filter, body, .. } | StmtKind::ParLoop { filter, body, .. } => {
+                if let Some(f) = filter {
+                    self.collect_expr_masks(*f, out);
+                }
+                self.collect_block_masks(*body, out);
+            }
+            StmtKind::LoopCond { cond, body } => {
+                self.collect_expr_masks(*cond, out);
+                self.collect_block_masks(*body, out);
+            }
+            StmtKind::LoopInfinite { body }
+            | StmtKind::Unsafe { body }
+            | StmtKind::Profile { body, .. }
+            | StmtKind::Parallel { body }
+            | StmtKind::With { body, .. } => {
+                self.collect_block_masks(*body, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_block_masks(&self, body: IdRange, out: &mut Vec<(LocalId, u64, u64)>) {
+        for &sid in &self.ast.stmt_ids[body.as_usize()] {
+            self.collect_stmt_masks(sid, out);
+        }
+    }
+
+    fn masks_conflict(a: &[(LocalId, u64, u64)], b: &[(LocalId, u64, u64)]) -> bool {
+        for &(la, ra, wa) in a {
+            for &(lb, rb, wb) in b {
+                if la == lb && ((wa & (rb | wb)) | (wb & ra)) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn compute_pipeline_batches(&mut self, body: IdRange) {
+        let stmts: Vec<StmtId> = self.ast.stmt_ids[body.as_usize()].to_vec();
+        if stmts.is_empty() {
+            return;
+        }
+        let mut batch_start = 0u32;
+        let mut batch_masks: Vec<(LocalId, u64, u64)> = Vec::new();
+        let mut stmt_masks: Vec<(LocalId, u64, u64)> = Vec::new();
+        for (i, sid) in stmts.iter().enumerate() {
+            stmt_masks.clear();
+            self.collect_stmt_masks(*sid, &mut stmt_masks);
+            if i > batch_start as usize && Self::masks_conflict(&batch_masks, &stmt_masks) {
+                self.out.pipeline_batches.push((batch_start, i as u32));
+                batch_start = i as u32;
+                batch_masks.clear();
+            }
+            for &(lid, rm, wm) in &stmt_masks {
+                Self::merge_access(&mut batch_masks, lid, rm, wm);
+            }
+        }
+        self.out
+            .pipeline_batches
+            .push((batch_start, stmts.len() as u32));
+    }
+
+    fn check_parallel_block(&mut self, body: IdRange) {
+        // `data.pipeline.vs-parallel` & `conc.parallel.safety`: check column/place hazards
+        // across `fn` calls (via `view` signatures) and inline table loops in `parallel:`.
+        let stmts: Vec<StmtId> = self.ast.stmt_ids[body.as_usize()].to_vec();
+        let mut prior_accesses: Vec<(LocalId, u64, u64)> = Vec::new();
+        let mut stmt_accesses: Vec<(LocalId, u64, u64)> = Vec::new();
+        for sid in stmts {
+            self.check_stmt(sid, None);
+            stmt_accesses.clear();
+            self.collect_stmt_masks(sid, &mut stmt_accesses);
+            if Self::masks_conflict(&prior_accesses, &stmt_accesses) {
+                self.diags.error(
+                    self.ast.stmt(sid).span,
+                    "data.pipeline.vs-parallel",
+                    "data hazard between parallel branches on the same table or mutable binding",
+                );
+            }
+            for &(lid, rm, wm) in &stmt_accesses {
+                Self::merge_access(&mut prior_accesses, lid, rm, wm);
             }
         }
     }
@@ -2808,21 +3077,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
         let lhs_ty = self.check_expr(target, None);
-        // Track `sys` column writes (`data.sys.simd`) for `t.col[i] = ...` and `v.col[i] = ...`!
-        if self.sig.kind == CallableKind::Sys {
-            if let ExprKind::Index(col_expr, _) = self.ast.expr(target).kind {
-                if let ExprKind::Field(base, _) = self.ast.expr(col_expr).kind {
-                    if let Some((lid, _)) = self.resolve_place(base) {
-                        if (lid.0 as usize) < self.out.sys_masks.len() {
-                            match self.out.field_targets[col_expr.0 as usize] {
-                                ResolvedField::TableCol { col_idx, .. }
-                                | ResolvedField::ViewCol { col_idx, .. } => {
-                                    self.out.sys_masks[lid.0 as usize].1 |= 1u64 << col_idx;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+        // Check per-column `mut` permission on `view` column writes (`data.view.usage`).
+        let mut is_view_col_write = false;
+        if let ExprKind::Index(col_expr, _) = self.ast.expr(target).kind {
+            if let ResolvedField::ViewCol { is_mut, .. } = self.out.field_targets[col_expr.0 as usize] {
+                is_view_col_write = true;
+                if !is_mut {
+                    self.diags.error(
+                        span,
+                        "data.view.usage",
+                        "cannot write to read-only column in `view` (declare field with `mut`)",
+                    );
                 }
             }
         }
@@ -2838,7 +3103,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
         if let Some((lid, field)) = self.resolve_place(target) {
-            if !self.out.locals[lid.0 as usize].is_mut {
+            if !is_view_col_write && !self.out.locals[lid.0 as usize].is_mut {
                 self.diags.error(
                     span,
                     "stmt.var.immutable",
@@ -2916,6 +3181,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Field(base, field_sym) => self.check_field(eid, *base, *field_sym, expected, span),
             ExprKind::Paren(inner) => self.check_expr(*inner, expected),
             ExprKind::GenericInit { type_ref, args } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "allocations are forbidden inside `simd loop`",
+                    );
+                }
                 let tid = self.resolve_local_type_ref(*type_ref);
                 let astart = args.start as usize;
                 let alen = args.len as usize;
@@ -2930,18 +3202,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let bty = self.check_expr(*base, None);
                 // Table / View column indexing: `t.col[i]` or `v.col[i]`!
                 match self.out.field_targets[base.0 as usize] {
-                    ResolvedField::TableCol { col_idx, col_ty, .. }
-                    | ResolvedField::ViewCol { col_idx, col_ty, .. } => {
+                    ResolvedField::TableCol { col_ty, .. }
+                    | ResolvedField::ViewCol { col_ty, .. } => {
                         self.check_expr(*idx, Some(TypeId::U32));
-                        if self.sig.kind == CallableKind::Sys {
-                            if let ExprKind::Field(tbl_base, _) = self.ast.expr(*base).kind {
-                                if let Some((lid, _)) = self.resolve_place(tbl_base) {
-                                    if (lid.0 as usize) < self.out.sys_masks.len() {
-                                        self.out.sys_masks[lid.0 as usize].0 |= 1u64 << col_idx;
-                                    }
-                                }
-                            }
-                        }
                         col_ty
                     }
                     _ => {
@@ -2956,15 +3219,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                                 TypeId::ERROR
                             } else {
-                                if self.sig.kind == CallableKind::Sys {
+                                if self.simd_loop_depth > 0 {
                                     self.diags.error(
                                         span,
-                                        "data.sys.simd",
-                                        "handle lookup `t[h]` is forbidden inside `sys`",
+                                        "data.simd-loop",
+                                        "handle lookup `t[h]` is forbidden inside `simd loop`",
                                     );
                                 }
                                 self.intern_local_option(tm.row_ty)
                             }
+                        } else if matches!(self.tmeta(bty).kind, TypeKind::View(_)) {
+                            self.check_expr(*idx, None);
+                            self.diags.error(
+                                span,
+                                "data.view.usage",
+                                "handle or row indexing is forbidden on a `view`; use `v.col[i]`",
+                            );
+                            TypeId::ERROR
                         } else if let ExprKind::Binary(BinOp::Range, l, r) = self.ast.expr(*idx).kind {
                             self.check_expr(l, Some(TypeId::U64));
                             self.check_expr(r, Some(TypeId::U64));
@@ -3268,15 +3539,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     vm.columns
                         .iter()
                         .enumerate()
-                        .find(|(_, (path, _))| path.last() == Some(&field_sym))
-                        .map(|(ci, (_, vty))| {
+                        .find(|(_, vcol)| vcol.path.last() == Some(&field_sym))
+                        .map(|(ci, vcol)| {
                             (
                                 ResolvedField::ViewCol {
                                     view_ty: bty,
                                     col_idx: ci as u16,
-                                    col_ty: *vty,
+                                    col_ty: vcol.ty,
+                                    is_mut: vcol.is_mut,
                                 },
-                                *vty,
+                                vcol.ty,
                             )
                         })
                 }
@@ -3593,13 +3865,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     _ => {}
                 },
                 TypeKind::Table(tm) => {
-                    if self.sig.kind == CallableKind::Sys
+                    if self.simd_loop_depth > 0
                         && matches!(mname, "push" | "spawn" | "destroy" | "clear" | "reserve" | "append")
                     {
                         self.diags.error(
                             span,
-                            "data.sys.simd",
-                            format!("structural table mutation `.{mname}` is forbidden inside `sys`"),
+                            "data.simd-loop",
+                            format!("structural table mutation `.{mname}` is forbidden inside `simd loop`"),
                         );
                     }
                     match mname {
@@ -3648,6 +3920,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return TypeId::U32;
                         }
                         _ => {}
+                    }
+                }
+                TypeKind::View(_) => {
+                    if matches!(mname, "push" | "spawn" | "destroy" | "clear" | "reserve" | "append") {
+                        self.diags.error(
+                            span,
+                            "data.view.usage",
+                            format!("structural table mutation `.{mname}` is forbidden on a `view`"),
+                        );
+                        return TypeId::ERROR;
                     }
                 }
                 TypeKind::Channel(elem_ty) => match mname {
@@ -3743,11 +4025,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             // Built-in I/O & Debug (`builtins.io`)
             if name == "print" || name == "write" {
-                if self.sig.kind == CallableKind::Sys {
+                if self.simd_loop_depth > 0 {
                     self.diags.error(
                         span,
-                        "data.sys.simd",
-                        "I/O (`print`/`write`) is forbidden inside `sys`",
+                        "data.simd-loop",
+                        "I/O (`print`/`write`) is forbidden inside `simd loop`",
                     );
                 }
                 for a in arg_list {
@@ -3875,7 +4157,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
         // Call-scoped borrow aliasing check across arguments (`mem.borrow.call-scoped`, `mem.borrow.aliasing`).
         // Stack-allocated for <= 16 args (zero heap allocation per call!).
-        let mut call_borrows = [(LocalId(0), None::<SymId>, false); 16];
+        let mut call_borrows: [(LocalId, Option<SymId>, bool, Option<(u64, u64)>); 16] =
+            [(LocalId(0), None, false, None); 16];
         let mut cb_len = 0usize;
         let n_recv = usize::from(ufcs_recv.is_some());
 
@@ -3914,7 +4197,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                             }
                             self.check_borrow_conflict(lid, field, true, aspan);
-                            for &(bl, bf, _) in &call_borrows[..cb_len] {
+                            for &(bl, bf, _, _) in &call_borrows[..cb_len] {
                                 let disjoint = matches!((bf, field), (Some(f1), Some(f2)) if f1 != f2);
                                 if bl == lid && !disjoint {
                                     self.diags.error(
@@ -3925,24 +4208,47 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                             }
                             if cb_len < 16 {
-                                call_borrows[cb_len] = (lid, field, true);
+                                call_borrows[cb_len] = (lid, field, true, None);
                                 cb_len += 1;
                             }
                         }
                         ParamMode::Borrow => {
-                            self.check_borrow_conflict(lid, field, false, aspan);
-                            for &(bl, bf, bmut) in &call_borrows[..cb_len] {
-                                let disjoint = matches!((bf, field), (Some(f1), Some(f2)) if f1 != f2);
-                                if bl == lid && !disjoint && bmut {
+                            let view_has_mut = matches!(&self.tmeta(p.ty).kind, TypeKind::View(vm) if vm.has_mut());
+                            let view_mask = if matches!(self.tmeta(at).kind, TypeKind::Table(_))
+                                && matches!(self.tmeta(p.ty).kind, TypeKind::View(_))
+                            {
+                                Some(self.view_table_masks(at, p.ty))
+                            } else {
+                                None
+                            };
+                            if view_has_mut
+                                && matches!(self.tmeta(at).kind, TypeKind::Table(_))
+                                && !self.out.locals[lid.0 as usize].is_mut
+                            {
+                                self.diags.error(
+                                    aspan,
+                                    "data.view.usage",
+                                    "cannot pass immutable table to `view` with `mut` columns",
+                                );
+                            }
+                            self.check_borrow_conflict(lid, field, view_has_mut, aspan);
+                            for &(bl, bf, bmut, bmask) in &call_borrows[..cb_len] {
+                                let disjoint = match (bmask, view_mask) {
+                                    (Some((pr, pw)), Some((rm, wm))) => {
+                                        ((wm & (pr | pw)) | (pw & rm)) == 0
+                                    }
+                                    _ => matches!((bf, field), (Some(f1), Some(f2)) if f1 != f2),
+                                };
+                                if bl == lid && !disjoint && (bmut || view_has_mut) {
                                     self.diags.error(
                                         aspan,
                                         "mem.borrow.aliasing",
-                                        "cannot pass immutable borrow alongside `mut` borrow of same place",
+                                        "cannot pass conflicting borrows of same place in call expression",
                                     );
                                 }
                             }
                             if cb_len < 16 {
-                                call_borrows[cb_len] = (lid, field, false);
+                                call_borrows[cb_len] = (lid, field, view_has_mut, view_mask);
                                 cb_len += 1;
                             }
                         }

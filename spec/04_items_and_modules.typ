@@ -15,7 +15,10 @@ TopLevelItem :
     | FunctionDecl | ViewDecl | PipelineDecl | ExternDecl )
 
 Attribute :
-    "@" Identifier ( "(" AttrArg ( "," AttrArg )* ","? ")" )? NEWLINE
+    "@" AttrName ( "(" AttrArg ( "," AttrArg )* ","? ")" )? NEWLINE
+
+AttrName :
+    Identifier | Keyword
 
 AttrArg :
     Identifier | StringLiteral
@@ -26,7 +29,8 @@ AttrArg :
 
 #rule("items.attr")[
   Declarations (and statements where permitted) MAY be prefixed with one or more `@`
-  attributes. Core attributes in v1 are:
+  attributes. An `AttrName` immediately following `@` MAY be either an `Identifier` or a
+  reserved keyword (such as `@simd` or `@profile`). Core attributes in v1 are:
   - `@simd` — lays out a 128-bit homogeneous numeric `struct` in hardware vector registers.
   - `@repr(c)` — lays out a `struct` in declaration order with C-ABI alignment for FFI.
   - `@drop(fn_name)` — registers a destructor `fn(mut x: T)` invoked automatically when
