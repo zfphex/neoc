@@ -1686,6 +1686,14 @@ pub enum ChanOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolyMathOp {
+    Min,
+    Max,
+    Abs,
+    Clamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedCall {
     None,
     DirectFn(FnId),
@@ -1760,6 +1768,15 @@ pub enum ResolvedCall {
     },
     /// `sincos(x) -> (f64, f64)` multi-return math intrinsic
     MathSinCos,
+    /// UFCS `x.sincos() -> (f64, f64)` multi-return math intrinsic
+    UfcsMathSinCos(ExprId),
+    /// Built-in polymorphic math intrinsic (`min`, `max`, `abs`, `clamp`),
+    /// callable as a free function or via UFCS (`a.min(b)`, `x.clamp(lo, hi)`).
+    PolyMath {
+        op: PolyMathOp,
+        ty: TypeId,
+        receiver: Option<ExprId>,
+    },
     /// `print` / `write` / `debug`
     BuiltinPrint {
         newline: bool,
@@ -2784,11 +2801,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.scopes.push((*a, alid));
                     }
                 }
-                self.check_block(*body, None);
+                let block_ty = self.check_block(*body, None);
                 self.scopes.truncate(mark);
                 self.borrows.retain(|b| b.scope_depth < self.scope_depth);
                 self.scope_depth -= 1;
-                TypeId::VOID
+                if block_ty == TypeId::NEVER {
+                    TypeId::NEVER
+                } else {
+                    TypeId::VOID
+                }
             }
             StmtKind::Unsafe { body } => {
                 if self.index.profile == CompileProfile::Sandbox {
@@ -2799,13 +2820,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 self.unsafe_depth += 1;
-                self.check_block(*body, None);
+                let block_ty = self.check_block(*body, None);
                 self.unsafe_depth -= 1;
-                TypeId::VOID
+                if block_ty == TypeId::NEVER {
+                    TypeId::NEVER
+                } else {
+                    TypeId::VOID
+                }
             }
             StmtKind::Profile { body, .. } => {
-                self.check_block(*body, None);
-                TypeId::VOID
+                let block_ty = self.check_block(*body, None);
+                if block_ty == TypeId::NEVER {
+                    TypeId::NEVER
+                } else {
+                    TypeId::VOID
+                }
             }
             StmtKind::Defer(e) => {
                 self.check_expr(*e, None);
@@ -4207,6 +4236,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsDebug(base);
                 return recv_ty;
             }
+            if let Some(op) = lookup_poly_math(mname) {
+                return self.check_poly_math_call(eid, op, Some((base, recv_ty)), &arg_list, span);
+            }
+            if mname == "sincos" && arg_list.is_empty() && recv_ty.is_numeric() {
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsMathSinCos(base);
+                return self.intern_local_type(
+                    TypeKind::Tuple(vec![TypeId::F64, TypeId::F64]),
+                    16,
+                    8,
+                    true,
+                );
+            }
             if let Some(rt) = lookup_math_intrinsic(mname) {
                 for a in arg_list {
                     self.check_expr(a.expr, Some(TypeId::F64));
@@ -4286,6 +4327,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ContainerInit(TypeId::REGION);
                 return TypeId::REGION;
             }
+            if let Some(op) = lookup_poly_math(name) {
+                return self.check_poly_math_call(eid, op, None, &arg_list, span);
+            }
             if name == "sincos" && arg_list.len() == 1 {
                 self.check_expr(arg_list[0].expr, Some(TypeId::F64));
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::MathSinCos;
@@ -4360,6 +4404,91 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.diags
             .error(span, "sema.resolve", "unknown function or constructor");
         TypeId::ERROR
+    }
+
+    fn check_poly_math_call(
+        &mut self,
+        eid: ExprId,
+        op: PolyMathOp,
+        receiver: Option<(ExprId, TypeId)>,
+        arg_list: &[CallArg],
+        span: Span,
+    ) -> TypeId {
+        let total_expected = match op {
+            PolyMathOp::Abs => 1,
+            PolyMathOp::Min | PolyMathOp::Max => 2,
+            PolyMathOp::Clamp => 3,
+        };
+        let extra_expected = if receiver.is_some() {
+            total_expected - 1
+        } else {
+            total_expected
+        };
+        if arg_list.len() != extra_expected {
+            self.diags.error(
+                span,
+                "items.generics.builtins",
+                format!(
+                    "expected {} argument(s), got {}",
+                    extra_expected,
+                    arg_list.len()
+                ),
+            );
+            for a in arg_list {
+                self.check_expr(a.expr, None);
+            }
+            return TypeId::ERROR;
+        }
+
+        let mut common_ty = if let Some((_, rty)) = receiver {
+            rty
+        } else {
+            self.check_expr(arg_list[0].expr, None)
+        };
+
+        let start_idx = if receiver.is_some() { 0 } else { 1 };
+        let hint = if common_ty.is_numeric() {
+            Some(common_ty)
+        } else {
+            None
+        };
+        for a in &arg_list[start_idx..] {
+            let aty = self.check_expr(a.expr, hint);
+            if common_ty == TypeId::ERROR || aty == TypeId::ERROR {
+                return TypeId::ERROR;
+            }
+            if let Some(merged) = common_numeric(common_ty, aty) {
+                common_ty = merged;
+            } else {
+                self.diags.error(
+                    a.span,
+                    "items.generics.builtins",
+                    format!(
+                        "incompatible numeric argument types {:?} and {:?}",
+                        common_ty, aty
+                    ),
+                );
+                return TypeId::ERROR;
+            }
+        }
+
+        if !common_ty.is_numeric() {
+            if common_ty != TypeId::ERROR {
+                self.diags.error(
+                    span,
+                    "items.generics.builtins",
+                    "polymorphic math intrinsic requires numeric operands",
+                );
+            }
+            return TypeId::ERROR;
+        }
+
+        self.out.call_targets[eid.0 as usize] = ResolvedCall::PolyMath {
+            op,
+            ty: common_ty,
+            receiver: receiver.map(|(r, _)| r),
+        };
+        common_ty
     }
 
     fn check_direct_fn_call(
@@ -4934,6 +5063,16 @@ fn fast_eval_simple_const(raw: &str, expected: TypeId) -> Option<ConstVal> {
         }
     }
     None
+}
+
+fn lookup_poly_math(name: &str) -> Option<PolyMathOp> {
+    Some(match name {
+        "min" => PolyMathOp::Min,
+        "max" => PolyMathOp::Max,
+        "abs" => PolyMathOp::Abs,
+        "clamp" => PolyMathOp::Clamp,
+        _ => return None,
+    })
 }
 
 fn lookup_math_intrinsic(name: &str) -> Option<RuntimeFn> {

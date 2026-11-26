@@ -1102,3 +1102,39 @@ fn main() -> i32:
     assert!(err.has_rule("items.use.forms"), "got {:?}", err.items());
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn rule_items_generics_builtins_poly_math_free_and_ufcs() {
+    let src = r#"
+fn main() -> i32:
+    # Free & UFCS signed int (i32)
+    a: i32 = min(10, 4)          # 4
+    b: i32 = (10).min(4)         # 4
+    c: i32 = max(-5, 9)          # 9
+    d: i32 = (-5).max(9)         # 9
+    e: i32 = abs(-12)            # 12
+    f: i32 = (-12).abs()         # 12
+    g: i32 = clamp(25, 0, 10)    # 10
+    h: i32 = (25).clamp(0, 10)   # 10
+    lo: i32 = (-7).clamp(0, 10)  # 0
+
+    # Unsigned int (u32)
+    u1: u32 = 3
+    u2: u32 = 8
+    um: u32 = u1.min(u2) + u1.max(u2) + u1.clamp(5, 10) # 3 + 8 + 5 = 16
+
+    # Floats (f32 and f64)
+    fx: f32 = -2.5
+    fy: f32 = fx.abs() + (3.0 as f32).min(1.5) + (0.25 as f32).clamp(1.0, 4.0) # 2.5 + 1.5 + 1.0 = 5.0
+    dx: f64 = (0.0).max(6.0) + (-3.0).abs() # 6.0 + 3.0 = 9.0
+
+    # UFCS sincos(0.0) -> (0.0, 1.0)
+    s0, c0 = (0.0).sincos()
+    sc: i32 = (s0 + c0) as i32   # 1
+
+    # Total: 4+4+9+9+12+12+10+10+0 + 16 + 5 + 9 + 1 = 101
+    return a + b + c + d + e + f + g + h + lo + (um as i32) + (fy as i32) + (dx as i32) + sc
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("JIT poly math");
+    assert_eq!(res, 101);
+}

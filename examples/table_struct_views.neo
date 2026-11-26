@@ -11,19 +11,19 @@ struct Sprite:
     visible: i32 = 1
 
 view BoundsView:
-    bounds_x: f32
+    mut bounds_x: f32
     bounds_y: f32
     alpha: f32
 
 view CullXView:
     bounds_x: f32
-    alpha: f32
+    mut alpha: f32
 
-sys sys_translate_x(mut s: BoundsView, dx: f32):
+fn translate_x(s: BoundsView, dx: f32):
     loop i in s.rows:
         s.bounds_x[i] += dx
 
-sys sys_cull_offscreen(mut s: CullXView, screen_w: f32):
+fn cull_offscreen(s: CullXView, screen_w: f32):
     loop i in s.rows:
         s.alpha[i] = screen_w - s.bounds_x[i]
 
@@ -36,8 +36,8 @@ fn main() -> i32:
     sprites.bounds_x[i0] += 10.0
     sprites.bounds_y[i0] += 20.0
 
-    sys_translate_x(sprites, 25.0)
-    sys_cull_offscreen(sprites, 800.0)
+    translate_x(sprites, 25.0)
+    cull_offscreen(sprites, 800.0)
 
     # sprite 0: x = 0 + 10 + 25 = 35.0, alpha = 800 - 35 = 765.0
     # sprite 1: x = 790 + 25 = 815.0, alpha = 800 - 815 = -15.0

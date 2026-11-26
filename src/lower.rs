@@ -956,33 +956,41 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let vlist: Vec<ExprId> = self.ast.expr_ids[values.as_usize()].to_vec();
                 let mut rhs_vals = Vec::new();
                 if vlist.len() == 1 && tlist.len() > 1 {
-                    // Single multi-return call `a, b = f(...)` or `s, c = sincos(x)`!
-                    if self.typed.call_targets[vlist[0].0 as usize] == ResolvedCall::MathSinCos {
-                        if let ExprKind::Call { args, .. } = self.ast.expr(vlist[0]).kind {
-                            let x_expr = self.ast.call_args[args.start as usize].expr;
-                            let xv = self.lower_expr(x_expr);
-                            let x64 = self.coerce_value(xv, TypeId::F64);
-                            let r1 = self.ir.push_args(&[x64]);
-                            let sv = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::F64,
-                                Op::CallRuntime {
-                                    func: RuntimeFn::MathSin,
-                                    args: r1,
-                                },
-                            );
-                            let r2 = self.ir.push_args(&[x64]);
-                            let cv = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::F64,
-                                Op::CallRuntime {
-                                    func: RuntimeFn::MathCos,
-                                    args: r2,
-                                },
-                            );
-                            rhs_vals.push(sv);
-                            rhs_vals.push(cv);
+                    // Single multi-return call `a, b = f(...)` or `s, c = sincos(x)` / `s, c = x.sincos()`!
+                    let sincos_expr = match self.typed.call_targets[vlist[0].0 as usize] {
+                        ResolvedCall::MathSinCos => {
+                            if let ExprKind::Call { args, .. } = self.ast.expr(vlist[0]).kind {
+                                Some(self.ast.call_args[args.start as usize].expr)
+                            } else {
+                                None
+                            }
                         }
+                        ResolvedCall::UfcsMathSinCos(recv) => Some(recv),
+                        _ => None,
+                    };
+                    if let Some(x_expr) = sincos_expr {
+                        let xv = self.lower_expr(x_expr);
+                        let x64 = self.coerce_value(xv, TypeId::F64);
+                        let r1 = self.ir.push_args(&[x64]);
+                        let sv = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::F64,
+                            Op::CallRuntime {
+                                func: RuntimeFn::MathSin,
+                                args: r1,
+                            },
+                        );
+                        let r2 = self.ir.push_args(&[x64]);
+                        let cv = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::F64,
+                            Op::CallRuntime {
+                                func: RuntimeFn::MathCos,
+                                args: r2,
+                            },
+                        );
+                        rhs_vals.push(sv);
+                        rhs_vals.push(cv);
                     } else {
                         let v0 = self.lower_expr(vlist[0]);
                         let vt = self.typed.expr_types[vlist[0].0 as usize];
@@ -2768,6 +2776,43 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     _ => return ValueId::NONE,
                 };
                 self.emit_tagged_value(res_ty, 1, call_args[0].expr, err_ty)
+            }
+            ResolvedCall::PolyMath { op, ty, receiver } => {
+                let mut exprs: Vec<ExprId> = Vec::with_capacity(call_args.len() + 1);
+                if let Some(recv) = receiver {
+                    exprs.push(recv);
+                }
+                for a in call_args {
+                    exprs.push(a.expr);
+                }
+                let mut vals: Vec<ValueId> = Vec::with_capacity(exprs.len());
+                for ex in exprs {
+                    let v = self.lower_expr(ex);
+                    vals.push(self.coerce_value(v, ty));
+                }
+                let op_ir_ty = lower_scalar_type(self.index, ty);
+                match op {
+                    PolyMathOp::Min => self.emit_poly_min(vals[0], vals[1], ty, op_ir_ty),
+                    PolyMathOp::Max => self.emit_poly_max(vals[0], vals[1], ty, op_ir_ty),
+                    PolyMathOp::Abs => self.emit_poly_abs(vals[0], ty, op_ir_ty),
+                    PolyMathOp::Clamp => {
+                        let lo_clamped = self.emit_poly_max(vals[0], vals[1], ty, op_ir_ty);
+                        self.emit_poly_min(lo_clamped, vals[2], ty, op_ir_ty)
+                    }
+                }
+            }
+            ResolvedCall::UfcsMathSinCos(receiver) => {
+                let xv = self.lower_expr(receiver);
+                let x64 = self.coerce_value(xv, TypeId::F64);
+                let r1 = self.ir.push_args(&[x64]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::F64,
+                    Op::CallRuntime {
+                        func: RuntimeFn::MathSin,
+                        args: r1,
+                    },
+                )
             }
             ResolvedCall::UfcsRuntime { func: rt, receiver } => {
                 let mut arg_vals = Vec::with_capacity(call_args.len() + 1);
@@ -4846,6 +4891,103 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.ir
                 .push_inst(self.cur_bb, IrType::Ptr, Op::Add(base_ptr, off_v))
         }
+    }
+
+    fn emit_select(
+        &mut self,
+        cond: ValueId,
+        then_val: ValueId,
+        else_val: ValueId,
+        ir_ty: IrType,
+    ) -> ValueId {
+        let then_bb = self.ir.create_block(&[]);
+        let else_bb = self.ir.create_block(&[]);
+        let join_bb = self.ir.create_block(&[ir_ty]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond,
+                then_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        self.cur_bb = then_bb;
+        self.terminated = false;
+        self.ir.begin_block(then_bb);
+        let ta = self.ir.push_args(&[then_val]);
+        self.ir.set_term(
+            then_bb,
+            Term::Br {
+                target: join_bb,
+                args: ta,
+            },
+        );
+
+        self.cur_bb = else_bb;
+        self.terminated = false;
+        self.ir.begin_block(else_bb);
+        let ea = self.ir.push_args(&[else_val]);
+        self.ir.set_term(
+            else_bb,
+            Term::Br {
+                target: join_bb,
+                args: ea,
+            },
+        );
+
+        self.cur_bb = join_bb;
+        self.terminated = false;
+        self.ir.begin_block(join_bb);
+        self.ir.block_param(join_bb, 0)
+    }
+
+    fn emit_poly_min(&mut self, a: ValueId, b: ValueId, ty: TypeId, ir_ty: IrType) -> ValueId {
+        let cmp = if ty.is_float() {
+            Op::FCmp(FCmpCond::Lt, a, b)
+        } else if ty.is_unsigned_int() {
+            Op::ICmp(ICmpCond::Ult, a, b)
+        } else {
+            Op::ICmp(ICmpCond::Slt, a, b)
+        };
+        let cond = self.ir.push_inst(self.cur_bb, IrType::I8, cmp);
+        self.emit_select(cond, a, b, ir_ty)
+    }
+
+    fn emit_poly_max(&mut self, a: ValueId, b: ValueId, ty: TypeId, ir_ty: IrType) -> ValueId {
+        let cmp = if ty.is_float() {
+            Op::FCmp(FCmpCond::Gt, a, b)
+        } else if ty.is_unsigned_int() {
+            Op::ICmp(ICmpCond::Ugt, a, b)
+        } else {
+            Op::ICmp(ICmpCond::Sgt, a, b)
+        };
+        let cond = self.ir.push_inst(self.cur_bb, IrType::I8, cmp);
+        self.emit_select(cond, a, b, ir_ty)
+    }
+
+    fn emit_poly_abs(&mut self, x: ValueId, ty: TypeId, ir_ty: IrType) -> ValueId {
+        if ty.is_unsigned_int() {
+            return x;
+        }
+        let zero = if ty.is_float() {
+            self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstFloat(0))
+        } else {
+            self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(0))
+        };
+        let cmp = if ty.is_float() {
+            Op::FCmp(FCmpCond::Lt, x, zero)
+        } else {
+            Op::ICmp(ICmpCond::Slt, x, zero)
+        };
+        let cond = self.ir.push_inst(self.cur_bb, IrType::I8, cmp);
+        let neg = if ty.is_float() {
+            self.ir.push_inst(self.cur_bb, ir_ty, Op::FNeg(x))
+        } else {
+            self.ir.push_inst(self.cur_bb, ir_ty, Op::Neg(x))
+        };
+        self.emit_select(cond, neg, x, ir_ty)
     }
 
     fn lower_short_circuit(&mut self, is_and: bool, lhs: ExprId, rhs: ExprId) -> ValueId {

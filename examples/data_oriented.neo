@@ -1,4 +1,4 @@
-# Data-oriented `Table[T]`, `view`, `sys`, origin-tracked slices, and `parallel:` (`spec/07`, `spec/08`)
+# Data-oriented `Table[T]`, `view`, origin-tracked slices, and `parallel:` (`spec/07`, `spec/08`)
 
 struct Particle:
     pos_x: f32 = 0.0
@@ -9,17 +9,20 @@ struct Particle:
     active: bool = true
 
 view Moving:
-    pos_x: f32
-    pos_y: f32
+    mut pos_x: f32
+    mut pos_y: f32
     vel_x: f32
     vel_y: f32
 
-sys integrate_motion(mut p: Moving, dt: f32):
+view Health:
+    mut health: f32
+
+fn integrate_motion(p: Moving, dt: f32):
     loop i in p.rows:
         p.pos_x[i] += p.vel_x[i] * dt
         p.pos_y[i] += p.vel_y[i] * dt
 
-sys decay_health(mut p: Table[Particle], rate: f32):
+fn decay_health(p: Health, rate: f32):
     loop i in p.rows:
         p.health[i] -= rate
 

@@ -286,6 +286,18 @@ function activate(context) {
   );
 
   // Document Symbol Provider
+  function convertDocSymbol(s) {
+    const sym = new vscode.DocumentSymbol(
+      s.name, s.detail || '', s.kind,
+      new vscode.Range(s.range.start.line, s.range.start.character, s.range.end.line, s.range.end.character),
+      new vscode.Range(s.selectionRange.start.line, s.selectionRange.start.character, s.selectionRange.end.line, s.selectionRange.end.character)
+    );
+    if (Array.isArray(s.children)) {
+      sym.children = s.children.map(convertDocSymbol);
+    }
+    return sym;
+  }
+
   context.subscriptions.push(
     vscode.languages.registerDocumentSymbolProvider('neolang', {
       async provideDocumentSymbols(doc) {
@@ -294,11 +306,7 @@ function activate(context) {
           textDocument: { uri: doc.uri.toString() }
         });
         if (!Array.isArray(syms)) return null;
-        return syms.map(s => new vscode.DocumentSymbol(
-          s.name, s.detail || '', s.kind,
-          new vscode.Range(s.range.start.line, s.range.start.character, s.range.end.line, s.range.end.character),
-          new vscode.Range(s.selectionRange.start.line, s.selectionRange.start.character, s.selectionRange.end.line, s.selectionRange.end.character)
-        ));
+        return syms.map(convertDocSymbol);
       }
     })
   );

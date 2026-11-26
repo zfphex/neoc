@@ -10,12 +10,12 @@ struct Asteroid:
 
 # View projecting only position & velocity columns (masks out id and mass)
 view Moving:
-    pos_x: f32
-    pos_y: f32
+    mut pos_x: f32
+    mut pos_y: f32
     vel_x: f32
     vel_y: f32
 
-sys step_moving(mut m: Moving, dt: f32):
+fn step_moving(m: Moving, dt: f32):
     loop i in m.rows:
         m.pos_x[i] += m.vel_x[i] * dt
         m.pos_y[i] += m.vel_y[i] * dt
