@@ -54,10 +54,39 @@ pub struct Attr {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttrOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    SaturatingAdd,
+    SaturatingSub,
+    SaturatingMul,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNot,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttrArg {
     Ident(SymId),
+    Path(Vec<SymId>),
     Str(String),
+    Op(AttrOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,8 +273,14 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
         for a in attrs {
             r(&mut a.name);
             for arg in &mut a.args {
-                if let AttrArg::Ident(id) = arg {
-                    r(id);
+                match arg {
+                    AttrArg::Ident(id) => r(id),
+                    AttrArg::Path(segs) => {
+                        for s in segs {
+                            r(s);
+                        }
+                    }
+                    AttrArg::Str(_) | AttrArg::Op(_) => {}
                 }
             }
         }
@@ -394,6 +429,12 @@ pub enum BinOp {
     Mul,
     Div,
     Rem,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    SaturatingAdd,
+    SaturatingSub,
+    SaturatingMul,
     BitAnd,
     BitOr,
     BitXor,
@@ -417,6 +458,12 @@ pub enum AssignOp {
     SubAssign,
     MulAssign,
     DivAssign,
+    WrappingAddAssign,
+    WrappingSubAssign,
+    WrappingMulAssign,
+    SaturatingAddAssign,
+    SaturatingSubAssign,
+    SaturatingMulAssign,
 }
 
 #[derive(Clone, Debug)]

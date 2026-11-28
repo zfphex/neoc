@@ -148,6 +148,12 @@ pub enum Op {
     Add(ValueId, ValueId),
     Sub(ValueId, ValueId),
     Mul(ValueId, ValueId),
+    SAddTrap(ValueId, ValueId),
+    UAddTrap(ValueId, ValueId),
+    SSubTrap(ValueId, ValueId),
+    USubTrap(ValueId, ValueId),
+    SMulTrap(ValueId, ValueId),
+    UMulTrap(ValueId, ValueId),
     SDiv(ValueId, ValueId),
     UDiv(ValueId, ValueId),
     SRem(ValueId, ValueId),
@@ -224,6 +230,14 @@ pub enum Op {
     VSub(ValueId, ValueId),
     VMul(ValueId, ValueId),
     VDiv(ValueId, ValueId),
+    /// Unsigned saturating vector add (`UQADD` on NEON, `PADDUSB`/`PADDUSW` on SSE2).
+    VUAddSat(ValueId, ValueId),
+    /// Signed saturating vector add (`SQADD` on NEON, `PADDSB`/`PADDSW` on SSE2).
+    VSAddSat(ValueId, ValueId),
+    /// Unsigned saturating vector sub (`UQSUB` on NEON, `PSUBUSB`/`PSUBUSW` on SSE2).
+    VUSubSat(ValueId, ValueId),
+    /// Signed saturating vector sub (`SQSUB` on NEON, `PSUBSB`/`PSUBSW` on SSE2).
+    VSSubSat(ValueId, ValueId),
     /// Lane-wise equality mask (each lane all-1s or all-0s) / 16B whole-vector eq (`I8` 0/1).
     VEq(ValueId, ValueId),
     /// Lane-wise select: `(mask & a) | (~mask & b)` (`where` lane masking in `sys`).
@@ -458,6 +472,12 @@ impl IrFunc {
             Op::Add(a, b)
             | Op::Sub(a, b)
             | Op::Mul(a, b)
+            | Op::SAddTrap(a, b)
+            | Op::UAddTrap(a, b)
+            | Op::SSubTrap(a, b)
+            | Op::USubTrap(a, b)
+            | Op::SMulTrap(a, b)
+            | Op::UMulTrap(a, b)
             | Op::SDiv(a, b)
             | Op::UDiv(a, b)
             | Op::SRem(a, b)
@@ -481,6 +501,10 @@ impl IrFunc {
             | Op::VSub(a, b)
             | Op::VMul(a, b)
             | Op::VDiv(a, b)
+            | Op::VUAddSat(a, b)
+            | Op::VSAddSat(a, b)
+            | Op::VUSubSat(a, b)
+            | Op::VSSubSat(a, b)
             | Op::VEq(a, b)
             | Op::VCmp(_, a, b) => {
                 f(a);
@@ -703,6 +727,12 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
         Op::Add(a, b)
         | Op::Sub(a, b)
         | Op::Mul(a, b)
+        | Op::SAddTrap(a, b)
+        | Op::UAddTrap(a, b)
+        | Op::SSubTrap(a, b)
+        | Op::USubTrap(a, b)
+        | Op::SMulTrap(a, b)
+        | Op::UMulTrap(a, b)
         | Op::SDiv(a, b)
         | Op::UDiv(a, b)
         | Op::SRem(a, b)
@@ -887,6 +917,90 @@ fn interp_call(
                     }
                     Op::Mul(a, b) => {
                         mask_int(vals[a.0 as usize].wrapping_mul(vals[b.0 as usize]), inst.ty)
+                    }
+                    Op::SAddTrap(a, b) => {
+                        let x = sext_int(vals[a.0 as usize], inst.ty);
+                        let y = sext_int(vals[b.0 as usize], inst.ty);
+                        let res = match inst.ty {
+                            IrType::I8 => (x as i8).checked_add(y as i8).map(|v| v as i64),
+                            IrType::I16 => (x as i16).checked_add(y as i16).map(|v| v as i64),
+                            IrType::I32 => (x as i32).checked_add(y as i32).map(|v| v as i64),
+                            _ => x.checked_add(y),
+                        };
+                        match res {
+                            Some(v) => mask_int(v, inst.ty),
+                            None => return Err("trap: integer overflow".into()),
+                        }
+                    }
+                    Op::UAddTrap(a, b) => {
+                        let x = zext_int(vals[a.0 as usize], inst.ty);
+                        let y = zext_int(vals[b.0 as usize], inst.ty);
+                        let res = match inst.ty {
+                            IrType::I8 => (x as u8).checked_add(y as u8).map(|v| v as i64),
+                            IrType::I16 => (x as u16).checked_add(y as u16).map(|v| v as i64),
+                            IrType::I32 => (x as u32).checked_add(y as u32).map(|v| v as i64),
+                            _ => x.checked_add(y).map(|v| v as i64),
+                        };
+                        match res {
+                            Some(v) => mask_int(v, inst.ty),
+                            None => return Err("trap: integer overflow".into()),
+                        }
+                    }
+                    Op::SSubTrap(a, b) => {
+                        let x = sext_int(vals[a.0 as usize], inst.ty);
+                        let y = sext_int(vals[b.0 as usize], inst.ty);
+                        let res = match inst.ty {
+                            IrType::I8 => (x as i8).checked_sub(y as i8).map(|v| v as i64),
+                            IrType::I16 => (x as i16).checked_sub(y as i16).map(|v| v as i64),
+                            IrType::I32 => (x as i32).checked_sub(y as i32).map(|v| v as i64),
+                            _ => x.checked_sub(y),
+                        };
+                        match res {
+                            Some(v) => mask_int(v, inst.ty),
+                            None => return Err("trap: integer overflow".into()),
+                        }
+                    }
+                    Op::USubTrap(a, b) => {
+                        let x = zext_int(vals[a.0 as usize], inst.ty);
+                        let y = zext_int(vals[b.0 as usize], inst.ty);
+                        let res = match inst.ty {
+                            IrType::I8 => (x as u8).checked_sub(y as u8).map(|v| v as i64),
+                            IrType::I16 => (x as u16).checked_sub(y as u16).map(|v| v as i64),
+                            IrType::I32 => (x as u32).checked_sub(y as u32).map(|v| v as i64),
+                            _ => x.checked_sub(y).map(|v| v as i64),
+                        };
+                        match res {
+                            Some(v) => mask_int(v, inst.ty),
+                            None => return Err("trap: integer overflow".into()),
+                        }
+                    }
+                    Op::SMulTrap(a, b) => {
+                        let x = sext_int(vals[a.0 as usize], inst.ty);
+                        let y = sext_int(vals[b.0 as usize], inst.ty);
+                        let res = match inst.ty {
+                            IrType::I8 => (x as i8).checked_mul(y as i8).map(|v| v as i64),
+                            IrType::I16 => (x as i16).checked_mul(y as i16).map(|v| v as i64),
+                            IrType::I32 => (x as i32).checked_mul(y as i32).map(|v| v as i64),
+                            _ => x.checked_mul(y),
+                        };
+                        match res {
+                            Some(v) => mask_int(v, inst.ty),
+                            None => return Err("trap: integer overflow".into()),
+                        }
+                    }
+                    Op::UMulTrap(a, b) => {
+                        let x = zext_int(vals[a.0 as usize], inst.ty);
+                        let y = zext_int(vals[b.0 as usize], inst.ty);
+                        let res = match inst.ty {
+                            IrType::I8 => (x as u8).checked_mul(y as u8).map(|v| v as i64),
+                            IrType::I16 => (x as u16).checked_mul(y as u16).map(|v| v as i64),
+                            IrType::I32 => (x as u32).checked_mul(y as u32).map(|v| v as i64),
+                            _ => x.checked_mul(y).map(|v| v as i64),
+                        };
+                        match res {
+                            Some(v) => mask_int(v, inst.ty),
+                            None => return Err("trap: integer overflow".into()),
+                        }
                     }
                     Op::SDiv(a, b) => {
                         let r = sext_int(vals[b.0 as usize], inst.ty);
@@ -1108,34 +1222,100 @@ fn interp_call(
                         vecs[inst.dst.0 as usize] = [u; 4];
                         0
                     }
-                    Op::VAdd(a, b) | Op::VSub(a, b) | Op::VMul(a, b) | Op::VDiv(a, b) => {
+                    Op::VAdd(a, b)
+                    | Op::VSub(a, b)
+                    | Op::VMul(a, b)
+                    | Op::VDiv(a, b)
+                    | Op::VUAddSat(a, b)
+                    | Op::VSAddSat(a, b)
+                    | Op::VUSubSat(a, b)
+                    | Op::VSSubSat(a, b) => {
                         let la = vecs[a.0 as usize];
                         let lb = vecs[b.0 as usize];
-                        let is_f32 = matches!(inst.ty, IrType::V128(V128Lane::F32x4));
                         let mut out = [0u32; 4];
-                        for k in 0..4 {
-                            if is_f32 {
-                                let x = f32::from_bits(la[k]);
-                                let y = f32::from_bits(lb[k]);
-                                let r = match inst.op {
-                                    Op::VAdd(..) => x + y,
-                                    Op::VSub(..) => x - y,
-                                    Op::VMul(..) => x * y,
-                                    Op::VDiv(..) => x / y,
-                                    _ => unreachable!(),
-                                };
-                                out[k] = r.to_bits();
-                            } else {
-                                let x = la[k] as i32;
-                                let y = lb[k] as i32;
-                                let r = match inst.op {
-                                    Op::VAdd(..) => x.wrapping_add(y),
-                                    Op::VSub(..) => x.wrapping_sub(y),
-                                    Op::VMul(..) => x.wrapping_mul(y),
-                                    Op::VDiv(..) => x.wrapping_div(y),
-                                    _ => unreachable!(),
-                                };
-                                out[k] = r as u32;
+                        match inst.ty {
+                            IrType::V128(V128Lane::F32x4) => {
+                                for k in 0..4 {
+                                    let x = f32::from_bits(la[k]);
+                                    let y = f32::from_bits(lb[k]);
+                                    let r = match inst.op {
+                                        Op::VAdd(..) => x + y,
+                                        Op::VSub(..) => x - y,
+                                        Op::VMul(..) => x * y,
+                                        Op::VDiv(..) => x / y,
+                                        _ => 0.0,
+                                    };
+                                    out[k] = r.to_bits();
+                                }
+                            }
+                            IrType::V128(V128Lane::I8x16) => {
+                                for k in 0..4 {
+                                    let ba = la[k].to_le_bytes();
+                                    let bb = lb[k].to_le_bytes();
+                                    let mut bo = [0u8; 4];
+                                    for j in 0..4 {
+                                        bo[j] = match inst.op {
+                                            Op::VAdd(..) => ba[j].wrapping_add(bb[j]),
+                                            Op::VSub(..) => ba[j].wrapping_sub(bb[j]),
+                                            Op::VUAddSat(..) => ba[j].saturating_add(bb[j]),
+                                            Op::VUSubSat(..) => ba[j].saturating_sub(bb[j]),
+                                            Op::VSAddSat(..) => {
+                                                (ba[j] as i8).saturating_add(bb[j] as i8) as u8
+                                            }
+                                            Op::VSSubSat(..) => {
+                                                (ba[j] as i8).saturating_sub(bb[j] as i8) as u8
+                                            }
+                                            _ => 0,
+                                        };
+                                    }
+                                    out[k] = u32::from_le_bytes(bo);
+                                }
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                for k in 0..4 {
+                                    let ba = la[k].to_le_bytes();
+                                    let bb = lb[k].to_le_bytes();
+                                    let mut bo = [0u8; 4];
+                                    for j in 0..2 {
+                                        let x = u16::from_le_bytes([ba[j * 2], ba[j * 2 + 1]]);
+                                        let y = u16::from_le_bytes([bb[j * 2], bb[j * 2 + 1]]);
+                                        let r = match inst.op {
+                                            Op::VAdd(..) => x.wrapping_add(y),
+                                            Op::VSub(..) => x.wrapping_sub(y),
+                                            Op::VUAddSat(..) => x.saturating_add(y),
+                                            Op::VUSubSat(..) => x.saturating_sub(y),
+                                            Op::VSAddSat(..) => {
+                                                (x as i16).saturating_add(y as i16) as u16
+                                            }
+                                            Op::VSSubSat(..) => {
+                                                (x as i16).saturating_sub(y as i16) as u16
+                                            }
+                                            _ => 0,
+                                        };
+                                        let rb = r.to_le_bytes();
+                                        bo[j * 2] = rb[0];
+                                        bo[j * 2 + 1] = rb[1];
+                                    }
+                                    out[k] = u32::from_le_bytes(bo);
+                                }
+                            }
+                            _ => {
+                                for k in 0..4 {
+                                    let x = la[k] as i32;
+                                    let y = lb[k] as i32;
+                                    let r = match inst.op {
+                                        Op::VAdd(..) => x.wrapping_add(y) as u32,
+                                        Op::VSub(..) => x.wrapping_sub(y) as u32,
+                                        Op::VMul(..) => x.wrapping_mul(y) as u32,
+                                        Op::VDiv(..) => x.wrapping_div(y) as u32,
+                                        Op::VUAddSat(..) => la[k].saturating_add(lb[k]),
+                                        Op::VUSubSat(..) => la[k].saturating_sub(lb[k]),
+                                        Op::VSAddSat(..) => x.saturating_add(y) as u32,
+                                        Op::VSSubSat(..) => x.saturating_sub(y) as u32,
+                                        _ => 0,
+                                    };
+                                    out[k] = r;
+                                }
                             }
                         }
                         vecs[inst.dst.0 as usize] = out;
@@ -1440,6 +1620,7 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         | RuntimeFn::PrintSpace => 0,
         RuntimeFn::TrapBounds => return Err("trap: index out of bounds".into()),
         RuntimeFn::TrapDivZero => return Err("trap: division by zero".into()),
+        RuntimeFn::TrapOverflow => return Err("trap: integer overflow".into()),
         _ => return Err(format!("runtime fn {rt:?} requires native execution")),
     })
 }

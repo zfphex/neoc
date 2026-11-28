@@ -102,6 +102,7 @@ pub enum RuntimeFn {
     // Traps
     TrapBounds,
     TrapDivZero,
+    TrapOverflow,
 }
 
 impl RuntimeFn {
@@ -173,6 +174,7 @@ impl RuntimeFn {
             Self::MathPow => rt_pow as *const () as usize,
             Self::TrapBounds => rt_trap_bounds as *const () as usize,
             Self::TrapDivZero => rt_trap_div_zero as *const () as usize,
+            Self::TrapOverflow => rt_trap_overflow as *const () as usize,
         }
     }
 
@@ -244,6 +246,7 @@ impl RuntimeFn {
             Self::MathPow => "rt_pow",
             Self::TrapBounds => "rt_trap_bounds",
             Self::TrapDivZero => "rt_trap_div_zero",
+            Self::TrapOverflow => "rt_trap_overflow",
         }
     }
 
@@ -313,6 +316,7 @@ impl RuntimeFn {
         Self::MathPow,
         Self::TrapBounds,
         Self::TrapDivZero,
+        Self::TrapOverflow,
     ];
 
     pub fn from_u16(raw: u16) -> Option<Self> {
@@ -1163,6 +1167,11 @@ pub extern "C" fn rt_trap_bounds() -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_div_zero() -> ! {
     panic!("neolang runtime trap: integer division or modulo by zero");
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_trap_overflow() -> ! {
+    panic!("neolang runtime trap: integer arithmetic overflow");
 }
 
 // ---------------------------------------------------------------------------

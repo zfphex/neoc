@@ -452,6 +452,96 @@ fn pass_const_fold_and_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
                     }
                     _ => None,
                 },
+                Op::SAddTrap(a, b) => match (
+                    scratch.const_ints[a.0 as usize],
+                    scratch.const_ints[b.0 as usize],
+                ) {
+                    (Some(x), Some(y)) => {
+                        let r = match func.insts[ii].ty {
+                            IrType::I8 => (x as i8).checked_add(y as i8).map(|v| v as i64),
+                            IrType::I16 => (x as i16).checked_add(y as i16).map(|v| v as i64),
+                            IrType::I32 => (x as i32).checked_add(y as i32).map(|v| v as i64),
+                            _ => x.checked_add(y),
+                        };
+                        r.map(Op::ConstInt)
+                    }
+                    _ => None,
+                },
+                Op::UAddTrap(a, b) => match (
+                    scratch.const_ints[a.0 as usize],
+                    scratch.const_ints[b.0 as usize],
+                ) {
+                    (Some(x), Some(y)) => {
+                        let r = match func.insts[ii].ty {
+                            IrType::I8 => (x as u8).checked_add(y as u8).map(|v| v as i64),
+                            IrType::I16 => (x as u16).checked_add(y as u16).map(|v| v as i64),
+                            IrType::I32 => (x as u32).checked_add(y as u32).map(|v| v as i64),
+                            _ => (x as u64).checked_add(y as u64).map(|v| v as i64),
+                        };
+                        r.map(Op::ConstInt)
+                    }
+                    _ => None,
+                },
+                Op::SSubTrap(a, b) => match (
+                    scratch.const_ints[a.0 as usize],
+                    scratch.const_ints[b.0 as usize],
+                ) {
+                    (Some(x), Some(y)) => {
+                        let r = match func.insts[ii].ty {
+                            IrType::I8 => (x as i8).checked_sub(y as i8).map(|v| v as i64),
+                            IrType::I16 => (x as i16).checked_sub(y as i16).map(|v| v as i64),
+                            IrType::I32 => (x as i32).checked_sub(y as i32).map(|v| v as i64),
+                            _ => x.checked_sub(y),
+                        };
+                        r.map(Op::ConstInt)
+                    }
+                    _ => None,
+                },
+                Op::USubTrap(a, b) => match (
+                    scratch.const_ints[a.0 as usize],
+                    scratch.const_ints[b.0 as usize],
+                ) {
+                    (Some(x), Some(y)) => {
+                        let r = match func.insts[ii].ty {
+                            IrType::I8 => (x as u8).checked_sub(y as u8).map(|v| v as i64),
+                            IrType::I16 => (x as u16).checked_sub(y as u16).map(|v| v as i64),
+                            IrType::I32 => (x as u32).checked_sub(y as u32).map(|v| v as i64),
+                            _ => (x as u64).checked_sub(y as u64).map(|v| v as i64),
+                        };
+                        r.map(Op::ConstInt)
+                    }
+                    _ => None,
+                },
+                Op::SMulTrap(a, b) => match (
+                    scratch.const_ints[a.0 as usize],
+                    scratch.const_ints[b.0 as usize],
+                ) {
+                    (Some(x), Some(y)) => {
+                        let r = match func.insts[ii].ty {
+                            IrType::I8 => (x as i8).checked_mul(y as i8).map(|v| v as i64),
+                            IrType::I16 => (x as i16).checked_mul(y as i16).map(|v| v as i64),
+                            IrType::I32 => (x as i32).checked_mul(y as i32).map(|v| v as i64),
+                            _ => x.checked_mul(y),
+                        };
+                        r.map(Op::ConstInt)
+                    }
+                    _ => None,
+                },
+                Op::UMulTrap(a, b) => match (
+                    scratch.const_ints[a.0 as usize],
+                    scratch.const_ints[b.0 as usize],
+                ) {
+                    (Some(x), Some(y)) => {
+                        let r = match func.insts[ii].ty {
+                            IrType::I8 => (x as u8).checked_mul(y as u8).map(|v| v as i64),
+                            IrType::I16 => (x as u16).checked_mul(y as u16).map(|v| v as i64),
+                            IrType::I32 => (x as u32).checked_mul(y as u32).map(|v| v as i64),
+                            _ => (x as u64).checked_mul(y as u64).map(|v| v as i64),
+                        };
+                        r.map(Op::ConstInt)
+                    }
+                    _ => None,
+                },
                 Op::And(a, b) => match (
                     scratch.const_ints[a.0 as usize],
                     scratch.const_ints[b.0 as usize],
@@ -867,6 +957,12 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch) {
                     | Op::VStore { .. }
                     | Op::Memcpy { .. }
                     | Op::Trap
+                    | Op::SAddTrap(..)
+                    | Op::UAddTrap(..)
+                    | Op::SSubTrap(..)
+                    | Op::USubTrap(..)
+                    | Op::SMulTrap(..)
+                    | Op::UMulTrap(..)
                     | Op::SDiv(..)
                     | Op::UDiv(..)
                     | Op::SRem(..)
@@ -914,6 +1010,12 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
         Op::Add(a, b) => Op::Add(r(a), r(b)),
         Op::Sub(a, b) => Op::Sub(r(a), r(b)),
         Op::Mul(a, b) => Op::Mul(r(a), r(b)),
+        Op::SAddTrap(a, b) => Op::SAddTrap(r(a), r(b)),
+        Op::UAddTrap(a, b) => Op::UAddTrap(r(a), r(b)),
+        Op::SSubTrap(a, b) => Op::SSubTrap(r(a), r(b)),
+        Op::USubTrap(a, b) => Op::USubTrap(r(a), r(b)),
+        Op::SMulTrap(a, b) => Op::SMulTrap(r(a), r(b)),
+        Op::UMulTrap(a, b) => Op::UMulTrap(r(a), r(b)),
         Op::SDiv(a, b) => Op::SDiv(r(a), r(b)),
         Op::UDiv(a, b) => Op::UDiv(r(a), r(b)),
         Op::SRem(a, b) => Op::SRem(r(a), r(b)),
@@ -973,6 +1075,10 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
         Op::VSub(a, b) => Op::VSub(r(a), r(b)),
         Op::VMul(a, b) => Op::VMul(r(a), r(b)),
         Op::VDiv(a, b) => Op::VDiv(r(a), r(b)),
+        Op::VUAddSat(a, b) => Op::VUAddSat(r(a), r(b)),
+        Op::VSAddSat(a, b) => Op::VSAddSat(r(a), r(b)),
+        Op::VUSubSat(a, b) => Op::VUSubSat(r(a), r(b)),
+        Op::VSSubSat(a, b) => Op::VSSubSat(r(a), r(b)),
         Op::VEq(a, b) => Op::VEq(r(a), r(b)),
         Op::VCmp(c, a, b) => Op::VCmp(c, r(a), r(b)),
         Op::VSelect { mask, a, b } => Op::VSelect {

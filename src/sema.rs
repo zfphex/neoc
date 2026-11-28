@@ -134,14 +134,27 @@ pub struct StructFieldMeta {
     pub default_span: Option<Span>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct StructOpBinding {
+    pub op: AttrOp,
+    pub is_unary: bool,
+    pub rhs_ty: TypeId,
+    pub ret_ty: TypeId,
+    pub fn_id: FnId,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug)]
 pub struct StructMeta {
     pub fields: Vec<StructFieldMeta>,
     pub repr_c: bool,
     pub is_simd: bool,
+    pub is_swizzle: bool,
     pub simd_lane: Option<TypeId>,
+    pub simd_lanes: u8,
     pub drop_fn: Option<FnId>,
     pub scope_exit_fn: Option<FnId>,
+    pub ops: Vec<StructOpBinding>,
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +413,7 @@ impl ProgramIndex {
                     let tid = TypeId(self.types.len() as u32);
                     let repr_c = has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
                     let is_simd = has_attr_arg(&s.attrs, &self.interner, "simd", None);
+                    let is_swizzle = has_attr_arg(&s.attrs, &self.interner, "swizzle", None);
                     let has_drop = find_attr_ident(&s.attrs, &self.interner, "drop").is_some();
                     self.types.push(TypeMeta {
                         name: s.name,
@@ -410,9 +424,12 @@ impl ProgramIndex {
                             fields: Vec::new(),
                             repr_c,
                             is_simd,
+                            is_swizzle,
                             simd_lane: None,
+                            simd_lanes: 0,
                             drop_fn: None,
                             scope_exit_fn: None,
+                            ops: Vec::new(),
                         }),
                     });
                     self.type_by_name.insert(s.name, tid);
@@ -679,6 +696,28 @@ impl ProgramIndex {
                     });
 
                     if let Some(ot) = owner_type {
+                        // `types.struct.swizzle`: reject method names colliding with valid same-arity swizzles.
+                        if let TypeKind::Struct(sm) = &self.types[ot.0 as usize].kind {
+                            if sm.is_swizzle && sm.simd_lanes >= 2 {
+                                let mname = self.interner.resolve(hdr.name);
+                                if mname.len() == sm.simd_lanes as usize
+                                    && mname.bytes().all(|b| {
+                                        sm.fields.iter().any(|f| {
+                                            let fnm = self.interner.resolve(f.name);
+                                            fnm.len() == 1 && fnm.as_bytes()[0] == b
+                                        })
+                                    })
+                                {
+                                    diags.error(
+                                        hdr.header_span,
+                                        "types.struct.swizzle",
+                                        format!(
+                                            "method `{mname}` collides with a valid swizzle on `@swizzle` struct"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                         self.method_by_key.insert((ot, hdr.name), fid);
                     } else {
                         self.fn_by_name.insert(hdr.name, fid);
@@ -794,6 +833,92 @@ impl ProgramIndex {
                             "items.hooks.scope",
                             "@scope_exit target function not found",
                         );
+                    }
+                }
+                // Resolve `@op(symbol, fn_name)` explicit operator bindings (`types.struct.op`).
+                for attr in &s.attrs {
+                    if self.interner.resolve(attr.name) != "op" {
+                        continue;
+                    }
+                    if attr.args.len() != 2 {
+                        diags.error(
+                            attr.span,
+                            "types.struct.op",
+                            "@op requires exactly 2 arguments: `@op(symbol, fn_name)`",
+                        );
+                        continue;
+                    }
+                    let AttrArg::Op(aop) = attr.args[0] else {
+                        diags.error(
+                            attr.span,
+                            "types.struct.op",
+                            "first argument of @op must be an operator symbol",
+                        );
+                        continue;
+                    };
+                    let resolved_fid = match &attr.args[1] {
+                        AttrArg::Ident(fn_sym) => self
+                            .method_by_key
+                            .get(&(tid, *fn_sym))
+                            .copied()
+                            .or_else(|| self.fn_by_name.get(fn_sym).copied()),
+                        AttrArg::Path(segs) if segs.len() == 2 => self
+                            .type_by_name
+                            .get(&segs[0])
+                            .and_then(|&ot| self.method_by_key.get(&(ot, segs[1])).copied()),
+                        _ => None,
+                    };
+                    let Some(fid) = resolved_fid else {
+                        diags.error(
+                            attr.span,
+                            "types.struct.op",
+                            "@op target function not found",
+                        );
+                        continue;
+                    };
+                    let sig = &self.fns[fid.0 as usize];
+                    let (is_unary, rhs_ty, ret_ty) = if sig.params.len() == 1
+                        && matches!(aop, AttrOp::Sub | AttrOp::BitNot)
+                        && sig.params[0].ty == tid
+                        && sig.params[0].mode == ParamMode::Borrow
+                    {
+                        (true, TypeId::VOID, sig.ret_ty)
+                    } else if sig.params.len() == 2
+                        && aop != AttrOp::BitNot
+                        && sig.params[0].ty == tid
+                        && sig.params[0].mode == ParamMode::Borrow
+                        && sig.params[1].mode == ParamMode::Borrow
+                    {
+                        (false, sig.params[1].ty, sig.ret_ty)
+                    } else {
+                        diags.error(
+                            attr.span,
+                            "types.struct.op",
+                            "@op function signature must be `fn(Self, Rhs) -> Ret` (or `fn(Self) -> Ret` for unary `-`/`~`)",
+                        );
+                        continue;
+                    };
+                    if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
+                        if sm
+                            .ops
+                            .iter()
+                            .any(|b| b.is_unary == is_unary && b.op == aop && b.rhs_ty == rhs_ty)
+                        {
+                            diags.error(
+                                attr.span,
+                                "types.struct.op",
+                                "duplicate @op binding for the same operator and operand types",
+                            );
+                        } else {
+                            sm.ops.push(StructOpBinding {
+                                op: aop,
+                                is_unary,
+                                rhs_ty,
+                                ret_ty,
+                                fn_id: fid,
+                                span: attr.span,
+                            });
+                        }
                     }
                 }
             }
@@ -1628,10 +1753,10 @@ impl ProgramIndex {
         span: Span,
         diags: &mut DiagBag,
     ) {
-        let (repr_c, is_simd, already_non_copy) = {
+        let (repr_c, is_simd, is_swizzle, already_non_copy) = {
             let m = &self.types[tid.0 as usize];
             match &m.kind {
-                TypeKind::Struct(sm) => (sm.repr_c, sm.is_simd, !m.is_copy),
+                TypeKind::Struct(sm) => (sm.repr_c, sm.is_simd, sm.is_swizzle, !m.is_copy),
                 _ => return,
             }
         };
@@ -1645,7 +1770,7 @@ impl ProgramIndex {
         }
 
         let mut offset = 0u32;
-        let mut max_align = if is_simd { 16 } else { 1 };
+        let mut max_align = 1u32;
         let mut is_copy = !already_non_copy;
         for f in &mut fields {
             let fm = &self.types[f.ty.0 as usize];
@@ -1655,21 +1780,56 @@ impl ProgramIndex {
             offset += fm.size;
             is_copy &= fm.is_copy;
         }
-        let total_size = align_up(offset, max_align);
+        let mut total_size = align_up(offset, max_align);
 
         let mut simd_lane = None;
+        let mut simd_lanes = 0u8;
         if is_simd {
+            let n = fields.len();
             let first_ty = fields.first().map(|f| f.ty);
             let homogeneous =
                 first_ty.is_some_and(|ft| ft.is_numeric() && fields.iter().all(|f| f.ty == ft));
-            if !homogeneous || offset != 16 {
+            if !homogeneous || !(2..=4).contains(&n) {
                 diags.error(
                     span,
                     "types.struct.simd",
-                    "@simd struct must consist of homogeneous numeric scalar fields totaling 16 bytes",
+                    "@simd struct must consist of 2, 3, or 4 homogeneous numeric scalar fields",
                 );
             } else {
-                simd_lane = first_ty;
+                let ft = first_ty.unwrap();
+                let elem_sz = self.types[ft.0 as usize].size;
+                let elem_al = self.types[ft.0 as usize].align;
+                simd_lane = Some(ft);
+                simd_lanes = n as u8;
+                if n == 3 {
+                    // Tight 3-lane layout (`size = 3 * size_of(T)`, `align = align_of(T)`).
+                    total_size = 3 * elem_sz;
+                    max_align = elem_al;
+                } else {
+                    total_size = (n as u32) * elem_sz;
+                    max_align = total_size.min(16);
+                }
+            }
+        }
+        if is_swizzle {
+            if !is_simd {
+                diags.error(
+                    span,
+                    "types.struct.swizzle",
+                    "@swizzle may only be used on a @simd struct",
+                );
+            } else {
+                let all_single_letter = fields.iter().all(|f| {
+                    let s = self.interner.resolve(f.name);
+                    s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()
+                });
+                if !all_single_letter {
+                    diags.error(
+                        span,
+                        "types.struct.swizzle",
+                        "every field of a @swizzle struct must be a single ASCII letter",
+                    );
+                }
             }
         }
 
@@ -1680,6 +1840,7 @@ impl ProgramIndex {
         if let TypeKind::Struct(sm) = &mut meta.kind {
             sm.fields = fields;
             sm.simd_lane = simd_lane;
+            sm.simd_lanes = simd_lanes;
         }
     }
 }
@@ -1724,9 +1885,12 @@ fn eval_const_expr(
             match (lv, rv) {
                 (ConstVal::Int(a), ConstVal::Int(b)) => {
                     let res = match op {
-                        BinOp::Add => a.wrapping_add(b),
-                        BinOp::Sub => a.wrapping_sub(b),
-                        BinOp::Mul => a.wrapping_mul(b),
+                        BinOp::Add | BinOp::WrappingAdd => a.wrapping_add(b),
+                        BinOp::Sub | BinOp::WrappingSub => a.wrapping_sub(b),
+                        BinOp::Mul | BinOp::WrappingMul => a.wrapping_mul(b),
+                        BinOp::SaturatingAdd => a.saturating_add(b),
+                        BinOp::SaturatingSub => a.saturating_sub(b),
+                        BinOp::SaturatingMul => a.saturating_mul(b),
                         BinOp::Div if b != 0 => a.wrapping_div(b),
                         BinOp::Rem if b != 0 => a.wrapping_rem(b),
                         BinOp::BitAnd => a & b,
@@ -1755,6 +1919,50 @@ fn eval_const_expr(
     }
 }
 
+pub fn binop_to_attrop(op: BinOp) -> Option<AttrOp> {
+    Some(match op {
+        BinOp::Add => AttrOp::Add,
+        BinOp::Sub => AttrOp::Sub,
+        BinOp::Mul => AttrOp::Mul,
+        BinOp::Div => AttrOp::Div,
+        BinOp::Rem => AttrOp::Rem,
+        BinOp::WrappingAdd => AttrOp::WrappingAdd,
+        BinOp::WrappingSub => AttrOp::WrappingSub,
+        BinOp::WrappingMul => AttrOp::WrappingMul,
+        BinOp::SaturatingAdd => AttrOp::SaturatingAdd,
+        BinOp::SaturatingSub => AttrOp::SaturatingSub,
+        BinOp::SaturatingMul => AttrOp::SaturatingMul,
+        BinOp::BitAnd => AttrOp::BitAnd,
+        BinOp::BitOr => AttrOp::BitOr,
+        BinOp::BitXor => AttrOp::BitXor,
+        BinOp::Shl => AttrOp::Shl,
+        BinOp::Shr => AttrOp::Shr,
+        BinOp::Eq => AttrOp::Eq,
+        BinOp::Ne => AttrOp::Ne,
+        BinOp::Lt => AttrOp::Lt,
+        BinOp::Le => AttrOp::Le,
+        BinOp::Gt => AttrOp::Gt,
+        BinOp::Ge => AttrOp::Ge,
+        _ => return None,
+    })
+}
+
+pub fn assignop_to_attrop(op: AssignOp) -> Option<AttrOp> {
+    Some(match op {
+        AssignOp::AddAssign => AttrOp::Add,
+        AssignOp::SubAssign => AttrOp::Sub,
+        AssignOp::MulAssign => AttrOp::Mul,
+        AssignOp::DivAssign => AttrOp::Div,
+        AssignOp::WrappingAddAssign => AttrOp::WrappingAdd,
+        AssignOp::WrappingSubAssign => AttrOp::WrappingSub,
+        AssignOp::WrappingMulAssign => AttrOp::WrappingMul,
+        AssignOp::SaturatingAddAssign => AttrOp::SaturatingAdd,
+        AssignOp::SaturatingSubAssign => AttrOp::SaturatingSub,
+        AssignOp::SaturatingMulAssign => AttrOp::SaturatingMul,
+        AssignOp::Assign => return None,
+    })
+}
+
 fn has_attr_arg(attrs: &[Attr], interner: &Interner, name: &str, arg: Option<&str>) -> bool {
     attrs.iter().any(|a| {
         if interner.resolve(a.name) != name {
@@ -1765,6 +1973,7 @@ fn has_attr_arg(attrs: &[Attr], interner: &Interner, name: &str, arg: Option<&st
             Some(expected) => a.args.iter().any(|aa| match aa {
                 AttrArg::Ident(id) => interner.resolve(*id) == expected,
                 AttrArg::Str(s) => s == expected,
+                AttrArg::Path(_) | AttrArg::Op(_) => false,
             }),
         }
     })
@@ -2010,6 +2219,12 @@ pub enum ResolvedField {
     StructField {
         offset: u32,
         field_ty: TypeId,
+    },
+    Swizzle {
+        struct_ty: TypeId,
+        lane_ty: TypeId,
+        lanes: u8,
+        perm: [u8; 4],
     },
     EnumUnitVariant {
         enum_ty: TypeId,
@@ -2763,12 +2978,52 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let lhs_ty = self.check_lvalue(*target, *op == AssignOp::Assign, span);
                 let rhs_ty = self.check_expr(*value, Some(lhs_ty));
-                if !self.types_compatible(rhs_ty, lhs_ty) {
+                let has_op_compound = if *op != AssignOp::Assign {
+                    if let (TypeKind::Struct(sm), Some(aop)) =
+                        (&self.tmeta(lhs_ty).kind, assignop_to_attrop(*op))
+                    {
+                        sm.ops.iter().any(|b| {
+                            !b.is_unary
+                                && b.op == aop
+                                && self.types_compatible(rhs_ty, b.rhs_ty)
+                                && b.ret_ty == lhs_ty
+                        })
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !has_op_compound && !self.types_compatible(rhs_ty, lhs_ty) {
                     self.diags.error(
                         span,
                         "types.prim.widening",
                         format!("cannot assign {:?} to {:?}", rhs_ty, lhs_ty),
                     );
+                } else if !has_op_compound
+                    && matches!(
+                        op,
+                        AssignOp::WrappingAddAssign
+                            | AssignOp::WrappingSubAssign
+                            | AssignOp::WrappingMulAssign
+                            | AssignOp::SaturatingAddAssign
+                            | AssignOp::SaturatingSubAssign
+                            | AssignOp::SaturatingMulAssign
+                    )
+                {
+                    let base = self.peel_distinct(lhs_ty);
+                    let is_int_target = base.is_int()
+                        || matches!(
+                            &self.tmeta(base).kind,
+                            TypeKind::Struct(sm) if sm.is_simd && sm.simd_lane.is_some_and(|l| l.is_int())
+                        );
+                    if !is_int_target {
+                        self.diags.error(
+                            span,
+                            "expr.arith.overflow",
+                            "wrapping/saturating compound assignment requires an integer or integer @simd target",
+                        );
+                    }
                 }
                 // Reassigning a moved local re-arms it (`mem.own.affine`).
                 if *op == AssignOp::Assign {
@@ -2949,7 +3204,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ResolvedField::TableRows
                 );
                 let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
-                if *is_simd && !is_table_rows && !is_slice {
+                let is_range = matches!(self.ast.expr(*iter).kind, ExprKind::Binary(BinOp::Range, ..));
+                if *is_simd && !is_table_rows && !is_slice && !is_range {
                     self.diags.error(
                         span,
                         "data.simd-loop",
@@ -3142,7 +3398,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ResolvedField::TableRows
                 );
                 let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
-                if *is_simd && !is_table_rows && !is_slice {
+                let is_range = matches!(self.ast.expr(*iter).kind, ExprKind::Binary(BinOp::Range, ..));
+                if *is_simd && !is_table_rows && !is_slice && !is_range {
                     self.diags.error(
                         span,
                         "data.simd-loop",
@@ -3357,6 +3614,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
         let lhs_ty = self.check_expr(target, None);
+        if let ExprKind::Field(_, _) = self.ast.expr(target).kind {
+            if let ResolvedField::Swizzle { lanes, perm, .. } =
+                self.out.field_targets[target.0 as usize]
+            {
+                let mut seen = [false; 4];
+                for &idx in &perm[..lanes as usize] {
+                    if seen[idx as usize] {
+                        self.diags.error(
+                            span,
+                            "types.struct.swizzle",
+                            "write swizzle cannot repeat a lane",
+                        );
+                        break;
+                    }
+                    seen[idx as usize] = true;
+                }
+            }
+        }
         // Check per-column `mut` permission on `view` column writes (`data.view.usage`)
         // and upgrade the column access entry from read to write when tracking hazards.
         let mut is_view_col_write = false;
@@ -3596,6 +3871,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::Unary(op, inner) => {
                 let it = self.check_expr(*inner, expected);
+                if let TypeKind::Struct(sm) = &self.tmeta(it).kind {
+                    let want = match op {
+                        UnOp::Neg => Some(AttrOp::Sub),
+                        UnOp::BitNot => Some(AttrOp::BitNot),
+                        UnOp::Not => None,
+                    };
+                    if let Some(aop) = want {
+                        if let Some(b) = sm.ops.iter().find(|b| b.is_unary && b.op == aop) {
+                            let fid = b.fn_id;
+                            let rty = b.ret_ty;
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
+                            return rty;
+                        }
+                    }
+                }
                 match op {
                     UnOp::Neg => it,
                     UnOp::Not => TypeId::BOOL,
@@ -3607,7 +3897,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_expr(*r, Some(lt));
                 lt
             }
-            ExprKind::Binary(op, lhs, rhs) => self.check_binary(*op, *lhs, *rhs, expected, span),
+            ExprKind::Binary(op, lhs, rhs) => {
+                self.check_binary(eid, *op, *lhs, *rhs, expected, span)
+            }
             ExprKind::Field(base, field_sym) => {
                 self.check_field(eid, *base, *field_sym, expected, span)
             }
@@ -3897,8 +4189,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         ty
     }
 
+    fn find_struct_op(&self, lhs_ty: TypeId, op: BinOp, rhs_ty: TypeId) -> Option<(FnId, TypeId)> {
+        let aop = binop_to_attrop(op)?;
+        if let TypeKind::Struct(sm) = &self.tmeta(lhs_ty).kind {
+            if let Some(b) = sm
+                .ops
+                .iter()
+                .find(|b| !b.is_unary && b.op == aop && self.types_compatible(rhs_ty, b.rhs_ty))
+            {
+                return Some((b.fn_id, b.ret_ty));
+            }
+        }
+        None
+    }
+
     fn check_binary(
         &mut self,
+        eid: ExprId,
         op: BinOp,
         lhs: ExprId,
         rhs: ExprId,
@@ -3928,6 +4235,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     Some(lt)
                 };
                 let rt = self.check_expr(rhs, rhs_exp);
+                if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
+                    return rty;
+                }
                 if lt != TypeId::ERROR
                     && rt != TypeId::ERROR
                     && (matches!(self.tmeta(lt).kind, TypeKind::Distinct { .. })
@@ -3958,6 +4269,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 let lt = self.check_expr(lhs, expected);
                 let rt = self.check_expr(rhs, Some(lt));
+                if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
+                    return rty;
+                }
+                if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
+                    if sm.is_simd && lt == rt && sm.simd_lane.is_some_and(|l| l.is_int()) {
+                        return lt;
+                    }
+                }
                 if matches!(self.tmeta(lt).kind, TypeKind::Flags(_)) {
                     if rt != lt {
                         self.diags.error(
@@ -3987,20 +4307,51 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             _ => {
                 let mut lt = self.check_expr(lhs, expected);
+                let is_broadcast_op = matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div
+                );
+                let is_int_only_simd_op = matches!(
+                    op,
+                    BinOp::Rem
+                        | BinOp::Shl
+                        | BinOp::Shr
+                        | BinOp::WrappingAdd
+                        | BinOp::WrappingSub
+                        | BinOp::WrappingMul
+                        | BinOp::SaturatingAdd
+                        | BinOp::SaturatingSub
+                        | BinOp::SaturatingMul
+                );
                 let rhs_exp = if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
-                    if sm.is_simd && matches!(op, BinOp::Mul | BinOp::Div) {
-                        sm.simd_lane.or(Some(lt))
+                    if sm.is_simd && is_broadcast_op {
+                        Some(lt)
                     } else {
                         Some(lt)
                     }
                 } else {
                     Some(lt)
                 };
-                let rt = self.check_expr(rhs, rhs_exp);
-                // Handle commutative `@simd` scalar-on-left (`0.5 * vec4`) where untyped literal
-                // defaulted to `f64`/`i32` before seeing the RHS `@simd` lane type!
+                let mut rt = self.check_expr(rhs, rhs_exp);
+                // Re-type untyped literal on RHS for `@simd` scalar broadcast (`v * 2.0`, `v + 1.0`).
+                if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
+                    if sm.is_simd && is_broadcast_op {
+                        if let Some(lane) = sm.simd_lane {
+                            if rt != lt
+                                && rt != lane
+                                && matches!(
+                                    self.ast.expr(rhs).kind,
+                                    ExprKind::Int(_) | ExprKind::Float(_)
+                                )
+                            {
+                                rt = self.check_expr(rhs, Some(lane));
+                            }
+                        }
+                    }
+                }
+                // Handle commutative `@simd` scalar-on-left (`0.5 * vec4`, `1.0 + vec4`).
                 if let TypeKind::Struct(sm) = &self.tmeta(rt).kind {
-                    if sm.is_simd && matches!(op, BinOp::Mul | BinOp::Div) {
+                    if sm.is_simd && is_broadcast_op {
                         if let Some(lane) = sm.simd_lane {
                             if lt != lane
                                 && matches!(
@@ -4015,10 +4366,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 if lt == TypeId::ERROR || rt == TypeId::ERROR {
                     TypeId::ERROR
+                } else if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
+                    rty
                 } else if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
+                    let lane_ok = !is_int_only_simd_op || sm.simd_lane.is_some_and(|l| l.is_int());
                     if sm.is_simd
-                        && (rt == lt
-                            || (matches!(op, BinOp::Mul | BinOp::Div) && Some(rt) == sm.simd_lane))
+                        && lane_ok
+                        && (rt == lt || (is_broadcast_op && Some(rt) == sm.simd_lane))
                     {
                         lt
                     } else {
@@ -4030,10 +4385,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeId::ERROR
                     }
                 } else if let TypeKind::Struct(sm) = &self.tmeta(rt).kind {
-                    if sm.is_simd
-                        && matches!(op, BinOp::Mul | BinOp::Div)
-                        && Some(lt) == sm.simd_lane
-                    {
+                    if sm.is_simd && is_broadcast_op && Some(lt) == sm.simd_lane {
                         rt
                     } else {
                         self.diags.error(
@@ -4047,31 +4399,62 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     || matches!(self.tmeta(rt).kind, TypeKind::Distinct { .. })
                 {
                     let base = self.peel_distinct(lt);
-                    let valid = lt == rt
-                        && if matches!(op, BinOp::Shl | BinOp::Shr) {
-                            base.is_int()
-                        } else {
-                            base.is_numeric()
-                        };
+                    let int_only = matches!(
+                        op,
+                        BinOp::Shl
+                            | BinOp::Shr
+                            | BinOp::Rem
+                            | BinOp::WrappingAdd
+                            | BinOp::WrappingSub
+                            | BinOp::WrappingMul
+                            | BinOp::SaturatingAdd
+                            | BinOp::SaturatingSub
+                            | BinOp::SaturatingMul
+                    );
+                    let valid = lt == rt && if int_only { base.is_int() } else { base.is_numeric() };
                     if valid {
                         lt
                     } else {
                         self.diags.error(
                             span,
-                            "types.distinct.typing",
+                            if int_only { "expr.arith.overflow" } else { "types.distinct.typing" },
                             "arithmetic on distinct types requires two values of the same numeric distinct type",
                         );
                         TypeId::ERROR
                     }
                 } else {
-                    common_numeric(lt, rt).unwrap_or_else(|| {
-                        self.diags.error(
-                            span,
-                            "types.prim.widening",
-                            format!("incompatible binary operand types {:?} and {:?}", lt, rt),
-                        );
-                        TypeId::ERROR
-                    })
+                    let res = common_numeric(lt, rt);
+                    let int_only = matches!(
+                        op,
+                        BinOp::Shl
+                            | BinOp::Shr
+                            | BinOp::Rem
+                            | BinOp::WrappingAdd
+                            | BinOp::WrappingSub
+                            | BinOp::WrappingMul
+                            | BinOp::SaturatingAdd
+                            | BinOp::SaturatingSub
+                            | BinOp::SaturatingMul
+                    );
+                    match res {
+                        Some(t) if !int_only || t.is_int() => t,
+                        Some(_) => {
+                            self.diags.error(
+                                span,
+                                "expr.arith.overflow",
+                                "wrapping, saturating, modulo, and shift operators require integer operands",
+                            );
+                            TypeId::ERROR
+                        }
+                        None => {
+                            self.diags.error(
+                                span,
+                                "types.prim.widening",
+                                format!("incompatible binary operand types {:?} and {:?}", lt, rt),
+                            );
+                            TypeId::ERROR
+                        }
+                    }
                 }
             }
         }
@@ -4123,15 +4506,49 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
         let bty = self.check_expr(base, None);
         let found_res: Option<(ResolvedField, TypeId)> = match &self.tmeta(bty).kind {
-            TypeKind::Struct(sm) => sm.fields.iter().find(|f| f.name == field_sym).map(|f| {
-                (
-                    ResolvedField::StructField {
-                        offset: f.offset,
-                        field_ty: f.ty,
-                    },
-                    f.ty,
-                )
-            }),
+            TypeKind::Struct(sm) => {
+                if let Some(f) = sm.fields.iter().find(|f| f.name == field_sym) {
+                    Some((
+                        ResolvedField::StructField {
+                            offset: f.offset,
+                            field_ty: f.ty,
+                        },
+                        f.ty,
+                    ))
+                } else if sm.is_swizzle
+                    && sm.simd_lanes >= 2
+                    && field_name.len() == sm.simd_lanes as usize
+                {
+                    let mut perm = [0u8; 4];
+                    let mut ok = true;
+                    for (idx, b) in field_name.bytes().enumerate() {
+                        if let Some((fi, _)) = sm.fields.iter().enumerate().find(|(_, f)| {
+                            let fnm = self.interner.resolve_sym(f.name);
+                            fnm.len() == 1 && fnm.as_bytes()[0] == b
+                        }) {
+                            perm[idx] = fi as u8;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        Some((
+                            ResolvedField::Swizzle {
+                                struct_ty: bty,
+                                lane_ty: sm.simd_lane.unwrap(),
+                                lanes: sm.simd_lanes,
+                                perm,
+                            },
+                            bty,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
             TypeKind::Table(tm) => {
                 if field_name == "count" {
                     Some((ResolvedField::TableCount, TypeId::U32))
@@ -5062,6 +5479,54 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     // Check duplicate named fields and type-check explicit override expressions first
                     // (so `T(..base, x: base.x + 1)` reads `base.x` before affine `base` is moved).
+                    // `@simd` scalar splat `T(s)` and sub-vector concatenation `Vec4(pos, 1.0)` (`types.struct.simd`)
+                    if sm.is_simd && !named && spread.is_none() && arg_list.len() < sm.simd_lanes as usize {
+                        let lane_ty = sm.simd_lane.unwrap();
+                        if arg_list.len() == 1 {
+                            let at = self.check_expr(arg_list[0].expr, Some(lane_ty));
+                            if !self.types_compatible(at, lane_ty) {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.struct.simd",
+                                    format!("@simd splat argument mismatch: got {:?}, expected {:?}", at, lane_ty),
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StructInit(tid);
+                            return tid;
+                        } else if !arg_list.is_empty() {
+                            let mut total_lanes = 0u32;
+                            for a in arg_list {
+                                let at = self.check_expr(a.expr, Some(lane_ty));
+                                if let TypeKind::Struct(asm) = &self.tmeta(at).kind {
+                                    if asm.is_simd && asm.simd_lane == Some(lane_ty) {
+                                        total_lanes += asm.simd_lanes as u32;
+                                        continue;
+                                    }
+                                }
+                                if self.types_compatible(at, lane_ty) {
+                                    total_lanes += 1;
+                                } else {
+                                    self.diags.error(
+                                        a.span,
+                                        "types.struct.simd",
+                                        "invalid argument in @simd sub-vector concatenation",
+                                    );
+                                }
+                            }
+                            if total_lanes != sm.simd_lanes as u32 {
+                                self.diags.error(
+                                    span,
+                                    "types.struct.simd",
+                                    format!(
+                                        "@simd concatenation expected {} lanes total, got {}",
+                                        sm.simd_lanes, total_lanes
+                                    ),
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StructInit(tid);
+                            return tid;
+                        }
+                    }
                     let mut seen_fields: Vec<SymId> = Vec::new();
                     for (i, a) in arg_list.iter().enumerate() {
                         if let Some(n) = a.name {

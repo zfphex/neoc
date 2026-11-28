@@ -60,9 +60,7 @@ pub fn scan_top_level(
                 diags,
             );
             let mut p = TokCursor::new(&hdr_toks, full_src, file, interner, diags);
-            if let Some(attr) = p.parse_attr() {
-                pending_attrs.push(attr);
-            }
+            p.parse_attr_line(&mut pending_attrs);
             pos = if nl < end { nl + 1 } else { end };
             continue;
         }
@@ -360,8 +358,28 @@ impl<'a> TokCursor<'a> {
         }
     }
 
-    fn parse_attr(&mut self) -> Option<Attr> {
-        let start = self.expect(TokKind::At, "items.attr")?;
+    fn parse_attr_line(&mut self, out: &mut Vec<Attr>) {
+        let Some(at_sp) = self.expect(TokKind::At, "items.attr") else {
+            return;
+        };
+        let mut first = true;
+        loop {
+            let item_start = if first { at_sp } else { self.cur_span() };
+            first = false;
+            let Some(attr) = self.parse_attr_item(item_start) else {
+                break;
+            };
+            out.push(attr);
+            if !self.eat(TokKind::Comma) {
+                break;
+            }
+            if matches!(self.peek(), TokKind::Newline | TokKind::Eof) {
+                break;
+            }
+        }
+    }
+
+    fn parse_attr_item(&mut self, start: Span) -> Option<Attr> {
         let (name, mut end_sp) = match self.peek() {
             TokKind::KwProfile => {
                 let sp = self.bump().1;
@@ -380,19 +398,36 @@ impl<'a> TokCursor<'a> {
                     TokKind::Ident => {
                         let txt = self.cur_text();
                         self.bump();
-                        args.push(AttrArg::Ident(self.interner.intern(txt)));
+                        let first_sym = self.interner.intern(txt);
+                        if self.peek() == TokKind::Dot {
+                            let mut segs = vec![first_sym];
+                            while self.eat(TokKind::Dot) {
+                                if let Some((seg, _)) = self.expect_ident("items.attr") {
+                                    segs.push(seg);
+                                } else {
+                                    break;
+                                }
+                            }
+                            args.push(AttrArg::Path(segs));
+                        } else {
+                            args.push(AttrArg::Ident(first_sym));
+                        }
                     }
                     TokKind::StrLit => {
                         let txt = self.cur_text();
                         self.bump();
                         args.push(AttrArg::Str(unescape_string_literal(txt)));
                     }
+                    k if tok_to_attr_op(k).is_some() => {
+                        self.bump();
+                        args.push(AttrArg::Op(tok_to_attr_op(k).unwrap()));
+                    }
                     _ => {
                         let sp = self.cur_span();
                         self.diags.error(
                             sp,
                             "items.attr",
-                            "expected identifier or string attribute arg",
+                            "expected identifier, path, string, or operator attribute arg",
                         );
                         self.bump();
                     }
@@ -1452,18 +1487,18 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     | TokKind::PlusEq
                     | TokKind::MinusEq
                     | TokKind::StarEq
-                    | TokKind::SlashEq => {
+                    | TokKind::SlashEq
+                    | TokKind::PlusEqPercent
+                    | TokKind::MinusEqPercent
+                    | TokKind::StarEqPercent
+                    | TokKind::PlusEqPipe
+                    | TokKind::MinusEqPipe
+                    | TokKind::StarEqPipe => {
                         let txt = self.cur_text();
                         let id_sp = self.bump().1;
                         let sym = self.interner.intern_sym(txt);
                         let lhs = self.arena.alloc_expr(ExprKind::Ident(sym), id_sp);
-                        let op = match self.bump().0 {
-                            TokKind::Eq => AssignOp::Assign,
-                            TokKind::PlusEq => AssignOp::AddAssign,
-                            TokKind::MinusEq => AssignOp::SubAssign,
-                            TokKind::StarEq => AssignOp::MulAssign,
-                            _ => AssignOp::DivAssign,
-                        };
+                        let op = tok_to_assign_op(self.bump().0).unwrap();
                         let val = self.parse_expr(0)?;
                         let end = self.arena.expr(val).span;
                         Some(self.arena.alloc_stmt(
@@ -1485,14 +1520,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     #[inline]
     fn parse_expr_or_assign_stmt(&mut self, start: Span) -> Option<StmtId> {
         let lhs = self.parse_expr(0)?;
-        let op = match self.peek() {
-            TokKind::Eq => Some(AssignOp::Assign),
-            TokKind::PlusEq => Some(AssignOp::AddAssign),
-            TokKind::MinusEq => Some(AssignOp::SubAssign),
-            TokKind::StarEq => Some(AssignOp::MulAssign),
-            TokKind::SlashEq => Some(AssignOp::DivAssign),
-            _ => None,
-        };
+        let op = tok_to_assign_op(self.peek());
         if let Some(op) = op {
             self.bump();
             let val = self.parse_expr(0)?;
@@ -2628,6 +2656,54 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
 const PREFIX_BP: u8 = 23;
 
 #[inline]
+fn tok_to_assign_op(k: TokKind) -> Option<AssignOp> {
+    Some(match k {
+        TokKind::Eq => AssignOp::Assign,
+        TokKind::PlusEq => AssignOp::AddAssign,
+        TokKind::MinusEq => AssignOp::SubAssign,
+        TokKind::StarEq => AssignOp::MulAssign,
+        TokKind::SlashEq => AssignOp::DivAssign,
+        TokKind::PlusEqPercent => AssignOp::WrappingAddAssign,
+        TokKind::MinusEqPercent => AssignOp::WrappingSubAssign,
+        TokKind::StarEqPercent => AssignOp::WrappingMulAssign,
+        TokKind::PlusEqPipe => AssignOp::SaturatingAddAssign,
+        TokKind::MinusEqPipe => AssignOp::SaturatingSubAssign,
+        TokKind::StarEqPipe => AssignOp::SaturatingMulAssign,
+        _ => return None,
+    })
+}
+
+#[inline]
+fn tok_to_attr_op(k: TokKind) -> Option<AttrOp> {
+    Some(match k {
+        TokKind::Plus => AttrOp::Add,
+        TokKind::Minus => AttrOp::Sub,
+        TokKind::Star => AttrOp::Mul,
+        TokKind::Slash => AttrOp::Div,
+        TokKind::Percent => AttrOp::Rem,
+        TokKind::PlusPercent => AttrOp::WrappingAdd,
+        TokKind::MinusPercent => AttrOp::WrappingSub,
+        TokKind::StarPercent => AttrOp::WrappingMul,
+        TokKind::PlusPipe => AttrOp::SaturatingAdd,
+        TokKind::MinusPipe => AttrOp::SaturatingSub,
+        TokKind::StarPipe => AttrOp::SaturatingMul,
+        TokKind::Amp => AttrOp::BitAnd,
+        TokKind::Pipe => AttrOp::BitOr,
+        TokKind::Caret => AttrOp::BitXor,
+        TokKind::Tilde => AttrOp::BitNot,
+        TokKind::Shl => AttrOp::Shl,
+        TokKind::Shr => AttrOp::Shr,
+        TokKind::EqEq => AttrOp::Eq,
+        TokKind::BangEq => AttrOp::Ne,
+        TokKind::Lt => AttrOp::Lt,
+        TokKind::LtEq => AttrOp::Le,
+        TokKind::Gt => AttrOp::Gt,
+        TokKind::GtEq => AttrOp::Ge,
+        _ => return None,
+    })
+}
+
+#[inline]
 fn infix_bp(k: TokKind) -> Option<(BinOp, u8, u8)> {
     Some(match k {
         TokKind::OrOr => (BinOp::Or, 3, 4),
@@ -2646,9 +2722,15 @@ fn infix_bp(k: TokKind) -> Option<(BinOp, u8, u8)> {
         TokKind::Shr => (BinOp::Shr, 17, 18),
         TokKind::Plus => (BinOp::Add, 19, 20),
         TokKind::Minus => (BinOp::Sub, 19, 20),
+        TokKind::PlusPercent => (BinOp::WrappingAdd, 19, 20),
+        TokKind::MinusPercent => (BinOp::WrappingSub, 19, 20),
+        TokKind::PlusPipe => (BinOp::SaturatingAdd, 19, 20),
+        TokKind::MinusPipe => (BinOp::SaturatingSub, 19, 20),
         TokKind::Star => (BinOp::Mul, 21, 22),
         TokKind::Slash => (BinOp::Div, 21, 22),
         TokKind::Percent => (BinOp::Rem, 21, 22),
+        TokKind::StarPercent => (BinOp::WrappingMul, 21, 22),
+        TokKind::StarPipe => (BinOp::SaturatingMul, 21, 22),
         _ => return None,
     })
 }

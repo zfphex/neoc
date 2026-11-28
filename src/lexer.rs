@@ -77,6 +77,12 @@ pub enum TokKind {
     Star,
     Slash,
     Percent,
+    PlusPercent,
+    MinusPercent,
+    StarPercent,
+    PlusPipe,
+    MinusPipe,
+    StarPipe,
     Amp,
     Pipe,
     Caret,
@@ -101,6 +107,12 @@ pub enum TokKind {
     MinusEq,
     StarEq,
     SlashEq,
+    PlusEqPercent,
+    MinusEqPercent,
+    StarEqPercent,
+    PlusEqPipe,
+    MinusEqPipe,
+    StarEqPipe,
 
     // Delimiters & Structural
     LParen,
@@ -533,8 +545,20 @@ pub fn lex_slice(
                 }
             }
             b'+' => {
-                if i + 1 < end && bytes[i + 1] == b'=' {
+                if i + 2 < end && bytes[i + 1] == b'=' && bytes[i + 2] == b'%' {
+                    out.push(TokKind::PlusEqPercent, i as u32, (i + 3) as u32);
+                    i += 3;
+                } else if i + 2 < end && bytes[i + 1] == b'=' && bytes[i + 2] == b'|' {
+                    out.push(TokKind::PlusEqPipe, i as u32, (i + 3) as u32);
+                    i += 3;
+                } else if i + 1 < end && bytes[i + 1] == b'=' {
                     out.push(TokKind::PlusEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'%' {
+                    out.push(TokKind::PlusPercent, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'|' {
+                    out.push(TokKind::PlusPipe, i as u32, (i + 2) as u32);
                     i += 2;
                 } else {
                     out.push(TokKind::Plus, i as u32, (i + 1) as u32);
@@ -542,11 +566,23 @@ pub fn lex_slice(
                 }
             }
             b'-' => {
-                if i + 1 < end && bytes[i + 1] == b'>' {
+                if i + 2 < end && bytes[i + 1] == b'=' && bytes[i + 2] == b'%' {
+                    out.push(TokKind::MinusEqPercent, i as u32, (i + 3) as u32);
+                    i += 3;
+                } else if i + 2 < end && bytes[i + 1] == b'=' && bytes[i + 2] == b'|' {
+                    out.push(TokKind::MinusEqPipe, i as u32, (i + 3) as u32);
+                    i += 3;
+                } else if i + 1 < end && bytes[i + 1] == b'>' {
                     out.push(TokKind::Arrow, i as u32, (i + 2) as u32);
                     i += 2;
                 } else if i + 1 < end && bytes[i + 1] == b'=' {
                     out.push(TokKind::MinusEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'%' {
+                    out.push(TokKind::MinusPercent, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'|' {
+                    out.push(TokKind::MinusPipe, i as u32, (i + 2) as u32);
                     i += 2;
                 } else {
                     out.push(TokKind::Minus, i as u32, (i + 1) as u32);
@@ -554,8 +590,20 @@ pub fn lex_slice(
                 }
             }
             b'*' => {
-                if i + 1 < end && bytes[i + 1] == b'=' {
+                if i + 2 < end && bytes[i + 1] == b'=' && bytes[i + 2] == b'%' {
+                    out.push(TokKind::StarEqPercent, i as u32, (i + 3) as u32);
+                    i += 3;
+                } else if i + 2 < end && bytes[i + 1] == b'=' && bytes[i + 2] == b'|' {
+                    out.push(TokKind::StarEqPipe, i as u32, (i + 3) as u32);
+                    i += 3;
+                } else if i + 1 < end && bytes[i + 1] == b'=' {
                     out.push(TokKind::StarEq, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'%' {
+                    out.push(TokKind::StarPercent, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else if i + 1 < end && bytes[i + 1] == b'|' {
+                    out.push(TokKind::StarPipe, i as u32, (i + 2) as u32);
                     i += 2;
                 } else {
                     out.push(TokKind::Star, i as u32, (i + 1) as u32);

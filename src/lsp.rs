@@ -1394,6 +1394,10 @@ fn hover_from_resolved_field(
             "```neolang\n(field) {field_name}: {}\n```\n*Offset: {offset} bytes*",
             format_type(index, Some(typed), field_ty)
         )),
+        ResolvedField::Swizzle { struct_ty, .. } => Some(format!(
+            "```neolang\n(swizzle) .{field_name}: {}\n```",
+            format_type(index, Some(typed), struct_ty)
+        )),
         ResolvedField::EnumUnitVariant { enum_ty, tag } => Some(format!(
             "```neolang\n{}.{field_name} = {tag}\n```",
             format_type(index, Some(typed), enum_ty)

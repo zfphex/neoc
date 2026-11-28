@@ -1,4 +1,4 @@
-# Standard Mathematical Constants and Utility Functions
+# Standard Mathematical Constants, Vector Structs, and Matrix Types
 
 const PI: f64 = 3.14159265358979323846
 const TAU: f64 = 6.28318530717958647692
@@ -9,3 +9,84 @@ fn to_radians(deg: f64) -> f64:
 
 fn to_degrees(rad: f64) -> f64:
     return rad * (180.0 / PI)
+
+@simd, swizzle
+struct f32x2:
+    x: f32
+    y: f32
+
+@simd, swizzle
+struct f32x3:
+    x: f32
+    y: f32
+    z: f32
+
+@simd, swizzle
+struct f32x4:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+@simd, swizzle
+struct i32x2:
+    x: i32
+    y: i32
+
+@simd, swizzle
+struct i32x4:
+    x: i32
+    y: i32
+    z: i32
+    w: i32
+
+@simd, swizzle
+struct u32x3:
+    x: u32
+    y: u32
+    z: u32
+
+fn dot2(a: f32x2, b: f32x2) -> f32:
+    p = a * b
+    return p.x + p.y
+
+fn dot3(a: f32x3, b: f32x3) -> f32:
+    p = a * b
+    return p.x + p.y + p.z
+
+fn dot4(a: f32x4, b: f32x4) -> f32:
+    p = a * b
+    return p.x + p.y + p.z + p.w
+
+fn cross3(a: f32x3, b: f32x3) -> f32x3:
+    return f32x3(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+
+@op(*, f32x4x4.mul_vec), op(*, f32x4x4.mul_mat)
+struct f32x4x4:
+    c0: f32x4
+    c1: f32x4
+    c2: f32x4
+    c3: f32x4
+
+fn f32x4x4.identity() -> f32x4x4:
+    return f32x4x4(
+        f32x4(1.0, 0.0, 0.0, 0.0),
+        f32x4(0.0, 1.0, 0.0, 0.0),
+        f32x4(0.0, 0.0, 1.0, 0.0),
+        f32x4(0.0, 0.0, 0.0, 1.0),
+    )
+
+fn f32x4x4.mul_vec(m: f32x4x4, v: f32x4) -> f32x4:
+    return m.c0 * v.x + m.c1 * v.y + m.c2 * v.z + m.c3 * v.w
+
+fn f32x4x4.mul_mat(a: f32x4x4, b: f32x4x4) -> f32x4x4:
+    return f32x4x4(
+        a * b.c0,
+        a * b.c1,
+        a * b.c2,
+        a * b.c3,
+    )

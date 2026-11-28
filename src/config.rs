@@ -217,9 +217,19 @@ pub struct CompileOptions {
     pub profile: CompileProfile,
     pub opt: OptConfig,
     pub enable_profiling: bool,
+    /// When `true`, default integer arithmetic traps on overflow (always forced `true`
+    /// in `CompileProfile::Sandbox`).
+    pub check_overflow: bool,
     /// When `true`, emits AOT symbol-relocated stubs for runtime & `extern:` calls
     /// instead of baking JIT process-local function addresses.
     pub aot: bool,
+}
+
+impl CompileOptions {
+    #[inline]
+    pub const fn overflow_checks_enabled(self) -> bool {
+        self.check_overflow || matches!(self.profile, CompileProfile::Sandbox)
+    }
 }
 
 impl Default for CompileOptions {
@@ -229,6 +239,7 @@ impl Default for CompileOptions {
             profile: CompileProfile::Native,
             opt: OptConfig::default(),
             enable_profiling: false,
+            check_overflow: true,
             aot: false,
         }
     }

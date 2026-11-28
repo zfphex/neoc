@@ -13,7 +13,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc <run|build|check|lsp> [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [-o OUT]"
+            "Usage: neoc <run|build|check|lsp> [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [-o OUT]"
         );
         process::exit(1);
     }
@@ -49,6 +49,15 @@ fn main() {
                 "native" => CompileProfile::Native,
                 other => {
                     eprintln!("error: unknown profile `{other}`");
+                    process::exit(1);
+                }
+            };
+        } else if let Some(ovf) = a.strip_prefix("--overflow-checks=") {
+            opts.check_overflow = match ovf {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                other => {
+                    eprintln!("error: unknown --overflow-checks value `{other}` (expected `on` or `off`)");
                     process::exit(1);
                 }
             };

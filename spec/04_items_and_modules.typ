@@ -50,6 +50,9 @@ AttrArg :
   - `@profile` / `@profile("tag")` — instruments a `fn` or `pipeline` with entry
     and exit profiler timestamps (defaulting to the function name; compiles to zero
     instructions when profiling is disabled).
+  - `@test` / `@test("name")` — marks a zero-parameter function (`fn()` or
+    `fn() -> Result[void, E]`) as a unit test executed by `neo test` via the JIT;
+    skipped completely in normal builds (zero codegen overhead).
   - `@allow(lint, ...)` — suppresses specified compiler warnings (such as
     `@allow(set_collision)` or `@allow(unused)`) within the annotated item or scope.
 ]

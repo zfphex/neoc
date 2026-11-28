@@ -131,8 +131,49 @@ impl<'a> Arm64Enc<'a> {
         self.emit(Self::sf(is_64) | 0x0B00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
     }
 
+    pub fn adds(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(Self::sf(is_64) | 0x2B00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+
     pub fn sub(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x4B00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+
+    pub fn subs(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(Self::sf(is_64) | 0x6B00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+
+    pub fn smull(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(0x9B20_7C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+
+    pub fn umull(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(0x9BA0_7C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+
+    pub fn smulh(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(0x9B40_7C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+
+    pub fn umulh(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
+        self.emit(0x9BC0_7C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+
+    /// `B.<cond> +imm_words*4` (raw 4-bit ARM64 condition code, e.g., `0x7` = VC, `0x3` = CC, `0x2` = CS, `0x0` = EQ).
+    pub fn b_cond_raw_imm(&mut self, cond_bits: u32, imm_words: i32) {
+        self.emit(0x5400_0000 | (((imm_words as u32) & 0x7_FFFF) << 5) | (cond_bits & 0xF));
+    }
+
+    /// `CBZ <reg>, +imm_words*4`
+    pub fn cbz_imm(&mut self, is_64: bool, rt: Gpr, imm_words: i32) {
+        self.emit(
+            Self::sf(is_64) | 0x3400_0000 | (((imm_words as u32) & 0x7_FFFF) << 5) | rt.enc(),
+        );
+    }
+
+    /// `CMP Xn, Xm, ASR #63`
+    pub fn cmp_asr63(&mut self, rn: Gpr, rm: Gpr) {
+        self.emit(0xEB80_FC1F | (rm.enc() << 16) | (rn.enc() << 5));
     }
 
     pub fn neg(&mut self, is_64: bool, rd: Gpr, rm: Gpr) {
@@ -1534,6 +1575,122 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).mul(is_64, rd, ra, rb);
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
+        Op::SAddTrap(a, b)
+        | Op::UAddTrap(a, b)
+        | Op::SSubTrap(a, b)
+        | Op::USubTrap(a, b)
+        | Op::SMulTrap(a, b)
+        | Op::UMulTrap(a, b) => {
+            let rd = dst_gp_reg(dst_loc, S0);
+            let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
+            let rb = load_gp_reg(loc_of(b), S1, is_64, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let signed = matches!(
+                inst.op,
+                Op::SAddTrap(..) | Op::SSubTrap(..) | Op::SMulTrap(..)
+            );
+            match inst.ty {
+                IrType::I8 | IrType::I16 => {
+                    let is_8 = inst.ty == IrType::I8;
+                    if signed {
+                        if is_8 {
+                            e.sxtb(false, S0, ra);
+                            e.sxtb(false, S1, rb);
+                        } else {
+                            e.sxth(false, S0, ra);
+                            e.sxth(false, S1, rb);
+                        }
+                    } else if is_8 {
+                        e.and_low_mask(false, S0, ra, 8);
+                        e.and_low_mask(false, S1, rb, 8);
+                    } else {
+                        e.and_low_mask(false, S0, ra, 16);
+                        e.and_low_mask(false, S1, rb, 16);
+                    }
+                    match inst.op {
+                        Op::SAddTrap(..) | Op::UAddTrap(..) => e.add(false, S0, S0, S1),
+                        Op::SSubTrap(..) | Op::USubTrap(..) => e.sub(false, S0, S0, S1),
+                        Op::SMulTrap(..) | Op::UMulTrap(..) => e.mul(false, S0, S0, S1),
+                        _ => unreachable!(),
+                    }
+                    if signed {
+                        if is_8 {
+                            e.sxtb(false, S1, S0);
+                        } else {
+                            e.sxth(false, S1, S0);
+                        }
+                    } else if is_8 {
+                        e.and_low_mask(false, S1, S0, 8);
+                    } else {
+                        e.and_low_mask(false, S1, S0, 16);
+                    }
+                    e.cmp(false, S0, S1);
+                    e.b_cond_raw_imm(0x0, 2); // B.EQ +8 (skip BRK)
+                    e.brk(0xFFF0);
+                    if is_8 {
+                        e.and_low_mask(false, rd, S0, 8);
+                    } else {
+                        e.and_low_mask(false, rd, S0, 16);
+                    }
+                }
+                _ => match inst.op {
+                    Op::SAddTrap(..) => {
+                        e.adds(is_64, rd, ra, rb);
+                        e.b_cond_raw_imm(0x7, 2); // B.VC +8
+                        e.brk(0xFFF0);
+                    }
+                    Op::UAddTrap(..) => {
+                        e.adds(is_64, rd, ra, rb);
+                        e.b_cond_raw_imm(0x3, 2); // B.CC +8
+                        e.brk(0xFFF0);
+                    }
+                    Op::SSubTrap(..) => {
+                        e.subs(is_64, rd, ra, rb);
+                        e.b_cond_raw_imm(0x7, 2); // B.VC +8
+                        e.brk(0xFFF0);
+                    }
+                    Op::USubTrap(..) => {
+                        e.subs(is_64, rd, ra, rb);
+                        e.b_cond_raw_imm(0x2, 2); // B.CS +8
+                        e.brk(0xFFF0);
+                    }
+                    Op::SMulTrap(..) => {
+                        if !is_64 {
+                            e.smull(S0, ra, rb);
+                            e.sxtw(S1, S0);
+                            e.cmp(true, S0, S1);
+                            e.b_cond_raw_imm(0x0, 2); // B.EQ +8
+                            e.brk(0xFFF0);
+                            e.mov(false, rd, S0);
+                        } else {
+                            e.smulh(S1, ra, rb);
+                            e.mul(true, S0, ra, rb);
+                            e.cmp_asr63(S1, S0);
+                            e.b_cond_raw_imm(0x0, 2); // B.EQ +8
+                            e.brk(0xFFF0);
+                            e.mov(true, rd, S0);
+                        }
+                    }
+                    Op::UMulTrap(..) => {
+                        if !is_64 {
+                            e.umull(S0, ra, rb);
+                            e.lsr_imm(true, S1, S0, 32);
+                            e.cbz_imm(true, S1, 2);
+                            e.brk(0xFFF0);
+                            e.mov(false, rd, S0);
+                        } else {
+                            e.umulh(S1, ra, rb);
+                            e.mul(true, S0, ra, rb);
+                            e.cbz_imm(true, S1, 2);
+                            e.brk(0xFFF0);
+                            e.mov(true, rd, S0);
+                        }
+                    }
+                    _ => unreachable!(),
+                },
+            }
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::SDiv(a, b) => {
             let rd = dst_gp_reg(dst_loc, S0);
             let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
@@ -1732,7 +1889,20 @@ fn emit_arm64_inst(
             }
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::ZExt(a) | Op::Trunc(a) => {
+        Op::ZExt(a) => {
+            let src_ty = func.val_ty(a);
+            let rd = dst_gp_reg(dst_loc, S0);
+            let ra = load_gp_reg(loc_of(a), S0, src_ty.is_64(), frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            match src_ty {
+                IrType::I8 => e.and_low_mask(false, rd, ra, 8),
+                IrType::I16 => e.and_low_mask(false, rd, ra, 16),
+                IrType::I32 => e.mov(false, rd, ra),
+                _ => e.mov(true, rd, ra),
+            }
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::Trunc(a) => {
             let rd = dst_gp_reg(dst_loc, S0);
             let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
             let mut e = Arm64Enc::new(buf);
@@ -1981,20 +2151,55 @@ fn emit_arm64_inst(
                 Arm64Enc::new(buf).dup_4s_gp(fd, ra);
             }
         }
-        Op::VAdd(a, b) | Op::VSub(a, b) | Op::VMul(a, b) | Op::VDiv(a, b) => {
-            let is_f32 = matches!(inst.ty, IrType::V128(V128Lane::F32x4));
+        Op::VAdd(a, b)
+        | Op::VSub(a, b)
+        | Op::VMul(a, b)
+        | Op::VDiv(a, b)
+        | Op::VUAddSat(a, b)
+        | Op::VSAddSat(a, b)
+        | Op::VUSubSat(a, b)
+        | Op::VSSubSat(a, b) => {
             let fa = load_fp_reg(loc_of(a), FS0, true, frame, buf);
             let fb = load_fp_reg(loc_of(b), FS1, true, frame, buf);
             let fd = dst_fp_reg(dst_loc, FS0);
             let mut e = Arm64Enc::new(buf);
-            match (inst.op, is_f32) {
-                (Op::VAdd(..), true) => e.fadd_4s(fd, fa, fb),
-                (Op::VSub(..), true) => e.fsub_4s(fd, fa, fb),
-                (Op::VMul(..), true) => e.fmul_4s(fd, fa, fb),
-                (Op::VDiv(..), true) => e.fdiv_4s(fd, fa, fb),
-                (Op::VAdd(..), false) => e.add_4s(fd, fa, fb),
-                (Op::VSub(..), false) => e.sub_4s(fd, fa, fb),
-                (Op::VMul(..), false) => e.mul_4s(fd, fa, fb),
+            let sz_bits: u32 = match inst.ty {
+                IrType::V128(V128Lane::I8x16) => 0,
+                IrType::V128(V128Lane::I16x8) => 1,
+                IrType::V128(V128Lane::I32x4) => 2,
+                IrType::V128(V128Lane::I64x2) => 3,
+                _ => 2,
+            };
+            match (inst.op, inst.ty) {
+                (Op::VAdd(..), IrType::V128(V128Lane::F32x4)) => e.fadd_4s(fd, fa, fb),
+                (Op::VSub(..), IrType::V128(V128Lane::F32x4)) => e.fsub_4s(fd, fa, fb),
+                (Op::VMul(..), IrType::V128(V128Lane::F32x4)) => e.fmul_4s(fd, fa, fb),
+                (Op::VDiv(..), IrType::V128(V128Lane::F32x4)) => e.fdiv_4s(fd, fa, fb),
+                // ADD Vd.<T>, Vn.<T>, Vm.<T> (`0x4E20_8400 | (sz << 22)`)
+                (Op::VAdd(..), _) => e.emit(
+                    0x4E20_8400 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                ),
+                // SUB Vd.<T>, Vn.<T>, Vm.<T> (`0x6E20_8400 | (sz << 22)`)
+                (Op::VSub(..), _) => e.emit(
+                    0x6E20_8400 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                ),
+                (Op::VMul(..), _) => e.mul_4s(fd, fa, fb),
+                // UQADD Vd.<T>, Vn.<T>, Vm.<T> (`0x6E20_0C00 | (sz << 22)`)
+                (Op::VUAddSat(..), _) => e.emit(
+                    0x6E20_0C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                ),
+                // SQADD Vd.<T>, Vn.<T>, Vm.<T> (`0x4E20_0C00 | (sz << 22)`)
+                (Op::VSAddSat(..), _) => e.emit(
+                    0x4E20_0C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                ),
+                // UQSUB Vd.<T>, Vn.<T>, Vm.<T> (`0x6E20_2C00 | (sz << 22)`)
+                (Op::VUSubSat(..), _) => e.emit(
+                    0x6E20_2C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                ),
+                // SQSUB Vd.<T>, Vn.<T>, Vm.<T> (`0x4E20_2C00 | (sz << 22)`)
+                (Op::VSSubSat(..), _) => e.emit(
+                    0x4E20_2C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                ),
                 _ => e.brk(2),
             }
         }

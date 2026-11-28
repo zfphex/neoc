@@ -137,24 +137,24 @@ fn high_reg_pressure(iterations: i32) -> i32:
     mut p: i32 = 16
     mut iter: i32 = 0
     loop iter < iterations:
-        a = (a + b) ^ c
-        b = (b + c) ^ d
-        c = (c + d) ^ e
-        d = (d + e) ^ f
-        e = (e + f) ^ g
-        f = (f + g) ^ h
-        g = (g + h) ^ i
-        h = (h + i) ^ j
-        i = (i + j) ^ k
-        j = (j + k) ^ l
-        k = (k + l) ^ m
-        l = (l + m) ^ n
-        m = (m + n) ^ o
-        n = (n + o) ^ p
-        o = (o + p) ^ a
-        p = (p + a) ^ b
+        a = (a +% b) ^ c
+        b = (b +% c) ^ d
+        c = (c +% d) ^ e
+        d = (d +% e) ^ f
+        e = (e +% f) ^ g
+        f = (f +% g) ^ h
+        g = (g +% h) ^ i
+        h = (h +% i) ^ j
+        i = (i +% j) ^ k
+        j = (j +% k) ^ l
+        k = (k +% l) ^ m
+        l = (l +% m) ^ n
+        m = (m +% n) ^ o
+        n = (n +% o) ^ p
+        o = (o +% p) ^ a
+        p = (p +% a) ^ b
         iter += 1
-    return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p
+    return a +% b +% c +% d +% e +% f +% g +% h +% i +% j +% k +% l +% m +% n +% o +% p
 
 fn main() -> i32:
     return high_reg_pressure(200)
@@ -1587,7 +1587,7 @@ fn phase7_expanded_spec_negative_diagnostics_02_to_09() {
         "types.struct.construct",
     );
     expect_error_rule(
-        "@simd\nstruct BadSimd:\n    a: f32\n    b: f32\nfn main():\n    return\n",
+        "@simd\nstruct BadSimd:\n    a: f32\n    b: i32\nfn main():\n    return\n",
         "types.struct.simd",
     );
     expect_error_rule(
@@ -2321,4 +2321,256 @@ fn main() -> i32:
         "fn f(o: Option[i32]) -> Result[i32, i32]:\n    v = o or_return true\n    return Result.Ok(v)\nfn main():\n    _ = f(Option.None)\n",
         "expr.error.propagate",
     );
+}
+
+#[test]
+fn test_generalized_simd_swizzle_and_op_overloading() {
+    let src = r#"
+@simd, swizzle
+struct Vec2:
+    x: f32
+    y: f32
+
+@simd, swizzle
+struct Vec3:
+    x: f32
+    y: f32
+    z: f32
+
+@simd, swizzle
+struct Color:
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+
+@simd
+struct Rgba8:
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+
+@op(*, Mat4.mul_vec), op(*, Mat4.mul_mat)
+struct Mat4:
+    c0: Color
+    c1: Color
+    c2: Color
+    c3: Color
+
+fn Mat4.mul_vec(m: Mat4, v: Color) -> Color:
+    return m.c0 * v.r + m.c1 * v.g + m.c2 * v.b + m.c3 * v.a
+
+fn Mat4.mul_mat(a: Mat4, b: Mat4) -> Mat4:
+    return Mat4(a * b.c0, a * b.c1, a * b.c2, a * b.c3)
+
+@op(+, Duration.add), op(-, Duration.neg)
+struct Duration:
+    ns: i64
+
+fn Duration.add(a: Duration, b: Duration) -> Duration:
+    return Duration(a.ns + b.ns)
+
+fn Duration.neg(a: Duration) -> Duration:
+    return Duration(-a.ns)
+
+fn main() -> i32:
+    # 2-lane, 3-lane (tight 12B), 4-lane @simd + splat + sub-vector concat
+    v2 = Vec2(2.0, 3.0)
+    v3 = Vec3(v2, 4.0)
+    v3_scaled = (v3 + 1.0) * 2.0
+    # (3, 4, 5) * 2 = (6, 8, 10) -> sum = 24
+    s3 = (v3_scaled.x + v3_scaled.y + v3_scaled.z) as i32
+
+    # Same-arity read & write swizzles (including self-aliasing `c.bgra = c`)
+    mut c = Color(1.0, 2.0, 3.0, 4.0)
+    c2 = c.bgra
+    # c2 = (3, 2, 1, 4)
+    c.bgra = c
+    # c is now (3, 2, 1, 4)
+    swiz_ok = if c == c2 && c.rrrr == Color(3.0): 10 else: 0
+
+    # Integer @simd saturating & wrapping arithmetic (`Rgba8`)
+    p1 = Rgba8(200, 10, 50, 255)
+    p2 = Rgba8(100, 20, 100, 10)
+    psat = p1 +| p2
+    # (255, 30, 150, 255)
+    psub = p1 -| p2
+    # (100, 0, 0, 245)
+    pwrap = p1 +% p2
+    # (44, 30, 150, 9)
+    rgba_ok = if psat == Rgba8(255, 30, 150, 255) && psub == Rgba8(100, 0, 0, 245) && pwrap.r == 44: 100 else: 0
+
+    # `@op` overloading: Mat4 * Color, Mat4 * Mat4, Duration + Duration, -Duration, +=
+    id = Mat4(
+        Color(2.0, 0.0, 0.0, 0.0),
+        Color(0.0, 2.0, 0.0, 0.0),
+        Color(0.0, 0.0, 2.0, 0.0),
+        Color(0.0, 0.0, 0.0, 2.0),
+    )
+    m2 = id * id
+    mv = m2 * Color(1.0, 2.0, 3.0, 4.0)
+    # 4 * (1 + 2 + 3 + 4) = 40
+    mat_sum = (mv.r + mv.g + mv.b + mv.a) as i32
+
+    mut d = Duration(10)
+    d += Duration(5)
+    neg_d = -d
+    dur_val = (d.ns + neg_d.ns + 7) as i32
+
+    # 24 + 10 + 100 + 40 + 7 = 181
+    return s3 + swiz_ok + rgba_ok + mat_sum + dur_val
+"#;
+    verify_differential_i32(src, 181);
+
+    // Verify tight 12-byte / 4-byte alignment for 3-lane `@simd struct Vec3`.
+    let (prog, _) = compile_source_with_ir("simd_layout.neo", src, CompileOptions::default()).unwrap();
+    let v3_tid = prog
+        .index
+        .types
+        .iter()
+        .find(|t| prog.index.interner.resolve(t.name) == "Vec3")
+        .unwrap();
+    assert_eq!(v3_tid.size, 12);
+    assert_eq!(v3_tid.align, 4);
+
+    // Verify `std/math.neo` compiles cleanly with the new `@simd, swizzle` and `@op` types.
+    let std_math_src = std::fs::read_to_string("std/math.neo").expect("read std/math.neo");
+    let test_std = format!(
+        "{std_math_src}\nfn main() -> i32:\n    m = f32x4x4.identity()\n    v = m * f32x4(1.0, 2.0, 3.0, 4.0)\n    return dot4(v, f32x4(1.0)) as i32\n"
+    );
+    verify_differential_i32(&test_std, 10);
+
+    // Negative diagnostics for `@swizzle` and `@op`
+    expect_error_rule(
+        "@swizzle\nstruct NotSimd:\n    x: f32\n    y: f32\nfn main():\n    return\n",
+        "types.struct.swizzle",
+    );
+    expect_error_rule(
+        "@simd, swizzle\nstruct MultiChar:\n    xx: f32\n    yy: f32\nfn main():\n    return\n",
+        "types.struct.swizzle",
+    );
+    expect_error_rule(
+        "@simd, swizzle\nstruct Vec2:\n    x: f32\n    y: f32\nfn main():\n    mut v = Vec2(1.0, 2.0)\n    v.xx = Vec2(3.0, 4.0)\n",
+        "types.struct.swizzle",
+    );
+    expect_error_rule(
+        "@simd, swizzle\nstruct Vec2:\n    x: f32\n    y: f32\nfn Vec2.yx(v: Vec2) -> Vec2:\n    return v\nfn main():\n    return\n",
+        "types.struct.swizzle",
+    );
+    expect_error_rule(
+        "@op(+, Foo.add), op(+, Foo.add2)\nstruct Foo:\n    x: i32\nfn Foo.add(a: Foo, b: Foo) -> Foo:\n    return Foo(a.x + b.x)\nfn Foo.add2(a: Foo, b: Foo) -> Foo:\n    return Foo(a.x + b.x)\nfn main():\n    return\n",
+        "types.struct.op",
+    );
+}
+
+#[test]
+fn test_explicit_overflow_wrapping_saturating_and_simd_loop() {
+    let src = r#"
+@simd
+struct Rgba8:
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+
+type Score = u8
+
+fn blend_bytes(mut dst: mut [u8], src: [u8]):
+    simd loop i in 0..dst.len:
+        dst[i] = dst[i] +| src[i]
+
+fn blend_audio(mut dst: mut [i16], src: [i16]):
+    simd loop i in 0..dst.len:
+        dst[i] +=| src[i]
+
+fn blend_rgba(mut dst: mut [Rgba8], src: [Rgba8]):
+    simd loop i in 0..dst.len:
+        dst[i] = dst[i] +| src[i]
+
+fn test_scalars() -> i32:
+    # Scalar u8 wrapping & saturating
+    a: u8 = 250
+    b: u8 = 20
+    w8 = a +% b
+    s8 = a +| b
+    sub8 = (10 as u8) -| (25 as u8)
+
+    # Distinct integer newtype wrapping/saturating
+    mut sc = Score(250)
+    sc +=| Score(20)
+    mut scw = Score(250)
+    scw +=% Score(20)
+
+    return if w8 == 14 && s8 == 255 && sub8 == 0 && (sc as u8) == 255 && (scw as u8) == 14: 1 else: 0
+
+fn test_simd_loops() -> i32:
+    # Vectorized `simd loop` over `[u8]` (19 elements = 16-lane NEON/SSE2 + 3 scalar tail)
+    mut d_bytes: [u8, 19] = [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]
+    s_bytes: [u8, 19] = [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100]
+    blend_bytes(d_bytes.as_slice(), s_bytes.as_slice())
+
+    # Vectorized `simd loop` over `[i16]` (10 elements = 8-lane NEON/SSE2 + 2 scalar tail)
+    mut d_audio: [i16, 10] = [30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000]
+    s_audio: [i16, 10] = [10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000]
+    blend_audio(d_audio.as_slice(), s_audio.as_slice())
+
+    # Vectorized `simd loop` over `[Rgba8]` (5 pixels = 4-pixel 16B NEON/SSE2 + 1 tail)
+    p_d = Rgba8(200, 10, 250, 255)
+    p_s = Rgba8(100, 20, 10, 5)
+    mut d_px: [Rgba8, 5] = [p_d, p_d, p_d, p_d, p_d]
+    s_px: [Rgba8, 5] = [p_s, p_s, p_s, p_s, p_s]
+    blend_rgba(d_px.as_slice(), s_px.as_slice())
+
+    ok_b = if d_bytes[0] == 255 && d_bytes[18] == 255: 10 else: 0
+    ok_a = if d_audio[0] == 32767 && d_audio[9] == 32767: 100 else: 0
+    ok_p = if d_px[0] == Rgba8(255, 30, 255, 255) && d_px[4] == Rgba8(255, 30, 255, 255): 1000 else: 0
+    return ok_b + ok_a + ok_p
+
+fn main() -> i32:
+    return test_scalars() + test_simd_loops()
+"#;
+    verify_differential_i32(src, 1111);
+
+    // Verify `simd loop` actually emitted hardware `Op::VUAddSat` / `Op::VSAddSat` IR instructions!
+    let (_, ir_funcs) = compile_source_with_ir("simd_sat.neo", src, CompileOptions::default()).unwrap();
+    let has_vuaddsat = ir_funcs
+        .iter()
+        .any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VUAddSat(..))));
+    let has_vsaddsat = ir_funcs
+        .iter()
+        .any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VSAddSat(..))));
+    assert!(has_vuaddsat, "expected hardware VUAddSat in simd loop IR");
+    assert!(has_vsaddsat, "expected hardware VSAddSat in simd loop IR");
+
+    // Verify default overflow traps in debug / sandbox and wraps when `check_overflow: false` in `native`.
+    let ovf_src = r#"
+fn add_u8(a: u8, b: u8) -> u8:
+    return a + b
+
+fn main() -> i32:
+    return add_u8(250, 20) as i32
+"#;
+    let (p_chk, ir_chk) = compile_source_with_ir("ovf_chk.neo", ovf_src, CompileOptions::default()).unwrap();
+    let res_chk = interp_program_with_rodata(&ir_chk, &p_chk.rodata, p_chk.index.entry_fn.unwrap().0 as usize, &[]);
+    assert!(res_chk.is_err(), "default overflow checks must trap on u8 overflow");
+
+    let opts_nowrap = CompileOptions {
+        check_overflow: false,
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+    let (p_wrap, ir_wrap) = compile_source_with_ir("ovf_wrap.neo", ovf_src, opts_nowrap).unwrap();
+    let res_wrap = interp_program_with_rodata(&ir_wrap, &p_wrap.rodata, p_wrap.index.entry_fn.unwrap().0 as usize, &[]).unwrap();
+    assert_eq!(res_wrap, 14);
+
+    // Sandbox profile MUST force overflow traps even when `check_overflow: false`.
+    let opts_sandbox = CompileOptions {
+        check_overflow: false,
+        profile: CompileProfile::Sandbox,
+        ..CompileOptions::default()
+    };
+    let (p_sb, ir_sb) = compile_source_with_ir("ovf_sb.neo", ovf_src, opts_sandbox).unwrap();
+    let res_sb = interp_program_with_rodata(&ir_sb, &p_sb.rodata, p_sb.index.entry_fn.unwrap().0 as usize, &[]);
+    assert!(res_sb.is_err(), "sandbox profile must always trap on integer overflow");
 }

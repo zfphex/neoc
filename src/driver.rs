@@ -411,6 +411,7 @@ fn compile_parallel_chunks(
                                 &scratch.typed,
                                 &mut scratch.lower,
                                 opts.enable_profiling,
+                                opts.overflow_checks_enabled(),
                                 &mut chunk.rodata,
                                 &mut scratch.ir,
                             );
@@ -632,6 +633,7 @@ fn compile_source_single(
             &scratch.typed,
             &mut scratch.lower,
             opts.enable_profiling,
+            opts.overflow_checks_enabled(),
             &mut rodata,
             num_user_fns,
             &mut extra_funcs,

@@ -94,6 +94,46 @@ ProfileStmt :
   simultaneously.
 ]
 
+== Built-In Testing and Assertions (`@test`, `assert`) #status("Core v1")
+
+#syntax[
+```
+TestAttr :
+    "@test" ( "(" StringLiteral ")" )? NEWLINE
+```
+]
+
+#rule("test.attr")[
+  Annotating a top-level zero-parameter function (`fn()` or `fn() -> Result[void, E]`)
+  with `@test` (or `@test("display name")`) registers it as a unit test:
+  - In normal (non-test) builds, `@test` functions are skipped during Pass 1.5 and emit
+    zero code into the output binary.
+  - Under `neo test`, Pass 1 collects all `@test` functions, Pass 1.5 compiles them in
+    parallel, and the built-in runner executes them in-process via the JIT, reporting
+    pass/fail status, failure diagnostics, and elapsed time.
+]
+
+#rule("test.assert")[
+  Neolang provides a single smart built-in `assert(expr, msg...)` intrinsic (plus
+  compile-time `static_assert`) that requires no macros and reuses the compiler's source
+  spans and structural debug formatting (`%?` / `NEOREFL2`):
+  - `assert(expr, msg...)` evaluates `expr: bool` with standard strict semantics (including
+    strict IEEE-754 float equality). When the top-level expression is a binary comparison
+    (`==`, `!=`, `<`, `<=`, `>`, `>=`), the compiler evaluates `lhs` and `rhs` once in
+    left-to-right order and, on the cold failure path only, prints `[file:line:col]`, the
+    source expression, any optional trailing message formatted with `%` template syntax,
+    and both operand values—rendering a structural field or element diff for structs,
+    enums, and slices (and numeric delta for scalar comparisons). For non-comparison
+    boolean expressions, failure prints `[file:line:col]`, the source expression, and the
+    optional message.
+  - `static_assert(cond, "msg"?)` — compile-time assertion evaluated against constant
+    expressions and $O(1)$ reflection intrinsics (`size_of`, `align_of`, `field_offset`,
+    `column_count`); aborts compilation with the optional message if `cond` is `false`.
+  Inside a `@test` function, a failed runtime assertion aborts only the active test and
+  reports a structured failure to the runner without terminating the test process; outside
+  `@test`, it prints the diagnostic to stderr and traps cleanly.
+]
+
 == Compilation Profiles (`sandbox` vs. `native`) & FFI #status("Core v1")
 
 Neolang supports both *fully memory-safe sandboxed applications* (e.g., untrusted code
