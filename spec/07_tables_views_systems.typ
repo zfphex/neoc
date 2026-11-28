@@ -20,13 +20,27 @@ TableType :
   `Table[T]` is a built-in Structure-of-Arrays (SoA) container for any plain-old-data
   `struct T`. Each scalar field of `T` is stored in a separate 64-byte-aligned contiguous
   array. Nested structs inside `T` are recursively flattened into scalar columns (e.g.,
-  `pos: Vec2` flattens into `pos.x` and `pos.y`).
+  `pos: Vec2` flattens into `pos.x` and `pos.y`), unless annotated with `@packed`
+  (`data.table.packed`).
 ]
 
 #rule("data.table.col-limit")[
-  The element struct `T` of a `Table[T]` MUST have at most *64 flattened scalar fields*.
-  Each flattened column is assigned a fixed bit index `0..63` in declaration order for
-  $O(1)$ bitwise hazard analysis.
+  The element struct `T` of a `Table[T]` MUST have at most *64 columns* (after flattening
+  non-`@packed` nested structs). Each column is assigned a fixed bit index `0..63` in
+  declaration order for $O(1)$ bitwise hazard analysis.
+]
+
+#rule("data.table.packed")[
+  Annotating a nested POD or `@simd` struct field of `T` with `@packed` (e.g.,
+  `@packed bounds: Rect`) opts that field out of SoA flattening:
+  - The field occupies a single column bit (`0..63`) and is stored as a single
+    64-byte-aligned contiguous array of interleaved values (e.g., 16-byte `Rect` elements),
+    conserving column bits and avoiding multi-column gather/scatter when loading
+    `t.bounds[i]` into a hardware vector register.
+  - Because sub-fields of a `@packed` column are strided rather than contiguous, dotted
+    sub-column access (`t.bounds.x[i]`) and dotted sub-column projection in a `view`
+    (`bounds.x: f32`) are compile-time errors; `view`s project the whole packed column
+    (`bounds: Rect`).
 ]
 
 #rule("data.table.pod")[
@@ -72,6 +86,11 @@ Table[T]:
     accidental in hot loops.
   - *Bulk splice:* `t1.append(t2)` appends all rows of `t2` into `t1` using bulk
     per-column `memcpy` (useful for merging thread-local table batches).
+  - *Row ranges and sub-ranges:* `t.rows` yields all dense row indices `0..t.count`.
+    Contiguous row sub-ranges `t.rows[start..end]` (and `v.rows[start..end]` on a `view`)
+    perform a single pre-range bounds check (`start <= end && end <= count`) and yield
+    the dense row indices `start..end` while preserving table/view column access masks
+    and hazard checking in `loop`, `simd loop`, `par loop`, and `par simd loop`.
 ]
 
 #rule("data.table.borrowing")[
@@ -111,7 +130,11 @@ Table[T]:
 ```
 ViewDecl :
     "view" Identifier ":" NEWLINE
-    INDENT ViewField+ DEDENT
+    INDENT ViewItem+ DEDENT
+
+ViewItem :
+      ViewField
+    | ".." Identifier NEWLINE
 
 ViewField :
     "mut"? Identifier ( "." Identifier )* ":" Type NEWLINE
@@ -121,16 +144,27 @@ ViewField :
 #rule("data.view.structural")[
   A `view` declares a structural subset of named, typed columns along with per-column
   mutability. Fields MAY name either a whole nested struct (`bounds: Rect`, projecting
-  all `bounds.*` columns) or a specific dotted sub-column (`bounds.x: f32`, restricting
-  access strictly to that flattened column). Prefixing a field with `mut` (e.g.,
-  `mut pos_x: f32`) grants read-write access to that column; fields without `mut` are
-  read-only.
+  all `bounds.*` columns, or the single column for a `@packed` field) or a specific
+  dotted sub-column (`bounds.x: f32`, restricting access strictly to that flattened
+  column). Prefixing a field with `mut` (e.g., `mut pos_x: f32`) grants read-write access
+  to that column; fields without `mut` are read-only.
   - *Table-to-view coercion:* Any `Table[T]` containing all required columns with matching
     types coerces to that `view` with zero copy and zero monomorphization.
   - *View-to-view coercion:* A `view` $A$ coerces with zero copy to a narrower `view` $B$
     when $A$ declares every column required by $B$ with matching types and compatible
     mutability (`mut` in $A$ MAY coerce to read-only or `mut` in $B$, whereas a read-only
     column in $A$ CANNOT coerce to a `mut` column in $B$).
+]
+
+#rule("data.view.compose")[
+  A `view` declaration MAY embed one or more other `view`s using `..BaseView` (analogous
+  to `set ..StructName`):
+  - `..BaseView` expands all columns of `BaseView` into the declaring `view` during
+    Pass 1 with zero runtime or ABI overhead.
+  - Cycles in `view` embedding (`A` embeds `B` which embeds `A`) are compile-time errors.
+  - If multiple embedded `view`s or explicit fields declare the same column path, their
+    types MUST match (otherwise a compile-time error); the resulting column is `mut` if
+    any declaration marks it `mut`.
 ]
 
 #rule("data.view.usage")[
@@ -158,7 +192,7 @@ ViewField :
 #syntax[
 ```
 SimdLoopStmt :
-    "simd" "loop" Identifier "in" Expr ( "where" Expr )? ":" NEWLINE
+    "simd" "loop" Identifier "in" Expr ( "," Expr )* ( "where" Expr )? ":" NEWLINE
     INDENT Statement+ DEDENT
 ```
 ]
@@ -166,7 +200,9 @@ SimdLoopStmt :
 #rule("data.simd-loop")[
   A `simd loop` is a guaranteed data-parallel vector loop that MAY appear inside any
   regular `fn` or `pipeline` (with no separate function kind or function coloring). It
-  iterates over `Table[T].rows`, `view.rows`, or scalar slices (`[T]` / `mut [T]`):
+  iterates over `Table[T].rows`, `view.rows`, contiguous row sub-ranges
+  (`t.rows[start..end]`, `v.rows[start..end]`), scalar slices (`[T]` / `mut [T]`), or
+  comma-separated zipped lockstep sources (`simd loop i in a.rows, b.rows:`):
   - Normal control flow, early returns, allocations, and structural table mutations remain
     legal in the enclosing `fn` before and after the loop.
   - Inside a `simd loop` body, the following are compile-time errors: allocations, I/O,
@@ -181,11 +217,20 @@ SimdLoopStmt :
     operations on scalars or `@simd` structs (such as `u8`, `i16`, or `@simd struct Rgba8`)
     lower directly to trap-free hardware SIMD instructions (e.g., NEON `UQADD`/`SQADD` and
     x86-64 `PADDUSB`/`PADDSW`/`VPADDUSB`) across the target CPU's native vector width.
-  - For `Table[T]` and `view` columns, buffers are 64-byte-aligned and SIMD-padded past
-    `count`, so `simd loop` emits a pure vector loop with no scalar tail.
+  - For full `Table[T].rows` and `view.rows` columns, buffers are 64-byte-aligned and
+    SIMD-padded past `count`, so `simd loop` emits a pure vector loop with no scalar tail.
+  - For contiguous row sub-ranges (`t.rows[start..end]`, `v.rows[start..end]`), the
+    compiler emits a single pre-loop bounds check (`start <= end && end <= count`) and
+    uses unaligned SIMD loads/stores followed by a masked or scalar tail loop for any
+    remaining `(end - start) % lanes` elements so live rows past `end` are never
+    overwritten.
   - For `[T]` and `mut [T]` slice parameters, non-aliasing is guaranteed by Neolang's
     lexical `mut` borrow rules; `simd loop` emits unaligned SIMD loads/stores followed by
     a scalar/masked tail loop for any remaining `len % lanes` elements.
+  - For zipped lockstep sources (`simd loop i in s1, s2, ...:`), the compiler emits a
+    single pre-loop length-equality check across all sources (trapping if lengths differ),
+    eliminating per-iteration bounds checks across every participating table, view, or
+    slice while checking column access masks and non-aliasing across all sources.
   - If the compiler cannot vectorize a `simd loop`, it MUST emit a compile-time error
     rather than silently falling back to scalar code.
   - Prefixing with `par` (`par simd loop`) additionally distributes SIMD-aligned row or

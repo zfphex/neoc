@@ -40,6 +40,9 @@ AttrArg :
     registers (CPU NEON/SSE and v2 GPU vectors) with component-wise arithmetic.
   - `@swizzle` — enables zero-cost same-arity lane swizzles (e.g., `c.bgra`, `v.yx`) on a
     `@simd` struct whose fields are single ASCII letters.
+  - `@packed` — marks a nested POD or `@simd` struct field inside a `Table[T]` element
+    struct to remain interleaved as a single column rather than flattening into scalar
+    sub-columns (`data.table.packed`).
   - `@op(symbol, fn_name)` — binds an operator (`+`, `*`, `+|`, etc.) on a `struct` to a
     concrete function `fn_name(Self, Rhs) -> Ret` (or unary `fn_name(Self) -> Ret`).
   - `@repr(c)` — lays out a `struct` in declaration order with C-ABI alignment for FFI.

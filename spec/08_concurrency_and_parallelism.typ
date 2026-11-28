@@ -78,21 +78,22 @@ SpawnExpr :
 #syntax[
 ```
 ParallelLoopStmt :
-    "par" "simd"? "loop" ParLoopTarget "in" Expr
+    "par" "simd"? "loop" ParLoopTarget "in" Expr ( "," Expr )*
     ( "where" Expr )?
-    ( "with" ReductionList )? ":" NEWLINE
+    ( "with" WithClauseList )? ":" NEWLINE
     INDENT Statement+ DEDENT
 
 ParLoopTarget :
       "mut"? Identifier
     | "(" Identifier "," "mut"? Identifier ")"
 
-ReductionList :
-    Reduction ( "," Reduction )*
+WithClauseList :
+    WithClause ( "," WithClause )*
 
-Reduction :
-    ( "sum" | "prod" | "min" | "max" | "bit_or" | "bit_and" )
-    "(" Identifier ")"
+WithClause :
+      ( "sum" | "prod" | "min" | "max" | "bit_or" | "bit_and" )
+      "(" Identifier ")"
+    | "collect" "(" Identifier ")"
 ```
 ]
 
@@ -102,17 +103,20 @@ Reduction :
   joins before the next statement executes. To guarantee data-race freedom without
   complex index analysis:
   - The loop iterates over a source that yields provably disjoint work per iteration:
-    `Table[T].rows`, `view.rows`, `mut elem in slice`, or `(y, mut row) in fb.rows_mut(width)` for
+    `Table[T].rows`, `view.rows`, contiguous row sub-ranges (`t.rows[start..end]`,
+    `v.rows[start..end]`), `mut elem in slice`, or `(y, mut row) in fb.rows_mut(width)` for
     2D scanline/tile iteration.
   - All other captured outer variables are read-only (shared borrows). Mutating an outer
-    `mut` variable that is not declared in the `with` reduction clause is a compile-time
-    error.
+    `mut` variable that is not declared in a `with` reduction or `collect` clause is a
+    compile-time error.
   - Adding `simd` (`par simd loop`) combines thread-pool dispatch with guaranteed SIMD
-    (`data.simd-loop`): it iterates over `Table[T].rows`, `view.rows`, or scalar slices
-    with a single loop target (not a 2D `(y, mut row)` tuple), obeys all `data.simd-loop`
-    body restrictions, splits chunks on hardware SIMD lane boundaries, lowers `where` to a
-    SIMD lane mask, and supports `with` associative reductions (accumulating per vector
-    lane on each worker and combining lanes and workers in deterministic tree order).
+    (`data.simd-loop`): it iterates over `Table[T].rows`, `view.rows`, contiguous row
+    sub-ranges, scalar slices, or comma-separated zipped lockstep sources with a single
+    loop target (not a 2D `(y, mut row)` tuple), obeys all `data.simd-loop` body
+    restrictions, splits chunks on hardware SIMD lane boundaries, lowers `where` to a
+    SIMD lane mask, and supports `with` associative reductions and `collect` clauses
+    (accumulating per vector lane on each worker and combining lanes and workers in
+    deterministic tree/chunk order).
 ]
 
 #rule("conc.parloop.reduce")[
@@ -127,8 +131,21 @@ Reduction :
     mutations are a compile-time error.
 ]
 
+#rule("conc.parloop.collect")[
+  The optional `with collect(out)` clause declares a lock-free per-worker output collector
+  targeting an outer `mut` `Vec[T]` or `Table[T]`:
+  - Each worker chunk appends into a private thread-local `Vec[T]` or `Table[T]` buffer
+    with zero locks or atomics in the hot loop.
+  - Inside the loop body, `out` MAY only be mutated via `.push(val)`. Reading `out.len` or
+    `out.count`, indexing `out`, or calling `spawn`, `destroy`, `clear`, `reserve`, or
+    `append` on `out` inside the loop body are compile-time errors.
+  - On join, partial buffers are spliced into `out` in deterministic chunk order—using
+    bulk `memcpy` for `Vec[T]` and bulk per-column `memcpy` (`out.append(chunk_buf)`) for
+    `Table[T]`—making parallel culling, filtering, and draw-list generation reproducible
+    across runs.
+]
+
 #note[
-  *Deferred / v2 extensions:* Parallel thread-local output collection
-  (`with collect(out_vec)` for lock-free culling / draw-list generation) and GPU compute
-  dispatch (`gpu par loop`) are planned for v2 and intentionally omitted from Core v1.
+  *Deferred / v2 extensions:* GPU compute dispatch (`gpu par loop`) is planned for v2 and
+  intentionally omitted from Core v1.
 ]
