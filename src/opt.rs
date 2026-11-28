@@ -955,6 +955,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch) {
                     | Op::CallRet(_)
                     | Op::Store { .. }
                     | Op::VStore { .. }
+                    | Op::VTruncStore { .. }
                     | Op::Memcpy { .. }
                     | Op::Trap
                     | Op::SAddTrap(..)
@@ -1087,6 +1088,45 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
             b: r(b),
         },
         Op::VReduceAdd(a) => Op::VReduceAdd(r(a)),
+        Op::VNeg(a) => Op::VNeg(r(a)),
+        Op::VAnd(a, b) => Op::VAnd(r(a), r(b)),
+        Op::VOr(a, b) => Op::VOr(r(a), r(b)),
+        Op::VXor(a, b) => Op::VXor(r(a), r(b)),
+        Op::VNot(a) => Op::VNot(r(a)),
+        Op::VMin(a, b, u) => Op::VMin(r(a), r(b), u),
+        Op::VMax(a, b, u) => Op::VMax(r(a), r(b), u),
+        Op::VStep(a) => Op::VStep(r(a)),
+        Op::VLoadExtend {
+            ptr,
+            offset,
+            src_bytes,
+            signed,
+        } => Op::VLoadExtend {
+            ptr: r(ptr),
+            offset,
+            src_bytes,
+            signed,
+        },
+        Op::VTruncStore {
+            ptr,
+            offset,
+            val,
+            dst_bytes,
+        } => Op::VTruncStore {
+            ptr: r(ptr),
+            offset,
+            val: r(val),
+            dst_bytes,
+        },
+        Op::VCast { val, signed } => Op::VCast {
+            val: r(val),
+            signed,
+        },
+        Op::VReduce { op, val, unsigned } => Op::VReduce {
+            op,
+            val: r(val),
+            unsigned,
+        },
         Op::Call { target_fn, args } => {
             for a in &mut args_pool[args.as_usize()] {
                 *a = r(*a);

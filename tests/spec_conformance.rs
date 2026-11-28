@@ -2574,3 +2574,171 @@ fn main() -> i32:
     let res_sb = interp_program_with_rodata(&ir_sb, &p_sb.rodata, p_sb.index.entry_fn.unwrap().0 as usize, &[]);
     assert!(res_sb.is_err(), "sandbox profile must always trap on integer overflow");
 }
+
+#[test]
+fn test_feature_complete_simd_loops() {
+    // 1. Differential test (IR interp vs native JIT across OptConfig::none & OptConfig::all):
+    //    F64x2, u8->f32 widening cast, negative range `0..-5`, and high V128 register pressure (spills)!
+    let slice_src = r#"
+fn scale_f64(mut dst: mut [f64], factor: f64):
+    simd loop i in 0..dst.len:
+        dst[i] = dst[i] * factor + 1.0
+
+fn widen_u8_to_f32(mut out: mut [f32], src: [u8], scale: f32):
+    simd loop i in 0..out.len:
+        out[i] = (src[i] as f32) * scale
+
+fn neg_range_noop(mut dst: mut [i32], n: i32):
+    simd loop i in 0..n:
+        dst[i] = dst[i] + 999
+
+fn high_pressure(mut a: mut [f32], b: [f32]):
+    simd loop i in 0..a.len:
+        v0 = a[i] + 1.0
+        v1 = b[i] + 2.0
+        v2 = v0 + v1
+        v3 = v0 * 2.0
+        v4 = v1 * 3.0
+        v5 = v2 + v3
+        v6 = v4 - v0
+        v7 = v5 + v6
+        v8 = v7 + v1
+        v9 = v8 + v2
+        v10 = v9 + v3
+        v11 = v10 + v4
+        v12 = v11 + v5
+        v13 = v12 + v6
+        v14 = v13 + v7
+        v15 = v14 + v8
+        v16 = v15 + v9
+        v17 = v16 + v10
+        v18 = v17 + v11
+        a[i] = v18 - v17 + v0 + v1
+
+fn main() -> i32:
+    # F64x2 loop (3 elements = 2-lane vector + 1 tail)
+    mut d64: [f64, 3] = [2.0, 4.0, 6.0]
+    scale_f64(d64.as_slice(), 3.0)
+    # [7.0, 13.0, 19.0] -> sum = 39
+    sum64 = (d64[0] + d64[1] + d64[2]) as i32
+
+    # u8 -> f32 widening cast (5 elements = 4-lane vector + 1 tail)
+    src8: [u8, 5] = [2, 4, 6, 8, 10]
+    mut outf: [f32, 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    widen_u8_to_f32(outf.as_slice(), src8.as_slice(), 0.5)
+    # [1, 2, 3, 4, 5] -> sum = 15
+    sum_cast = (outf[0] + outf[1] + outf[2] + outf[3] + outf[4]) as i32
+
+    # Negative upper bound `0..-5` must be a no-op (not trap!)
+    mut arr: [i32, 4] = [1, 2, 3, 4]
+    neg_range_noop(arr.as_slice(), -5)
+    neg_ok = if arr[0] == 1 && arr[3] == 4: 10 else: 0
+
+    # High V128 register pressure (exercises V128 spilling/reloading on AArch64 & x86-64)
+    mut hp_a: [f32, 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    hp_b: [f32, 5] = [1.0, 1.0, 1.0, 1.0, 1.0]
+    high_pressure(hp_a.as_slice(), hp_b.as_slice())
+    # For a=1,b=1: v18 - v17 = v11 = 37; + v0(2) + v1(3) = 42!
+    hp_ok = if (hp_a[0] as i32) == 42: 100 else: 0
+
+    # 39 + 15 + 10 + 100 = 164
+    return sum64 + sum_cast + neg_ok + hp_ok
+"#;
+    verify_differential_i32(slice_src, 164);
+
+    // 2. Native JIT test: Table.rows + view.rows with f32, bool `where` (min_lanes widen),
+    //    expression `if/else` (VSelect), and multi-statement body on 5 rows (non-multiple of 4).
+    let tbl_src = r#"
+struct Entity:
+    x: f32
+    vx: f32
+    active: bool
+
+view SimView:
+    mut x: f32
+    vx: f32
+    active: bool
+
+fn step_physics(v: SimView, dt: f32, limit: f32):
+    simd loop i in v.rows where v.active[i] && v.vx[i] > 0.0:
+        dx = v.vx[i] * dt
+        clamped = if dx > limit: limit else: dx
+        v.x[i] += clamped
+
+fn main() -> i32:
+    mut t = Table[Entity]()
+    t.push(Entity(10.0, 2.0, true))    # active, dx=4.0 <= 5 -> 14.0
+    t.push(Entity(20.0, 4.0, true))    # active, dx=8.0 clamped -> 25.0
+    t.push(Entity(30.0, 3.0, false))   # inactive -> untouched 30.0
+    t.push(Entity(40.0, -2.0, true))   # vx <= 0 -> untouched 40.0
+    t.push(Entity(50.0, 1.5, true))    # active, dx=3.0 -> 53.0
+    step_physics(t, 2.0, 5.0)
+    # 14 + 25 + 30 + 40 + 53 = 162
+    return (t.x[0] + t.x[1] + t.x[2] + t.x[3] + t.x[4]) as i32
+"#;
+    assert_eq!(run_jit_i32(tbl_src, CompileOptions::default()).unwrap(), 162);
+
+    // Verify IR actually emitted hardware SIMD ops across both programs!
+    let (_, slice_ir) = compile_source_with_ir("simd_slice.neo", slice_src, CompileOptions::default()).unwrap();
+    let (_, tbl_ir) = compile_source_with_ir("simd_tbl.neo", tbl_src, CompileOptions::default()).unwrap();
+    let has_vselect = tbl_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VSelect { .. })));
+    let has_vcmp = tbl_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VCmp(..))));
+    let has_vload_ext = tbl_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VLoadExtend { .. })));
+    let has_vcast = slice_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VCast { .. })));
+    let has_vstep = tbl_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VStep(..))));
+    assert!(has_vselect, "expected VSelect for where/if-else in simd loop");
+    assert!(has_vcmp, "expected VCmp for lane mask in simd loop");
+    assert!(has_vload_ext, "expected VLoadExtend for min_lanes bool/u8 widening");
+    assert!(has_vcast, "expected VCast for u8->f32 cast in simd loop");
+    assert!(has_vstep, "expected VStep for Table.rows tail mask");
+
+    // 3. Vectorized `par simd loop` with `where` and deterministic tree reductions (sum, min, max)!
+    let par_src = r#"
+struct Item:
+    val: i32
+    keep: bool
+
+fn main() -> i32:
+    mut t = Table[Item]()
+    mut i: i32 = 1
+    loop i <= 17:
+        t.push(Item(i, i != 10))
+        i += 1
+    # Sum of 1..=17 excluding 10 = 153 - 10 = 143
+    mut total: i32 = 0
+    mut lo: i32 = 999999
+    mut hi: i32 = -999999
+    par simd loop r in t.rows where t.keep[r] with sum(total), min(lo), max(hi):
+        total += t.val[r]
+        lo = t.val[r]
+        hi = t.val[r]
+    # 143 + 1 + 17 = 161
+    return total + lo + hi
+"#;
+    assert_eq!(run_jit_i32(par_src, CompileOptions::default()).unwrap(), 161);
+    let (_, par_ir) = compile_source_with_ir("par_simd_red.neo", par_src, CompileOptions::default()).unwrap();
+    let has_vreduce = par_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VReduce { .. })));
+    assert!(has_vreduce, "expected Op::VReduce in par simd loop reduction chunk");
+
+    // 3. Negative `data.simd-loop` diagnostics: return, unsafe, statement if, match, gather/scatter, user call!
+    expect_error_rule(
+        "fn main() -> i32:\n    mut a: [i32, 4] = [1, 2, 3, 4]\n    simd loop i in 0..4:\n        return 0\n    return 1\n",
+        "data.simd-loop",
+    );
+    expect_error_rule(
+        "fn main():\n    mut a: [i32, 4] = [1, 2, 3, 4]\n    simd loop i in 0..4:\n        unsafe:\n            a[i] = 1\n",
+        "data.simd-loop",
+    );
+    expect_error_rule(
+        "fn main():\n    mut a: [i32, 4] = [1, 2, 3, 4]\n    simd loop i in 0..4:\n        if a[i] > 0:\n            a[i] = 1\n",
+        "data.simd-loop",
+    );
+    expect_error_rule(
+        "struct S:\n    x: i32\n    idx: u32\nfn main():\n    mut t = Table[S]()\n    simd loop i in t.rows:\n        v = t.x[t.idx[i]]\n",
+        "data.simd-loop",
+    );
+    expect_error_rule(
+        "fn helper(x: i32) -> i32:\n    return x + 1\nfn main():\n    mut a: [i32, 4] = [1, 2, 3, 4]\n    simd loop i in 0..4:\n        a[i] = helper(a[i])\n",
+        "data.simd-loop",
+    );
+}

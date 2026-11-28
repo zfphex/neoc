@@ -35,6 +35,48 @@ pub enum V128Lane {
     F64x2,
 }
 
+impl V128Lane {
+    #[inline]
+    pub const fn lanes(self) -> usize {
+        match self {
+            Self::I8x16 => 16,
+            Self::I16x8 => 8,
+            Self::I32x4 | Self::F32x4 => 4,
+            Self::I64x2 | Self::F64x2 => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn elem_bytes(self) -> usize {
+        16 / self.lanes()
+    }
+
+    #[inline]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32x4 | Self::F64x2)
+    }
+
+    #[inline]
+    pub const fn int_mask_lane(self) -> Self {
+        match self {
+            Self::I8x16 => Self::I8x16,
+            Self::I16x8 => Self::I16x8,
+            Self::I32x4 | Self::F32x4 => Self::I32x4,
+            Self::I64x2 | Self::F64x2 => Self::I64x2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VReduceOp {
+    Sum,
+    Prod,
+    Min,
+    Max,
+    BitOr,
+    BitAnd,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum IrType {
     #[default]
@@ -250,6 +292,43 @@ pub enum Op {
     VCmp(ICmpCond, ValueId, ValueId),
     /// Deterministic tree horizontal sum of 4x `f32` or 4x `i32` lanes.
     VReduceAdd(ValueId),
+    /// Lane-wise unary negation.
+    VNeg(ValueId),
+    /// 128-bit bitwise AND / OR / XOR / NOT.
+    VAnd(ValueId, ValueId),
+    VOr(ValueId, ValueId),
+    VXor(ValueId, ValueId),
+    VNot(ValueId),
+    /// Lane-wise min / max (`unsigned` applies to integer lanes).
+    VMin(ValueId, ValueId, bool),
+    VMax(ValueId, ValueId, bool),
+    /// `[base + 0, base + 1, ..., base + lanes - 1]` for tail masking and index expressions.
+    VStep(ValueId),
+    /// Partial load of `lanes * src_bytes` bytes with zero/sign extension to `inst.ty`.
+    VLoadExtend {
+        ptr: ValueId,
+        offset: i32,
+        src_bytes: u8,
+        signed: bool,
+    },
+    /// Narrow each lane of `val` to `dst_bytes` and store `lanes * dst_bytes` bytes.
+    VTruncStore {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+        dst_bytes: u8,
+    },
+    /// Lane-wise numeric conversion preserving lane count (`I32x4 <-> F32x4`, `I64x2 <-> F64x2`).
+    VCast {
+        val: ValueId,
+        signed: bool,
+    },
+    /// Deterministic tree reduction across all lanes of `val`.
+    VReduce {
+        op: VReduceOp,
+        val: ValueId,
+        unsigned: bool,
+    },
 
     // Calls, Multi-Return Reads & Traps
     Call {
@@ -467,8 +546,14 @@ impl IrFunc {
             | Op::FloatCast(a)
             | Op::Load { ptr: a, .. }
             | Op::VLoad { ptr: a, .. }
+            | Op::VLoadExtend { ptr: a, .. }
             | Op::VSplat(a)
-            | Op::VReduceAdd(a) => f(a),
+            | Op::VNeg(a)
+            | Op::VNot(a)
+            | Op::VStep(a)
+            | Op::VCast { val: a, .. }
+            | Op::VReduceAdd(a)
+            | Op::VReduce { val: a, .. } => f(a),
             Op::Add(a, b)
             | Op::Sub(a, b)
             | Op::Mul(a, b)
@@ -497,6 +582,7 @@ impl IrFunc {
             | Op::Store { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
+            | Op::VTruncStore { ptr: a, val: b, .. }
             | Op::VAdd(a, b)
             | Op::VSub(a, b)
             | Op::VMul(a, b)
@@ -505,6 +591,11 @@ impl IrFunc {
             | Op::VSAddSat(a, b)
             | Op::VUSubSat(a, b)
             | Op::VSSubSat(a, b)
+            | Op::VAnd(a, b)
+            | Op::VOr(a, b)
+            | Op::VXor(a, b)
+            | Op::VMin(a, b, _)
+            | Op::VMax(a, b, _)
             | Op::VEq(a, b)
             | Op::VCmp(_, a, b) => {
                 f(a);
@@ -1218,8 +1309,26 @@ fn interp_call(
                         0
                     }
                     Op::VSplat(a) => {
-                        let u = vals[a.0 as usize] as u32;
-                        vecs[inst.dst.0 as usize] = [u; 4];
+                        let raw = vals[a.0 as usize] as u64;
+                        let out = match inst.ty {
+                            IrType::V128(V128Lane::I8x16) => {
+                                let b = raw as u8;
+                                let w = u32::from_le_bytes([b, b, b, b]);
+                                [w; 4]
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                let h = (raw as u16).to_le_bytes();
+                                let w = u32::from_le_bytes([h[0], h[1], h[0], h[1]]);
+                                [w; 4]
+                            }
+                            IrType::V128(V128Lane::I64x2 | V128Lane::F64x2) => {
+                                let lo = raw as u32;
+                                let hi = (raw >> 32) as u32;
+                                [lo, hi, lo, hi]
+                            }
+                            _ => [raw as u32; 4],
+                        };
+                        vecs[inst.dst.0 as usize] = out;
                         0
                     }
                     Op::VAdd(a, b)
@@ -1248,6 +1357,44 @@ fn interp_call(
                                     out[k] = r.to_bits();
                                 }
                             }
+                            IrType::V128(V128Lane::F64x2) => {
+                                for k in 0..2 {
+                                    let x = f64::from_bits(
+                                        (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32),
+                                    );
+                                    let y = f64::from_bits(
+                                        (lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32),
+                                    );
+                                    let r = match inst.op {
+                                        Op::VAdd(..) => x + y,
+                                        Op::VSub(..) => x - y,
+                                        Op::VMul(..) => x * y,
+                                        Op::VDiv(..) => x / y,
+                                        _ => 0.0,
+                                    };
+                                    let rb = r.to_bits();
+                                    out[k * 2] = rb as u32;
+                                    out[k * 2 + 1] = (rb >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I64x2) => {
+                                for k in 0..2 {
+                                    let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
+                                    let y = (lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32);
+                                    let r = match inst.op {
+                                        Op::VAdd(..) => x.wrapping_add(y),
+                                        Op::VSub(..) => x.wrapping_sub(y),
+                                        Op::VMul(..) => x.wrapping_mul(y),
+                                        Op::VUAddSat(..) => x.saturating_add(y),
+                                        Op::VUSubSat(..) => x.saturating_sub(y),
+                                        Op::VSAddSat(..) => (x as i64).saturating_add(y as i64) as u64,
+                                        Op::VSSubSat(..) => (x as i64).saturating_sub(y as i64) as u64,
+                                        _ => 0,
+                                    };
+                                    out[k * 2] = r as u32;
+                                    out[k * 2 + 1] = (r >> 32) as u32;
+                                }
+                            }
                             IrType::V128(V128Lane::I8x16) => {
                                 for k in 0..4 {
                                     let ba = la[k].to_le_bytes();
@@ -1257,6 +1404,7 @@ fn interp_call(
                                         bo[j] = match inst.op {
                                             Op::VAdd(..) => ba[j].wrapping_add(bb[j]),
                                             Op::VSub(..) => ba[j].wrapping_sub(bb[j]),
+                                            Op::VMul(..) => ba[j].wrapping_mul(bb[j]),
                                             Op::VUAddSat(..) => ba[j].saturating_add(bb[j]),
                                             Op::VUSubSat(..) => ba[j].saturating_sub(bb[j]),
                                             Op::VSAddSat(..) => {
@@ -1282,6 +1430,7 @@ fn interp_call(
                                         let r = match inst.op {
                                             Op::VAdd(..) => x.wrapping_add(y),
                                             Op::VSub(..) => x.wrapping_sub(y),
+                                            Op::VMul(..) => x.wrapping_mul(y),
                                             Op::VUAddSat(..) => x.saturating_add(y),
                                             Op::VUSubSat(..) => x.saturating_sub(y),
                                             Op::VSAddSat(..) => {
@@ -1325,37 +1474,136 @@ fn interp_call(
                     Op::VCmp(cc, a, b) => {
                         let la = vecs[a.0 as usize];
                         let lb = vecs[b.0 as usize];
-                        let is_f32 = matches!(func.val_ty(a), IrType::V128(V128Lane::F32x4));
                         let mut out = [0u32; 4];
-                        for k in 0..4 {
-                            let ok = if is_f32 {
-                                let x = f32::from_bits(la[k]);
-                                let y = f32::from_bits(lb[k]);
-                                match cc {
-                                    ICmpCond::Eq => x == y,
-                                    ICmpCond::Ne => x != y,
-                                    ICmpCond::Slt | ICmpCond::Ult => x < y,
-                                    ICmpCond::Sle | ICmpCond::Ule => x <= y,
-                                    ICmpCond::Sgt | ICmpCond::Ugt => x > y,
-                                    ICmpCond::Sge | ICmpCond::Uge => x >= y,
+                        match func.val_ty(a) {
+                            IrType::V128(V128Lane::F32x4) => {
+                                for k in 0..4 {
+                                    let x = f32::from_bits(la[k]);
+                                    let y = f32::from_bits(lb[k]);
+                                    let ok = match cc {
+                                        ICmpCond::Eq => x == y,
+                                        ICmpCond::Ne => x != y,
+                                        ICmpCond::Slt | ICmpCond::Ult => x < y,
+                                        ICmpCond::Sle | ICmpCond::Ule => x <= y,
+                                        ICmpCond::Sgt | ICmpCond::Ugt => x > y,
+                                        ICmpCond::Sge | ICmpCond::Uge => x >= y,
+                                    };
+                                    out[k] = if ok { u32::MAX } else { 0 };
                                 }
-                            } else {
-                                let x = la[k] as i32;
-                                let y = lb[k] as i32;
-                                match cc {
-                                    ICmpCond::Eq => x == y,
-                                    ICmpCond::Ne => x != y,
-                                    ICmpCond::Slt => x < y,
-                                    ICmpCond::Sle => x <= y,
-                                    ICmpCond::Sgt => x > y,
-                                    ICmpCond::Sge => x >= y,
-                                    ICmpCond::Ult => (x as u32) < (y as u32),
-                                    ICmpCond::Ule => (x as u32) <= (y as u32),
-                                    ICmpCond::Ugt => (x as u32) > (y as u32),
-                                    ICmpCond::Uge => (x as u32) >= (y as u32),
+                            }
+                            IrType::V128(V128Lane::F64x2) => {
+                                for k in 0..2 {
+                                    let x = f64::from_bits(
+                                        (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32),
+                                    );
+                                    let y = f64::from_bits(
+                                        (lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32),
+                                    );
+                                    let ok = match cc {
+                                        ICmpCond::Eq => x == y,
+                                        ICmpCond::Ne => x != y,
+                                        ICmpCond::Slt | ICmpCond::Ult => x < y,
+                                        ICmpCond::Sle | ICmpCond::Ule => x <= y,
+                                        ICmpCond::Sgt | ICmpCond::Ugt => x > y,
+                                        ICmpCond::Sge | ICmpCond::Uge => x >= y,
+                                    };
+                                    let m = if ok { u32::MAX } else { 0 };
+                                    out[k * 2] = m;
+                                    out[k * 2 + 1] = m;
                                 }
-                            };
-                            out[k] = if ok { u32::MAX } else { 0 };
+                            }
+                            IrType::V128(V128Lane::I64x2) => {
+                                for k in 0..2 {
+                                    let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
+                                    let y = (lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32);
+                                    let ok = match cc {
+                                        ICmpCond::Eq => x == y,
+                                        ICmpCond::Ne => x != y,
+                                        ICmpCond::Slt => (x as i64) < (y as i64),
+                                        ICmpCond::Sle => (x as i64) <= (y as i64),
+                                        ICmpCond::Sgt => (x as i64) > (y as i64),
+                                        ICmpCond::Sge => (x as i64) >= (y as i64),
+                                        ICmpCond::Ult => x < y,
+                                        ICmpCond::Ule => x <= y,
+                                        ICmpCond::Ugt => x > y,
+                                        ICmpCond::Uge => x >= y,
+                                    };
+                                    let m = if ok { u32::MAX } else { 0 };
+                                    out[k * 2] = m;
+                                    out[k * 2 + 1] = m;
+                                }
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                for k in 0..4 {
+                                    let ba = la[k].to_le_bytes();
+                                    let bb = lb[k].to_le_bytes();
+                                    let mut bo = [0u8; 4];
+                                    for j in 0..2 {
+                                        let x = u16::from_le_bytes([ba[j * 2], ba[j * 2 + 1]]);
+                                        let y = u16::from_le_bytes([bb[j * 2], bb[j * 2 + 1]]);
+                                        let ok = match cc {
+                                            ICmpCond::Eq => x == y,
+                                            ICmpCond::Ne => x != y,
+                                            ICmpCond::Slt => (x as i16) < (y as i16),
+                                            ICmpCond::Sle => (x as i16) <= (y as i16),
+                                            ICmpCond::Sgt => (x as i16) > (y as i16),
+                                            ICmpCond::Sge => (x as i16) >= (y as i16),
+                                            ICmpCond::Ult => x < y,
+                                            ICmpCond::Ule => x <= y,
+                                            ICmpCond::Ugt => x > y,
+                                            ICmpCond::Uge => x >= y,
+                                        };
+                                        let m = if ok { 0xFF } else { 0 };
+                                        bo[j * 2] = m;
+                                        bo[j * 2 + 1] = m;
+                                    }
+                                    out[k] = u32::from_le_bytes(bo);
+                                }
+                            }
+                            IrType::V128(V128Lane::I8x16) => {
+                                for k in 0..4 {
+                                    let ba = la[k].to_le_bytes();
+                                    let bb = lb[k].to_le_bytes();
+                                    let mut bo = [0u8; 4];
+                                    for j in 0..4 {
+                                        let x = ba[j];
+                                        let y = bb[j];
+                                        let ok = match cc {
+                                            ICmpCond::Eq => x == y,
+                                            ICmpCond::Ne => x != y,
+                                            ICmpCond::Slt => (x as i8) < (y as i8),
+                                            ICmpCond::Sle => (x as i8) <= (y as i8),
+                                            ICmpCond::Sgt => (x as i8) > (y as i8),
+                                            ICmpCond::Sge => (x as i8) >= (y as i8),
+                                            ICmpCond::Ult => x < y,
+                                            ICmpCond::Ule => x <= y,
+                                            ICmpCond::Ugt => x > y,
+                                            ICmpCond::Uge => x >= y,
+                                        };
+                                        bo[j] = if ok { 0xFF } else { 0 };
+                                    }
+                                    out[k] = u32::from_le_bytes(bo);
+                                }
+                            }
+                            _ => {
+                                for k in 0..4 {
+                                    let x = la[k];
+                                    let y = lb[k];
+                                    let ok = match cc {
+                                        ICmpCond::Eq => x == y,
+                                        ICmpCond::Ne => x != y,
+                                        ICmpCond::Slt => (x as i32) < (y as i32),
+                                        ICmpCond::Sle => (x as i32) <= (y as i32),
+                                        ICmpCond::Sgt => (x as i32) > (y as i32),
+                                        ICmpCond::Sge => (x as i32) >= (y as i32),
+                                        ICmpCond::Ult => x < y,
+                                        ICmpCond::Ule => x <= y,
+                                        ICmpCond::Ugt => x > y,
+                                        ICmpCond::Uge => x >= y,
+                                    };
+                                    out[k] = if ok { u32::MAX } else { 0 };
+                                }
+                            }
                         }
                         vecs[inst.dst.0 as usize] = out;
                         0
@@ -1371,6 +1619,354 @@ fn interp_call(
                         vecs[inst.dst.0 as usize] = out;
                         0
                     }
+                    Op::VNeg(a) => {
+                        let la = vecs[a.0 as usize];
+                        let mut out = [0u32; 4];
+                        match inst.ty {
+                            IrType::V128(V128Lane::F32x4) => {
+                                for k in 0..4 {
+                                    out[k] = (-f32::from_bits(la[k])).to_bits();
+                                }
+                            }
+                            IrType::V128(V128Lane::F64x2) => {
+                                for k in 0..2 {
+                                    let x = f64::from_bits(
+                                        (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32),
+                                    );
+                                    let rb = (-x).to_bits();
+                                    out[k * 2] = rb as u32;
+                                    out[k * 2 + 1] = (rb >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I64x2) => {
+                                for k in 0..2 {
+                                    let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
+                                    let r = (x as i64).wrapping_neg() as u64;
+                                    out[k * 2] = r as u32;
+                                    out[k * 2 + 1] = (r >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                for k in 0..4 {
+                                    let ba = la[k].to_le_bytes();
+                                    let mut bo = [0u8; 4];
+                                    for j in 0..2 {
+                                        let x = u16::from_le_bytes([ba[j * 2], ba[j * 2 + 1]]);
+                                        let rb = (x as i16).wrapping_neg().to_le_bytes();
+                                        bo[j * 2] = rb[0];
+                                        bo[j * 2 + 1] = rb[1];
+                                    }
+                                    out[k] = u32::from_le_bytes(bo);
+                                }
+                            }
+                            IrType::V128(V128Lane::I8x16) => {
+                                for k in 0..4 {
+                                    let ba = la[k].to_le_bytes();
+                                    let mut bo = [0u8; 4];
+                                    for j in 0..4 {
+                                        bo[j] = (ba[j] as i8).wrapping_neg() as u8;
+                                    }
+                                    out[k] = u32::from_le_bytes(bo);
+                                }
+                            }
+                            _ => {
+                                for k in 0..4 {
+                                    out[k] = (la[k] as i32).wrapping_neg() as u32;
+                                }
+                            }
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VAnd(a, b) => {
+                        let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
+                        vecs[inst.dst.0 as usize] = [
+                            la[0] & lb[0],
+                            la[1] & lb[1],
+                            la[2] & lb[2],
+                            la[3] & lb[3],
+                        ];
+                        0
+                    }
+                    Op::VOr(a, b) => {
+                        let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
+                        vecs[inst.dst.0 as usize] = [
+                            la[0] | lb[0],
+                            la[1] | lb[1],
+                            la[2] | lb[2],
+                            la[3] | lb[3],
+                        ];
+                        0
+                    }
+                    Op::VXor(a, b) => {
+                        let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
+                        vecs[inst.dst.0 as usize] = [
+                            la[0] ^ lb[0],
+                            la[1] ^ lb[1],
+                            la[2] ^ lb[2],
+                            la[3] ^ lb[3],
+                        ];
+                        0
+                    }
+                    Op::VNot(a) => {
+                        let la = vecs[a.0 as usize];
+                        vecs[inst.dst.0 as usize] = [!la[0], !la[1], !la[2], !la[3]];
+                        0
+                    }
+                    Op::VMin(a, b, unsigned) | Op::VMax(a, b, unsigned) => {
+                        let is_min = matches!(inst.op, Op::VMin(..));
+                        let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
+                        let mut out = [0u32; 4];
+                        match inst.ty {
+                            IrType::V128(V128Lane::F32x4) => {
+                                for k in 0..4 {
+                                    let (x, y) = (f32::from_bits(la[k]), f32::from_bits(lb[k]));
+                                    out[k] = (if is_min { x.min(y) } else { x.max(y) }).to_bits();
+                                }
+                            }
+                            IrType::V128(V128Lane::F64x2) => {
+                                for k in 0..2 {
+                                    let x = f64::from_bits(
+                                        (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32),
+                                    );
+                                    let y = f64::from_bits(
+                                        (lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32),
+                                    );
+                                    let rb = (if is_min { x.min(y) } else { x.max(y) }).to_bits();
+                                    out[k * 2] = rb as u32;
+                                    out[k * 2 + 1] = (rb >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I64x2) => {
+                                for k in 0..2 {
+                                    let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
+                                    let y = (lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32);
+                                    let r = match (is_min, unsigned) {
+                                        (true, true) => x.min(y),
+                                        (false, true) => x.max(y),
+                                        (true, false) => (x as i64).min(y as i64) as u64,
+                                        (false, false) => (x as i64).max(y as i64) as u64,
+                                    };
+                                    out[k * 2] = r as u32;
+                                    out[k * 2 + 1] = (r >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                for k in 0..4 {
+                                    let (ba, bb) = (la[k].to_le_bytes(), lb[k].to_le_bytes());
+                                    let mut bo = [0u8; 4];
+                                    for j in 0..2 {
+                                        let x = u16::from_le_bytes([ba[j * 2], ba[j * 2 + 1]]);
+                                        let y = u16::from_le_bytes([bb[j * 2], bb[j * 2 + 1]]);
+                                        let r = match (is_min, unsigned) {
+                                            (true, true) => x.min(y),
+                                            (false, true) => x.max(y),
+                                            (true, false) => (x as i16).min(y as i16) as u16,
+                                            (false, false) => (x as i16).max(y as i16) as u16,
+                                        };
+                                        let rb = r.to_le_bytes();
+                                        bo[j * 2] = rb[0];
+                                        bo[j * 2 + 1] = rb[1];
+                                    }
+                                    out[k] = u32::from_le_bytes(bo);
+                                }
+                            }
+                            IrType::V128(V128Lane::I8x16) => {
+                                for k in 0..4 {
+                                    let (ba, bb) = (la[k].to_le_bytes(), lb[k].to_le_bytes());
+                                    let mut bo = [0u8; 4];
+                                    for j in 0..4 {
+                                        let (x, y) = (ba[j], bb[j]);
+                                        bo[j] = match (is_min, unsigned) {
+                                            (true, true) => x.min(y),
+                                            (false, true) => x.max(y),
+                                            (true, false) => (x as i8).min(y as i8) as u8,
+                                            (false, false) => (x as i8).max(y as i8) as u8,
+                                        };
+                                    }
+                                    out[k] = u32::from_le_bytes(bo);
+                                }
+                            }
+                            _ => {
+                                for k in 0..4 {
+                                    let (x, y) = (la[k], lb[k]);
+                                    out[k] = match (is_min, unsigned) {
+                                        (true, true) => x.min(y),
+                                        (false, true) => x.max(y),
+                                        (true, false) => (x as i32).min(y as i32) as u32,
+                                        (false, false) => (x as i32).max(y as i32) as u32,
+                                    };
+                                }
+                            }
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VStep(base) => {
+                        let b = vals[base.0 as usize] as u64;
+                        let mut out = [0u32; 4];
+                        match inst.ty {
+                            IrType::V128(V128Lane::I64x2) => {
+                                for k in 0..2 {
+                                    let v = b.wrapping_add(k as u64);
+                                    out[k * 2] = v as u32;
+                                    out[k * 2 + 1] = (v >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                let mut bytes = [0u8; 16];
+                                for k in 0..8 {
+                                    let v = (b as u16).wrapping_add(k as u16).to_le_bytes();
+                                    bytes[k * 2] = v[0];
+                                    bytes[k * 2 + 1] = v[1];
+                                }
+                                for k in 0..4 {
+                                    out[k] = u32::from_le_bytes(
+                                        bytes[k * 4..k * 4 + 4].try_into().unwrap(),
+                                    );
+                                }
+                            }
+                            IrType::V128(V128Lane::I8x16) => {
+                                let mut bytes = [0u8; 16];
+                                for k in 0..16 {
+                                    bytes[k] = (b as u8).wrapping_add(k as u8);
+                                }
+                                for k in 0..4 {
+                                    out[k] = u32::from_le_bytes(
+                                        bytes[k * 4..k * 4 + 4].try_into().unwrap(),
+                                    );
+                                }
+                            }
+                            _ => {
+                                for k in 0..4 {
+                                    out[k] = (b as u32).wrapping_add(k as u32);
+                                }
+                            }
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VLoadExtend {
+                        ptr,
+                        offset,
+                        src_bytes,
+                        signed,
+                    } => {
+                        let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let IrType::V128(lane) = inst.ty else {
+                            return Err("VLoadExtend requires V128 result".into());
+                        };
+                        let n = lane.lanes();
+                        let sb = src_bytes as usize;
+                        let mut bytes = [0u8; 16];
+                        let db = lane.elem_bytes();
+                        for k in 0..n {
+                            let off = addr + k * sb;
+                            let v64: u64 = match (sb, signed) {
+                                (1, false) => mem[off] as u64,
+                                (1, true) => (mem[off] as i8) as i64 as u64,
+                                (2, false) => u16::from_le_bytes([mem[off], mem[off + 1]]) as u64,
+                                (2, true) => {
+                                    i16::from_le_bytes([mem[off], mem[off + 1]]) as i64 as u64
+                                }
+                                (4, false) => {
+                                    u32::from_le_bytes(mem[off..off + 4].try_into().unwrap()) as u64
+                                }
+                                (4, true) => {
+                                    i32::from_le_bytes(mem[off..off + 4].try_into().unwrap())
+                                        as i64 as u64
+                                }
+                                _ => 0,
+                            };
+                            bytes[k * db..k * db + db].copy_from_slice(&v64.to_le_bytes()[..db]);
+                        }
+                        let mut out = [0u32; 4];
+                        for k in 0..4 {
+                            out[k] = u32::from_le_bytes(bytes[k * 4..k * 4 + 4].try_into().unwrap());
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VTruncStore {
+                        ptr,
+                        offset,
+                        val,
+                        dst_bytes,
+                    } => {
+                        let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let IrType::V128(lane) = func.val_ty(val) else {
+                            return Err("VTruncStore requires V128 value".into());
+                        };
+                        let n = lane.lanes();
+                        let sb = lane.elem_bytes();
+                        let db = dst_bytes as usize;
+                        let lv = vecs[val.0 as usize];
+                        let mut src = [0u8; 16];
+                        for k in 0..4 {
+                            src[k * 4..k * 4 + 4].copy_from_slice(&lv[k].to_le_bytes());
+                        }
+                        for k in 0..n {
+                            let off = addr + k * db;
+                            mem[off..off + db].copy_from_slice(&src[k * sb..k * sb + db]);
+                        }
+                        0
+                    }
+                    Op::VCast { val, signed } => {
+                        let lv = vecs[val.0 as usize];
+                        let mut out = [0u32; 4];
+                        match (func.val_ty(val), inst.ty) {
+                            (IrType::V128(V128Lane::I32x4), IrType::V128(V128Lane::F32x4)) => {
+                                for k in 0..4 {
+                                    let f = if signed {
+                                        (lv[k] as i32) as f32
+                                    } else {
+                                        lv[k] as f32
+                                    };
+                                    out[k] = f.to_bits();
+                                }
+                            }
+                            (IrType::V128(V128Lane::F32x4), IrType::V128(V128Lane::I32x4)) => {
+                                for k in 0..4 {
+                                    let f = f32::from_bits(lv[k]);
+                                    out[k] = if signed {
+                                        (f as i32) as u32
+                                    } else {
+                                        f as u32
+                                    };
+                                }
+                            }
+                            (IrType::V128(V128Lane::I64x2), IrType::V128(V128Lane::F64x2)) => {
+                                for k in 0..2 {
+                                    let u = (lv[k * 2] as u64) | ((lv[k * 2 + 1] as u64) << 32);
+                                    let f = if signed {
+                                        (u as i64) as f64
+                                    } else {
+                                        u as f64
+                                    };
+                                    let rb = f.to_bits();
+                                    out[k * 2] = rb as u32;
+                                    out[k * 2 + 1] = (rb >> 32) as u32;
+                                }
+                            }
+                            (IrType::V128(V128Lane::F64x2), IrType::V128(V128Lane::I64x2)) => {
+                                for k in 0..2 {
+                                    let f = f64::from_bits(
+                                        (lv[k * 2] as u64) | ((lv[k * 2 + 1] as u64) << 32),
+                                    );
+                                    let u = if signed {
+                                        (f as i64) as u64
+                                    } else {
+                                        f as u64
+                                    };
+                                    out[k * 2] = u as u32;
+                                    out[k * 2 + 1] = (u >> 32) as u32;
+                                }
+                            }
+                            _ => out = lv,
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
                     Op::VReduceAdd(a) => {
                         let la = vecs[a.0 as usize];
                         if inst.ty == IrType::F32 {
@@ -1382,6 +1978,150 @@ fn interp_call(
                             let s01 = (la[0] as i32).wrapping_add(la[1] as i32);
                             let s23 = (la[2] as i32).wrapping_add(la[3] as i32);
                             s01.wrapping_add(s23) as u32 as i64
+                        }
+                    }
+                    Op::VReduce { op, val, unsigned } => {
+                        let la = vecs[val.0 as usize];
+                        match func.val_ty(val) {
+                            IrType::V128(V128Lane::F32x4) => {
+                                let combine = |x: f32, y: f32| match op {
+                                    VReduceOp::Sum => x + y,
+                                    VReduceOp::Prod => x * y,
+                                    VReduceOp::Min => x.min(y),
+                                    VReduceOp::Max => x.max(y),
+                                    _ => x,
+                                };
+                                let a01 = combine(f32::from_bits(la[0]), f32::from_bits(la[1]));
+                                let a23 = combine(f32::from_bits(la[2]), f32::from_bits(la[3]));
+                                combine(a01, a23).to_bits() as u64 as i64
+                            }
+                            IrType::V128(V128Lane::F64x2) => {
+                                let x = f64::from_bits((la[0] as u64) | ((la[1] as u64) << 32));
+                                let y = f64::from_bits((la[2] as u64) | ((la[3] as u64) << 32));
+                                let r = match op {
+                                    VReduceOp::Sum => x + y,
+                                    VReduceOp::Prod => x * y,
+                                    VReduceOp::Min => x.min(y),
+                                    VReduceOp::Max => x.max(y),
+                                    _ => x,
+                                };
+                                r.to_bits() as i64
+                            }
+                            IrType::V128(V128Lane::I64x2) => {
+                                let x = (la[0] as u64) | ((la[1] as u64) << 32);
+                                let y = (la[2] as u64) | ((la[3] as u64) << 32);
+                                let r = match op {
+                                    VReduceOp::Sum => x.wrapping_add(y),
+                                    VReduceOp::Prod => x.wrapping_mul(y),
+                                    VReduceOp::Min => {
+                                        if unsigned {
+                                            x.min(y)
+                                        } else {
+                                            (x as i64).min(y as i64) as u64
+                                        }
+                                    }
+                                    VReduceOp::Max => {
+                                        if unsigned {
+                                            x.max(y)
+                                        } else {
+                                            (x as i64).max(y as i64) as u64
+                                        }
+                                    }
+                                    VReduceOp::BitOr => x | y,
+                                    VReduceOp::BitAnd => x & y,
+                                };
+                                r as i64
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                let mut lanes = [0u16; 8];
+                                for k in 0..4 {
+                                    let b = la[k].to_le_bytes();
+                                    lanes[k * 2] = u16::from_le_bytes([b[0], b[1]]);
+                                    lanes[k * 2 + 1] = u16::from_le_bytes([b[2], b[3]]);
+                                }
+                                let combine = |x: u16, y: u16| match op {
+                                    VReduceOp::Sum => x.wrapping_add(y),
+                                    VReduceOp::Prod => x.wrapping_mul(y),
+                                    VReduceOp::Min => {
+                                        if unsigned {
+                                            x.min(y)
+                                        } else {
+                                            (x as i16).min(y as i16) as u16
+                                        }
+                                    }
+                                    VReduceOp::Max => {
+                                        if unsigned {
+                                            x.max(y)
+                                        } else {
+                                            (x as i16).max(y as i16) as u16
+                                        }
+                                    }
+                                    VReduceOp::BitOr => x | y,
+                                    VReduceOp::BitAnd => x & y,
+                                };
+                                let mut cur = lanes.to_vec();
+                                while cur.len() > 1 {
+                                    cur = cur.chunks(2).map(|c| combine(c[0], c[1])).collect();
+                                }
+                                cur[0] as i64
+                            }
+                            IrType::V128(V128Lane::I8x16) => {
+                                let mut lanes = [0u8; 16];
+                                for k in 0..4 {
+                                    let b = la[k].to_le_bytes();
+                                    lanes[k * 4..k * 4 + 4].copy_from_slice(&b);
+                                }
+                                let combine = |x: u8, y: u8| match op {
+                                    VReduceOp::Sum => x.wrapping_add(y),
+                                    VReduceOp::Prod => x.wrapping_mul(y),
+                                    VReduceOp::Min => {
+                                        if unsigned {
+                                            x.min(y)
+                                        } else {
+                                            (x as i8).min(y as i8) as u8
+                                        }
+                                    }
+                                    VReduceOp::Max => {
+                                        if unsigned {
+                                            x.max(y)
+                                        } else {
+                                            (x as i8).max(y as i8) as u8
+                                        }
+                                    }
+                                    VReduceOp::BitOr => x | y,
+                                    VReduceOp::BitAnd => x & y,
+                                };
+                                let mut cur = lanes.to_vec();
+                                while cur.len() > 1 {
+                                    cur = cur.chunks(2).map(|c| combine(c[0], c[1])).collect();
+                                }
+                                cur[0] as i64
+                            }
+                            _ => {
+                                let combine = |x: u32, y: u32| match op {
+                                    VReduceOp::Sum => x.wrapping_add(y),
+                                    VReduceOp::Prod => x.wrapping_mul(y),
+                                    VReduceOp::Min => {
+                                        if unsigned {
+                                            x.min(y)
+                                        } else {
+                                            (x as i32).min(y as i32) as u32
+                                        }
+                                    }
+                                    VReduceOp::Max => {
+                                        if unsigned {
+                                            x.max(y)
+                                        } else {
+                                            (x as i32).max(y as i32) as u32
+                                        }
+                                    }
+                                    VReduceOp::BitOr => x | y,
+                                    VReduceOp::BitAnd => x & y,
+                                };
+                                let a01 = combine(la[0], la[1]);
+                                let a23 = combine(la[2], la[3]);
+                                combine(a01, a23) as i64
+                            }
                         }
                     }
                     Op::Call { target_fn, args } => {

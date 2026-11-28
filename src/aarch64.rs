@@ -779,6 +779,49 @@ impl<'a> Arm64Enc<'a> {
     pub fn addp_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4EA0_BC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
     }
+    pub fn fadd_2d(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
+        self.emit(0x4E60_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn fsub_2d(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
+        self.emit(0x4EE0_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn fmul_2d(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
+        self.emit(0x6E60_DC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn fdiv_2d(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
+        self.emit(0x6E60_FC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn and_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
+        self.emit(0x4E20_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn bic_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
+        self.emit(0x4E60_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn orr_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
+        self.emit(0x4EA0_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn eor_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
+        self.emit(0x6E20_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn not_16b(&mut self, rd: Fpr, rn: Fpr) {
+        self.emit(0x6E20_5800 | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn dup_vec_gp(&mut self, imm5: u32, rd: Fpr, rn: Gpr) {
+        self.emit(0x4E00_0C00 | (imm5 << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn dup_vec_elem0(&mut self, imm5: u32, rd: Fpr, rn: Fpr) {
+        self.emit(0x4E00_0400 | (imm5 << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn ins_gp(&mut self, imm5: u32, rd: Fpr, rn: Gpr) {
+        self.emit(0x4E00_1C00 | (imm5 << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn umov_gp(&mut self, q: bool, imm5: u32, rd: Gpr, rn: Fpr) {
+        let base = if q { 0x4E00_3C00 } else { 0x0E00_3C00 };
+        self.emit(base | (imm5 << 16) | (rn.enc() << 5) | rd.enc());
+    }
+    pub fn ext_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr, imm4: u32) {
+        self.emit(0x6E00_0000 | (rm.enc() << 16) | ((imm4 & 0xF) << 11) | (rn.enc() << 5) | rd.enc());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,7 +1380,7 @@ fn compute_arm64_sp_adjust(alloc: &RegAllocation, frame: &FramePlan) -> u32 {
 }
 
 fn arm64_callee_save_base(alloc: &RegAllocation, frame: &FramePlan) -> u32 {
-    ((frame.spill_base + (alloc.num_spills as u32) * 8) + 15) & !15
+    ((frame.spill_base + (alloc.num_spills as u32) * frame.spill_stride) + 15) & !15
 }
 
 fn emit_arm64_sp_sub(e: &mut Arm64Enc<'_>, sp_adjust: u32) {
@@ -2131,10 +2174,11 @@ fn emit_arm64_inst(
             } else {
                 Arm64Enc::new(buf).ldur_q(fd, rp, offset as i16);
             }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
         Op::VStore { ptr, offset, val } => {
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
-            let fv = load_fp_reg(loc_of(val), FS0, true, frame, buf);
+            let fv = load_v128_reg(loc_of(val), FS0, frame, buf);
             if offset >= 0 && offset % 16 == 0 {
                 Arm64Enc::new(buf).str_q_uoff(fv, rp, offset as u32);
             } else {
@@ -2143,13 +2187,20 @@ fn emit_arm64_inst(
         }
         Op::VSplat(a) => {
             let fd = dst_fp_reg(dst_loc, FS0);
+            let imm5 = match inst.ty {
+                IrType::V128(V128Lane::I8x16) => 1u32,
+                IrType::V128(V128Lane::I16x8) => 2u32,
+                IrType::V128(V128Lane::I64x2 | V128Lane::F64x2) => 8u32,
+                _ => 4u32,
+            };
             if func.val_ty(a).is_float() {
-                let fa = load_fp_reg(loc_of(a), FS0, false, frame, buf);
-                Arm64Enc::new(buf).dup_4s_elem0(fd, fa);
+                let fa = load_fp_reg(loc_of(a), FS0, func.val_ty(a) == IrType::F64, frame, buf);
+                Arm64Enc::new(buf).dup_vec_elem0(imm5, fd, fa);
             } else {
-                let ra = load_gp_reg(loc_of(a), S0, false, frame, buf);
-                Arm64Enc::new(buf).dup_4s_gp(fd, ra);
+                let ra = load_gp_reg(loc_of(a), S0, func.val_ty(a).is_64(), frame, buf);
+                Arm64Enc::new(buf).dup_vec_gp(imm5, fd, ra);
             }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
         Op::VAdd(a, b)
         | Op::VSub(a, b)
@@ -2159,8 +2210,8 @@ fn emit_arm64_inst(
         | Op::VSAddSat(a, b)
         | Op::VUSubSat(a, b)
         | Op::VSSubSat(a, b) => {
-            let fa = load_fp_reg(loc_of(a), FS0, true, frame, buf);
-            let fb = load_fp_reg(loc_of(b), FS1, true, frame, buf);
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fb = load_v128_reg(loc_of(b), FS1, frame, buf);
             let fd = dst_fp_reg(dst_loc, FS0);
             let mut e = Arm64Enc::new(buf);
             let sz_bits: u32 = match inst.ty {
@@ -2175,6 +2226,10 @@ fn emit_arm64_inst(
                 (Op::VSub(..), IrType::V128(V128Lane::F32x4)) => e.fsub_4s(fd, fa, fb),
                 (Op::VMul(..), IrType::V128(V128Lane::F32x4)) => e.fmul_4s(fd, fa, fb),
                 (Op::VDiv(..), IrType::V128(V128Lane::F32x4)) => e.fdiv_4s(fd, fa, fb),
+                (Op::VAdd(..), IrType::V128(V128Lane::F64x2)) => e.fadd_2d(fd, fa, fb),
+                (Op::VSub(..), IrType::V128(V128Lane::F64x2)) => e.fsub_2d(fd, fa, fb),
+                (Op::VMul(..), IrType::V128(V128Lane::F64x2)) => e.fmul_2d(fd, fa, fb),
+                (Op::VDiv(..), IrType::V128(V128Lane::F64x2)) => e.fdiv_2d(fd, fa, fb),
                 // ADD Vd.<T>, Vn.<T>, Vm.<T> (`0x4E20_8400 | (sz << 22)`)
                 (Op::VAdd(..), _) => e.emit(
                     0x4E20_8400 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
@@ -2183,7 +2238,25 @@ fn emit_arm64_inst(
                 (Op::VSub(..), _) => e.emit(
                     0x6E20_8400 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
                 ),
-                (Op::VMul(..), _) => e.mul_4s(fd, fa, fb),
+                (Op::VMul(..), IrType::V128(V128Lane::I64x2)) => {
+                    // 2x i64 lane multiply via GP registers
+                    e.umov_gp(true, 8, S0, fa);
+                    e.umov_gp(true, 8, S1, fb);
+                    e.mul(true, S0, S0, S1);
+                    let work = if fd == fa || fd == fb { FS0 } else { fd };
+                    e.ins_gp(8, work, S0);
+                    e.umov_gp(true, 24, S0, fa);
+                    e.umov_gp(true, 24, S1, fb);
+                    e.mul(true, S0, S0, S1);
+                    e.ins_gp(24, work, S0);
+                    if work != fd {
+                        e.mov_v128(fd, work);
+                    }
+                }
+                // MUL Vd.<T>, Vn.<T>, Vm.<T> (`0x4E20_9C00 | (sz << 22)` for 16b/8h/4s)
+                (Op::VMul(..), _) => e.emit(
+                    0x4E20_9C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                ),
                 // UQADD Vd.<T>, Vn.<T>, Vm.<T> (`0x6E20_0C00 | (sz << 22)`)
                 (Op::VUAddSat(..), _) => e.emit(
                     0x6E20_0C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
@@ -2202,11 +2275,268 @@ fn emit_arm64_inst(
                 ),
                 _ => e.brk(2),
             }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VNeg(a) => {
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            match inst.ty {
+                IrType::V128(V128Lane::F32x4) => e.emit(0x6EA0_F800 | (fa.enc() << 5) | fd.enc()),
+                IrType::V128(V128Lane::F64x2) => e.emit(0x6EE0_F800 | (fa.enc() << 5) | fd.enc()),
+                IrType::V128(lane) => {
+                    let sz: u32 = match lane {
+                        V128Lane::I8x16 => 0,
+                        V128Lane::I16x8 => 1,
+                        V128Lane::I32x4 => 2,
+                        _ => 3,
+                    };
+                    e.emit(0x6E20_B800 | (sz << 22) | (fa.enc() << 5) | fd.enc());
+                }
+                _ => {}
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VAnd(a, b) | Op::VOr(a, b) | Op::VXor(a, b) => {
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fb = load_v128_reg(loc_of(b), FS1, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            match inst.op {
+                Op::VAnd(..) => e.and_16b(fd, fa, fb),
+                Op::VOr(..) => e.orr_16b(fd, fa, fb),
+                Op::VXor(..) => e.eor_16b(fd, fa, fb),
+                _ => unreachable!(),
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VNot(a) => {
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            Arm64Enc::new(buf).not_16b(fd, fa);
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VMin(a, b, unsigned) | Op::VMax(a, b, unsigned) => {
+            let is_min = matches!(inst.op, Op::VMin(..));
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fb = load_v128_reg(loc_of(b), FS1, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            match inst.ty {
+                IrType::V128(V128Lane::F32x4) => {
+                    let op = if is_min { 0x4EA0_C400 } else { 0x4E20_C400 };
+                    e.emit(op | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                }
+                IrType::V128(V128Lane::F64x2) => {
+                    let op = if is_min { 0x4EE0_C400 } else { 0x4E60_C400 };
+                    e.emit(op | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                }
+                IrType::V128(V128Lane::I64x2) => {
+                    // cmgt/cmhi + bsl
+                    let cmp_op = if unsigned { 0x6EE0_3400 } else { 0x4EE0_3400 };
+                    let (lhs, rhs) = if is_min { (fb, fa) } else { (fa, fb) };
+                    let mask_reg = if fd != fa && fd != fb { fd } else { FS0 };
+                    e.emit(cmp_op | (rhs.enc() << 16) | (lhs.enc() << 5) | mask_reg.enc());
+                    e.bsl_16b(mask_reg, fa, fb);
+                    if mask_reg != fd {
+                        e.mov_v128(fd, mask_reg);
+                    }
+                }
+                IrType::V128(lane) => {
+                    let sz: u32 = match lane {
+                        V128Lane::I8x16 => 0,
+                        V128Lane::I16x8 => 1,
+                        _ => 2,
+                    };
+                    let base = match (is_min, unsigned) {
+                        (true, false) => 0x4E20_6C00,
+                        (true, true) => 0x6E20_6C00,
+                        (false, false) => 0x4E20_6400,
+                        (false, true) => 0x6E20_6400,
+                    };
+                    e.emit(base | (sz << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                }
+                _ => {}
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VStep(base) => {
+            let rb = load_gp_reg(loc_of(base), S0, func.val_ty(base).is_64(), frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            match inst.ty {
+                IrType::V128(V128Lane::I64x2) => {
+                    e.ins_gp(8, fd, rb);
+                    e.add_imm(true, S1, rb, 1, false);
+                    e.ins_gp(24, fd, S1);
+                }
+                IrType::V128(V128Lane::I16x8) => {
+                    for k in 0..8u32 {
+                        if k == 0 {
+                            e.ins_gp(2, fd, rb);
+                        } else {
+                            e.add_imm(false, S1, rb, k as u16, false);
+                            e.ins_gp((k << 2) | 2, fd, S1);
+                        }
+                    }
+                }
+                IrType::V128(V128Lane::I8x16) => {
+                    for k in 0..16u32 {
+                        if k == 0 {
+                            e.ins_gp(1, fd, rb);
+                        } else {
+                            e.add_imm(false, S1, rb, k as u16, false);
+                            e.ins_gp((k << 1) | 1, fd, S1);
+                        }
+                    }
+                }
+                _ => {
+                    for k in 0..4u32 {
+                        if k == 0 {
+                            e.ins_gp(4, fd, rb);
+                        } else {
+                            e.add_imm(false, S1, rb, k as u16, false);
+                            e.ins_gp((k << 3) | 4, fd, S1);
+                        }
+                    }
+                }
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VLoadExtend {
+            ptr,
+            offset,
+            src_bytes,
+            signed,
+        } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            let IrType::V128(lane) = inst.ty else {
+                return;
+            };
+            let n = lane.lanes();
+            let sb = src_bytes as usize;
+            let imm5_step: u32 = match lane {
+                V128Lane::I64x2 => 8,
+                V128Lane::I32x4 => 4,
+                V128Lane::I16x8 => 2,
+                _ => 1,
+            };
+            let imm5_shift: u32 = match lane {
+                V128Lane::I64x2 => 4,
+                V128Lane::I32x4 => 3,
+                V128Lane::I16x8 => 2,
+                _ => 1,
+            };
+            for k in 0..n {
+                let off = offset + (k * sb) as i32;
+                let base_r = if off != 0 {
+                    e.mov_imm64(S1, off as i64 as u64);
+                    e.add(true, S1, rp, S1);
+                    S1
+                } else {
+                    rp
+                };
+                match (sb, signed) {
+                    (1, false) => e.ldr_uoff(0, S1, base_r, 0),
+                    (1, true) => {
+                        e.ldr_uoff(0, S1, base_r, 0);
+                        e.sxtb(true, S1, S1);
+                    }
+                    (2, false) => e.ldr_uoff(1, S1, base_r, 0),
+                    (2, true) => {
+                        e.ldr_uoff(1, S1, base_r, 0);
+                        e.sxth(true, S1, S1);
+                    }
+                    (4, false) => e.ldr_uoff(2, S1, base_r, 0),
+                    (4, true) => {
+                        e.ldr_uoff(2, S1, base_r, 0);
+                        e.sxtw(S1, S1);
+                    }
+                    _ => {}
+                }
+                e.ins_gp(((k as u32) << imm5_shift) | imm5_step, fd, S1);
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VTruncStore {
+            ptr,
+            offset,
+            val,
+            dst_bytes,
+        } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let fv = load_v128_reg(loc_of(val), FS0, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let IrType::V128(lane) = func.val_ty(val) else {
+                return;
+            };
+            let n = lane.lanes();
+            let db = dst_bytes as usize;
+            let is_q = matches!(lane, V128Lane::I64x2 | V128Lane::F64x2);
+            let imm5_step: u32 = match lane {
+                V128Lane::I64x2 | V128Lane::F64x2 => 8,
+                V128Lane::I32x4 | V128Lane::F32x4 => 4,
+                V128Lane::I16x8 => 2,
+                V128Lane::I8x16 => 1,
+            };
+            let imm5_shift: u32 = match lane {
+                V128Lane::I64x2 | V128Lane::F64x2 => 4,
+                V128Lane::I32x4 | V128Lane::F32x4 => 3,
+                V128Lane::I16x8 => 2,
+                V128Lane::I8x16 => 1,
+            };
+            let sz_log2: u8 = match db {
+                1 => 0,
+                2 => 1,
+                _ => 2,
+            };
+            for k in 0..n {
+                e.umov_gp(is_q, ((k as u32) << imm5_shift) | imm5_step, S1, fv);
+                let off = offset + (k * db) as i32;
+                if off >= 0 && (off as u32) % (db as u32) == 0 && ((off as u32) >> sz_log2) < 4096 {
+                    e.str_uoff(sz_log2, S1, rp, off as u32);
+                } else {
+                    // Use rp + off
+                    e.add_imm(true, S0, rp, off as u16, false);
+                    e.str_uoff(sz_log2, S1, S0, 0);
+                }
+            }
+        }
+        Op::VCast { val, signed } => {
+            let fa = load_v128_reg(loc_of(val), FS0, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            match (func.val_ty(val), inst.ty) {
+                (IrType::V128(V128Lane::I32x4), IrType::V128(V128Lane::F32x4)) => {
+                    let op = if signed { 0x4E21_D800 } else { 0x6E21_D800 };
+                    e.emit(op | (fa.enc() << 5) | fd.enc());
+                }
+                (IrType::V128(V128Lane::F32x4), IrType::V128(V128Lane::I32x4)) => {
+                    let op = if signed { 0x4EA1_B800 } else { 0x6EA1_B800 };
+                    e.emit(op | (fa.enc() << 5) | fd.enc());
+                }
+                (IrType::V128(V128Lane::I64x2), IrType::V128(V128Lane::F64x2)) => {
+                    let op = if signed { 0x4E61_D800 } else { 0x6E61_D800 };
+                    e.emit(op | (fa.enc() << 5) | fd.enc());
+                }
+                (IrType::V128(V128Lane::F64x2), IrType::V128(V128Lane::I64x2)) => {
+                    let op = if signed { 0x4EE1_B800 } else { 0x6EE1_B800 };
+                    e.emit(op | (fa.enc() << 5) | fd.enc());
+                }
+                _ => {
+                    if fd != fa {
+                        e.mov_v128(fd, fa);
+                    }
+                }
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
         Op::VEq(a, b) => {
             let is_f32 = matches!(func.val_ty(a), IrType::V128(V128Lane::F32x4));
-            let fa = load_fp_reg(loc_of(a), FS0, true, frame, buf);
-            let fb = load_fp_reg(loc_of(b), FS1, true, frame, buf);
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fb = load_v128_reg(loc_of(b), FS1, frame, buf);
             let rd = dst_gp_reg(dst_loc, S0);
             let mut e = Arm64Enc::new(buf);
             if is_f32 {
@@ -2220,34 +2550,123 @@ fn emit_arm64_inst(
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::VCmp(cc, a, b) => {
-            let is_f32 = matches!(func.val_ty(a), IrType::V128(V128Lane::F32x4));
-            let fa = load_fp_reg(loc_of(a), FS0, true, frame, buf);
-            let fb = load_fp_reg(loc_of(b), FS1, true, frame, buf);
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fb = load_v128_reg(loc_of(b), FS1, frame, buf);
             let fd = dst_fp_reg(dst_loc, FS0);
             let mut e = Arm64Enc::new(buf);
-            match (cc, is_f32) {
-                (ICmpCond::Eq, true) => e.fcmeq_4s(fd, fa, fb),
-                (ICmpCond::Sgt, true) => e.fcmgt_4s(fd, fa, fb),
-                (ICmpCond::Slt, true) => e.fcmgt_4s(fd, fb, fa),
-                (ICmpCond::Eq, false) => e.cmeq_4s(fd, fa, fb),
-                (ICmpCond::Sgt, false) => e.cmgt_4s(fd, fa, fb),
-                (ICmpCond::Slt, false) => e.cmgt_4s(fd, fb, fa),
-                _ => e.cmeq_4s(fd, fa, fb),
+            match func.val_ty(a) {
+                IrType::V128(V128Lane::F32x4) | IrType::V128(V128Lane::F64x2) => {
+                    let sz: u32 = if matches!(func.val_ty(a), IrType::V128(V128Lane::F64x2)) {
+                        1
+                    } else {
+                        0
+                    };
+                    let fcmeq = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
+                        e.emit(0x4E20_E400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                    };
+                    let fcmgt = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
+                        e.emit(0x6EA0_E400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                    };
+                    let fcmge = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
+                        e.emit(0x6E20_E400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                    };
+                    match cc {
+                        ICmpCond::Eq => fcmeq(&mut e, fd, fa, fb),
+                        ICmpCond::Ne => {
+                            fcmeq(&mut e, fd, fa, fb);
+                            e.not_16b(fd, fd);
+                        }
+                        ICmpCond::Sgt | ICmpCond::Ugt => fcmgt(&mut e, fd, fa, fb),
+                        ICmpCond::Sge | ICmpCond::Uge => fcmge(&mut e, fd, fa, fb),
+                        ICmpCond::Slt | ICmpCond::Ult => fcmgt(&mut e, fd, fb, fa),
+                        ICmpCond::Sle | ICmpCond::Ule => fcmge(&mut e, fd, fb, fa),
+                    }
+                }
+                IrType::V128(lane) => {
+                    let sz: u32 = match lane {
+                        V128Lane::I8x16 => 0,
+                        V128Lane::I16x8 => 1,
+                        V128Lane::I32x4 => 2,
+                        _ => 3,
+                    };
+                    let cmeq = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
+                        e.emit(0x6E20_8C00 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                    };
+                    let cmgt = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
+                        e.emit(0x4E20_3400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                    };
+                    let cmge = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
+                        e.emit(0x4E20_3C00 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                    };
+                    let cmhi = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
+                        e.emit(0x6E20_3400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                    };
+                    let cmhs = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
+                        e.emit(0x6E20_3C00 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                    };
+                    match cc {
+                        ICmpCond::Eq => cmeq(&mut e, fd, fa, fb),
+                        ICmpCond::Ne => {
+                            cmeq(&mut e, fd, fa, fb);
+                            e.not_16b(fd, fd);
+                        }
+                        ICmpCond::Sgt => cmgt(&mut e, fd, fa, fb),
+                        ICmpCond::Sge => cmge(&mut e, fd, fa, fb),
+                        ICmpCond::Slt => cmgt(&mut e, fd, fb, fa),
+                        ICmpCond::Sle => cmge(&mut e, fd, fb, fa),
+                        ICmpCond::Ugt => cmhi(&mut e, fd, fa, fb),
+                        ICmpCond::Uge => cmhs(&mut e, fd, fa, fb),
+                        ICmpCond::Ult => cmhi(&mut e, fd, fb, fa),
+                        ICmpCond::Ule => cmhs(&mut e, fd, fb, fa),
+                    }
+                }
+                _ => {}
             }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
         Op::VSelect { mask, a, b } => {
-            let fm = load_fp_reg(loc_of(mask), FS0, true, frame, buf);
-            let fa = load_fp_reg(loc_of(a), FS1, true, frame, buf);
-            let fb = load_fp_reg(loc_of(b), FS1, true, frame, buf);
+            // dst = (mask & a) | (~mask & b), safe even when all operands and dst are spilled.
+            let lm = loc_of(mask);
+            let la = loc_of(a);
+            let lb = loc_of(b);
             let fd = dst_fp_reg(dst_loc, FS0);
-            let mut e = Arm64Enc::new(buf);
-            if fd != fm {
-                e.mov_v128(fd, fm);
+            let fm = load_v128_reg(lm, FS0, frame, buf);
+            let fa = load_v128_reg(la, FS1, frame, buf);
+            Arm64Enc::new(buf).and_16b(FS0, fm, fa);
+            // Save `mask & a` if we need both FS0 and FS1 to reload `mask` and `b`.
+            let saved_in_dst = matches!(dst_loc, Loc::Spill(_))
+                && matches!(lm, Loc::Spill(_))
+                && matches!(lb, Loc::Spill(_));
+            if saved_in_dst {
+                store_if_spilled_v128(dst_loc, FS0, frame, buf);
+                let fm2 = load_v128_reg(lm, FS0, frame, buf);
+                let fb2 = load_v128_reg(lb, FS1, frame, buf);
+                Arm64Enc::new(buf).bic_16b(FS1, fb2, fm2);
+                let prev = load_v128_reg(dst_loc, FS0, frame, buf);
+                Arm64Enc::new(buf).orr_16b(FS0, prev, FS1);
+                store_if_spilled_v128(dst_loc, FS0, frame, buf);
+            } else {
+                let (fm2, fb2) = match (lm, lb) {
+                    (Loc::Reg(rm), _) => (Fpr(rm.0), load_v128_reg(lb, FS1, frame, buf)),
+                    (_, Loc::Reg(rb)) => (load_v128_reg(lm, FS1, frame, buf), Fpr(rb.0)),
+                    _ => {
+                        // dst_loc is Loc::Reg(rd); stash FS0 in fd first if fd doesn't alias
+                        Arm64Enc::new(buf).mov_v128(fd, FS0);
+                        let m2 = load_v128_reg(lm, FS0, frame, buf);
+                        let b2 = load_v128_reg(lb, FS1, frame, buf);
+                        Arm64Enc::new(buf).bic_16b(FS1, b2, m2);
+                        Arm64Enc::new(buf).orr_16b(fd, fd, FS1);
+                        return;
+                    }
+                };
+                let mut e = Arm64Enc::new(buf);
+                e.bic_16b(FS1, fb2, fm2);
+                e.orr_16b(fd, FS0, FS1);
+                store_if_spilled_v128(dst_loc, fd, frame, buf);
             }
-            e.bsl_16b(fd, fa, fb);
         }
         Op::VReduceAdd(a) => {
-            let fa = load_fp_reg(loc_of(a), FS0, true, frame, buf);
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
             if inst.ty == IrType::F32 {
                 let fd = dst_fp_reg(dst_loc, FS0);
                 let mut e = Arm64Enc::new(buf);
@@ -2261,6 +2680,115 @@ fn emit_arm64_inst(
                 e.addp_4s(FS0, FS0, FS0);
                 e.fmov_fp_to_gp(false, rd, FS0);
                 store_if_spilled_gp(dst_loc, rd, frame, buf);
+            }
+        }
+        Op::VReduce { op, val, unsigned } => {
+            let fa = load_v128_reg(loc_of(val), FS0, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            // Helper: combine FS0 = combine(FS0, FS1) for given lane type
+            let emit_combine = |e: &mut Arm64Enc, lane: V128Lane, dst: Fpr, lhs: Fpr, rhs: Fpr| {
+                match (lane, op) {
+                    (V128Lane::F32x4, VReduceOp::Sum) => e.fadd_4s(dst, lhs, rhs),
+                    (V128Lane::F32x4, VReduceOp::Prod) => e.fmul_4s(dst, lhs, rhs),
+                    (V128Lane::F32x4, VReduceOp::Min) => {
+                        e.emit(0x4EA0_C400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                    }
+                    (V128Lane::F32x4, VReduceOp::Max) => {
+                        e.emit(0x4E20_C400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                    }
+                    (V128Lane::F64x2, VReduceOp::Sum) => e.fadd_2d(dst, lhs, rhs),
+                    (V128Lane::F64x2, VReduceOp::Prod) => e.fmul_2d(dst, lhs, rhs),
+                    (V128Lane::F64x2, VReduceOp::Min) => {
+                        e.emit(0x4EE0_C400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                    }
+                    (V128Lane::F64x2, VReduceOp::Max) => {
+                        e.emit(0x4E60_C400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                    }
+                    (_, VReduceOp::BitOr) => e.orr_16b(dst, lhs, rhs),
+                    (_, VReduceOp::BitAnd) => e.and_16b(dst, lhs, rhs),
+                    (V128Lane::I64x2, VReduceOp::Sum) => {
+                        e.emit(0x4EE0_8400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                    }
+                    (V128Lane::I64x2, VReduceOp::Prod) => {
+                        e.umov_gp(true, 8, S0, lhs);
+                        e.umov_gp(true, 8, S1, rhs);
+                        e.mul(true, S0, S0, S1);
+                        e.ins_gp(8, dst, S0);
+                    }
+                    (V128Lane::I64x2, VReduceOp::Min | VReduceOp::Max) => {
+                        let cmp_op = if unsigned { 0x6EE0_3400 } else { 0x4EE0_3400 };
+                        let (l, r) = if matches!(op, VReduceOp::Min) {
+                            (rhs, lhs)
+                        } else {
+                            (lhs, rhs)
+                        };
+                        e.umov_gp(true, 8, S0, l);
+                        e.umov_gp(true, 8, S1, r);
+                        let _ = cmp_op;
+                        e.cmp(true, S0, S1);
+                        let cc = if unsigned { Cond::Hi } else { Cond::Gt };
+                        e.umov_gp(true, 8, S0, lhs);
+                        e.umov_gp(true, 8, S1, rhs);
+                        e.csel(true, S0, S0, S1, cc);
+                        e.ins_gp(8, dst, S0);
+                    }
+                    (l, _) => {
+                        let sz: u32 = match l {
+                            V128Lane::I8x16 => 0,
+                            V128Lane::I16x8 => 1,
+                            _ => 2,
+                        };
+                        match op {
+                            VReduceOp::Sum => e.emit(
+                                0x4E20_8400 | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc(),
+                            ),
+                            VReduceOp::Prod => e.emit(
+                                0x4E20_9C00 | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc(),
+                            ),
+                            VReduceOp::Min => {
+                                let base = if unsigned { 0x6E20_6C00 } else { 0x4E20_6C00 };
+                                e.emit(base | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                            }
+                            VReduceOp::Max => {
+                                let base = if unsigned { 0x6E20_6400 } else { 0x4E20_6400 };
+                                e.emit(base | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            };
+            if let IrType::V128(lane) = func.val_ty(val) {
+                if fa != FS0 {
+                    e.mov_v128(FS0, fa);
+                }
+                // Deterministic pairwise tree reduction via EXT shifts:
+                // For 4 lanes: combine(l0..l3, l1..l3) at step=4 gives [c(0,1), _, c(2,3), _],
+                // then at step=8 gives [c(c(0,1), c(2,3)), ...].
+                // Wait: shift by elem_bytes, 2*elem_bytes, 4*elem_bytes, ...!
+                let mut shift = lane.elem_bytes() as u32;
+                while shift < 16 {
+                    e.ext_16b(FS1, FS0, FS0, shift);
+                    emit_combine(&mut e, lane, FS0, FS0, FS1);
+                    shift *= 2;
+                }
+                if inst.ty.is_float() {
+                    let fd = dst_fp_reg(dst_loc, FS0);
+                    if fd != FS0 {
+                        e.fmov(inst.ty == IrType::F64, fd, FS0);
+                    }
+                    store_if_spilled_fp(dst_loc, fd, inst.ty == IrType::F64, frame, buf);
+                } else {
+                    let rd = dst_gp_reg(dst_loc, S0);
+                    match lane {
+                        V128Lane::I64x2 => e.umov_gp(true, 8, rd, FS0),
+                        V128Lane::I32x4 => e.umov_gp(false, 4, rd, FS0),
+                        V128Lane::I16x8 => e.umov_gp(false, 2, rd, FS0),
+                        V128Lane::I8x16 => e.umov_gp(false, 1, rd, FS0),
+                        _ => e.fmov_fp_to_gp(false, rd, FS0),
+                    }
+                    store_if_spilled_gp(dst_loc, rd, frame, buf);
+                }
             }
         }
     }
@@ -2379,18 +2907,26 @@ fn emit_arm64_move(
         match (dst, src) {
             (Loc::Reg(d), Loc::Reg(s)) => e.mov_v128(Fpr(d.0), Fpr(s.0)),
             (Loc::Reg(d), Loc::Spill(slot)) => {
-                e.ldur_q(
-                    Fpr(d.0),
-                    Gpr::SP,
-                    (frame.spill_base + slot as u32 * 8) as i16,
-                );
+                let off = arm64_spill_off(frame, slot);
+                if off % 16 == 0 {
+                    e.ldr_q_uoff(Fpr(d.0), Gpr::SP, off);
+                } else {
+                    e.ldur_q(Fpr(d.0), Gpr::SP, off as i16);
+                }
             }
             (Loc::Spill(slot), Loc::Reg(s)) => {
-                e.stur_q(
-                    Fpr(s.0),
-                    Gpr::SP,
-                    (frame.spill_base + slot as u32 * 8) as i16,
-                );
+                let off = arm64_spill_off(frame, slot);
+                if off % 16 == 0 {
+                    e.str_q_uoff(Fpr(s.0), Gpr::SP, off);
+                } else {
+                    e.stur_q(Fpr(s.0), Gpr::SP, off as i16);
+                }
+            }
+            (Loc::Spill(ds), Loc::Spill(ss)) => {
+                let soff = arm64_spill_off(frame, ss);
+                let doff = arm64_spill_off(frame, ds);
+                e.ldr_q_uoff(FS1, Gpr::SP, soff);
+                e.str_q_uoff(FS1, Gpr::SP, doff);
             }
             _ => {}
         }
@@ -2401,24 +2937,14 @@ fn emit_arm64_move(
         match (dst, src) {
             (Loc::Reg(d), Loc::Reg(s)) => e.fmov(is_f64, Fpr(d.0), Fpr(s.0)),
             (Loc::Reg(d), Loc::Spill(slot)) => {
-                e.ldr_fp_uoff(
-                    is_f64,
-                    Fpr(d.0),
-                    Gpr::SP,
-                    frame.spill_base + slot as u32 * 8,
-                );
+                e.ldr_fp_uoff(is_f64, Fpr(d.0), Gpr::SP, arm64_spill_off(frame, slot));
             }
             (Loc::Spill(slot), Loc::Reg(s)) => {
-                e.str_fp_uoff(
-                    is_f64,
-                    Fpr(s.0),
-                    Gpr::SP,
-                    frame.spill_base + slot as u32 * 8,
-                );
+                e.str_fp_uoff(is_f64, Fpr(s.0), Gpr::SP, arm64_spill_off(frame, slot));
             }
             (Loc::Spill(ds), Loc::Spill(ss)) => {
-                e.ldr_fp_uoff(is_f64, FS1, Gpr::SP, frame.spill_base + ss as u32 * 8);
-                e.str_fp_uoff(is_f64, FS1, Gpr::SP, frame.spill_base + ds as u32 * 8);
+                e.ldr_fp_uoff(is_f64, FS1, Gpr::SP, arm64_spill_off(frame, ss));
+                e.str_fp_uoff(is_f64, FS1, Gpr::SP, arm64_spill_off(frame, ds));
             }
             _ => {}
         }
@@ -2427,14 +2953,14 @@ fn emit_arm64_move(
         match (dst, src) {
             (Loc::Reg(d), Loc::Reg(s)) => e.mov(is_64, Gpr(d.0), Gpr(s.0)),
             (Loc::Reg(d), Loc::Spill(slot)) => {
-                e.ldr_uoff(3, Gpr(d.0), Gpr::SP, frame.spill_base + slot as u32 * 8);
+                e.ldr_uoff(3, Gpr(d.0), Gpr::SP, arm64_spill_off(frame, slot));
             }
             (Loc::Spill(slot), Loc::Reg(s)) => {
-                e.str_uoff(3, Gpr(s.0), Gpr::SP, frame.spill_base + slot as u32 * 8);
+                e.str_uoff(3, Gpr(s.0), Gpr::SP, arm64_spill_off(frame, slot));
             }
             (Loc::Spill(ds), Loc::Spill(ss)) => {
-                e.ldr_uoff(3, S1, Gpr::SP, frame.spill_base + ss as u32 * 8);
-                e.str_uoff(3, S1, Gpr::SP, frame.spill_base + ds as u32 * 8);
+                e.ldr_uoff(3, S1, Gpr::SP, arm64_spill_off(frame, ss));
+                e.str_uoff(3, S1, Gpr::SP, arm64_spill_off(frame, ds));
             }
             _ => {}
         }
@@ -2442,11 +2968,16 @@ fn emit_arm64_move(
 }
 
 #[inline]
+fn arm64_spill_off(frame: &FramePlan, slot: u16) -> u32 {
+    frame.spill_base + slot as u32 * frame.spill_stride
+}
+
+#[inline]
 fn load_gp_reg(loc: Loc, scratch: Gpr, _is_64: bool, frame: &FramePlan, buf: &mut CodeBuf) -> Gpr {
     match loc {
         Loc::Reg(r) => Gpr(r.0),
         Loc::Spill(slot) => {
-            Arm64Enc::new(buf).ldr_uoff(3, scratch, Gpr::SP, frame.spill_base + slot as u32 * 8);
+            Arm64Enc::new(buf).ldr_uoff(3, scratch, Gpr::SP, arm64_spill_off(frame, slot));
             scratch
         }
         Loc::None => Gpr::XZR,
@@ -2464,7 +2995,7 @@ fn dst_gp_reg(loc: Loc, scratch: Gpr) -> Gpr {
 #[inline]
 fn store_if_spilled_gp(loc: Loc, r: Gpr, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
-        Arm64Enc::new(buf).str_uoff(3, r, Gpr::SP, frame.spill_base + slot as u32 * 8);
+        Arm64Enc::new(buf).str_uoff(3, r, Gpr::SP, arm64_spill_off(frame, slot));
     }
 }
 
@@ -2477,8 +3008,25 @@ fn load_fp_reg(loc: Loc, scratch: Fpr, is_f64: bool, frame: &FramePlan, buf: &mu
                 is_f64,
                 scratch,
                 Gpr::SP,
-                frame.spill_base + slot as u32 * 8,
+                arm64_spill_off(frame, slot),
             );
+            scratch
+        }
+        Loc::None => scratch,
+    }
+}
+
+#[inline]
+fn load_v128_reg(loc: Loc, scratch: Fpr, frame: &FramePlan, buf: &mut CodeBuf) -> Fpr {
+    match loc {
+        Loc::Reg(r) => Fpr(r.0),
+        Loc::Spill(slot) => {
+            let off = arm64_spill_off(frame, slot);
+            if off % 16 == 0 {
+                Arm64Enc::new(buf).ldr_q_uoff(scratch, Gpr::SP, off);
+            } else {
+                Arm64Enc::new(buf).ldur_q(scratch, Gpr::SP, off as i16);
+            }
             scratch
         }
         Loc::None => scratch,
@@ -2496,7 +3044,19 @@ fn dst_fp_reg(loc: Loc, scratch: Fpr) -> Fpr {
 #[inline]
 fn store_if_spilled_fp(loc: Loc, r: Fpr, is_f64: bool, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
-        Arm64Enc::new(buf).str_fp_uoff(is_f64, r, Gpr::SP, frame.spill_base + slot as u32 * 8);
+        Arm64Enc::new(buf).str_fp_uoff(is_f64, r, Gpr::SP, arm64_spill_off(frame, slot));
+    }
+}
+
+#[inline]
+fn store_if_spilled_v128(loc: Loc, r: Fpr, frame: &FramePlan, buf: &mut CodeBuf) {
+    if let Loc::Spill(slot) = loc {
+        let off = arm64_spill_off(frame, slot);
+        if off % 16 == 0 {
+            Arm64Enc::new(buf).str_q_uoff(r, Gpr::SP, off);
+        } else {
+            Arm64Enc::new(buf).stur_q(r, Gpr::SP, off as i16);
+        }
     }
 }
 

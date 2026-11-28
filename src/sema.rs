@@ -2261,6 +2261,16 @@ struct ActiveBorrow {
     scope_depth: usize,
 }
 
+/// Precomputed vectorization plan for a `simd loop` or `par simd loop`, built during
+/// Pass 1.5 type-checking so `lower.rs` needs no extra AST analysis or pointer-collection walks.
+#[derive(Debug, Clone)]
+pub struct SimdLoopPlan {
+    pub stmt: StmtId,
+    pub step: usize,
+    pub cols: Vec<(LocalId, u16, bool, TypeId)>,
+    pub slices: Vec<(LocalId, TypeId)>,
+}
+
 /// Reusable typed metadata for a single function body inside `WorkerScratch`.
 #[derive(Debug, Default)]
 pub struct TypedBody {
@@ -2275,6 +2285,8 @@ pub struct TypedBody {
     pub extra_types: Vec<TypeMeta>,
     /// Computed concurrent batch `(start_stmt_idx, end_stmt_idx)` ranges for `pipeline` bodies.
     pub pipeline_batches: Vec<(u32, u32)>,
+    /// Precomputed SIMD plans for `simd loop` / `par simd loop` statements.
+    pub simd_plans: Vec<SimdLoopPlan>,
 }
 
 impl TypedBody {
@@ -2292,6 +2304,35 @@ impl TypedBody {
         self.locals.clear();
         self.extra_types.clear();
         self.pipeline_batches.clear();
+        self.simd_plans.clear();
+    }
+
+    pub fn simd_plan(&self, sid: StmtId) -> Option<&SimdLoopPlan> {
+        self.simd_plans.iter().find(|p| p.stmt == sid)
+    }
+
+    pub fn simd_type_native_lanes(&self, index: &ProgramIndex, ty: TypeId) -> Option<usize> {
+        let base = if let TypeKind::Distinct { underlying } = self.type_meta(index, ty).kind {
+            underlying
+        } else {
+            ty
+        };
+        match base {
+            TypeId::F64 | TypeId::I64 | TypeId::U64 => Some(2),
+            TypeId::F32 | TypeId::I32 | TypeId::U32 => Some(4),
+            TypeId::I16 | TypeId::U16 => Some(8),
+            TypeId::I8 | TypeId::U8 | TypeId::BOOL => Some(16),
+            _ => match &self.type_meta(index, base).kind {
+                TypeKind::Struct(sm)
+                    if sm.is_simd
+                        && sm.simd_lanes == 4
+                        && matches!(sm.simd_lane, Some(TypeId::U8 | TypeId::I8)) =>
+                {
+                    Some(4)
+                }
+                _ => None,
+            },
+        }
     }
 
     #[inline]
@@ -2439,6 +2480,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         scope_depth: 0,
         loop_depth: 0,
         simd_loop_depth: 0,
+        active_simd: None,
         unsafe_depth: 0,
         diags,
     };
@@ -2471,6 +2513,16 @@ pub fn check_body_with_scratch<I: SymInterner>(
     }
 }
 
+struct ActiveSimdLoop {
+    var_lid: LocalId,
+    min_lanes: usize,
+    saw_any: bool,
+    float_lanes: Option<usize>,
+    valid: bool,
+    cols: Vec<(LocalId, u16, bool, TypeId)>,
+    slices: Vec<(LocalId, TypeId)>,
+}
+
 struct BodyChecker<'a, I: SymInterner> {
     index: &'a ProgramIndex,
     interner: &'a I,
@@ -2486,6 +2538,7 @@ struct BodyChecker<'a, I: SymInterner> {
     scope_depth: usize,
     loop_depth: u32,
     simd_loop_depth: u32,
+    active_simd: Option<ActiveSimdLoop>,
     unsafe_depth: u32,
     diags: &'a mut DiagBag,
 }
@@ -2901,10 +2954,255 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         last_ty
     }
 
+    fn begin_simd_plan(
+        &mut self,
+        var_lid: LocalId,
+        iter: ExprId,
+        iter_ty: TypeId,
+        is_par: bool,
+        red_locals: &[LocalId],
+    ) -> Option<ActiveSimdLoop> {
+        let valid_iter = matches!(
+            self.out.field_targets[iter.0 as usize],
+            ResolvedField::TableRows
+        ) || matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. })
+            || matches!(
+                self.ast.expr(iter).kind,
+                ExprKind::Binary(BinOp::Range, lo, _)
+                    if is_par || matches!(self.ast.expr(lo).kind, ExprKind::Int(0))
+            );
+        let mut plan = ActiveSimdLoop {
+            var_lid,
+            min_lanes: 16,
+            saw_any: false,
+            float_lanes: None,
+            valid: valid_iter,
+            cols: Vec::new(),
+            slices: Vec::new(),
+        };
+        if let TypeKind::Slice { elem, .. } = self.tmeta(iter_ty).kind {
+            self.simd_plan_consider_ty(&mut plan, elem);
+        }
+        for &rlid in red_locals {
+            let rty = self.out.locals[rlid.0 as usize].ty;
+            self.simd_plan_consider_ty(&mut plan, rty);
+        }
+        self.active_simd.replace(plan)
+    }
+
+    fn simd_plan_consider_ty(&self, plan: &mut ActiveSimdLoop, ty: TypeId) {
+        if ty == TypeId::ERROR || ty == TypeId::VOID || ty == TypeId::NEVER {
+            return;
+        }
+        if let Some(n) = self.out.simd_type_native_lanes(self.index, ty) {
+            plan.min_lanes = plan.min_lanes.min(n);
+            plan.saw_any = true;
+            let base = self.peel_distinct(ty);
+            if matches!(base, TypeId::F32 | TypeId::F64) {
+                if let Some(prev) = plan.float_lanes {
+                    if prev != n {
+                        plan.valid = false;
+                    }
+                } else {
+                    plan.float_lanes = Some(n);
+                }
+            }
+        } else {
+            plan.valid = false;
+        }
+    }
+
+    fn finish_simd_plan(&mut self, sid: StmtId, prev: Option<ActiveSimdLoop>) {
+        let plan = self.active_simd.take();
+        self.active_simd = prev;
+        if let Some(p) = plan {
+            let step = if p.saw_any { p.min_lanes } else { 4 };
+            let float_ok = p.float_lanes.is_none_or(|fl| fl == step);
+            if p.valid && float_ok {
+                self.out.simd_plans.push(SimdLoopPlan {
+                    stmt: sid,
+                    step,
+                    cols: p.cols,
+                    slices: p.slices,
+                });
+            }
+        }
+    }
+
+    fn record_simd_stmt(&mut self, sid: StmtId) {
+        let Some(mut plan) = self.active_simd.take() else {
+            return;
+        };
+        match self.ast.stmt(sid).kind {
+            StmtKind::VarDecl { init, .. } => {
+                let ty = self.out.expr_types[init.0 as usize];
+                self.simd_plan_consider_ty(&mut plan, ty);
+            }
+            StmtKind::Assign { op, target, value } => {
+                let ok_op = matches!(
+                    op,
+                    AssignOp::Assign
+                        | AssignOp::AddAssign
+                        | AssignOp::SubAssign
+                        | AssignOp::MulAssign
+                        | AssignOp::DivAssign
+                        | AssignOp::WrappingAddAssign
+                        | AssignOp::WrappingSubAssign
+                        | AssignOp::WrappingMulAssign
+                        | AssignOp::SaturatingAddAssign
+                        | AssignOp::SaturatingSubAssign
+                );
+                if !ok_op {
+                    plan.valid = false;
+                }
+                let tty = self.out.expr_types[target.0 as usize];
+                let vty = self.out.expr_types[value.0 as usize];
+                self.simd_plan_consider_ty(&mut plan, tty);
+                self.simd_plan_consider_ty(&mut plan, vty);
+            }
+            StmtKind::Expr(e) => {
+                let ty = self.out.expr_types[e.0 as usize];
+                self.simd_plan_consider_ty(&mut plan, ty);
+            }
+            _ => {
+                plan.valid = false;
+            }
+        }
+        self.active_simd = Some(plan);
+    }
+
+    fn record_simd_expr(&mut self, eid: ExprId, ty: TypeId) {
+        let Some(mut plan) = self.active_simd.take() else {
+            return;
+        };
+        match self.ast.expr(eid).kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => {
+                self.simd_plan_consider_ty(&mut plan, ty);
+            }
+            ExprKind::Index(base, idx) => {
+                if self.out.expr_locals[idx.0 as usize] != Some(plan.var_lid) {
+                    plan.valid = false;
+                } else {
+                    match self.out.field_targets[base.0 as usize] {
+                        ResolvedField::TableCol {
+                            col_idx, col_ty, ..
+                        } => {
+                            if let ExprKind::Field(tbl_e, _) = self.ast.expr(base).kind {
+                                if let Some(tlid) = self.out.expr_locals[tbl_e.0 as usize] {
+                                    if !plan.cols.iter().any(|c| c.0 == tlid && c.1 == col_idx) {
+                                        plan.cols.push((tlid, col_idx, true, col_ty));
+                                    }
+                                    self.simd_plan_consider_ty(&mut plan, col_ty);
+                                } else {
+                                    plan.valid = false;
+                                }
+                            } else {
+                                plan.valid = false;
+                            }
+                        }
+                        ResolvedField::ViewCol {
+                            col_idx, col_ty, ..
+                        } => {
+                            if let ExprKind::Field(view_e, _) = self.ast.expr(base).kind {
+                                if let Some(vlid) = self.out.expr_locals[view_e.0 as usize] {
+                                    if !plan.cols.iter().any(|c| c.0 == vlid && c.1 == col_idx) {
+                                        plan.cols.push((vlid, col_idx, false, col_ty));
+                                    }
+                                    self.simd_plan_consider_ty(&mut plan, col_ty);
+                                } else {
+                                    plan.valid = false;
+                                }
+                            } else {
+                                plan.valid = false;
+                            }
+                        }
+                        _ => {
+                            let bty = self.out.expr_types[base.0 as usize];
+                            if let TypeKind::Slice { elem, .. } = self.tmeta(bty).kind {
+                                if let Some(slid) = self.out.expr_locals[base.0 as usize] {
+                                    if !plan.slices.iter().any(|s| s.0 == slid) {
+                                        plan.slices.push((slid, elem));
+                                    }
+                                    self.simd_plan_consider_ty(&mut plan, elem);
+                                } else {
+                                    plan.valid = false;
+                                }
+                            } else {
+                                plan.valid = false;
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::Paren(_) => {}
+            ExprKind::Unary(op, _) => {
+                if !matches!(op, UnOp::Neg | UnOp::Not | UnOp::BitNot) {
+                    plan.valid = false;
+                }
+                self.simd_plan_consider_ty(&mut plan, ty);
+            }
+            ExprKind::Binary(op, _, _) => {
+                let ok_op = matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::WrappingAdd
+                        | BinOp::WrappingSub
+                        | BinOp::WrappingMul
+                        | BinOp::SaturatingAdd
+                        | BinOp::SaturatingSub
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or
+                );
+                if !ok_op {
+                    plan.valid = false;
+                }
+                self.simd_plan_consider_ty(&mut plan, ty);
+            }
+            ExprKind::Cast(_, _) => {
+                self.simd_plan_consider_ty(&mut plan, ty);
+            }
+            ExprKind::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                let ts = &self.ast.stmt_ids[then_stmts.as_usize()];
+                let es = &self.ast.stmt_ids[else_stmts.as_usize()];
+                let ok = ts.len() == 1
+                    && es.len() == 1
+                    && matches!(self.ast.stmt(ts[0]).kind, StmtKind::Expr(_))
+                    && matches!(self.ast.stmt(es[0]).kind, StmtKind::Expr(_));
+                if !ok {
+                    plan.valid = false;
+                }
+                self.simd_plan_consider_ty(&mut plan, ty);
+            }
+            ExprKind::Field(..) => {
+                self.simd_plan_consider_ty(&mut plan, ty);
+            }
+            _ => {
+                plan.valid = false;
+            }
+        }
+        self.active_simd = Some(plan);
+    }
+
     fn check_stmt(&mut self, sid: StmtId, expected_tail: Option<TypeId>) -> TypeId {
         let stmt = self.ast.stmt(sid);
         let span = stmt.span;
-        match &stmt.kind {
+        let res = match &stmt.kind {
             StmtKind::VarDecl {
                 is_mut,
                 name,
@@ -3093,6 +3391,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::VOID
             }
             StmtKind::Return(vals) => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`return` is forbidden inside `simd loop`",
+                    );
+                }
                 let vstart = vals.start as usize;
                 let vlen = vals.len as usize;
                 if vlen == 0 {
@@ -3239,9 +3544,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.move_states.push(MoveState::Live);
                 self.out.stmt_locals[sid.0 as usize] = Some(lid);
                 self.scopes.push((*var, lid));
-                if *is_simd {
+                let prev_simd = if *is_simd {
                     self.simd_loop_depth += 1;
-                }
+                    self.begin_simd_plan(lid, *iter, iter_ty, false, &[])
+                } else {
+                    None
+                };
                 if let Some(flt) = filter {
                     self.check_expr(*flt, Some(TypeId::BOOL));
                 }
@@ -3250,6 +3558,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.loop_depth -= 1;
                 if *is_simd {
                     self.simd_loop_depth -= 1;
+                    self.finish_simd_plan(sid, prev_simd);
                 }
                 self.scopes.truncate(mark);
                 self.borrows.retain(|b| b.scope_depth < self.scope_depth);
@@ -3335,6 +3644,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             StmtKind::Unsafe { body } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`unsafe:` blocks are forbidden inside `simd loop`",
+                    );
+                }
                 if self.index.profile == CompileProfile::Sandbox {
                     self.diags.error(
                         span,
@@ -3468,15 +3784,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.move_states.push(MoveState::Live);
                 self.out.stmt_locals[sid.0 as usize] = Some(vlid);
                 self.scopes.push((*var, vlid));
-                if *is_simd {
+                let prev_simd = if *is_simd {
                     self.simd_loop_depth += 1;
-                }
+                    self.begin_simd_plan(vlid, *iter, iter_ty, true, &red_locals)
+                } else {
+                    None
+                };
                 if let Some(f) = filter {
                     self.check_expr(*f, Some(TypeId::BOOL));
                 }
                 self.check_block(*body, None);
                 if *is_simd {
                     self.simd_loop_depth -= 1;
+                    self.finish_simd_plan(sid, prev_simd);
                 }
                 // `conc.parloop.disjoint`: reject mutation of outer `mut` locals not in `reductions`!
                 for &bsid in &self.ast.stmt_ids[body.as_usize()] {
@@ -3516,7 +3836,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::NEVER
             }
             StmtKind::Expr(e) => self.check_expr(*e, expected_tail),
+        };
+        if self.active_simd.is_some() {
+            self.record_simd_stmt(sid);
         }
+        res
     }
 
     /// Computes `(read_mask, write_mask)` for a `Table[T]` coerced to a `ViewMeta` (`data.view.usage`).
@@ -3901,7 +4225,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_binary(eid, *op, *lhs, *rhs, expected, span)
             }
             ExprKind::Field(base, field_sym) => {
-                self.check_field(eid, *base, *field_sym, expected, span)
+                let saved_simd = self.active_simd.take();
+                let res = self.check_field(eid, *base, *field_sym, expected, span);
+                self.active_simd = saved_simd;
+                res
             }
             ExprKind::Paren(inner) => self.check_expr(*inner, expected),
             ExprKind::GenericInit { type_ref, args } => {
@@ -3923,9 +4250,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 tid
             }
             ExprKind::Index(base, idx) => {
+                let saved_simd = self.active_simd.take();
                 let bty = self.check_expr(*base, None);
                 // Table / View column indexing: `t.col[i]` or `v.col[i]`!
-                match self.out.field_targets[base.0 as usize] {
+                let res = match self.out.field_targets[base.0 as usize] {
                     ResolvedField::TableCol {
                         col_idx, col_ty, ..
                     }
@@ -3933,6 +4261,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         col_idx, col_ty, ..
                     } => {
                         self.check_expr(*idx, Some(TypeId::U32));
+                        if self.simd_loop_depth > 0
+                            && matches!(self.ast.expr(*idx).kind, ExprKind::Index(..))
+                        {
+                            self.diags.error(
+                                span,
+                                "data.simd-loop",
+                                "indirect indexing (gather/scatter) is forbidden inside `simd loop`",
+                            );
+                        }
                         if self.track_accesses {
                             if let ExprKind::Field(tbl_base, _) = self.ast.expr(*base).kind {
                                 if let Some((lid, _)) = self.resolve_place(tbl_base) {
@@ -3984,6 +4321,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         } else {
                             self.check_expr(*idx, Some(TypeId::U64));
+                            if self.simd_loop_depth > 0
+                                && matches!(self.ast.expr(*idx).kind, ExprKind::Index(..))
+                            {
+                                self.diags.error(
+                                    span,
+                                    "data.simd-loop",
+                                    "indirect indexing (gather/scatter) is forbidden inside `simd loop`",
+                                );
+                            }
                             match self.tmeta(bty).kind {
                                 TypeKind::Slice { elem, .. }
                                 | TypeKind::Array { elem, .. }
@@ -3993,7 +4339,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         }
                     }
-                }
+                };
+                self.active_simd = saved_simd;
+                res
             }
             ExprKind::Cast(inner, tr) => {
                 let src_ty = self.check_expr(*inner, None);
@@ -4174,18 +4522,54 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 cond,
                 then_stmts,
                 else_stmts,
-            } => self.check_if(*cond, *then_stmts, *else_stmts, expected),
+            } => {
+                if self.simd_loop_depth > 0 {
+                    let then_s = &self.ast.stmt_ids[then_stmts.as_usize()];
+                    let else_s = &self.ast.stmt_ids[else_stmts.as_usize()];
+                    let is_pure_select = then_s.len() == 1
+                        && matches!(self.ast.stmt(then_s[0]).kind, StmtKind::Expr(_))
+                        && else_s.len() == 1
+                        && matches!(self.ast.stmt(else_s[0]).kind, StmtKind::Expr(_));
+                    if !is_pure_select {
+                        self.diags.error(
+                            span,
+                            "data.simd-loop",
+                            "statement-level `if` branching is forbidden inside `simd loop`; use `where` or expression-form `if cond: a else: b`",
+                        );
+                    }
+                }
+                self.check_if(*cond, *then_stmts, *else_stmts, expected)
+            }
             ExprKind::IfLet {
                 pat,
                 scrutinee,
                 then_stmts,
                 else_stmts,
-            } => self.check_if_let(*pat, *scrutinee, *then_stmts, *else_stmts, expected),
+            } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`if ... in` branching is forbidden inside `simd loop`",
+                    );
+                }
+                self.check_if_let(*pat, *scrutinee, *then_stmts, *else_stmts, expected)
+            }
             ExprKind::Match { scrutinee, arms } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`match` branching is forbidden inside `simd loop`",
+                    );
+                }
                 self.check_match(*scrutinee, *arms, expected, span)
             }
         };
         self.out.expr_types[eid.0 as usize] = ty;
+        if self.active_simd.is_some() {
+            self.record_simd_expr(eid, ty);
+        }
         ty
     }
 
@@ -5719,6 +6103,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         let target_sig = &self.index.fns[fid.0 as usize];
+        if self.simd_loop_depth > 0 {
+            self.diags.error(
+                span,
+                "data.simd-loop",
+                "non-inlinable function calls are forbidden inside `simd loop`",
+            );
+        }
         if target_sig.is_extern && self.unsafe_depth == 0 {
             self.diags.error(
                 span,
