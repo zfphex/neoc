@@ -133,7 +133,8 @@ UnsafeStmt :
   Because Neolang targets 64-bit x86-64 and AArch64 exclusively, `extern:` always uses
   the target platform's standard C ABI (SysV / Win64 on x86-64, AAPCS64 on AArch64).
   Parameters and return types in `extern:` declarations MUST be C-ABI-compatible:
-  primitives, `@repr(c)` structs, or `Ptr[T]` / `Ptr[void]`.
+  primitives, `@repr(c)` structs, `[T, N]` arrays of C-ABI types, distinct `type` wrappers
+  over C-ABI types, or `Ptr[T]` / `Ptr[void]`.
 ]
 
 #rule("ffi.ptr.quarantine")[

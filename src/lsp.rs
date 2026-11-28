@@ -457,6 +457,12 @@ fn collect_local_syms(
                 }
             }
             TypeRefKind::Slice(i) | TypeRefKind::MutSlice(i) => walk_tr(i, record),
+            TypeRefKind::Array(i, len) => {
+                walk_tr(i, record);
+                if let ArrayLen::Const(s) = len {
+                    record(*s);
+                }
+            }
             TypeRefKind::Tuple(ts) => {
                 for t in ts {
                     walk_tr(t, record);
@@ -812,7 +818,11 @@ fn format_type(index: &ProgramIndex, typed: Option<&TypedBody>, tid: TypeId) -> 
         | TypeKind::Struct(_)
         | TypeKind::Enum(_)
         | TypeKind::Flags(_)
+        | TypeKind::Distinct { .. }
         | TypeKind::View(_) => index.interner.resolve(meta.name).to_string(),
+        TypeKind::Array { elem, len } => {
+            format!("[{}, {}]", format_type(index, typed, *elem), len)
+        }
         TypeKind::Slice { elem, is_mut } => {
             if *is_mut {
                 format!("mut [{}]", format_type(index, typed, *elem))
@@ -1135,7 +1145,7 @@ fn find_type_ref_at(tr: &TypeRef, offset: u32) -> Option<&TypeRef> {
             }
             Some(tr)
         }
-        TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) => {
+        TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) | TypeRefKind::Array(inner, _) => {
             find_type_ref_at(inner, offset).or(Some(tr))
         }
         TypeRefKind::Tuple(elems) => {
@@ -1179,7 +1189,21 @@ fn hover_from_resolved_call(
                 index.interner.resolve(sig.name)
             ))
         }
-        ResolvedCall::StructInit(tid) => Some(format_type_hover(index, tid)),
+        ResolvedCall::StructInit(tid) | ResolvedCall::DistinctInit(tid) => {
+            Some(format_type_hover(index, tid))
+        }
+        ResolvedCall::ArrayAsSlice { elem_ty, is_mut, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            let st = if is_mut {
+                format!("mut [{et}]")
+            } else {
+                format!("[{et}]")
+            };
+            Some(format!("```neolang\nfn as_slice() -> {st}\n```"))
+        }
+        ResolvedCall::ArrayLen(n) => {
+            Some(format!("```neolang\nfn len() -> u64  // = {n}\n```"))
+        }
         ResolvedCall::EnumInit {
             enum_ty,
             variant_idx,
@@ -1370,7 +1394,8 @@ fn hover_from_resolved_field(
             "```neolang\nOption.None: {}\n```",
             format_type(index, Some(typed), ty)
         )),
-        ResolvedField::SliceLen => Some("```neolang\n(property) len: i64\n```".into()),
+        ResolvedField::SliceLen => Some("```neolang\n(property) len: u64\n```".into()),
+        ResolvedField::ArrayLen(n) => Some(format!("```neolang\n(property) len: u64  // = {n}\n```")),
         ResolvedField::TableCount => Some("```neolang\n(property) count: i64\n```".into()),
         ResolvedField::TableRows => Some("```neolang\n(property) rows: Range[i64]\n```".into()),
         ResolvedField::TableCol { col_ty, col_idx, .. } => Some(format!(

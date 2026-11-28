@@ -11,7 +11,7 @@ SourceFile :
 
 TopLevelItem :
     Attribute*
-    ( UseDecl | ConstDecl | StructDecl | EnumDecl | FlagsDecl
+    ( UseDecl | ConstDecl | DistinctTypeDecl | StructDecl | EnumDecl | FlagsDecl
     | FunctionDecl | ViewDecl | PipelineDecl | ExternDecl )
 
 Attribute :

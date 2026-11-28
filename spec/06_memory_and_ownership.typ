@@ -16,8 +16,9 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
 
 #rule("mem.own.copy")[
   Plain-old-data (POD) primitives (`i8`..`u64`, `f32`, `f64`, `bool`, `flags`, `@simd`
-  structs, and `Handle[T]`) are trivially copied on pass/assignment without invalidating
-  the source binding.
+  structs, `Handle[T]`, distinct `type` wrappers over `Copy` types, and `[T, N]` arrays
+  of `Copy` types) are trivially copied on pass/assignment without invalidating the source
+  binding.
 ]
 
 #rule("mem.own.drop")[

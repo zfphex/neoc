@@ -12,6 +12,11 @@ Type :
       Identifier
     | Identifier "[" TypeList "]"
     | "[" Type "]"
+    | "mut" "[" Type "]"
+    | "[" Type "," ArrayLen "]"
+
+ArrayLen :
+    IntLiteral | Identifier
 
 TypeList :
     Type ( "," Type )* ","?
@@ -158,6 +163,83 @@ FlagVariant :
   - Implicit coercion between a `flags` type and its underlying integer is forbidden.
   - Extracting the raw integer representation requires an explicit cast (`f as u16`) or
     `.bits()`. Testing membership supports `(f & FlagsType.Mask) != 0` or `f.has(FlagsType.Mask)`.
+]
+
+== Fixed-Size Arrays (`[T, N]`) #status("Core v1")
+
+#syntax[
+```
+ArrayType :
+    "[" Type "," ArrayLen "]"
+
+ArrayLen :
+    IntLiteral | Identifier
+
+ArrayLiteral :
+      "[" Expr ( "," Expr )* ","? "]"
+    | "[" Expr ":" ArrayLen "]"
+    | "[" Expr "," ".." "]"
+```
+]
+
+#rule("types.array.layout")[
+  A fixed-size array `[T, N]` is an inline contiguous sequence of `N` elements of type `T`,
+  where `N` is a non-negative integer literal or `const` identifier (compile-time
+  arithmetic expressions are intentionally disallowed in type signatures).
+  - *Layout:* Alignment equals `align_of(T)` and size equals `size_of(T) * N`, with zero
+    heap allocation and zero monomorphization (`TypeMeta` records `(elem_type, len)`).
+  - *ABI & GPU compatibility:* `[T, N]` lays out identically to C `T[N]` inside `@repr(c)`
+    structs and GPU buffers.
+  - *Ownership:* `[T, N]` is `Copy` if and only if `T` is `Copy`; arrays of affine types
+    follow affine ownership and drop elements on scope exit.
+]
+
+#rule("types.array.ops")[
+  - *Construction:* `[e1, e2, ...]` constructs an array from explicit elements; `[val: N]`
+    constructs an array by repeating `val` `N` times; `[val, ..]` repeats `val` to fill
+    an expected `[T, N]` target type.
+  - *Indexing & length:* `a[i]` reads or (for `mut a`) mutates element `i` with bounds
+    checking against `N`. `a.len` (or `a.len()`) yields `N` as `u64`.
+  - *Slice coercion:* `a.as_slice()` borrows `[T, N]` as a lexically scoped `[T]` (or
+    `mut [T]` for `mut a`). Fixed-size arrays also implicitly borrow as `[T]` (or `mut [T]`)
+    when passed to a slice parameter, and support sub-slicing `a[start..end]`.
+  - *Iteration & equality:* `loop x in a:` iterates over elements `0..N` in order. Values
+    of the same `[T, N]` type support element-wise `==` and `!=` when `T` supports
+    equality.
+]
+
+== Distinct Newtypes (`type`) #status("Core v1")
+
+#syntax[
+```
+DistinctTypeDecl :
+    "type" Identifier "=" Type NEWLINE
+```
+]
+
+#rule("types.distinct.decl")[
+  A `type Name = UnderlyingType` declaration defines a zero-cost distinct nominal wrapper
+  type with the exact size, alignment, ABI representation, and `Copy`/affine semantics of
+  `UnderlyingType`, recorded directly in Pass 1 `TypeMeta` with no generics or runtime
+  overhead.
+]
+
+#rule("types.distinct.typing")[
+  Distinct newtypes enforce strict nominal separation (e.g., preventing accidental mixing
+  of `WidgetId` and `LayerId` both backed by `u32`):
+  - *No implicit coercion:* A distinct type MUST NOT implicitly convert to or from its
+    underlying type or any other distinct type.
+  - *Explicit construction & unwrapping:* Values are constructed via `Name(expr)` (which
+    supports contextual literal typing, e.g., `WidgetId(0)` or `Px(10.0)`) or explicit cast
+    `expr as Name`, and unwrapped via explicit cast `val as UnderlyingType`.
+  - *Same-type operations:* Values of the same distinct type support `==` and `!=`, and
+    when backed by a numeric type support `<`, `<=`, `>`, `>=`, arithmetic (`+`, `-`, `*`,
+    `/`, `%`, unary `-`), compound assignment (`+=`, `-=`, `*=`, `/=`), and (for integer
+    backing types) bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`), yielding the same
+    distinct type.
+  - *Composition:* Distinct types support type-qualified methods (`fn Name.method(...)`)
+    and UFCS, and MAY be used in `struct` fields, `@repr(c)` structs, `Table[T]` columns,
+    `Map[K, V]` keys, `[T, N]`, and `Option[T]`.
 ]
 
 == Slices #status("Core v1")

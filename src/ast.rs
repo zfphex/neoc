@@ -66,12 +66,19 @@ pub struct TypeRef {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayLen {
+    Lit(u32),
+    Const(SymId),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeRefKind {
     Named(SymId),
     Generic(SymId, Vec<TypeRef>),
     Slice(Box<TypeRef>),
     MutSlice(Box<TypeRef>),
+    Array(Box<TypeRef>, ArrayLen),
     Tuple(Vec<TypeRef>),
 }
 
@@ -206,9 +213,18 @@ pub struct ExternFnDecl {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistinctTypeHeader {
+    pub attrs: Vec<Attr>,
+    pub name: SymId,
+    pub underlying: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TopItem {
     Use(UseHeader),
     Const(ConstHeader),
+    DistinctType(DistinctTypeHeader),
     Struct(StructHeader),
     Enum(EnumHeader),
     Flags(FlagsHeader),
@@ -250,6 +266,14 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
                 }
             }
             TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) => remap_tr(inner, remap),
+            TypeRefKind::Array(inner, len) => {
+                remap_tr(inner, remap);
+                if let ArrayLen::Const(s) = len
+                    && *s != SymId::INVALID
+                {
+                    *s = remap[s.0 as usize];
+                }
+            }
             TypeRefKind::Tuple(elems) => {
                 for e in elems {
                     remap_tr(e, remap);
@@ -273,6 +297,11 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
             if let Some(tr) = &mut c.ty {
                 remap_tr(tr, remap);
             }
+        }
+        TopItem::DistinctType(dt) => {
+            remap_attrs(&mut dt.attrs);
+            r(&mut dt.name);
+            remap_tr(&mut dt.underlying, remap);
         }
         TopItem::Struct(s) => {
             remap_attrs(&mut s.attrs);
@@ -425,6 +454,13 @@ pub enum ExprKind {
     OrElse(ExprId, ExprId),
     Spawn(ExprId),
     Tuple(IdRange), // into `expr_ids`
+    /// Fixed-size array literal `[e1, e2, ...]`.
+    ArrayLit(IdRange), // into `expr_ids`
+    /// Fixed-size array repeat literal `[val: N]` or `[val, ..]`.
+    ArrayRepeat {
+        value: ExprId,
+        len: Option<ArrayLen>,
+    },
     If {
         cond: ExprId,
         then_stmts: IdRange,

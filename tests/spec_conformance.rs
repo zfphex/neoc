@@ -1939,3 +1939,172 @@ fn main() -> i32:
         assert_eq!(status.code(), Some(77));
     }
 }
+
+#[test]
+fn test_fixed_size_arrays() {
+    // 1. Live JIT execution covering [T, N], const lengths, [e1, e2], [val: N], [val, ..],
+    //    indexing, mutation, .len/.len(), as_slice, implicit slice coercion, sub-slicing,
+    //    loop iteration, == / !=, and inline @repr(c) struct fields!
+    let src = r#"
+const BUF_LEN = 32
+
+@repr(c)
+struct Mat2:
+    data: [i32, 4]
+
+fn sum_slice(xs: [i32]) -> i32:
+    mut total = 0
+    loop x in xs:
+        total += x
+    total
+
+fn main() -> i32:
+    # Element list literal & contextual typing
+    a: [u32, 2] = [2, 2]
+    if a[0] != 2 || a[1] != 2 || a.len != 2 || a.len() != 2:
+        return 1
+
+    # Repeat literal with inferred length [val, ..] and mutation
+    mut b: [i32, 4] = [10, ..]
+    b[1] = 20
+    b[2] += 15
+    b[3] = 5
+    # b is now [10, 20, 25, 5], sum = 60
+    mut loop_sum = 0
+    loop v in b:
+        loop_sum += v
+    if loop_sum != 60:
+        return 2
+
+    # Implicit borrow to [i32], explicit .as_slice(), and sub-slicing b[1..3]
+    if sum_slice(b) != 60:
+        return 3
+    if sum_slice(b.as_slice()) != 60:
+        return 4
+    sub = b[1..3]
+    if sub.len != 2 || sum_slice(sub) != 45:
+        return 5
+
+    # Repeat literal with const length > 16 (loop-initialized)
+    big: [i32, BUF_LEN] = [3: BUF_LEN]
+    if big.len != 32 || big[0] != 3 || big[31] != 3:
+        return 6
+
+    # Element-wise == and !=
+    c: [i32, 4] = [10, 20, 25, 5]
+    d: [i32, 4] = [10, 20, 25, 6]
+    if !(b == c) || (b != c) || (b == d) || !(b != d):
+        return 7
+
+    # Inline fixed-size array inside @repr(c) struct
+    m = Mat2([1, 2, 3, 4])
+    if size_of(Mat2) != 16 || m.data[2] != 3:
+        return 8
+
+    return 42
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("JIT fixed-size arrays");
+    assert_eq!(res, 42);
+
+    // 2. Negative compile-time checks
+    // Slice inside fixed-size array is forbidden (`types.slice.scope`)
+    expect_error_rule(
+        "fn main():\n    x: [[i32], 2] = []\n",
+        "types.slice.scope",
+    );
+    // `[val, ..]` without known `[T, N]` type
+    expect_error_rule(
+        "fn main():\n    x = [0, ..]\n",
+        "types.array.ops",
+    );
+    // Unknown const identifier as array length
+    expect_error_rule(
+        "fn main():\n    x: [i32, NO_SUCH_CONST] = []\n",
+        "types.array.layout",
+    );
+}
+
+#[test]
+fn test_distinct_newtypes() {
+    // 1. Live JIT execution covering `type Name = Underlying`, explicit ctor/casts,
+    //    same-type arithmetic/comparison/bitwise/compound-assign, UFCS/qualified methods,
+    //    arrays of distinct types, structs, and zero-cost layout.
+    let src = r#"
+type WidgetId = u32
+type LayerId = u32
+type Px = f32
+
+fn Px.double(p: Px) -> Px:
+    p + p
+
+fn take_widget(id: WidgetId) -> u32:
+    id as u32
+
+struct Rect:
+    x: Px
+    y: Px
+    owner: WidgetId
+
+fn main() -> i32:
+    w = WidgetId(42)
+    l = LayerId(42)
+    if take_widget(w) != 42:
+        return 1
+
+    # Explicit cast to/from underlying
+    raw: u32 = w as u32
+    w2: WidgetId = raw as WidgetId
+    if w != w2:
+        return 2
+
+    # Same-type arithmetic, compound assign, unary neg, comparisons, UFCS
+    mut p = Px(10.0)
+    p += Px(5.0)
+    q = p.double()
+    if q != Px(30.0) || !(p < q):
+        return 3
+    neg = -Px(4.0)
+    if (neg as f32) != -4.0:
+        return 4
+
+    # Bitwise ops on integer-backed distinct type
+    m1 = WidgetId(0b1010)
+    m2 = WidgetId(0b1100)
+    if ((m1 | m2) as u32) != 0b1110 || ((m1 & m2) as u32) != 0b1000:
+        return 5
+
+    # Structs, arrays, and zero-cost size_of
+    r = Rect(Px(1.0), Px(2.0), w)
+    arr: [WidgetId, 2] = [WidgetId(7), WidgetId(8)]
+    if size_of(WidgetId) != 4 || size_of(Px) != 4 || (r.owner as u32) != 42:
+        return 6
+    if (arr[0] as u32) + (arr[1] as u32) != 15 || (l as u32) != 42:
+        return 7
+
+    return 99
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("JIT distinct newtypes");
+    assert_eq!(res, 99);
+
+    // 2. Negative compile-time checks: strict nominal separation
+    // Mixing WidgetId and LayerId in comparison
+    expect_error_rule(
+        "type WidgetId = u32\ntype LayerId = u32\nfn main():\n    a = WidgetId(1)\n    b = LayerId(1)\n    _ = a == b\n",
+        "types.distinct.typing",
+    );
+    // Mixing Px and raw f32 in arithmetic
+    expect_error_rule(
+        "type Px = f32\nfn main():\n    p = Px(1.0)\n    _ = p + 2.0\n",
+        "types.distinct.typing",
+    );
+    // Direct cast between unrelated distinct types
+    expect_error_rule(
+        "type WidgetId = u32\ntype LayerId = u32\nfn main():\n    a = WidgetId(1)\n    _ = a as LayerId\n",
+        "types.distinct.typing",
+    );
+    // Passing LayerId where WidgetId is expected
+    expect_error_rule(
+        "type WidgetId = u32\ntype LayerId = u32\nfn f(w: WidgetId) -> u32:\n    w as u32\nfn main():\n    _ = f(LayerId(1))\n",
+        "types.prim.widening",
+    );
+}

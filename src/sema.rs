@@ -108,6 +108,8 @@ pub enum TypeKind {
     Flags(FlagsMeta),
     View(ViewMeta),
     Slice { elem: TypeId, is_mut: bool },
+    Array { elem: TypeId, len: u32 },
+    Distinct { underlying: TypeId },
     Vec(TypeId),
     Table(TableMeta),
     Map(TypeId, TypeId),
@@ -258,6 +260,7 @@ pub struct ProgramIndex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CompositeKey {
     Slice(TypeId, bool),
+    Array(TypeId, u32),
     Vec(TypeId),
     Table(TypeId),
     Map(TypeId, TypeId),
@@ -326,8 +329,22 @@ impl ProgramIndex {
         &self.types[id.0 as usize]
     }
 
+    /// Unwraps nested `TypeKind::Distinct` to its underlying representation `TypeId`.
+    pub fn peel_distinct(&self, mut ty: TypeId) -> TypeId {
+        let mut guard = 0;
+        while let TypeKind::Distinct { underlying } = self.type_meta(ty).kind {
+            if underlying == TypeId::ERROR || underlying == ty || guard > 32 {
+                break;
+            }
+            ty = underlying;
+            guard += 1;
+        }
+        ty
+    }
+
     /// True if `ty` lives in a single scalar SSA register (no `StackSlot` needed).
     pub fn is_scalar_ir(&self, ty: TypeId) -> bool {
+        let ty = self.peel_distinct(ty);
         if ty.is_numeric() || ty == TypeId::BOOL || ty == TypeId::VOID || ty == TypeId::REGION {
             return true;
         }
@@ -366,6 +383,19 @@ impl ProgramIndex {
         // Sub-pass 1a: Register named type shells (forward references per `intro.compile.forward-ref`).
         for item in items {
             match item {
+                TopItem::DistinctType(dt) => {
+                    let tid = TypeId(self.types.len() as u32);
+                    self.types.push(TypeMeta {
+                        name: dt.name,
+                        size: 0,
+                        align: 1,
+                        is_copy: true,
+                        kind: TypeKind::Distinct {
+                            underlying: TypeId::ERROR,
+                        },
+                    });
+                    self.type_by_name.insert(dt.name, tid);
+                }
                 TopItem::Struct(s) => {
                     let tid = TypeId(self.types.len() as u32);
                     let repr_c = has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
@@ -466,7 +496,7 @@ impl ProgramIndex {
             }
         }
 
-        // Sub-pass 1c: Resolve enums, flags, structs, and views.
+        // Sub-pass 1c: Resolve enums, flags, distinct types, structs, and views.
         for item in items {
             match item {
                 TopItem::Enum(e) => {
@@ -479,29 +509,41 @@ impl ProgramIndex {
             }
         }
         for item in items {
+            if let TopItem::DistinctType(dt) = item {
+                self.finish_distinct_type(dt, diags);
+            }
+        }
+        for item in items {
             if let TopItem::Struct(s) = item {
                 self.finish_struct(full_src, s, &mut scratch_toks, &mut scratch_ast, diags);
             }
         }
-        // Re-layout payload enums now that all structs have final `(size, align)` (handles
-        // `enum Shape: At(Point)` declared before `struct Point`), then refresh any structs
-        // containing payload enums.
+        // Re-layout payload enums, distinct types, arrays, and structs to convergence
+        // (handles forward references like `type MyPt = Point` or `enum Shape: At(Point)`
+        // declared before `struct Point`).
+        self.recompute_distinct_and_array_layouts();
         self.recompute_payload_enum_layouts();
         for item in items {
             if let TopItem::Struct(s) = item {
                 let tid = self.type_by_name[&s.name];
                 if let TypeKind::Struct(sm) = &self.types[tid.0 as usize].kind {
-                    let has_enum_field = sm
-                        .fields
-                        .iter()
-                        .any(|f| matches!(self.types[f.ty.0 as usize].kind, TypeKind::Enum(ref em) if em.has_payload));
-                    if has_enum_field {
+                    let needs_relayout = sm.fields.iter().any(|f| {
+                        matches!(
+                            self.types[f.ty.0 as usize].kind,
+                            TypeKind::Enum(ref em) if em.has_payload
+                        ) || matches!(
+                            self.types[f.ty.0 as usize].kind,
+                            TypeKind::Distinct { .. } | TypeKind::Array { .. }
+                        )
+                    });
+                    if needs_relayout {
                         let fields = sm.fields.clone();
                         self.compute_struct_layout(tid, fields, s.span, diags);
                     }
                 }
             }
         }
+        self.recompute_distinct_and_array_layouts();
         for item in items {
             if let TopItem::View(v) = item {
                 let tid = self.type_by_name[&v.name];
@@ -937,6 +979,72 @@ impl ProgramIndex {
         }
     }
 
+    fn finish_distinct_type(&mut self, dt: &DistinctTypeHeader, diags: &mut DiagBag) {
+        let tid = self.type_by_name[&dt.name];
+        let underlying = self.resolve_type_ref(&dt.underlying, diags);
+        if underlying == tid {
+            diags.error(
+                dt.span,
+                "types.distinct.decl",
+                "distinct type cannot recursively wrap itself",
+            );
+            return;
+        }
+        if self.type_contains_slice(underlying) {
+            diags.error(
+                dt.span,
+                "types.slice.scope",
+                "lexically borrowed slice `[T]` cannot be wrapped in a `type` declaration",
+            );
+        }
+        let (sz, al, cp) = {
+            let um = self.type_meta(underlying);
+            (um.size, um.align, um.is_copy)
+        };
+        let meta = &mut self.types[tid.0 as usize];
+        meta.size = sz;
+        meta.align = al;
+        meta.is_copy = cp;
+        meta.kind = TypeKind::Distinct { underlying };
+    }
+
+    fn recompute_distinct_and_array_layouts(&mut self) {
+        let n = self.types.len();
+        for _ in 0..4 {
+            let mut changed = false;
+            for ti in 0..n {
+                match self.types[ti].kind {
+                    TypeKind::Distinct { underlying } if underlying != TypeId::ERROR => {
+                        let um = &self.types[underlying.0 as usize];
+                        let (sz, al, cp) = (um.size, um.align, um.is_copy);
+                        let m = &mut self.types[ti];
+                        if m.size != sz || m.align != al || m.is_copy != cp {
+                            m.size = sz;
+                            m.align = al;
+                            m.is_copy = cp;
+                            changed = true;
+                        }
+                    }
+                    TypeKind::Array { elem, len } => {
+                        let em = &self.types[elem.0 as usize];
+                        let (sz, al, cp) = (em.size.saturating_mul(len), em.align, em.is_copy);
+                        let m = &mut self.types[ti];
+                        if m.size != sz || m.align != al || m.is_copy != cp {
+                            m.size = sz;
+                            m.align = al;
+                            m.is_copy = cp;
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     fn finish_struct(
         &mut self,
         full_src: &str,
@@ -1169,6 +1277,10 @@ impl ProgramIndex {
     pub fn type_contains_slice(&self, ty: TypeId) -> bool {
         match &self.type_meta(ty).kind {
             TypeKind::Slice { .. } | TypeKind::View(_) => true,
+            TypeKind::Array { elem, .. } => self.type_contains_slice(*elem),
+            TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
+                self.type_contains_slice(*underlying)
+            }
             TypeKind::Tuple(elems) => elems.iter().any(|&e| self.type_contains_slice(e)),
             TypeKind::Option(t) => self.type_contains_slice(*t),
             TypeKind::Result(t, e) => self.type_contains_slice(*t) || self.type_contains_slice(*e),
@@ -1185,6 +1297,10 @@ impl ProgramIndex {
             TypeKind::Struct(sm) => sm.repr_c,
             TypeKind::Enum(em) => em.has_explicit_discriminants && !em.has_payload,
             TypeKind::Flags(_) => true,
+            TypeKind::Array { elem, .. } => self.is_c_abi_compatible(*elem),
+            TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
+                self.is_c_abi_compatible(*underlying)
+            }
             _ => false,
         }
     }
@@ -1229,6 +1345,48 @@ impl ProgramIndex {
         tid
     }
 
+    pub fn intern_array(&mut self, elem: TypeId, len: u32) -> TypeId {
+        let key = CompositeKey::Array(elem, len);
+        if let Some(&tid) = self.composite_cache.get(&key) {
+            return tid;
+        }
+        let m = self.type_meta(elem);
+        let size = m.size.saturating_mul(len);
+        let align = m.align;
+        let is_copy = m.is_copy;
+        let tid = self.intern_composite(TypeKind::Array { elem, len }, size, align, is_copy);
+        self.composite_cache.insert(key, tid);
+        tid
+    }
+
+    pub fn resolve_array_len_with<I: SymInterner>(
+        &self,
+        alen: ArrayLen,
+        span: Span,
+        interner: &I,
+        diags: &mut DiagBag,
+    ) -> u32 {
+        match alen {
+            ArrayLen::Lit(n) => n,
+            ArrayLen::Const(sym) => match self.consts.get(&sym) {
+                Some((_, ConstVal::Int(n))) if *n >= 0 && *n <= u32::MAX as i64 => *n as u32,
+                _ => {
+                    let name = interner.resolve_sym(sym);
+                    diags.error(
+                        span,
+                        "types.array.layout",
+                        format!("array length `{name}` must be a non-negative integer `const`"),
+                    );
+                    0
+                }
+            },
+        }
+    }
+
+    pub fn resolve_array_len(&self, alen: ArrayLen, span: Span, diags: &mut DiagBag) -> u32 {
+        self.resolve_array_len_with(alen, span, &self.interner, diags)
+    }
+
     pub fn resolve_type_ref(&mut self, tr: &TypeRef, diags: &mut DiagBag) -> TypeId {
         match &tr.kind {
             TypeRefKind::Named(sym) => {
@@ -1247,6 +1405,18 @@ impl ProgramIndex {
             TypeRefKind::MutSlice(inner) => {
                 let elem = self.resolve_type_ref(inner, diags);
                 self.intern_slice(elem, true)
+            }
+            TypeRefKind::Array(inner, alen) => {
+                let elem = self.resolve_type_ref(inner, diags);
+                if self.type_contains_slice(elem) {
+                    diags.error(
+                        tr.span,
+                        "types.slice.scope",
+                        "lexically borrowed slice `[T]` cannot be stored in a fixed-size array",
+                    );
+                }
+                let len = self.resolve_array_len(*alen, tr.span, diags);
+                self.intern_array(elem, len)
             }
             TypeRefKind::Tuple(elems) => {
                 let tids: Vec<TypeId> = elems
@@ -1743,6 +1913,17 @@ pub enum ResolvedCall {
     },
     /// Struct constructor `T(...)`
     StructInit(TypeId),
+    /// Distinct newtype constructor `Name(val)`
+    DistinctInit(TypeId),
+    /// Fixed-size array `.as_slice()` -> `[T]` / `mut [T]`
+    ArrayAsSlice {
+        recv: ExprId,
+        elem_ty: TypeId,
+        len: u32,
+        is_mut: bool,
+    },
+    /// Fixed-size array `.len()` -> `u64`
+    ArrayLen(u64),
     /// Enum variant constructor `E.V(...)`
     EnumInit {
         enum_ty: TypeId,
@@ -1809,6 +1990,7 @@ pub enum ResolvedField {
     },
     OptionNone(TypeId),
     SliceLen,
+    ArrayLen(u64),
     TableCount,
     TableRows,
     TableCol {
@@ -2086,6 +2268,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     is_mut: m2,
                 },
             ) => e1 == e2 && (*m1 == *m2 || (*m1 && !*m2)),
+            (
+                TypeKind::Array { elem: e1, len: l1 },
+                TypeKind::Array { elem: e2, len: l2 },
+            ) => e1 == e2 && l1 == l2,
+            (TypeKind::Array { elem: e1, .. }, TypeKind::Slice { elem: e2, .. }) => e1 == e2,
             (TypeKind::Vec(e1), TypeKind::Vec(e2)) => e1 == e2,
             (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => k1 == k2 && v1 == v2,
             (TypeKind::Option(a), TypeKind::Option(b)) => a == b,
@@ -2245,6 +2432,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.intern_local_type(TypeKind::Handle(row_ty), 8, 4, true)
     }
 
+    fn peel_distinct(&self, mut ty: TypeId) -> TypeId {
+        let mut guard = 0;
+        while let TypeKind::Distinct { underlying } = self.tmeta(ty).kind {
+            if underlying == TypeId::ERROR || underlying == ty || guard > 32 {
+                break;
+            }
+            ty = underlying;
+            guard += 1;
+        }
+        ty
+    }
+
+    fn intern_local_array(&mut self, elem: TypeId, len: u32) -> TypeId {
+        if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Array(elem, len)) {
+            return t;
+        }
+        let (sz, al, cp) = {
+            let m = self.tmeta(elem);
+            (m.size.saturating_mul(len), m.align, m.is_copy)
+        };
+        self.intern_local_type(TypeKind::Array { elem, len }, sz, al, cp)
+    }
+
     fn resolve_local_type_ref(&mut self, tid: TypeRefId) -> TypeId {
         let tr = self.ast.type_ref(tid).clone();
         self.resolve_local_type_ref_node(&tr)
@@ -2270,6 +2480,25 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             TypeRefKind::MutSlice(inner) => {
                 let elem = self.resolve_local_type_ref_node(inner);
                 self.intern_local_slice(elem, true)
+            }
+            TypeRefKind::Array(inner, alen) => {
+                let elem = self.resolve_local_type_ref_node(inner);
+                if matches!(
+                    self.tmeta(elem).kind,
+                    TypeKind::Slice { .. } | TypeKind::View(_)
+                ) || ((elem.0 as usize) < self.index.types.len()
+                    && self.index.type_contains_slice(elem))
+                {
+                    self.diags.error(
+                        tr.span,
+                        "types.slice.scope",
+                        "lexically borrowed slice `[T]` cannot be stored in a fixed-size array",
+                    );
+                }
+                let len = self
+                    .index
+                    .resolve_array_len_with(*alen, tr.span, self.interner, self.diags);
+                self.intern_local_array(elem, len)
             }
             TypeRefKind::Tuple(elems) => {
                 let tids: Vec<TypeId> = elems
@@ -2697,7 +2926,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 let elem_ty = match &self.tmeta(iter_ty).kind {
-                    TypeKind::Slice { elem, .. } => *elem,
+                    TypeKind::Slice { elem, .. } | TypeKind::Array { elem, .. } => *elem,
                     _ => {
                         if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
                             self.out.expr_types[l.0 as usize]
@@ -3315,13 +3544,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.check_expr(l, Some(TypeId::U64));
                             self.check_expr(r, Some(TypeId::U64));
                             match self.tmeta(bty).kind {
-                                TypeKind::Vec(elem) => self.intern_local_slice(elem, false),
+                                TypeKind::Vec(elem) | TypeKind::Array { elem, .. } => {
+                                    self.intern_local_slice(elem, false)
+                                }
                                 _ => bty,
                             }
                         } else {
                             self.check_expr(*idx, Some(TypeId::U64));
                             match self.tmeta(bty).kind {
-                                TypeKind::Slice { elem, .. } | TypeKind::Vec(elem) => elem,
+                                TypeKind::Slice { elem, .. }
+                                | TypeKind::Array { elem, .. }
+                                | TypeKind::Vec(elem) => elem,
                                 TypeKind::Primitive if bty == TypeId::STR => TypeId::U8,
                                 _ => TypeId::I32,
                             }
@@ -3348,6 +3581,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "types.enum.cast",
                         "raw integer-to-enum casts are forbidden; use `EnumName.from_int(val)`",
                     );
+                }
+                if let (
+                    TypeKind::Distinct { underlying: su },
+                    TypeKind::Distinct { underlying: du },
+                ) = (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind)
+                {
+                    if src_ty != dst_ty && *su != dst_ty && *du != src_ty {
+                        self.diags.error(
+                            span,
+                            "types.distinct.typing",
+                            "cannot cast directly between unrelated distinct types; cast via the underlying type",
+                        );
+                    }
                 }
                 dst_ty
             }
@@ -3409,6 +3655,91 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 expected.unwrap_or(TypeId::VOID)
             }
+            ExprKind::ArrayLit(elems_range) => {
+                let exp_elem = expected.and_then(|t| match self.tmeta(t).kind {
+                    TypeKind::Array { elem, .. } | TypeKind::Slice { elem, .. } => Some(elem),
+                    _ => None,
+                });
+                let n = elems_range.len;
+                if n == 0 {
+                    if let Some(et) = exp_elem {
+                        self.intern_local_array(et, 0)
+                    } else {
+                        self.diags.error(
+                            span,
+                            "types.array.ops",
+                            "cannot infer element type of empty array literal `[]`",
+                        );
+                        TypeId::ERROR
+                    }
+                } else {
+                    let start = elems_range.start as usize;
+                    let first_eid = self.ast.expr_ids[start];
+                    let first_ty = self.check_expr(first_eid, exp_elem);
+                    let elem_ty = exp_elem.unwrap_or(first_ty);
+                    if !self.types_compatible(first_ty, elem_ty) {
+                        self.diags.error(
+                            self.ast.expr(first_eid).span,
+                            "types.array.ops",
+                            format!("array element type mismatch: got {:?}, expected {:?}", first_ty, elem_ty),
+                        );
+                    }
+                    for i in 1..(n as usize) {
+                        let eeid = self.ast.expr_ids[start + i];
+                        let ety = self.check_expr(eeid, Some(elem_ty));
+                        if !self.types_compatible(ety, elem_ty) {
+                            self.diags.error(
+                                self.ast.expr(eeid).span,
+                                "types.array.ops",
+                                format!("array element type mismatch: got {:?}, expected {:?}", ety, elem_ty),
+                            );
+                        }
+                    }
+                    self.intern_local_array(elem_ty, n)
+                }
+            }
+            ExprKind::ArrayRepeat { value, len } => {
+                let (exp_elem, resolved_len) = match len {
+                    Some(alen) => {
+                        let n = self
+                            .index
+                            .resolve_array_len_with(*alen, span, self.interner, self.diags);
+                        let ee = expected.and_then(|t| match self.tmeta(t).kind {
+                            TypeKind::Array { elem, .. } | TypeKind::Slice { elem, .. } => Some(elem),
+                            _ => None,
+                        });
+                        (ee, n)
+                    }
+                    None => match expected.map(|t| self.tmeta(t).kind.clone()) {
+                        Some(TypeKind::Array { elem, len }) => (Some(elem), len),
+                        _ => {
+                            self.diags.error(
+                                span,
+                                "types.array.ops",
+                                "`[val, ..]` requires a known `[T, N]` target type",
+                            );
+                            (None, 0)
+                        }
+                    },
+                };
+                let vty = self.check_expr(*value, exp_elem);
+                let elem_ty = exp_elem.unwrap_or(vty);
+                if !self.types_compatible(vty, elem_ty) {
+                    self.diags.error(
+                        self.ast.expr(*value).span,
+                        "types.array.ops",
+                        format!("array repeat value type mismatch: got {:?}, expected {:?}", vty, elem_ty),
+                    );
+                }
+                if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                    self.diags.error(
+                        span,
+                        "types.array.ops",
+                        "array repeat literal requires a `Copy` element type",
+                    );
+                }
+                self.intern_local_array(elem_ty, resolved_len)
+            }
             ExprKind::If {
                 cond,
                 then_stmts,
@@ -3458,7 +3789,32 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else {
                     Some(lt)
                 };
-                self.check_expr(rhs, rhs_exp);
+                let rt = self.check_expr(rhs, rhs_exp);
+                if lt != TypeId::ERROR
+                    && rt != TypeId::ERROR
+                    && (matches!(self.tmeta(lt).kind, TypeKind::Distinct { .. })
+                        || matches!(self.tmeta(rt).kind, TypeKind::Distinct { .. }))
+                    && lt != rt
+                {
+                    self.diags.error(
+                        span,
+                        "types.distinct.typing",
+                        "cannot compare distinct type with a different type (use an explicit cast)",
+                    );
+                }
+                if let (
+                    TypeKind::Array { elem: e1, len: l1 },
+                    TypeKind::Array { elem: e2, len: l2 },
+                ) = (&self.tmeta(lt).kind, &self.tmeta(rt).kind)
+                {
+                    if !matches!(op, BinOp::Eq | BinOp::Ne) || e1 != e2 || l1 != l2 {
+                        self.diags.error(
+                            span,
+                            "types.array.ops",
+                            "arrays only support `==` and `!=` between identical `[T, N]` types",
+                        );
+                    }
+                }
                 TypeId::BOOL
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
@@ -3470,6 +3826,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             span,
                             "types.flags.typing",
                             "bitwise operators on `flags` require matching `flags` types (no implicit int coercion)",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    return lt;
+                }
+                if matches!(self.tmeta(lt).kind, TypeKind::Distinct { .. })
+                    || matches!(self.tmeta(rt).kind, TypeKind::Distinct { .. })
+                {
+                    let base = self.peel_distinct(lt);
+                    if lt != rt || !base.is_int() {
+                        self.diags.error(
+                            span,
+                            "types.distinct.typing",
+                            "bitwise operators on distinct types require matching integer-backed distinct types",
                         );
                         return TypeId::ERROR;
                     }
@@ -3532,6 +3902,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             span,
                             "types.struct.simd",
                             "invalid @simd scalar broadcast operands",
+                        );
+                        TypeId::ERROR
+                    }
+                } else if matches!(self.tmeta(lt).kind, TypeKind::Distinct { .. })
+                    || matches!(self.tmeta(rt).kind, TypeKind::Distinct { .. })
+                {
+                    let base = self.peel_distinct(lt);
+                    let valid = lt == rt
+                        && if matches!(op, BinOp::Shl | BinOp::Shr) {
+                            base.is_int()
+                        } else {
+                            base.is_numeric()
+                        };
+                    if valid {
+                        lt
+                    } else {
+                        self.diags.error(
+                            span,
+                            "types.distinct.typing",
+                            "arithmetic on distinct types requires two values of the same numeric distinct type",
                         );
                         TypeId::ERROR
                     }
@@ -3651,6 +4041,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             TypeKind::Slice { .. } | TypeKind::Vec(_) if field_name == "len" => {
                 Some((ResolvedField::SliceLen, TypeId::U64))
+            }
+            TypeKind::Array { len, .. } if field_name == "len" => {
+                Some((ResolvedField::ArrayLen(*len as u64), TypeId::U64))
             }
             TypeKind::Primitive if bty == TypeId::STR && field_name == "len" => {
                 Some((ResolvedField::SliceLen, TypeId::U64))
@@ -4015,6 +4408,41 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::U64;
                     }
                 }
+                TypeKind::Array { elem, len } => match mname {
+                    "len" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ArrayLen(len as u64);
+                        return TypeId::U64;
+                    }
+                    "as_slice" if arg_list.is_empty() => {
+                        let want_mut = matches!(
+                            expected.map(|t| &self.tmeta(t).kind),
+                            Some(TypeKind::Slice { is_mut: true, .. })
+                        );
+                        if let Some((lid, _)) = self.resolve_place(base) {
+                            if want_mut && !self.out.locals[lid.0 as usize].is_mut {
+                                self.diags.error(
+                                    span,
+                                    "types.array.ops",
+                                    "cannot borrow immutable array as `mut [T]`",
+                                );
+                            }
+                            self.borrows.push(ActiveBorrow {
+                                local: lid,
+                                field: None,
+                                is_mut: want_mut,
+                                scope_depth: self.scope_depth,
+                            });
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ArrayAsSlice {
+                            recv: base,
+                            elem_ty: elem,
+                            len,
+                            is_mut: want_mut,
+                        };
+                        return self.intern_local_slice(elem, want_mut);
+                    }
+                    _ => {}
+                },
                 TypeKind::Slice { elem, is_mut } => match mname {
                     "len" if arg_list.is_empty() => {
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
@@ -4414,8 +4842,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
                 return TypeId::U64;
             }
-            // Struct constructor `T(args...)`
+            // Struct or Distinct newtype constructor `T(args...)`
             if let Some(&tid) = self.index.type_by_name.get(&sym) {
+                if let TypeKind::Distinct { underlying } = self.index.type_meta(tid).kind {
+                    if arg_list.len() != 1 || arg_list[0].name.is_some() {
+                        self.diags.error(
+                            span,
+                            "types.distinct.typing",
+                            "distinct type constructor expects exactly one positional argument",
+                        );
+                        return tid;
+                    }
+                    let at = self.check_expr(arg_list[0].expr, Some(underlying));
+                    if !self.types_compatible(at, underlying) {
+                        self.diags.error(
+                            arg_list[0].span,
+                            "types.distinct.typing",
+                            format!(
+                                "distinct constructor argument type mismatch: got {:?}, expected {:?}",
+                                at, underlying
+                            ),
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::DistinctInit(tid);
+                    return tid;
+                }
                 if let TypeKind::Struct(sm) = self.index.type_meta(tid).kind.clone() {
                     let named = arg_list.iter().any(|a| a.name.is_some());
                     for (i, a) in arg_list.iter().enumerate() {

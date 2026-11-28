@@ -155,6 +155,24 @@ pub fn scan_top_level(
                 }
                 pos = if nl < end { nl + 1 } else { end };
             }
+            b"type" => {
+                let nl = find_newline(bytes, pos);
+                let line_end = nl.min(end);
+                lex_slice(
+                    full_src,
+                    item_start as u32,
+                    line_end as u32,
+                    file,
+                    0,
+                    &mut hdr_toks,
+                    diags,
+                );
+                let mut p = TokCursor::new(&hdr_toks, full_src, file, interner, diags);
+                if let Some(dt) = p.parse_distinct_type_decl(attrs) {
+                    items.push(TopItem::DistinctType(dt));
+                }
+                pos = if nl < end { nl + 1 } else { end };
+            }
             b"use" => {
                 let nl = find_newline(bytes, pos);
                 let line_end = nl.min(end);
@@ -407,6 +425,14 @@ impl<'a> TokCursor<'a> {
         }
         if self.eat(TokKind::LBracket) {
             let inner = self.parse_type_ref()?;
+            if self.eat(TokKind::Comma) {
+                let len = self.parse_array_len()?;
+                let end = self.expect(TokKind::RBracket, "types.array.layout")?;
+                return Some(TypeRef {
+                    kind: TypeRefKind::Array(Box::new(inner), len),
+                    span: start.merge(end),
+                });
+            }
             let end = self.expect(TokKind::RBracket, "types.slice")?;
             return Some(TypeRef {
                 kind: TypeRefKind::Slice(Box::new(inner)),
@@ -732,6 +758,54 @@ impl<'a> TokCursor<'a> {
             attrs,
             name,
             fields,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_array_len(&mut self) -> Option<ArrayLen> {
+        let sp = self.cur_span();
+        match self.peek() {
+            TokKind::IntLit => {
+                let txt = self.cur_text();
+                self.bump();
+                match parse_int_literal(txt) {
+                    Ok(v) if v >= 0 && v <= u32::MAX as i128 => Some(ArrayLen::Lit(v as u32)),
+                    _ => {
+                        self.diags.error(
+                            sp,
+                            "types.array.layout",
+                            "array length must be a non-negative 32-bit integer",
+                        );
+                        None
+                    }
+                }
+            }
+            TokKind::Ident => {
+                let txt = self.cur_text();
+                self.bump();
+                Some(ArrayLen::Const(self.interner.intern(txt)))
+            }
+            _ => {
+                self.diags.error(
+                    sp,
+                    "types.array.layout",
+                    "expected integer literal or const identifier for array length",
+                );
+                None
+            }
+        }
+    }
+
+    fn parse_distinct_type_decl(&mut self, attrs: Vec<Attr>) -> Option<DistinctTypeHeader> {
+        let start = self.expect(TokKind::KwType, "types.distinct.decl")?;
+        let (name, _) = self.expect_ident("types.distinct.decl")?;
+        self.expect(TokKind::Eq, "types.distinct.decl")?;
+        let underlying = self.parse_type_ref()?;
+        let end = underlying.span;
+        Some(DistinctTypeHeader {
+            attrs,
+            name,
+            underlying,
             span: start.merge(end),
         })
     }
@@ -1092,6 +1166,14 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         }
         if self.eat(TokKind::LBracket) {
             let inner = self.parse_type_ref()?;
+            if self.eat(TokKind::Comma) {
+                let len = self.parse_array_len()?;
+                let end = self.expect(TokKind::RBracket, "types.array.layout")?;
+                return Some(TypeRef {
+                    kind: TypeRefKind::Array(Box::new(inner), len),
+                    span: start.merge(end),
+                });
+            }
             let end = self.expect(TokKind::RBracket, "types.slice")?;
             return Some(TypeRef {
                 kind: TypeRefKind::Slice(Box::new(inner)),
@@ -1131,6 +1213,40 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 kind: TypeRefKind::Named(name),
                 span: start.merge(end_sp),
             })
+        }
+    }
+
+    fn parse_array_len(&mut self) -> Option<ArrayLen> {
+        let sp = self.cur_span();
+        match self.peek() {
+            TokKind::IntLit => {
+                let txt = self.cur_text();
+                self.bump();
+                match parse_int_literal(txt) {
+                    Ok(v) if v >= 0 && v <= u32::MAX as i128 => Some(ArrayLen::Lit(v as u32)),
+                    _ => {
+                        self.diags.error(
+                            sp,
+                            "types.array.layout",
+                            "array length must be a non-negative 32-bit integer",
+                        );
+                        None
+                    }
+                }
+            }
+            TokKind::Ident => {
+                let txt = self.cur_text();
+                self.bump();
+                Some(ArrayLen::Const(self.interner.intern_sym(txt)))
+            }
+            _ => {
+                self.diags.error(
+                    sp,
+                    "types.array.layout",
+                    "expected integer literal or const identifier for array length",
+                );
+                None
+            }
         }
     }
 
@@ -1974,6 +2090,62 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             }
             TokKind::KwIf => self.parse_if_expr(),
             TokKind::KwMatch => self.parse_match_expr(),
+            TokKind::LBracket => {
+                self.bump();
+                if self.eat(TokKind::RBracket) {
+                    let end = self.toks.span(self.pos - 1, self.file);
+                    return Some(
+                        self.arena
+                            .alloc_expr(ExprKind::ArrayLit(IdRange::EMPTY), start.merge(end)),
+                    );
+                }
+                let first = self.parse_expr(0)?;
+                if self.eat(TokKind::Colon) {
+                    let len = self.parse_array_len()?;
+                    let rb = self.expect(TokKind::RBracket, "types.array.ops")?;
+                    return Some(self.arena.alloc_expr(
+                        ExprKind::ArrayRepeat {
+                            value: first,
+                            len: Some(len),
+                        },
+                        start.merge(rb),
+                    ));
+                }
+                if self.eat(TokKind::Comma) {
+                    if self.eat(TokKind::DotDot) {
+                        let rb = self.expect(TokKind::RBracket, "types.array.ops")?;
+                        return Some(self.arena.alloc_expr(
+                            ExprKind::ArrayRepeat {
+                                value: first,
+                                len: None,
+                            },
+                            start.merge(rb),
+                        ));
+                    }
+                    let mark = self.scratch.expr_buf.len();
+                    self.scratch.expr_buf.push(first);
+                    while self.peek() != TokKind::RBracket && self.peek() != TokKind::Eof {
+                        let Some(e) = self.parse_expr(0) else {
+                            self.scratch.expr_buf.truncate(mark);
+                            return None;
+                        };
+                        self.scratch.expr_buf.push(e);
+                        if !self.eat(TokKind::Comma) {
+                            break;
+                        }
+                    }
+                    let Some(rb) = self.expect(TokKind::RBracket, "types.array.ops") else {
+                        self.scratch.expr_buf.truncate(mark);
+                        return None;
+                    };
+                    let r = self.arena.push_expr_ids(&self.scratch.expr_buf[mark..]);
+                    self.scratch.expr_buf.truncate(mark);
+                    return Some(self.arena.alloc_expr(ExprKind::ArrayLit(r), start.merge(rb)));
+                }
+                let rb = self.expect(TokKind::RBracket, "types.array.ops")?;
+                let r = self.arena.push_expr_ids(&[first]);
+                Some(self.arena.alloc_expr(ExprKind::ArrayLit(r), start.merge(rb)))
+            }
             TokKind::LParen => {
                 self.bump();
                 let first = self.parse_expr(0)?;

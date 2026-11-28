@@ -113,10 +113,10 @@ LoopStmt :
   - *Condition loop:* `loop cond:` evaluates `cond: bool` before each iteration and exits
     when `false`.
   - *Iterator loop:* `loop var in expr (where cond)?:` iterates over ranges (`0..n`),
-    slices (`[T]`), table row ranges (`p.rows`), or compile-time reflection iterators
-    (`fields_of(t)`). Prefixing with `simd` (`simd loop`) requires guaranteed SIMD
-    vectorization (with `where` lowered to a SIMD lane mask) and emits a compile-time
-    error if the loop cannot vectorize.
+    fixed-size arrays (`[T, N]`), slices (`[T]`), table row ranges (`p.rows`), or
+    compile-time reflection iterators (`fields_of(t)`). Prefixing with `simd` (`simd loop`)
+    requires guaranteed SIMD vectorization (with `where` lowered to a SIMD lane mask) and
+    emits a compile-time error if the loop cannot vectorize.
 ]
 
 == Expressions

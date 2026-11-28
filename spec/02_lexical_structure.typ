@@ -87,7 +87,7 @@ Identifier :
   inset: 5pt,
   stroke: 0.5pt + luma(210),
   [*Category*], [*Keywords*],
-  [Declarations], [`use`, `fn`, `const`, `struct`, `enum`, `flags`, `view`, `pipeline`, `extern`],
+  [Declarations], [`use`, `fn`, `const`, `type`, `struct`, `enum`, `flags`, `view`, `pipeline`, `extern`],
   [Control Flow], [`if`, `else`, `match`, `loop`, `in`, `break`, `continue`, `return`, `defer`, `with`, `unsafe`],
   [Error Handling], [`or_return`, `or_else`],
   [Ownership & Views], [`mut`, `own`, `from`, `as`, `set`],
