@@ -84,15 +84,68 @@ StructField :
 ]
 
 #rule("types.struct.simd")[
-  A struct annotated with `@simd` MUST consist of homogeneous numeric scalar fields whose
-  total size is exactly 16 bytes (128 bits), e.g., four `f32`s or four `i32`s.
-  `@simd` structs:
-  - Are aligned to 16 bytes and passed/returned directly in hardware vector registers
-    (`XMM0`–`XMM15` on x86-64, `Q0`–`Q31` on AArch64).
-  - Support component-wise `+`, `-`, `*`, `/` between two values of the same `@simd` type.
-  - Support commutative scalar broadcast `*` and `/` with the lane's scalar type.
-  - Support constant-time 16-byte `==` and `!=` comparisons.
-  - Support direct scalar field reads and in-place lane mutation (`v.x = 45.0`).
+  A struct annotated with `@simd` MUST consist of 2, 3, or 4 homogeneous numeric scalar
+  fields (any of `f32`, `f64`, `i8`..`i64`, `u8`..`u64`). `@simd` structs unify CPU
+  SIMD and GPU vector math under a single nominal type mechanism:
+  - *Layout & ABI:* Fields are stored in declaration order with no reordering. 2-lane and
+    4-lane `@simd` structs have natural power-of-two vector size and alignment
+    (`size = align = N * size_of(T)`, capped at 16-byte alignment, e.g., `f32x2` is
+    8/8, `f32x4` is 16/16, `Rgba8` of four `u8`s is 4/4). 3-lane `@simd` structs use
+    tight memory layout (`size = 3 * size_of(T)`, `align = align_of(T)`, matching Vulkan
+    `scalarBlockLayout` and compact vertex buffers) and are loaded/passed in hardware
+    vector registers with lane 3 undefined. Values are passed and returned directly in
+    hardware vector registers (`XMM0`–`XMM15` on x86-64, `D0`–`D31` / `Q0`–`Q31` on
+    AArch64) and lower natively to SPIR-V `OpTypeVector` and MSL vectors in `@gpu` code.
+  - *Construction:* Supports standard positional/named struct construction `T(e1, ...)`,
+    scalar splat `T(scalar)` (broadcasting `scalar` to all lanes), and sub-vector
+    concatenation from smaller `@simd` structs of the same lane type (e.g.,
+    `Vec4(pos, 1.0)` or `Vec4(xy, zw)`).
+  - *Operators:* Supports component-wise `+`, `-`, `*`, `/` between two values of the
+    same `@simd` type, commutative scalar broadcast `+`, `-`, `*`, `/` with the lane's
+    scalar type, and constant-time `==` and `!=` returning `bool`. Integer `@simd` structs
+    additionally support component-wise `%`, bitwise (`&`, `|`, `^`, `~`, `<<`, `>>`),
+    wrapping (`+%`, `-%`, `*%`), and saturating (`+|`, `-|`, `*|`) operators.
+  - *Lane access:* Supports direct scalar field reads and in-place lane mutation
+    (`v.x = 45.0`).
+]
+
+#rule("types.struct.swizzle")[
+  Same-arity swizzle syntax is opt-in via the `@swizzle` attribute (typically written
+  comma-separated as `@simd, swizzle`):
+  - `@swizzle` MUST be combined with `@simd`, and every field of the struct MUST have a
+    single-ASCII-letter name (e.g., `x`, `y`, `z`, `w` or `r`, `g`, `b`, `a`).
+  - *Same-arity read swizzles:* A member access whose identifier consists of exactly $N$
+    field letters from an $N$-lane `@simd, swizzle` struct (e.g., `c.bgra`, `c.rrrr` on a
+    4-lane `Color`, or `v.yx` on a 2-lane `Vec2`) performs a hardware vector shuffle and
+    always yields the struct's own nominal type (`Self`). Sub-vector extractions of a
+    different arity are not swizzles—convert explicitly to a target struct or provide a
+    type-qualified method (e.g., `fn Color.rgb(c: Color) -> Rgb`).
+  - *Same-arity write swizzles:* Assigning a value of `Self` to a same-arity swizzle on a
+    `mut` binding (e.g., `c.bgra = other`) mutates those lanes in place; repeating a lane
+    in a write swizzle (e.g., `c.rrrr = other`) is a compile-time error.
+  - *No silent collisions:* Declaring a type-qualified method `fn T.name` whose `name`
+    matches a valid same-arity swizzle on a `@swizzle` struct is a compile-time error.
+]
+
+#rule("types.struct.op")[
+  A `struct` MAY explicitly bind operators via one or more `@op(symbol, fn_name)`
+  attributes on its declaration (just like `@drop(fn_name)`), keeping all operator
+  bindings visible on the type itself with zero traits or orphan rules:
+  ```python
+  @op(*, Mat4.mul_vec), op(*, Mat4.mul_mat)
+  struct Mat4:
+      cols: [Vec4, 4]
+  ```
+  - Supported binary `symbol`s are `+`, `-`, `*`, `/`, `%`, `+%`, `-%`, `*%`, `+|`, `-|`,
+    `*|`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, and `>=`; supported unary
+    `symbol`s are `-` and `~`.
+  - For a binary operator, `fn_name` MUST accept `(Self, Rhs) -> Ret` (by value or
+    immutable borrow); for a unary operator, `fn_name` MUST accept `(Self) -> Ret`.
+  - During Pass 1, each `@op` registers `(Self, symbol, Rhs) -> fn_name` in `TypeMeta`.
+    Multiple `@op` bindings for the same `symbol` are permitted when their `Rhs` types
+    differ (e.g., `Mat4 * Vec4` and `Mat4 * Mat4`); duplicate `(Self, symbol, Rhs)`
+    entries are a compile-time error.
+  - Compound assignments (`+=`, `-=`, etc.) lower to `lhs = lhs op rhs` when `Ret == Self`.
 ]
 
 == Enums (Tagged Unions) #status("Core v1")
@@ -233,8 +286,9 @@ DistinctTypeDecl :
   - *Same-type operations:* Values of the same distinct type support `==` and `!=`, and
     when backed by a numeric type support `<`, `<=`, `>`, `>=`, arithmetic (`+`, `-`, `*`,
     `/`, `%`, unary `-`), compound assignment (`+=`, `-=`, `*=`, `/=`), and (for integer
-    backing types) bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`), yielding the same
-    distinct type.
+    backing types) wrapping/saturating arithmetic (`+%`, `-%`, `*%`, `+|`, `-|`, `*|` and
+    their compound forms) and bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`), yielding
+    the same distinct type.
   - *Composition:* Distinct types support type-qualified methods (`fn Name.method(...)`)
     and UFCS, and MAY be used in `struct` fields, `@repr(c)` structs, `Table[T]` columns,
     `Map[K, V]` keys, `[T, N]`, and `Option[T]`.

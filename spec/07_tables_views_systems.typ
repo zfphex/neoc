@@ -177,6 +177,10 @@ SimdLoopStmt :
   - `simd loop i in t.rows where cond:` and pure expression-form `if cond: a else: b`
     compile to SIMD lane masks and vector selects (masked-out lanes are left untouched),
     not control-flow branches.
+  - Explicit wrapping (`+%`, `-%`, `*%`) and saturating (`+|`, `-|`, `*|`) integer
+    operations on scalars or `@simd` structs (such as `u8`, `i16`, or `@simd struct Rgba8`)
+    lower directly to trap-free hardware SIMD instructions (e.g., NEON `UQADD`/`SQADD` and
+    x86-64 `PADDUSB`/`PADDSW`/`VPADDUSB`) across the target CPU's native vector width.
   - For `Table[T]` and `view` columns, buffers are 64-byte-aligned and SIMD-padded past
     `count`, so `simd loop` emits a pure vector loop with no scalar tail.
   - For `[T]` and `mut [T]` slice parameters, non-aliasing is guaranteed by Neolang's

@@ -32,7 +32,8 @@ VarDeclStmt :
     "mut"? Identifier ( ":" Type )? "=" Expr NEWLINE
 
 AssignStmt :
-    LValue ( "=" | "+=" | "-=" | "*=" | "/=" ) Expr NEWLINE
+    LValue ( "=" | "+=" | "-=" | "*=" | "/="
+           | "+=%" | "-=%" | "*=%" | "+=|" | "-=|" | "*=|" ) Expr NEWLINE
 
 MultiAssignStmt :
       MultiTarget ( "," MultiTarget )+ "=" Expr ( "," Expr )* NEWLINE
@@ -132,8 +133,8 @@ From highest to lowest precedence:
   [*Level*], [*Operators*], [*Associativity*],
   [1], [Postfix: `f(...)`, `x.f`, `x[i]`, `x?`, `x as T`], [Left],
   [2], [Unary prefix: `-x`, `!x`, `~x`], [Right],
-  [3], [Multiplicative: `*`, `/`, `%`], [Left],
-  [4], [Additive: `+`, `-`], [Left],
+  [3], [Multiplicative: `*`, `/`, `%`, `*%`, `*|`], [Left],
+  [4], [Additive: `+`, `-`, `+%`, `-%`, `+|`, `-|`], [Left],
   [5], [Bitwise shift: `<<`, `>>`], [Left],
   [6], [Bitwise AND: `&`], [Left],
   [7], [Bitwise XOR: `^`], [Left],
@@ -151,6 +152,21 @@ From highest to lowest precedence:
   determines the result). Out-of-bounds slice/table indexing and integer division or
   modulo by zero trap cleanly (guaranteeing memory safety in both `sandbox` and `native`
   profiles).
+]
+
+#rule("expr.arith.overflow")[
+  Integer arithmetic overflow is never undefined behavior and has explicit semantics on
+  all integer scalars (`i8`..`i64`, `u8`..`u64`), distinct integer newtypes, and integer
+  `@simd` structs:
+  - *Default arithmetic (`+`, `-`, `*`, unary `-`, `<<`, `>>`):* Traps cleanly on integer
+    overflow (or shift count `>= bit_width`) in debug builds and in the `sandbox` profile.
+    In release `native` builds, default arithmetic wraps in two's-complement (and shifts
+    mask the shift count to `bit_width - 1`).
+  - *Wrapping arithmetic (`+%`, `-%`, `*%`, and `+=%`, `-=%`, `*=%`):* Always wraps modulo
+    $2^N$ in two's-complement across all profiles and build modes, and never traps.
+  - *Saturating arithmetic (`+|`, `-|`, `*|`, and `+=|`, `-=|`, `*=|`):* Always clamps
+    results to the target type's `[MIN, MAX]` range across all profiles and build modes,
+    and never traps.
 ]
 
 === `if`, `if let`, and `match` Expressions #status("Core v1")

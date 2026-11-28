@@ -19,9 +19,9 @@ alongside Rust.
 
 #rule("intro.goals.data-oriented")[
   *First-class Structure-of-Arrays (SoA) and SIMD.* Data-oriented layout (`Table[T]`),
-  structural column projections (`view`), guaranteed-SIMD loops (`simd loop`), explicit
-  128-bit vector structs (`@simd`), and hazard-checked `pipeline`s are core language
-  constructs rather than library patterns.
+  structural column projections (`view`), guaranteed-SIMD loops (`simd loop`), vector
+  structs (`@simd`), and hazard-checked `pipeline`s are core language constructs rather
+  than library patterns.
 ]
 
 #rule("intro.goals.simple-safety")[

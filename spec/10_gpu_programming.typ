@@ -61,10 +61,13 @@ GpuAttr :
 === Vector, Matrix, and Half-Float Primitives
 
 #rule("gpu.types.math")[
-  Neolang v2 adds `f16` (IEEE-754 half-precision float) and built-in vector/matrix math
-  types (`f32x2`, `f32x3`, `f32x4`, `i32x2`, `i32x4`, `u32x3`, `f32x4x4`, and compact
-  device-memory `PackedVec` forms). These lower to native NEON/SSE operations on CPU and
-  native vector/matrix instructions in SPIR-V and MSL.
+  Any 2-, 3-, or 4-lane Core v1 `@simd` struct lowers directly to native NEON/SSE
+  operations on CPU and native vector instructions (`OpTypeVector` in SPIR-V,
+  `floatN`/`intN`/`uintN` in MSL) on GPU—with no separate shader-only vector type system.
+  `std.math` defines standard vector and matrix structs (`f32x2`, `f32x3`, `f32x4`,
+  `i32x2`, `i32x4`, `u32x3`, `f32x4x4`) as ordinary `@simd` / `@op` structs, and Neolang
+  v2 adds the `f16` (IEEE-754 half-precision float) scalar primitive for use inside `@simd`
+  structs.
 ]
 
 === Device Pointers, Slices, and Tables
@@ -111,13 +114,13 @@ struct VertexOut:
 fn tri_vert(root: Gpu[DrawRoot]) -> VertexOut:
     v = root.vertices[gpu.vertex_id()]
     return VertexOut(
-        pos: root.mvp * f32x4(v.pos.x, v.pos.y, v.pos.z, 1.0),
+        pos: root.mvp * f32x4(v.pos, 1.0),
         color: v.color,
     )
 
 @gpu(fragment)
 fn tri_frag(in: VertexOut) -> f32x4:
-    return f32x4(in.color.x, in.color.y, in.color.z, 1.0)
+    return f32x4(in.color, 1.0)
 ```
 
 == Host Execution & Memory Model (`std.gpu`)

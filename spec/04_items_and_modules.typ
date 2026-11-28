@@ -15,13 +15,16 @@ TopLevelItem :
     | FunctionDecl | ViewDecl | PipelineDecl | ExternDecl )
 
 Attribute :
-    "@" AttrName ( "(" AttrArg ( "," AttrArg )* ","? ")" )? NEWLINE
+    "@" AttrItem ( "," AttrItem )* ","? NEWLINE
+
+AttrItem :
+    AttrName ( "(" AttrArg ( "," AttrArg )* ","? ")" )?
 
 AttrName :
     Identifier | Keyword
 
 AttrArg :
-    Identifier | StringLiteral
+    Identifier ( "." Identifier )* | StringLiteral | OperatorToken
 ```
 ]
 
@@ -29,9 +32,16 @@ AttrArg :
 
 #rule("items.attr")[
   Declarations (and statements where permitted) MAY be prefixed with one or more `@`
-  attributes. An `AttrName` immediately following `@` MAY be either an `Identifier` or a
-  reserved keyword (such as `@simd` or `@profile`). Core attributes in v1 are:
-  - `@simd` — lays out a 128-bit homogeneous numeric `struct` in hardware vector registers.
+  attributes. Multiple attributes MAY be stacked on separate lines or combined on a single
+  line separated by commas (e.g., `@simd, swizzle` is equivalent to `@simd` followed by
+  `@swizzle`). An `AttrName` MAY be either an `Identifier` or a reserved keyword (such as
+  `@simd` or `@profile`). Core attributes in v1 are:
+  - `@simd` — lays out a 2-, 3-, or 4-lane homogeneous numeric `struct` in hardware vector
+    registers (CPU NEON/SSE and v2 GPU vectors) with component-wise arithmetic.
+  - `@swizzle` — enables zero-cost same-arity lane swizzles (e.g., `c.bgra`, `v.yx`) on a
+    `@simd` struct whose fields are single ASCII letters.
+  - `@op(symbol, fn_name)` — binds an operator (`+`, `*`, `+|`, etc.) on a `struct` to a
+    concrete function `fn_name(Self, Rhs) -> Ret` (or unary `fn_name(Self) -> Ret`).
   - `@repr(c)` — lays out a `struct` in declaration order with C-ABI alignment for FFI.
   - `@drop(fn_name)` — registers a destructor `fn(mut x: T)` invoked automatically when
     an owned `T` leaves scope without being moved.
