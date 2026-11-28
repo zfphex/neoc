@@ -338,6 +338,9 @@ fn compile_parallel_chunks(
                         for fi in b_start..b_end {
                             let fid = FnId(fi as u32);
                             let sig = &index_ref.fns[fi];
+                            if sig.test_name.is_some() && !opts.test_mode {
+                                continue;
+                            }
                             if sig.is_extern {
                                 while chunk.code.len() & 15 != 0 {
                                     match opts.target {
@@ -383,6 +386,7 @@ fn compile_parallel_chunks(
 
                             let t1 = if sample { Some(Instant::now()) } else { None };
                             check_body_with_scratch(
+                                src,
                                 index_ref,
                                 &local_interner,
                                 fid,
@@ -579,6 +583,13 @@ fn compile_source_single(
     for fi in 0..index.fns.len() {
         let fid = FnId(fi as u32);
         let body_span = index.fns[fi].body_span;
+        if index.fns[fi].test_name.is_some() && !opts.test_mode {
+            fn_bufs.push(CodeBuf::new());
+            if keep_ir {
+                ir_funcs.push(IrFunc::new());
+            }
+            continue;
+        }
         if index.fns[fi].is_extern {
             let mut ext_buf = CodeBuf::new();
             if !opts.aot {
@@ -609,6 +620,7 @@ fn compile_source_single(
         }
 
         check_body_with_scratch(
+            src,
             &index,
             &local_interner,
             fid,
@@ -845,6 +857,93 @@ pub fn run_jit_i64(src: &str, opts: CompileOptions) -> Result<i64, String> {
         .ok_or_else(|| "no `main` function found".to_string())?;
     let jit = JitMemory::from_code(&compiled.linked.code)?;
     Ok(jit.call_i64(entry))
+}
+
+/// Result of executing a single `@test` function via the JIT.
+#[derive(Clone, Debug)]
+pub struct TestRunResult {
+    pub name: String,
+    pub passed: bool,
+    pub error: Option<String>,
+    pub elapsed: Duration,
+}
+
+/// Summary of a `@test` suite execution (`neoc test`).
+#[derive(Clone, Debug)]
+pub struct TestSuiteReport {
+    pub compile_time: Duration,
+    pub results: Vec<TestRunResult>,
+}
+
+impl TestSuiteReport {
+    pub fn passed_count(&self) -> usize {
+        self.results.iter().filter(|r| r.passed).count()
+    }
+    pub fn failed_count(&self) -> usize {
+        self.results.iter().filter(|r| !r.passed).count()
+    }
+    pub fn all_passed(&self) -> bool {
+        self.results.iter().all(|r| r.passed)
+    }
+}
+
+/// Executes all `@test` functions in an already-compiled program via the JIT.
+pub fn run_compiled_tests(prog: &CompiledProgram) -> Result<TestSuiteReport, String> {
+    let compile_time = prog.timings.pass1_scan
+        + prog.timings.pass1_sema
+        + prog.timings.pass15_codegen
+        + prog.timings.link;
+    if prog.index.test_fns.is_empty() {
+        return Ok(TestSuiteReport {
+            compile_time,
+            results: Vec::new(),
+        });
+    }
+    let jit = JitMemory::from_code(&prog.linked.code)?;
+    let mut results = Vec::with_capacity(prog.index.test_fns.len());
+    for (fid, tname) in &prog.index.test_fns {
+        let off = prog
+            .linked
+            .fn_offsets
+            .get(fid.0 as usize)
+            .copied()
+            .ok_or_else(|| format!("missing linked code offset for `@test` `{tname}`"))?;
+        let fn_ptr = jit.fn_ptr(off);
+        let ret_ty = prog.index.fns[fid.0 as usize].ret_ty;
+        let result_size = if ret_ty != crate::sema::TypeId::VOID {
+            Some(prog.index.type_meta(ret_ty).size as usize)
+        } else {
+            None
+        };
+        let t0 = Instant::now();
+        let outcome = crate::runtime::run_jit_test_catching(fn_ptr, result_size);
+        let elapsed = t0.elapsed();
+        match outcome {
+            Ok(()) => results.push(TestRunResult {
+                name: tname.clone(),
+                passed: true,
+                error: None,
+                elapsed,
+            }),
+            Err(msg) => results.push(TestRunResult {
+                name: tname.clone(),
+                passed: false,
+                error: Some(msg),
+                elapsed,
+            }),
+        }
+    }
+    Ok(TestSuiteReport {
+        compile_time,
+        results,
+    })
+}
+
+/// Compiles `src` in `test_mode` and executes all `@test` functions in-process via JIT.
+pub fn run_jit_tests(src: &str, mut opts: CompileOptions) -> Result<TestSuiteReport, String> {
+    opts.test_mode = true;
+    let compiled = compile_source("<test>", src, opts).map_err(|d| format!("{:?}", d.items()))?;
+    run_compiled_tests(&compiled)
 }
 
 /// Directory-as-package compiler (`items.use.package`, `items.use.forms`):

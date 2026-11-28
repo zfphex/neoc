@@ -2742,3 +2742,211 @@ fn main() -> i32:
         "data.simd-loop",
     );
 }
+
+#[test]
+fn test_static_assert_top_level_and_body() {
+    let src = r#"
+@repr(c)
+struct Vertex:
+    x: f32
+    y: f32
+    u: f32
+    v: f32
+
+struct Vec2:
+    x: f32
+    y: f32
+
+struct Node:
+    pos: Vec2
+    size: Vec2
+    mask: u32
+
+const EXPECTED_SIZE = 16
+static_assert(size_of(Vertex) == EXPECTED_SIZE)
+static_assert(field_offset(Vertex, 2) == 8, "u must be at offset 8")
+static_assert(column_count(Node) == 5 && column_count(Node) <= 64)
+
+fn main() -> i32:
+    static_assert(align_of(Vertex) == 4)
+    static_assert(field_count(Vertex) == 4)
+    return column_count(Node) as i32
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 5);
+
+    // Failing top-level static_assert with custom message
+    expect_error_rule(
+        "@repr(c)\nstruct V:\n    x: f32\nstatic_assert(size_of(V) == 32, \"expected 32 bytes\")\nfn main():\n    return\n",
+        "test.assert",
+    );
+    // Failing body static_assert preserves custom message
+    let err_diags = compile_source(
+        "<test>",
+        "fn main():\n    static_assert(1 + 1 == 3, \"custom body msg\")\n",
+        CompileOptions::default(),
+    )
+    .err()
+    .expect("expected static_assert compile error");
+    assert!(
+        err_diags
+            .items()
+            .iter()
+            .any(|d| d.rule == Some("test.assert") && d.message.contains("custom body msg")),
+        "expected custom body static_assert message, got: {:?}",
+        err_diags.items()
+    );
+    // Non-constant static_assert
+    expect_error_rule(
+        "fn main():\n    x = 5\n    static_assert(x == 5)\n",
+        "test.assert",
+    );
+}
+
+#[test]
+fn test_task_join_all() {
+    let src = r#"
+fn square(n: i32) -> i32:
+    return n * n
+
+fn main() -> i32:
+    mut tasks = Vec[Task[i32]]()
+    mut i: i32 = 1
+    loop i <= 6:
+        tasks.push(spawn square(i))
+        i += 1
+    results = Task.join_all(tasks)
+    # Verify exact original order: [1, 4, 9, 16, 25, 36] -> sum = 91
+    assert(results.len == 6)
+    assert(results[0] == 1)
+    assert(results[5] == 36)
+    mut sum: i32 = 0
+    mut j: u64 = 0
+    loop j < results.len:
+        sum += results[j]
+        j += 1
+    return sum
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 91);
+
+    // Negative: passing non-Vec[Task[T]] to Task.join_all
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[i32]()\n    _ = Task.join_all(v)\n",
+        "conc.task.ops",
+    );
+}
+
+#[test]
+fn test_builtin_test_attr_and_smart_assert_diffs() {
+    let src = r#"
+struct Rect:
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+
+@test
+fn passing_math():
+    assert(2 + 2 == 4)
+    assert(10 < 20)
+    a = Rect(10.0, 20.0, 120.0, 40.0)
+    b = Rect(10.0, 20.0, 120.0, 40.0)
+    assert(a == b)
+
+@test("scalar diff with delta")
+fn failing_scalar():
+    width = 320
+    expected = 360
+    assert(width == expected)
+
+@test("float with template message")
+fn failing_float_msg():
+    frame_ms: f64 = 9.41
+    frame_idx = 142
+    assert(frame_ms < 8.33, "frame % exceeded 120fps budget", frame_idx)
+
+@test("struct field diff")
+fn failing_struct():
+    actual = Rect(10.0, 20.0, 120.0, 40.0)
+    expected = Rect(10.0, 20.0, 160.0, 40.0)
+    assert(actual == expected)
+
+@test("array element diff")
+fn failing_array():
+    a: [i32, 4] = [1, 2, 99, 4]
+    b: [i32, 4] = [1, 2, 3, 4]
+    assert(a == b)
+
+@test
+fn runs_after_failures():
+    assert(true)
+
+@test("unsigned byte message")
+fn failing_u8_msg():
+    b: u8 = 255
+    assert(b == 0, "got byte %", b)
+
+@test("result ok")
+fn result_ok() -> Result[void, i32]:
+    return Result.Ok()
+
+@test("result err")
+fn result_err() -> Result[void, i32]:
+    return Result.Err(42)
+
+fn main() -> i32:
+    return 7
+"#;
+    let report = neoc::driver::run_jit_tests(src, CompileOptions::default()).unwrap();
+    assert_eq!(report.results.len(), 9);
+    assert_eq!(report.passed_count(), 3);
+    assert_eq!(report.failed_count(), 6);
+
+    assert!(report.results[0].passed);
+    assert_eq!(report.results[0].name, "passing_math");
+
+    assert!(!report.results[1].passed);
+    assert_eq!(report.results[1].name, "scalar diff with delta");
+    let e1 = report.results[1].error.as_deref().unwrap();
+    assert!(e1.contains("width == expected"), "got: {e1}");
+    assert!(e1.contains("320") && e1.contains("360") && e1.contains("-40"), "got: {e1}");
+
+    assert!(!report.results[2].passed);
+    let e2 = report.results[2].error.as_deref().unwrap();
+    assert!(e2.contains("frame 142 exceeded 120fps budget"), "got: {e2}");
+    assert!(e2.contains("9.41") && e2.contains("8.33"), "got: {e2}");
+
+    assert!(!report.results[3].passed);
+    let e3 = report.results[3].error.as_deref().unwrap();
+    assert!(e3.contains("Rect:") && e3.contains("- w: 120") && e3.contains("+ w: 160"), "got: {e3}");
+
+    assert!(!report.results[4].passed);
+    let e4 = report.results[4].error.as_deref().unwrap();
+    assert!(e4.contains("first mismatch at [2]") && e4.contains("- 99") && e4.contains("+ 3"), "got: {e4}");
+
+    assert!(report.results[5].passed);
+    assert_eq!(report.results[5].name, "runs_after_failures");
+
+    assert!(!report.results[6].passed);
+    let e6 = report.results[6].error.as_deref().unwrap();
+    assert!(e6.contains("got byte 255"), "got: {e6}");
+
+    assert!(report.results[7].passed);
+    assert_eq!(report.results[7].name, "result ok");
+
+    assert!(!report.results[8].passed);
+    assert_eq!(report.results[8].name, "result err");
+    assert!(report.results[8].error.as_deref().unwrap().contains("Result.Err"));
+
+    // Verify normal (non-test) builds skip `@test` bodies completely and still run `main()`.
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 7);
+
+    // Negative `@test` signature diagnostics
+    expect_error_rule(
+        "@test\nfn bad_params(x: i32):\n    assert(x == 0)\n",
+        "test.attr",
+    );
+    expect_error_rule(
+        "@test\nfn bad_ret() -> i32:\n    return 0\n",
+        "test.attr",
+    );
+}

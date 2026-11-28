@@ -189,6 +189,46 @@ pub fn scan_top_level(
                 }
                 pos = if nl < end { nl + 1 } else { end };
             }
+            b"static_assert" => {
+                // Support single-line or multi-line `static_assert(...)` at top level.
+                let mut scan = kw_end;
+                let mut depth = 0i32;
+                let mut in_str = false;
+                while scan < end {
+                    let c = bytes[scan];
+                    if in_str {
+                        if c == b'\\' && scan + 1 < end {
+                            scan += 2;
+                            continue;
+                        }
+                        if c == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match c {
+                            b'"' => in_str = true,
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth <= 0 {
+                                    scan += 1;
+                                    break;
+                                }
+                            }
+                            b'\n' if depth <= 0 => break,
+                            _ => {}
+                        }
+                    }
+                    scan += 1;
+                }
+                let sp = Span::new(file, item_start as u32, scan as u32);
+                items.push(TopItem::StaticAssert(crate::ast::StaticAssertHeader {
+                    expr_span: sp,
+                    span: sp,
+                }));
+                let nl = find_newline(bytes, scan);
+                pos = if nl < end { nl + 1 } else { end };
+            }
             _ => {
                 let nl = find_newline(bytes, pos);
                 diags.error(

@@ -66,6 +66,7 @@ pub enum RuntimeFn {
     ParallelRun,
     TaskSpawn,
     TaskJoin,
+    TaskJoinAll,
     TaskTryTake,
     TaskCancel,
     TaskDrop,
@@ -99,10 +100,13 @@ pub enum RuntimeFn {
     MathSqrt,
     MathPow,
 
-    // Traps
+    // Traps & Assertions
     TrapBounds,
     TrapDivZero,
     TrapOverflow,
+    AssertMsgBegin,
+    AssertFailBool,
+    AssertFailCmp,
 }
 
 impl RuntimeFn {
@@ -146,6 +150,7 @@ impl RuntimeFn {
             Self::ParallelRun => rt_parallel_run as *const () as usize,
             Self::TaskSpawn => rt_task_spawn as *const () as usize,
             Self::TaskJoin => rt_task_join as *const () as usize,
+            Self::TaskJoinAll => rt_task_join_all as *const () as usize,
             Self::TaskTryTake => rt_task_try_take as *const () as usize,
             Self::TaskCancel => rt_task_cancel as *const () as usize,
             Self::TaskDrop => rt_task_drop as *const () as usize,
@@ -175,6 +180,9 @@ impl RuntimeFn {
             Self::TrapBounds => rt_trap_bounds as *const () as usize,
             Self::TrapDivZero => rt_trap_div_zero as *const () as usize,
             Self::TrapOverflow => rt_trap_overflow as *const () as usize,
+            Self::AssertMsgBegin => rt_assert_msg_begin as *const () as usize,
+            Self::AssertFailBool => rt_assert_fail_bool as *const () as usize,
+            Self::AssertFailCmp => rt_assert_fail_cmp as *const () as usize,
         }
     }
 
@@ -218,6 +226,7 @@ impl RuntimeFn {
             Self::ParallelRun => "rt_parallel_run",
             Self::TaskSpawn => "rt_task_spawn",
             Self::TaskJoin => "rt_task_join",
+            Self::TaskJoinAll => "rt_task_join_all",
             Self::TaskTryTake => "rt_task_try_take",
             Self::TaskCancel => "rt_task_cancel",
             Self::TaskDrop => "rt_task_drop",
@@ -247,6 +256,9 @@ impl RuntimeFn {
             Self::TrapBounds => "rt_trap_bounds",
             Self::TrapDivZero => "rt_trap_div_zero",
             Self::TrapOverflow => "rt_trap_overflow",
+            Self::AssertMsgBegin => "rt_assert_msg_begin",
+            Self::AssertFailBool => "rt_assert_fail_bool",
+            Self::AssertFailCmp => "rt_assert_fail_cmp",
         }
     }
 
@@ -288,6 +300,7 @@ impl RuntimeFn {
         Self::ParallelRun,
         Self::TaskSpawn,
         Self::TaskJoin,
+        Self::TaskJoinAll,
         Self::TaskTryTake,
         Self::TaskCancel,
         Self::TaskDrop,
@@ -317,6 +330,9 @@ impl RuntimeFn {
         Self::TrapBounds,
         Self::TrapDivZero,
         Self::TrapOverflow,
+        Self::AssertMsgBegin,
+        Self::AssertFailBool,
+        Self::AssertFailCmp,
     ];
 
     pub fn from_u16(raw: u16) -> Option<Self> {
@@ -1050,7 +1066,7 @@ pub extern "C" fn rt_print_fmt_i64(spec_ptr: *const u8, spec_len: u64, v: i64) {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
     };
     let s = format_i64_spec(spec, v);
-    print!("{s}");
+    emit_print_piece(&s);
 }
 
 /// Formats a float with a Neolang `%` specifier (`%.2`, etc.).
@@ -1060,7 +1076,7 @@ pub extern "C" fn rt_print_fmt_f64(spec_ptr: *const u8, spec_len: u64, v: f64) {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
     };
     let s = format_f64_spec(spec, v);
-    print!("{s}");
+    emit_print_piece(&s);
 }
 
 pub fn format_i64_spec(spec: &str, v: i64) -> String {
@@ -1096,30 +1112,30 @@ pub fn format_f64_spec(spec: &str, v: f64) -> String {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_i64(v: i64) {
-    print!("{v}");
+    emit_print_fmt(format_args!("{v}"));
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_f64(v: f64) {
-    print!("{v}");
+    emit_print_fmt(format_args!("{v}"));
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_bool(v: u8) {
-    print!("{}", v != 0);
+    emit_print_piece(if v != 0 { "true" } else { "false" });
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
     unsafe {
         let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize));
-        print!("{s}");
+        emit_print_piece(s);
     }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_newline() {
-    println!();
+    emit_print_piece("\n");
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_space() {
-    print!(" ");
+    emit_print_piece(" ");
 }
 
 #[unsafe(no_mangle)]
@@ -1161,17 +1177,530 @@ pub extern "C" fn rt_pow(x: f64, y: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_bounds() -> ! {
-    panic!("neolang runtime trap: index out of bounds");
+    fail_active_test_or_panic("neolang runtime trap: index out of bounds".to_string());
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_div_zero() -> ! {
-    panic!("neolang runtime trap: integer division or modulo by zero");
+    fail_active_test_or_panic(
+        "neolang runtime trap: integer division or modulo by zero".to_string(),
+    );
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_overflow() -> ! {
-    panic!("neolang runtime trap: integer arithmetic overflow");
+    fail_active_test_or_panic("neolang runtime trap: integer arithmetic overflow".to_string());
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Built-In Smart `assert(...)` Diffing & `@test` Recovery (`spec/09`)
+// ---------------------------------------------------------------------------
+
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    static ASSERT_MSG_CAPTURING: Cell<bool> = const { Cell::new(false) };
+    static ASSERT_MSG_BUF: RefCell<String> = const { RefCell::new(String::new()) };
+    static TEST_JMP_BUF: Cell<*mut u8> = const { Cell::new(std::ptr::null_mut()) };
+    static TEST_FAILURE_MSG: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn emit_print_piece(s: &str) {
+    if ASSERT_MSG_CAPTURING.with(|c| c.get()) {
+        ASSERT_MSG_BUF.with(|b| b.borrow_mut().push_str(s));
+    } else {
+        print!("{s}");
+    }
+}
+
+fn emit_print_fmt(args: std::fmt::Arguments<'_>) {
+    if ASSERT_MSG_CAPTURING.with(|c| c.get()) {
+        use std::fmt::Write;
+        ASSERT_MSG_BUF.with(|b| {
+            let _ = b.borrow_mut().write_fmt(args);
+        });
+    } else {
+        print!("{args}");
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn setjmp(env: *mut u8) -> i32;
+    fn longjmp(env: *mut u8, val: i32) -> !;
+}
+
+#[repr(C, align(16))]
+struct TestJmpBuf([u64; 64]);
+
+fn fail_active_test_or_panic(msg: String) -> ! {
+    ASSERT_MSG_CAPTURING.with(|c| c.set(false));
+    let jmp = TEST_JMP_BUF.with(|c| c.get());
+    if !jmp.is_null() {
+        TEST_FAILURE_MSG.with(|f| *f.borrow_mut() = Some(msg));
+        #[cfg(unix)]
+        unsafe {
+            longjmp(jmp, 1);
+        }
+    }
+    eprintln!("{msg}");
+    panic!("{msg}");
+}
+
+/// Executes a zero-argument JIT `@test` function (`fn()` or `fn() -> Result[void, E]`),
+/// catching failed `assert(...)` calls and runtime traps cleanly without crashing the host process.
+/// When `result_size` is `Some(sz)`, passes a zeroed `sret` buffer for `Result[void, E]` and
+/// checks the tag byte (`0 = Ok`, `1 = Err`).
+pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Result<(), String> {
+    TEST_FAILURE_MSG.with(|f| *f.borrow_mut() = None);
+    ASSERT_MSG_CAPTURING.with(|c| c.set(false));
+    ASSERT_MSG_BUF.with(|b| b.borrow_mut().clear());
+
+    let mut jmp_buf = TestJmpBuf([0u64; 64]);
+    let jmp_ptr = jmp_buf.0.as_mut_ptr() as *mut u8;
+    let prev_jmp = TEST_JMP_BUF.with(|c| {
+        let p = c.get();
+        c.set(jmp_ptr);
+        p
+    });
+
+    let mut sret_buf = result_size.map(|sz| vec![0u8; sz.max(16)]);
+    let mut invoke = || unsafe {
+        if let Some(ref mut buf) = sret_buf {
+            let f: extern "C" fn(*mut u8) = std::mem::transmute(fn_ptr);
+            f(buf.as_mut_ptr());
+        } else {
+            let f: extern "C" fn() = std::mem::transmute(fn_ptr);
+            f();
+        }
+    };
+
+    #[cfg(unix)]
+    unsafe {
+        if setjmp(jmp_ptr) == 0 {
+            invoke();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        invoke();
+    }
+
+    TEST_JMP_BUF.with(|c| c.set(prev_jmp));
+    ASSERT_MSG_CAPTURING.with(|c| c.set(false));
+
+    if let Some(msg) = TEST_FAILURE_MSG.with(|f| f.borrow_mut().take()) {
+        return Err(msg);
+    }
+    if let Some(buf) = sret_buf {
+        if buf[0] != 0 {
+            return Err("test returned `Result.Err(...)`".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_assert_msg_begin() {
+    ASSERT_MSG_BUF.with(|b| b.borrow_mut().clear());
+    ASSERT_MSG_CAPTURING.with(|c| c.set(true));
+}
+
+fn take_assert_msg() -> String {
+    ASSERT_MSG_CAPTURING.with(|c| c.set(false));
+    ASSERT_MSG_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()))
+}
+
+struct MetaReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> MetaReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+    fn read_u8(&mut self) -> u8 {
+        if self.pos < self.bytes.len() {
+            let v = self.bytes[self.pos];
+            self.pos += 1;
+            v
+        } else {
+            0
+        }
+    }
+    fn read_u32(&mut self) -> u32 {
+        if self.pos + 4 <= self.bytes.len() {
+            let v = u32::from_le_bytes(self.bytes[self.pos..self.pos + 4].try_into().unwrap());
+            self.pos += 4;
+            v
+        } else {
+            0
+        }
+    }
+    fn read_i64(&mut self) -> i64 {
+        if self.pos + 8 <= self.bytes.len() {
+            let v = i64::from_le_bytes(self.bytes[self.pos..self.pos + 8].try_into().unwrap());
+            self.pos += 8;
+            v
+        } else {
+            0
+        }
+    }
+    fn read_str(&mut self) -> &'a str {
+        let len = self.read_u32() as usize;
+        if self.pos + len <= self.bytes.len() {
+            let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + len]).unwrap_or("");
+            self.pos += len;
+            s
+        } else {
+            ""
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum AssertTypeDesc {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+    Bool,
+    Str,
+    Struct {
+        name: String,
+        fields: Vec<(String, u32, AssertTypeDesc)>,
+    },
+    Enum {
+        name: String,
+        tag_size: u8,
+        variants: Vec<(String, i64)>,
+    },
+    Slice {
+        elem_size: u32,
+        elem: Box<AssertTypeDesc>,
+    },
+    Array {
+        len: u32,
+        elem_size: u32,
+        elem: Box<AssertTypeDesc>,
+    },
+    Unknown {
+        size: u32,
+    },
+}
+
+fn decode_type_desc(r: &mut MetaReader<'_>) -> AssertTypeDesc {
+    match r.read_u8() {
+        0 => AssertTypeDesc::I8,
+        1 => AssertTypeDesc::I16,
+        2 => AssertTypeDesc::I32,
+        3 => AssertTypeDesc::I64,
+        4 => AssertTypeDesc::U8,
+        5 => AssertTypeDesc::U16,
+        6 => AssertTypeDesc::U32,
+        7 => AssertTypeDesc::U64,
+        8 => AssertTypeDesc::F32,
+        9 => AssertTypeDesc::F64,
+        10 => AssertTypeDesc::Bool,
+        11 => AssertTypeDesc::Str,
+        12 => {
+            let name = r.read_str().to_string();
+            let n = r.read_u32() as usize;
+            let mut fields = Vec::with_capacity(n);
+            for _ in 0..n {
+                let fname = r.read_str().to_string();
+                let off = r.read_u32();
+                let fdesc = decode_type_desc(r);
+                fields.push((fname, off, fdesc));
+            }
+            AssertTypeDesc::Struct { name, fields }
+        }
+        13 => {
+            let name = r.read_str().to_string();
+            let tag_size = r.read_u8();
+            let n = r.read_u32() as usize;
+            let mut variants = Vec::with_capacity(n);
+            for _ in 0..n {
+                let vname = r.read_str().to_string();
+                let tag = r.read_i64();
+                variants.push((vname, tag));
+            }
+            AssertTypeDesc::Enum {
+                name,
+                tag_size,
+                variants,
+            }
+        }
+        14 => {
+            let elem_size = r.read_u32();
+            let elem = Box::new(decode_type_desc(r));
+            AssertTypeDesc::Slice { elem_size, elem }
+        }
+        15 => {
+            let len = r.read_u32();
+            let elem_size = r.read_u32();
+            let elem = Box::new(decode_type_desc(r));
+            AssertTypeDesc::Array {
+                len,
+                elem_size,
+                elem,
+            }
+        }
+        _ => {
+            let size = r.read_u32();
+            AssertTypeDesc::Unknown { size }
+        }
+    }
+}
+
+unsafe fn format_seq_desc(
+    elem: &AssertTypeDesc,
+    data: *const u8,
+    len: usize,
+    elem_size: u32,
+) -> String {
+    let show = len.min(8);
+    let mut out = String::from("[");
+    for i in 0..show {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&unsafe { format_value_desc(elem, data.add(i * elem_size as usize)) });
+    }
+    if len > show {
+        out.push_str(&format!(", ... ({len} total)"));
+    }
+    out.push(']');
+    out
+}
+
+unsafe fn format_value_desc(desc: &AssertTypeDesc, ptr: *const u8) -> String {
+    if ptr.is_null() {
+        return "<null>".to_string();
+    }
+    macro_rules! fmt_scalar {
+        ($t:ty) => {
+            format!("{}", *(ptr as *const $t))
+        };
+    }
+    unsafe {
+        match desc {
+            AssertTypeDesc::I8 => fmt_scalar!(i8),
+            AssertTypeDesc::I16 => fmt_scalar!(i16),
+            AssertTypeDesc::I32 => fmt_scalar!(i32),
+            AssertTypeDesc::I64 => fmt_scalar!(i64),
+            AssertTypeDesc::U8 => fmt_scalar!(u8),
+            AssertTypeDesc::U16 => fmt_scalar!(u16),
+            AssertTypeDesc::U32 => fmt_scalar!(u32),
+            AssertTypeDesc::U64 => fmt_scalar!(u64),
+            AssertTypeDesc::F32 => fmt_scalar!(f32),
+            AssertTypeDesc::F64 => fmt_scalar!(f64),
+            AssertTypeDesc::Bool => format!("{}", *ptr != 0),
+            AssertTypeDesc::Str => {
+                let data = *(ptr as *const *const u8);
+                let len = *(ptr.add(8) as *const u64) as usize;
+                let s = if data.is_null() || len == 0 {
+                    ""
+                } else {
+                    std::str::from_utf8(std::slice::from_raw_parts(data, len)).unwrap_or("<utf8>")
+                };
+                format!("\"{s}\"")
+            }
+            AssertTypeDesc::Enum {
+                name,
+                tag_size,
+                variants,
+            } => {
+                let tag: i64 = match tag_size {
+                    1 => *(ptr as *const i8) as i64,
+                    2 => *(ptr as *const i16) as i64,
+                    4 => *(ptr as *const i32) as i64,
+                    _ => *(ptr as *const i64),
+                };
+                if let Some((vname, _)) = variants.iter().find(|(_, t)| *t == tag) {
+                    format!("{name}.{vname}")
+                } else {
+                    format!("{name}({tag})")
+                }
+            }
+            AssertTypeDesc::Struct { name, fields } => {
+                let mut out = format!("{name}(");
+                for (i, (fname, off, fdesc)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let fv = format_value_desc(fdesc, ptr.add(*off as usize));
+                    out.push_str(&format!("{fname}: {fv}"));
+                }
+                out.push(')');
+                out
+            }
+            AssertTypeDesc::Slice { elem_size, elem } => {
+                let data = *(ptr as *const *const u8);
+                let len = *(ptr.add(8) as *const u64) as usize;
+                format_seq_desc(elem, data, len, *elem_size)
+            }
+            AssertTypeDesc::Array {
+                len,
+                elem_size,
+                elem,
+            } => format_seq_desc(elem, ptr, *len as usize, *elem_size),
+            AssertTypeDesc::Unknown { size } => format!("<value ({size} bytes)>"),
+        }
+    }
+}
+
+unsafe fn read_numeric_diff(desc: &AssertTypeDesc, lp: *const u8, rp: *const u8) -> Option<String> {
+    macro_rules! diff {
+        ($t:ty, $wide:ty) => {{
+            let d = (*(lp as *const $t) as $wide) - (*(rp as *const $t) as $wide);
+            Some(format!("{d:+}"))
+        }};
+    }
+    unsafe {
+        match desc {
+            AssertTypeDesc::I8 => diff!(i8, i64),
+            AssertTypeDesc::I16 => diff!(i16, i64),
+            AssertTypeDesc::I32 => diff!(i32, i64),
+            AssertTypeDesc::I64 => diff!(i64, i128),
+            AssertTypeDesc::U8 => diff!(u8, i64),
+            AssertTypeDesc::U16 => diff!(u16, i64),
+            AssertTypeDesc::U32 => diff!(u32, i64),
+            AssertTypeDesc::U64 => diff!(u64, i128),
+            AssertTypeDesc::F32 => diff!(f32, f64),
+            AssertTypeDesc::F64 => diff!(f64, f64),
+            _ => None,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_assert_fail_bool(meta_ptr: *const u8, meta_len: u64) -> ! {
+    let custom_msg = take_assert_msg();
+    let bytes = unsafe { std::slice::from_raw_parts(meta_ptr, meta_len as usize) };
+    let mut r = MetaReader::new(bytes);
+    let loc = r.read_str();
+    let expr_src = r.read_str();
+
+    let mut out = format!("FAIL [{loc}] assertion failed: {expr_src}");
+    if !custom_msg.is_empty() {
+        out.push_str(&format!("\n  message: {custom_msg}"));
+    }
+    fail_active_test_or_panic(out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_assert_fail_cmp(
+    meta_ptr: *const u8,
+    meta_len: u64,
+    lhs_ptr: *const u8,
+    rhs_ptr: *const u8,
+) -> ! {
+    let custom_msg = take_assert_msg();
+    let bytes = unsafe { std::slice::from_raw_parts(meta_ptr, meta_len as usize) };
+    let mut r = MetaReader::new(bytes);
+    let loc = r.read_str();
+    let expr_src = r.read_str();
+    let op_str = r.read_str();
+    let lhs_src = r.read_str();
+    let rhs_src = r.read_str();
+    let desc = decode_type_desc(&mut r);
+
+    let mut out = format!("FAIL [{loc}] assertion failed: {expr_src}");
+    if !custom_msg.is_empty() {
+        out.push_str(&format!("\n  message: {custom_msg}"));
+    }
+
+    unsafe {
+        match (&desc, op_str) {
+            (AssertTypeDesc::Struct { name, fields }, "==") => {
+                out.push_str(&format!("\n  {name}:"));
+                for (fname, off, fdesc) in fields {
+                    let lv = format_value_desc(fdesc, lhs_ptr.add(*off as usize));
+                    let rv = format_value_desc(fdesc, rhs_ptr.add(*off as usize));
+                    if lv == rv {
+                        out.push_str(&format!("\n      {fname}: {lv}"));
+                    } else {
+                        out.push_str(&format!("\n    - {fname}: {lv}   (left)"));
+                        out.push_str(&format!("\n    + {fname}: {rv}   (right)"));
+                    }
+                }
+            }
+            (
+                AssertTypeDesc::Array {
+                    len,
+                    elem_size,
+                    elem,
+                },
+                "==",
+            ) => {
+                let mut found = false;
+                for i in 0..(*len as usize) {
+                    let lv = format_value_desc(elem, lhs_ptr.add(i * *elem_size as usize));
+                    let rv = format_value_desc(elem, rhs_ptr.add(i * *elem_size as usize));
+                    if lv != rv {
+                        out.push_str(&format!(
+                            "\n  array len: {len}, first mismatch at [{i}]:\n    [{i}] - {lv}  (left)\n    [{i}] + {rv}  (right)"
+                        ));
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    let lv = format_value_desc(&desc, lhs_ptr);
+                    let rv = format_value_desc(&desc, rhs_ptr);
+                    out.push_str(&format!(
+                        "\n  left  ({lhs_src}): {lv}\n  right ({rhs_src}): {rv}"
+                    ));
+                }
+            }
+            (AssertTypeDesc::Slice { elem_size, elem }, "==") => {
+                let ldata = *(lhs_ptr as *const *const u8);
+                let llen = *(lhs_ptr.add(8) as *const u64) as usize;
+                let rdata = *(rhs_ptr as *const *const u8);
+                let rlen = *(rhs_ptr.add(8) as *const u64) as usize;
+                let common = llen.min(rlen);
+                let mut mismatch = None;
+                for i in 0..common {
+                    let lv = format_value_desc(elem, ldata.add(i * *elem_size as usize));
+                    let rv = format_value_desc(elem, rdata.add(i * *elem_size as usize));
+                    if lv != rv {
+                        mismatch = Some((i, lv, rv));
+                        break;
+                    }
+                }
+                if let Some((i, lv, rv)) = mismatch {
+                    out.push_str(&format!(
+                        "\n  slice len: {llen} vs {rlen}, first mismatch at [{i}]:\n    [{i}] - {lv}  (left)\n    [{i}] + {rv}  (right)"
+                    ));
+                } else {
+                    out.push_str(&format!("\n  slice len mismatch: {llen} vs {rlen}"));
+                }
+            }
+            _ => {
+                let lv = format_value_desc(&desc, lhs_ptr);
+                let rv = format_value_desc(&desc, rhs_ptr);
+                let pad = lhs_src.len().max(rhs_src.len());
+                out.push_str(&format!(
+                    "\n  left  ({lhs_src:<pad$}): {lv}\n  right ({rhs_src:<pad$}): {rv}"
+                ));
+                if op_str != "!=" {
+                    if let Some(delta) = read_numeric_diff(&desc, lhs_ptr, rhs_ptr) {
+                        out.push_str(&format!("\n  diff: {delta}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fail_active_test_or_panic(out);
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,6 +2065,39 @@ pub extern "C" fn rt_task_cancel(task_ptr: *mut u8) {
     }
     let task = unsafe { &*(task_ptr as *const NeoTask) };
     task.cancelled.store(true, Ordering::Release);
+}
+
+/// Blocks until every `Task[T]` in `tasks_vec` completes, populates `out_vec` with their
+/// results in original order, and consumes/frees `tasks_vec` (`conc.task.ops`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_task_join_all(tasks_vec: *mut NeoVec, out_vec: *mut NeoVec, elem_size: u64) {
+    rt_vec_new(out_vec);
+    if tasks_vec.is_null() {
+        return;
+    }
+    let (ptr, len) = unsafe { ((*tasks_vec).ptr, (*tasks_vec).len as usize) };
+    if len > 0 {
+        if elem_size > 0 {
+            rt_vec_reserve(out_vec, elem_size, len as u64);
+        }
+        let task_ptrs = ptr as *const *mut u8;
+        let out_data = unsafe { (*out_vec).ptr };
+        for i in 0..len {
+            let tptr = unsafe { *task_ptrs.add(i) };
+            let dst = if elem_size > 0 && !out_data.is_null() {
+                unsafe { out_data.add(i * elem_size as usize) }
+            } else {
+                std::ptr::null_mut()
+            };
+            rt_task_join(tptr, dst, elem_size);
+        }
+        if elem_size > 0 {
+            unsafe {
+                (*out_vec).len = len as u64;
+            }
+        }
+    }
+    rt_vec_drop(tasks_vec, 8);
 }
 
 /// Drops an unconsumed `Task[T]` handle (cancelling if still pending and releasing the caller's Arc).

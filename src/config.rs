@@ -223,6 +223,9 @@ pub struct CompileOptions {
     /// When `true`, emits AOT symbol-relocated stubs for runtime & `extern:` calls
     /// instead of baking JIT process-local function addresses.
     pub aot: bool,
+    /// When `true`, compiles `@test` functions for execution under `neoc test`.
+    /// When `false`, `@test` bodies are skipped during Pass 1.5 (zero codegen cost).
+    pub test_mode: bool,
 }
 
 impl CompileOptions {
@@ -241,6 +244,7 @@ impl Default for CompileOptions {
             enable_profiling: false,
             check_overflow: true,
             aot: false,
+            test_mode: false,
         }
     }
 }

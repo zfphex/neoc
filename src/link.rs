@@ -913,6 +913,12 @@ pub mod jit {
                 func()
             }
         }
+
+        /// Returns the raw callable function address at `offset`.
+        pub fn fn_ptr(&self, offset: usize) -> usize {
+            assert!(offset < self.code_len, "JIT function offset out of bounds");
+            unsafe { self.ptr.add(offset) as usize }
+        }
     }
 
     impl Drop for JitMemory {

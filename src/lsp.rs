@@ -755,6 +755,7 @@ fn analyze_document(
         // locals/types for hover, definition, and dot-completion!
         let mut sema_diags = DiagBag::new();
         check_body_with_scratch(
+            &combined_src,
             &index,
             &local_interner,
             fid,
@@ -1375,6 +1376,18 @@ fn hover_from_resolved_call(
         ),
         ResolvedCall::TaskCancel(_) => Some(
             "```neolang\nfn Task.cancel(mut self)\n```\nRequests cancellation of an in-flight background `Task[T]` (`conc.task.ops`)."
+                .to_string(),
+        ),
+        ResolvedCall::TaskJoinAll { .. } => Some(
+            "```neolang\nfn Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]\n```\nBlocks until every task completes and returns their results in original order (`conc.task.ops`)."
+                .to_string(),
+        ),
+        ResolvedCall::BuiltinAssert => Some(
+            "```neolang\nfn assert(expr: bool, msg...)\n```\nBuilt-in smart assertion with comparison diffing (`test.assert`)."
+                .to_string(),
+        ),
+        ResolvedCall::Noop => Some(
+            "```neolang\ncomptime fn static_assert(cond: bool, msg?)\n```\nCompile-time assertion (`test.assert`)."
                 .to_string(),
         ),
     }

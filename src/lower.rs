@@ -12,7 +12,7 @@ use crate::ir::*;
 use crate::lexer::unescape_string_literal;
 use crate::runtime::RuntimeFn;
 use crate::sema::*;
-use crate::span::{SymId, SymInterner};
+use crate::span::{Span, SymId, SymInterner};
 
 /// Converts a scalar Neolang `TypeId` to its `IrType`.
 #[inline]
@@ -3643,13 +3643,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             return self.emit_simd_bin_vals(op, lv_raw, rv_raw, lhs_simd, rhs_simd, simd_ty);
         }
 
-        // Element-wise `==` / `!=` on fixed-size arrays `[T, N]` (`types.array.ops`)!
-        if let TypeKind::Array { elem, len } = self.tmeta(lty).kind {
-            if matches!(op, BinOp::Eq | BinOp::Ne) {
-                let lp = self.lower_expr(lhs);
-                let rp = self.lower_expr(rhs);
-                return self.emit_array_eq(lp, rp, elem, len, op == BinOp::Ne);
-            }
+        if matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        ) {
+            let lv_raw = self.lower_expr(lhs);
+            let rv_raw = self.lower_expr(rhs);
+            return self.emit_cmp_vals(op, lty, rty, lv_raw, rv_raw).2;
         }
 
         let common_ty = if lty.can_widen_to(rty) { rty } else { lty };
@@ -3664,38 +3664,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let rv = self.coerce_value(rv, common_ty);
 
         match op {
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if base_ty.is_float() {
-                    let fc = match op {
-                        BinOp::Eq => FCmpCond::Eq,
-                        BinOp::Ne => FCmpCond::Ne,
-                        BinOp::Lt => FCmpCond::Lt,
-                        BinOp::Le => FCmpCond::Le,
-                        BinOp::Gt => FCmpCond::Gt,
-                        BinOp::Ge => FCmpCond::Ge,
-                        _ => unreachable!(),
-                    };
-                    self.ir
-                        .push_inst(self.cur_bb, IrType::I8, Op::FCmp(fc, lv, rv))
-                } else {
-                    let unsigned = base_ty.is_unsigned_int();
-                    let ic = match (op, unsigned) {
-                        (BinOp::Eq, _) => ICmpCond::Eq,
-                        (BinOp::Ne, _) => ICmpCond::Ne,
-                        (BinOp::Lt, false) => ICmpCond::Slt,
-                        (BinOp::Le, false) => ICmpCond::Sle,
-                        (BinOp::Gt, false) => ICmpCond::Sgt,
-                        (BinOp::Ge, false) => ICmpCond::Sge,
-                        (BinOp::Lt, true) => ICmpCond::Ult,
-                        (BinOp::Le, true) => ICmpCond::Ule,
-                        (BinOp::Gt, true) => ICmpCond::Ugt,
-                        (BinOp::Ge, true) => ICmpCond::Uge,
-                        _ => unreachable!(),
-                    };
-                    self.ir
-                        .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ic, lv, rv))
-                }
-            }
             _ => {
                 let _ = ty;
                 if !base_ty.is_float()
@@ -4411,6 +4379,576 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         base_ptr
     }
 
+    /// Emits a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) on already-lowered operands.
+    /// Returns `(coerced_lhs, coerced_rhs, cond_i8)`.
+    fn emit_cmp_vals(
+        &mut self,
+        op: BinOp,
+        lty: TypeId,
+        rty: TypeId,
+        lv_raw: ValueId,
+        rv_raw: ValueId,
+    ) -> (ValueId, ValueId, ValueId) {
+        if let TypeKind::Array { elem, len } = self.tmeta(lty).kind {
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                let c = self.emit_array_eq(lv_raw, rv_raw, elem, len, op == BinOp::Ne);
+                return (lv_raw, rv_raw, c);
+            }
+        }
+        if lty == rty && matches!(op, BinOp::Eq | BinOp::Ne) {
+            if matches!(self.tmeta(lty).kind, TypeKind::Struct(_)) {
+                let c = self.emit_struct_eq(lv_raw, rv_raw, lty, op == BinOp::Ne);
+                return (lv_raw, rv_raw, c);
+            }
+        }
+        let common_ty = if lty.can_widen_to(rty) { rty } else { lty };
+        let base_ty = if (common_ty.0 as usize) < self.index.types.len() {
+            self.index.peel_distinct(common_ty)
+        } else {
+            common_ty
+        };
+        let lv = self.coerce_value(lv_raw, common_ty);
+        let rv = self.coerce_value(rv_raw, common_ty);
+        let cond = if base_ty.is_float() {
+            let fc = match op {
+                BinOp::Eq => FCmpCond::Eq,
+                BinOp::Ne => FCmpCond::Ne,
+                BinOp::Lt => FCmpCond::Lt,
+                BinOp::Le => FCmpCond::Le,
+                BinOp::Gt => FCmpCond::Gt,
+                BinOp::Ge => FCmpCond::Ge,
+                _ => unreachable!(),
+            };
+            self.ir
+                .push_inst(self.cur_bb, IrType::I8, Op::FCmp(fc, lv, rv))
+        } else {
+            let unsigned = base_ty.is_unsigned_int();
+            let ic = match (op, unsigned) {
+                (BinOp::Eq, _) => ICmpCond::Eq,
+                (BinOp::Ne, _) => ICmpCond::Ne,
+                (BinOp::Lt, false) => ICmpCond::Slt,
+                (BinOp::Le, false) => ICmpCond::Sle,
+                (BinOp::Gt, false) => ICmpCond::Sgt,
+                (BinOp::Ge, false) => ICmpCond::Sge,
+                (BinOp::Lt, true) => ICmpCond::Ult,
+                (BinOp::Le, true) => ICmpCond::Ule,
+                (BinOp::Gt, true) => ICmpCond::Ugt,
+                (BinOp::Ge, true) => ICmpCond::Uge,
+                _ => unreachable!(),
+            };
+            self.ir
+                .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ic, lv, rv))
+        };
+        (lv, rv, cond)
+    }
+
+    fn emit_struct_eq(&mut self, lp: ValueId, rp: ValueId, struct_ty: TypeId, negate: bool) -> ValueId {
+        let fields: Vec<(u32, TypeId)> = match &self.tmeta(struct_ty).kind {
+            TypeKind::Struct(sm) => sm.fields.iter().map(|f| (f.offset, f.ty)).collect(),
+            _ => return self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1)),
+        };
+        let mut acc = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+        for (off, fty) in fields {
+            let fcmp = if matches!(self.tmeta(fty).kind, TypeKind::Struct(_)) {
+                let off_v = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(off as i64));
+                let lsub = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(lp, off_v));
+                let rsub = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(rp, off_v));
+                self.emit_struct_eq(lsub, rsub, fty, false)
+            } else if let TypeKind::Array { elem, len } = self.tmeta(fty).kind {
+                let off_v = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(off as i64));
+                let lsub = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(lp, off_v));
+                let rsub = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(rp, off_v));
+                self.emit_array_eq(lsub, rsub, elem, len, false)
+            } else {
+                let fir = self.scalar_ty(fty);
+                let lv = self.ir.push_inst(self.cur_bb, fir, Op::Load { ptr: lp, offset: off as i32 });
+                let rv = self.ir.push_inst(self.cur_bb, fir, Op::Load { ptr: rp, offset: off as i32 });
+                let base_ty = if (fty.0 as usize) < self.index.types.len() {
+                    self.index.peel_distinct(fty)
+                } else {
+                    fty
+                };
+                if base_ty.is_float() {
+                    self.ir.push_inst(self.cur_bb, IrType::I8, Op::FCmp(FCmpCond::Eq, lv, rv))
+                } else {
+                    self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, lv, rv))
+                }
+            };
+            acc = self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(acc, fcmp));
+        }
+        if negate {
+            let one = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+            self.ir.push_inst(self.cur_bb, IrType::I8, Op::Xor(acc, one))
+        } else {
+            acc
+        }
+    }
+
+    fn emit_print_val(&mut self, expr: ExprId, spec: &str) {
+        let at = self.typed.expr_types[expr.0 as usize];
+        let v = self.lower_expr(expr);
+        if at == TypeId::STR {
+            let p = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: v, offset: 0 });
+            let l = self
+                .ir
+                .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: v, offset: 8 });
+            let r = self.ir.push_args(&[p, l]);
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::CallRuntime {
+                    func: RuntimeFn::PrintStr,
+                    args: r,
+                },
+            );
+        } else if at == TypeId::BOOL {
+            let r = self.ir.push_args(&[v]);
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::CallRuntime {
+                    func: RuntimeFn::PrintBool,
+                    args: r,
+                },
+            );
+        } else if at.is_float() {
+            let v64 = self.coerce_value(v, TypeId::F64);
+            if spec.is_empty() || spec == "?" {
+                let r = self.ir.push_args(&[v64]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::PrintF64,
+                        args: r,
+                    },
+                );
+            } else {
+                let did = DataId(self.rodata.len() as u32);
+                self.rodata.push(spec.as_bytes().to_vec());
+                let sp_p = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(did));
+                let sp_l = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(spec.len() as i64));
+                let r = self.ir.push_args(&[sp_p, sp_l, v64]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::PrintFormattedF64,
+                        args: r,
+                    },
+                );
+            }
+        } else {
+            let v64 = if at.is_unsigned_int() {
+                self.coerce_value(v, TypeId::U64)
+            } else {
+                self.coerce_value(v, TypeId::I64)
+            };
+            if spec.is_empty() || spec == "?" {
+                let r = self.ir.push_args(&[v64]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::PrintI64,
+                        args: r,
+                    },
+                );
+            } else {
+                let did = DataId(self.rodata.len() as u32);
+                self.rodata.push(spec.as_bytes().to_vec());
+                let sp_p = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(did));
+                let sp_l = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(spec.len() as i64));
+                let r = self.ir.push_args(&[sp_p, sp_l, v64]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::PrintFormattedI64,
+                        args: r,
+                    },
+                );
+            }
+        }
+    }
+
+    fn emit_print_args(&mut self, call_args: &[CallArg], newline: bool) {
+        let tmpl_span = if call_args.len() >= 2 {
+            if let ExprKind::Str(sp) = self.ast.expr(call_args[0].expr).kind {
+                if self.full_src[sp.start as usize..sp.end as usize].contains('%') {
+                    Some(sp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(sp) = tmpl_span {
+            let raw = &self.full_src[sp.start as usize..sp.end as usize];
+            let tmpl = unescape_string_literal(raw);
+            let bytes = tmpl.as_bytes();
+            let mut lit_buf = Vec::new();
+            let mut bi = 0usize;
+            let mut arg_idx = 1usize;
+            let emit_lit = |this: &mut Self, buf: &mut Vec<u8>| {
+                if buf.is_empty() {
+                    return;
+                }
+                let did = DataId(this.rodata.len() as u32);
+                let len = buf.len() as i64;
+                this.rodata.push(std::mem::take(buf));
+                let dp = this
+                    .ir
+                    .push_inst(this.cur_bb, IrType::Ptr, Op::DataAddr(did));
+                let lv = this
+                    .ir
+                    .push_inst(this.cur_bb, IrType::I64, Op::ConstInt(len));
+                let r = this.ir.push_args(&[dp, lv]);
+                this.ir.push_inst(
+                    this.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::PrintStr,
+                        args: r,
+                    },
+                );
+            };
+            while bi < bytes.len() {
+                if (bytes[bi] == b'\\' || bytes[bi] == b'%')
+                    && bi + 1 < bytes.len()
+                    && bytes[bi + 1] == b'%'
+                {
+                    lit_buf.push(b'%');
+                    bi += 2;
+                } else if bytes[bi] == b'%' {
+                    emit_lit(self, &mut lit_buf);
+                    bi += 1;
+                    let spec_start = bi;
+                    while bi < bytes.len()
+                        && matches!(
+                            bytes[bi],
+                            b'x' | b'X' | b'b' | b'?' | b'.' | b'<' | b'>' | b'0'..=b'9'
+                        )
+                    {
+                        bi += 1;
+                    }
+                    let spec = &tmpl[spec_start..bi];
+                    if let Some(arg) = call_args.get(arg_idx) {
+                        arg_idx += 1;
+                        self.emit_print_val(arg.expr, spec);
+                    }
+                } else {
+                    lit_buf.push(bytes[bi]);
+                    bi += 1;
+                }
+            }
+            emit_lit(self, &mut lit_buf);
+        } else {
+            for (i, a) in call_args.iter().enumerate() {
+                if i > 0 {
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::PrintSpace,
+                            args: ArgRange::EMPTY,
+                        },
+                    );
+                }
+                self.emit_print_val(a.expr, "");
+            }
+        }
+        if newline {
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::CallRuntime {
+                    func: RuntimeFn::PrintNewline,
+                    args: ArgRange::EMPTY,
+                },
+            );
+        }
+    }
+
+    fn encode_assert_type_desc(&self, ty: TypeId, out: &mut Vec<u8>) {
+        let base_ty = if (ty.0 as usize) < self.index.types.len() {
+            self.index.peel_distinct(ty)
+        } else {
+            ty
+        };
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        match base_ty {
+            TypeId::I8 => out.push(0),
+            TypeId::I16 => out.push(1),
+            TypeId::I32 => out.push(2),
+            TypeId::I64 => out.push(3),
+            TypeId::U8 => out.push(4),
+            TypeId::U16 => out.push(5),
+            TypeId::U32 => out.push(6),
+            TypeId::U64 => out.push(7),
+            TypeId::F32 => out.push(8),
+            TypeId::F64 => out.push(9),
+            TypeId::BOOL => out.push(10),
+            TypeId::STR => out.push(11),
+            _ => {
+                let meta = self.tmeta(base_ty);
+                match &meta.kind {
+                    TypeKind::Struct(sm) => {
+                        out.push(12);
+                        let sname = if meta.name != SymId::INVALID {
+                            self.index.interner.resolve(meta.name)
+                        } else {
+                            "Struct"
+                        };
+                        push_str(out, sname);
+                        out.extend_from_slice(&(sm.fields.len() as u32).to_le_bytes());
+                        for f in &sm.fields {
+                            let fname = self.index.interner.resolve(f.name);
+                            push_str(out, fname);
+                            out.extend_from_slice(&f.offset.to_le_bytes());
+                            self.encode_assert_type_desc(f.ty, out);
+                        }
+                    }
+                    TypeKind::Enum(em) => {
+                        out.push(13);
+                        let ename = if meta.name != SymId::INVALID {
+                            self.index.interner.resolve(meta.name)
+                        } else {
+                            "Enum"
+                        };
+                        push_str(out, ename);
+                        let tag_sz = self.tmeta(em.repr_ty).size.clamp(1, 8) as u8;
+                        out.push(tag_sz);
+                        out.extend_from_slice(&(em.variants.len() as u32).to_le_bytes());
+                        for v in &em.variants {
+                            let vname = self.index.interner.resolve(v.name);
+                            push_str(out, vname);
+                            out.extend_from_slice(&v.tag.to_le_bytes());
+                        }
+                    }
+                    TypeKind::Slice { elem, .. } | TypeKind::Vec(elem) => {
+                        out.push(14);
+                        let esz = self.tmeta(*elem).size;
+                        out.extend_from_slice(&esz.to_le_bytes());
+                        self.encode_assert_type_desc(*elem, out);
+                    }
+                    TypeKind::Array { elem, len } => {
+                        out.push(15);
+                        out.extend_from_slice(&len.to_le_bytes());
+                        let esz = self.tmeta(*elem).size;
+                        out.extend_from_slice(&esz.to_le_bytes());
+                        self.encode_assert_type_desc(*elem, out);
+                    }
+                    _ => {
+                        out.push(16);
+                        out.extend_from_slice(&meta.size.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    fn format_span_loc(&self, span: Span) -> String {
+        let start = (span.start as usize).min(self.full_src.len());
+        let prefix = &self.full_src[..start];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix
+            .rfind('\n')
+            .map(|p| start - p)
+            .unwrap_or(start + 1);
+        format!("line {line}:{col}")
+    }
+
+    fn emit_assert_fail_call(
+        &mut self,
+        call_args: &[CallArg],
+        meta: Vec<u8>,
+        extra_args: &[ValueId],
+        func: RuntimeFn,
+    ) {
+        if call_args.len() >= 2 {
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::CallRuntime {
+                    func: RuntimeFn::AssertMsgBegin,
+                    args: ArgRange::EMPTY,
+                },
+            );
+            self.emit_print_args(&call_args[1..], false);
+        }
+        let did = DataId(self.rodata.len() as u32);
+        let mlen = meta.len() as i64;
+        self.rodata.push(meta);
+        let mp = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(did));
+        let ml = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(mlen));
+        let mut all_args = Vec::with_capacity(2 + extra_args.len());
+        all_args.push(mp);
+        all_args.push(ml);
+        all_args.extend_from_slice(extra_args);
+        let r = self.ir.push_args(&all_args);
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::CallRuntime { func, args: r },
+        );
+        self.ir.set_term(self.cur_bb, Term::Unreachable);
+    }
+
+    fn lower_assert(&mut self, call_args: &[CallArg], call_span: Span) {
+        if call_args.is_empty() {
+            return;
+        }
+        let mut cond_eid = call_args[0].expr;
+        while let ExprKind::Paren(inner) = self.ast.expr(cond_eid).kind {
+            cond_eid = inner;
+        }
+        let expr_sp = self.ast.expr(cond_eid).span;
+        let expr_src = self
+            .full_src
+            .get(expr_sp.start as usize..expr_sp.end as usize)
+            .unwrap_or("condition")
+            .trim();
+        let loc_str = self.format_span_loc(call_span);
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+
+        // Top-level binary comparison decomposition (`==`, `!=`, `<`, `<=`, `>`, `>=`).
+        if let ExprKind::Binary(op, lhs, rhs) = self.ast.expr(cond_eid).kind {
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) && self.typed.call_targets[cond_eid.0 as usize] == ResolvedCall::None
+            {
+                let lty = self.typed.expr_types[lhs.0 as usize];
+                let rty = self.typed.expr_types[rhs.0 as usize];
+                let common_ty = if lty.can_widen_to(rty) { rty } else { lty };
+                let is_scalar = self.typed.is_scalar_ir(self.index, common_ty);
+                let lv_raw = self.lower_expr(lhs);
+                let rv_raw = self.lower_expr(rhs);
+                let (lv, rv, cond_val) = self.emit_cmp_vals(op, lty, rty, lv_raw, rv_raw);
+
+                let ok_bb = self.ir.create_block(&[]);
+                let fail_bb = self.ir.create_block(&[]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: cond_val,
+                        then_bb: ok_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: fail_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+
+                self.ir.begin_block(fail_bb);
+                self.cur_bb = fail_bb;
+                let (lptr, rptr) = if is_scalar {
+                    let sz = self.tmeta(common_ty).size.max(1);
+                    let al = self.tmeta(common_ty).align.max(1);
+                    let ls = self.ir.new_slot(sz, al);
+                    let rs = self.ir.new_slot(sz, al);
+                    let lp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(ls));
+                    let rp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(rs));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store { ptr: lp, offset: 0, val: lv },
+                    );
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store { ptr: rp, offset: 0, val: rv },
+                    );
+                    (lp, rp)
+                } else {
+                    (lv, rv)
+                };
+
+                let op_str = match op {
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    _ => "==",
+                };
+                let lsp = self.ast.expr(lhs).span;
+                let rsp = self.ast.expr(rhs).span;
+                let lhs_src = self
+                    .full_src
+                    .get(lsp.start as usize..lsp.end as usize)
+                    .unwrap_or("left")
+                    .trim();
+                let rhs_src = self
+                    .full_src
+                    .get(rsp.start as usize..rsp.end as usize)
+                    .unwrap_or("right")
+                    .trim();
+
+                let mut meta = Vec::new();
+                push_str(&mut meta, &loc_str);
+                push_str(&mut meta, expr_src);
+                push_str(&mut meta, op_str);
+                push_str(&mut meta, lhs_src);
+                push_str(&mut meta, rhs_src);
+                self.encode_assert_type_desc(common_ty, &mut meta);
+
+                self.emit_assert_fail_call(call_args, meta, &[lptr, rptr], RuntimeFn::AssertFailCmp);
+                self.ir.begin_block(ok_bb);
+                self.cur_bb = ok_bb;
+                return;
+            }
+        }
+
+        // General boolean assertion path.
+        let cond_val = self.lower_expr(cond_eid);
+        let ok_bb = self.ir.create_block(&[]);
+        let fail_bb = self.ir.create_block(&[]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: cond_val,
+                then_bb: ok_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: fail_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(fail_bb);
+        self.cur_bb = fail_bb;
+        let mut meta = Vec::new();
+        push_str(&mut meta, &loc_str);
+        push_str(&mut meta, expr_src);
+        self.emit_assert_fail_call(call_args, meta, &[], RuntimeFn::AssertFailBool);
+        self.ir.begin_block(ok_bb);
+        self.cur_bb = ok_bb;
+    }
+
     fn emit_array_eq(
         &mut self,
         lp: ValueId,
@@ -4946,8 +5484,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ResolvedCall::ComptimeInt(val) => {
                 self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(val))
             }
+            ResolvedCall::Noop => ValueId::NONE,
             ResolvedCall::FlagsBits(recv) => self.lower_expr(recv),
             ResolvedCall::TaskJoin(recv) => self.lower_task_join(recv),
+            ResolvedCall::TaskJoinAll { elem_ty } => {
+                self.lower_task_join_all(call_args[0].expr, elem_ty)
+            }
             ResolvedCall::TaskTryTake(recv) => self.lower_task_try_take(recv, ty),
             ResolvedCall::TaskCancel(recv) => {
                 let task_ptr = self.lower_expr(recv);
@@ -5306,7 +5848,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     TypeKind::Result(ok, _) => ok,
                     _ => return ValueId::NONE,
                 };
-                self.emit_tagged_value(res_ty, 0, call_args[0].expr, ok_ty)
+                if let Some(arg) = call_args.first() {
+                    self.emit_tagged_value(res_ty, 0, arg.expr, ok_ty)
+                } else {
+                    let meta = self.tmeta(res_ty);
+                    let slot = self.ir.new_slot(meta.size.max(1), meta.align.max(1));
+                    let ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    let tag = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store { ptr, offset: 0, val: tag },
+                    );
+                    ptr
+                }
             }
             ResolvedCall::ResultErr(res_ty) => {
                 let err_ty = match self.index.type_meta(res_ty).kind {
@@ -5393,277 +5948,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     .push_inst(self.cur_bb, ir_ty, Op::CallRuntime { func: rt, args: r })
             }
             ResolvedCall::BuiltinPrint { newline } => {
-                // Template formatting mode (`builtins.io`): first arg is a string literal containing `%` placeholders!
-                let is_template = call_args.len() >= 2
-                    && matches!(self.ast.expr(call_args[0].expr).kind, ExprKind::Str(_))
-                    && {
-                        if let ExprKind::Str(sp) = self.ast.expr(call_args[0].expr).kind {
-                            self.full_src[sp.start as usize..sp.end as usize].contains('%')
-                        } else {
-                            false
-                        }
-                    };
-                if is_template {
-                    if let ExprKind::Str(sp) = self.ast.expr(call_args[0].expr).kind {
-                        let raw = &self.full_src[sp.start as usize..sp.end as usize];
-                        let tmpl = unescape_string_literal(raw);
-                        let bytes = tmpl.as_bytes();
-                        let mut lit_buf = Vec::new();
-                        let mut bi = 0usize;
-                        let mut arg_idx = 1usize;
-                        let emit_lit = |this: &mut Self, buf: &mut Vec<u8>| {
-                            if buf.is_empty() {
-                                return;
-                            }
-                            let did = DataId(this.rodata.len() as u32);
-                            let len = buf.len() as i64;
-                            this.rodata.push(std::mem::take(buf));
-                            let dp = this
-                                .ir
-                                .push_inst(this.cur_bb, IrType::Ptr, Op::DataAddr(did));
-                            let lv = this
-                                .ir
-                                .push_inst(this.cur_bb, IrType::I64, Op::ConstInt(len));
-                            let r = this.ir.push_args(&[dp, lv]);
-                            this.ir.push_inst(
-                                this.cur_bb,
-                                IrType::Void,
-                                Op::CallRuntime {
-                                    func: RuntimeFn::PrintStr,
-                                    args: r,
-                                },
-                            );
-                        };
-                        while bi < bytes.len() {
-                            if bytes[bi] == b'\\' && bi + 1 < bytes.len() && bytes[bi + 1] == b'%' {
-                                lit_buf.push(b'%');
-                                bi += 2;
-                            } else if bytes[bi] == b'%'
-                                && bi + 1 < bytes.len()
-                                && bytes[bi + 1] == b'%'
-                            {
-                                lit_buf.push(b'%');
-                                bi += 2;
-                            } else if bytes[bi] == b'%' {
-                                emit_lit(self, &mut lit_buf);
-                                bi += 1;
-                                let spec_start = bi;
-                                while bi < bytes.len()
-                                    && matches!(
-                                        bytes[bi],
-                                        b'x' | b'X' | b'b' | b'?' | b'.' | b'<' | b'>' | b'0'
-                                            ..=b'9'
-                                    )
-                                {
-                                    bi += 1;
-                                }
-                                let spec = &tmpl[spec_start..bi];
-                                if let Some(arg) = call_args.get(arg_idx) {
-                                    arg_idx += 1;
-                                    let at = self.typed.expr_types[arg.expr.0 as usize];
-                                    let v = self.lower_expr(arg.expr);
-                                    if at == TypeId::STR {
-                                        let p = self.ir.push_inst(
-                                            self.cur_bb,
-                                            IrType::Ptr,
-                                            Op::Load { ptr: v, offset: 0 },
-                                        );
-                                        let l = self.ir.push_inst(
-                                            self.cur_bb,
-                                            IrType::I64,
-                                            Op::Load { ptr: v, offset: 8 },
-                                        );
-                                        let r = self.ir.push_args(&[p, l]);
-                                        self.ir.push_inst(
-                                            self.cur_bb,
-                                            IrType::Void,
-                                            Op::CallRuntime {
-                                                func: RuntimeFn::PrintStr,
-                                                args: r,
-                                            },
-                                        );
-                                    } else if at == TypeId::BOOL {
-                                        let r = self.ir.push_args(&[v]);
-                                        self.ir.push_inst(
-                                            self.cur_bb,
-                                            IrType::Void,
-                                            Op::CallRuntime {
-                                                func: RuntimeFn::PrintBool,
-                                                args: r,
-                                            },
-                                        );
-                                    } else if at.is_float() {
-                                        let v64 = self.coerce_value(v, TypeId::F64);
-                                        if spec.is_empty() {
-                                            let r = self.ir.push_args(&[v64]);
-                                            self.ir.push_inst(
-                                                self.cur_bb,
-                                                IrType::Void,
-                                                Op::CallRuntime {
-                                                    func: RuntimeFn::PrintF64,
-                                                    args: r,
-                                                },
-                                            );
-                                        } else {
-                                            let did = DataId(self.rodata.len() as u32);
-                                            self.rodata.push(spec.as_bytes().to_vec());
-                                            let sp_p = self.ir.push_inst(
-                                                self.cur_bb,
-                                                IrType::Ptr,
-                                                Op::DataAddr(did),
-                                            );
-                                            let sp_l = self.ir.push_inst(
-                                                self.cur_bb,
-                                                IrType::I64,
-                                                Op::ConstInt(spec.len() as i64),
-                                            );
-                                            let r = self.ir.push_args(&[sp_p, sp_l, v64]);
-                                            self.ir.push_inst(
-                                                self.cur_bb,
-                                                IrType::Void,
-                                                Op::CallRuntime {
-                                                    func: RuntimeFn::PrintFormattedF64,
-                                                    args: r,
-                                                },
-                                            );
-                                        }
-                                    } else {
-                                        let v64 = self.coerce_value(v, TypeId::I64);
-                                        if spec.is_empty() {
-                                            let r = self.ir.push_args(&[v64]);
-                                            self.ir.push_inst(
-                                                self.cur_bb,
-                                                IrType::Void,
-                                                Op::CallRuntime {
-                                                    func: RuntimeFn::PrintI64,
-                                                    args: r,
-                                                },
-                                            );
-                                        } else {
-                                            let did = DataId(self.rodata.len() as u32);
-                                            self.rodata.push(spec.as_bytes().to_vec());
-                                            let sp_p = self.ir.push_inst(
-                                                self.cur_bb,
-                                                IrType::Ptr,
-                                                Op::DataAddr(did),
-                                            );
-                                            let sp_l = self.ir.push_inst(
-                                                self.cur_bb,
-                                                IrType::I64,
-                                                Op::ConstInt(spec.len() as i64),
-                                            );
-                                            let r = self.ir.push_args(&[sp_p, sp_l, v64]);
-                                            self.ir.push_inst(
-                                                self.cur_bb,
-                                                IrType::Void,
-                                                Op::CallRuntime {
-                                                    func: RuntimeFn::PrintFormattedI64,
-                                                    args: r,
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                            } else {
-                                lit_buf.push(bytes[bi]);
-                                bi += 1;
-                            }
-                        }
-                        emit_lit(self, &mut lit_buf);
-                    }
-                    if newline {
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::CallRuntime {
-                                func: RuntimeFn::PrintNewline,
-                                args: ArgRange::EMPTY,
-                            },
-                        );
-                    }
-                    return ValueId::NONE;
-                }
-                for (i, a) in call_args.iter().enumerate() {
-                    if i > 0 {
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::CallRuntime {
-                                func: RuntimeFn::PrintSpace,
-                                args: ArgRange::EMPTY,
-                            },
-                        );
-                    }
-                    let at = self.typed.expr_types[a.expr.0 as usize];
-                    let v = self.lower_expr(a.expr);
-                    if at == TypeId::STR {
-                        let p = self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Ptr,
-                            Op::Load { ptr: v, offset: 0 },
-                        );
-                        let l = self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::I64,
-                            Op::Load { ptr: v, offset: 8 },
-                        );
-                        let r = self.ir.push_args(&[p, l]);
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::CallRuntime {
-                                func: RuntimeFn::PrintStr,
-                                args: r,
-                            },
-                        );
-                    } else if at == TypeId::BOOL {
-                        let r = self.ir.push_args(&[v]);
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::CallRuntime {
-                                func: RuntimeFn::PrintBool,
-                                args: r,
-                            },
-                        );
-                    } else if at.is_float() {
-                        let v64 = self.coerce_value(v, TypeId::F64);
-                        let r = self.ir.push_args(&[v64]);
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::CallRuntime {
-                                func: RuntimeFn::PrintF64,
-                                args: r,
-                            },
-                        );
-                    } else {
-                        let v64 = self.coerce_value(v, TypeId::I64);
-                        let r = self.ir.push_args(&[v64]);
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::CallRuntime {
-                                func: RuntimeFn::PrintI64,
-                                args: r,
-                            },
-                        );
-                    }
-                }
-                if newline {
-                    self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::Void,
-                        Op::CallRuntime {
-                            func: RuntimeFn::PrintNewline,
-                            args: ArgRange::EMPTY,
-                        },
-                    );
-                }
+                self.emit_print_args(call_args, newline);
                 ValueId::NONE
             }
             ResolvedCall::BuiltinDebug => self.lower_expr(call_args[0].expr),
             ResolvedCall::UfcsDebug(recv) => self.lower_expr(recv),
+            ResolvedCall::BuiltinAssert => {
+                self.lower_assert(call_args, self.ast.expr(eid).span);
+                ValueId::NONE
+            }
             ResolvedCall::ContainerInit(ctid) => match self.tmeta(ctid).kind.clone() {
                 TypeKind::Vec(_) => {
                     let slot = self.ir.new_slot(24, 8);
@@ -8652,6 +8945,50 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         } else {
             out_ptr
         }
+    }
+
+    fn lower_task_join_all(&mut self, arg: ExprId, elem_ty: TypeId) -> ValueId {
+        let tasks_ptr = self.lower_expr(arg);
+        // Disarm drop flag so scope exit won't double-free the consumed Vec[Task[T]].
+        if let Some(lid) = self.typed.expr_locals[arg.0 as usize] {
+            if let Some(df_slot) = self.drop_flag_slots[lid.0 as usize] {
+                let fptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(df_slot));
+                let zero = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: fptr,
+                        offset: 0,
+                        val: zero,
+                    },
+                );
+            }
+        }
+        let out_slot = self.ir.new_slot(24, 8);
+        let out_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(out_slot));
+        let elem_size = if elem_ty == TypeId::VOID || elem_ty == TypeId::ERROR {
+            0i64
+        } else {
+            self.tmeta(elem_ty).size as i64
+        };
+        let esz_v = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(elem_size));
+        let args = self.ir.push_args(&[tasks_ptr, out_ptr, esz_v]);
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::CallRuntime {
+                func: RuntimeFn::TaskJoinAll,
+                args,
+            },
+        );
+        out_ptr
     }
 
     fn lower_task_try_take(&mut self, recv: ExprId, opt_ty: TypeId) -> ValueId {

@@ -10,9 +10,9 @@
 use crate::ast::*;
 use crate::config::CompileProfile;
 use crate::lexer::{TokKind, Tokens, lex_slice};
-use crate::parser::parse_expr_span;
+use crate::parser::{ParserScratch, parse_body_with_scratch, parse_expr_span};
 use crate::runtime::RuntimeFn;
-use crate::span::{DiagBag, Interner, Span, SymId, SymInterner};
+use crate::span::{DiagBag, Interner, LocalInterner, Span, SymId, SymInterner};
 use rustc_hash::FxHashMap;
 
 // ---------------------------------------------------------------------------
@@ -250,6 +250,7 @@ pub struct FnSig {
     pub origin_params: Vec<u32>,
     pub is_extern: bool,
     pub profile_tag: Option<String>,
+    pub test_name: Option<String>,
     pub allow_set_collision: bool,
     pub header_span: Span,
     pub body_span: Span,
@@ -265,6 +266,7 @@ pub struct ProgramIndex {
     pub fn_by_name: FxHashMap<SymId, FnId>,
     pub method_by_key: FxHashMap<(TypeId, SymId), FnId>,
     pub entry_fn: Option<FnId>,
+    pub test_fns: Vec<(FnId, String)>,
     pub profile: CompileProfile,
     /// Composite type deduplication cache (Option[T], Result[T,E], Slice[T], etc.).
     composite_cache: FxHashMap<CompositeKey, TypeId>,
@@ -332,6 +334,7 @@ impl ProgramIndex {
             fn_by_name: FxHashMap::default(),
             method_by_key: FxHashMap::default(),
             entry_fn: None,
+            test_fns: Vec::new(),
             profile,
             composite_cache: FxHashMap::default(),
         }
@@ -583,6 +586,48 @@ impl ProgramIndex {
             }
         }
 
+        // Sub-pass 1f: Evaluate top-level `static_assert(cond, "msg"?)` declarations (`test.assert`).
+        for item in items {
+            if let TopItem::StaticAssert(sa) = item {
+                scratch_toks.clear();
+                scratch_ast.clear();
+                let mut parser_scratch = ParserScratch::default();
+                let mut local_int = LocalInterner::new(&self.interner);
+                let mut sa_diags = DiagBag::new();
+                let body = parse_body_with_scratch(
+                    full_src,
+                    sa.expr_span,
+                    &mut scratch_toks,
+                    &mut scratch_ast,
+                    &mut parser_scratch,
+                    &mut local_int,
+                    &mut sa_diags,
+                );
+                if sa_diags.has_errors() {
+                    diags.extend(sa_diags);
+                    continue;
+                }
+                let stmts = &scratch_ast.stmt_ids[body.stmts.as_usize()];
+                if let Some(&sid) = stmts.first() {
+                    if let StmtKind::Expr(call_eid) = scratch_ast.stmts[sid.0 as usize].kind {
+                        if let ExprKind::Call { args, .. } = scratch_ast.expr(call_eid).kind {
+                            let call_args: Vec<CallArg> =
+                                scratch_ast.call_args[args.as_usize()].to_vec();
+                            eval_static_assert(
+                                self,
+                                &local_int,
+                                full_src,
+                                &scratch_ast,
+                                &call_args,
+                                sa.span,
+                                diags,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // Sub-pass 1d: Register all function / sys / pipeline / extern signatures.
         let main_sym = self.interner.lookup("main");
         for item in items {
@@ -667,6 +712,29 @@ impl ProgramIndex {
                     }
 
                     let profile_tag = extract_profile_tag(&hdr.attrs, &self.interner, hdr.name);
+                    let test_name = extract_test_name(&hdr.attrs, &self.interner, hdr.name);
+                    if let Some(ref tname) = test_name {
+                        if owner_type.is_some() || !params.is_empty() {
+                            diags.error(
+                                hdr.header_span,
+                                "test.attr",
+                                "`@test` function must be a top-level zero-parameter function",
+                            );
+                        }
+                        let valid_ret = ret_ty == TypeId::VOID
+                            || matches!(
+                                self.type_meta(ret_ty).kind,
+                                TypeKind::Result(ok, _) if ok == TypeId::VOID
+                            );
+                        if !valid_ret {
+                            diags.error(
+                                hdr.header_span,
+                                "test.attr",
+                                "`@test` function must return `void` or `Result[void, E]`",
+                            );
+                        }
+                        self.test_fns.push((fid, tname.clone()));
+                    }
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
 
@@ -690,6 +758,7 @@ impl ProgramIndex {
                         origin_params,
                         is_extern: false,
                         profile_tag,
+                        test_name,
                         allow_set_collision,
                         header_span: hdr.header_span,
                         body_span: hdr.body_span,
@@ -783,6 +852,7 @@ impl ProgramIndex {
                             origin_params: Vec::new(),
                             is_extern: true,
                             profile_tag: None,
+                            test_name: None,
                             allow_set_collision: false,
                             header_span: ef.span,
                             body_span: Span::DUMMY,
@@ -1852,7 +1922,92 @@ fn eval_const_expr(
     expected: Option<TypeId>,
     local_consts: &FxHashMap<SymId, ConstVal>,
 ) -> Option<(TypeId, ConstVal)> {
+    eval_const_expr_inner(index, &index.interner, ast, eid, expected, local_consts)
+}
+
+fn eval_comptime_reflection_call<I: SymInterner>(
+    index: &ProgramIndex,
+    interner: &I,
+    ast: &AstArena,
+    name: &str,
+    args: &[CallArg],
+) -> Option<i64> {
+    if args.is_empty() {
+        return None;
+    }
+    let ExprKind::Ident(sym) = ast.expr(args[0].expr).kind else {
+        return None;
+    };
+    let tid = if let Some(&t) = index.type_by_name.get(&sym) {
+        t
+    } else {
+        let tname = interner.resolve_sym(sym);
+        let p1_sym = index.interner.lookup(tname)?;
+        *index.type_by_name.get(&p1_sym)?
+    };
+    let meta = index.type_meta(tid);
+    match name {
+        "size_of" => Some(meta.size as i64),
+        "align_of" => Some(meta.align as i64),
+        "type_id" => Some(tid.0 as i64),
+        "field_count" => match &meta.kind {
+            TypeKind::Struct(sm) => Some(sm.fields.len() as i64),
+            _ => None,
+        },
+        "field_offset" if args.len() == 2 => {
+            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+                return None;
+            };
+            match &meta.kind {
+                TypeKind::Struct(sm) => sm
+                    .fields
+                    .iter()
+                    .find(|f| f.decl_index == idx as u32)
+                    .map(|f| f.offset as i64),
+                _ => None,
+            }
+        }
+        "column_count" => match &meta.kind {
+            TypeKind::Struct(_) => {
+                let mut prefix = Vec::new();
+                let mut cols = Vec::new();
+                index.flatten_table_columns(tid, 0, &mut prefix, &mut cols);
+                Some(cols.len() as i64)
+            }
+            TypeKind::Table(tm) => Some(tm.cols.len() as i64),
+            _ => None,
+        },
+        "variant_count" => match &meta.kind {
+            TypeKind::Enum(em) => Some(em.variants.len() as i64),
+            TypeKind::Flags(fm) => Some(fm.variants.len() as i64),
+            _ => None,
+        },
+        "variant_value" if args.len() == 2 => {
+            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+                return None;
+            };
+            match &meta.kind {
+                TypeKind::Enum(em) => em.variants.get(idx as usize).map(|v| v.tag),
+                TypeKind::Flags(fm) => fm.variants.get(idx as usize).map(|(_, v)| *v),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_const_expr_inner<I: SymInterner>(
+    index: &ProgramIndex,
+    interner: &I,
+    ast: &AstArena,
+    eid: ExprId,
+    expected: Option<TypeId>,
+    local_consts: &FxHashMap<SymId, ConstVal>,
+) -> Option<(TypeId, ConstVal)> {
     match &ast.expr(eid).kind {
+        ExprKind::Paren(inner) => {
+            eval_const_expr_inner(index, interner, ast, *inner, expected, local_consts)
+        }
         ExprKind::Int(v) => {
             if expected.is_some_and(|t| t.is_float()) {
                 Some((expected.unwrap(), ConstVal::Float(*v as f64)))
@@ -1865,12 +2020,26 @@ fn eval_const_expr(
         ExprKind::Ident(sym) => {
             if let Some(&cv) = local_consts.get(sym) {
                 Some((expected.unwrap_or(TypeId::I32), cv))
+            } else if let Some(&v) = index.consts.get(sym) {
+                Some(v)
             } else {
-                index.consts.get(sym).copied()
+                let s = interner.resolve_sym(*sym);
+                let p1 = index.interner.lookup(s)?;
+                index.consts.get(&p1).copied()
             }
         }
+        ExprKind::Call { callee, args, .. } => {
+            let ExprKind::Ident(sym) = ast.expr(*callee).kind else {
+                return None;
+            };
+            let name = interner.resolve_sym(sym);
+            let call_args = &ast.call_args[args.as_usize()];
+            let v = eval_comptime_reflection_call(index, interner, ast, name, call_args)?;
+            Some((TypeId::U64, ConstVal::Int(v)))
+        }
         ExprKind::Unary(op, inner) => {
-            let (ty, val) = eval_const_expr(index, ast, *inner, expected, local_consts)?;
+            let (ty, val) =
+                eval_const_expr_inner(index, interner, ast, *inner, expected, local_consts)?;
             match (op, val) {
                 (UnOp::Neg, ConstVal::Int(n)) => Some((ty, ConstVal::Int(n.wrapping_neg()))),
                 (UnOp::Neg, ConstVal::Float(f)) => Some((ty, ConstVal::Float(-f))),
@@ -1880,42 +2049,130 @@ fn eval_const_expr(
             }
         }
         ExprKind::Binary(op, l, r) => {
-            let (lt, lv) = eval_const_expr(index, ast, *l, expected, local_consts)?;
-            let (_, rv) = eval_const_expr(index, ast, *r, Some(lt), local_consts)?;
+            let (lt, lv) =
+                eval_const_expr_inner(index, interner, ast, *l, None, local_consts)?;
+            let (_, rv) =
+                eval_const_expr_inner(index, interner, ast, *r, Some(lt), local_consts)?;
             match (lv, rv) {
-                (ConstVal::Int(a), ConstVal::Int(b)) => {
-                    let res = match op {
-                        BinOp::Add | BinOp::WrappingAdd => a.wrapping_add(b),
-                        BinOp::Sub | BinOp::WrappingSub => a.wrapping_sub(b),
-                        BinOp::Mul | BinOp::WrappingMul => a.wrapping_mul(b),
-                        BinOp::SaturatingAdd => a.saturating_add(b),
-                        BinOp::SaturatingSub => a.saturating_sub(b),
-                        BinOp::SaturatingMul => a.saturating_mul(b),
-                        BinOp::Div if b != 0 => a.wrapping_div(b),
-                        BinOp::Rem if b != 0 => a.wrapping_rem(b),
-                        BinOp::BitAnd => a & b,
-                        BinOp::BitOr => a | b,
-                        BinOp::BitXor => a ^ b,
-                        BinOp::Shl => a.wrapping_shl(b as u32),
-                        BinOp::Shr => a.wrapping_shr(b as u32),
-                        _ => return None,
-                    };
-                    Some((lt, ConstVal::Int(res)))
-                }
-                (ConstVal::Float(a), ConstVal::Float(b)) => {
-                    let res = match op {
-                        BinOp::Add => a + b,
-                        BinOp::Sub => a - b,
-                        BinOp::Mul => a * b,
-                        BinOp::Div => a / b,
-                        _ => return None,
-                    };
-                    Some((lt, ConstVal::Float(res)))
-                }
+                (ConstVal::Int(a), ConstVal::Int(b)) => match op {
+                    BinOp::Eq => Some((TypeId::BOOL, ConstVal::Bool(a == b))),
+                    BinOp::Ne => Some((TypeId::BOOL, ConstVal::Bool(a != b))),
+                    BinOp::Lt => Some((TypeId::BOOL, ConstVal::Bool(a < b))),
+                    BinOp::Le => Some((TypeId::BOOL, ConstVal::Bool(a <= b))),
+                    BinOp::Gt => Some((TypeId::BOOL, ConstVal::Bool(a > b))),
+                    BinOp::Ge => Some((TypeId::BOOL, ConstVal::Bool(a >= b))),
+                    _ => {
+                        let res = match op {
+                            BinOp::Add | BinOp::WrappingAdd => a.wrapping_add(b),
+                            BinOp::Sub | BinOp::WrappingSub => a.wrapping_sub(b),
+                            BinOp::Mul | BinOp::WrappingMul => a.wrapping_mul(b),
+                            BinOp::SaturatingAdd => a.saturating_add(b),
+                            BinOp::SaturatingSub => a.saturating_sub(b),
+                            BinOp::SaturatingMul => a.saturating_mul(b),
+                            BinOp::Div if b != 0 => a.wrapping_div(b),
+                            BinOp::Rem if b != 0 => a.wrapping_rem(b),
+                            BinOp::BitAnd => a & b,
+                            BinOp::BitOr => a | b,
+                            BinOp::BitXor => a ^ b,
+                            BinOp::Shl => a.wrapping_shl(b as u32),
+                            BinOp::Shr => a.wrapping_shr(b as u32),
+                            _ => return None,
+                        };
+                        Some((lt, ConstVal::Int(res)))
+                    }
+                },
+                (ConstVal::Float(a), ConstVal::Float(b)) => match op {
+                    BinOp::Eq => Some((TypeId::BOOL, ConstVal::Bool(a == b))),
+                    BinOp::Ne => Some((TypeId::BOOL, ConstVal::Bool(a != b))),
+                    BinOp::Lt => Some((TypeId::BOOL, ConstVal::Bool(a < b))),
+                    BinOp::Le => Some((TypeId::BOOL, ConstVal::Bool(a <= b))),
+                    BinOp::Gt => Some((TypeId::BOOL, ConstVal::Bool(a > b))),
+                    BinOp::Ge => Some((TypeId::BOOL, ConstVal::Bool(a >= b))),
+                    BinOp::Add => Some((lt, ConstVal::Float(a + b))),
+                    BinOp::Sub => Some((lt, ConstVal::Float(a - b))),
+                    BinOp::Mul => Some((lt, ConstVal::Float(a * b))),
+                    BinOp::Div => Some((lt, ConstVal::Float(a / b))),
+                    _ => None,
+                },
+                (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+                    BinOp::Eq => Some((TypeId::BOOL, ConstVal::Bool(a == b))),
+                    BinOp::Ne => Some((TypeId::BOOL, ConstVal::Bool(a != b))),
+                    BinOp::And => Some((TypeId::BOOL, ConstVal::Bool(a && b))),
+                    BinOp::Or => Some((TypeId::BOOL, ConstVal::Bool(a || b))),
+                    _ => None,
+                },
                 _ => None,
             }
         }
         _ => None,
+    }
+}
+
+fn eval_static_assert<I: SymInterner>(
+    index: &ProgramIndex,
+    interner: &I,
+    full_src: &str,
+    ast: &AstArena,
+    args: &[CallArg],
+    span: Span,
+    diags: &mut DiagBag,
+) {
+    if args.is_empty() || args.len() > 2 {
+        diags.error(
+            span,
+            "test.assert",
+            "`static_assert` expects 1 or 2 arguments: `static_assert(cond, \"msg\"?)`",
+        );
+        return;
+    }
+    let custom_msg = if args.len() == 2 {
+        match ast.expr(args[1].expr).kind {
+            ExprKind::Str(sp) => {
+                let raw = full_src.get(sp.start as usize..sp.end as usize).unwrap_or("");
+                Some(crate::lexer::unescape_string_literal(raw))
+            }
+            _ => {
+                diags.error(
+                    args[1].span,
+                    "test.assert",
+                    "`static_assert` message must be a string literal",
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let empty_locals = FxHashMap::default();
+    match eval_const_expr_inner(
+        index,
+        interner,
+        ast,
+        args[0].expr,
+        Some(TypeId::BOOL),
+        &empty_locals,
+    ) {
+        Some((_, ConstVal::Bool(true))) => {}
+        Some((_, ConstVal::Bool(false))) => {
+            let msg = match custom_msg {
+                Some(m) => format!("static_assert failed: {m}"),
+                None => {
+                    let cond_sp = ast.expr(args[0].expr).span;
+                    let cond_txt = full_src
+                        .get(cond_sp.start as usize..cond_sp.end as usize)
+                        .unwrap_or("condition");
+                    format!("static_assert failed: `{cond_txt}`")
+                }
+            };
+            diags.error(span, "test.assert", msg);
+        }
+        _ => {
+            diags.error(
+                args[0].span,
+                "test.assert",
+                "`static_assert` condition must be a compile-time constant boolean expression",
+            );
+        }
     }
 }
 
@@ -1995,6 +2252,20 @@ fn find_attr_ident(attrs: &[Attr], interner: &Interner, name: &str) -> Option<Sy
 fn extract_profile_tag(attrs: &[Attr], interner: &Interner, fn_name: SymId) -> Option<String> {
     for a in attrs {
         if interner.resolve(a.name) == "profile" {
+            for aa in &a.args {
+                if let AttrArg::Str(s) = aa {
+                    return Some(s.clone());
+                }
+            }
+            return Some(interner.resolve(fn_name).to_string());
+        }
+    }
+    None
+}
+
+fn extract_test_name(attrs: &[Attr], interner: &Interner, fn_name: SymId) -> Option<String> {
+    for a in attrs {
+        if interner.resolve(a.name) == "test" {
             for aa in &a.args {
                 if let AttrArg::Str(s) = aa {
                     return Some(s.clone());
@@ -2181,6 +2452,10 @@ pub enum ResolvedCall {
     FlagsHas(ExprId),
     /// `Task[T].join()` / `.await()`
     TaskJoin(ExprId),
+    /// `Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]`
+    TaskJoinAll {
+        elem_ty: TypeId,
+    },
     /// `Task[T].try_take() -> Option[T]`
     TaskTryTake(ExprId),
     /// `Task[T].cancel()`
@@ -2203,14 +2478,17 @@ pub enum ResolvedCall {
         ty: TypeId,
         receiver: Option<ExprId>,
     },
-    /// `print` / `write` / `debug`
+    /// `print` / `write` / `debug` / `assert`
     BuiltinPrint {
         newline: bool,
     },
     BuiltinDebug,
     UfcsDebug(ExprId),
+    BuiltinAssert,
     /// Comptime reflection constant result
     ComptimeInt(i64),
+    /// Compile-time no-op (e.g. `static_assert`)
+    Noop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2390,6 +2668,7 @@ impl SemaScratch {
 
 /// Type-checks, borrow-checks, and validates a parsed function body into `out`.
 pub fn check_body<I: SymInterner>(
+    full_src: &str,
     index: &ProgramIndex,
     interner: &I,
     fn_id: FnId,
@@ -2399,11 +2678,22 @@ pub fn check_body<I: SymInterner>(
     diags: &mut DiagBag,
 ) {
     let mut scratch = SemaScratch::new();
-    check_body_with_scratch(index, interner, fn_id, ast, body, &mut scratch, out, diags);
+    check_body_with_scratch(
+        full_src,
+        index,
+        interner,
+        fn_id,
+        ast,
+        body,
+        &mut scratch,
+        out,
+        diags,
+    );
 }
 
 /// Zero-allocation version of `check_body` reusing `WorkerScratch::sema`.
 pub fn check_body_with_scratch<I: SymInterner>(
+    full_src: &str,
     index: &ProgramIndex,
     interner: &I,
     fn_id: FnId,
@@ -2466,6 +2756,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
     }
 
     let mut checker = BodyChecker {
+        full_src,
         index,
         interner,
         sig,
@@ -2524,6 +2815,7 @@ struct ActiveSimdLoop {
 }
 
 struct BodyChecker<'a, I: SymInterner> {
+    full_src: &'a str,
     index: &'a ProgramIndex,
     interner: &'a I,
     sig: &'a FnSig,
@@ -5034,6 +5326,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let mname = self.interner.resolve_sym(method_sym);
             if let ExprKind::Ident(bsym) = self.ast.expr(base).kind {
                 let bname = self.interner.resolve_sym(bsym);
+                // Built-in `Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]` (`conc.task.ops`)
+                if bname == "Task" && mname == "join_all" && arg_list.len() == 1 {
+                    let arg_ty = self.check_expr(arg_list[0].expr, None);
+                    let inner_ty = match self.tmeta(arg_ty).kind {
+                        TypeKind::Vec(elem) => match self.tmeta(elem).kind {
+                            TypeKind::Task(t) => Some(t),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(elem_ty) = inner_ty else {
+                        self.diags.error(
+                            arg_list[0].span,
+                            "conc.task.ops",
+                            "`Task.join_all` expects a `Vec[Task[T]]` argument",
+                        );
+                        return TypeId::ERROR;
+                    };
+                    if let Some((lid, _)) = self.resolve_place(arg_list[0].expr) {
+                        self.move_states[lid.0 as usize] = MoveState::Moved;
+                    }
+                    let out_vec_ty =
+                        self.intern_local_type(TypeKind::Vec(elem_ty), 24, 8, false);
+                    self.out.call_targets[eid.0 as usize] =
+                        ResolvedCall::TaskJoinAll { elem_ty };
+                    return out_vec_ty;
+                }
                 // Built-in `Option.Some(v)`, `Result.Ok(v)`, `Result.Err(e)`
                 if bname == "Option" && mname == "Some" && arg_list.len() == 1 {
                     let inner_exp = expected.and_then(|t| match self.index.type_meta(t).kind {
@@ -5047,8 +5366,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let is_user_result = self.index.type_by_name.contains_key(&bsym);
                 if bname == "Result"
-                    && (mname == "Ok" || mname == "Err")
-                    && arg_list.len() == 1
+                    && ((mname == "Ok" && arg_list.len() <= 1)
+                        || (mname == "Err" && arg_list.len() == 1))
                     && (!is_user_result
                         || matches!(
                             expected.map(|t| &self.tmeta(t).kind),
@@ -5060,7 +5379,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         _ => (None, None),
                     };
                     if mname == "Ok" {
-                        self.check_expr(arg_list[0].expr, ok_exp);
+                        if let Some(arg) = arg_list.first() {
+                            self.check_expr(arg.expr, ok_exp);
+                        }
                         let rt = expected.unwrap_or(TypeId::ERROR);
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultOk(rt);
                         return rt;
@@ -5699,6 +6020,44 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         if let ExprKind::Ident(sym) = self.ast.expr(callee).kind {
             let name = self.interner.resolve_sym(sym);
 
+            // Built-in smart `assert(expr, msg...)` (`test.assert`)
+            if name == "assert" {
+                if arg_list.is_empty() {
+                    self.diags.error(
+                        span,
+                        "test.assert",
+                        "`assert` requires at least 1 argument: `assert(cond, msg...)`",
+                    );
+                    return TypeId::ERROR;
+                }
+                let cond_ty = self.check_expr(arg_list[0].expr, Some(TypeId::BOOL));
+                if cond_ty != TypeId::BOOL && cond_ty != TypeId::ERROR {
+                    self.diags.error(
+                        arg_list[0].span,
+                        "test.assert",
+                        format!("`assert` condition must be `bool`, got {:?}", cond_ty),
+                    );
+                }
+                for a in &arg_list[1..] {
+                    self.check_expr(a.expr, None);
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinAssert;
+                return TypeId::VOID;
+            }
+            // Comptime `static_assert(cond, "msg"?)` inside function bodies (`test.assert`)
+            if name == "static_assert" {
+                eval_static_assert(
+                    self.index,
+                    self.interner,
+                    self.full_src,
+                    self.ast,
+                    &arg_list,
+                    span,
+                    self.diags,
+                );
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::Noop;
+                return TypeId::VOID;
+            }
             // Comptime reflection intrinsics (`refl.comptime`)
             if let Some(val) = self.try_comptime_reflection(name, &arg_list) {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeInt(val);
@@ -6266,52 +6625,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn try_comptime_reflection(&self, name: &str, args: &[CallArg]) -> Option<i64> {
-        if args.is_empty() {
-            return None;
-        }
-        let ExprKind::Ident(sym) = self.ast.expr(args[0].expr).kind else {
-            return None;
-        };
-        let tid = *self.index.type_by_name.get(&sym)?;
-        let meta = self.index.type_meta(tid);
-        match name {
-            "size_of" => Some(meta.size as i64),
-            "align_of" => Some(meta.align as i64),
-            "type_id" => Some(tid.0 as i64),
-            "field_count" => match &meta.kind {
-                TypeKind::Struct(sm) => Some(sm.fields.len() as i64),
-                _ => None,
-            },
-            "field_offset" if args.len() == 2 => {
-                let ExprKind::Int(idx) = self.ast.expr(args[1].expr).kind else {
-                    return None;
-                };
-                match &meta.kind {
-                    TypeKind::Struct(sm) => sm
-                        .fields
-                        .iter()
-                        .find(|f| f.decl_index == idx as u32)
-                        .map(|f| f.offset as i64),
-                    _ => None,
-                }
-            }
-            "variant_count" => match &meta.kind {
-                TypeKind::Enum(em) => Some(em.variants.len() as i64),
-                TypeKind::Flags(fm) => Some(fm.variants.len() as i64),
-                _ => None,
-            },
-            "variant_value" if args.len() == 2 => {
-                let ExprKind::Int(idx) = self.ast.expr(args[1].expr).kind else {
-                    return None;
-                };
-                match &meta.kind {
-                    TypeKind::Enum(em) => em.variants.get(idx as usize).map(|v| v.tag),
-                    TypeKind::Flags(fm) => fm.variants.get(idx as usize).map(|(_, v)| *v),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
+        eval_comptime_reflection_call(self.index, self.interner, self.ast, name, args)
     }
 
     fn check_error_prop(

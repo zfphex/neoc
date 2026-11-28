@@ -1,7 +1,7 @@
 //! CLI entry point for `neoc` (`run`, `build`, `check`, `lsp`, `--opt=...`, `--profile=...`, `--target=...`).
 
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
-use neoc::driver::compile_file;
+use neoc::driver::{compile_file, run_compiled_tests};
 use neoc::link::{emit_macho_64_with_runtime, emit_pe_64, jit::JitMemory};
 use neoc::lsp::LspServer;
 use std::env;
@@ -13,7 +13,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc <run|build|check|lsp> [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [-o OUT]"
+            "Usage: neoc <run|build|check|test|lsp> [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [-o OUT]"
         );
         process::exit(1);
     }
@@ -33,6 +33,8 @@ fn main() {
     let mut opts = CompileOptions::default();
     if cmd == "build" {
         opts.aot = true;
+    } else if cmd == "test" {
+        opts.test_mode = true;
     }
 
     let mut i = 1;
@@ -118,6 +120,44 @@ fn main() {
             });
             let code = jit.call_i32(entry);
             process::exit(code);
+        }
+        "test" => {
+            let report = run_compiled_tests(&prog).unwrap_or_else(|e| {
+                eprintln!("test runner error: {e}");
+                process::exit(1);
+            });
+            let total_ms = report.compile_time.as_secs_f64() * 1000.0;
+            println!(
+                "running {} test{} (JIT compiled in {:.2}ms)",
+                report.results.len(),
+                if report.results.len() == 1 { "" } else { "s" },
+                total_ms
+            );
+            let mut run_ms = 0.0;
+            for r in &report.results {
+                let ms = r.elapsed.as_secs_f64() * 1000.0;
+                run_ms += ms;
+                if r.passed {
+                    println!("  ok   {:<36} ({:.2}ms)", r.name, ms);
+                } else {
+                    println!("  FAIL {:<36} ({:.2}ms)", r.name, ms);
+                    if let Some(err) = &r.error {
+                        for line in err.lines() {
+                            println!("       {line}");
+                        }
+                    }
+                }
+            }
+            let status = if report.all_passed() { "ok" } else { "FAILED" };
+            println!(
+                "\ntest result: {status}. {} passed; {} failed (total {:.2}ms)",
+                report.passed_count(),
+                report.failed_count(),
+                total_ms + run_ms
+            );
+            if !report.all_passed() {
+                process::exit(1);
+            }
         }
         "build" => {
             let use_macho = match format_override.as_deref() {

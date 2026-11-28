@@ -250,6 +250,12 @@ pub struct DistinctTypeHeader {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticAssertHeader {
+    pub expr_span: Span,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TopItem {
     Use(UseHeader),
     Const(ConstHeader),
@@ -260,6 +266,7 @@ pub enum TopItem {
     View(ViewHeader),
     Callable(FnHeader),
     ExternBlock(Vec<ExternFnDecl>, Span),
+    StaticAssert(StaticAssertHeader),
 }
 
 /// Remaps all Pass 1 `SymId`s in a `TopItem` after merging parallel chunk interners.
@@ -408,6 +415,7 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
                 }
             }
         }
+        TopItem::StaticAssert(_) => {}
     }
 }
 
