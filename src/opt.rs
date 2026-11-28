@@ -915,7 +915,8 @@ fn pass_tail_call(func: &mut IrFunc) {
                 1 => inst.dst == rvals[0],
                 _ => false,
             };
-            if matches_ret && args.len <= 6 {
+            let max_tco_args = if cfg!(windows) { 4 } else { 6 };
+            if matches_ret && args.len <= max_tco_args {
                 func.insts[ii].op = Op::Nop;
                 func.blocks[bi].term = Term::TailCall { target_fn, args };
             }

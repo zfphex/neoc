@@ -1176,7 +1176,7 @@ fn find_neoc_runtime_dylib() -> Option<String> {
 
 #[test]
 fn phase7_direct_aot_macho_pure_runtime_and_extern_execution() {
-    use neoc::link::{emit_dwarf_line_table, emit_macho_64_with_runtime};
+    use neoc::link::emit_dwarf_line_table;
 
     // 1. Pure compute program (zero runtime dylib needed)
     let pure_src = r#"
@@ -1214,6 +1214,7 @@ fn main() -> i32:
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
+        use neoc::link::emit_macho_64_with_runtime;
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 

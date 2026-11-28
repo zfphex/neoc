@@ -1230,17 +1230,25 @@ unsafe extern "C" {
     fn longjmp(env: *mut u8, val: i32) -> !;
 }
 
+#[cfg(windows)]
+unsafe extern "C" {
+    fn _setjmp(env: *mut u8, frame: *mut u8) -> i32;
+    fn longjmp(env: *mut u8, val: i32) -> !;
+}
+
 #[repr(C, align(16))]
 struct TestJmpBuf([u64; 64]);
 
 fn fail_active_test_or_panic(msg: String) -> ! {
     ASSERT_MSG_CAPTURING.with(|c| c.set(false));
-    let jmp = TEST_JMP_BUF.with(|c| c.get());
-    if !jmp.is_null() {
-        TEST_FAILURE_MSG.with(|f| *f.borrow_mut() = Some(msg));
-        #[cfg(unix)]
-        unsafe {
-            longjmp(jmp, 1);
+    #[cfg(any(unix, windows))]
+    {
+        let jmp = TEST_JMP_BUF.with(|c| c.get());
+        if !jmp.is_null() {
+            TEST_FAILURE_MSG.with(|f| *f.borrow_mut() = Some(msg));
+            unsafe {
+                longjmp(jmp, 1);
+            }
         }
     }
     eprintln!("{msg}");
@@ -1281,7 +1289,13 @@ pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Resul
             invoke();
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    unsafe {
+        if _setjmp(jmp_ptr, std::ptr::null_mut()) == 0 {
+            invoke();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         invoke();
     }

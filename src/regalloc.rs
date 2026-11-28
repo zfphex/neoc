@@ -941,8 +941,54 @@ pub fn plan_frame_into(
     cfg: &OptConfig,
     out: &mut FramePlan,
 ) {
-    let mut off = if cfg!(windows) && target.arch == TargetArch::X86_64 && alloc.has_calls {
-        32u32
+    let mut off = if target.arch == TargetArch::X86_64 && alloc.has_calls {
+        let mut max_out = if cfg!(windows) { 32u32 } else { 0u32 };
+        for inst in &func.insts {
+            let args = match inst.op {
+                Op::Call { args, .. } | Op::CallRuntime { args, .. } => args,
+                _ => continue,
+            };
+            if cfg!(windows) {
+                let mut pos = 0u32;
+                for &a in &func.args[args.as_usize()] {
+                    if TargetDesc::reg_class(func.val_ty(a)).is_some() {
+                        pos += 1;
+                    }
+                }
+                let bytes = pos.max(4) * 8;
+                if bytes > max_out {
+                    max_out = bytes;
+                }
+            } else {
+                let mut gp_i = 0usize;
+                let mut fp_i = 0usize;
+                let mut stack_n = 0u32;
+                for &a in &func.args[args.as_usize()] {
+                    match TargetDesc::reg_class(func.val_ty(a)) {
+                        Some(RegClass::Gp) => {
+                            if gp_i < target.gp_args.len() {
+                                gp_i += 1;
+                            } else {
+                                stack_n += 1;
+                            }
+                        }
+                        Some(RegClass::Fp) => {
+                            if fp_i < target.fp_args.len() {
+                                fp_i += 1;
+                            } else {
+                                stack_n += 1;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                let bytes = stack_n * 8;
+                if bytes > max_out {
+                    max_out = bytes;
+                }
+            }
+        }
+        max_out
     } else {
         0u32
     };
@@ -1029,23 +1075,45 @@ fn detect_shrink_wrap(
     let mut entry_fp_mask = 0u64;
     let mut gp_i = 0usize;
     let mut fp_i = 0usize;
+    let mut pos = 0usize;
+    let win64 = cfg!(windows) && target.arch == TargetArch::X86_64;
     for &pv in entry_params {
-        match TargetDesc::reg_class(func.val_ty(pv)) {
-            Some(RegClass::Gp) => {
-                if gp_i >= target.gp_args.len() {
-                    return None;
+        if win64 {
+            match TargetDesc::reg_class(func.val_ty(pv)) {
+                Some(RegClass::Gp) => {
+                    if pos >= target.gp_args.len() {
+                        return None;
+                    }
+                    entry_gp_mask |= 1u64 << target.gp_args[pos];
+                    pos += 1;
                 }
-                entry_gp_mask |= 1u64 << target.gp_args[gp_i];
-                gp_i += 1;
-            }
-            Some(RegClass::Fp) => {
-                if fp_i >= target.fp_args.len() {
-                    return None;
+                Some(RegClass::Fp) => {
+                    if pos >= target.fp_args.len() {
+                        return None;
+                    }
+                    entry_fp_mask |= 1u64 << target.fp_args[pos];
+                    pos += 1;
                 }
-                entry_fp_mask |= 1u64 << target.fp_args[fp_i];
-                fp_i += 1;
+                None => {}
             }
-            None => {}
+        } else {
+            match TargetDesc::reg_class(func.val_ty(pv)) {
+                Some(RegClass::Gp) => {
+                    if gp_i >= target.gp_args.len() {
+                        return None;
+                    }
+                    entry_gp_mask |= 1u64 << target.gp_args[gp_i];
+                    gp_i += 1;
+                }
+                Some(RegClass::Fp) => {
+                    if fp_i >= target.fp_args.len() {
+                        return None;
+                    }
+                    entry_fp_mask |= 1u64 << target.fp_args[fp_i];
+                    fp_i += 1;
+                }
+                None => {}
+            }
         }
     }
     let is_entry_param = |v: ValueId| entry_params.contains(&v);
