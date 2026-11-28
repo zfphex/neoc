@@ -28,6 +28,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Provision stub ../minwin for headless CI metadata resolution
+        shell: bash
+        run: |
+          if [ ! -d "../minwin" ]; then
+            mkdir -p ../minwin/src
+            printf '[package]\nname = "minwin"\nversion = "0.1.0"\nedition = "2024"\n' > ../minwin/Cargo.toml
+            touch ../minwin/src/lib.rs
+          fi
+
       - name: Build neoc + runtime library (headless / no local minwin path)
         run: cargo build --no-default-features
 
