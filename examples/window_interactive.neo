@@ -13,19 +13,23 @@ fn main() -> i32:
         # Dark background
         win.clear(0xFF181825)
 
-        # Center card
-        win.fill_rect(220, 160, 200, 160, 0xFF313244)
+        scale = win.scale_factor()
 
-        # Interactive cursor indicator
-        mx = win.mouse_x()
-        my = win.mouse_y()
-        if mx >= 0:
+        # Center card (scaled to physical framebuffer pixels for HiDPI/Retina)
+        win.fill_rect(220 * scale, 160 * scale, 200 * scale, 160 * scale, 0xFF313244)
+
+        # Interactive cursor indicator (`mouse_x`/`mouse_y` are in logical points)
+        raw_mx = win.mouse_x()
+        raw_my = win.mouse_y()
+        if raw_mx >= 0 && raw_my >= 0:
+            mx = raw_mx * scale
+            my = raw_my * scale
             if win.is_mouse_down(mouse_left()):
                 # Red box when dragging left click
-                win.fill_rect(mx - 8, my - 8, 16, 16, 0xFFF38BA8)
+                win.fill_rect(mx - 8 * scale, my - 8 * scale, 16 * scale, 16 * scale, 0xFFF38BA8)
             else:
                 # Cyan indicator tracking cursor
-                win.fill_rect(mx - 4, my - 4, 8, 8, 0xFF89DCEB)
+                win.fill_rect(mx - 4 * scale, my - 4 * scale, 8 * scale, 8 * scale, 0xFF89DCEB)
 
         win.present()
         win.wait_for_vsync()

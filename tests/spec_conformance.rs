@@ -81,9 +81,9 @@ fn expect_error_rule(src: &str, rule: &str) {
 }
 
 #[test]
-fn rule_ffi_profiles_default_is_sandbox() {
+fn rule_ffi_profiles_default_is_native() {
     let opts = CompileOptions::default();
-    assert_eq!(opts.profile, CompileProfile::Sandbox);
+    assert_eq!(opts.profile, CompileProfile::Native);
     assert_eq!(opts.opt, OptConfig::default());
 }
 
@@ -439,13 +439,15 @@ fn main() -> i32:
         "items.fn.from",
     );
     // `ffi.profiles`: `extern:` and `unsafe:` rejected in `sandbox` profile
-    expect_error_rule(
+    expect_error_rule_with_profile(
         "extern:\n    fn abs(x: i32) -> i32\nfn main() -> i32:\n    return 0\n",
         "ffi.profiles",
+        CompileProfile::Sandbox,
     );
-    expect_error_rule(
+    expect_error_rule_with_profile(
         "fn main() -> i32:\n    unsafe:\n        x = 1\n    return 0\n",
         "ffi.profiles",
+        CompileProfile::Sandbox,
     );
 }
 
@@ -1137,4 +1139,803 @@ fn main() -> i32:
 "#;
     let res = run_jit_i32(src, CompileOptions::default()).expect("JIT poly math");
     assert_eq!(res, 101);
+}
+
+
+// ===========================================================================
+// Phase 7: Direct Zero-Linker AOT (#4), minwin (#2), Work-Stealing Pool (#3),
+//          Expanded Spec Diagnostics & Cross-Target Native Execution (#5)
+// ===========================================================================
+
+fn expect_error_rule_with_profile(src: &str, rule: &str, profile: CompileProfile) {
+    let opts = CompileOptions {
+        profile,
+        ..CompileOptions::default()
+    };
+    let err = compile_source("err.neo", src, opts)
+        .err()
+        .unwrap_or_else(|| panic!("expected compile error `{rule}`, but compilation succeeded"));
+    assert!(
+        err.has_rule(rule),
+        "expected error rule `{rule}`, got: {:?}",
+        err.items()
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn find_neoc_runtime_dylib() -> Option<String> {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for sub in ["target/debug/libneoc.dylib", "target/release/libneoc.dylib"] {
+        let p = manifest.join(sub);
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+#[test]
+fn phase7_direct_aot_macho_pure_runtime_and_extern_execution() {
+    use neoc::link::{emit_dwarf_line_table, emit_macho_64_with_runtime};
+
+    // 1. Pure compute program (zero runtime dylib needed)
+    let pure_src = r#"
+fn fib(n: i32) -> i32:
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn main() -> i32:
+    return fib(11)
+"#;
+    let pure_prog = compile_source(
+        "pure_fib.neo",
+        pure_src,
+        CompileOptions {
+            target: TargetArch::AArch64,
+            aot: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile pure AOT");
+    assert!(pure_prog.linked.imports.is_empty());
+    assert!(!pure_prog.linked.fn_symbols.is_empty());
+    assert!(!pure_prog.linked.line_entries.is_empty());
+
+    // Verify DWARF v4 `.debug_line` encoding
+    let dwarf = emit_dwarf_line_table(&pure_prog.linked, 0x1_0000_4000);
+    assert!(dwarf.len() > 24);
+    let dwarf_ver = u16::from_le_bytes([dwarf[4], dwarf[5]]);
+    assert_eq!(dwarf_ver, 4, "expected DWARF v4 line table");
+    assert!(
+        dwarf.windows(b"pure_fib.neo".len()).any(|w| w == b"pure_fib.neo"),
+        "expected source filename in DWARF .debug_line"
+    );
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let tmp_pure = std::env::temp_dir().join("neoc_test_pure_arm64");
+        let bin = emit_macho_64_with_runtime(&pure_prog.linked, None);
+        std::fs::write(&tmp_pure, &bin).unwrap();
+        std::fs::set_permissions(&tmp_pure, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = Command::new(&tmp_pure).status().expect("run pure Mach-O");
+        let _ = std::fs::remove_file(&tmp_pure);
+        assert_eq!(status.code(), Some(89), "fib(11) must return 89");
+
+        // 2. Runtime-linked + OS `extern:` (`labs` in libSystem.B.dylib) Mach-O executable
+        if let Some(rt_dylib) = find_neoc_runtime_dylib() {
+            let rt_src = r#"
+extern:
+    fn labs(x: i64) -> i64
+
+fn main() -> i32:
+    mut v = Vec[i32]()
+    v.push(10)
+    v.push(20)
+    mut c_abs: i64 = 0
+    unsafe:
+        c_abs = labs(-42)
+    res = v[0] + v[1] + (c_abs as i32)
+    print("sum=", res)
+    return res
+"#;
+            let rt_prog = compile_source(
+                "rt_and_extern.neo",
+                rt_src,
+                CompileOptions {
+                    target: TargetArch::AArch64,
+                    profile: CompileProfile::Native,
+                    aot: true,
+                    ..CompileOptions::default()
+                },
+            )
+            .expect("compile runtime + extern AOT");
+            assert!(rt_prog.linked.imports.iter().any(|i| i.name == "labs"));
+            assert!(rt_prog.linked.imports.iter().any(|i| i.name == "rt_vec_push"));
+
+            let tmp_rt = std::env::temp_dir().join("neoc_test_rt_extern_arm64");
+            let bin = emit_macho_64_with_runtime(&rt_prog.linked, Some(&rt_dylib));
+            std::fs::write(&tmp_rt, &bin).unwrap();
+            std::fs::set_permissions(&tmp_rt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = Command::new(&tmp_rt)
+                .output()
+                .expect("run runtime+extern Mach-O");
+            let _ = std::fs::remove_file(&tmp_rt);
+            assert_eq!(out.status.code(), Some(72));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("72"), "unexpected stdout: {stdout:?}");
+        }
+    }
+}
+
+#[test]
+fn phase7_direct_aot_pe32plus_import_table_and_iat() {
+    use neoc::link::emit_pe_64;
+
+    let src = r#"
+fn main() -> i32:
+    mut v = Vec[i32]()
+    v.push(7)
+    print(v[0])
+    return v[0]
+"#;
+    let prog = compile_source(
+        "win_app.neo",
+        src,
+        CompileOptions {
+            target: TargetArch::X86_64,
+            aot: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile x86_64 AOT");
+    assert!(!prog.linked.imports.is_empty());
+
+    let pe = emit_pe_64(&prog.linked);
+    assert_eq!(&pe[0..2], b"MZ");
+    let lfanew = u32::from_le_bytes(pe[0x3C..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&pe[lfanew..lfanew + 4], b"PE\0\0");
+    let machine = u16::from_le_bytes(pe[lfanew + 4..lfanew + 6].try_into().unwrap());
+    assert_eq!(machine, 0x8664);
+    let nsects = u16::from_le_bytes(pe[lfanew + 6..lfanew + 8].try_into().unwrap());
+    assert_eq!(nsects, 2, "expected .text and .rdata sections");
+    let opt = lfanew + 24;
+    let magic = u16::from_le_bytes(pe[opt..opt + 2].try_into().unwrap());
+    assert_eq!(magic, 0x020B, "expected PE32+ magic");
+    let idt_rva = u32::from_le_bytes(pe[opt + 120..opt + 124].try_into().unwrap());
+    let idt_size = u32::from_le_bytes(pe[opt + 124..opt + 128].try_into().unwrap());
+    assert!(idt_rva >= 0x2000 && idt_size >= 40, "expected valid IDT");
+    assert!(
+        pe.windows(b"KERNEL32.dll".len()).any(|w| w == b"KERNEL32.dll"),
+        "expected KERNEL32.dll import"
+    );
+    assert!(
+        pe.windows(b"ExitProcess".len()).any(|w| w == b"ExitProcess"),
+        "expected ExitProcess import"
+    );
+    assert!(
+        pe.windows(b"neoc.dll".len()).any(|w| w == b"neoc.dll"),
+        "expected neoc.dll runtime import"
+    );
+    assert!(
+        pe.windows(b"rt_vec_push".len()).any(|w| w == b"rt_vec_push"),
+        "expected rt_vec_push import"
+    );
+}
+
+#[test]
+fn phase7_minwin_host_bindings_native_and_sandbox() {
+    use neoc::driver::compile_file;
+    use neoc::runtime::resolve_extern_symbol;
+    use std::path::Path;
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let win_demo = manifest.join("examples/window_demo.neo");
+    let win_inter = manifest.join("examples/window_interactive.neo");
+
+    // Sandbox profile MUST reject `std/window.neo` (`extern:` + `unsafe:` + `Ptr[T]`).
+    let sandbox_err = compile_file(
+        &win_demo,
+        CompileOptions {
+            profile: CompileProfile::Sandbox,
+            ..CompileOptions::default()
+        },
+    )
+    .err()
+    .expect("window_demo must fail in sandbox profile");
+    assert!(sandbox_err.has_rule("ffi.profiles"));
+
+    // Native profile compiles cleanly for both JIT and AOT across both architectures.
+    for arch in [TargetArch::AArch64, TargetArch::X86_64] {
+        for aot in [false, true] {
+            let opts = CompileOptions {
+                target: arch,
+                profile: CompileProfile::Native,
+                aot,
+                ..CompileOptions::default()
+            };
+            let p1 = compile_file(&win_demo, opts)
+                .unwrap_or_else(|d| panic!("window_demo ({arch:?}, aot={aot}): {:?}", d.items()));
+            let p2 = compile_file(&win_inter, opts)
+                .unwrap_or_else(|d| panic!("window_interactive ({arch:?}, aot={aot}): {:?}", d.items()));
+            if aot {
+                assert!(
+                    p1.linked
+                        .imports
+                        .iter()
+                        .any(|i| i.name == "neolang_window_create_titled")
+                );
+                assert!(
+                    p2.linked
+                        .imports
+                        .iter()
+                        .any(|i| i.name == "neolang_window_present")
+                );
+            }
+        }
+    }
+
+    // All 26 `std/window.neo` symbols resolve cleanly for JIT FFI.
+    for sym in [
+        "neolang_window_create",
+        "neolang_window_is_open",
+        "neolang_window_poll_events",
+        "neolang_window_present",
+        "neolang_window_present_rect",
+        "neolang_window_wait_for_vsync",
+        "neolang_window_scale_factor",
+        "neolang_window_width",
+        "neolang_window_height",
+        "neolang_window_scaled_width",
+        "neolang_window_scaled_height",
+        "neolang_window_framebuffer",
+        "neolang_window_clear",
+        "neolang_window_set_pixel",
+        "neolang_window_fill_rect",
+        "neolang_window_key_down",
+        "neolang_window_key_pressed",
+        "neolang_window_key_released",
+        "neolang_window_mouse_down",
+        "neolang_window_mouse_pressed",
+        "neolang_window_mouse_x",
+        "neolang_window_mouse_y",
+        "neolang_window_scroll_dx",
+        "neolang_window_scroll_dy",
+        "neolang_window_close",
+        "neolang_window_destroy",
+    ] {
+        assert!(
+            resolve_extern_symbol(sym).is_some(),
+            "missing JIT host binding for `{sym}`"
+        );
+    }
+
+    // Live JIT execution of `extern:` calls to `neolang_window_*` with null handle (headless-safe).
+    let null_handle_src = r#"
+extern:
+    fn neolang_window_is_open(handle: i64) -> i32
+    fn neolang_window_width(handle: i64) -> i32
+    fn neolang_window_scale_factor(handle: i64) -> i32
+    fn neolang_window_mouse_x(handle: i64) -> i32
+
+fn main() -> i32:
+    mut a: i32 = 0
+    mut b: i32 = 0
+    mut c: i32 = 0
+    mut d: i32 = 0
+    unsafe:
+        a = neolang_window_is_open(0)
+        b = neolang_window_width(0)
+        c = neolang_window_scale_factor(0)
+        d = neolang_window_mouse_x(0)
+    # a=0, b=0, c=1, d=-1 => 10*c - d = 11
+    return a + b + 10 * c - d
+"#;
+    let res = run_jit_i32(
+        null_handle_src,
+        CompileOptions {
+            profile: CompileProfile::Native,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("JIT null-handle window extern test");
+    assert_eq!(res, 11);
+}
+
+#[test]
+fn phase7_multithreaded_par_loop_all_reductions_and_simd() {
+    // Large iteration count forces real multi-core work-stealing chunks across OS worker threads!
+    let src = r#"
+fn main() -> i32:
+    mut sum_all: i64 = 0
+    par loop i in 1..20001 with sum(sum_all):
+        sum_all += i as i64
+
+    mut evens: i32 = 0
+    par loop i in 0..10000 where i % 2 == 0 with sum(evens):
+        evens += 1
+
+    mut p: i32 = 1
+    par loop i in 1..7 with prod(p):
+        p *= i
+
+    mut mn: i32 = 99999
+    mut mx: i32 = -99999
+    mut bor: i32 = 0
+    mut band: i32 = 255
+    par loop i in 1..101 with min(mn), max(mx), bit_or(bor), bit_and(band):
+        mn = mn.min(i)
+        mx = mx.max(i)
+        bor = bor | (i & 15)
+        band = band & (i | 240)
+
+    # sum(1..=20000) = 200_010_000; evens = 5000; 6! = 720; mn = 1; mx = 100; bor = 15; band = 240
+    if sum_all != 200010000:
+        return 1
+    if evens != 5000:
+        return 2
+    if p != 720:
+        return 3
+    if mn != 1 || mx != 100 || bor != 15 || band != 240:
+        return 4
+    return 42
+"#;
+    verify_differential_i32(src, 42);
+
+    // Deterministic f64 sum & Table[T] par simd loop
+    let tbl_par_src = r#"
+struct Item:
+    x: f32
+    y: f32
+
+fn main() -> i32:
+    mut t = Table[Item](256)
+    loop i in 0..256:
+        t.push(Item(x: 2.0, y: 3.0))
+
+    mut acc: f32 = 0.0
+    par simd loop r in t.rows with sum(acc):
+        t.x[r] = t.x[r] + t.y[r]
+        acc += t.x[r]
+
+    # 256 * 5.0 = 1280.0
+    return acc as i32
+"#;
+    let res = run_jit_i32(tbl_par_src, CompileOptions::default()).expect("JIT par simd loop");
+    assert_eq!(res, 1280);
+}
+
+#[test]
+fn phase7_multithreaded_parallel_block_and_spawn_task_channel() {
+    // 1. `parallel:` fork-join with disjoint mutations + fresh bindings visible after join
+    let par_blk_src = r#"
+fn heavy(n: i32) -> i32:
+    mut acc: i32 = 0
+    loop i in 0..n:
+        acc += (i & 7)
+    return acc
+
+fn main() -> i32:
+    mut x: i32 = 10
+    mut y: i32 = 20
+    parallel:
+        x += heavy(200)
+        y += heavy(400)
+        z = heavy(100)
+    # heavy(k) for k multiple of 8: (k/8)*28. heavy(200)=700, heavy(400)=1400, heavy(100)=336+6=342
+    return (x - 10) + (y - 20) + z
+"#;
+    // heavy(100): 12*28 + (0+1+2+3) = 336 + 6 = 342 -> 700 + 1400 + 342 = 2442
+    verify_differential_i32(par_blk_src, 2442);
+
+    // 2. Real cross-thread `spawn` + `Channel[T]` + `try_take` + `cancel` + unjoined drop
+    //    Main thread blocks on `ch.recv()` until the spawned background worker calls `ch.send()`,
+    //    proving genuine multi-threaded OS worker execution!
+    let spawn_chan_src = r#"
+fn worker(ch: Channel[i32], base: i32) -> i32:
+    ch.send(base + 1)
+    ch.send(base + 2)
+    return base * 2
+
+fn quick(x: i32) -> i32:
+    return x + 5
+
+fn main() -> i32:
+    mut ch = Channel[i32](8)
+    t_bg = spawn worker(ch, 100)
+    v1 = ch.recv()
+    v2 = ch.recv()
+    r_bg = t_bg.join()
+
+    # Poll with `try_take()` until ready
+    t_poll = spawn quick(37)
+    mut polled: i32 = 0
+    loop:
+        match t_poll.try_take():
+            Some(val):
+                polled = val
+                break
+            None:
+                _ = 0
+
+    # Cancel and drop an unjoined task cleanly
+    t_cancel = spawn quick(999)
+    t_cancel.cancel()
+
+    # 101 + 102 + 200 + 42 = 445
+    return v1 + v2 + r_bg + polled
+"#;
+    let res = run_jit_i32(spawn_chan_src, CompileOptions::default()).expect("JIT spawn+channel");
+    assert_eq!(res, 445);
+}
+
+#[test]
+fn phase7_expanded_spec_negative_diagnostics_02_to_09() {
+    // --- spec/02: Lexical Structure ---
+    expect_error_rule("fn main():\n    x = 1\n  y = 2\n", "lex.indent.stack");
+    expect_error_rule("fn main() -> i32:\n    return 0x\n", "lex.lit.int");
+    expect_error_rule("fn main() -> f64:\n    return 1.0e\n", "lex.lit.float");
+    expect_error_rule("fn main():\n    s = \"unterminated\n", "lex.lit.str");
+
+    // --- spec/03: Types ---
+    expect_error_rule("fn main():\n    x: i32 = 1.5\n", "types.prim.widening");
+    expect_error_rule(
+        "struct Pt:\n    x: i32\n    y: i32\nfn main():\n    p = Pt(x: 1, y: \"bad\")\n",
+        "types.struct.construct",
+    );
+    expect_error_rule(
+        "@simd\nstruct BadSimd:\n    a: f32\n    b: f32\nfn main():\n    return\n",
+        "types.struct.simd",
+    );
+    expect_error_rule(
+        "flags BadFlags: u8:\n    A = \"nope\"\nfn main():\n    return\n",
+        "types.flags.values",
+    );
+    expect_error_rule(
+        "fn main():\n    v = Vec[i32]()\n    v.push(1)\n",
+        "types.vec",
+    );
+
+    // --- spec/04: Items & Modules ---
+    expect_error_rule(
+        "fn helper() -> i32:\n    return 1\nconst BAD: i32 = helper()\nfn main() -> i32:\n    return 0\n",
+        "items.const",
+    );
+    expect_error_rule(
+        "fn bad(x: i32 = 5) -> i32:\n    return x\nfn main() -> i32:\n    return 0\n",
+        "items.fn.no-default-params",
+    );
+    expect_error_rule(
+        "fn bad() -> i32:\n    return\nfn main() -> i32:\n    return 0\n",
+        "items.fn.tail-return",
+    );
+    expect_error_rule(
+        "fn main():\n    a, b = 42\n",
+        "items.fn.multi-return",
+    );
+    expect_error_rule(
+        "fn main():\n    x: Foo[i32] = 0\n",
+        "items.generics.builtins",
+    );
+    expect_error_rule(
+        "@drop(missing_fn)\nstruct Res:\n    id: i32\nfn main():\n    return\n",
+        "items.hooks.drop",
+    );
+    expect_error_rule(
+        "@scope_exit(missing_exit)\nstruct Guard:\n    id: i32\nfn main():\n    return\n",
+        "items.hooks.scope",
+    );
+
+    // --- spec/05: Expressions & Statements ---
+    expect_error_rule(
+        "fn main():\n    loop 123:\n        break\n",
+        "stmt.loop.unified",
+    );
+    expect_error_rule("fn main():\n    break\n", "stmt.loop.unified");
+    expect_error_rule(
+        "fn main():\n    x = 5\n    with mut x:\n        _ = x\n",
+        "stmt.with.modes",
+    );
+    expect_error_rule(
+        "fn main() -> i32:\n    if 42:\n        return 1\n    return 0\n",
+        "expr.control.value",
+    );
+    expect_error_rule(
+        "fn main() -> i32:\n    x = 5?\n    return x\n",
+        "expr.error.propagate",
+    );
+
+    // --- spec/06: Memory & Ownership ---
+    expect_error_rule(
+        "fn bump(mut x: i32):\n    x += 1\nfn main():\n    a = 1\n    bump(mut a)\n",
+        "mem.borrow.call-scoped",
+    );
+    expect_error_rule(
+        "fn bad(a: [i32], b: [i32]) -> [i32] from a:\n    return b\nfn main():\n    return\n",
+        "mem.borrow.origin",
+    );
+
+    // --- spec/07: Tables, Views & SIMD ---
+    expect_error_rule(
+        "@drop(free_it)\nstruct Owned:\n    id: i32\nfn free_it(mut o: Owned):\n    o.id = 0\nfn main():\n    t = Table[Owned]()\n",
+        "data.table.pod",
+    );
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    simd loop x in v.as_slice():\n        print(x)\n",
+        "data.simd-loop",
+    );
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    simd loop x in v.as_slice():\n        break\n",
+        "data.simd-loop",
+    );
+
+    // --- spec/08: Concurrency ---
+    expect_error_rule(
+        "fn use_slice(s: [i32]) -> i32:\n    return s.len as i32\nfn main() -> i32:\n    mut v = Vec[i32]()\n    v.push(1)\n    t = spawn use_slice(v.as_slice())\n    return t.join()\n",
+        "conc.spawn.owned",
+    );
+    expect_error_rule(
+        "fn main():\n    s = 0\n    par loop i in 0..10 with sum(s):\n        _ = i\n",
+        "conc.parloop.reduce",
+    );
+    expect_error_rule(
+        "fn main():\n    par loop i in 0..10 with sum(nope):\n        _ = i\n",
+        "conc.parloop.reduce",
+    );
+
+    // --- spec/09: Reflection, Profiling & FFI ---
+    expect_error_rule_with_profile(
+        "extern:\n    fn bad(s: str) -> i32\nfn main() -> i32:\n    return 0\n",
+        "ffi.extern.abi",
+        CompileProfile::Native,
+    );
+    expect_error_rule_with_profile(
+        "extern:\n    fn labs(x: i64) -> i64\nfn main() -> i32:\n    return labs(-1) as i32\n",
+        "ffi.ptr.quarantine",
+        CompileProfile::Native,
+    );
+    expect_error_rule(
+        "fn main():\n    x = 1\n    reflect_set(x, \"a\", 2)\n",
+        "refl.runtime",
+    );
+}
+
+#[test]
+fn phase7_native_x86_64_execution() {
+    // Runs REAL x86-64 machine code:
+    // - On x86-64 hosts (Linux/Windows/Intel macOS): executes directly via native x86-64 JIT!
+    // - On Apple Silicon macOS with Rosetta 2: emits a self-contained x86-64 Mach-O binary
+    //   (zero system linker!) and executes it natively under `arch -x86_64`!
+    let cases: &[(&str, &str, i32)] = &[
+        (
+            "fib12",
+            r#"
+fn fib(n: i32) -> i32:
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+fn main() -> i32:
+    return fib(12)
+"#,
+            144,
+        ),
+        (
+            "structs_enums_loops",
+            r#"
+struct Vec2:
+    x: i32
+    y: i32
+
+enum Op:
+    Add(i32)
+    Sub(i32)
+
+fn apply(v: Vec2, op: Op) -> i32:
+    match op:
+        Op.Add(k):
+            return v.x + v.y + k
+        Op.Sub(k):
+            return v.x + v.y - k
+
+fn main() -> i32:
+    mut acc: i32 = 0
+    loop i in 0..10:
+        p = Vec2(x: i, y: i * 2)
+        if i % 2 == 0:
+            acc += apply(p, Op.Add(3))
+        else:
+            acc += apply(p, Op.Sub(1))
+    # sum(3*i for 0..10) = 135; +5*3 -5*1 = +10 => 145
+    return acc
+"#,
+            145,
+        ),
+        (
+            "multi_return_and_float",
+            r#"
+fn divmod(a: i32, b: i32) -> (i32, i32):
+    return a / b, a % b
+
+fn main() -> i32:
+    q, r = divmod(107, 10)
+    fx: f64 = 12.5 * 4.0 + 0.5
+    return q * 10 + r + (fx as i32)
+"#,
+            157,
+        ),
+        (
+            "simd_vec4",
+            r#"
+@simd
+struct Vec4:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+fn main() -> i32:
+    a = Vec4(x: 1.0, y: 2.0, z: 3.0, w: 4.0)
+    b = Vec4(x: 10.0, y: 20.0, z: 30.0, w: 40.0)
+    c = a + b
+    return (c.x + c.y + c.z + c.w) as i32
+"#,
+            110,
+        ),
+    ];
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        for &(name, src, expected) in cases {
+            let got = run_jit_i32(
+                src,
+                CompileOptions {
+                    target: TargetArch::X86_64,
+                    ..CompileOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("x86_64 JIT failed for {name}: {e}"));
+            assert_eq!(got, expected, "x86_64 JIT mismatch for {name}");
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use neoc::link::emit_macho_64;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let has_rosetta = Command::new("arch")
+            .args(["-x86_64", "/usr/bin/true"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if has_rosetta {
+            for &(name, src, expected) in cases {
+                let prog = compile_source(
+                    &format!("{name}.neo"),
+                    src,
+                    CompileOptions {
+                        target: TargetArch::X86_64,
+                        aot: true,
+                        ..CompileOptions::default()
+                    },
+                )
+                .unwrap_or_else(|d| panic!("x86_64 AOT compile failed for {name}: {:?}", d.items()));
+                let bin = emit_macho_64(&prog.linked);
+                let tmp = std::env::temp_dir().join(format!("neoc_x64_rosetta_{name}"));
+                std::fs::write(&tmp, &bin).unwrap();
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let status = Command::new("arch")
+                    .arg("-x86_64")
+                    .arg(&tmp)
+                    .status()
+                    .unwrap_or_else(|e| panic!("arch -x86_64 failed for {name}: {e}"));
+                let _ = std::fs::remove_file(&tmp);
+                assert_eq!(
+                    status.code(),
+                    Some(expected),
+                    "x86_64 Rosetta execution mismatch for {name}"
+                );
+            }
+        }
+    }
+}
+
+
+#[test]
+fn phase7_ptr_as_ptr_quarantine_and_live_ffi() {
+    // 1. `str.as_ptr()` and `slice.as_ptr()` rejected in `sandbox` profile (`ffi.profiles`)
+    expect_error_rule_with_profile(
+        "fn main():\n    s = \"hi\"\n    unsafe:\n        _ = s.as_ptr()\n",
+        "ffi.profiles",
+        CompileProfile::Sandbox,
+    );
+    expect_error_rule_with_profile(
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    sl = v.as_slice()\n    _ = sl.as_ptr()\n",
+        "ffi.profiles",
+        CompileProfile::Sandbox,
+    );
+
+    // 2. Rejected outside `unsafe:` even in `native` profile (`ffi.ptr.quarantine`)
+    expect_error_rule_with_profile(
+        "fn main():\n    s = \"hi\"\n    _ = s.as_ptr()\n",
+        "ffi.ptr.quarantine",
+        CompileProfile::Native,
+    );
+    expect_error_rule_with_profile(
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    sl = v.as_slice()\n    _ = sl.as_ptr()\n",
+        "ffi.ptr.quarantine",
+        CompileProfile::Native,
+    );
+
+    // 3. Live JIT & zero-linker AOT FFI passing `str.as_ptr()` and `slice.as_ptr()` to libc `memcmp`
+    let src = r#"
+extern:
+    fn memcmp(a: Ptr[u8], b: Ptr[u8], n: u64) -> i32
+
+fn main() -> i32:
+    s1 = "neolang"
+    s2 = "neolang"
+    s3 = "neolanz"
+
+    mut v1 = Vec[u8]()
+    v1.push(10)
+    v1.push(20)
+    v1.push(30)
+    mut v2 = Vec[u8]()
+    v2.push(10)
+    v2.push(20)
+    v2.push(30)
+
+    mut eq_str: i32 = 1
+    mut ne_str: i32 = 0
+    mut eq_slice: i32 = 1
+    unsafe:
+        eq_str = memcmp(s1.as_ptr(), s2.as_ptr(), 7)
+        ne_str = memcmp(s1.as_ptr(), s3.as_ptr(), 7)
+        eq_slice = memcmp(v1.as_slice().as_ptr(), v2.as_slice().as_ptr(), 3)
+
+    if eq_str != 0 || ne_str == 0 || eq_slice != 0:
+        return 1
+    return 77
+"#;
+    let jit_res = run_jit_i32(
+        src,
+        CompileOptions {
+            profile: CompileProfile::Native,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("JIT as_ptr + memcmp");
+    assert_eq!(jit_res, 77);
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(rt_dylib) = find_neoc_runtime_dylib() {
+        use neoc::link::emit_macho_64_with_runtime;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let prog = compile_source(
+            "as_ptr_aot.neo",
+            src,
+            CompileOptions {
+                target: TargetArch::AArch64,
+                profile: CompileProfile::Native,
+                aot: true,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("AOT compile as_ptr");
+        assert!(prog.linked.imports.iter().any(|i| i.name == "memcmp"));
+        let tmp = std::env::temp_dir().join("neoc_test_as_ptr_arm64");
+        let bin = emit_macho_64_with_runtime(&prog.linked, Some(&rt_dylib));
+        std::fs::write(&tmp, &bin).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = Command::new(&tmp).status().expect("run as_ptr Mach-O");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(status.code(), Some(77));
+    }
 }

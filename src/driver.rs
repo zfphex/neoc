@@ -1,7 +1,7 @@
 //! Driver: parallel byte-range Pass 1 + lock-free multi-threaded Pass 1.5
 //! with L1-hot reusable `WorkerScratch` arenas and `LocalInterner` overlays.
 
-use crate::aarch64::{Arm64EmitScratch, emit_arm64};
+use crate::aarch64::{Arm64EmitScratch, Arm64Enc, Gpr as ArmGpr, emit_arm64_with_mode};
 use crate::ast::{AstArena, TopItem, remap_top_item};
 use crate::config::{CompileOptions, TargetArch};
 use crate::ir::IrFunc;
@@ -9,10 +9,10 @@ use crate::ir::IrFunc;
 use crate::ir::verify_ir;
 use crate::lexer::{Tokens, split_top_level_chunks};
 use crate::link::{
-    CodeBuf, LinkedProgram, WorkerCodeChunk, jit::JitMemory, link_functions_with_rodata,
+    CodeBuf, LineEntry, LinkedProgram, WorkerCodeChunk, jit::JitMemory, link_functions_full,
     link_worker_chunks,
 };
-use crate::lower::{LowerScratch, lower_fn_with_scratch};
+use crate::lower::{LowerScratch, lower_fn_with_outlining, lower_fn_with_scratch};
 use crate::opt::{OptScratch, run_ir_opts};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::regalloc::{
@@ -20,8 +20,32 @@ use crate::regalloc::{
 };
 use crate::sema::{FnId, ProgramIndex, SemaScratch, TypedBody, check_body_with_scratch};
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, SourceMap, Span};
-use crate::x86_64::emit_x64;
+use crate::x86_64::{Gpr as X64Gpr, X64Enc, emit_x64_with_mode};
 use std::time::{Duration, Instant};
+
+/// Emits a zero-frame tail-branch trampoline stub for an `extern:` function in JIT mode.
+fn emit_jit_extern_trampoline(arch: TargetArch, sym_name: &str, buf: &mut CodeBuf) {
+    buf.clear();
+    if let Some(addr) = crate::runtime::resolve_extern_symbol(sym_name) {
+        match arch {
+            TargetArch::AArch64 => {
+                let mut e = Arm64Enc::new(buf);
+                e.mov_imm64(ArmGpr::X16, addr as u64);
+                e.br(ArmGpr::X16);
+            }
+            TargetArch::X86_64 => {
+                let mut e = X64Enc::new(buf);
+                e.mov_imm64(X64Gpr::R11, addr as u64);
+                e.jmp_reg(X64Gpr::R11);
+            }
+        }
+    } else {
+        match arch {
+            TargetArch::AArch64 => Arm64Enc::new(buf).brk(0xFFF0),
+            TargetArch::X86_64 => X64Enc::new(buf).ud2(),
+        }
+    }
+}
 
 /// L1-hot reusable arenas owned by each Pass 1.5 worker thread.
 #[derive(Debug, Default)]
@@ -92,7 +116,11 @@ pub fn compile_source(
     src: &str,
     opts: CompileOptions,
 ) -> Result<CompiledProgram, DiagBag> {
-    if src.len() >= 128 * 1024 {
+    let has_concurrency = src.contains("spawn ")
+        || src.contains("par loop")
+        || src.contains("par simd")
+        || src.contains("parallel:");
+    if !opts.aot && !has_concurrency && src.len() >= 128 * 1024 {
         compile_source_parallel(name, src, opts)
     } else {
         let (prog, _) = compile_source_single(name, src, opts, false)?;
@@ -311,7 +339,24 @@ fn compile_parallel_chunks(
                             let fid = FnId(fi as u32);
                             let sig = &index_ref.fns[fi];
                             if sig.is_extern {
+                                while chunk.code.len() & 15 != 0 {
+                                    match opts.target {
+                                        TargetArch::X86_64 => chunk.code.push(0x90),
+                                        TargetArch::AArch64 => chunk
+                                            .code
+                                            .extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+                                    }
+                                }
                                 chunk.fn_offsets.push((fi, chunk.code.len()));
+                                if !opts.aot {
+                                    let sym_name = index_ref.interner.resolve(sig.name);
+                                    emit_jit_extern_trampoline(
+                                        opts.target,
+                                        sym_name,
+                                        &mut scratch.code,
+                                    );
+                                    chunk.code.extend_from_slice(scratch.code.bytes());
+                                }
                                 continue;
                             }
                             scratch.clear();
@@ -407,21 +452,23 @@ fn compile_parallel_chunks(
 
                             let t5 = if sample { Some(Instant::now()) } else { None };
                             let emit_res = match opts.target {
-                                TargetArch::AArch64 => emit_arm64(
+                                TargetArch::AArch64 => emit_arm64_with_mode(
                                     &scratch.ir,
                                     &target,
                                     &scratch.alloc,
                                     &scratch.frame,
                                     &opts.opt,
+                                    opts.aot,
                                     &mut scratch.arm_emit,
                                     &mut scratch.code,
                                 ),
-                                TargetArch::X86_64 => emit_x64(
+                                TargetArch::X86_64 => emit_x64_with_mode(
                                     &scratch.ir,
                                     &target,
                                     &scratch.alloc,
                                     &scratch.frame,
                                     &opts.opt,
+                                    opts.aot,
                                     &mut scratch.code,
                                 ),
                             };
@@ -525,12 +572,19 @@ fn compile_source_single(
         Vec::new()
     };
     let mut total_spills = 0usize;
+    let num_user_fns = index.fns.len() as u32;
+    let mut extra_funcs: Vec<IrFunc> = Vec::new();
 
     for fi in 0..index.fns.len() {
         let fid = FnId(fi as u32);
         let body_span = index.fns[fi].body_span;
         if index.fns[fi].is_extern {
-            fn_bufs.push(CodeBuf::new());
+            let mut ext_buf = CodeBuf::new();
+            if !opts.aot {
+                let sym_name = index.interner.resolve(index.fns[fi].name);
+                emit_jit_extern_trampoline(opts.target, sym_name, &mut ext_buf);
+            }
+            fn_bufs.push(ext_buf);
             if keep_ir {
                 ir_funcs.push(IrFunc::new());
             }
@@ -568,7 +622,7 @@ fn compile_source_single(
             continue;
         }
 
-        lower_fn_with_scratch(
+        lower_fn_with_outlining(
             src,
             &index,
             &local_interner,
@@ -579,6 +633,9 @@ fn compile_source_single(
             &mut scratch.lower,
             opts.enable_profiling,
             &mut rodata,
+            num_user_fns,
+            &mut extra_funcs,
+            true,
             &mut scratch.ir,
         );
 
@@ -613,26 +670,84 @@ fn compile_source_single(
             &mut scratch.frame,
         );
         let emit_res = match opts.target {
-            TargetArch::AArch64 => emit_arm64(
+            TargetArch::AArch64 => emit_arm64_with_mode(
                 &scratch.ir,
                 &target,
                 &scratch.alloc,
                 &scratch.frame,
                 &opts.opt,
+                opts.aot,
                 &mut scratch.arm_emit,
                 &mut scratch.code,
             ),
-            TargetArch::X86_64 => emit_x64(
+            TargetArch::X86_64 => emit_x64_with_mode(
                 &scratch.ir,
                 &target,
                 &scratch.alloc,
                 &scratch.frame,
                 &opts.opt,
+                opts.aot,
                 &mut scratch.code,
             ),
         };
         if let Err(e) = emit_res {
             diags.error(index.fns[fi].header_span, "codegen.emit", e);
+            continue;
+        }
+        fn_bufs.push(std::mem::take(&mut scratch.code));
+    }
+
+    // Compile any outlined concurrency thunks (`spawn`, `parallel:`, `par loop`) appended to `extra_funcs`.
+    for (_ei, mut thunk_ir) in extra_funcs.into_iter().enumerate() {
+        #[cfg(any(debug_assertions, test))]
+        if let Err(e) = verify_ir(&thunk_ir) {
+            panic!(
+                "IR verifier failed after outlining thunk #{_ei}: {e}\n{}",
+                thunk_ir.dump()
+            );
+        }
+        run_ir_opts(&mut thunk_ir, &opts.opt, &mut scratch.opt);
+        if keep_ir {
+            ir_funcs.push(thunk_ir.clone());
+        }
+        allocate_regs(
+            &thunk_ir,
+            &target,
+            &opts.opt,
+            &mut scratch.ra_scratch,
+            &mut scratch.alloc,
+        );
+        total_spills += scratch.alloc.num_spills as usize;
+        plan_frame_into(
+            &thunk_ir,
+            &target,
+            &scratch.alloc,
+            &opts.opt,
+            &mut scratch.frame,
+        );
+        let emit_res = match opts.target {
+            TargetArch::AArch64 => emit_arm64_with_mode(
+                &thunk_ir,
+                &target,
+                &scratch.alloc,
+                &scratch.frame,
+                &opts.opt,
+                opts.aot,
+                &mut scratch.arm_emit,
+                &mut scratch.code,
+            ),
+            TargetArch::X86_64 => emit_x64_with_mode(
+                &thunk_ir,
+                &target,
+                &scratch.alloc,
+                &scratch.frame,
+                &opts.opt,
+                opts.aot,
+                &mut scratch.code,
+            ),
+        };
+        if let Err(e) = emit_res {
+            diags.error(Span::DUMMY, "codegen.emit", e);
             continue;
         }
         fn_bufs.push(std::mem::take(&mut scratch.code));
@@ -645,11 +760,47 @@ fn compile_source_single(
 
     let t_link = Instant::now();
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
-    let linked =
-        link_functions_with_rodata(opts.target, &fn_bufs, &rodata, entry_idx).map_err(|e| {
-            diags.error(Span::DUMMY, "link", e);
-            diags.clone()
-        })?;
+    let extern_fn_names: Vec<Option<String>> = index
+        .fns
+        .iter()
+        .map(|f| {
+            if f.is_extern {
+                Some(index.interner.resolve(f.name).to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut linked = link_functions_full(
+        opts.target,
+        &fn_bufs,
+        &rodata,
+        entry_idx,
+        &extern_fn_names,
+        opts.aot,
+    )
+    .map_err(|e| {
+        diags.error(Span::DUMMY, "link", e);
+        diags.clone()
+    })?;
+    linked.source_files.push(name.to_string());
+    for (fi, sig) in index.fns.iter().enumerate() {
+        if sig.is_extern {
+            continue;
+        }
+        if let Some(&pc_off) = linked.fn_offsets.get(fi) {
+            let fname = index.interner.resolve(sig.name).to_string();
+            linked.fn_symbols.push((fname, pc_off));
+            if let Some((_, lc)) = sources.line_col(sig.header_span) {
+                linked.line_entries.push(LineEntry {
+                    pc_offset: pc_off,
+                    line: lc.line,
+                    col: lc.col,
+                    file_idx: 0,
+                });
+            }
+        }
+    }
     let link = t_link.elapsed();
 
     Ok((

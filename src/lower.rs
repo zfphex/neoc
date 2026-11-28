@@ -150,6 +150,44 @@ pub fn lower_fn_with_scratch<I: SymInterner>(
     rodata: &mut Vec<Vec<u8>>,
     out: &mut IrFunc,
 ) {
+    let mut unused_extra = Vec::new();
+    lower_fn_with_outlining(
+        full_src,
+        index,
+        interner,
+        fn_id,
+        ast,
+        body,
+        typed,
+        scratch,
+        enable_profiling,
+        rodata,
+        0,
+        &mut unused_extra,
+        false,
+        out,
+    );
+}
+
+/// Full IR lowerer supporting outlined companion helper functions for real
+/// multi-threaded `spawn`, `parallel:`, and `par loop` / `par simd loop` (`spec/08`).
+#[allow(clippy::too_many_arguments)]
+pub fn lower_fn_with_outlining<I: SymInterner>(
+    full_src: &str,
+    index: &ProgramIndex,
+    interner: &I,
+    fn_id: FnId,
+    ast: &AstArena,
+    body: ParsedBody,
+    typed: &TypedBody,
+    scratch: &mut LowerScratch,
+    enable_profiling: bool,
+    rodata: &mut Vec<Vec<u8>>,
+    extra_fn_base: u32,
+    extra_funcs: &mut Vec<IrFunc>,
+    enable_outlining: bool,
+    out: &mut IrFunc,
+) {
     out.clear();
     scratch.clear();
     let sig = &index.fns[fn_id.0 as usize];
@@ -216,6 +254,9 @@ pub fn lower_fn_with_scratch<I: SymInterner>(
         tys_buf: &mut scratch.tys_buf,
         vals_buf: &mut scratch.vals_buf,
         enable_profiling,
+        extra_fn_base,
+        extra_funcs,
+        enable_outlining,
     };
 
     // `@profile` function-level instrumentation (`prof.attr`, `prof.overhead`):
@@ -320,6 +361,9 @@ struct Lowerer<'a, I: SymInterner> {
     tys_buf: &'a mut Vec<IrType>,
     vals_buf: &'a mut Vec<ValueId>,
     enable_profiling: bool,
+    extra_fn_base: u32,
+    extra_funcs: &'a mut Vec<IrFunc>,
+    enable_outlining: bool,
 }
 
 impl<'a, I: SymInterner> Lowerer<'a, I> {
@@ -552,7 +596,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         } else {
             match self.tmeta(tid).kind {
                 TypeKind::Handle(_) => IrType::I64,
-                TypeKind::Task(inner) => self.scalar_ty(inner),
+                TypeKind::Task(_) => IrType::Ptr,
                 _ => IrType::Ptr,
             }
         }
@@ -627,6 +671,29 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.cleanups.push(CleanupEntry::DropRuntime {
                     lid,
                     func: RuntimeFn::ChannelDrop,
+                    extra_arg: None,
+                });
+            }
+            TypeKind::Task(_) => {
+                // Always track drop flag so `.join()` disarms `TaskDrop` (prevents double-free).
+                let slot = self.ir.new_slot(1, 1);
+                let fptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                let one = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: fptr,
+                        offset: 0,
+                        val: one,
+                    },
+                );
+                self.drop_flag_slots[lid.0 as usize] = Some(slot);
+                self.cleanups.push(CleanupEntry::DropRuntime {
+                    lid,
+                    func: RuntimeFn::TaskDrop,
                     extra_arg: None,
                 });
             }
@@ -1213,8 +1280,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 None
             }
-            StmtKind::Unsafe { body } | StmtKind::Parallel { body } => {
+            StmtKind::Unsafe { body } => {
                 self.lower_block(*body, false);
+                None
+            }
+            StmtKind::Parallel { body } => {
+                self.lower_parallel_block(*body);
                 None
             }
             StmtKind::Profile { tag, body } => {
@@ -1232,9 +1303,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 None
             }
             StmtKind::ParLoop {
-                iter, filter, body, ..
+                is_simd,
+                iter,
+                filter,
+                reductions,
+                body,
+                ..
             } => {
-                self.lower_loop_for(sid, *iter, *filter, *body);
+                self.lower_par_loop(sid, *is_simd, *iter, *filter, *reductions, *body);
                 None
             }
             StmtKind::LoopInfinite { body } => {
@@ -1866,7 +1942,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 else_stmts,
             } => self.lower_if_let(*pat, *scrutinee, *then_stmts, *else_stmts, ty),
             ExprKind::Match { scrutinee, arms } => self.lower_match(*scrutinee, *arms, ty),
-            ExprKind::Spawn(inner) => self.lower_expr(*inner),
+            ExprKind::Spawn(inner) => self.lower_spawn(*inner),
             _ => ValueId::NONE,
         }
     }
@@ -2573,7 +2649,22 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ResolvedCall::ComptimeInt(val) => {
                 self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(val))
             }
-            ResolvedCall::FlagsBits(recv) | ResolvedCall::TaskJoin(recv) => self.lower_expr(recv),
+            ResolvedCall::FlagsBits(recv) => self.lower_expr(recv),
+            ResolvedCall::TaskJoin(recv) => self.lower_task_join(recv),
+            ResolvedCall::TaskTryTake(recv) => self.lower_task_try_take(recv, ty),
+            ResolvedCall::TaskCancel(recv) => {
+                let task_ptr = self.lower_expr(recv);
+                let r = self.ir.push_args(&[task_ptr]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::TaskCancel,
+                        args: r,
+                    },
+                );
+                ValueId::NONE
+            }
             ResolvedCall::FlagsHas(recv) => {
                 let rv = self.lower_expr(recv);
                 let mv = self.lower_expr(call_args[0].expr);
@@ -3486,6 +3577,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     SliceOp::Len => {
                         self.ir
                             .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: sp, offset: 8 })
+                    }
+                    SliceOp::AsPtr => {
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: sp, offset: 0 })
                     }
                     SliceOp::Fill => {
                         let val = self.lower_expr(call_args[0].expr);
@@ -5265,17 +5360,30 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let b = *body;
                     self.collect_assigned_locals_into(b);
                 }
-                StmtKind::Expr(e) => {
-                    if let ExprKind::If {
+                StmtKind::Expr(e) => match self.ast.expr(*e).kind {
+                    ExprKind::If {
                         then_stmts,
                         else_stmts,
                         ..
-                    } = self.ast.expr(*e).kind
-                    {
+                    }
+                    | ExprKind::IfLet {
+                        then_stmts,
+                        else_stmts,
+                        ..
+                    } => {
                         self.collect_assigned_locals_into(then_stmts);
                         self.collect_assigned_locals_into(else_stmts);
                     }
-                }
+                    ExprKind::Match { arms, .. } => {
+                        let a_start = arms.start as usize;
+                        let a_len = arms.len as usize;
+                        for ai in 0..a_len {
+                            let body = self.ast.match_arms[a_start + ai].body;
+                            self.collect_assigned_locals_into(body);
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -5285,20 +5393,32 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         for &sid in &self.ast.stmt_ids[stmts.as_usize()] {
             match &self.ast.stmt(sid).kind {
                 StmtKind::Break | StmtKind::Continue => return true,
-                StmtKind::Expr(e) => {
-                    if let ExprKind::If {
+                StmtKind::Expr(e) => match self.ast.expr(*e).kind {
+                    ExprKind::If {
                         then_stmts,
                         else_stmts,
                         ..
-                    } = self.ast.expr(*e).kind
-                    {
+                    }
+                    | ExprKind::IfLet {
+                        then_stmts,
+                        else_stmts,
+                        ..
+                    } => {
                         if self.block_has_break_or_continue(then_stmts)
                             || self.block_has_break_or_continue(else_stmts)
                         {
                             return true;
                         }
                     }
-                }
+                    ExprKind::Match { arms, .. } => {
+                        for arm in &self.ast.match_arms[arms.as_usize()] {
+                            if self.block_has_break_or_continue(arm.body) {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -5318,6 +5438,117 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 | StmtKind::LoopFor { body, .. } => {
                     self.collect_assigned_locals(*body, out);
                 }
+                StmtKind::Expr(e) => match self.ast.expr(*e).kind {
+                    ExprKind::If {
+                        then_stmts,
+                        else_stmts,
+                        ..
+                    }
+                    | ExprKind::IfLet {
+                        then_stmts,
+                        else_stmts,
+                        ..
+                    } => {
+                        self.collect_assigned_locals(then_stmts, out);
+                        self.collect_assigned_locals(else_stmts, out);
+                    }
+                    ExprKind::Match { arms, .. } => {
+                        for arm in &self.ast.match_arms[arms.as_usize()] {
+                            self.collect_assigned_locals(arm.body, out);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-Threaded Concurrency Outlining (`spec/08`: spawn, parallel:, par loop)
+    // -----------------------------------------------------------------------
+
+    fn spawn_outlined_ir(
+        &mut self,
+        param_tys: &[IrType],
+        ret_tys: &[IrType],
+        build: impl FnOnce(&mut Lowerer<'_, I>, BlockId),
+    ) -> u32 {
+        let thunk_fid = self.extra_fn_base + self.extra_funcs.len() as u32;
+        // Reserve slot immediately so nested outlining inside `build` receives distinct fn IDs.
+        let slot_idx = self.extra_funcs.len();
+        self.extra_funcs.push(IrFunc::new());
+
+        let mut sub_ir = IrFunc::new();
+        sub_ir.fn_id = thunk_fid;
+        sub_ir.param_types.extend_from_slice(param_tys);
+        sub_ir.ret_types.extend_from_slice(ret_tys);
+        let entry_bb = sub_ir.create_block(param_tys);
+        sub_ir.begin_block(entry_bb);
+
+        let mut sub_scratch = LowerScratch::new();
+        sub_scratch
+            .local_vals
+            .resize(self.typed.locals.len(), ValueId::NONE);
+        sub_scratch
+            .drop_flag_slots
+            .resize(self.typed.locals.len(), None);
+
+        {
+            let mut sub = Lowerer {
+                full_src: self.full_src,
+                index: self.index,
+                interner: self.interner,
+                ast: self.ast,
+                typed: self.typed,
+                rodata: self.rodata,
+                ir: &mut sub_ir,
+                cur_bb: entry_bb,
+                terminated: false,
+                sret_ptr: None,
+                local_vals: &mut sub_scratch.local_vals,
+                drop_flag_slots: &mut sub_scratch.drop_flag_slots,
+                cleanups: &mut sub_scratch.cleanups,
+                loop_stack: &mut sub_scratch.loop_stack,
+                saved_locals_stack: &mut sub_scratch.saved_locals_stack,
+                mutated_buf: &mut sub_scratch.mutated_buf,
+                tys_buf: &mut sub_scratch.tys_buf,
+                vals_buf: &mut sub_scratch.vals_buf,
+                enable_profiling: self.enable_profiling,
+                extra_fn_base: self.extra_fn_base,
+                extra_funcs: self.extra_funcs,
+                enable_outlining: self.enable_outlining,
+            };
+            build(&mut sub, entry_bb);
+            if !sub.terminated {
+                sub.emit_cleanups_to(0);
+                sub.ir.set_term(sub.cur_bb, Term::Ret(ArgRange::EMPTY));
+            }
+        }
+        self.extra_funcs[slot_idx] = sub_ir;
+        thunk_fid
+    }
+
+    fn block_has_nonlocal_jump(&self, stmts: IdRange) -> bool {
+        for &sid in &self.ast.stmt_ids[stmts.as_usize()] {
+            match &self.ast.stmt(sid).kind {
+                StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
+                StmtKind::Unsafe { body }
+                | StmtKind::Parallel { body }
+                | StmtKind::Profile { body, .. }
+                | StmtKind::With { body, .. } => {
+                    if self.block_has_nonlocal_jump(*body) {
+                        return true;
+                    }
+                }
+                StmtKind::LoopInfinite { body }
+                | StmtKind::LoopCond { body, .. }
+                | StmtKind::LoopFor { body, .. }
+                | StmtKind::ParLoop { body, .. } => {
+                    if self.block_has_return(*body) {
+                        return true;
+                    }
+                }
                 StmtKind::Expr(e) => {
                     if let ExprKind::If {
                         then_stmts,
@@ -5325,11 +5556,1277 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         ..
                     } = self.ast.expr(*e).kind
                     {
-                        self.collect_assigned_locals(then_stmts, out);
-                        self.collect_assigned_locals(else_stmts, out);
+                        if self.block_has_nonlocal_jump(then_stmts)
+                            || self.block_has_nonlocal_jump(else_stmts)
+                        {
+                            return true;
+                        }
                     }
                 }
                 _ => {}
+            }
+        }
+        false
+    }
+
+    fn block_has_return(&self, stmts: IdRange) -> bool {
+        for &sid in &self.ast.stmt_ids[stmts.as_usize()] {
+            match &self.ast.stmt(sid).kind {
+                StmtKind::Return(_) => return true,
+                StmtKind::Unsafe { body }
+                | StmtKind::Parallel { body }
+                | StmtKind::Profile { body, .. }
+                | StmtKind::With { body, .. }
+                | StmtKind::LoopInfinite { body }
+                | StmtKind::LoopCond { body, .. }
+                | StmtKind::LoopFor { body, .. }
+                | StmtKind::ParLoop { body, .. } => {
+                    if self.block_has_return(*body) {
+                        return true;
+                    }
+                }
+                StmtKind::Expr(e) => {
+                    if let ExprKind::If {
+                        then_stmts,
+                        else_stmts,
+                        ..
+                    } = self.ast.expr(*e).kind
+                    {
+                        if self.block_has_return(then_stmts) || self.block_has_return(else_stmts) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn collect_expr_locals(&self, eid: ExprId, out: &mut Vec<LocalId>) {
+        if let Some(lid) = self.typed.expr_locals[eid.0 as usize] {
+            out.push(lid);
+        }
+        match &self.ast.expr(eid).kind {
+            ExprKind::Unary(_, a)
+            | ExprKind::Paren(a)
+            | ExprKind::Cast(a, _)
+            | ExprKind::Field(a, _)
+            | ExprKind::Try(a)
+            | ExprKind::Spawn(a) => self.collect_expr_locals(*a, out),
+            ExprKind::Binary(_, a, b)
+            | ExprKind::Index(a, b)
+            | ExprKind::OrElse(a, b) => {
+                self.collect_expr_locals(*a, out);
+                self.collect_expr_locals(*b, out);
+            }
+            ExprKind::OrReturn(a, ov) => {
+                self.collect_expr_locals(*a, out);
+                if let Some(v) = ov {
+                    self.collect_expr_locals(*v, out);
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
+                self.collect_expr_locals(*callee, out);
+                for a in &self.ast.call_args[args.as_usize()] {
+                    self.collect_expr_locals(a.expr, out);
+                }
+            }
+            ExprKind::GenericInit { args, .. } => {
+                for a in &self.ast.call_args[args.as_usize()] {
+                    self.collect_expr_locals(a.expr, out);
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                for &e in &self.ast.expr_ids[elems.as_usize()] {
+                    self.collect_expr_locals(e, out);
+                }
+            }
+            ExprKind::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => {
+                self.collect_expr_locals(*cond, out);
+                self.collect_stmts_locals(*then_stmts, out);
+                self.collect_stmts_locals(*else_stmts, out);
+            }
+            ExprKind::IfLet {
+                scrutinee,
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                self.collect_expr_locals(*scrutinee, out);
+                self.collect_stmts_locals(*then_stmts, out);
+                self.collect_stmts_locals(*else_stmts, out);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.collect_expr_locals(*scrutinee, out);
+                for arm in &self.ast.match_arms[arms.as_usize()] {
+                    if let Some(g) = arm.guard {
+                        self.collect_expr_locals(g, out);
+                    }
+                    self.collect_stmts_locals(arm.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_stmts_locals(&self, stmts: IdRange, out: &mut Vec<LocalId>) {
+        for &sid in &self.ast.stmt_ids[stmts.as_usize()] {
+            self.collect_stmt_locals(sid, out);
+        }
+    }
+
+    fn collect_stmt_locals(&self, sid: StmtId, out: &mut Vec<LocalId>) {
+        if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
+            out.push(lid);
+        }
+        match &self.ast.stmt(sid).kind {
+            StmtKind::VarDecl { init, .. } => self.collect_expr_locals(*init, out),
+            StmtKind::MultiAssign { values, .. } => {
+                for &e in &self.ast.expr_ids[values.as_usize()] {
+                    self.collect_expr_locals(e, out);
+                }
+            }
+            StmtKind::Assign { target, value, .. } => {
+                self.collect_expr_locals(*target, out);
+                self.collect_expr_locals(*value, out);
+            }
+            StmtKind::Return(vals) => {
+                for &e in &self.ast.expr_ids[vals.as_usize()] {
+                    self.collect_expr_locals(e, out);
+                }
+            }
+            StmtKind::Defer(e) | StmtKind::Expr(e) => self.collect_expr_locals(*e, out),
+            StmtKind::With { expr, body, .. } => {
+                self.collect_expr_locals(*expr, out);
+                self.collect_stmts_locals(*body, out);
+            }
+            StmtKind::Unsafe { body }
+            | StmtKind::Parallel { body }
+            | StmtKind::Profile { body, .. }
+            | StmtKind::LoopInfinite { body } => self.collect_stmts_locals(*body, out),
+            StmtKind::LoopCond { cond, body } => {
+                self.collect_expr_locals(*cond, out);
+                self.collect_stmts_locals(*body, out);
+            }
+            StmtKind::LoopFor {
+                iter, filter, body, ..
+            }
+            | StmtKind::ParLoop {
+                iter, filter, body, ..
+            } => {
+                self.collect_expr_locals(*iter, out);
+                if let Some(f) = filter {
+                    self.collect_expr_locals(*f, out);
+                }
+                self.collect_stmts_locals(*body, out);
+            }
+            StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+
+    fn collect_stmt_assigned(&self, sid: StmtId, out: &mut Vec<LocalId>) {
+        match &self.ast.stmt(sid).kind {
+            StmtKind::VarDecl { .. } | StmtKind::Assign { .. } => {
+                if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
+                    out.push(lid);
+                }
+            }
+            StmtKind::LoopInfinite { body }
+            | StmtKind::LoopCond { body, .. }
+            | StmtKind::LoopFor { body, .. }
+            | StmtKind::ParLoop { body, .. }
+            | StmtKind::Unsafe { body }
+            | StmtKind::Parallel { body }
+            | StmtKind::Profile { body, .. }
+            | StmtKind::With { body, .. } => {
+                for &s in &self.ast.stmt_ids[body.as_usize()] {
+                    self.collect_stmt_assigned(s, out);
+                }
+            }
+            StmtKind::Expr(e) => {
+                if let ExprKind::If {
+                    then_stmts,
+                    else_stmts,
+                    ..
+                } = self.ast.expr(*e).kind
+                {
+                    for &s in &self.ast.stmt_ids[then_stmts.as_usize()] {
+                        self.collect_stmt_assigned(s, out);
+                    }
+                    for &s in &self.ast.stmt_ids[else_stmts.as_usize()] {
+                        self.collect_stmt_assigned(s, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_spawn(&mut self, inner: ExprId) -> ValueId {
+        let inner_ty = self.typed.expr_types[inner.0 as usize];
+        let ret_size = if inner_ty == TypeId::VOID || inner_ty == TypeId::ERROR {
+            0u64
+        } else {
+            self.tmeta(inner_ty).size.max(8) as u64
+        };
+        let ret_is_scalar = self.typed.is_scalar_ir(self.index, inner_ty);
+
+        if !self.enable_outlining {
+            let v = self.lower_expr(inner);
+            return v;
+        }
+
+        // Capture all live outer locals referenced by `inner` into an owned env buffer.
+        let mut refs = Vec::new();
+        self.collect_expr_locals(inner, &mut refs);
+        refs.sort_unstable_by_key(|l| l.0);
+        refs.dedup();
+        let mut captures: Vec<(LocalId, u32, bool, u32)> = Vec::new(); // (lid, off, is_scalar, size)
+        let mut env_size = 0u32;
+        for lid in refs {
+            if self.local_vals[lid.0 as usize] == ValueId::NONE {
+                continue;
+            }
+            let lty = self.typed.locals[lid.0 as usize].ty;
+            let is_sc = self.typed.is_scalar_ir(self.index, lty);
+            let sz = if is_sc {
+                8
+            } else {
+                align_up(self.tmeta(lty).size.max(1), 8)
+            };
+            captures.push((lid, env_size, is_sc, sz));
+            env_size += sz;
+        }
+
+        let env_alloc = env_size.max(8);
+        let env_slot = self.ir.new_slot(env_alloc, 8);
+        let env_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(env_slot));
+
+        for &(lid, off, is_sc, sz) in &captures {
+            let val = self.local_vals[lid.0 as usize];
+            if is_sc {
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: env_ptr,
+                        offset: off as i32,
+                        val,
+                    },
+                );
+            } else {
+                let dst = if off == 0 {
+                    env_ptr
+                } else {
+                    let ov = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(off as i64));
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(env_ptr, ov))
+                };
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Memcpy {
+                        dst,
+                        src: val,
+                        size: sz,
+                    },
+                );
+            }
+            // Disarm caller drop flag if an owned non-Copy value was moved into the spawned task.
+            let lty = self.typed.locals[lid.0 as usize].ty;
+            if !self.tmeta(lty).is_copy {
+                if let Some(df_slot) = self.drop_flag_slots[lid.0 as usize] {
+                    let fptr = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(df_slot));
+                    let zero = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: fptr,
+                            offset: 0,
+                            val: zero,
+                        },
+                    );
+                }
+            }
+        }
+
+        let thunk_fid = self.spawn_outlined_ir(&[IrType::Ptr, IrType::Ptr], &[], |sub, entry_bb| {
+            let sub_env = sub.ir.block_param(entry_bb, 0);
+            let sub_out = sub.ir.block_param(entry_bb, 1);
+            for &(lid, off, is_sc, _) in &captures {
+                let lty = sub.typed.locals[lid.0 as usize].ty;
+                let v = if is_sc {
+                    sub.ir.push_inst(
+                        sub.cur_bb,
+                        sub.scalar_ty(lty),
+                        Op::Load {
+                            ptr: sub_env,
+                            offset: off as i32,
+                        },
+                    )
+                } else if off == 0 {
+                    sub_env
+                } else {
+                    let ov = sub
+                        .ir
+                        .push_inst(sub.cur_bb, IrType::Ptr, Op::ConstInt(off as i64));
+                    sub.ir
+                        .push_inst(sub.cur_bb, IrType::Ptr, Op::Add(sub_env, ov))
+                };
+                sub.local_vals[lid.0 as usize] = v;
+            }
+            let res = sub.lower_expr(inner);
+            if ret_size > 0 && res != ValueId::NONE {
+                if ret_is_scalar {
+                    sub.ir.push_inst(
+                        sub.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: sub_out,
+                            offset: 0,
+                            val: res,
+                        },
+                    );
+                } else {
+                    let sz = sub.tmeta(inner_ty).size;
+                    sub.ir.push_inst(
+                        sub.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy {
+                            dst: sub_out,
+                            src: res,
+                            size: sz,
+                        },
+                    );
+                }
+            }
+        });
+
+        let fn_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(thunk_fid));
+        let esz_v = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(env_size as i64));
+        let rsz_v = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(ret_size as i64));
+        let args = self.ir.push_args(&[fn_ptr, env_ptr, esz_v, rsz_v]);
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Ptr,
+            Op::CallRuntime {
+                func: RuntimeFn::TaskSpawn,
+                args,
+            },
+        )
+    }
+
+    fn lower_task_join(&mut self, recv: ExprId) -> ValueId {
+        let recv_ty = self.typed.expr_types[recv.0 as usize];
+        let inner_ty = match self.tmeta(recv_ty).kind {
+            TypeKind::Task(t) => t,
+            _ => TypeId::VOID,
+        };
+        let task_ptr = self.lower_expr(recv);
+        // Disarm drop flag so scope exit won't double-free the consumed Task[T].
+        if let Some(lid) = self.typed.expr_locals[recv.0 as usize] {
+            if let Some(df_slot) = self.drop_flag_slots[lid.0 as usize] {
+                let fptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(df_slot));
+                let zero = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: fptr,
+                        offset: 0,
+                        val: zero,
+                    },
+                );
+            }
+        }
+        let ret_size = if inner_ty == TypeId::VOID || inner_ty == TypeId::ERROR {
+            0u32
+        } else {
+            self.tmeta(inner_ty).size.max(8)
+        };
+        let out_slot = self.ir.new_slot(ret_size.max(8), 8);
+        let out_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(out_slot));
+        let rsz_v = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(ret_size as i64));
+        let args = self.ir.push_args(&[task_ptr, out_ptr, rsz_v]);
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::CallRuntime {
+                func: RuntimeFn::TaskJoin,
+                args,
+            },
+        );
+        if inner_ty == TypeId::VOID || inner_ty == TypeId::ERROR {
+            ValueId::NONE
+        } else if self.typed.is_scalar_ir(self.index, inner_ty) {
+            self.ir.push_inst(
+                self.cur_bb,
+                self.scalar_ty(inner_ty),
+                Op::Load {
+                    ptr: out_ptr,
+                    offset: 0,
+                },
+            )
+        } else {
+            out_ptr
+        }
+    }
+
+    fn lower_task_try_take(&mut self, recv: ExprId, opt_ty: TypeId) -> ValueId {
+        let recv_ty = self.typed.expr_types[recv.0 as usize];
+        let inner_ty = match self.tmeta(recv_ty).kind {
+            TypeKind::Task(t) => t,
+            _ => TypeId::VOID,
+        };
+        let task_ptr = self.lower_expr(recv);
+        let opt_meta = self.tmeta(opt_ty);
+        let opt_size = opt_meta.size.max(8);
+        let opt_align = opt_meta.align.max(1);
+        let payload_off = align_up(1, opt_align);
+        let opt_slot = self.ir.new_slot(opt_size, opt_align);
+        let opt_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(opt_slot));
+        let off_v = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(payload_off as i64));
+        let payload_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(opt_ptr, off_v));
+        let ret_size = if inner_ty == TypeId::VOID || inner_ty == TypeId::ERROR {
+            0u64
+        } else {
+            self.tmeta(inner_ty).size.max(1) as u64
+        };
+        let rsz_v = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(ret_size as i64));
+        let args = self.ir.push_args(&[task_ptr, payload_ptr, rsz_v]);
+        let tag = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I8,
+            Op::CallRuntime {
+                func: RuntimeFn::TaskTryTake,
+                args,
+            },
+        );
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::Store {
+                ptr: opt_ptr,
+                offset: 0,
+                val: tag,
+            },
+        );
+        opt_ptr
+    }
+
+    fn lower_parallel_block(&mut self, body: IdRange) {
+        let stmt_ids: Vec<StmtId> = self.ast.stmt_ids[body.as_usize()].to_vec();
+        if !self.enable_outlining || stmt_ids.len() < 2 || self.block_has_nonlocal_jump(body) {
+            self.lower_block(body, false);
+            return;
+        }
+
+        // Collect all locals referenced or assigned across all branches.
+        let mut per_branch_refs: Vec<Vec<LocalId>> = Vec::with_capacity(stmt_ids.len());
+        let mut per_branch_assigns: Vec<Vec<LocalId>> = Vec::with_capacity(stmt_ids.len());
+        let mut all_lids: Vec<LocalId> = Vec::new();
+        for &sid in &stmt_ids {
+            let mut refs = Vec::new();
+            let mut assigns = Vec::new();
+            self.collect_stmt_locals(sid, &mut refs);
+            self.collect_stmt_assigned(sid, &mut assigns);
+            refs.sort_unstable_by_key(|l| l.0);
+            refs.dedup();
+            assigns.sort_unstable_by_key(|l| l.0);
+            assigns.dedup();
+            all_lids.extend_from_slice(&refs);
+            all_lids.extend_from_slice(&assigns);
+            per_branch_refs.push(refs);
+            per_branch_assigns.push(assigns);
+        }
+        all_lids.sort_unstable_by_key(|l| l.0);
+        all_lids.dedup();
+
+        // Keep only locals that are either live inputs OR top-level outputs of a branch.
+        let mut captured: Vec<(LocalId, u32, bool, Option<SlotId>)> = Vec::new(); // (lid, env_off, was_live, fresh_agg_slot)
+        let mut lid_to_idx: rustc_hash::FxHashMap<LocalId, usize> =
+            rustc_hash::FxHashMap::default();
+        for lid in all_lids {
+            let was_live = self.local_vals[lid.0 as usize] != ValueId::NONE;
+            let assigned_by_branch = per_branch_assigns.iter().any(|a| a.contains(&lid));
+            if !was_live && !assigned_by_branch {
+                continue;
+            }
+            let lty = self.typed.locals[lid.0 as usize].ty;
+            let is_sc = self.typed.is_scalar_ir(self.index, lty);
+            let fresh_agg_slot = if !was_live && !is_sc {
+                let meta = self.tmeta(lty);
+                Some(self.ir.new_slot(meta.size.max(8), meta.align.max(8)))
+            } else {
+                None
+            };
+            let idx = captured.len();
+            captured.push((lid, (idx as u32) * 8, was_live, fresh_agg_slot));
+            lid_to_idx.insert(lid, idx);
+        }
+
+        let env_size = ((captured.len() as u32) * 8).max(8);
+        let env_slot = self.ir.new_slot(env_size, 8);
+        let env_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(env_slot));
+
+        for &(lid, off, was_live, fresh_agg) in &captured {
+            if was_live {
+                let v = self.local_vals[lid.0 as usize];
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: env_ptr,
+                        offset: off as i32,
+                        val: v,
+                    },
+                );
+            } else if let Some(slot) = fresh_agg {
+                let sp = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: env_ptr,
+                        offset: off as i32,
+                        val: sp,
+                    },
+                );
+            }
+        }
+
+        let mut thunk_fids = Vec::with_capacity(stmt_ids.len());
+        for (bi, &sid) in stmt_ids.iter().enumerate() {
+            let b_refs = &per_branch_refs[bi];
+            let b_assigns = &per_branch_assigns[bi];
+            let fid = self.spawn_outlined_ir(&[IrType::Ptr], &[], |sub, entry_bb| {
+                let sub_env = sub.ir.block_param(entry_bb, 0);
+                for &lid in b_refs {
+                    if let Some(&ci) = lid_to_idx.get(&lid) {
+                        let (_, off, was_live, _) = captured[ci];
+                        if was_live {
+                            let lty = sub.typed.locals[lid.0 as usize].ty;
+                            let v = sub.ir.push_inst(
+                                sub.cur_bb,
+                                sub.scalar_ty(lty),
+                                Op::Load {
+                                    ptr: sub_env,
+                                    offset: off as i32,
+                                },
+                            );
+                            sub.local_vals[lid.0 as usize] = v;
+                        }
+                    }
+                }
+                sub.lower_stmt(sid);
+                if !sub.terminated {
+                    for &lid in b_assigns {
+                        if let Some(&ci) = lid_to_idx.get(&lid) {
+                            let (_, off, _, fresh_agg) = captured[ci];
+                            let v = sub.local_vals[lid.0 as usize];
+                            if v == ValueId::NONE {
+                                continue;
+                            }
+                            if fresh_agg.is_some() {
+                                let dst = sub.ir.push_inst(
+                                    sub.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Load {
+                                        ptr: sub_env,
+                                        offset: off as i32,
+                                    },
+                                );
+                                let sz = sub.tmeta(sub.typed.locals[lid.0 as usize].ty).size;
+                                sub.ir.push_inst(
+                                    sub.cur_bb,
+                                    IrType::Void,
+                                    Op::Memcpy {
+                                        dst,
+                                        src: v,
+                                        size: sz,
+                                    },
+                                );
+                            } else {
+                                sub.ir.push_inst(
+                                    sub.cur_bb,
+                                    IrType::Void,
+                                    Op::Store {
+                                        ptr: sub_env,
+                                        offset: off as i32,
+                                        val: v,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            thunk_fids.push(fid);
+        }
+
+        let thunks_slot = self.ir.new_slot((thunk_fids.len() as u32) * 8, 8);
+        let thunks_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(thunks_slot));
+        for (i, &tfid) in thunk_fids.iter().enumerate() {
+            let faddr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(tfid));
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::Store {
+                    ptr: thunks_ptr,
+                    offset: (i * 8) as i32,
+                    val: faddr,
+                },
+            );
+        }
+
+        let n_val = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(thunk_fids.len() as i64));
+        let rargs = self.ir.push_args(&[n_val, env_ptr, thunks_ptr]);
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::CallRuntime {
+                func: RuntimeFn::ParallelRun,
+                args: rargs,
+            },
+        );
+
+        // Reload all locals assigned inside `parallel:` back into caller SSA state.
+        for &(lid, off, _, _) in &captured {
+            if per_branch_assigns.iter().any(|a| a.contains(&lid)) {
+                let lty = self.typed.locals[lid.0 as usize].ty;
+                let v = self.ir.push_inst(
+                    self.cur_bb,
+                    self.scalar_ty(lty),
+                    Op::Load {
+                        ptr: env_ptr,
+                        offset: off as i32,
+                    },
+                );
+                self.local_vals[lid.0 as usize] = v;
+            }
+        }
+    }
+
+    fn reduction_identity(&mut self, op: ReduceOp, ty: TypeId) -> ValueId {
+        let ir_ty = self.scalar_ty(ty);
+        if ty.is_float() {
+            let bits = if ty == TypeId::F32 {
+                let f: f32 = match op {
+                    ReduceOp::Sum => 0.0,
+                    ReduceOp::Prod => 1.0,
+                    ReduceOp::Min => f32::INFINITY,
+                    ReduceOp::Max => f32::NEG_INFINITY,
+                    _ => 0.0,
+                };
+                f.to_bits() as u64
+            } else {
+                let f: f64 = match op {
+                    ReduceOp::Sum => 0.0,
+                    ReduceOp::Prod => 1.0,
+                    ReduceOp::Min => f64::INFINITY,
+                    ReduceOp::Max => f64::NEG_INFINITY,
+                    _ => 0.0,
+                };
+                f.to_bits()
+            };
+            self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstFloat(bits))
+        } else {
+            let imm: i64 = match op {
+                ReduceOp::Sum | ReduceOp::BitOr => 0,
+                ReduceOp::Prod => 1,
+                ReduceOp::BitAnd => -1,
+                ReduceOp::Min => match ty {
+                    TypeId::I8 => i8::MAX as i64,
+                    TypeId::I16 => i16::MAX as i64,
+                    TypeId::I32 => i32::MAX as i64,
+                    TypeId::I64 => i64::MAX,
+                    TypeId::U8 => u8::MAX as i64,
+                    TypeId::U16 => u16::MAX as i64,
+                    TypeId::U32 => u32::MAX as i64,
+                    _ => -1,
+                },
+                ReduceOp::Max => match ty {
+                    TypeId::I8 => i8::MIN as i64,
+                    TypeId::I16 => i16::MIN as i64,
+                    TypeId::I32 => i32::MIN as i64,
+                    TypeId::I64 => i64::MIN,
+                    _ => 0,
+                },
+            };
+            self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(imm))
+        }
+    }
+
+    fn combine_reduction(
+        &mut self,
+        op: ReduceOp,
+        ty: TypeId,
+        acc: ValueId,
+        part: ValueId,
+    ) -> ValueId {
+        let ir_ty = self.scalar_ty(ty);
+        match op {
+            ReduceOp::Sum => {
+                let iop = if ty.is_float() {
+                    Op::FAdd(acc, part)
+                } else {
+                    Op::Add(acc, part)
+                };
+                self.ir.push_inst(self.cur_bb, ir_ty, iop)
+            }
+            ReduceOp::Prod => {
+                let iop = if ty.is_float() {
+                    Op::FMul(acc, part)
+                } else {
+                    Op::Mul(acc, part)
+                };
+                self.ir.push_inst(self.cur_bb, ir_ty, iop)
+            }
+            ReduceOp::Min => self.emit_poly_min(acc, part, ty, ir_ty),
+            ReduceOp::Max => self.emit_poly_max(acc, part, ty, ir_ty),
+            ReduceOp::BitOr => self.ir.push_inst(self.cur_bb, ir_ty, Op::Or(acc, part)),
+            ReduceOp::BitAnd => self.ir.push_inst(self.cur_bb, ir_ty, Op::And(acc, part)),
+        }
+    }
+
+    fn lower_par_loop(
+        &mut self,
+        sid: StmtId,
+        is_simd: bool,
+        iter: ExprId,
+        filter: Option<ExprId>,
+        reductions: IdRange,
+        body: IdRange,
+    ) {
+        if !self.enable_outlining || self.block_has_nonlocal_jump(body) {
+            self.lower_loop_for(sid, iter, filter, body);
+            return;
+        }
+        let Some(var_lid) = self.typed.stmt_locals[sid.0 as usize] else {
+            self.lower_loop_for(sid, iter, filter, body);
+            return;
+        };
+        let var_ty = self.typed.locals[var_lid.0 as usize].ty;
+        let iter_ty = self.typed.expr_types[iter.0 as usize];
+
+        #[derive(Clone, Copy)]
+        enum ParIterKind {
+            Range(TypeId),
+            TableRows,
+            Slice(TypeId),
+        }
+
+        let (kind, base_val, count_i64) =
+            if let ExprKind::Binary(BinOp::Range, lo, hi) = self.ast.expr(iter).kind {
+                let lv = self.lower_expr(lo);
+                let lv64 = self.coerce_value(lv, TypeId::I64);
+                let rv = self.lower_expr(hi);
+                let rv64 = self.coerce_value(rv, TypeId::I64);
+                let diff = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I64, Op::Sub(rv64, lv64));
+                (ParIterKind::Range(var_ty), lv64, diff)
+            } else if matches!(
+                self.typed.field_targets[iter.0 as usize],
+                ResolvedField::TableRows
+            ) {
+                if let ExprKind::Field(base, _) = self.ast.expr(iter).kind {
+                    let bptr = self.lower_expr(base);
+                    let cnt32 = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I32,
+                        Op::Load {
+                            ptr: bptr,
+                            offset: 0,
+                        },
+                    );
+                    let cnt64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
+                    (ParIterKind::TableRows, bptr, cnt64)
+                } else {
+                    self.lower_loop_for(sid, iter, filter, body);
+                    return;
+                }
+            } else if let TypeKind::Slice { elem, .. } = self.tmeta(iter_ty).kind {
+                let sptr = self.lower_expr(iter);
+                let dptr = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Ptr,
+                    Op::Load {
+                        ptr: sptr,
+                        offset: 0,
+                    },
+                );
+                let len = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I64,
+                    Op::Load {
+                        ptr: sptr,
+                        offset: 8,
+                    },
+                );
+                (ParIterKind::Slice(elem), dptr, len)
+            } else {
+                self.lower_loop_for(sid, iter, filter, body);
+                return;
+            };
+
+        // Resolve reduction clauses (`with sum(x), min(y), ...`).
+        let mut reds: Vec<(ReduceOp, LocalId, TypeId, SlotId)> = Vec::new();
+        for spec in &self.ast.reductions[reductions.as_usize()] {
+            if let Some((idx, info)) = self
+                .typed
+                .locals
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(idx, l)| l.name == spec.var && self.local_vals[*idx] != ValueId::NONE)
+            {
+                let partials_slot = self.ir.new_slot(64 * 8, 8);
+                reds.push((spec.op, LocalId(idx as u32), info.ty, partials_slot));
+            }
+        }
+
+        // Collect read-only captured outer locals referenced inside body / filter.
+        let mut refs = Vec::new();
+        if let Some(f) = filter {
+            self.collect_expr_locals(f, &mut refs);
+        }
+        self.collect_stmts_locals(body, &mut refs);
+        refs.sort_unstable_by_key(|l| l.0);
+        refs.dedup();
+        let mut captured: Vec<(LocalId, u32)> = Vec::new();
+        for lid in refs {
+            if lid == var_lid
+                || self.local_vals[lid.0 as usize] == ValueId::NONE
+                || reds.iter().any(|r| r.1 == lid)
+            {
+                continue;
+            }
+            let off = 8 + (captured.len() as u32) * 8;
+            captured.push((lid, off));
+        }
+
+        let reds_env_base = 8 + (captured.len() as u32) * 8;
+        let env_size = (reds_env_base + (reds.len() as u32) * 8).max(8);
+        let env_slot = self.ir.new_slot(env_size, 8);
+        let env_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(env_slot));
+
+        // Populate env: [base_val, captured..., partial_ptrs...]
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::Store {
+                ptr: env_ptr,
+                offset: 0,
+                val: base_val,
+            },
+        );
+        for &(lid, off) in &captured {
+            let v = self.local_vals[lid.0 as usize];
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::Store {
+                    ptr: env_ptr,
+                    offset: off as i32,
+                    val: v,
+                },
+            );
+        }
+        for (ri, &(_, _, _, pslot)) in reds.iter().enumerate() {
+            let pptr = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(pslot));
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::Store {
+                    ptr: env_ptr,
+                    offset: (reds_env_base + (ri as u32) * 8) as i32,
+                    val: pptr,
+                },
+            );
+        }
+
+        // Outline chunk worker: `fn(chunk_idx: i64, start: i64, end: i64, env_ptr: Ptr)`.
+        let thunk_fid = self.spawn_outlined_ir(
+            &[IrType::I64, IrType::I64, IrType::I64, IrType::Ptr],
+            &[],
+            |sub, entry_bb| {
+                let chunk_idx = sub.ir.block_param(entry_bb, 0);
+                let start_v = sub.ir.block_param(entry_bb, 1);
+                let end_v = sub.ir.block_param(entry_bb, 2);
+                let sub_env = sub.ir.block_param(entry_bb, 3);
+
+                let base_ty = match kind {
+                    ParIterKind::Range(_) => IrType::I64,
+                    ParIterKind::TableRows | ParIterKind::Slice(_) => IrType::Ptr,
+                };
+                let sub_base = sub.ir.push_inst(
+                    sub.cur_bb,
+                    base_ty,
+                    Op::Load {
+                        ptr: sub_env,
+                        offset: 0,
+                    },
+                );
+                for &(lid, off) in &captured {
+                    let lty = sub.typed.locals[lid.0 as usize].ty;
+                    let v = sub.ir.push_inst(
+                        sub.cur_bb,
+                        sub.scalar_ty(lty),
+                        Op::Load {
+                            ptr: sub_env,
+                            offset: off as i32,
+                        },
+                    );
+                    sub.local_vals[lid.0 as usize] = v;
+                }
+
+                // Private per-chunk register accumulators initialized to reduction identities.
+                let mut init_reds = Vec::with_capacity(reds.len());
+                let mut hdr_tys = Vec::with_capacity(1 + reds.len());
+                hdr_tys.push(IrType::I64);
+                for &(rop, rlid, rty, _) in &reds {
+                    let id_v = sub.reduction_identity(rop, rty);
+                    sub.local_vals[rlid.0 as usize] = id_v;
+                    init_reds.push(id_v);
+                    hdr_tys.push(sub.scalar_ty(rty));
+                }
+
+                let header_bb = sub.ir.create_block(&hdr_tys);
+                let body_bb = sub.ir.create_block(&[]);
+                let exit_bb = sub.ir.create_block(&hdr_tys[1..]);
+
+                let mut init_args_v = Vec::with_capacity(1 + reds.len());
+                init_args_v.push(start_v);
+                init_args_v.extend_from_slice(&init_reds);
+                let init_args = sub.ir.push_args(&init_args_v);
+                sub.ir.set_term(
+                    sub.cur_bb,
+                    Term::Br {
+                        target: header_bb,
+                        args: init_args,
+                    },
+                );
+
+                sub.cur_bb = header_bb;
+                sub.terminated = false;
+                sub.ir.begin_block(header_bb);
+                let cur_idx = sub.ir.block_param(header_bb, 0);
+                for (ri, &(_, rlid, _, _)) in reds.iter().enumerate() {
+                    sub.local_vals[rlid.0 as usize] = sub.ir.block_param(header_bb, 1 + ri);
+                }
+                let cond = sub
+                    .ir
+                    .push_inst(sub.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Slt, cur_idx, end_v));
+                let exit_vals: Vec<ValueId> =
+                    reds.iter().map(|r| sub.local_vals[r.1.0 as usize]).collect();
+                let exit_args = sub.ir.push_args(&exit_vals);
+                sub.ir.set_term(
+                    sub.cur_bb,
+                    Term::BrIf {
+                        cond,
+                        then_bb: body_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: exit_bb,
+                        else_args: exit_args,
+                    },
+                );
+
+                sub.cur_bb = body_bb;
+                sub.terminated = false;
+                sub.ir.begin_block(body_bb);
+                match kind {
+                    ParIterKind::Range(vty) => {
+                        let sum_idx = sub
+                            .ir
+                            .push_inst(sub.cur_bb, IrType::I64, Op::Add(sub_base, cur_idx));
+                        sub.local_vals[var_lid.0 as usize] = sub.coerce_value(sum_idx, vty);
+                    }
+                    ParIterKind::TableRows => {
+                        sub.local_vals[var_lid.0 as usize] =
+                            sub.coerce_value(cur_idx, TypeId::U32);
+                    }
+                    ParIterKind::Slice(elem_ty) => {
+                        let esz = sub.tmeta(elem_ty).size.max(1) as i64;
+                        let esz_v = sub
+                            .ir
+                            .push_inst(sub.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let off = sub
+                            .ir
+                            .push_inst(sub.cur_bb, IrType::I64, Op::Mul(cur_idx, esz_v));
+                        let eptr = sub
+                            .ir
+                            .push_inst(sub.cur_bb, IrType::Ptr, Op::Add(sub_base, off));
+                        let ev = if sub.typed.is_scalar_ir(sub.index, elem_ty) {
+                            sub.ir.push_inst(
+                                sub.cur_bb,
+                                sub.scalar_ty(elem_ty),
+                                Op::Load {
+                                    ptr: eptr,
+                                    offset: 0,
+                                },
+                            )
+                        } else {
+                            eptr
+                        };
+                        sub.local_vals[var_lid.0 as usize] = ev;
+                    }
+                }
+
+                if let Some(flt) = filter {
+                    let fv = sub.lower_expr(flt);
+                    let run_bb = sub.ir.create_block(&[]);
+                    let skip_bb = sub.ir.create_block(&[]);
+                    sub.ir.set_term(
+                        sub.cur_bb,
+                        Term::BrIf {
+                            cond: fv,
+                            then_bb: run_bb,
+                            then_args: ArgRange::EMPTY,
+                            else_bb: skip_bb,
+                            else_args: ArgRange::EMPTY,
+                        },
+                    );
+                    sub.cur_bb = skip_bb;
+                    sub.ir.begin_block(skip_bb);
+                    let one = sub.ir.push_inst(sub.cur_bb, IrType::I64, Op::ConstInt(1));
+                    let next_i = sub
+                        .ir
+                        .push_inst(sub.cur_bb, IrType::I64, Op::Add(cur_idx, one));
+                    let mut back_v = Vec::with_capacity(1 + reds.len());
+                    back_v.push(next_i);
+                    for r in &reds {
+                        back_v.push(sub.local_vals[r.1.0 as usize]);
+                    }
+                    let back_args = sub.ir.push_args(&back_v);
+                    sub.ir.set_term(
+                        sub.cur_bb,
+                        Term::Br {
+                            target: header_bb,
+                            args: back_args,
+                        },
+                    );
+                    sub.cur_bb = run_bb;
+                    sub.ir.begin_block(run_bb);
+                }
+
+                sub.lower_block(body, false);
+                if !sub.terminated {
+                    let one = sub.ir.push_inst(sub.cur_bb, IrType::I64, Op::ConstInt(1));
+                    let next_i = sub
+                        .ir
+                        .push_inst(sub.cur_bb, IrType::I64, Op::Add(cur_idx, one));
+                    let mut back_v = Vec::with_capacity(1 + reds.len());
+                    back_v.push(next_i);
+                    for r in &reds {
+                        back_v.push(sub.local_vals[r.1.0 as usize]);
+                    }
+                    let back_args = sub.ir.push_args(&back_v);
+                    sub.ir.set_term(
+                        sub.cur_bb,
+                        Term::Br {
+                            target: header_bb,
+                            args: back_args,
+                        },
+                    );
+                }
+
+                sub.cur_bb = exit_bb;
+                sub.terminated = false;
+                sub.ir.begin_block(exit_bb);
+                if !reds.is_empty() {
+                    let eight = sub.ir.push_inst(sub.cur_bb, IrType::I64, Op::ConstInt(8));
+                    let byte_off =
+                        sub.ir
+                            .push_inst(sub.cur_bb, IrType::I64, Op::Mul(chunk_idx, eight));
+                    for (ri, _) in reds.iter().enumerate() {
+                        let final_v = sub.ir.block_param(exit_bb, ri);
+                        let pptr = sub.ir.push_inst(
+                            sub.cur_bb,
+                            IrType::Ptr,
+                            Op::Load {
+                                ptr: sub_env,
+                                offset: (reds_env_base + (ri as u32) * 8) as i32,
+                            },
+                        );
+                        let slot_p =
+                            sub.ir
+                                .push_inst(sub.cur_bb, IrType::Ptr, Op::Add(pptr, byte_off));
+                        sub.ir.push_inst(
+                            sub.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: slot_p,
+                                offset: 0,
+                                val: final_v,
+                            },
+                        );
+                    }
+                }
+            },
+        );
+
+        let align_v = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I64,
+            Op::ConstInt(if is_simd { 4 } else { 1 }),
+        );
+        let max_c = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(64));
+        let fn_ptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(thunk_fid));
+        let par_args = self
+            .ir
+            .push_args(&[count_i64, align_v, max_c, env_ptr, fn_ptr]);
+        let actual_chunks = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I64,
+            Op::CallRuntime {
+                func: RuntimeFn::ParFor,
+                args: par_args,
+            },
+        );
+
+        // Deterministic reduction combine across `partials_r[0..actual_chunks]`.
+        if !reds.is_empty() {
+            let mut hdr_tys = Vec::with_capacity(1 + reds.len());
+            hdr_tys.push(IrType::I64);
+            for &(_, _, rty, _) in &reds {
+                hdr_tys.push(self.scalar_ty(rty));
+            }
+            let comb_hdr = self.ir.create_block(&hdr_tys);
+            let comb_body = self.ir.create_block(&[]);
+            let comb_exit = self.ir.create_block(&hdr_tys[1..]);
+
+            let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+            let mut init_v = Vec::with_capacity(1 + reds.len());
+            init_v.push(zero);
+            for &(_, rlid, _, _) in &reds {
+                init_v.push(self.local_vals[rlid.0 as usize]);
+            }
+            let init_args = self.ir.push_args(&init_v);
+            self.ir.set_term(
+                self.cur_bb,
+                Term::Br {
+                    target: comb_hdr,
+                    args: init_args,
+                },
+            );
+
+            self.cur_bb = comb_hdr;
+            self.terminated = false;
+            self.ir.begin_block(comb_hdr);
+            let ci = self.ir.block_param(comb_hdr, 0);
+            let mut cur_accs = Vec::with_capacity(reds.len());
+            for ri in 0..reds.len() {
+                cur_accs.push(self.ir.block_param(comb_hdr, 1 + ri));
+            }
+            let cmp = self.ir.push_inst(
+                self.cur_bb,
+                IrType::I8,
+                Op::ICmp(ICmpCond::Slt, ci, actual_chunks),
+            );
+            let exit_args = self.ir.push_args(&cur_accs);
+            self.ir.set_term(
+                self.cur_bb,
+                Term::BrIf {
+                    cond: cmp,
+                    then_bb: comb_body,
+                    then_args: ArgRange::EMPTY,
+                    else_bb: comb_exit,
+                    else_args: exit_args,
+                },
+            );
+
+            self.cur_bb = comb_body;
+            self.terminated = false;
+            self.ir.begin_block(comb_body);
+            let eight = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(8));
+            let byte_off = self
+                .ir
+                .push_inst(self.cur_bb, IrType::I64, Op::Mul(ci, eight));
+            let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+            let next_c = self
+                .ir
+                .push_inst(self.cur_bb, IrType::I64, Op::Add(ci, one));
+            let mut next_vals = Vec::with_capacity(1 + reds.len());
+            next_vals.push(next_c);
+            for (ri, &(rop, _, rty, pslot)) in reds.iter().enumerate() {
+                let pptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(pslot));
+                let slot_p = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::Add(pptr, byte_off));
+                let part = self.ir.push_inst(
+                    self.cur_bb,
+                    self.scalar_ty(rty),
+                    Op::Load {
+                        ptr: slot_p,
+                        offset: 0,
+                    },
+                );
+                let combined = self.combine_reduction(rop, rty, cur_accs[ri], part);
+                next_vals.push(combined);
+            }
+            let back_args = self.ir.push_args(&next_vals);
+            self.ir.set_term(
+                self.cur_bb,
+                Term::Br {
+                    target: comb_hdr,
+                    args: back_args,
+                },
+            );
+
+            self.cur_bb = comb_exit;
+            self.terminated = false;
+            self.ir.begin_block(comb_exit);
+            for (ri, &(_, rlid, _, _)) in reds.iter().enumerate() {
+                self.local_vals[rlid.0 as usize] = self.ir.block_param(comb_exit, ri);
             }
         }
     }

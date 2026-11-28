@@ -663,16 +663,7 @@ fn analyze_document(
     }
     items.extend(active_items);
 
-    // Use Native profile if file contains `extern:` blocks so FFI files get clean
-    // hover/completion without false profile errors; otherwise default Sandbox profile.
-    let has_extern = items
-        .iter()
-        .any(|it| matches!(it, TopItem::ExternBlock(_, _)));
-    let profile = if has_extern {
-        CompileProfile::Native
-    } else {
-        CompileProfile::Sandbox
-    };
+    let profile = CompileProfile::default();
 
     let mut index = ProgramIndex::new(interner, profile);
     index.register_items(&combined_src, &items, &mut diags);
@@ -1252,6 +1243,7 @@ fn hover_from_resolved_call(
             let t = format_type(index, Some(typed), elem_ty);
             let sig = match op {
                 SliceOp::Len => format!("fn [{t}].len(self) -> i64"),
+                SliceOp::AsPtr => format!("fn [{t}].as_ptr(self) -> Ptr[{t}]"),
                 SliceOp::SplitAt => format!("fn [{t}].split_at(self, mid: i64) -> ([{t}], [{t}])"),
                 SliceOp::Fill => format!("fn mut [{t}].fill(mut self, val: {t})"),
                 SliceOp::CopyFrom => format!("fn mut [{t}].copy_from(mut self, src: [{t}])"),
@@ -1341,6 +1333,14 @@ fn hover_from_resolved_call(
             builtin_hover("debug").map(String::from)
         }
         ResolvedCall::ComptimeInt(v) => Some(format!("```neolang\ncomptime -> {v}\n```")),
+        ResolvedCall::TaskTryTake(_) => Some(
+            "```neolang\nfn Task.try_take(mut self) -> Option[T]\n```\nNon-blocking poll of a background `Task[T]` (`conc.task.ops`)."
+                .to_string(),
+        ),
+        ResolvedCall::TaskCancel(_) => Some(
+            "```neolang\nfn Task.cancel(mut self)\n```\nRequests cancellation of an in-flight background `Task[T]` (`conc.task.ops`)."
+                .to_string(),
+        ),
     }
 }
 
@@ -2299,6 +2299,11 @@ fn push_dot_completions(
                     let t = format_type(index, typed, *elem);
                     out.push("len", completion_item_kind::FIELD, "i64");
                     out.push(
+                        "as_ptr",
+                        completion_item_kind::METHOD,
+                        format!("fn() -> Ptr[{t}] (unsafe, native)"),
+                    );
+                    out.push(
                         "split_at",
                         completion_item_kind::METHOD,
                         format!("fn(mid: i64) -> ([{t}], [{t}])"),
@@ -2312,6 +2317,14 @@ fn push_dot_completions(
                         );
                     }
                 }
+                TypeKind::Primitive if tid == TypeId::STR => {
+                    out.push("len", completion_item_kind::FIELD, "u64");
+                    out.push(
+                        "as_ptr",
+                        completion_item_kind::METHOD,
+                        "fn() -> Ptr[u8] (unsafe, native)",
+                    );
+                }
                 TypeKind::Flags(_) => {
                     out.push("bits", completion_item_kind::METHOD, "fn() -> u64");
                     out.push("has", completion_item_kind::METHOD, "fn(mask) -> bool");
@@ -2323,6 +2336,12 @@ fn push_dot_completions(
                     let t = format_type(index, typed, *inner);
                     out.push("join", completion_item_kind::METHOD, format!("fn() -> {t}"));
                     out.push("await", completion_item_kind::METHOD, format!("fn() -> {t}"));
+                    out.push(
+                        "try_take",
+                        completion_item_kind::METHOD,
+                        format!("fn() -> Option[{t}]"),
+                    );
+                    out.push("cancel", completion_item_kind::METHOD, "fn()");
                 }
                 TypeKind::Channel(inner) => {
                     let t = format_type(index, typed, *inner);

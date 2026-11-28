@@ -96,6 +96,7 @@ enum MouseButton: i32:
 
 extern:
     fn neolang_window_create(width: i32, height: i32) -> i64
+    fn neolang_window_create_titled(title_ptr: Ptr[u8], title_len: i64, width: i32, height: i32) -> i64
     fn neolang_window_is_open(handle: i64) -> i32
     fn neolang_window_poll_events(handle: i64)
     fn neolang_window_present(handle: i64)
@@ -123,10 +124,9 @@ extern:
     fn neolang_window_destroy(handle: i64)
 
 fn window_create(title: str, width: i32, height: i32) -> Window:
-    _ = title.len
     mut h: i64 = 0
     unsafe:
-        h = neolang_window_create(width, height)
+        h = neolang_window_create_titled(title.as_ptr(), title.len as i64, width, height)
     return Window(handle: h)
 
 fn is_open(win: Window) -> bool:

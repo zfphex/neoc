@@ -2,7 +2,7 @@
 
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
 use neoc::driver::compile_file;
-use neoc::link::{emit_macho_64, emit_pe_64, jit::JitMemory};
+use neoc::link::{emit_macho_64_with_runtime, emit_pe_64, jit::JitMemory};
 use neoc::lsp::LspServer;
 use std::env;
 use std::fs;
@@ -13,7 +13,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc <run|build|check|lsp> [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--target=aarch64|x86_64] [-o OUT]"
+            "Usage: neoc <run|build|check|lsp> [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [-o OUT]"
         );
         process::exit(1);
     }
@@ -28,7 +28,12 @@ fn main() {
     }
     let mut file_path: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut format_override: Option<String> = None;
+    let mut runtime_lib_override: Option<String> = None;
     let mut opts = CompileOptions::default();
+    if cmd == "build" {
+        opts.aot = true;
+    }
 
     let mut i = 1;
     while i < args.len() {
@@ -56,6 +61,10 @@ fn main() {
                     process::exit(1);
                 }
             };
+        } else if let Some(fmt) = a.strip_prefix("--format=") {
+            format_override = Some(fmt.to_string());
+        } else if let Some(rt) = a.strip_prefix("--runtime-lib=") {
+            runtime_lib_override = Some(rt.to_string());
         } else if a == "-o" && i + 1 < args.len() {
             i += 1;
             out_path = Some(args[i].clone());
@@ -102,25 +111,56 @@ fn main() {
             process::exit(code);
         }
         "build" => {
+            let use_macho = match format_override.as_deref() {
+                Some("macho") => true,
+                Some("pe") => false,
+                Some(other) => {
+                    eprintln!("error: unknown format `{other}` (expected `macho` or `pe`)");
+                    process::exit(1);
+                }
+                None => matches!(opts.target, TargetArch::AArch64),
+            };
             let out_file = out_path.unwrap_or_else(|| {
                 let stem = Path::new(&path)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("out");
-                match opts.target {
-                    TargetArch::AArch64 => format!("{stem}.macho"),
-                    TargetArch::X86_64 => format!("{stem}.exe"),
+                if use_macho {
+                    stem.to_string()
+                } else {
+                    format!("{stem}.exe")
                 }
             });
-            let bin = match opts.target {
-                TargetArch::AArch64 => emit_macho_64(&prog.linked),
-                TargetArch::X86_64 => emit_pe_64(&prog.linked),
+            let rt_dylib = runtime_lib_override.or_else(|| {
+                env::current_exe().ok().and_then(|exe| {
+                    let cand = exe.parent()?.join("libneoc.dylib");
+                    if cand.is_file() {
+                        Some(cand.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    }
+                })
+            });
+            let bin = if use_macho {
+                emit_macho_64_with_runtime(&prog.linked, rt_dylib.as_deref())
+            } else {
+                emit_pe_64(&prog.linked)
             };
-            fs::write(&out_file, bin).unwrap_or_else(|e| {
+            fs::write(&out_file, &bin).unwrap_or_else(|e| {
                 eprintln!("error writing `{out_file}`: {e}");
                 process::exit(1);
             });
-            println!("wrote `{out_file}` ({} code bytes)", prog.linked.code.len());
+            #[cfg(unix)]
+            if use_macho {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o755));
+            }
+            println!(
+                "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes)",
+                prog.linked.code.len(),
+                prog.linked.imports.len(),
+                bin.len()
+            );
         }
         other => {
             eprintln!("error: unknown command `{other}` (expected `run`, `build`, or `check`)");

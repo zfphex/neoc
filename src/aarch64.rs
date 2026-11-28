@@ -439,6 +439,13 @@ impl<'a> Arm64Enc<'a> {
         self.buf.add_reloc(off, target_fn, RelocKind::Arm64Branch26);
     }
 
+    pub fn bl_runtime_reloc(&mut self, rt_id: u32) {
+        let off = self.buf.len() as u32;
+        self.emit(0x9400_0000);
+        self.buf
+            .add_reloc(off, rt_id, RelocKind::Arm64RuntimeBranch26);
+    }
+
     pub fn b_reloc(&mut self, target_fn: u32) {
         let off = self.buf.len() as u32;
         self.emit(0x1400_0000);
@@ -617,6 +624,12 @@ impl<'a> Arm64Enc<'a> {
         self.buf.add_reloc(off, data_id, RelocKind::Arm64DataAdr);
     }
 
+    pub fn adr_fn_reloc(&mut self, rd: Gpr, fn_id: u32) {
+        let off = self.buf.len() as u32;
+        self.emit(0x1000_0000 | rd.enc());
+        self.buf.add_reloc(off, fn_id, RelocKind::Arm64FnAdr);
+    }
+
     /// `and rd, rn, #((1 << bits) - 1)` for common low-bit masks (1..=31 or 1..=63).
     pub fn and_low_mask(&mut self, is_64: bool, rd: Gpr, rn: Gpr, bits: u8) {
         assert!(bits >= 1 && bits < if is_64 { 64 } else { 32 });
@@ -770,6 +783,20 @@ pub fn emit_arm64(
     alloc: &RegAllocation,
     frame: &FramePlan,
     cfg: &OptConfig,
+    scratch: &mut Arm64EmitScratch,
+    buf: &mut CodeBuf,
+) -> Result<(), String> {
+    emit_arm64_with_mode(func, target, alloc, frame, cfg, false, scratch, buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_arm64_with_mode(
+    func: &IrFunc,
+    target: &TargetDesc,
+    alloc: &RegAllocation,
+    frame: &FramePlan,
+    cfg: &OptConfig,
+    aot: bool,
     scratch: &mut Arm64EmitScratch,
     buf: &mut CodeBuf,
 ) -> Result<(), String> {
@@ -1053,6 +1080,7 @@ pub fn emit_arm64(
                 cur_locs,
                 frame,
                 cfg,
+                aot,
                 inst,
                 bi as u32,
                 &scratch.const_ints,
@@ -1388,6 +1416,7 @@ fn emit_arm64_inst(
     locs: &[Loc],
     frame: &FramePlan,
     cfg: &OptConfig,
+    aot: bool,
     inst: Inst,
     cur_bi: u32,
     const_ints: &[Option<i64>],
@@ -1756,6 +1785,11 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).adr_data_reloc(rd, did.0);
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
+        Op::FnAddr(fid) => {
+            let rd = dst_gp_reg(dst_loc, S0);
+            Arm64Enc::new(buf).adr_fn_reloc(rd, fid);
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::Memcpy { dst, src, size } => {
             let rd = load_gp_reg(loc_of(dst), S0, true, frame, buf);
             let rs = load_gp_reg(loc_of(src), S1, true, frame, buf);
@@ -1901,8 +1935,12 @@ fn emit_arm64_inst(
                 func, target, locs, frame, cfg, args, tmp_copies, resolved, buf,
             );
             let mut e = Arm64Enc::new(buf);
-            e.mov_imm64(S0, rt.addr() as u64);
-            e.blr(S0);
+            if aot {
+                e.bl_runtime_reloc(rt as u32);
+            } else {
+                e.mov_imm64(S0, rt.addr() as u64);
+                e.blr(S0);
+            }
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
                     Some(RegClass::Gp) => Loc::Reg(PReg(target.gp_ret)),

@@ -1,0 +1,38 @@
+name: Cross-Target CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-matrix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS ARM64 (+ Rosetta x86-64)
+            os: macos-latest
+          - name: Linux x86-64 (Native JIT + Cross ARM64 Codegen)
+            os: ubuntu-latest
+          - name: Windows x86-64 (Native JIT + PE32+ AOT)
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build neoc + runtime library (headless / no local minwin path)
+        run: cargo build --no-default-features
+
+      - name: Run unit + spec conformance + cross-target execution tests
+        run: cargo test --no-default-features --lib --tests
+
+      - name: Verify release build
+        run: cargo build --release --no-default-features --bin neoc

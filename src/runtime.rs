@@ -10,8 +10,8 @@
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Compiler-known runtime entry points invoked via `Op::CallRuntime`.
@@ -60,6 +60,15 @@ pub enum RuntimeFn {
     ChannelRecv,
     ChannelTryRecv,
     ChannelDrop,
+
+    // Concurrency & Work-Stealing ThreadPool (`spec/08`)
+    ParFor,
+    ParallelRun,
+    TaskSpawn,
+    TaskJoin,
+    TaskTryTake,
+    TaskCancel,
+    TaskDrop,
 
     // Profiling & Clock
     ClockCycles,
@@ -132,6 +141,13 @@ impl RuntimeFn {
             Self::ChannelRecv => rt_channel_recv as *const () as usize,
             Self::ChannelTryRecv => rt_channel_try_recv as *const () as usize,
             Self::ChannelDrop => rt_channel_drop as *const () as usize,
+            Self::ParFor => rt_par_for as *const () as usize,
+            Self::ParallelRun => rt_parallel_run as *const () as usize,
+            Self::TaskSpawn => rt_task_spawn as *const () as usize,
+            Self::TaskJoin => rt_task_join as *const () as usize,
+            Self::TaskTryTake => rt_task_try_take as *const () as usize,
+            Self::TaskCancel => rt_task_cancel as *const () as usize,
+            Self::TaskDrop => rt_task_drop as *const () as usize,
             Self::ClockCycles => rt_clock_cycles as *const () as usize,
             Self::ClockNanos => rt_clock_nanos as *const () as usize,
             Self::ClockFrequency => rt_clock_frequency as *const () as usize,
@@ -159,6 +175,210 @@ impl RuntimeFn {
             Self::TrapDivZero => rt_trap_div_zero as *const () as usize,
         }
     }
+
+    /// Canonical C-ABI symbol name exported by `libneoc` for AOT linking.
+    pub const fn symbol_name(self) -> &'static str {
+        match self {
+            Self::VecNew => "rt_vec_new",
+            Self::VecPush => "rt_vec_push",
+            Self::VecPop => "rt_vec_pop",
+            Self::VecReserve => "rt_vec_reserve",
+            Self::VecClear => "rt_vec_clear",
+            Self::VecDrop => "rt_vec_drop",
+            Self::MapNew => "rt_map_new",
+            Self::MapInsert => "rt_map_insert",
+            Self::MapGet => "rt_map_get",
+            Self::MapContains => "rt_map_contains",
+            Self::MapRemove => "rt_map_remove",
+            Self::MapLen => "rt_map_len",
+            Self::MapDrop => "rt_map_drop",
+            Self::RegionNew => "rt_region_new",
+            Self::RegionAlloc => "rt_region_alloc",
+            Self::RegionCheckpoint => "rt_region_checkpoint",
+            Self::RegionRestore => "rt_region_restore",
+            Self::RegionDrop => "rt_region_drop",
+            Self::TableNew => "rt_table_new",
+            Self::TableReserve => "rt_table_reserve",
+            Self::TableClear => "rt_table_clear",
+            Self::TablePushRow => "rt_table_push_row",
+            Self::TableSpawnRow => "rt_table_spawn_row",
+            Self::TableDestroyHandle => "rt_table_destroy_handle",
+            Self::TableResolveHandle => "rt_table_resolve_handle",
+            Self::TableAppend => "rt_table_append",
+            Self::TableColPtr => "rt_table_col_ptr",
+            Self::TableDrop => "rt_table_drop",
+            Self::ChannelNew => "rt_channel_new",
+            Self::ChannelSend => "rt_channel_send",
+            Self::ChannelRecv => "rt_channel_recv",
+            Self::ChannelTryRecv => "rt_channel_try_recv",
+            Self::ChannelDrop => "rt_channel_drop",
+            Self::ParFor => "rt_par_for",
+            Self::ParallelRun => "rt_parallel_run",
+            Self::TaskSpawn => "rt_task_spawn",
+            Self::TaskJoin => "rt_task_join",
+            Self::TaskTryTake => "rt_task_try_take",
+            Self::TaskCancel => "rt_task_cancel",
+            Self::TaskDrop => "rt_task_drop",
+            Self::ClockCycles => "rt_clock_cycles",
+            Self::ClockNanos => "rt_clock_nanos",
+            Self::ClockFrequency => "rt_clock_frequency",
+            Self::TimerOverhead => "rt_timer_overhead",
+            Self::ProfileEnter => "rt_profile_enter",
+            Self::ProfileExit => "rt_profile_exit",
+            Self::PrintI64 => "rt_print_i64",
+            Self::PrintF64 => "rt_print_f64",
+            Self::PrintBool => "rt_print_bool",
+            Self::PrintStr => "rt_print_str",
+            Self::PrintFormattedI64 => "rt_print_fmt_i64",
+            Self::PrintFormattedF64 => "rt_print_fmt_f64",
+            Self::PrintNewline => "rt_print_newline",
+            Self::PrintSpace => "rt_print_space",
+            Self::MathSin => "rt_sin",
+            Self::MathCos => "rt_cos",
+            Self::MathTan => "rt_tan",
+            Self::MathAsin => "rt_asin",
+            Self::MathAcos => "rt_acos",
+            Self::MathAtan => "rt_atan",
+            Self::MathAtan2 => "rt_atan2",
+            Self::MathSqrt => "rt_sqrt",
+            Self::MathPow => "rt_pow",
+            Self::TrapBounds => "rt_trap_bounds",
+            Self::TrapDivZero => "rt_trap_div_zero",
+        }
+    }
+
+    pub const ALL: &'static [Self] = &[
+        Self::VecNew,
+        Self::VecPush,
+        Self::VecPop,
+        Self::VecReserve,
+        Self::VecClear,
+        Self::VecDrop,
+        Self::MapNew,
+        Self::MapInsert,
+        Self::MapGet,
+        Self::MapContains,
+        Self::MapRemove,
+        Self::MapLen,
+        Self::MapDrop,
+        Self::RegionNew,
+        Self::RegionAlloc,
+        Self::RegionCheckpoint,
+        Self::RegionRestore,
+        Self::RegionDrop,
+        Self::TableNew,
+        Self::TableReserve,
+        Self::TableClear,
+        Self::TablePushRow,
+        Self::TableSpawnRow,
+        Self::TableDestroyHandle,
+        Self::TableResolveHandle,
+        Self::TableAppend,
+        Self::TableColPtr,
+        Self::TableDrop,
+        Self::ChannelNew,
+        Self::ChannelSend,
+        Self::ChannelRecv,
+        Self::ChannelTryRecv,
+        Self::ChannelDrop,
+        Self::ParFor,
+        Self::ParallelRun,
+        Self::TaskSpawn,
+        Self::TaskJoin,
+        Self::TaskTryTake,
+        Self::TaskCancel,
+        Self::TaskDrop,
+        Self::ClockCycles,
+        Self::ClockNanos,
+        Self::ClockFrequency,
+        Self::TimerOverhead,
+        Self::ProfileEnter,
+        Self::ProfileExit,
+        Self::PrintI64,
+        Self::PrintF64,
+        Self::PrintBool,
+        Self::PrintStr,
+        Self::PrintFormattedI64,
+        Self::PrintFormattedF64,
+        Self::PrintNewline,
+        Self::PrintSpace,
+        Self::MathSin,
+        Self::MathCos,
+        Self::MathTan,
+        Self::MathAsin,
+        Self::MathAcos,
+        Self::MathAtan,
+        Self::MathAtan2,
+        Self::MathSqrt,
+        Self::MathPow,
+        Self::TrapBounds,
+        Self::TrapDivZero,
+    ];
+
+    pub fn from_u16(raw: u16) -> Option<Self> {
+        Self::ALL.iter().copied().find(|&f| f as u16 == raw)
+    }
+
+    pub fn from_symbol_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|&f| f.symbol_name() == name)
+    }
+}
+
+/// Resolves an `extern:` C-ABI symbol address for JIT execution.
+/// Checks built-in `minwin` bindings, `neoc` runtime symbols, and OS dynamic libraries (`dlsym`).
+pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
+    if let Some(addr) = crate::runtime_window::resolve_window_symbol(name) {
+        return Some(addr);
+    }
+    if let Some(rt) = RuntimeFn::from_symbol_name(name) {
+        return Some(rt.addr());
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        unsafe extern "C" {
+            fn dlsym(handle: *mut core::ffi::c_void, symbol: *const i8) -> *mut core::ffi::c_void;
+        }
+        #[cfg(target_os = "macos")]
+        const RTLD_DEFAULT: *mut core::ffi::c_void = (-2isize) as *mut core::ffi::c_void;
+        #[cfg(not(target_os = "macos"))]
+        const RTLD_DEFAULT: *mut core::ffi::c_void = std::ptr::null_mut();
+        if let Ok(cname) = CString::new(name) {
+            let ptr = unsafe { dlsym(RTLD_DEFAULT, cname.as_ptr()) };
+            if !ptr.is_null() {
+                return Some(ptr as usize);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::CString;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleA(name: *const i8) -> *mut core::ffi::c_void;
+            fn GetProcAddress(
+                module: *mut core::ffi::c_void,
+                proc_name: *const i8,
+            ) -> *mut core::ffi::c_void;
+        }
+        if let Ok(cname) = CString::new(name) {
+            for dll in [None, Some("kernel32.dll\0"), Some("ucrtbase.dll\0"), Some("msvcrt.dll\0")] {
+                let h = unsafe {
+                    match dll {
+                        None => GetModuleHandleA(std::ptr::null()),
+                        Some(d) => GetModuleHandleA(d.as_ptr() as *const i8),
+                    }
+                };
+                if !h.is_null() {
+                    let p = unsafe { GetProcAddress(h, cname.as_ptr()) };
+                    if !p.is_null() {
+                        return Some(p as usize);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +392,7 @@ pub struct NeoVec {
     pub cap: u64,
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_new(out: *mut NeoVec) {
     unsafe {
         (*out).ptr = std::ptr::null_mut();
@@ -180,6 +401,7 @@ pub extern "C" fn rt_vec_new(out: *mut NeoVec) {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_reserve(v: *mut NeoVec, elem_size: u64, new_cap: u64) {
     unsafe {
         let v = &mut *v;
@@ -202,6 +424,7 @@ pub extern "C" fn rt_vec_reserve(v: *mut NeoVec, elem_size: u64, new_cap: u64) {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_push(v: *mut NeoVec, elem_size: u64, elem_ptr: *const u8) {
     unsafe {
         let (len, cap) = {
@@ -220,6 +443,7 @@ pub extern "C" fn rt_vec_push(v: *mut NeoVec, elem_size: u64, elem_ptr: *const u
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_pop(v: *mut NeoVec, elem_size: u64, out_ptr: *mut u8) -> u8 {
     unsafe {
         let rv = &mut *v;
@@ -234,12 +458,14 @@ pub extern "C" fn rt_vec_pop(v: *mut NeoVec, elem_size: u64, out_ptr: *mut u8) -
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_clear(v: *mut NeoVec) {
     unsafe {
         (*v).len = 0;
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_drop(v: *mut NeoVec, elem_size: u64) {
     unsafe {
         let rv = &mut *v;
@@ -264,6 +490,7 @@ struct NeoMapImpl {
     entries: rustc_hash::FxHashMap<Vec<u8>, Vec<u8>>,
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_map_new(key_size: u64, val_size: u64) -> *mut u8 {
     let m = Box::new(NeoMapImpl {
         key_size: key_size as usize,
@@ -273,6 +500,7 @@ pub extern "C" fn rt_map_new(key_size: u64, val_size: u64) -> *mut u8 {
     Box::into_raw(m) as *mut u8
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_map_insert(map: *mut u8, key_ptr: *const u8, val_ptr: *const u8) {
     unsafe {
         let m = &mut *(map as *mut NeoMapImpl);
@@ -282,6 +510,7 @@ pub extern "C" fn rt_map_insert(map: *mut u8, key_ptr: *const u8, val_ptr: *cons
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_map_get(map: *mut u8, key_ptr: *const u8, out_val: *mut u8) -> u8 {
     unsafe {
         let m = &*(map as *const NeoMapImpl);
@@ -295,6 +524,7 @@ pub extern "C" fn rt_map_get(map: *mut u8, key_ptr: *const u8, out_val: *mut u8)
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_map_contains(map: *mut u8, key_ptr: *const u8) -> u8 {
     unsafe {
         let m = &*(map as *const NeoMapImpl);
@@ -303,6 +533,7 @@ pub extern "C" fn rt_map_contains(map: *mut u8, key_ptr: *const u8) -> u8 {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_map_remove(map: *mut u8, key_ptr: *const u8) -> u8 {
     unsafe {
         let m = &mut *(map as *mut NeoMapImpl);
@@ -311,6 +542,7 @@ pub extern "C" fn rt_map_remove(map: *mut u8, key_ptr: *const u8) -> u8 {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_map_len(map: *mut u8) -> u64 {
     unsafe {
         let m = &*(map as *const NeoMapImpl);
@@ -318,6 +550,7 @@ pub extern "C" fn rt_map_len(map: *mut u8) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_map_drop(map: *mut u8) {
     if !map.is_null() {
         unsafe {
@@ -336,6 +569,7 @@ struct NeoRegion {
     offset: usize,
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_region_new(cap_bytes: u64) -> *mut u8 {
     let cap = (cap_bytes as usize).max(4096);
     let layout = Layout::from_size_align(cap, 64).unwrap();
@@ -347,6 +581,7 @@ pub extern "C" fn rt_region_new(cap_bytes: u64) -> *mut u8 {
     })) as *mut u8
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_region_alloc(reg: *mut u8, size: u64, align: u64) -> *mut u8 {
     unsafe {
         let r = &mut *(reg as *mut NeoRegion);
@@ -359,16 +594,19 @@ pub extern "C" fn rt_region_alloc(reg: *mut u8, size: u64, align: u64) -> *mut u
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_region_checkpoint(reg: *mut u8) -> u64 {
     unsafe { (*(reg as *const NeoRegion)).offset as u64 }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_region_restore(reg: *mut u8, checkpoint: u64) {
     unsafe {
         (*(reg as *mut NeoRegion)).offset = checkpoint as usize;
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_region_drop(reg: *mut u8) {
     if !reg.is_null() {
         unsafe {
@@ -409,6 +647,7 @@ fn pad_capacity(cap: u32) -> u32 {
     (min_cap + SIMD_PAD_ROWS - 1) & !(SIMD_PAD_ROWS - 1)
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_new(
     num_cols: u32,
     elem_sizes_ptr: *const u32,
@@ -431,6 +670,7 @@ pub extern "C" fn rt_table_new(
     Box::into_raw(table) as *mut u8
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
     unsafe {
         let t = &mut *(tbl as *mut NeoTable);
@@ -457,6 +697,7 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_clear(tbl: *mut u8) {
     unsafe {
         let t = &mut *(tbl as *mut NeoTable);
@@ -468,6 +709,7 @@ pub extern "C" fn rt_table_clear(tbl: *mut u8) {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_push_row(
     tbl: *mut u8,
     row_ptr: *const u8,
@@ -496,6 +738,7 @@ pub extern "C" fn rt_table_push_row(
 }
 
 /// Returns packed 64-bit `Handle[T]` (`slot_idx as u64 | (gen as u64) << 32`).
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_spawn_row(
     tbl: *mut u8,
     row_ptr: *const u8,
@@ -526,6 +769,7 @@ pub extern "C" fn rt_table_spawn_row(
 }
 
 /// Resolves a packed `Handle[T]`. Returns `dense_idx` as `i64` or `-1` if stale/invalid.
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_resolve_handle(tbl: *mut u8, handle: u64) -> i64 {
     unsafe {
         let t = &*(tbl as *const NeoTable);
@@ -540,6 +784,7 @@ pub extern "C" fn rt_table_resolve_handle(tbl: *mut u8, handle: u64) -> i64 {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
     unsafe {
         let t = &mut *(tbl as *mut NeoTable);
@@ -582,6 +827,7 @@ pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
     unsafe {
         let s = &*(src_tbl as *const NeoTable);
@@ -600,6 +846,7 @@ pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_col_ptr(tbl: *mut u8, col_idx: u32) -> *mut u8 {
     unsafe {
         let t = &*(tbl as *const NeoTable);
@@ -607,6 +854,7 @@ pub extern "C" fn rt_table_col_ptr(tbl: *mut u8, col_idx: u32) -> *mut u8 {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_table_drop(tbl: *mut u8) {
     if tbl.is_null() {
         return;
@@ -666,6 +914,7 @@ struct NeoByteChannel {
     cvar: Condvar,
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_channel_new(elem_size: u64) -> *mut u8 {
     let ch = Box::new(NeoByteChannel {
         elem_size: (elem_size as usize).max(1),
@@ -675,6 +924,7 @@ pub extern "C" fn rt_channel_new(elem_size: u64) -> *mut u8 {
     Box::into_raw(ch) as *mut u8
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_channel_send(ch: *mut u8, val_ptr: *const u8) {
     unsafe {
         let c = &*(ch as *const NeoByteChannel);
@@ -685,6 +935,7 @@ pub extern "C" fn rt_channel_send(ch: *mut u8, val_ptr: *const u8) {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_channel_recv(ch: *mut u8, out_ptr: *mut u8) {
     unsafe {
         let c = &*(ch as *const NeoByteChannel);
@@ -697,6 +948,7 @@ pub extern "C" fn rt_channel_recv(ch: *mut u8, out_ptr: *mut u8) {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_channel_try_recv(ch: *mut u8, out_ptr: *mut u8) -> u8 {
     unsafe {
         let c = &*(ch as *const NeoByteChannel);
@@ -710,6 +962,7 @@ pub extern "C" fn rt_channel_try_recv(ch: *mut u8, out_ptr: *mut u8) -> u8 {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_channel_drop(ch: *mut u8) {
     if !ch.is_null() {
         unsafe {
@@ -724,11 +977,13 @@ pub extern "C" fn rt_channel_drop(ch: *mut u8) {
 
 static START_TIME: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_clock_nanos() -> u64 {
     let start = START_TIME.get_or_init(Instant::now);
     start.elapsed().as_nanos() as u64
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_clock_cycles() -> u64 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -742,6 +997,7 @@ pub extern "C" fn rt_clock_cycles() -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_clock_frequency() -> u64 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -755,6 +1011,7 @@ pub extern "C" fn rt_clock_frequency() -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_timer_overhead() -> u64 {
     let a = rt_clock_cycles();
     let b = rt_clock_cycles();
@@ -771,16 +1028,19 @@ pub fn reset_profile_events() {
     PROFILE_EVENTS.store(0, Ordering::Relaxed);
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_profile_enter(_tag_ptr: *const u8, _tag_len: u64) -> u64 {
     PROFILE_EVENTS.fetch_add(1, Ordering::Relaxed);
     rt_clock_cycles()
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_profile_exit(_tag_ptr: *const u8, _tag_len: u64, _start_cycles: u64) {
     PROFILE_EVENTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Formats an integer with a Neolang `%` specifier (`%x`, `%X`, `%b`, `%05`, `%<10`, `%>10`).
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_fmt_i64(spec_ptr: *const u8, spec_len: u64, v: i64) {
     let spec = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
@@ -790,6 +1050,7 @@ pub extern "C" fn rt_print_fmt_i64(spec_ptr: *const u8, spec_len: u64, v: i64) {
 }
 
 /// Formats a float with a Neolang `%` specifier (`%.2`, etc.).
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_fmt_f64(spec_ptr: *const u8, spec_len: u64, v: f64) {
     let spec = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
@@ -829,60 +1090,452 @@ pub fn format_f64_spec(spec: &str, v: f64) -> String {
     }
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_i64(v: i64) {
     print!("{v}");
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_f64(v: f64) {
     print!("{v}");
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_bool(v: u8) {
     print!("{}", v != 0);
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
     unsafe {
         let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize));
         print!("{s}");
     }
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_newline() {
     println!();
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_space() {
     print!(" ");
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_sin(x: f64) -> f64 {
     x.sin()
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_cos(x: f64) -> f64 {
     x.cos()
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_tan(x: f64) -> f64 {
     x.tan()
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_asin(x: f64) -> f64 {
     x.asin()
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_acos(x: f64) -> f64 {
     x.acos()
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_atan(x: f64) -> f64 {
     x.atan()
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_atan2(y: f64, x: f64) -> f64 {
     y.atan2(x)
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_sqrt(x: f64) -> f64 {
     x.sqrt()
 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_pow(x: f64, y: f64) -> f64 {
     x.powf(y)
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_bounds() -> ! {
     panic!("neolang runtime trap: index out of bounds");
 }
 
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_div_zero() -> ! {
     panic!("neolang runtime trap: integer division or modulo by zero");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Work-Stealing ThreadPool & Structured/Background Concurrency (`spec/08`)
+// ---------------------------------------------------------------------------
+
+type WorkJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Lightweight multi-core work-stealing thread pool with per-worker deques,
+/// global injection queue, and zero-busy-wait Condvar parking.
+pub struct ThreadPool {
+    workers: usize,
+    queues: Vec<Mutex<VecDeque<WorkJob>>>,
+    global: Mutex<VecDeque<WorkJob>>,
+    pending: AtomicUsize,
+    park_lock: Mutex<()>,
+    park_cvar: Condvar,
+}
+
+static GLOBAL_POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
+
+impl ThreadPool {
+    pub fn global() -> &'static Arc<ThreadPool> {
+        GLOBAL_POOL.get_or_init(|| {
+            let n = std::thread::available_parallelism()
+                .map(|v| v.get())
+                .unwrap_or(4)
+                .clamp(2, 64);
+            Self::new(n)
+        })
+    }
+
+    pub fn new(workers: usize) -> Arc<Self> {
+        let mut queues = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            queues.push(Mutex::new(VecDeque::new()));
+        }
+        let pool = Arc::new(Self {
+            workers,
+            queues,
+            global: Mutex::new(VecDeque::new()),
+            pending: AtomicUsize::new(0),
+            park_lock: Mutex::new(()),
+            park_cvar: Condvar::new(),
+        });
+        for wid in 0..workers {
+            let p = Arc::clone(&pool);
+            let _ = std::thread::Builder::new()
+                .name(format!("neort-worker-{wid}"))
+                .spawn(move || p.worker_loop(wid));
+        }
+        pool
+    }
+
+    pub fn num_workers(&self) -> usize {
+        self.workers
+    }
+
+    pub fn submit<F: FnOnce() + Send + 'static>(&self, job: F) {
+        self.global.lock().unwrap().push_back(Box::new(job));
+        self.pending.fetch_add(1, Ordering::Release);
+        let _g = self.park_lock.lock().unwrap();
+        self.park_cvar.notify_one();
+    }
+
+    pub fn submit_batch(&self, jobs: Vec<WorkJob>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let count = jobs.len();
+        {
+            let mut g = self.global.lock().unwrap();
+            for (i, job) in jobs.into_iter().enumerate() {
+                if i < self.workers {
+                    if let Ok(mut lq) = self.queues[i].try_lock() {
+                        lq.push_back(job);
+                        continue;
+                    }
+                }
+                g.push_back(job);
+            }
+        }
+        self.pending.fetch_add(count, Ordering::Release);
+        let _g = self.park_lock.lock().unwrap();
+        self.park_cvar.notify_all();
+    }
+
+    fn try_pop_for(&self, wid: usize) -> Option<WorkJob> {
+        // 1. Try own local deque (LIFO for cache locality).
+        if let Ok(mut q) = self.queues[wid].try_lock() {
+            if let Some(job) = q.pop_back() {
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                return Some(job);
+            }
+        }
+        // 2. Try global injection queue (FIFO).
+        if let Ok(mut g) = self.global.try_lock() {
+            if let Some(job) = g.pop_front() {
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                return Some(job);
+            }
+        }
+        // 3. Steal from peer worker deques (FIFO from front).
+        for step in 1..self.workers {
+            let victim = (wid + step) % self.workers;
+            if let Ok(mut vq) = self.queues[victim].try_lock() {
+                if let Some(job) = vq.pop_front() {
+                    self.pending.fetch_sub(1, Ordering::AcqRel);
+                    return Some(job);
+                }
+            }
+        }
+        None
+    }
+
+    /// Attempts to steal and run one available job on the calling thread
+    /// (prevents deadlock when fork-join constructs are nested).
+    pub fn help_one(&self) -> bool {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        if let Some(job) = self.try_pop_for(0) {
+            job();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn worker_loop(&self, wid: usize) {
+        loop {
+            if let Some(job) = self.try_pop_for(wid) {
+                job();
+                continue;
+            }
+            let guard = self.park_lock.lock().unwrap();
+            if self.pending.load(Ordering::Acquire) == 0 {
+                drop(self.park_cvar.wait(guard).unwrap());
+            }
+        }
+    }
+}
+
+/// Executes `[0, count)` across the work-stealing thread pool in contiguous chunks
+/// aligned to `chunk_align`, calling `thunk(chunk_idx, start, end, env_ptr)`.
+/// Returns the actual number of chunks executed (`0..=max_chunks.min(64)`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_par_for(
+    count: i64,
+    chunk_align: i64,
+    max_chunks: i64,
+    env_ptr: *mut u8,
+    thunk: extern "C" fn(i64, i64, i64, *mut u8),
+) -> i64 {
+    if count <= 0 {
+        return 0;
+    }
+    let align = chunk_align.max(1);
+    let max_c = max_chunks.clamp(1, 64);
+    let pool = ThreadPool::global();
+    let workers = pool.num_workers() as i64;
+
+    // Fast path for tiny iteration counts: avoid synchronization overhead completely.
+    let min_grain = (align * 4).max(16);
+    if count <= min_grain || max_c <= 1 || workers <= 1 {
+        thunk(0, 0, count, env_ptr);
+        return 1;
+    }
+
+    let desired = (workers * 2).min(max_c).min((count + min_grain - 1) / min_grain).max(1);
+    let raw_step = (count + desired - 1) / desired;
+    // Round step up to `align` so SIMD chunks start on exact lane boundaries.
+    let step = ((raw_step + align - 1) / align) * align;
+
+    let mut ranges: Vec<(i64, i64, i64)> = Vec::with_capacity(desired as usize);
+    let mut s = 0i64;
+    let mut cidx = 0i64;
+    while s < count {
+        let e = if cidx + 1 >= max_c {
+            count
+        } else {
+            (s + step).min(count)
+        };
+        ranges.push((cidx, s, e));
+        s = e;
+        cidx += 1;
+    }
+
+    let num_chunks = ranges.len();
+    if num_chunks <= 1 {
+        thunk(0, 0, count, env_ptr);
+        return 1;
+    }
+
+    let env_addr = env_ptr as usize;
+    let remaining = Arc::new(AtomicUsize::new(num_chunks - 1));
+    let mut jobs: Vec<WorkJob> = Vec::with_capacity(num_chunks - 1);
+    for &(ci, start, end) in &ranges[1..] {
+        let rem = Arc::clone(&remaining);
+        jobs.push(Box::new(move || {
+            thunk(ci, start, end, env_addr as *mut u8);
+            rem.fetch_sub(1, Ordering::Release);
+        }));
+    }
+    pool.submit_batch(jobs);
+
+    // Calling thread executes chunk 0 immediately, then helps steal remaining work.
+    let (c0, s0, e0) = ranges[0];
+    thunk(c0, s0, e0, env_ptr);
+    while remaining.load(Ordering::Acquire) > 0 {
+        if !pool.help_one() {
+            std::thread::yield_now();
+        }
+    }
+    num_chunks as i64
+}
+
+/// Executes `num_branches` independent thunks `thunks[0..num_branches]` concurrently
+/// on the work-stealing pool and joins before returning (`conc.parallel.block`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_parallel_run(
+    num_branches: i64,
+    env_ptr: *mut u8,
+    thunks_ptr: *const extern "C" fn(*mut u8),
+) {
+    if num_branches <= 0 || thunks_ptr.is_null() {
+        return;
+    }
+    let thunks = unsafe { std::slice::from_raw_parts(thunks_ptr, num_branches as usize) };
+    if thunks.len() == 1 {
+        thunks[0](env_ptr);
+        return;
+    }
+    let pool = ThreadPool::global();
+    let env_addr = env_ptr as usize;
+    let remaining = Arc::new(AtomicUsize::new(thunks.len() - 1));
+    let mut jobs: Vec<WorkJob> = Vec::with_capacity(thunks.len() - 1);
+    for &f in &thunks[1..] {
+        let rem = Arc::clone(&remaining);
+        jobs.push(Box::new(move || {
+            f(env_addr as *mut u8);
+            rem.fetch_sub(1, Ordering::Release);
+        }));
+    }
+    pool.submit_batch(jobs);
+
+    thunks[0](env_ptr);
+    while remaining.load(Ordering::Acquire) > 0 {
+        if !pool.help_one() {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskStatus {
+    Running,
+    Completed,
+    Taken,
+}
+
+struct NeoTask {
+    status: Mutex<TaskStatus>,
+    cvar: Condvar,
+    cancelled: AtomicBool,
+    result: Mutex<Vec<u8>>,
+}
+
+/// Spawns `thunk(env_copy, result_buf)` asynchronously on the work-stealing pool
+/// and immediately returns an owned `Task[T]` handle (`conc.spawn.owned`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_task_spawn(
+    thunk: extern "C" fn(*mut u8, *mut u8),
+    env_ptr: *const u8,
+    env_size: u64,
+    ret_size: u64,
+) -> *mut u8 {
+    let mut env_copy = if env_size > 0 && !env_ptr.is_null() {
+        unsafe { std::slice::from_raw_parts(env_ptr, env_size as usize).to_vec() }
+    } else {
+        Vec::new()
+    };
+    let rsize = (ret_size as usize).max(8);
+    let task = Arc::new(NeoTask {
+        status: Mutex::new(TaskStatus::Running),
+        cvar: Condvar::new(),
+        cancelled: AtomicBool::new(false),
+        result: Mutex::new(vec![0u8; rsize]),
+    });
+    let worker_task = Arc::clone(&task);
+    ThreadPool::global().submit(move || {
+        if !worker_task.cancelled.load(Ordering::Acquire) {
+            let mut out = vec![0u8; rsize];
+            thunk(env_copy.as_mut_ptr(), out.as_mut_ptr());
+            *worker_task.result.lock().unwrap() = out;
+        }
+        let mut st = worker_task.status.lock().unwrap();
+        *st = TaskStatus::Completed;
+        worker_task.cvar.notify_all();
+    });
+    Arc::into_raw(task) as *mut u8
+}
+
+/// Blocks until `task` finishes, copies `ret_size` result bytes into `out_ptr`,
+/// and consumes the task handle (`conc.task.ops`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_task_join(task_ptr: *mut u8, out_ptr: *mut u8, ret_size: u64) {
+    if task_ptr.is_null() {
+        return;
+    }
+    let task = unsafe { Arc::from_raw(task_ptr as *const NeoTask) };
+    let mut st = task.status.lock().unwrap();
+    while *st == TaskStatus::Running {
+        // Help drain pool while waiting if possible to avoid pool starvation.
+        drop(st);
+        if !ThreadPool::global().help_one() {
+            st = task.status.lock().unwrap();
+            if *st == TaskStatus::Running {
+                st = task.cvar.wait(st).unwrap();
+            }
+        } else {
+            st = task.status.lock().unwrap();
+        }
+    }
+    if ret_size > 0 && !out_ptr.is_null() && *st != TaskStatus::Taken {
+        let res = task.result.lock().unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(res.as_ptr(), out_ptr, ret_size as usize);
+        }
+    }
+    *st = TaskStatus::Taken;
+}
+
+/// Non-blocking poll of `Task[T]`. Returns `1` and copies `ret_size` bytes into `out_ptr`
+/// if completed (consuming the result), or `0` if still running.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_task_try_take(task_ptr: *mut u8, out_ptr: *mut u8, ret_size: u64) -> u8 {
+    if task_ptr.is_null() {
+        return 0;
+    }
+    let task = unsafe { &*(task_ptr as *const NeoTask) };
+    let mut st = task.status.lock().unwrap();
+    if *st == TaskStatus::Completed {
+        if ret_size > 0 && !out_ptr.is_null() {
+            let res = task.result.lock().unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(res.as_ptr(), out_ptr, ret_size as usize);
+            }
+        }
+        *st = TaskStatus::Taken;
+        1
+    } else {
+        0
+    }
+}
+
+/// Requests cancellation of an in-flight `Task[T]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_task_cancel(task_ptr: *mut u8) {
+    if task_ptr.is_null() {
+        return;
+    }
+    let task = unsafe { &*(task_ptr as *const NeoTask) };
+    task.cancelled.store(true, Ordering::Release);
+}
+
+/// Drops an unconsumed `Task[T]` handle (cancelling if still pending and releasing the caller's Arc).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_task_drop(task_ptr: *mut u8) {
+    if task_ptr.is_null() {
+        return;
+    }
+    let task = unsafe { Arc::from_raw(task_ptr as *const NeoTask) };
+    task.cancelled.store(true, Ordering::Release);
+    drop(task);
 }

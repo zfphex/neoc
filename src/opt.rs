@@ -907,6 +907,7 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
         | Op::ConstFloat(_)
         | Op::SlotAddr(_)
         | Op::DataAddr(_)
+        | Op::FnAddr(_)
         | Op::CallRet(_)
         | Op::Trap => op,
         Op::Copy(a) => Op::Copy(r(a)),

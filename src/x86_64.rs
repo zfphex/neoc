@@ -406,6 +406,13 @@ impl<'a> X64Enc<'a> {
         self.buf.add_reloc(off, target_fn, RelocKind::X86Rel32);
     }
 
+    pub fn call_runtime_reloc(&mut self, rt_id: u32) {
+        self.buf.emit_u8(0xE8);
+        let off = self.buf.len() as u32;
+        self.buf.emit_u32(0);
+        self.buf.add_reloc(off, rt_id, RelocKind::X86RuntimeRel32);
+    }
+
     pub fn jmp_reloc(&mut self, target_fn: u32) {
         self.buf.emit_u8(0xE9);
         let off = self.buf.len() as u32;
@@ -417,6 +424,12 @@ impl<'a> X64Enc<'a> {
         self.emit_rex(false, false, false, target.hi());
         self.buf.emit_u8(0xFF);
         self.emit_modrm(0b11, 2, target.low3());
+    }
+
+    pub fn jmp_reg(&mut self, target: Gpr) {
+        self.emit_rex(false, false, false, target.hi());
+        self.buf.emit_u8(0xFF);
+        self.emit_modrm(0b11, 4, target.low3());
     }
 
     pub fn ret(&mut self) {
@@ -516,6 +529,15 @@ impl<'a> X64Enc<'a> {
         let off = self.buf.len() as u32;
         self.buf.emit_u32(0);
         self.buf.add_reloc(off, data_id, RelocKind::X86DataRipRel32);
+    }
+
+    pub fn lea_rip_fn(&mut self, dst: Gpr, fn_id: u32) {
+        self.emit_rex(true, dst.hi(), false, false);
+        self.buf.emit_u8(0x8D);
+        self.emit_modrm(0b00, dst.low3(), 5); // [rip + disp32]
+        let off = self.buf.len() as u32;
+        self.buf.emit_u32(0);
+        self.buf.add_reloc(off, fn_id, RelocKind::X86FnRipRel32);
     }
 
     pub fn load_u8(&mut self, dst: Gpr, mem: Mem) {
@@ -703,6 +725,18 @@ pub fn emit_x64(
     cfg: &OptConfig,
     buf: &mut CodeBuf,
 ) -> Result<(), String> {
+    emit_x64_with_mode(func, target, alloc, frame, cfg, false, buf)
+}
+
+pub fn emit_x64_with_mode(
+    func: &IrFunc,
+    target: &TargetDesc,
+    alloc: &RegAllocation,
+    frame: &FramePlan,
+    cfg: &OptConfig,
+    aot: bool,
+    buf: &mut CodeBuf,
+) -> Result<(), String> {
     buf.clear();
     let nblocks = func.blocks.len();
     let mut labels = Vec::with_capacity(nblocks);
@@ -867,6 +901,7 @@ pub fn emit_x64(
                 cur_alloc,
                 frame,
                 cfg,
+                aot,
                 func.insts[ii],
                 &mut tmp_copies,
                 &mut resolved,
@@ -1060,6 +1095,7 @@ fn emit_x64_inst(
     alloc: &RegAllocation,
     frame: &FramePlan,
     cfg: &OptConfig,
+    aot: bool,
     inst: Inst,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
@@ -1301,6 +1337,11 @@ fn emit_x64_inst(
             X64Enc::new(buf).lea_rip_data(rd, did.0);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
+        Op::FnAddr(fid) => {
+            let rd = x64_dst_gp(dst_loc, XS0);
+            X64Enc::new(buf).lea_rip_fn(rd, fid);
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::Load { ptr, offset } => {
             let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
             if inst.ty.is_float() {
@@ -1397,8 +1438,12 @@ fn emit_x64_inst(
                 func, target, alloc, frame, cfg, args, true, tmp_copies, resolved, buf,
             );
             let mut e = X64Enc::new(buf);
-            e.mov_imm64(XS0, rt.addr() as u64);
-            e.call_reg(XS0);
+            if aot {
+                e.call_runtime_reloc(rt as u32);
+            } else {
+                e.mov_imm64(XS0, rt.addr() as u64);
+                e.call_reg(XS0);
+            }
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
                     Some(RegClass::Gp) => Loc::Reg(PReg(target.gp_ret)),

@@ -1463,7 +1463,7 @@ impl ProgramIndex {
             let first_ty = fields.first().map(|f| f.ty);
             let homogeneous =
                 first_ty.is_some_and(|ft| ft.is_numeric() && fields.iter().all(|f| f.ty == ft));
-            if !homogeneous || total_size != 16 {
+            if !homogeneous || offset != 16 {
                 diags.error(
                     span,
                     "types.struct.simd",
@@ -1660,6 +1660,7 @@ pub enum RegionOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliceOp {
     Len,
+    AsPtr,
     SplitAt,
     Fill,
     CopyFrom,
@@ -1759,6 +1760,10 @@ pub enum ResolvedCall {
     FlagsHas(ExprId),
     /// `Task[T].join()` / `.await()`
     TaskJoin(ExprId),
+    /// `Task[T].try_take() -> Option[T]`
+    TaskTryTake(ExprId),
+    /// `Task[T].cancel()`
+    TaskCancel(ExprId),
     /// Math / Clock / IO runtime intrinsic
     Runtime(RuntimeFn),
     /// UFCS math intrinsic (`rad.cos()`, `y.atan2(x)`) where receiver is arg 0
@@ -2088,6 +2093,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (TypeKind::Handle(a), TypeKind::Handle(b)) => a == b,
             (TypeKind::Table(t1), TypeKind::Table(t2)) => t1.row_ty == t2.row_ty,
             (TypeKind::Channel(a), TypeKind::Channel(b)) => a == b,
+            (TypeKind::Task(a), TypeKind::Task(b)) => a == b,
+            (TypeKind::Ptr(a), TypeKind::Ptr(b)) => a == b || *b == TypeId::VOID,
             (TypeKind::Table(tm), TypeKind::View(vm)) => {
                 // `data.view.usage`: structural coercion if table contains all view columns with matching types!
                 vm.columns.iter().all(|vcol| {
@@ -3375,11 +3382,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 ok_ty
             }
             ExprKind::Spawn(inner) => {
-                // `conc.spawn.owned`: verify no borrowed args escape into `spawn`.
+                let inner_ty = self.check_expr(*inner, None);
+                // `conc.spawn.owned`: verify no lexical borrows escape into `spawn`.
                 if let ExprKind::Call { args, .. } = self.ast.expr(*inner).kind {
                     for arg in &self.ast.call_args[args.as_usize()] {
-                        let at = self.check_expr(arg.expr, None);
-                        if self.index.is_borrowed_type(at) {
+                        let at = self.out.expr_types[arg.expr.0 as usize];
+                        if at != TypeId::ERROR
+                            && matches!(
+                                self.tmeta(at).kind,
+                                TypeKind::Slice { .. } | TypeKind::View(_)
+                            )
+                        {
                             self.diags.error(
                                 arg.span,
                                 "conc.spawn.owned",
@@ -3388,7 +3401,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 }
-                let inner_ty = self.check_expr(*inner, None);
                 self.intern_local_type(TypeKind::Task(inner_ty), 8, 8, false)
             }
             ExprKind::Tuple(elems) => {
@@ -4054,8 +4066,50 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let s = self.intern_local_slice(elem, is_mut);
                         return self.intern_local_type(TypeKind::Tuple(vec![s, s]), 32, 8, !is_mut);
                     }
+                    "as_ptr" if arg_list.is_empty() => {
+                        if self.index.profile != CompileProfile::Native {
+                            self.diags.error(
+                                span,
+                                "ffi.profiles",
+                                "`slice.as_ptr()` is forbidden in the `sandbox` profile",
+                            );
+                        } else if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`slice.as_ptr()` requires an `unsafe:` block",
+                            );
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: SliceOp::AsPtr,
+                        };
+                        return self.intern_local_type(TypeKind::Ptr(elem), 8, 8, true);
+                    }
                     _ => {}
                 },
+                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "as_ptr" && arg_list.is_empty() => {
+                    if self.index.profile != CompileProfile::Native {
+                        self.diags.error(
+                            span,
+                            "ffi.profiles",
+                            "`str.as_ptr()` is forbidden in the `sandbox` profile",
+                        );
+                    } else if self.unsafe_depth == 0 {
+                        self.diags.error(
+                            span,
+                            "ffi.ptr.quarantine",
+                            "`str.as_ptr()` requires an `unsafe:` block",
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                        recv: base,
+                        elem_ty: TypeId::U8,
+                        op: SliceOp::AsPtr,
+                    };
+                    return self.intern_local_type(TypeKind::Ptr(TypeId::U8), 8, 8, true);
+                }
                 TypeKind::Table(tm) => {
                     if self.simd_loop_depth > 0
                         && matches!(
@@ -4210,6 +4264,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if matches!(mname, "join" | "await") && arg_list.is_empty() {
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskJoin(base);
                         return inner;
+                    }
+                    if mname == "try_take" && arg_list.is_empty() {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskTryTake(base);
+                        return self.intern_local_option(inner);
+                    }
+                    if mname == "cancel" && arg_list.is_empty() {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskCancel(base);
+                        return TypeId::VOID;
                     }
                 }
                 TypeKind::Flags(fm) => {

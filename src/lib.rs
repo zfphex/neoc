@@ -19,6 +19,7 @@ pub mod opt;
 pub mod parser;
 pub mod regalloc;
 pub mod runtime;
+pub mod runtime_window;
 pub mod sema;
 pub mod span;
 pub mod x86_64;

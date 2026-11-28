@@ -189,6 +189,8 @@ pub enum Op {
     // Memory & Static Data
     SlotAddr(SlotId),
     DataAddr(DataId),
+    /// Loads the code address of compiled function `fn_id` (PIC PC-relative in JIT & AOT).
+    FnAddr(u32),
     Load {
         ptr: ValueId,
         offset: i32,
@@ -436,6 +438,7 @@ impl IrFunc {
             | Op::ConstFloat(_)
             | Op::SlotAddr(_)
             | Op::DataAddr(_)
+            | Op::FnAddr(_)
             | Op::CallRet(_)
             | Op::Trap => {}
             Op::Copy(a)
@@ -757,9 +760,9 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: memcpy operands must have type Ptr"));
             }
         }
-        Op::DataAddr(_) => {
+        Op::DataAddr(_) | Op::FnAddr(_) => {
             if inst.ty != IrType::Ptr {
-                return Err(format!("bb{bi}: data_addr must produce Ptr"));
+                return Err(format!("bb{bi}: data_addr/fn_addr must produce Ptr"));
             }
         }
         _ => {}
@@ -1058,6 +1061,7 @@ fn interp_call(
                     }
                     Op::SlotAddr(slot) => slot_addrs[slot.0 as usize],
                     Op::DataAddr(did) => data_addrs[did.0 as usize],
+                    Op::FnAddr(fid) => fid as i64,
                     Op::Load { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = inst.ty.byte_size() as usize;
@@ -1220,7 +1224,85 @@ fn interp_call(
                             .iter()
                             .map(|a| vals[a.0 as usize])
                             .collect();
-                        interp_runtime(rt, &cargs)?
+                        match rt {
+                            crate::runtime::RuntimeFn::ParFor => {
+                                let count = cargs[0];
+                                let env_ptr = cargs[3];
+                                let thunk_fn = cargs[4] as usize;
+                                if count > 0 {
+                                    interp_call(
+                                        funcs,
+                                        data_addrs,
+                                        thunk_fn,
+                                        &[0, 0, count, env_ptr],
+                                        mem,
+                                        depth + 1,
+                                    )?;
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                            crate::runtime::RuntimeFn::ParallelRun => {
+                                let n = cargs[0] as usize;
+                                let env_ptr = cargs[1];
+                                let thunks_addr = cargs[2] as usize;
+                                for k in 0..n {
+                                    let off = thunks_addr + k * 8;
+                                    let fid = u64::from_le_bytes(
+                                        mem[off..off + 8].try_into().unwrap(),
+                                    ) as usize;
+                                    interp_call(
+                                        funcs,
+                                        data_addrs,
+                                        fid,
+                                        &[env_ptr],
+                                        mem,
+                                        depth + 1,
+                                    )?;
+                                }
+                                0
+                            }
+                            crate::runtime::RuntimeFn::TaskSpawn => {
+                                let thunk_fn = cargs[0] as usize;
+                                let env_ptr = cargs[1];
+                                let ret_size = (cargs[3] as usize).max(8);
+                                let out_addr = mem.len();
+                                mem.resize(out_addr + ret_size, 0);
+                                interp_call(
+                                    funcs,
+                                    data_addrs,
+                                    thunk_fn,
+                                    &[env_ptr, out_addr as i64],
+                                    mem,
+                                    depth + 1,
+                                )?;
+                                out_addr as i64
+                            }
+                            crate::runtime::RuntimeFn::TaskJoin => {
+                                let task_addr = cargs[0] as usize;
+                                let out_addr = cargs[1] as usize;
+                                let ret_size = cargs[2] as usize;
+                                if ret_size > 0 && task_addr + ret_size <= mem.len() {
+                                    let tmp = mem[task_addr..task_addr + ret_size].to_vec();
+                                    mem[out_addr..out_addr + ret_size].copy_from_slice(&tmp);
+                                }
+                                0
+                            }
+                            crate::runtime::RuntimeFn::TaskTryTake => {
+                                let task_addr = cargs[0] as usize;
+                                let out_addr = cargs[1] as usize;
+                                let ret_size = cargs[2] as usize;
+                                if ret_size > 0 && task_addr + ret_size <= mem.len() {
+                                    let tmp = mem[task_addr..task_addr + ret_size].to_vec();
+                                    mem[out_addr..out_addr + ret_size].copy_from_slice(&tmp);
+                                }
+                                1
+                            }
+                            crate::runtime::RuntimeFn::TaskCancel
+                            | crate::runtime::RuntimeFn::TaskDrop => 0,
+                            _ => interp_runtime(rt, &cargs)?,
+                        }
                     }
                     Op::CallRet(idx) => last_rets.get(idx as usize).copied().unwrap_or(0),
                     Op::Trap => return Err("trap executed".into()),

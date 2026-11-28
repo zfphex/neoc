@@ -7,9 +7,9 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CompileProfile {
     /// Rejects `extern:`, `unsafe:`, and `Ptr[T]` at compile time.
-    #[default]
     Sandbox,
     /// Permits `extern:`, `unsafe:`, and `Ptr[T]` for FFI interop.
+    #[default]
     Native,
 }
 
@@ -217,15 +217,19 @@ pub struct CompileOptions {
     pub profile: CompileProfile,
     pub opt: OptConfig,
     pub enable_profiling: bool,
+    /// When `true`, emits AOT symbol-relocated stubs for runtime & `extern:` calls
+    /// instead of baking JIT process-local function addresses.
+    pub aot: bool,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             target: TargetArch::host(),
-            profile: CompileProfile::Sandbox,
+            profile: CompileProfile::Native,
             opt: OptConfig::default(),
             enable_profiling: false,
+            aot: false,
         }
     }
 }
