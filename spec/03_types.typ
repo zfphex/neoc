@@ -176,9 +176,7 @@ ArrayLen :
     IntLiteral | Identifier
 
 ArrayLiteral :
-      "[" Expr ( "," Expr )* ","? "]"
-    | "[" Expr ":" ArrayLen "]"
-    | "[" Expr "," ".." "]"
+    "[" ( Expr ( "," Expr )* ","? )? "]"
 ```
 ]
 
@@ -195,9 +193,9 @@ ArrayLiteral :
 ]
 
 #rule("types.array.ops")[
-  - *Construction:* `[e1, e2, ...]` constructs an array from explicit elements; `[val: N]`
-    constructs an array by repeating `val` `N` times; `[val, ..]` repeats `val` to fill
-    an expected `[T, N]` target type.
+  - *Construction:* `[e1, e2, ...]` constructs an array from explicit elements. The
+    built-in `splat(val)` intrinsic constructs a filled array of a `Copy` value, inferring
+    the element type and length from the expected `[T, N]` target type.
   - *Indexing & length:* `a[i]` reads or (for `mut a`) mutates element `i` with bounds
     checking against `N`. `a.len` (or `a.len()`) yields `N` as `u64`.
   - *Slice coercion:* `a.as_slice()` borrows `[T, N]` as a lexically scoped `[T]` (or

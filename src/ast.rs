@@ -456,11 +456,6 @@ pub enum ExprKind {
     Tuple(IdRange), // into `expr_ids`
     /// Fixed-size array literal `[e1, e2, ...]`.
     ArrayLit(IdRange), // into `expr_ids`
-    /// Fixed-size array repeat literal `[val: N]` or `[val, ..]`.
-    ArrayRepeat {
-        value: ExprId,
-        len: Option<ArrayLen>,
-    },
     If {
         cond: ExprId,
         then_stmts: IdRange,

@@ -1924,6 +1924,8 @@ pub enum ResolvedCall {
     },
     /// Fixed-size array `.len()` -> `u64`
     ArrayLen(u64),
+    /// Fixed-size array `splat(val)` / `splat(val, N)` -> `[T, N]`
+    ArraySplat(TypeId),
     /// Enum variant constructor `E.V(...)`
     EnumInit {
         enum_ty: TypeId,
@@ -3698,48 +3700,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.intern_local_array(elem_ty, n)
                 }
             }
-            ExprKind::ArrayRepeat { value, len } => {
-                let (exp_elem, resolved_len) = match len {
-                    Some(alen) => {
-                        let n = self
-                            .index
-                            .resolve_array_len_with(*alen, span, self.interner, self.diags);
-                        let ee = expected.and_then(|t| match self.tmeta(t).kind {
-                            TypeKind::Array { elem, .. } | TypeKind::Slice { elem, .. } => Some(elem),
-                            _ => None,
-                        });
-                        (ee, n)
-                    }
-                    None => match expected.map(|t| self.tmeta(t).kind.clone()) {
-                        Some(TypeKind::Array { elem, len }) => (Some(elem), len),
-                        _ => {
-                            self.diags.error(
-                                span,
-                                "types.array.ops",
-                                "`[val, ..]` requires a known `[T, N]` target type",
-                            );
-                            (None, 0)
-                        }
-                    },
-                };
-                let vty = self.check_expr(*value, exp_elem);
-                let elem_ty = exp_elem.unwrap_or(vty);
-                if !self.types_compatible(vty, elem_ty) {
-                    self.diags.error(
-                        self.ast.expr(*value).span,
-                        "types.array.ops",
-                        format!("array repeat value type mismatch: got {:?}, expected {:?}", vty, elem_ty),
-                    );
-                }
-                if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
-                    self.diags.error(
-                        span,
-                        "types.array.ops",
-                        "array repeat literal requires a `Copy` element type",
-                    );
-                }
-                self.intern_local_array(elem_ty, resolved_len)
-            }
             ExprKind::If {
                 cond,
                 then_stmts,
@@ -4819,6 +4779,48 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             if let Some(op) = lookup_poly_math(name) {
                 return self.check_poly_math_call(eid, op, None, &arg_list, span);
+            }
+            // Built-in `splat(val)` -> `[T, N]` (`types.array.ops`)
+            if name == "splat" {
+                if arg_list.len() != 1 {
+                    self.diags.error(
+                        span,
+                        "types.array.ops",
+                        "`splat` expects exactly 1 argument: `splat(val)`",
+                    );
+                    return TypeId::ERROR;
+                }
+                let (exp_elem, resolved_len) = match expected.map(|t| self.tmeta(t).kind.clone()) {
+                    Some(TypeKind::Array { elem, len }) => (Some(elem), len),
+                    _ => {
+                        self.diags.error(
+                            span,
+                            "types.array.ops",
+                            "`splat(val)` requires a known `[T, N]` target type",
+                        );
+                        (None, 0)
+                    }
+                };
+                let val_expr = arg_list[0].expr;
+                let vty = self.check_expr(val_expr, exp_elem);
+                let elem_ty = exp_elem.unwrap_or(vty);
+                if !self.types_compatible(vty, elem_ty) {
+                    self.diags.error(
+                        self.ast.expr(val_expr).span,
+                        "types.array.ops",
+                        format!("splat value type mismatch: got {:?}, expected {:?}", vty, elem_ty),
+                    );
+                }
+                if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                    self.diags.error(
+                        span,
+                        "types.array.ops",
+                        "`splat` requires a `Copy` element type",
+                    );
+                }
+                let arr_ty = self.intern_local_array(elem_ty, resolved_len);
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::ArraySplat(arr_ty);
+                return arr_ty;
             }
             if name == "sincos" && arg_list.len() == 1 {
                 self.check_expr(arg_list[0].expr, Some(TypeId::F64));

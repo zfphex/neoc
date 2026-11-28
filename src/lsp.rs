@@ -1204,6 +1204,10 @@ fn hover_from_resolved_call(
         ResolvedCall::ArrayLen(n) => {
             Some(format!("```neolang\nfn len() -> u64  // = {n}\n```"))
         }
+        ResolvedCall::ArraySplat(arr_ty) => Some(format!(
+            "```neolang\nfn splat(val) -> {}\n```",
+            format_type(index, Some(typed), arr_ty)
+        )),
         ResolvedCall::EnumInit {
             enum_ty,
             variant_idx,

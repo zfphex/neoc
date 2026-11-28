@@ -2099,51 +2099,23 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             .alloc_expr(ExprKind::ArrayLit(IdRange::EMPTY), start.merge(end)),
                     );
                 }
-                let first = self.parse_expr(0)?;
-                if self.eat(TokKind::Colon) {
-                    let len = self.parse_array_len()?;
-                    let rb = self.expect(TokKind::RBracket, "types.array.ops")?;
-                    return Some(self.arena.alloc_expr(
-                        ExprKind::ArrayRepeat {
-                            value: first,
-                            len: Some(len),
-                        },
-                        start.merge(rb),
-                    ));
-                }
-                if self.eat(TokKind::Comma) {
-                    if self.eat(TokKind::DotDot) {
-                        let rb = self.expect(TokKind::RBracket, "types.array.ops")?;
-                        return Some(self.arena.alloc_expr(
-                            ExprKind::ArrayRepeat {
-                                value: first,
-                                len: None,
-                            },
-                            start.merge(rb),
-                        ));
-                    }
-                    let mark = self.scratch.expr_buf.len();
-                    self.scratch.expr_buf.push(first);
-                    while self.peek() != TokKind::RBracket && self.peek() != TokKind::Eof {
-                        let Some(e) = self.parse_expr(0) else {
-                            self.scratch.expr_buf.truncate(mark);
-                            return None;
-                        };
-                        self.scratch.expr_buf.push(e);
-                        if !self.eat(TokKind::Comma) {
-                            break;
-                        }
-                    }
-                    let Some(rb) = self.expect(TokKind::RBracket, "types.array.ops") else {
+                let mark = self.scratch.expr_buf.len();
+                while self.peek() != TokKind::RBracket && self.peek() != TokKind::Eof {
+                    let Some(e) = self.parse_expr(0) else {
                         self.scratch.expr_buf.truncate(mark);
                         return None;
                     };
-                    let r = self.arena.push_expr_ids(&self.scratch.expr_buf[mark..]);
-                    self.scratch.expr_buf.truncate(mark);
-                    return Some(self.arena.alloc_expr(ExprKind::ArrayLit(r), start.merge(rb)));
+                    self.scratch.expr_buf.push(e);
+                    if !self.eat(TokKind::Comma) {
+                        break;
+                    }
                 }
-                let rb = self.expect(TokKind::RBracket, "types.array.ops")?;
-                let r = self.arena.push_expr_ids(&[first]);
+                let Some(rb) = self.expect(TokKind::RBracket, "types.array.ops") else {
+                    self.scratch.expr_buf.truncate(mark);
+                    return None;
+                };
+                let r = self.arena.push_expr_ids(&self.scratch.expr_buf[mark..]);
+                self.scratch.expr_buf.truncate(mark);
                 Some(self.arena.alloc_expr(ExprKind::ArrayLit(r), start.merge(rb)))
             }
             TokKind::LParen => {

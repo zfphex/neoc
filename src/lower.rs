@@ -1981,7 +1981,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ExprKind::Match { scrutinee, arms } => self.lower_match(*scrutinee, *arms, ty),
             ExprKind::Spawn(inner) => self.lower_spawn(*inner),
             ExprKind::ArrayLit(elems_range) => self.lower_array_lit(*elems_range, ty),
-            ExprKind::ArrayRepeat { value, .. } => self.lower_array_repeat(*value, ty),
             _ => ValueId::NONE,
         }
     }
@@ -3158,6 +3157,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ResolvedCall::ArrayLen(n) => self
                 .ir
                 .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(n as i64)),
+            ResolvedCall::ArraySplat(arr_ty) => {
+                if args.len == 0 {
+                    return ValueId::NONE;
+                }
+                let val_expr = self.ast.call_args[args.start as usize].expr;
+                self.lower_array_repeat(val_expr, arr_ty)
+            }
             ResolvedCall::StructInit(stid) => {
                 let meta = self.index.type_meta(stid);
                 let slot = self.ir.new_slot(meta.size.max(1), meta.align);

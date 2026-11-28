@@ -1964,8 +1964,8 @@ fn main() -> i32:
     if a[0] != 2 || a[1] != 2 || a.len != 2 || a.len() != 2:
         return 1
 
-    # Repeat literal with inferred length [val, ..] and mutation
-    mut b: [i32, 4] = [10, ..]
+    # Target-typed splat(val) and mutation
+    mut b: [i32, 4] = splat(10)
     b[1] = 20
     b[2] += 15
     b[3] = 5
@@ -1985,8 +1985,8 @@ fn main() -> i32:
     if sub.len != 2 || sum_slice(sub) != 45:
         return 5
 
-    # Repeat literal with const length > 16 (loop-initialized)
-    big: [i32, BUF_LEN] = [3: BUF_LEN]
+    # Target-typed splat(val) with const length > 16 (loop-initialized)
+    big: [i32, BUF_LEN] = splat(3)
     if big.len != 32 || big[0] != 3 || big[31] != 3:
         return 6
 
@@ -2012,9 +2012,14 @@ fn main() -> i32:
         "fn main():\n    x: [[i32], 2] = []\n",
         "types.slice.scope",
     );
-    // `[val, ..]` without known `[T, N]` type
+    // `splat(val)` without known `[T, N]` type
     expect_error_rule(
-        "fn main():\n    x = [0, ..]\n",
+        "fn main():\n    x = splat(0)\n",
+        "types.array.ops",
+    );
+    // `splat` is strictly 1-arg
+    expect_error_rule(
+        "fn main():\n    x: [i32, 4] = splat(0, 4)\n",
         "types.array.ops",
     );
     // Unknown const identifier as array length
