@@ -2113,3 +2113,212 @@ fn main() -> i32:
         "types.prim.widening",
     );
 }
+
+#[test]
+fn test_multi_resource_and_multiline_with_blocks() {
+    let src = r#"
+struct Inner:
+    val: i32
+
+struct Outer:
+    inner: Inner
+    tag: i32
+
+fn main() -> i32:
+    mut a = 10
+    mut b = 20
+    with mut a as x, mut b as y:
+        x += 5
+        y += 7
+
+    # Parenthesized multi-line with header
+    with (
+        mut a as x,
+        mut b as y,
+    ):
+        x += 1
+        y += 2
+
+    # Earlier alias visible in later item
+    mut o = Outer(inner: Inner(val: 100), tag: 1)
+    with mut o as outer_ref, mut outer_ref.inner as in_ref:
+        in_ref.val += 23
+
+    # 16 + 29 + 123 = 168
+    return a + b + o.inner.val
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("JIT multi-resource with");
+    assert_eq!(res, 168);
+
+    // Aliasing conflict across items in the same `with` header must be rejected.
+    expect_error_rule(
+        "fn main():\n    mut a = 1\n    with mut a as x, a as y:\n        _ = x + y\n",
+        "mem.borrow.aliasing",
+    );
+}
+
+#[test]
+fn test_struct_update_syntax() {
+    let src = r#"
+struct Style:
+    bg: i32 = 1
+    fg: i32 = 2
+    pad: i32 = 8
+    radius: i32 = 4
+
+fn main() -> i32:
+    base = Style(bg: 10, pad: 12, ..default)
+    # base: bg=10, fg=2, pad=12, radius=4
+    updated = Style(..base, fg: 30, radius: base.radius + 6)
+    # updated: bg=10, fg=30, pad=12, radius=10 => sum = 62
+    # base remains valid (Copy struct): sum = 28
+    return (updated.bg + updated.fg + updated.pad + updated.radius) + (base.bg + base.fg + base.pad + base.radius)
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("JIT struct update");
+    assert_eq!(res, 90);
+
+    // `..base` must appear first
+    expect_error_rule(
+        "struct P:\n    x: i32\n    y: i32\nfn main():\n    b = P(1, 2)\n    _ = P(x: 9, ..b)\n",
+        "types.struct.construct",
+    );
+    // `..default` must appear last
+    expect_error_rule(
+        "struct P:\n    x: i32 = 0\n    y: i32 = 0\nfn main():\n    _ = P(..default, x: 9)\n",
+        "types.struct.construct",
+    );
+    // Cannot mix positional arguments with `..base`
+    expect_error_rule(
+        "struct P:\n    x: i32\n    y: i32\nfn main():\n    b = P(1, 2)\n    _ = P(..b, 9)\n",
+        "types.struct.construct",
+    );
+    // Duplicate field names
+    expect_error_rule(
+        "struct P:\n    x: i32\n    y: i32\nfn main():\n    b = P(1, 2)\n    _ = P(..b, x: 3, x: 4)\n",
+        "types.struct.construct",
+    );
+    // Mismatched base struct type
+    expect_error_rule(
+        "struct A:\n    x: i32\nstruct B:\n    x: i32\nfn main():\n    b = B(1)\n    _ = A(..b, x: 2)\n",
+        "types.struct.construct",
+    );
+}
+
+#[test]
+fn test_multi_origin_from_tracking() {
+    let src = r#"
+fn pick_label(primary: str, fallback: str) -> str from (primary, fallback):
+    if primary.len > 0:
+        primary
+    else:
+        fallback
+
+fn pick_or_static(primary: str, fallback: str, use_default: bool) -> str from (primary, fallback):
+    if use_default:
+        return "static_ok"
+    if primary.len > 0:
+        return primary
+    return fallback
+
+fn main() -> i32:
+    a = pick_label("", "hello")
+    b = pick_label("world!", "ignored")
+    c = pick_or_static("hi", "no", true)
+    # 5 + 6 + 9 = 20
+    return (a.len + b.len + c.len) as i32
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("JIT multi-origin from");
+    assert_eq!(res, 20);
+
+    // Returning an unlisted parameter `c` under `from (a, b)` must fail.
+    expect_error_rule(
+        "fn bad(a: str, b: str, c: str) -> str from (a, b):\n    return c\nfn main():\n    _ = bad(\"a\", \"b\", \"c\")\n",
+        "mem.borrow.origin",
+    );
+    // Duplicate parameter in `from (a, a)` must fail.
+    expect_error_rule(
+        "fn bad(a: str) -> str from (a, a):\n    return a\nfn main():\n    _ = bad(\"a\")\n",
+        "items.fn.from",
+    );
+    // Unknown parameter in `from (a, nope)` must fail.
+    expect_error_rule(
+        "fn bad(a: str) -> str from (a, nope):\n    return a\nfn main():\n    _ = bad(\"a\")\n",
+        "items.fn.from",
+    );
+}
+
+#[test]
+fn test_diverging_or_else_and_option_result_bridging() {
+    let src = r#"
+enum MyErr:
+    Missing = 10
+    Negative = 20
+
+fn maybe_val(i: i32) -> Option[i32]:
+    if i % 2 == 0:
+        return Option.Some(i * 10)
+    return Option.None
+
+fn lookup_positive(i: i32) -> Result[i32, MyErr]:
+    v = maybe_val(i) or_return MyErr.Missing
+    if v < 0:
+        return Result.Err(MyErr.Negative)
+    return Result.Ok(v + 1)
+
+fn early_exit_fn(x: i32) -> i32:
+    v = maybe_val(x) or_else: return 77
+    return v + 3
+
+fn main() -> i32:
+    # 1. Single-line diverging `or_else: continue` inside loop
+    mut sum = 0
+    loop i in 0..6:
+        v = maybe_val(i) or_else: continue
+        sum += v
+    # even i in 0..6: 0, 2, 4 => 0 + 20 + 40 = 60
+
+    # 2. Multi-line `or_else:` block that mutates then yields a fallback value
+    mut misses = 0
+    fb = maybe_val(3) or_else:
+        misses += 1
+        5
+    # fb = 5, misses = 1
+
+    # 3. Single-line `or_else: return ...`
+    r1 = early_exit_fn(1) # 77
+    r2 = early_exit_fn(2) # 23
+
+    # 4. Option -> Result bridging via `or_return MyErr.Missing`
+    b1 = match lookup_positive(4):
+        Result.Ok(v): v
+        Result.Err(e): e as i32
+    # Some(40) -> Ok(41)
+
+    b2 = match lookup_positive(3):
+        Result.Ok(v): v
+        Result.Err(e): e as i32
+    # None -> Err(MyErr.Missing) -> 10
+
+    # 60 + 5 + 1 + 77 + 23 + 41 + 10 = 217
+    return sum + fb + misses + r1 + r2 + b1 + b2
+"#;
+    let res =
+        run_jit_i32(src, CompileOptions::default()).expect("JIT diverging or_else + bridging");
+    assert_eq!(res, 217);
+
+    // Bare `opt?` in a Result-returning function must fail (must use `or_return err`).
+    expect_error_rule(
+        "fn f(o: Option[i32]) -> Result[i32, i32]:\n    v = o?\n    return Result.Ok(v)\nfn main():\n    _ = f(Option.None)\n",
+        "expr.error.propagate",
+    );
+    // Bare `res?` in an Option-returning function must fail.
+    expect_error_rule(
+        "fn f(r: Result[i32, i32]) -> Option[i32]:\n    v = r?\n    return Option.Some(v)\nfn main():\n    _ = f(Result.Ok(1))\n",
+        "expr.error.propagate",
+    );
+    // Mismatched override error type in `opt or_return err` must fail.
+    expect_error_rule(
+        "fn f(o: Option[i32]) -> Result[i32, i32]:\n    v = o or_return true\n    return Result.Ok(v)\nfn main():\n    _ = f(Option.None)\n",
+        "expr.error.propagate",
+    );
+}

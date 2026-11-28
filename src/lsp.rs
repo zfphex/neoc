@@ -909,9 +909,17 @@ fn format_fn_sig(index: &ProgramIndex, sig: &FnSig) -> String {
     if sig.ret_ty != TypeId::VOID {
         out.push_str(&format!(" -> {}", format_type(index, None, sig.ret_ty)));
     }
-    if let Some(orig) = sig.origin_param {
-        if let Some(p) = sig.params.get(orig as usize) {
-            out.push_str(&format!(" from {}", index.interner.resolve(p.name)));
+    if !sig.origin_params.is_empty() {
+        let names: Vec<&str> = sig
+            .origin_params
+            .iter()
+            .filter_map(|&orig| sig.params.get(orig as usize))
+            .map(|p| index.interner.resolve(p.name))
+            .collect();
+        if names.len() == 1 {
+            out.push_str(&format!(" from {}", names[0]));
+        } else if names.len() > 1 {
+            out.push_str(&format!(" from ({})", names.join(", ")));
         }
     }
     out

@@ -87,8 +87,8 @@ StructField :
     zero-initialized under `..default`.
   - *Struct update (`..base`):* `..base` MUST appear *first*, followed by one or more
     named field overrides (`T(..base, x: 10)`), where `base` has the exact same struct
-    type `T`. Mixing positional arguments with `..base` or `..default`, specifying more
-    than one `..` spread, or repeating a field name is a compile-time error.
+    type `T`. Mixing positional arguments with `..base`, specifying more than one `..`
+    spread, or repeating a field name is a compile-time error.
   - *Ownership under `..base`:* For `Copy` structs, omitted fields are copied from `base`
     (borrowing `base` immutably). For affine (non-`Copy`) structs, explicit field override
     expressions are evaluated before omitted fields are moved out of `base` and overridden

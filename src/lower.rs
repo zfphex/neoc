@@ -1244,15 +1244,32 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 None
             }
             StmtKind::With {
-                expr, alias, body, ..
+                is_mut,
+                expr,
+                alias,
+                body,
             } => {
                 let cleanup_mark = self.cleanups.len();
                 let val = self.lower_expr(*expr);
-                if alias.is_some() {
-                    if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
+                let alias_lid = if alias.is_some() {
+                    let lid = self.typed.stmt_locals[sid.0 as usize];
+                    if let Some(lid) = lid {
                         self.local_vals[lid.0 as usize] = val;
                     }
-                }
+                    lid
+                } else {
+                    None
+                };
+                let orig_scalar_lid = if *is_mut && alias_lid.is_some() {
+                    let ety = self.typed.expr_types[expr.0 as usize];
+                    if self.index.is_scalar_ir(ety) {
+                        self.typed.expr_locals[expr.0 as usize]
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 // Check `with r.checkpoint():` (`mem.region` @scope_exit restore)!
                 if let ResolvedCall::RegionMethod {
                     recv,
@@ -1290,6 +1307,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 self.lower_block(*body, false);
                 if !self.terminated {
+                    if let (Some(orig), Some(alid)) = (orig_scalar_lid, alias_lid) {
+                        self.local_vals[orig.0 as usize] = self.local_vals[alid.0 as usize];
+                    }
                     self.emit_cleanups_to(cleanup_mark);
                     self.cleanups.truncate(cleanup_mark);
                 }
@@ -1952,13 +1972,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ExprKind::Binary(op, lhs, rhs) => self.lower_binary(*op, *lhs, *rhs, ty, ir_ty),
             ExprKind::Field(base, _) => self.lower_field(eid, *base),
             ExprKind::Paren(inner) => self.lower_expr(*inner),
-            ExprKind::GenericInit { args, .. } => self.lower_call(eid, *args, false, ty, ir_ty),
+            ExprKind::GenericInit { args, .. } => self.lower_call(eid, *args, None, ty, ir_ty),
             ExprKind::Index(base, idx) => self.lower_index(eid, *base, *idx, ty),
             ExprKind::Call {
                 args,
-                has_default_fill,
+                spread,
                 ..
-            } => self.lower_call(eid, *args, *has_default_fill, ty, ir_ty),
+            } => self.lower_call(eid, *args, *spread, ty, ir_ty),
             ExprKind::Cast(inner, _) => {
                 let src_ty = self.typed.expr_types[inner.0 as usize];
                 let v = self.lower_expr(*inner);
@@ -1967,6 +1987,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ExprKind::Try(inner) => self.lower_error_prop(*inner, None, ty),
             ExprKind::OrReturn(inner, ov) => self.lower_error_prop(*inner, *ov, ty),
             ExprKind::OrElse(inner, fallback) => self.lower_or_else(*inner, *fallback, ty),
+            ExprKind::OrElseBlock(inner, stmts) => self.lower_or_else_block(*inner, *stmts, ty),
             ExprKind::If {
                 cond,
                 then_stmts,
@@ -3108,7 +3129,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         &mut self,
         eid: ExprId,
         args: IdRange,
-        _has_default_fill: bool,
+        spread: Option<StructSpread>,
         ty: TypeId,
         ir_ty: IrType,
     ) -> ValueId {
@@ -3174,6 +3195,64 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     TypeKind::Struct(sm) => sm.fields.as_slice(),
                     _ => &[],
                 };
+                if let Some(StructSpread::Base(base_expr)) = spread {
+                    // Evaluate explicit override expressions first, then copy `base` and overwrite.
+                    let mut overrides: Vec<(SymId, TypeId, u32, ValueId)> =
+                        Vec::with_capacity(call_args.len());
+                    for a in call_args {
+                        if let Some(fname) = a.name {
+                            if let Some(f) = fields.iter().find(|f| f.name == fname) {
+                                let v = self.lower_expr(a.expr);
+                                let v = self.coerce_value(v, f.ty);
+                                overrides.push((fname, f.ty, f.offset, v));
+                            }
+                        }
+                    }
+                    let base_ptr = self.lower_expr(base_expr);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy {
+                            dst: ptr,
+                            src: base_ptr,
+                            size: meta.size,
+                        },
+                    );
+                    for (_, fty, foff, val) in overrides {
+                        if self.index.is_scalar_ir(fty) {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr,
+                                    offset: foff as i32,
+                                    val,
+                                },
+                            );
+                        } else {
+                            let off_v = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Ptr,
+                                Op::ConstInt(foff as i64),
+                            );
+                            let dst_p = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Ptr,
+                                Op::Add(ptr, off_v),
+                            );
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Memcpy {
+                                    dst: dst_p,
+                                    src: val,
+                                    size: self.index.type_meta(fty).size,
+                                },
+                            );
+                        }
+                    }
+                    return ptr;
+                }
                 let named = call_args.iter().any(|a| a.name.is_some());
                 for f in fields {
                     let arg_expr = if named {
@@ -4866,9 +4945,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.terminated = false;
         self.ir.begin_block(err_bb);
         if let Some(sret) = self.sret_ptr {
+            let sig = &self.index.fns[self.ir.fn_id as usize];
+            let ret_meta = self.index.type_meta(sig.ret_ty);
             if let Some(ov_expr) = override_err {
-                let sig = &self.index.fns[self.ir.fn_id as usize];
-                let ret_meta = self.index.type_meta(sig.ret_ty);
                 let err_ty = match ret_meta.kind {
                     TypeKind::Result(_, e) => e,
                     _ => TypeId::I32,
@@ -4886,25 +4965,85 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let ov_v = self.lower_expr(ov_expr);
                 let ov_v = self.coerce_value(ov_v, err_ty);
                 let p_off = align_up(1, ret_meta.align) as i32;
+                if self.index.is_scalar_ir(err_ty) {
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: sret,
+                            offset: p_off,
+                            val: ov_v,
+                        },
+                    );
+                } else {
+                    let off_v =
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(p_off as i64));
+                    let dst_p = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(sret, off_v));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy {
+                            dst: dst_p,
+                            src: ov_v,
+                            size: self.index.type_meta(err_ty).size,
+                        },
+                    );
+                }
+            } else if is_option {
+                // Option.None tag = 0 (safe even when Option[T] and Option[U] differ in size).
+                let zero = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
                 self.ir.push_inst(
                     self.cur_bb,
                     IrType::Void,
                     Op::Store {
                         ptr: sret,
-                        offset: p_off,
-                        val: ov_v,
+                        offset: 0,
+                        val: zero,
                     },
                 );
             } else {
+                // Result.Err(err): copy tag = 1 and the E payload (safe even when T and U differ).
+                let one = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
                 self.ir.push_inst(
                     self.cur_bb,
                     IrType::Void,
-                    Op::Memcpy {
-                        dst: sret,
-                        src: ptr,
-                        size: meta.size,
+                    Op::Store {
+                        ptr: sret,
+                        offset: 0,
+                        val: one,
                     },
                 );
+                if let TypeKind::Result(_, err_ty) = meta.kind {
+                    let err_size = self.index.type_meta(err_ty).size;
+                    if err_size > 0 {
+                        let src_off = align_up(1, meta.align) as i64;
+                        let dst_off = align_up(1, ret_meta.align) as i64;
+                        let s_v = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(src_off));
+                        let src_p = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(ptr, s_v));
+                        let d_v = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(dst_off));
+                        let dst_p = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(sret, d_v));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Memcpy {
+                                dst: dst_p,
+                                src: src_p,
+                                size: err_size,
+                            },
+                        );
+                    }
+                }
             }
         }
         self.emit_cleanups_to(0);
@@ -4966,9 +5105,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.terminated = false;
         self.ir.begin_block(ok_bb);
         let p_off = align_up(1, meta.align) as i32;
-        let ok_v = self
-            .ir
-            .push_inst(self.cur_bb, ok_ir, Op::Load { ptr, offset: p_off });
+        let ok_v = if self.index.is_scalar_ir(ok_ty) {
+            self.ir
+                .push_inst(self.cur_bb, ok_ir, Op::Load { ptr, offset: p_off })
+        } else {
+            let off_v = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(p_off as i64));
+            self.ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::Add(ptr, off_v))
+        };
         let a1 = self.ir.push_args(&[ok_v]);
         self.ir.set_term(
             self.cur_bb,
@@ -4996,6 +5142,118 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.terminated = false;
         self.ir.begin_block(join_bb);
         self.ir.block_param(join_bb, 0)
+    }
+
+    fn lower_or_else_block(&mut self, inner: ExprId, stmts: IdRange, ok_ty: TypeId) -> ValueId {
+        let ity = self.typed.expr_types[inner.0 as usize];
+        let ptr = self.lower_expr(inner);
+        let meta = self.tmeta(ity).clone();
+        let is_option = matches!(meta.kind, TypeKind::Option(_));
+        let ok_tag = if is_option { 1i64 } else { 0i64 };
+        let tag = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::Load { ptr, offset: 0 });
+        let ok_c = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(ok_tag));
+        let is_ok = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, tag, ok_c));
+
+        let ok_ir = if ok_ty == TypeId::VOID || ok_ty == TypeId::NEVER {
+            IrType::Void
+        } else {
+            self.scalar_ty(ok_ty)
+        };
+        let ok_bb = self.ir.create_block(&[]);
+        let fb_bb = self.ir.create_block(&[]);
+        let join_bb = if ok_ir == IrType::Void {
+            self.ir.create_block(&[])
+        } else {
+            self.ir.create_block(&[ok_ir])
+        };
+
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: is_ok,
+                then_bb: ok_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: fb_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.cur_bb = ok_bb;
+        self.terminated = false;
+        self.ir.begin_block(ok_bb);
+        let p_off = align_up(1, meta.align) as i32;
+        if ok_ir == IrType::Void {
+            self.ir.set_term(
+                self.cur_bb,
+                Term::Br {
+                    target: join_bb,
+                    args: ArgRange::EMPTY,
+                },
+            );
+        } else {
+            let ok_v = if self.index.is_scalar_ir(ok_ty) {
+                self.ir
+                    .push_inst(self.cur_bb, ok_ir, Op::Load { ptr, offset: p_off })
+            } else {
+                let off_v = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(p_off as i64));
+                self.ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::Add(ptr, off_v))
+            };
+            let a1 = self.ir.push_args(&[ok_v]);
+            self.ir.set_term(
+                self.cur_bb,
+                Term::Br {
+                    target: join_bb,
+                    args: a1,
+                },
+            );
+        }
+
+        self.cur_bb = fb_bb;
+        self.terminated = false;
+        self.ir.begin_block(fb_bb);
+        let fb_val = self.lower_block(stmts, false);
+        if !self.terminated {
+            if ok_ir == IrType::Void {
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: join_bb,
+                        args: ArgRange::EMPTY,
+                    },
+                );
+            } else {
+                let fv = fb_val.unwrap_or_else(|| {
+                    self.ir.push_inst(self.cur_bb, ok_ir, Op::ConstInt(0))
+                });
+                let fv = self.coerce_value(fv, ok_ty);
+                let a2 = self.ir.push_args(&[fv]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: join_bb,
+                        args: a2,
+                    },
+                );
+            }
+        }
+
+        self.cur_bb = join_bb;
+        self.terminated = false;
+        self.ir.begin_block(join_bb);
+        if ok_ir == IrType::Void {
+            ValueId::NONE
+        } else {
+            self.ir.block_param(join_bb, 0)
+        }
     }
 
     fn lower_if_let(
@@ -6131,14 +6389,25 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.collect_expr_locals(*a, out);
                 self.collect_expr_locals(*b, out);
             }
+            ExprKind::OrElseBlock(a, stmts) => {
+                self.collect_expr_locals(*a, out);
+                self.collect_stmts_locals(*stmts, out);
+            }
             ExprKind::OrReturn(a, ov) => {
                 self.collect_expr_locals(*a, out);
                 if let Some(v) = ov {
                     self.collect_expr_locals(*v, out);
                 }
             }
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Call {
+                callee,
+                args,
+                spread,
+            } => {
                 self.collect_expr_locals(*callee, out);
+                if let Some(StructSpread::Base(b)) = spread {
+                    self.collect_expr_locals(*b, out);
+                }
                 for a in &self.ast.call_args[args.as_usize()] {
                     self.collect_expr_locals(a.expr, out);
                 }

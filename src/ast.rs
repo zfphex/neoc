@@ -99,8 +99,8 @@ pub struct FnHeader {
     pub name: SymId,
     pub params: Vec<ParamDecl>,
     pub ret_ty: Option<TypeRef>,
-    /// Optional `from param_name` origin tracking (`items.fn.from`).
-    pub origin_param: Option<SymId>,
+    /// Optional `from param_name` or `from (p1, p2, ...)` origin tracking (`items.fn.from`).
+    pub origin_params: Vec<SymId>,
     pub header_span: Span,
     /// Raw byte span of the indented body (NOT tokenized in Pass 1!).
     pub body_span: Span,
@@ -357,7 +357,7 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
             if let Some(rt) = &mut h.ret_ty {
                 remap_tr(rt, remap);
             }
-            if let Some(op) = &mut h.origin_param {
+            for op in &mut h.origin_params {
                 r(op);
             }
         }
@@ -425,6 +425,12 @@ pub struct Expr {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructSpread {
+    Default,
+    Base(ExprId),
+}
+
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i128),
@@ -437,7 +443,7 @@ pub enum ExprKind {
     Call {
         callee: ExprId,
         args: IdRange, // into `call_args`
-        has_default_fill: bool,
+        spread: Option<StructSpread>,
     },
     /// Generic built-in container constructor: `Vec[T]()`, `Map[K, V]()`, `Table[T]()`, `Channel[T]()`.
     GenericInit {
@@ -452,6 +458,7 @@ pub enum ExprKind {
     Try(ExprId),
     OrReturn(ExprId, Option<ExprId>),
     OrElse(ExprId, ExprId),
+    OrElseBlock(ExprId, IdRange),
     Spawn(ExprId),
     Tuple(IdRange), // into `expr_ids`
     /// Fixed-size array literal `[e1, e2, ...]`.

@@ -534,12 +534,30 @@ impl<'a> TokCursor<'a> {
         };
         let params = self.parse_param_list()?;
         let mut ret_ty = None;
-        let mut origin_param = None;
+        let mut origin_params = Vec::new();
         if self.eat(TokKind::Arrow) {
             ret_ty = Some(self.parse_type_ref()?);
             if self.eat(TokKind::KwFrom) {
-                let (orig, _) = self.expect_ident("items.fn.from")?;
-                origin_param = Some(orig);
+                if self.eat(TokKind::LParen) {
+                    while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                        let (orig, _) = self.expect_ident("items.fn.from")?;
+                        origin_params.push(orig);
+                        if !self.eat(TokKind::Comma) {
+                            break;
+                        }
+                    }
+                    if origin_params.is_empty() {
+                        self.diags.error(
+                            self.cur_span(),
+                            "items.fn.from",
+                            "expected at least one parameter name inside `from (...)`",
+                        );
+                    }
+                    self.expect(TokKind::RParen, "items.fn.from")?;
+                } else {
+                    let (orig, _) = self.expect_ident("items.fn.from")?;
+                    origin_params.push(orig);
+                }
             }
         }
         let colon = self.expect(TokKind::Colon, "items.fn")?;
@@ -550,7 +568,7 @@ impl<'a> TokCursor<'a> {
             name,
             params,
             ret_ty,
-            origin_param,
+            origin_params,
             header_span: start.merge(colon),
             body_span: Span::DUMMY,
         })
@@ -1852,25 +1870,100 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
 
     fn parse_with_stmt(&mut self) -> Option<StmtId> {
         let start = self.expect(TokKind::KwWith, "stmt.with.modes")?;
-        let is_mut = self.eat(TokKind::KwMut);
-        let expr = self.parse_expr(0)?;
-        let alias = if self.eat(TokKind::KwAs) {
-            Some(self.expect_ident("stmt.with.modes")?.0)
+        // Detect parenthesized multi-line header `with (item1, item2):` by checking whether
+        // the matching `)` is immediately followed by `:`.
+        let parenthesized = if self.peek() == TokKind::LParen {
+            let mut k = 1usize;
+            let mut depth = 1u32;
+            loop {
+                match self.peek_at(k) {
+                    TokKind::LParen => depth += 1,
+                    TokKind::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    TokKind::Eof => break,
+                    _ => {}
+                }
+                k += 1;
+            }
+            depth == 0 && self.peek_at(k + 1) == TokKind::Colon
         } else {
-            None
+            false
         };
+        if parenthesized {
+            self.bump(); // consume `(`
+        }
+
+        let mut items: Vec<(bool, ExprId, Option<SymId>, Span)> = Vec::new();
+        loop {
+            if parenthesized && self.peek() == TokKind::RParen {
+                break;
+            }
+            if !parenthesized && self.peek() == TokKind::Colon {
+                break;
+            }
+            let item_start = self.cur_span();
+            let is_mut = self.eat(TokKind::KwMut);
+            let mut expr = self.parse_expr(0)?;
+            let mut alias = None;
+            // Because `as` is a postfix cast operator in `parse_expr`, a trailing `as alias`
+            // on a `with` item is parsed as `ExprKind::Cast(inner, Named(alias))`; unwrap it.
+            if let ExprKind::Cast(inner, tr_id) = self.arena.expr(expr).kind {
+                if let TypeRefKind::Named(sym) = self.arena.type_ref(tr_id).kind {
+                    expr = inner;
+                    alias = Some(sym);
+                }
+            }
+            if alias.is_none() && self.eat(TokKind::KwAs) {
+                alias = Some(self.expect_ident("stmt.with.modes")?.0);
+            }
+            let item_end = self.cur_span();
+            items.push((is_mut, expr, alias, item_start.merge(item_end)));
+            if !self.eat(TokKind::Comma) {
+                break;
+            }
+        }
+        if parenthesized {
+            self.expect(TokKind::RParen, "stmt.with.modes")?;
+        }
+        if items.is_empty() {
+            self.diags.error(
+                start,
+                "stmt.with.modes",
+                "`with` statement requires at least one resource item",
+            );
+            return None;
+        }
         self.expect(TokKind::Colon, "stmt.with.modes")?;
-        let body = self.parse_block()?;
+        let mut cur_body = self.parse_block()?;
         let end = self.cur_span();
-        Some(self.arena.alloc_stmt(
-            StmtKind::With {
-                is_mut,
-                expr,
-                alias,
-                body,
-            },
-            start.merge(end),
-        ))
+        // Desugar `with a, b:` right-to-left into nested `with a: with b:`.
+        let mut outermost = None;
+        for (idx, (is_mut, expr, alias, item_sp)) in items.into_iter().enumerate().rev() {
+            let sp = if idx == 0 {
+                start.merge(end)
+            } else {
+                item_sp.merge(end)
+            };
+            let stmt = self.arena.alloc_stmt(
+                StmtKind::With {
+                    is_mut,
+                    expr,
+                    alias,
+                    body: cur_body,
+                },
+                sp,
+            );
+            if idx == 0 {
+                outermost = Some(stmt);
+            } else {
+                cur_body = self.arena.push_stmt_ids(&[stmt]);
+            }
+        }
+        outermost
     }
 
     // -----------------------------------------------------------------------
@@ -1957,9 +2050,31 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 }
                 TokKind::KwOrElse if 1 >= min_bp => {
                     self.bump();
-                    let rhs = self.parse_expr(2)?;
-                    let sp = self.arena.expr(lhs).span.merge(self.arena.expr(rhs).span);
-                    lhs = self.arena.alloc_expr(ExprKind::OrElse(lhs, rhs), sp);
+                    if self.eat(TokKind::Colon) {
+                        let stmts = if self.peek() == TokKind::Newline {
+                            self.parse_block()?
+                        } else if matches!(
+                            self.peek(),
+                            TokKind::KwBreak | TokKind::KwContinue | TokKind::KwReturn
+                        ) {
+                            let st = self.parse_stmt()?;
+                            self.arena.push_stmt_ids(&[st])
+                        } else {
+                            let expr = self.parse_expr(0)?;
+                            let esp = self.arena.expr(expr).span;
+                            let st = self.arena.alloc_stmt(StmtKind::Expr(expr), esp);
+                            self.arena.push_stmt_ids(&[st])
+                        };
+                        let end = self.cur_span();
+                        let sp = self.arena.expr(lhs).span.merge(end);
+                        lhs = self
+                            .arena
+                            .alloc_expr(ExprKind::OrElseBlock(lhs, stmts), sp);
+                    } else {
+                        let rhs = self.parse_expr(2)?;
+                        let sp = self.arena.expr(lhs).span.merge(self.arena.expr(rhs).span);
+                        lhs = self.arena.alloc_expr(ExprKind::OrElse(lhs, rhs), sp);
+                    }
                     continue;
                 }
                 _ => {}
@@ -2154,25 +2269,57 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     fn parse_call_postfix(&mut self, callee: ExprId) -> Option<ExprId> {
         self.expect(TokKind::LParen, "expr.call")?;
         let mark = self.scratch.arg_buf.len();
-        let mut has_default_fill = false;
+        let mut spread: Option<StructSpread> = None;
         while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
             let astart = self.cur_span();
-            // `..default` struct fill (`types.struct.construct`)
+            // `..base` (must be first) or `..default` (must be last) (`types.struct.construct`)
             if self.eat(TokKind::DotDot) {
-                let Some((kw, _)) = self.expect_ident("types.struct.construct") else {
-                    self.scratch.arg_buf.truncate(mark);
-                    return None;
-                };
-                if self.interner.resolve_sym(kw) != "default" {
-                    self.diags.error(
-                        astart,
-                        "types.struct.construct",
-                        "expected `..default` in struct initializer",
-                    );
+                if self.peek() == TokKind::Ident && self.cur_text() == "default" {
+                    self.bump();
+                    if spread.is_some() {
+                        self.diags.error(
+                            astart,
+                            "types.struct.construct",
+                            "cannot specify more than one `..` spread in struct initializer",
+                        );
+                    } else {
+                        spread = Some(StructSpread::Default);
+                    }
+                    self.eat(TokKind::Comma);
+                    if self.peek() != TokKind::RParen {
+                        self.diags.error(
+                            astart,
+                            "types.struct.construct",
+                            "`..default` must appear last in struct initializer",
+                        );
+                        continue;
+                    }
+                    break;
+                } else {
+                    let Some(base_expr) = self.parse_expr(0) else {
+                        self.scratch.arg_buf.truncate(mark);
+                        return None;
+                    };
+                    if spread.is_some() {
+                        self.diags.error(
+                            astart,
+                            "types.struct.construct",
+                            "cannot specify more than one `..` spread in struct initializer",
+                        );
+                    } else if self.scratch.arg_buf.len() > mark {
+                        self.diags.error(
+                            astart,
+                            "types.struct.construct",
+                            "`..base` must appear first in struct initializer",
+                        );
+                    } else {
+                        spread = Some(StructSpread::Base(base_expr));
+                    }
+                    if !self.eat(TokKind::Comma) {
+                        break;
+                    }
+                    continue;
                 }
-                has_default_fill = true;
-                self.eat(TokKind::Comma);
-                break;
             }
             let name = if self.peek() == TokKind::Ident && self.peek_at(1) == TokKind::Colon {
                 let Some((n, _)) = self.expect_ident("expr.call") else {
@@ -2217,7 +2364,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             ExprKind::Call {
                 callee,
                 args: range,
-                has_default_fill,
+                spread,
             },
             sp,
         ))

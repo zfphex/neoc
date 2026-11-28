@@ -234,7 +234,7 @@ pub struct FnSig {
     pub params: Vec<ParamSig>,
     pub set_fields: Vec<SetFieldSig>,
     pub ret_ty: TypeId,
-    pub origin_param: Option<u32>,
+    pub origin_params: Vec<u32>,
     pub is_extern: bool,
     pub profile_tag: Option<String>,
     pub allow_set_collision: bool,
@@ -598,26 +598,55 @@ impl ProgramIndex {
                         Some(tr) => self.resolve_type_ref(tr, diags),
                         None => TypeId::VOID,
                     };
-                    let origin_param = hdr.origin_param.and_then(|orig| {
-                        params
-                            .iter()
-                            .position(|p| p.name == orig)
-                            .map(|idx| idx as u32)
-                    });
-                    if hdr.origin_param.is_some() && origin_param.is_none() {
-                        diags.error(
-                            hdr.header_span,
-                            "items.fn.from",
-                            "origin parameter in `from` does not match any parameter name",
-                        );
+                    let mut origin_params = Vec::with_capacity(hdr.origin_params.len());
+                    for &orig in &hdr.origin_params {
+                        match params.iter().position(|p| p.name == orig) {
+                            Some(idx) => {
+                                let idx = idx as u32;
+                                if origin_params.contains(&idx) {
+                                    diags.error(
+                                        hdr.header_span,
+                                        "items.fn.from",
+                                        "duplicate parameter name in `from` clause",
+                                    );
+                                } else {
+                                    origin_params.push(idx);
+                                }
+                            }
+                            None => {
+                                diags.error(
+                                    hdr.header_span,
+                                    "items.fn.from",
+                                    "origin parameter in `from` does not match any parameter name",
+                                );
+                            }
+                        }
                     }
                     // `types.slice.scope` & `items.fn.from`: returning a slice requires `from param`.
-                    if self.type_contains_slice(ret_ty) && origin_param.is_none() {
+                    if self.type_contains_slice(ret_ty) && origin_params.is_empty() {
                         diags.error(
                             hdr.header_span,
                             "items.fn.from",
                             "function returning a slice must declare its origin via `-> ... from param_name`",
                         );
+                    }
+                    // Mutable slice returns require every listed origin parameter to be mutable.
+                    if matches!(self.type_meta(ret_ty).kind, TypeKind::Slice { is_mut: true, .. }) {
+                        for &pidx in &origin_params {
+                            let p = &params[pidx as usize];
+                            let param_is_mut = p.mode == ParamMode::Mut
+                                || matches!(
+                                    self.type_meta(p.ty).kind,
+                                    TypeKind::Slice { is_mut: true, .. }
+                                );
+                            if !param_is_mut {
+                                diags.error(
+                                    hdr.header_span,
+                                    "mem.borrow.origin",
+                                    "returning a mutable slice requires every `from` origin parameter to be mutable",
+                                );
+                            }
+                        }
                     }
 
                     let profile_tag = extract_profile_tag(&hdr.attrs, &self.interner, hdr.name);
@@ -641,7 +670,7 @@ impl ProgramIndex {
                         params,
                         set_fields,
                         ret_ty,
-                        origin_param,
+                        origin_params,
                         is_extern: false,
                         profile_tag,
                         allow_set_collision,
@@ -712,7 +741,7 @@ impl ProgramIndex {
                             params,
                             set_fields: Vec::new(),
                             ret_ty,
-                            origin_param: None,
+                            origin_params: Vec::new(),
                             is_extern: true,
                             profile_tag: None,
                             allow_set_collision: false,
@@ -1799,7 +1828,7 @@ pub struct LocalInfo {
     pub is_param: bool,
     pub needs_drop_flag: bool,
     /// Optional origin param index if this local holds a borrowed slice (`from param`).
-    pub slice_origin: Option<u32>,
+    pub slice_origin: Option<u64>,
     pub span: Span,
 }
 
@@ -2152,7 +2181,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
             is_mut: p.mode == ParamMode::Mut || p.mode == ParamMode::Own,
             is_param: true,
             needs_drop_flag: false,
-            slice_origin: Some(pi as u32),
+            slice_origin: if pi < 64 { Some(1u64 << pi) } else { None },
             span: p.span,
         });
         scratch.move_states.push(MoveState::Live);
@@ -2218,6 +2247,12 @@ pub fn check_body_with_scratch<I: SymInterner>(
                 tail_ty, sig.ret_ty
             ),
         );
+    }
+    if !sig.origin_params.is_empty() && tail_ty != TypeId::NEVER && body.stmts.len > 0 {
+        let last_sid = ast.stmt_ids[(body.stmts.start + body.stmts.len - 1) as usize];
+        if let StmtKind::Expr(tail_e) = ast.stmt(last_sid).kind {
+            checker.verify_slice_origin(tail_e, ast.stmt(last_sid).span);
+        }
     }
 }
 
@@ -2826,15 +2861,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             ),
                         );
                     }
-                    // Verify `from param_name` origin if returning a slice.
-                    if let Some(req_origin) = self.sig.origin_param {
-                        if self.infer_slice_origin(v0) != Some(req_origin) {
-                            self.diags.error(
-                                span,
-                                "mem.borrow.origin",
-                                "returned slice does not originate from the declared `from` parameter",
-                            );
-                        }
+                    // Verify `from param_name` / `from (p1, p2, ...)` origin if declared.
+                    if !self.sig.origin_params.is_empty() {
+                        self.verify_slice_origin(v0, span);
                     }
                 } else {
                     // Multi-return: `return e1, e2, ...`
@@ -3402,13 +3431,123 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         lhs_ty
     }
 
-    fn infer_slice_origin(&self, eid: ExprId) -> Option<u32> {
+    fn verify_slice_origin(&mut self, eid: ExprId, span: Span) {
+        let mut allowed_mask = 0u64;
+        for &p in &self.sig.origin_params {
+            if p < 64 {
+                allowed_mask |= 1u64 << p;
+            }
+        }
+        match self.infer_slice_origin(eid) {
+            Some(mask) if (mask & !allowed_mask) == 0 => {}
+            _ => {
+                self.diags.error(
+                    span,
+                    "mem.borrow.origin",
+                    "returned borrow does not originate from the declared `from` parameter(s)",
+                );
+            }
+        }
+    }
+
+    fn infer_block_slice_origin(&self, stmts: IdRange) -> Option<u64> {
+        if stmts.len == 0 {
+            return Some(0);
+        }
+        let last_sid = self.ast.stmt_ids[(stmts.start + stmts.len - 1) as usize];
+        match self.ast.stmt(last_sid).kind {
+            StmtKind::Expr(e) => self.infer_slice_origin(e),
+            // Diverging statements (`return`, `break`, `continue`) don't yield a value to this branch.
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => Some(0),
+            _ => None,
+        }
+    }
+
+    fn infer_slice_origin(&self, eid: ExprId) -> Option<u64> {
         match self.ast.expr(eid).kind {
+            // String literals have static storage duration and outlive all lexical scopes.
+            ExprKind::Str(_) => Some(0),
             ExprKind::Ident(sym) => {
                 let lid = self.lookup_local(sym)?;
                 self.out.locals[lid.0 as usize].slice_origin
             }
-            ExprKind::Index(base, _) | ExprKind::Field(base, _) => self.infer_slice_origin(base),
+            ExprKind::Paren(inner)
+            | ExprKind::Index(inner, _)
+            | ExprKind::Field(inner, _)
+            | ExprKind::Try(inner)
+            | ExprKind::OrReturn(inner, _) => self.infer_slice_origin(inner),
+            ExprKind::OrElse(inner, fb) => {
+                let m1 = self.infer_slice_origin(inner)?;
+                let m2 = self.infer_slice_origin(fb)?;
+                Some(m1 | m2)
+            }
+            ExprKind::OrElseBlock(inner, stmts) => {
+                let m1 = self.infer_slice_origin(inner)?;
+                let m2 = self.infer_block_slice_origin(stmts)?;
+                Some(m1 | m2)
+            }
+            ExprKind::If {
+                then_stmts,
+                else_stmts,
+                ..
+            }
+            | ExprKind::IfLet {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                let m1 = self.infer_block_slice_origin(then_stmts)?;
+                let m2 = self.infer_block_slice_origin(else_stmts)?;
+                Some(m1 | m2)
+            }
+            ExprKind::Match { arms, .. } => {
+                let mut mask = 0u64;
+                for arm in &self.ast.match_arms[arms.as_usize()] {
+                    mask |= self.infer_block_slice_origin(arm.body)?;
+                }
+                Some(mask)
+            }
+            ExprKind::Call { args, .. } => {
+                let arg_list = &self.ast.call_args[args.as_usize()];
+                match self.out.call_targets[eid.0 as usize] {
+                    ResolvedCall::DirectFn(fid) => {
+                        let tsig = &self.index.fns[fid.0 as usize];
+                        if tsig.origin_params.is_empty() {
+                            return None;
+                        }
+                        let mut mask = 0u64;
+                        for &pidx in &tsig.origin_params {
+                            let arg = arg_list.get(pidx as usize)?;
+                            mask |= self.infer_slice_origin(arg.expr)?;
+                        }
+                        Some(mask)
+                    }
+                    ResolvedCall::UfcsFn { fid, receiver } => {
+                        let tsig = &self.index.fns[fid.0 as usize];
+                        if tsig.origin_params.is_empty() {
+                            return None;
+                        }
+                        let mut mask = 0u64;
+                        for &pidx in &tsig.origin_params {
+                            let ae = if pidx == 0 {
+                                receiver
+                            } else {
+                                arg_list.get((pidx - 1) as usize)?.expr
+                            };
+                            mask |= self.infer_slice_origin(ae)?;
+                        }
+                        Some(mask)
+                    }
+                    ResolvedCall::ArrayAsSlice { recv, .. }
+                    | ResolvedCall::VecMethod { recv, .. }
+                    | ResolvedCall::RegionMethod { recv, .. }
+                    | ResolvedCall::SliceMethod { recv, .. } => self.infer_slice_origin(recv),
+                    ResolvedCall::OptionSome(_) | ResolvedCall::ResultOk(_) => {
+                        arg_list.first().and_then(|a| self.infer_slice_origin(a.expr))
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -3602,8 +3741,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Call {
                 callee,
                 args,
-                has_default_fill,
-            } => self.check_call(eid, *callee, *args, *has_default_fill, expected, span),
+                spread,
+            } => self.check_call(eid, *callee, *args, *spread, expected, span),
             ExprKind::Try(inner) => self.check_error_prop(*inner, None, span),
             ExprKind::OrReturn(inner, ov) => self.check_error_prop(*inner, *ov, span),
             ExprKind::OrElse(inner, fallback) => {
@@ -3620,11 +3759,50 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 };
                 let ft = self.check_expr(*fallback, Some(ok_ty));
-                if !self.types_compatible(ft, ok_ty) {
+                if ft != TypeId::NEVER && !self.types_compatible(ft, ok_ty) {
                     self.diags.error(
                         span,
                         "expr.error.propagate",
                         "`or_else` fallback type must match success payload type",
+                    );
+                }
+                ok_ty
+            }
+            ExprKind::OrElseBlock(inner, stmts) => {
+                let ity = self.check_expr(*inner, None);
+                let ok_ty = match self.tmeta(ity).kind {
+                    TypeKind::Option(t) | TypeKind::Result(t, _) => t,
+                    _ => {
+                        self.diags.error(
+                            span,
+                            "expr.error.propagate",
+                            "`or_else:` requires an `Option[T]` or `Result[T, E]` operand",
+                        );
+                        TypeId::ERROR
+                    }
+                };
+                let ft = if self.has_non_copy {
+                    let saved_moves = self.move_states.clone();
+                    let ft = self.check_block(*stmts, Some(ok_ty));
+                    if ft != TypeId::NEVER {
+                        for i in 0..saved_moves.len().min(self.move_states.len()) {
+                            if saved_moves[i] != self.move_states[i] {
+                                self.move_states[i] = MoveState::MaybeMoved;
+                                self.out.locals[i].needs_drop_flag = true;
+                            }
+                        }
+                    } else {
+                        *self.move_states = saved_moves;
+                    }
+                    ft
+                } else {
+                    self.check_block(*stmts, Some(ok_ty))
+                };
+                if ft != TypeId::NEVER && !self.types_compatible(ft, ok_ty) {
+                    self.diags.error(
+                        span,
+                        "expr.error.propagate",
+                        "`or_else:` block must either yield the success payload type or diverge (`break`, `continue`, `return`)",
                     );
                 }
                 ok_ty
@@ -4044,7 +4222,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         eid: ExprId,
         callee: ExprId,
         args: IdRange,
-        has_default_fill: bool,
+        spread: Option<StructSpread>,
         expected: Option<TypeId>,
         span: Span,
     ) -> TypeId {
@@ -4871,9 +5049,42 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 if let TypeKind::Struct(sm) = self.index.type_meta(tid).kind.clone() {
                     let named = arg_list.iter().any(|a| a.name.is_some());
+                    if matches!(spread, Some(StructSpread::Base(_))) {
+                        for a in arg_list {
+                            if a.name.is_none() {
+                                self.diags.error(
+                                    a.span,
+                                    "types.struct.construct",
+                                    "cannot mix positional arguments with `..base`",
+                                );
+                            }
+                        }
+                    }
+                    // Check duplicate named fields and type-check explicit override expressions first
+                    // (so `T(..base, x: base.x + 1)` reads `base.x` before affine `base` is moved).
+                    let mut seen_fields: Vec<SymId> = Vec::new();
                     for (i, a) in arg_list.iter().enumerate() {
+                        if let Some(n) = a.name {
+                            if seen_fields.contains(&n) {
+                                self.diags.error(
+                                    a.span,
+                                    "types.struct.construct",
+                                    "duplicate field name in struct initializer",
+                                );
+                            } else {
+                                seen_fields.push(n);
+                            }
+                        }
                         let fty = if let Some(n) = a.name {
-                            sm.fields.iter().find(|f| f.name == n).map(|f| f.ty)
+                            let found = sm.fields.iter().find(|f| f.name == n).map(|f| f.ty);
+                            if found.is_none() {
+                                self.diags.error(
+                                    a.span,
+                                    "types.struct.construct",
+                                    "unknown struct field in initializer",
+                                );
+                            }
+                            found
                         } else {
                             sm.fields
                                 .iter()
@@ -4894,7 +5105,35 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         }
                     }
-                    if !has_default_fill && !named {
+                    if let Some(StructSpread::Base(base_expr)) = spread {
+                        if arg_list.is_empty() {
+                            self.diags.error(
+                                span,
+                                "types.struct.construct",
+                                "struct update `..base` requires at least one named field override",
+                            );
+                        }
+                        let base_span = self.ast.expr(base_expr).span;
+                        let base_ty = self.check_expr(base_expr, Some(tid));
+                        if base_ty != tid && base_ty != TypeId::ERROR {
+                            self.diags.error(
+                                base_span,
+                                "types.struct.construct",
+                                format!(
+                                    "struct update base type mismatch: got {:?}, expected {:?}",
+                                    base_ty, tid
+                                ),
+                            );
+                        }
+                        if !self.index.type_meta(tid).is_copy {
+                            if let ExprKind::Ident(bsym) = self.ast.expr(base_expr).kind {
+                                if let Some(lid) = self.lookup_local(bsym) {
+                                    self.record_move(lid, base_span);
+                                }
+                            }
+                        }
+                    }
+                    if spread.is_none() && !named {
                         for f in &sm.fields {
                             if (f.decl_index as usize) >= arg_list.len() && f.default_val.is_none()
                             {
@@ -5226,18 +5465,106 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         let ity = self.check_expr(inner, None);
-        if let Some(ov) = override_err {
-            self.check_expr(ov, None);
-        }
-        match self.tmeta(ity).kind {
-            TypeKind::Option(ok) => ok,
-            TypeKind::Result(ok, _) => ok,
+        let ret_kind = self.tmeta(self.sig.ret_ty).kind.clone();
+        match self.tmeta(ity).kind.clone() {
+            TypeKind::Option(ok) => {
+                if let Some(ov) = override_err {
+                    match ret_kind {
+                        TypeKind::Result(_, ret_err) => {
+                            let ov_ty = self.check_expr(ov, Some(ret_err));
+                            if !self.types_compatible(ov_ty, ret_err) {
+                                self.diags.error(
+                                    self.ast.expr(ov).span,
+                                    "expr.error.propagate",
+                                    format!(
+                                        "`or_return` override error type mismatch: got {:?}, expected {:?}",
+                                        ov_ty, ret_err
+                                    ),
+                                );
+                            }
+                        }
+                        _ => {
+                            self.check_expr(ov, None);
+                            self.diags.error(
+                                span,
+                                "expr.error.propagate",
+                                "`Option` `or_return err` bridging requires an enclosing function returning `Result[T, E]`",
+                            );
+                        }
+                    }
+                } else if !matches!(ret_kind, TypeKind::Option(_))
+                    && self.sig.ret_ty != TypeId::ERROR
+                {
+                    self.diags.error(
+                        span,
+                        "expr.error.propagate",
+                        "propagating `Option[T]` with `?` or bare `or_return` requires an enclosing function returning `Option[U]` (use `or_return err` to bridge to `Result`)",
+                    );
+                }
+                ok
+            }
+            TypeKind::Result(ok, err_ty) => {
+                if let Some(ov) = override_err {
+                    match ret_kind {
+                        TypeKind::Result(_, ret_err) => {
+                            let ov_ty = self.check_expr(ov, Some(ret_err));
+                            if !self.types_compatible(ov_ty, ret_err) {
+                                self.diags.error(
+                                    self.ast.expr(ov).span,
+                                    "expr.error.propagate",
+                                    format!(
+                                        "`or_return` override error type mismatch: got {:?}, expected {:?}",
+                                        ov_ty, ret_err
+                                    ),
+                                );
+                            }
+                        }
+                        _ => {
+                            self.check_expr(ov, None);
+                            self.diags.error(
+                                span,
+                                "expr.error.propagate",
+                                "`or_return err` requires an enclosing function returning `Result[T, E]`",
+                            );
+                        }
+                    }
+                } else {
+                    match ret_kind {
+                        TypeKind::Result(_, ret_err) => {
+                            if !self.types_compatible(err_ty, ret_err) {
+                                self.diags.error(
+                                    span,
+                                    "expr.error.propagate",
+                                    format!(
+                                        "propagated error type mismatch: got {:?}, expected {:?} (use `or_return override_err` to convert)",
+                                        err_ty, ret_err
+                                    ),
+                                );
+                            }
+                        }
+                        _ if self.sig.ret_ty != TypeId::ERROR => {
+                            self.diags.error(
+                                span,
+                                "expr.error.propagate",
+                                "propagating `Result[T, E]` requires an enclosing function returning `Result[U, E]`",
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                ok
+            }
             _ => {
-                self.diags.error(
-                    span,
-                    "expr.error.propagate",
-                    "`?` / `or_return` requires an `Option[T]` or `Result[T, E]` operand",
-                );
+                if let Some(ov) = override_err {
+                    self.check_expr(ov, None);
+                }
+                if ity != TypeId::ERROR {
+                    self.diags.error(
+                        span,
+                        "expr.error.propagate",
+                        "`?` / `or_return` requires an `Option[T]` or `Result[T, E]` operand",
+                    );
+                }
                 TypeId::ERROR
             }
         }
