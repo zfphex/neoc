@@ -1,7 +1,7 @@
 //! Lexer implementing `spec/02_lexical_structure.typ` (Core v1):
 //! - UTF-8 source, ASCII identifiers/keywords (`lex.encoding`)
 //! - LF and CRLF line endings (`lex.newline`)
-//! - 32-level off-side indentation stack with delimiter depth suppression (`lex.indent.*`)
+//! - Dynamic off-side indentation stack with delimiter depth suppression (`lex.indent.*`)
 //! - SoA `Tokens` storage reusable inside `WorkerScratch`
 //! - Fast column-0 byte scanner for Pass 1 (skips indented bodies without tokenizing)
 
@@ -130,6 +130,7 @@ pub struct Tok {
 #[derive(Debug, Default)]
 pub struct Tokens {
     pub items: Vec<Tok>,
+    indent_stack: Vec<u16>,
 }
 
 impl Tokens {
@@ -140,6 +141,7 @@ impl Tokens {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             items: Vec::with_capacity(cap),
+            indent_stack: Vec::with_capacity(32),
         }
     }
 
@@ -237,9 +239,9 @@ pub fn lex_slice(
     let end = (byte_end as usize).min(bytes.len());
     let mut i = byte_start as usize;
 
-    let mut indent_stack = [0u16; 33];
-    indent_stack[0] = base_indent;
-    let mut indent_top: usize = 0;
+    let mut indent_stack = std::mem::take(&mut out.indent_stack);
+    indent_stack.clear();
+    indent_stack.push(base_indent);
     let mut paren_depth: u32 = 0;
     let mut at_line_start = true;
 
@@ -298,31 +300,22 @@ pub fn lex_slice(
             at_line_start = false;
 
             if paren_depth == 0 {
-                let top_col = indent_stack[indent_top];
+                let top_col = *indent_stack.last().unwrap();
                 if col > top_col {
-                    if indent_top + 1 >= indent_stack.len() {
-                        diags.error(
-                            Span::new(file, line_start as u32, i as u32),
-                            "lex.indent.stack",
-                            "maximum indentation depth of 32 exceeded",
-                        );
-                    } else {
-                        indent_top += 1;
-                        indent_stack[indent_top] = col;
-                        out.push(TokKind::Indent, line_start as u32, i as u32);
-                    }
+                    indent_stack.push(col);
+                    out.push(TokKind::Indent, line_start as u32, i as u32);
                 } else if col < top_col {
-                    while indent_top > 0 && indent_stack[indent_top] > col {
-                        indent_top -= 1;
+                    while indent_stack.len() > 1 && *indent_stack.last().unwrap() > col {
+                        indent_stack.pop();
                         out.push(TokKind::Dedent, line_start as u32, i as u32);
                     }
-                    if indent_stack[indent_top] != col {
+                    let matched = *indent_stack.last().unwrap();
+                    if matched != col {
                         diags.error(
                             Span::new(file, line_start as u32, i as u32),
                             "lex.indent.stack",
                             format!(
-                                "inconsistent dedent to column {col}; expected column {}",
-                                indent_stack[indent_top]
+                                "inconsistent dedent to column {col}; expected column {matched}"
                             ),
                         );
                     }
@@ -658,10 +651,11 @@ pub fn lex_slice(
     }
 
     // `lex.indent.eof`: emit one DEDENT for every remaining open level.
-    while indent_top > 0 {
-        indent_top -= 1;
+    while indent_stack.len() > 1 {
+        indent_stack.pop();
         out.push(TokKind::Dedent, end as u32, end as u32);
     }
+    out.indent_stack = indent_stack;
     out.push(TokKind::Eof, end as u32, end as u32);
 }
 
@@ -1025,6 +1019,37 @@ mod tests {
             &mut diags,
         );
         assert!(diags.has_rule("lex.indent.stack"));
+    }
+
+    #[test]
+    fn lex_deep_indentation_exceeding_32_levels() {
+        let mut src = String::from("fn f():\n");
+        for depth in 1..=50 {
+            for _ in 0..depth {
+                src.push_str("  ");
+            }
+            src.push_str("if true:\n");
+        }
+        for _ in 0..51 {
+            src.push_str("  ");
+        }
+        src.push_str("x = 1\n");
+        let mut toks = Tokens::new();
+        let mut diags = DiagBag::new();
+        lex_slice(
+            &src,
+            0,
+            src.len() as u32,
+            FileId(0),
+            0,
+            &mut toks,
+            &mut diags,
+        );
+        assert!(!diags.has_errors(), "unexpected diags: {diags:?}");
+        let indents = toks.items.iter().filter(|t| t.kind == TokKind::Indent).count();
+        let dedents = toks.items.iter().filter(|t| t.kind == TokKind::Dedent).count();
+        assert_eq!(indents, 51);
+        assert_eq!(dedents, 51);
     }
 
     #[test]

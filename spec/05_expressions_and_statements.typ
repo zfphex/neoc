@@ -77,13 +77,29 @@ DeferStmt :
 #syntax[
 ```
 WithStmt :
-    "with" "mut"? Expr ( "as" Identifier )? ":" NEWLINE
+    "with" ( WithItemList | "(" WithItemList ")" ) ":" NEWLINE
     INDENT Statement+ DEDENT
+
+WithItemList :
+    WithItem ( "," WithItem )* ","?
+
+WithItem :
+    "mut"? Expr ( "as" Identifier )?
 ```
 ]
 
 #rule("stmt.with.modes")[
-  A `with` statement lowers cleanly into one of two forms based on the syntactic and type
+  A `with` statement binds one or more resources in a single header (optionally wrapped in
+  parentheses `with (a, b):` for multi-line formatting). A multi-item `with item1, item2:`
+  block desugars strictly into nested `with` blocks (`with item1: with item2: ...`):
+  - Items are acquired left-to-right, and an `as alias` introduced by an earlier item is
+    in scope for subsequent items in the same `with` header.
+  - Cleanup hooks (`@scope_exit`) and lexical borrows release in strict LIFO (reverse)
+    order on block exit, including if acquiring a later item exits early (e.g., via
+    `or_return` / `?`). Standard aliasing rules (`mem.borrow.aliasing`) apply across all
+    items.
+
+  Each `WithItem` lowers cleanly into one of two forms based on the syntactic and type
   form of `Expr`:
   1. *Lexical Borrow Block (place expression):* When `Expr` is a place (`x`, `a.b`,
      `slice[i]`), `with Expr:` establishes a shared borrow and `with mut Expr:`
@@ -211,19 +227,39 @@ MatchArm :
 ErrorExpr :
       Expr "?"
     | Expr "or_return" Expr?
-    | Expr "or_else" Expr
+    | Expr "or_else" ( Expr | ":" ( DivergeStmt | Expr | Block ) )
+
+DivergeStmt :
+      "break"
+    | "continue"
+    | "return" ( Expr ( "," Expr )* )?
 ```
 ]
 
 #rule("expr.error.propagate")[
-  Given an expression `e` of type `Result[T, E]` (or `Option[T]`):
-  - `e?` and `e or_return` evaluate to `v: T` when `e` is `Result.Ok(v)`. When `e` is
-    `Result.Err(err)`, all active `defer` and `Drop` cleanups in the enclosing function
-    execute in LIFO order and the function returns `Result.Err(err)`.
-  - `e or_return override_err` behaves identically except it returns
-    `Result.Err(override_err)` on the error path.
-  - `e or_else fallback` evaluates to `v` on `Result.Ok(v)` without evaluating `fallback`
-    (short-circuiting), and evaluates and yields `fallback` on `Result.Err(_)`.
+  Given an expression `e` of type `Result[T, E]` or `Option[T]`:
+  - *Direct propagation (`e?` and `e or_return`):*
+    - When `e: Result[T, E]` in a function returning `Result[U, E]`, evaluates to `v: T` on
+      `Result.Ok(v)`, or runs all active `defer`, `Drop`, and `@scope_exit` cleanups in
+      LIFO order and returns `Result.Err(err)` on `Result.Err(err)`.
+    - When `e: Option[T]` in a function returning `Option[U]`, evaluates to `v: T` on
+      `Option.Some(v)`, or runs LIFO cleanups and returns `Option.None` on `Option.None`.
+  - *Error override & `Option` $->$ `Result` bridging (`e or_return override_err`):*
+    - Valid when the enclosing function returns `Result[U, E2]` and `override_err: E2`,
+      for either `e: Result[T, E1]` (mapping `Err(_)` to `Result.Err(override_err)`) or
+      `e: Option[T]` (bridging `Option.None` to `Result.Err(override_err)`).
+    - `override_err` is evaluated lazily (short-circuiting) only on the `Err`/`None` path,
+      followed by LIFO cleanups and early return.
+  - *Fallback & diverging `or_else`:*
+    - `e or_else fallback` evaluates to `v: T` on `Result.Ok(v)` / `Option.Some(v)`
+      without evaluating `fallback` (short-circuiting), and evaluates and yields
+      `fallback: T` on `Result.Err(_)` / `Option.None`.
+    - `e or_else:` accepts either a single-line diverging statement (`break`, `continue`,
+      `return ...`), a single-line fallback expression, or an indented `Block` whose tail
+      expression has type `T` or that diverges via `return`, `break`, or `continue`
+      (executing all active LIFO cleanups in exited scopes).
+  - Any mismatched operand/return-type combination (such as bare `opt?` in a
+    `Result`-returning function) is a compile-time error.
 ]
 
 == Patterns

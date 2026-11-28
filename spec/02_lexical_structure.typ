@@ -24,9 +24,9 @@ Block :
 ]
 
 #rule("lex.indent.stack")[
-  The lexer maintains an indentation stack initialized to `[0]`, supporting up to 32
-  nested indentation levels. At the start of each non-empty, non-comment logical line
-  (when delimiter nesting depth is zero):
+  The lexer maintains a dynamically sized indentation stack initialized to `[0]`. At the
+  start of each non-empty, non-comment logical line (when delimiter nesting depth is
+  zero):
   - If the leading column count exceeds the top of the stack, it is pushed and one
     `INDENT` token is emitted.
   - If it equals the top of the stack, no layout token is emitted.

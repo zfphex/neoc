@@ -109,8 +109,11 @@ ConstDecl :
 FunctionDecl :
     "fn" ( Identifier "." )? Identifier
     "(" ParamList? ")"
-    ( "->" ReturnType ( "from" Identifier )? )? ":" NEWLINE
+    ( "->" ReturnType FromClause? )? ":" NEWLINE
     INDENT SetParam* Statement+ DEDENT
+
+FromClause :
+    "from" ( Identifier | "(" Identifier ( "," Identifier )+ ","? ")" )
 
 Param :
     ( "own" | "mut" )? Identifier ":" Type
@@ -165,10 +168,14 @@ SetParam :
 === Origin Tracking (`from`)
 
 #rule("items.fn.from")[
-  A function returning a non-owning view or slice (`[T]`, `mut [T]`, or tuple thereof)
-  MUST declare its memory origin with `-> ReturnType from param_name`. The compiler binds
-  the returned borrow's lifetime to the caller's argument corresponding to `param_name`,
-  preventing dangling returns without lifetime parameters.
+  A function returning a non-owning view or slice (`str`, `[T]`, `mut [T]`, `view`, or a
+  composite such as `Option`, `Result`, or a tuple containing them) MUST declare its
+  memory origin(s) with `-> ReturnType from param_name` or
+  `-> ReturnType from (p1, p2, ...)`. The compiler binds the returned borrow's lifetime to
+  the shortest enclosing lexical scope among the caller's corresponding arguments,
+  preventing dangling returns without lifetime parameters. Every identifier in `from` MUST
+  name a distinct parameter of the function, and every return path MUST originate from one
+  of the listed parameters or from static storage (such as a string literal).
 ]
 
 === Fluent Builder Parameters (`set`) #status("Core v1")

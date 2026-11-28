@@ -56,14 +56,20 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
 #rule("mem.borrow.lexical")[
   Borrows CANNOT escape their lexical scope. They CANNOT be stored in structs, tables,
   globals, or detached tasks. Multi-statement borrows use an explicit `with place:` or
-  `with mut place:` block (optionally with `as alias` for nested paths such as
-  `with mut world.player.transform as t:`).
+  `with mut place:` block (optionally with `as alias` and comma-separated multi-resource
+  headers such as `with ui.panel().pad(8), mut state.selection as sel:`).
 ]
 
 #rule("mem.borrow.origin")[
-  Functions returning a slice or view MUST declare `-> ReturnType from param_name`. The
-  returned borrow is tied to the caller's argument corresponding to `param_name` and
-  inherits its lexical lifetime.
+  Functions returning a slice, view, or composite containing borrows MUST declare their
+  origin(s) via `-> ReturnType from param_name` or `-> ReturnType from (p1, p2, ...)`.
+  - The returned borrow is tied to the *shortest enclosing lexical scope* among the
+    caller's arguments corresponding to the listed parameters.
+  - While the returned borrow is live, all listed origin arguments remain borrowed
+    (immutably for immutable returns; exclusively via `mut` for mutable returns, which
+    requires every listed parameter to be mutable).
+  - Inside the callee, every returned borrow MUST originate from one of the listed
+    parameters or from static storage (such as a string literal).
 ]
 
 == Regions (Arenas) #status("Core v1")

@@ -78,9 +78,21 @@ StructField :
 ]
 
 #rule("types.struct.construct")[
-  A struct value is constructed using either positional arguments `T(e1, e2)`, named
-  arguments `T(a: e1, b: e2)`, or default-fill syntax `T(..default)` / `T(a: e1, ..default)`.
-  Any omitted field MUST have a default value or be zero-initialized under `..default`.
+  A struct value is constructed using positional arguments `T(e1, e2)`, named arguments
+  `T(a: e1, b: e2)`, default-fill syntax `T(..default)` / `T(a: e1, ..default)`, or
+  struct update syntax `T(..base, a: e1)`.
+  - *Default-fill (`..default`):* `..default` is contextual default-fill syntax (never
+    resolving to a local variable named `default`) and MUST appear *last* when combined
+    with named arguments. Any omitted field MUST have a default value or be
+    zero-initialized under `..default`.
+  - *Struct update (`..base`):* `..base` MUST appear *first*, followed by one or more
+    named field overrides (`T(..base, x: 10)`), where `base` has the exact same struct
+    type `T`. Mixing positional arguments with `..base` or `..default`, specifying more
+    than one `..` spread, or repeating a field name is a compile-time error.
+  - *Ownership under `..base`:* For `Copy` structs, omitted fields are copied from `base`
+    (borrowing `base` immutably). For affine (non-`Copy`) structs, explicit field override
+    expressions are evaluated before omitted fields are moved out of `base` and overridden
+    fields of `base` are dropped, invalidating `base`.
 ]
 
 #rule("types.struct.simd")[
@@ -330,10 +342,11 @@ SliceType :
     structural mutations such as `reserve`, `spawn`, `destroy`, `push`, or `clear` are
     compile errors). While a `mut [T]` slice is live, its backing storage is exclusively
     borrowed.
-  - Any function returning a slice (or tuple of slices) MUST declare its source via
-    `-> [T] from param_name`, `-> mut [T] from param_name`, or `-> str from param_name`,
-    binding the returned slice's lexical scope to the caller's argument for `param_name`
-    (see Chapter 6).
+  - Any function returning a slice (or composite containing slices, such as `Option[str]`,
+    `Result[[T], E]`, or a tuple of slices) MUST declare its memory origin(s) via
+    `-> ReturnType from param_name` or `-> ReturnType from (p1, p2, ...)`, binding the
+    returned slice's lexical scope to the shortest enclosing lexical scope among the
+    caller's corresponding arguments (see Chapter 6).
 ]
 
 == Built-In Containers (`String`, `Vec[T]`, `Table[T]`, `Map[K, V]`) #status("Core v1")
