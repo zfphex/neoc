@@ -120,7 +120,7 @@ WithItem :
 LoopStmt :
       "loop" ":" Block
     | "loop" Expr ":" Block
-    | "simd"? "loop" Identifier "in" Expr ( "," Expr )* ( "where" Expr )? ":" Block
+    | "simd"? "loop" Identifier "in" Expr ( "where" Expr )? ":" Block
 ```
 ]
 
@@ -133,9 +133,9 @@ LoopStmt :
     fixed-size arrays (`[T, N]`), slices (`[T]`), table/view row ranges (`p.rows`,
     `p.rows[start..end]`), or compile-time reflection iterators (`fields_of(t)`).
     Prefixing with `simd` (`simd loop`) requires guaranteed SIMD vectorization (with
-    `where` lowered to a SIMD lane mask), supports comma-separated zipped lockstep
-    sources (`simd loop i in a.rows, b.rows:`), and emits a compile-time error if the
-    loop cannot vectorize.
+    `where` lowered to a SIMD lane mask), supports the `zip(a.rows, b.rows, ...)`
+    lockstep iterator special form, and emits a compile-time error if the loop cannot
+    vectorize.
 ]
 
 == Expressions

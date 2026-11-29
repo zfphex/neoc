@@ -192,7 +192,7 @@ ViewField :
 #syntax[
 ```
 SimdLoopStmt :
-    "simd" "loop" Identifier "in" Expr ( "," Expr )* ( "where" Expr )? ":" NEWLINE
+    "simd" "loop" Identifier "in" Expr ( "where" Expr )? ":" NEWLINE
     INDENT Statement+ DEDENT
 ```
 ]
@@ -201,8 +201,8 @@ SimdLoopStmt :
   A `simd loop` is a guaranteed data-parallel vector loop that MAY appear inside any
   regular `fn` or `pipeline` (with no separate function kind or function coloring). It
   iterates over `Table[T].rows`, `view.rows`, contiguous row sub-ranges
-  (`t.rows[start..end]`, `v.rows[start..end]`), scalar slices (`[T]` / `mut [T]`), or
-  comma-separated zipped lockstep sources (`simd loop i in a.rows, b.rows:`):
+  (`t.rows[start..end]`, `v.rows[start..end]`), scalar slices (`[T]` / `mut [T]`), or the
+  `zip(s1, s2, ...)` lockstep iterator special form (`simd loop i in zip(a.rows, b.rows):`):
   - Normal control flow, early returns, allocations, and structural table mutations remain
     legal in the enclosing `fn` before and after the loop.
   - Inside a `simd loop` body, the following are compile-time errors: allocations, I/O,
@@ -227,8 +227,9 @@ SimdLoopStmt :
   - For `[T]` and `mut [T]` slice parameters, non-aliasing is guaranteed by Neolang's
     lexical `mut` borrow rules; `simd loop` emits unaligned SIMD loads/stores followed by
     a scalar/masked tail loop for any remaining `len % lanes` elements.
-  - For zipped lockstep sources (`simd loop i in s1, s2, ...:`), the compiler emits a
-    single pre-loop length-equality check across all sources (trapping if lengths differ),
+  - For `zip(s1, s2, ...)` (a loop-iterator special form taking two or more SIMD sources,
+    valid only in the `in` position of `simd loop` or `par simd loop`), the compiler emits
+    a single pre-loop length-equality check across all sources (trapping if lengths differ),
     eliminating per-iteration bounds checks across every participating table, view, or
     slice while checking column access masks and non-aliasing across all sources.
   - If the compiler cannot vectorize a `simd loop`, it MUST emit a compile-time error

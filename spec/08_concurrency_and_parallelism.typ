@@ -78,7 +78,7 @@ SpawnExpr :
 #syntax[
 ```
 ParallelLoopStmt :
-    "par" "simd"? "loop" ParLoopTarget "in" Expr ( "," Expr )*
+    "par" "simd"? "loop" ParLoopTarget "in" Expr
     ( "where" Expr )?
     ( "with" WithClauseList )? ":" NEWLINE
     INDENT Statement+ DEDENT
@@ -111,7 +111,7 @@ WithClause :
     compile-time error.
   - Adding `simd` (`par simd loop`) combines thread-pool dispatch with guaranteed SIMD
     (`data.simd-loop`): it iterates over `Table[T].rows`, `view.rows`, contiguous row
-    sub-ranges, scalar slices, or comma-separated zipped lockstep sources with a single
+    sub-ranges, scalar slices, or `zip(s1, s2, ...)` lockstep sources with a single
     loop target (not a 2D `(y, mut row)` tuple), obeys all `data.simd-loop` body
     restrictions, splits chunks on hardware SIMD lane boundaries, lowers `where` to a
     SIMD lane mask, and supports `with` associative reductions and `collect` clauses
