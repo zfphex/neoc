@@ -2560,6 +2560,8 @@ pub struct SimdLoopPlan {
 pub struct TypedBody {
     pub expr_types: Vec<TypeId>,
     pub expr_locals: Vec<Option<LocalId>>,
+    /// Compact per-expr move flags; empty when a function has no non-Copy moves.
+    pub expr_moves: Vec<bool>,
     pub expr_consts: Vec<Option<ConstVal>>,
     pub call_targets: Vec<ResolvedCall>,
     pub field_targets: Vec<ResolvedField>,
@@ -2581,6 +2583,7 @@ impl TypedBody {
     pub fn clear(&mut self) {
         self.expr_types.clear();
         self.expr_locals.clear();
+        self.expr_moves.clear();
         self.expr_consts.clear();
         self.call_targets.clear();
         self.field_targets.clear();
@@ -2589,6 +2592,11 @@ impl TypedBody {
         self.extra_types.clear();
         self.pipeline_batches.clear();
         self.simd_plans.clear();
+    }
+
+    #[inline]
+    pub fn is_expr_move(&self, eid: ExprId) -> bool {
+        self.expr_moves.get(eid.0 as usize).copied().unwrap_or(false)
     }
 
     pub fn simd_plan(&self, sid: StmtId) -> Option<&SimdLoopPlan> {
@@ -2776,6 +2784,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         has_non_copy,
         scope_depth: 0,
         loop_depth: 0,
+        loop_local_mark: 0,
         simd_loop_depth: 0,
         active_simd: None,
         unsafe_depth: 0,
@@ -2802,10 +2811,13 @@ pub fn check_body_with_scratch<I: SymInterner>(
             ),
         );
     }
-    if !sig.origin_params.is_empty() && tail_ty != TypeId::NEVER && body.stmts.len > 0 {
+    if sig.ret_ty != TypeId::VOID && tail_ty != TypeId::NEVER && body.stmts.len > 0 {
         let last_sid = ast.stmt_ids[(body.stmts.start + body.stmts.len - 1) as usize];
         if let StmtKind::Expr(tail_e) = ast.stmt(last_sid).kind {
-            checker.verify_slice_origin(tail_e, ast.stmt(last_sid).span);
+            checker.consume_expr(tail_e);
+            if !sig.origin_params.is_empty() {
+                checker.verify_slice_origin(tail_e, ast.stmt(last_sid).span);
+            }
         }
     }
 }
@@ -2835,6 +2847,7 @@ struct BodyChecker<'a, I: SymInterner> {
     has_non_copy: bool,
     scope_depth: usize,
     loop_depth: u32,
+    loop_local_mark: u32,
     simd_loop_depth: u32,
     active_simd: Option<ActiveSimdLoop>,
     unsafe_depth: u32,
@@ -2926,7 +2939,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return;
         }
         self.check_not_moved(lid, span);
-        if self.borrows.iter().any(|b| b.local == lid) {
+        if (lid.0 as usize) < self.sig.params.len()
+            && self.sig.params[lid.0 as usize].mode != ParamMode::Own
+        {
+            self.diags.error(
+                span,
+                "mem.own.affine",
+                "cannot move out of borrowed parameter (declare parameter as `own`)",
+            );
+        }
+        if !self.borrows.is_empty() && self.borrows.iter().any(|b| b.local == lid) {
             self.diags.error(
                 span,
                 "mem.borrow.aliasing",
@@ -2934,6 +2956,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             );
         }
         self.move_states[lid.0 as usize] = MoveState::Moved;
+        if lid.0 < self.loop_local_mark {
+            self.out.locals[lid.0 as usize].needs_drop_flag = true;
+        }
+    }
+
+    #[inline]
+    fn consume_expr(&mut self, eid: ExprId) {
+        if !self.has_non_copy {
+            return;
+        }
+        if let Some(lid) = self.out.expr_locals[eid.0 as usize] {
+            let ty = self.out.locals[lid.0 as usize].ty;
+            if !self.tmeta(ty).is_copy {
+                let span = self.ast.expr(eid).span;
+                self.record_move(lid, span);
+                if self.out.expr_moves.is_empty() {
+                    self.out.expr_moves.resize(self.ast.exprs.len(), false);
+                }
+                self.out.expr_moves[eid.0 as usize] = true;
+            }
+        }
     }
 
     fn check_borrow_conflict(
@@ -2943,6 +2986,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         is_mut: bool,
         span: Span,
     ) {
+        if self.borrows.is_empty() {
+            return;
+        }
         for b in self.borrows.iter() {
             if b.local != lid {
                 continue;
@@ -3527,6 +3573,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             } => {
                 let annotated = ty.map(|tr| self.resolve_local_type_ref(tr));
                 let init_ty = self.check_expr(*init, annotated);
+                self.consume_expr(*init);
                 let final_ty = match annotated {
                     Some(t) => {
                         if !self.types_compatible(init_ty, t) {
@@ -3545,6 +3592,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 };
                 if !self.tmeta(final_ty).is_copy {
                     self.has_non_copy = true;
+                }
+                // Binding a `view` over a `Table` locks the table for the lexical scope of the view.
+                if let TypeKind::View(vm) = &self.tmeta(final_ty).kind {
+                    let view_mut = vm.has_mut();
+                    if let Some((tbl_lid, _)) = self.resolve_place(*init) {
+                        if matches!(
+                            self.tmeta(self.out.locals[tbl_lid.0 as usize].ty).kind,
+                            TypeKind::Table(_)
+                        ) {
+                            if view_mut && !self.out.locals[tbl_lid.0 as usize].is_mut {
+                                self.diags.error(
+                                    span,
+                                    "data.view.usage",
+                                    "cannot borrow immutable table into `view` with `mut` columns",
+                                );
+                            }
+                            self.check_borrow_conflict(tbl_lid, None, view_mut, span);
+                            self.borrows.push(ActiveBorrow {
+                                local: tbl_lid,
+                                field: None,
+                                is_mut: view_mut,
+                                scope_depth: self.scope_depth,
+                            });
+                        }
+                    }
                 }
                 let lid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
@@ -3568,6 +3640,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if let ExprKind::Ident(sym) = target_expr.kind {
                         if self.lookup_local(sym).is_none() {
                             let val_ty = self.check_expr(*value, None);
+                            self.consume_expr(*value);
                             if !self.tmeta(val_ty).is_copy {
                                 self.has_non_copy = true;
                             }
@@ -3641,9 +3714,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 // Reassigning a moved local re-arms it (`mem.own.affine`).
                 if *op == AssignOp::Assign {
+                    self.consume_expr(*value);
                     if let ExprKind::Ident(_) = target_expr.kind {
                         if let Some(lid) = self.out.expr_locals[target.0 as usize] {
+                            let prev_state = self.move_states[lid.0 as usize];
                             self.move_states[lid.0 as usize] = MoveState::Live;
+                            if !self.tmeta(lhs_ty).is_copy
+                                && (lid.0 < self.loop_local_mark
+                                    || prev_state == MoveState::MaybeMoved)
+                            {
+                                self.out.locals[lid.0 as usize].needs_drop_flag = true;
+                            }
                             self.out.stmt_locals[sid.0 as usize] = Some(lid);
                         }
                     }
@@ -3727,6 +3808,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else if vlen == 1 {
                     let v0 = self.ast.expr_ids[vstart];
                     let t = self.check_expr(v0, Some(self.sig.ret_ty));
+                    self.consume_expr(v0);
                     if !self.types_compatible(t, self.sig.ret_ty) {
                         self.diags.error(
                             span,
@@ -3758,6 +3840,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let vid = self.ast.expr_ids[vstart + i];
                         let exp = expected_elems.get(i).copied();
                         let t = self.check_expr(vid, exp);
+                        self.consume_expr(vid);
                         if let Some(et) = exp {
                             if !self.types_compatible(t, et) {
                                 self.diags.error(
@@ -3779,9 +3862,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "nested loops are forbidden inside `simd loop`",
                     );
                 }
+                let prev_loop_mark = self.loop_local_mark;
+                self.loop_local_mark = self.out.locals.len() as u32;
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
+                self.loop_local_mark = prev_loop_mark;
                 TypeId::VOID
             }
             StmtKind::LoopCond { cond, body } => {
@@ -3800,9 +3886,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "loop condition must have type `bool`",
                     );
                 }
+                let prev_loop_mark = self.loop_local_mark;
+                self.loop_local_mark = self.out.locals.len() as u32;
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
+                self.loop_local_mark = prev_loop_mark;
                 TypeId::VOID
             }
             StmtKind::LoopFor {
@@ -3869,9 +3958,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if let Some(flt) = filter {
                     self.check_expr(*flt, Some(TypeId::BOOL));
                 }
+                let prev_loop_mark = self.loop_local_mark;
+                self.loop_local_mark = self.out.locals.len() as u32;
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
+                self.loop_local_mark = prev_loop_mark;
                 if *is_simd {
                     self.simd_loop_depth -= 1;
                     self.finish_simd_plan(sid, prev_simd);
@@ -4790,6 +4882,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Tuple(elems) => {
                 for &e in &self.ast.expr_ids[elems.as_usize()] {
                     self.check_expr(e, None);
+                    self.consume_expr(e);
                 }
                 expected.unwrap_or(TypeId::VOID)
             }
@@ -4814,6 +4907,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let start = elems_range.start as usize;
                     let first_eid = self.ast.expr_ids[start];
                     let first_ty = self.check_expr(first_eid, exp_elem);
+                    self.consume_expr(first_eid);
                     let elem_ty = exp_elem.unwrap_or(first_ty);
                     if !self.types_compatible(first_ty, elem_ty) {
                         self.diags.error(
@@ -4825,6 +4919,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     for i in 1..(n as usize) {
                         let eeid = self.ast.expr_ids[start + i];
                         let ety = self.check_expr(eeid, Some(elem_ty));
+                        self.consume_expr(eeid);
                         if !self.types_compatible(ety, elem_ty) {
                             self.diags.error(
                                 self.ast.expr(eeid).span,
@@ -4917,7 +5012,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         match op {
             BinOp::And | BinOp::Or => {
                 self.check_expr(lhs, Some(TypeId::BOOL));
-                self.check_expr(rhs, Some(TypeId::BOOL));
+                if self.has_non_copy {
+                    let saved = self.move_states.clone();
+                    self.check_expr(rhs, Some(TypeId::BOOL));
+                    for i in 0..saved.len().min(self.move_states.len()) {
+                        if saved[i] != self.move_states[i] {
+                            self.move_states[i] = MoveState::MaybeMoved;
+                            self.out.locals[i].needs_drop_flag = true;
+                        }
+                    }
+                } else {
+                    self.check_expr(rhs, Some(TypeId::BOOL));
+                }
                 TypeId::BOOL
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -5370,9 +5476,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                         return TypeId::ERROR;
                     };
-                    if let Some((lid, _)) = self.resolve_place(arg_list[0].expr) {
-                        self.move_states[lid.0 as usize] = MoveState::Moved;
-                    }
+                    self.consume_expr(arg_list[0].expr);
                     let out_vec_ty =
                         self.intern_local_type(TypeKind::Vec(elem_ty), 24, 8, false);
                     self.out.call_targets[eid.0 as usize] =
@@ -5386,6 +5490,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         _ => None,
                     });
                     self.check_expr(arg_list[0].expr, inner_exp);
+                    self.consume_expr(arg_list[0].expr);
                     let opt_ty = expected.unwrap_or(TypeId::ERROR);
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::OptionSome(opt_ty);
                     return opt_ty;
@@ -5407,12 +5512,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if mname == "Ok" {
                         if let Some(arg) = arg_list.first() {
                             self.check_expr(arg.expr, ok_exp);
+                            self.consume_expr(arg.expr);
                         }
                         let rt = expected.unwrap_or(TypeId::ERROR);
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultOk(rt);
                         return rt;
                     } else {
                         self.check_expr(arg_list[0].expr, err_exp);
+                        self.consume_expr(arg_list[0].expr);
                         let rt = expected.unwrap_or(TypeId::ERROR);
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultErr(rt);
                         return rt;
@@ -5444,6 +5551,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             {
                                 for (i, a) in arg_list.iter().enumerate() {
                                     self.check_expr(a.expr, v.payload.get(i).copied());
+                                    self.consume_expr(a.expr);
                                 }
                                 self.out.call_targets[eid.0 as usize] = ResolvedCall::EnumInit {
                                     enum_ty: tid,
@@ -5565,6 +5673,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     match mname {
                         "push" if arg_list.len() == 1 => {
                             let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                            self.consume_expr(arg_list[0].expr);
                             if !self.types_compatible(at, elem_ty) {
                                 self.diags.error(
                                     arg_list[0].span,
@@ -5615,6 +5724,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "as_slice" if arg_list.is_empty() => {
                             // Live slice locks `Vec` against structural mutation (`types.vec`)!
                             if let Some((lid, _)) = self.resolve_place(base) {
+                                self.check_borrow_conflict(lid, None, false, span);
                                 self.borrows.push(ActiveBorrow {
                                     local: lid,
                                     field: None,
@@ -5635,7 +5745,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Map(key_ty, val_ty) => match mname {
                     "insert" if arg_list.len() == 2 => {
                         self.check_expr(arg_list[0].expr, Some(key_ty));
+                        self.consume_expr(arg_list[0].expr);
                         self.check_expr(arg_list[1].expr, Some(val_ty));
+                        self.consume_expr(arg_list[1].expr);
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
                             recv: base,
                             key_ty,
@@ -5712,6 +5824,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     "cannot borrow immutable array as `mut [T]`",
                                 );
                             }
+                            self.check_borrow_conflict(lid, None, want_mut, span);
                             self.borrows.push(ActiveBorrow {
                                 local: lid,
                                 field: None,
@@ -5841,17 +5954,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return self.intern_local_type(TypeKind::Ptr(TypeId::U8), 8, 8, true);
                 }
                 TypeKind::Table(tm) => {
-                    if self.simd_loop_depth > 0
-                        && matches!(
-                            mname,
-                            "push" | "spawn" | "destroy" | "clear" | "reserve" | "append"
-                        )
-                    {
+                    let is_structural_mut = matches!(
+                        mname,
+                        "push" | "spawn" | "destroy" | "clear" | "reserve" | "append"
+                    );
+                    if self.simd_loop_depth > 0 && is_structural_mut {
                         self.diags.error(
                             span,
                             "data.simd-loop",
                             format!("structural table mutation `.{mname}` is forbidden inside `simd loop`"),
                         );
+                    }
+                    if is_structural_mut || mname == "set" {
+                        if let Some((lid, _)) = self.resolve_place(base) {
+                            self.check_borrow_conflict(lid, None, true, span);
+                        }
                     }
                     if self.track_accesses {
                         if let Some((lid, _)) = self.resolve_place(base) {
@@ -5866,6 +5983,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     match mname {
                         "push" if arg_list.len() == 1 => {
                             self.check_expr(arg_list[0].expr, Some(tm.row_ty));
+                            self.consume_expr(arg_list[0].expr);
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
                                 recv: base,
                                 tbl_ty: recv_ty,
@@ -5875,6 +5993,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         "spawn" if arg_list.len() == 1 => {
                             self.check_expr(arg_list[0].expr, Some(tm.row_ty));
+                            self.consume_expr(arg_list[0].expr);
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
                                 recv: base,
                                 tbl_ty: recv_ty,
@@ -5965,6 +6084,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Channel(elem_ty) => match mname {
                     "send" if arg_list.len() == 1 => {
                         self.check_expr(arg_list[0].expr, Some(elem_ty));
+                        self.consume_expr(arg_list[0].expr);
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::ChannelMethod {
                             recv: base,
                             elem_ty,
@@ -6284,6 +6404,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return tid;
                     }
                     let at = self.check_expr(arg_list[0].expr, Some(underlying));
+                    self.consume_expr(arg_list[0].expr);
                     if !self.types_compatible(at, underlying) {
                         self.diags.error(
                             arg_list[0].span,
@@ -6390,6 +6511,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 .map(|f| f.ty)
                         };
                         let at = self.check_expr(a.expr, fty);
+                        self.consume_expr(a.expr);
                         if let Some(ft) = fty {
                             if !self.types_compatible(at, ft) {
                                 self.diags.error(
@@ -6423,13 +6545,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 ),
                             );
                         }
-                        if !self.index.type_meta(tid).is_copy {
-                            if let ExprKind::Ident(bsym) = self.ast.expr(base_expr).kind {
-                                if let Some(lid) = self.lookup_local(bsym) {
-                                    self.record_move(lid, base_span);
-                                }
-                            }
-                        }
+                        self.consume_expr(base_expr);
                     }
                     if spread.is_none() && !named {
                         for f in &sm.fields {
@@ -6586,6 +6702,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
         // Call-scoped borrow aliasing check across arguments (`mem.borrow.call-scoped`, `mem.borrow.aliasing`).
         // Stack-allocated for <= 16 args (zero heap allocation per call!).
+        let call_borrow_mark = self.borrows.len();
         let mut call_borrows: [(LocalId, Option<SymId>, bool, Option<(u64, u64)>); 16] =
             [(LocalId(0), None, false, None); 16];
         let mut cb_len = 0usize;
@@ -6616,7 +6733,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 if let Some((lid, field)) = self.resolve_place(aexpr) {
                     match p.mode {
-                        ParamMode::Own => self.record_move(lid, aspan),
+                        ParamMode::Own => self.consume_expr(aexpr),
                         ParamMode::Mut => {
                             if !self.out.locals[lid.0 as usize].is_mut {
                                 self.diags.error(
@@ -6711,6 +6828,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
 
+        if target_sig.origin_params.is_empty() {
+            self.borrows.truncate(call_borrow_mark);
+        }
         target_sig.ret_ty
     }
 
@@ -6950,8 +7070,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let mut covered_bools = [false; 2];
         let mut result_ty = expected;
 
+        let saved_moves = if self.has_non_copy {
+            Some(self.move_states.clone())
+        } else {
+            None
+        };
+        let mut merged_moves: Option<Vec<MoveState>> = None;
+
         for i in 0..alen {
             let arm = self.ast.match_arms[astart + i];
+            if let Some(ref saved) = saved_moves {
+                for (idx, &st) in saved.iter().enumerate() {
+                    self.move_states[idx] = st;
+                }
+            }
             self.scope_depth += 1;
             let mark = self.scopes.len();
             self.bind_pattern(arm.pat, sty);
@@ -6971,8 +7103,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if result_ty.is_none() && aty != TypeId::NEVER && aty != TypeId::ERROR {
                 result_ty = Some(aty);
             }
+            if aty != TypeId::NEVER {
+                if let Some(ref saved) = saved_moves {
+                    let n = saved.len();
+                    if let Some(ref mut merged) = merged_moves {
+                        for idx in 0..n {
+                            if merged[idx] != self.move_states[idx] {
+                                merged[idx] = MoveState::MaybeMoved;
+                                self.out.locals[idx].needs_drop_flag = true;
+                            }
+                        }
+                    } else {
+                        merged_moves = Some(self.move_states[..n].to_vec());
+                    }
+                }
+            }
             self.scopes.truncate(mark);
             self.scope_depth -= 1;
+        }
+        if let Some(merged) = merged_moves {
+            for (idx, st) in merged.into_iter().enumerate() {
+                self.move_states[idx] = st;
+            }
         }
 
         // `pat.exhaustiveness`: verify enum/Option/Result/bool exhaustiveness!

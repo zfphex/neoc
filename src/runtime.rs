@@ -424,22 +424,52 @@ pub extern "C" fn rt_vec_new(out: *mut NeoVec) {
     }
 }
 
+#[inline]
+fn layout_checked(bytes: usize, align: usize) -> Layout {
+    match Layout::from_size_align(bytes, align) {
+        Ok(l) => l,
+        Err(_) => {
+            eprintln!("neoc runtime abort: allocation layout overflow ({bytes} bytes, align {align})");
+            std::process::abort();
+        }
+    }
+}
+
+#[inline]
+unsafe fn alloc_zeroed_checked(bytes: usize, align: usize) -> *mut u8 {
+    let layout = layout_checked(bytes, align);
+    let ptr = unsafe { alloc_zeroed(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    ptr
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_reserve(v: *mut NeoVec, elem_size: u64, new_cap: u64) {
+    if v.is_null() {
+        rt_trap_bounds();
+    }
     unsafe {
         let v = &mut *v;
         if new_cap <= v.cap {
             return;
         }
-        let cap = new_cap.max(8).next_power_of_two();
+        let Some(cap) = new_cap.max(8).checked_next_power_of_two() else {
+            eprintln!("neoc runtime abort: Vec capacity overflow");
+            std::process::abort();
+        };
         let esz = (elem_size as usize).max(1);
-        let new_layout = Layout::from_size_align(cap as usize * esz, 16).unwrap();
-        let new_ptr = alloc_zeroed(new_layout);
+        let Some(new_bytes) = (cap as usize).checked_mul(esz) else {
+            eprintln!("neoc runtime abort: Vec byte-size overflow");
+            std::process::abort();
+        };
+        let new_ptr = alloc_zeroed_checked(new_bytes, 16);
         if !v.ptr.is_null() {
             if v.len > 0 {
                 std::ptr::copy_nonoverlapping(v.ptr, new_ptr, v.len as usize * esz);
             }
-            let old_layout = Layout::from_size_align(v.cap as usize * esz, 16).unwrap();
+            let old_layout = Layout::from_size_align_unchecked(v.cap as usize * esz, 16);
             dealloc(v.ptr, old_layout);
         }
         v.ptr = new_ptr;
@@ -595,8 +625,7 @@ struct NeoRegion {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_region_new(cap_bytes: u64) -> *mut u8 {
     let cap = (cap_bytes as usize).max(4096);
-    let layout = Layout::from_size_align(cap, 64).unwrap();
-    let buf = unsafe { alloc_zeroed(layout) };
+    let buf = unsafe { alloc_zeroed_checked(cap, 64) };
     Box::into_raw(Box::new(NeoRegion {
         buf,
         cap,
@@ -606,12 +635,25 @@ pub extern "C" fn rt_region_new(cap_bytes: u64) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_region_alloc(reg: *mut u8, size: u64, align: u64) -> *mut u8 {
+    if reg.is_null() {
+        rt_trap_bounds();
+    }
     unsafe {
         let r = &mut *(reg as *mut NeoRegion);
         let a = (align as usize).max(1);
-        let aligned = (r.offset + a - 1) & !(a - 1);
-        let end = aligned + size as usize;
-        assert!(end <= r.cap, "Region capacity exceeded");
+        let Some(aligned_sum) = r.offset.checked_add(a - 1) else {
+            eprintln!("neoc runtime abort: Region offset overflow");
+            std::process::abort();
+        };
+        let aligned = aligned_sum & !(a - 1);
+        let Some(end) = aligned.checked_add(size as usize) else {
+            eprintln!("neoc runtime abort: Region allocation size overflow");
+            std::process::abort();
+        };
+        if end > r.cap {
+            eprintln!("neoc runtime abort: Region capacity exceeded ({end} > {})", r.cap);
+            std::process::abort();
+        }
         r.offset = end;
         r.buf.add(aligned)
     }
@@ -695,6 +737,9 @@ pub extern "C" fn rt_table_new(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
+    if tbl.is_null() {
+        rt_trap_bounds();
+    }
     unsafe {
         let t = &mut *(tbl as *mut NeoTable);
         if needed <= t.capacity {
@@ -703,15 +748,22 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
         let new_cap = pad_capacity(needed.max(t.capacity.saturating_mul(2)));
         for c in 0..t.num_cols as usize {
             let esz = t.col_elem_sizes[c] as usize;
-            let new_bytes = ((new_cap as usize * esz) + 63) & !63;
-            let new_layout = Layout::from_size_align(new_bytes.max(64), 64).unwrap();
-            let new_ptr = alloc_zeroed(new_layout);
+            let Some(raw_bytes) = (new_cap as usize).checked_mul(esz) else {
+                eprintln!("neoc runtime abort: Table column byte-size overflow");
+                std::process::abort();
+            };
+            let Some(padded) = raw_bytes.checked_add(63) else {
+                eprintln!("neoc runtime abort: Table column padding overflow");
+                std::process::abort();
+            };
+            let new_bytes = (padded & !63).max(64);
+            let new_ptr = alloc_zeroed_checked(new_bytes, 64);
             if !t.col_ptrs[c].is_null() {
                 if t.count > 0 {
                     std::ptr::copy_nonoverlapping(t.col_ptrs[c], new_ptr, t.count as usize * esz);
                 }
                 let old_bytes = ((t.capacity as usize * esz) + 63) & !63;
-                let old_layout = Layout::from_size_align(old_bytes.max(64), 64).unwrap();
+                let old_layout = Layout::from_size_align_unchecked(old_bytes.max(64), 64);
                 dealloc(t.col_ptrs[c], old_layout);
             }
             t.col_ptrs[c] = new_ptr;
@@ -871,9 +923,11 @@ pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_table_col_ptr(tbl: *mut u8, col_idx: u32) -> *mut u8 {
+    debug_assert!(!tbl.is_null());
     unsafe {
         let t = &*(tbl as *const NeoTable);
-        t.col_ptrs[col_idx as usize]
+        debug_assert!((col_idx as usize) < t.col_ptrs.len());
+        *t.col_ptrs.get_unchecked(col_idx as usize)
     }
 }
 

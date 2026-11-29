@@ -9,9 +9,14 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
 == Affine Ownership #status("Core v1")
 
 #rule("mem.own.affine")[
-  Every non-Copy value has a single owner. Passing a value to an `own` parameter moves
-  ownership to the callee and invalidates the binding in the caller. Using a moved
-  binding is a compile-time error unless it is first reassigned.
+  Every non-Copy value has a single owner. Consuming a non-Copy binding — by passing it
+  to an `own` parameter, binding or reassigning it to another variable, returning it,
+  moving it into a struct/tuple/array/enum constructor (including `..base` spreads), or
+  inserting it into a container (`Vec.push`, `Map.insert`, `Channel.send`, etc.) — moves
+  ownership to the destination and invalidates the source binding. Using a moved binding
+  is a compile-time error unless it is first reassigned. Moving out of a borrowed
+  parameter (`x: T` or `mut x: T`) is a compile-time error; parameters that transfer
+  ownership MUST be declared `own`.
 ]
 
 #rule("mem.own.copy")[
@@ -22,9 +27,13 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
 ]
 
 #rule("mem.own.drop")[
-  When an owned value whose type is annotated with `@drop(fn_name)` leaves scope without
-  having been moved, the compiler emits a call to `fn_name` in LIFO order interleaved with
-  `defer` statements.
+  When an owned non-Copy value (a built-in owned container such as `Vec`, `Table`, `Map`,
+  `Region`, `Channel`, or `Task`, a struct annotated with `@drop(fn_name)`, or a
+  composite containing owned fields/elements) leaves scope without having been moved, the
+  compiler drops it in LIFO order interleaved with `defer` statements. For composite
+  types, any `@drop(fn_name)` destructor runs first, followed by recursive drops of its
+  owned fields/elements. Reassigning a live owned binding (`x = new_val`) drops the
+  previous value before storing the new value.
 ]
 
 #rule("mem.own.drop-flags")[

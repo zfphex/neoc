@@ -2951,3 +2951,299 @@ fn main() -> i32:
         "test.attr",
     );
 }
+
+#[test]
+fn soundness_move_into_struct_no_uaf_and_reassignment() {
+    // Regression test for the `mu.neo` `ui_create` use-after-free:
+    // Moving a local `Vec` and an `own Table` into a returned struct must disarm their
+    // local drops so the returned struct owns live memory, and dropping the struct in
+    // `main()` recursively drops both fields without UAF or double-free.
+    let src = r#"
+struct Row:
+    val: i32 = 0
+
+struct Frame:
+    a: i32 = 0
+    b: i32 = 0
+    c: i32 = 0
+    d: i32 = 0
+
+struct Holder:
+    rows: Table[Row]
+    frames: Vec[Frame]
+    depth: i32 = 0
+
+fn make_holder(own rows: Table[Row]) -> Holder:
+    mut frames = Vec[Frame]()
+    loop i in 0..32:
+        frames.push(Frame(a: i, b: i * 2, c: i * 3, d: i * 4))
+    return Holder(rows: rows, frames: frames, depth: 0)
+
+fn make_holder_tail(own rows: Table[Row]) -> Holder:
+    mut frames = Vec[Frame]()
+    frames.push(Frame(a: 7, b: 8, c: 9, d: 10))
+    Holder(rows: rows, frames: frames, depth: 1)
+
+fn main() -> i32:
+    mut h = make_holder(Table[Row]())
+    h.rows.push(Row(val: 10))
+    h.rows.push(Row(val: 20))
+    h.frames[0] = Frame(a: 5, b: 6, c: 7, d: 8)
+    h.frames[31] = Frame(a: 1, b: 2, c: 3, d: 4)
+    mut sum = h.rows.val[0] + h.rows.val[1] + h.frames[0].a + h.frames[31].d
+    # Reassignment of owned struct must drop old h cleanly and own the new one.
+    h = make_holder_tail(Table[Row]())
+    h.rows.push(Row(val: 3))
+    sum += h.rows.val[0] + h.frames[0].a
+    return sum
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).unwrap();
+    assert_eq!(res, 10 + 20 + 5 + 4 + 3 + 7);
+}
+
+#[test]
+fn soundness_double_move_and_borrowed_param_move_rejected() {
+    // 1. Moving a Vec into two struct literals is rejected (prevents double-free).
+    expect_error_rule(
+        r#"
+struct BoxVec:
+    v: Vec[i32]
+
+fn main():
+    mut v = Vec[i32]()
+    v.push(1)
+    a = BoxVec(v: v)
+    b = BoxVec(v: v)
+"#,
+        "mem.own.affine",
+    );
+
+    // 2. Using a Vec after moving it into a struct literal is rejected.
+    expect_error_rule(
+        r#"
+struct BoxVec:
+    v: Vec[i32]
+
+fn main() -> i32:
+    mut v = Vec[i32]()
+    v.push(42)
+    a = BoxVec(v: v)
+    return v[0]
+"#,
+        "mem.own.affine",
+    );
+
+    // 3. Moving out of a borrowed (non-`own`) parameter is rejected.
+    expect_error_rule(
+        r#"
+fn steal(v: Vec[i32]) -> Vec[i32]:
+    return v
+
+fn main():
+    mut v = Vec[i32]()
+    _ = steal(v)
+"#,
+        "mem.own.affine",
+    );
+}
+
+#[test]
+fn soundness_table_view_borrow_conflict_rejected() {
+    // Structural table mutation while a lexical `view` borrows the table must be rejected.
+    expect_error_rule(
+        r#"
+struct Item:
+    x: i32 = 0
+
+view ItemView:
+    x: i32
+
+fn main():
+    mut t = Table[Item]()
+    t.push(Item(x: 1))
+    vw: ItemView = t
+    t.push(Item(x: 2))
+"#,
+        "mem.borrow.aliasing",
+    );
+}
+
+#[test]
+fn soundness_table_view_bounds_and_div_checks_in_ir() {
+    use neoc::ir::{Op, verify_ir};
+    use neoc::runtime::RuntimeFn;
+
+    let src = r#"
+struct Item:
+    x: i32 = 0
+
+view ItemView:
+    mut x: i32
+
+fn read_write_view(v: ItemView, i: i32) -> i32:
+    v.x[i] = v.x[i] + 1
+    return v.x[i]
+
+fn div_dynamic(a: i32, b: i32) -> i32:
+    return a / b
+
+fn div_const(a: i32) -> i32:
+    return a / 2
+
+fn main() -> i32:
+    mut t = Table[Item]()
+    t.push(Item(x: 10))
+    t.x[0] = 20
+    a = read_write_view(t, 0)
+    b = div_dynamic(a, 3)
+    c = div_const(a)
+    return a + b + c
+"#;
+    let (prog, ir_funcs) =
+        neoc::driver::compile_source_with_ir("soundness_ir.neo", src, CompileOptions::default())
+            .expect("compile_source_with_ir failed");
+    for f in &ir_funcs {
+        verify_ir(f).unwrap_or_else(|e| panic!("verify_ir failed on fn {}: {e}", f.fn_id));
+    }
+
+    // Verify `read_write_view` has a shared TrapBounds call and `div_dynamic` has Op::Trap,
+    // while `div_const` elides the division-by-zero trap.
+    let has_bounds_trap = |f: &neoc::ir::IrFunc| {
+        f.insts.iter().any(|inst| {
+            matches!(
+                inst.op,
+                Op::CallRuntime {
+                    func: RuntimeFn::TrapBounds,
+                    ..
+                }
+            )
+        })
+    };
+    let has_trap = |f: &neoc::ir::IrFunc| f.insts.iter().any(|inst| matches!(inst.op, Op::Trap));
+
+    let view_fn = ir_funcs
+        .iter()
+        .find(|f| {
+            prog.index.interner.resolve(prog.index.fns[f.fn_id as usize].name) == "read_write_view"
+        })
+        .expect("read_write_view IR");
+    assert!(
+        has_bounds_trap(view_fn),
+        "ViewCol indexing must emit TrapBounds check"
+    );
+
+    let div_dyn_fn = ir_funcs
+        .iter()
+        .find(|f| {
+            prog.index.interner.resolve(prog.index.fns[f.fn_id as usize].name) == "div_dynamic"
+        })
+        .expect("div_dynamic IR");
+    assert!(
+        has_trap(div_dyn_fn),
+        "dynamic integer division must emit div-by-zero/overflow trap"
+    );
+
+    let div_const_fn = ir_funcs
+        .iter()
+        .find(|f| {
+            prog.index.interner.resolve(prog.index.fns[f.fn_id as usize].name) == "div_const"
+        })
+        .expect("div_const IR");
+    assert!(
+        !has_trap(div_const_fn),
+        "division by non-zero constant != -1 should elide trap"
+    );
+
+    // Execute end-to-end and verify result: a=21, b=7, c=10 => 38
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 38);
+}
+
+#[test]
+fn soundness_static_move_elides_drop_flag_and_div_assign_const() {
+    use neoc::ir::{Op, verify_ir};
+    use neoc::runtime::RuntimeFn;
+
+    let src = r#"
+struct BoxVec:
+    v: Vec[i32]
+
+fn take_vec(own v: Vec[i32]) -> i32:
+    return v[0]
+
+fn make_box() -> BoxVec:
+    mut v = Vec[i32]()
+    v.push(42)
+    return BoxVec(v: v)
+
+fn maybe_move(cond: bool) -> i32:
+    mut v = Vec[i32]()
+    v.push(10)
+    mut out = 0
+    if cond:
+        out = take_vec(v)
+    return out
+
+fn div_assign_const(a: i32) -> i32:
+    mut x = a
+    x /= 2
+    return x
+
+fn main() -> i32:
+    b = make_box()
+    return b.v[0] + maybe_move(true) + maybe_move(false) + div_assign_const(16)
+"#;
+    let (prog, ir_funcs) = neoc::driver::compile_source_with_ir(
+        "static_move_opt.neo",
+        src,
+        CompileOptions::default(),
+    )
+    .expect("compile_source_with_ir failed");
+    for f in &ir_funcs {
+        verify_ir(f).unwrap_or_else(|e| panic!("verify_ir failed on fn {}: {e}", f.fn_id));
+    }
+
+    let find_fn = |name: &str| {
+        ir_funcs
+            .iter()
+            .find(|f| prog.index.interner.resolve(prog.index.fns[f.fn_id as usize].name) == name)
+            .unwrap_or_else(|| panic!("missing fn {name}"))
+    };
+
+    // Unconditional move in `make_box` must not allocate a 1-byte drop-flag slot or emit VecDrop.
+    let make_box_ir = find_fn("make_box");
+    assert!(
+        !make_box_ir
+            .insts
+            .iter()
+            .any(|inst| matches!(inst.op, Op::CallRuntime { func: RuntimeFn::VecDrop, .. })),
+        "unconditionally moved local in make_box should not emit dead VecDrop"
+    );
+    assert!(
+        !make_box_ir.slots.iter().any(|s| s.size == 1 && s.align == 1),
+        "unconditionally moved local in make_box should not allocate a drop-flag slot"
+    );
+
+    // Conditional move in `maybe_move` must still emit VecDrop guarded by a drop flag.
+    let maybe_move_ir = find_fn("maybe_move");
+    assert!(
+        maybe_move_ir
+            .insts
+            .iter()
+            .any(|inst| matches!(inst.op, Op::CallRuntime { func: RuntimeFn::VecDrop, .. })),
+        "conditionally moved local in maybe_move must still emit VecDrop"
+    );
+
+    // `x /= 2` must elide the division-by-zero / overflow trap just like `x / 2`.
+    let div_assign_ir = find_fn("div_assign_const");
+    assert!(
+        !div_assign_ir
+            .insts
+            .iter()
+            .any(|inst| matches!(inst.op, Op::Trap)),
+        "DivAssign by non-zero constant != -1 should elide trap"
+    );
+
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 42 + 10 + 0 + 8);
+}

@@ -788,6 +788,274 @@ pub fn verify_ir(func: &IrFunc) -> Result<(), String> {
         }
     }
 
+    // Verify SSA dominance: every value used in a reachable block must be defined
+    // earlier in the same block or in a strictly dominating block.
+    verify_ssa_dominance(func)?;
+
+    Ok(())
+}
+
+fn verify_ssa_dominance(func: &IrFunc) -> Result<(), String> {
+    let nblocks = func.blocks.len();
+    let nvals = func.value_types.len();
+
+    // 1. Record defining (block, position) for every value (block params have pos = 0, insts have pos = idx + 1).
+    let mut def_block = vec![u32::MAX; nvals];
+    let mut def_pos = vec![0u32; nvals];
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for &v in &func.block_params[b.params_range()] {
+            def_block[v.0 as usize] = bi as u32;
+            def_pos[v.0 as usize] = 0;
+        }
+        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
+            if inst.dst != ValueId::NONE {
+                def_block[inst.dst.0 as usize] = bi as u32;
+                def_pos[inst.dst.0 as usize] = (ii as u32) + 1;
+            }
+        }
+    }
+
+    // 2. Compute RPO + predecessor lists over reachable blocks from bb0.
+    let mut visited = vec![false; nblocks];
+    let mut postorder = Vec::with_capacity(nblocks);
+    let mut dfs_stack: Vec<(usize, u8)> = vec![(0, 0)];
+    visited[0] = true;
+    while let Some((bi, state)) = dfs_stack.pop() {
+        if state == 1 {
+            postorder.push(bi);
+            continue;
+        }
+        dfs_stack.push((bi, 1));
+        match func.blocks[bi].term {
+            Term::Br { target, .. } => {
+                let t = target.0 as usize;
+                if t < nblocks && !visited[t] {
+                    visited[t] = true;
+                    dfs_stack.push((t, 0));
+                }
+            }
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                for target in [else_bb, then_bb] {
+                    let t = target.0 as usize;
+                    if t < nblocks && !visited[t] {
+                        visited[t] = true;
+                        dfs_stack.push((t, 0));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    postorder.reverse(); // Now RPO
+    let mut rpo_idx = vec![usize::MAX; nblocks];
+    for (i, &bi) in postorder.iter().enumerate() {
+        rpo_idx[bi] = i;
+    }
+
+    // Build flat CSR predecessor lists (2 allocations instead of `nblocks`).
+    let mut pred_counts = vec![0u32; nblocks];
+    for &bi in &postorder {
+        match func.blocks[bi].term {
+            Term::Br { target, .. } => {
+                let t = target.0 as usize;
+                if t < nblocks && rpo_idx[t] != usize::MAX {
+                    pred_counts[t] += 1;
+                }
+            }
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                let t1 = then_bb.0 as usize;
+                let t2 = else_bb.0 as usize;
+                if t1 < nblocks && rpo_idx[t1] != usize::MAX {
+                    pred_counts[t1] += 1;
+                }
+                if t2 < nblocks && rpo_idx[t2] != usize::MAX && t2 != t1 {
+                    pred_counts[t2] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut pred_offsets = vec![0u32; nblocks + 1];
+    for i in 0..nblocks {
+        pred_offsets[i + 1] = pred_offsets[i] + pred_counts[i];
+    }
+    let mut pred_data = vec![0u32; pred_offsets[nblocks] as usize];
+    let mut pred_cursor = pred_offsets[..nblocks].to_vec();
+    for &bi in &postorder {
+        match func.blocks[bi].term {
+            Term::Br { target, .. } => {
+                let t = target.0 as usize;
+                if t < nblocks && rpo_idx[t] != usize::MAX {
+                    pred_data[pred_cursor[t] as usize] = bi as u32;
+                    pred_cursor[t] += 1;
+                }
+            }
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                let t1 = then_bb.0 as usize;
+                let t2 = else_bb.0 as usize;
+                if t1 < nblocks && rpo_idx[t1] != usize::MAX {
+                    pred_data[pred_cursor[t1] as usize] = bi as u32;
+                    pred_cursor[t1] += 1;
+                }
+                if t2 < nblocks && rpo_idx[t2] != usize::MAX && t2 != t1 {
+                    pred_data[pred_cursor[t2] as usize] = bi as u32;
+                    pred_cursor[t2] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Cooper-Harvey-Kennedy iterative immediate dominators.
+    let mut idom = vec![usize::MAX; nblocks];
+    idom[0] = 0;
+    let intersect = |mut a: usize, mut b: usize, idom: &[usize], rpo_idx: &[usize]| -> usize {
+        while a != b {
+            while rpo_idx[a] > rpo_idx[b] {
+                a = idom[a];
+            }
+            while rpo_idx[b] > rpo_idx[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bi in postorder.iter().skip(1) {
+            let mut new_idom = usize::MAX;
+            let pstart = pred_offsets[bi] as usize;
+            let pend = pred_offsets[bi + 1] as usize;
+            for &p32 in &pred_data[pstart..pend] {
+                let p = p32 as usize;
+                if idom[p] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX {
+                        p
+                    } else {
+                        intersect(p, new_idom, &idom, &rpo_idx)
+                    };
+                }
+            }
+            if new_idom != usize::MAX && idom[bi] != new_idom {
+                idom[bi] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    // Build dominator-tree linked lists and compute Euler (dom_in, dom_out) timestamps
+    // in O(B) so every dominance query is O(1).
+    let mut dom_first_child = vec![u32::MAX; nblocks];
+    let mut dom_next_sib = vec![u32::MAX; nblocks];
+    for &bi in postorder.iter().skip(1) {
+        let p = idom[bi];
+        if p != usize::MAX {
+            dom_next_sib[bi] = dom_first_child[p];
+            dom_first_child[p] = bi as u32;
+        }
+    }
+    let mut dom_in = vec![0u32; nblocks];
+    let mut dom_out = vec![0u32; nblocks];
+    let mut timer = 0u32;
+    dfs_stack.clear();
+    dfs_stack.push((0, 0));
+    while let Some((bi, state)) = dfs_stack.pop() {
+        if state == 1 {
+            dom_out[bi] = timer;
+            continue;
+        }
+        timer += 1;
+        dom_in[bi] = timer;
+        dfs_stack.push((bi, 1));
+        let mut child = dom_first_child[bi];
+        while child != u32::MAX {
+            let c = child as usize;
+            dfs_stack.push((c, 0));
+            child = dom_next_sib[c];
+        }
+    }
+
+    let dominates = |a: usize, b: usize| -> bool {
+        dom_in[a] != 0 && dom_in[a] <= dom_in[b] && dom_out[b] <= dom_out[a]
+    };
+
+    // 4. Verify every operand use in reachable blocks is dominated by its definition.
+    let check_use = |use_bb: usize, use_pos: u32, v: ValueId| -> Result<(), String> {
+        let db = def_block[v.0 as usize];
+        if db == u32::MAX {
+            return Err(format!("bb{use_bb}: use of undefined v{}", v.0));
+        }
+        let dbi = db as usize;
+        if dbi == use_bb {
+            if def_pos[v.0 as usize] >= use_pos {
+                return Err(format!(
+                    "bb{use_bb}: v{} used before definition in same block",
+                    v.0
+                ));
+            }
+        } else if !dominates(dbi, use_bb) {
+            return Err(format!(
+                "bb{use_bb}: use of v{} defined in non-dominating bb{dbi}",
+                v.0
+            ));
+        }
+        Ok(())
+    };
+
+    for &bi in &postorder {
+        let b = &func.blocks[bi];
+        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
+            let pos = (ii as u32) + 1;
+            let mut err: Option<String> = None;
+            func.for_each_op_use(inst.op, |u| {
+                if err.is_none() {
+                    if let Err(e) = check_use(bi, pos, u) {
+                        err = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+        let term_pos = b.insts_len + 1;
+        match b.term {
+            Term::Ret(args) | Term::TailCall { args, .. } => {
+                for &v in &func.args[args.as_usize()] {
+                    check_use(bi, term_pos, v)?;
+                }
+            }
+            Term::Br { args, .. } => {
+                for &v in &func.args[args.as_usize()] {
+                    check_use(bi, term_pos, v)?;
+                }
+            }
+            Term::BrIf {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                check_use(bi, term_pos, cond)?;
+                for &v in &func.args[then_args.as_usize()] {
+                    check_use(bi, term_pos, v)?;
+                }
+                for &v in &func.args[else_args.as_usize()] {
+                    check_use(bi, term_pos, v)?;
+                }
+            }
+            Term::None | Term::Unreachable => {}
+        }
+    }
+
     Ok(())
 }
 

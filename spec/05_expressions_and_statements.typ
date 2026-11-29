@@ -167,9 +167,10 @@ From highest to lowest precedence:
 #rule("expr.eval.order")[
   Sub-expressions and function arguments are evaluated strictly left-to-right. Logical
   `&&` and `||` short-circuit (the right operand is not evaluated if the left operand
-  determines the result). Out-of-bounds slice/table indexing and integer division or
-  modulo by zero trap cleanly (guaranteeing memory safety in both `sandbox` and `native`
-  profiles).
+  determines the result). Out-of-bounds slice, array, `Vec`, `str`, `Table`, and `view`
+  indexing (including negative signed indices), integer division or modulo by zero, and
+  signed `MIN / -1` or `MIN % -1` overflow trap cleanly (guaranteeing memory safety in
+  both `sandbox` and `native` profiles).
 ]
 
 #rule("expr.arith.overflow")[

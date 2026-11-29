@@ -233,8 +233,8 @@ mod imp {
         let (w, h) = win.scaled_size();
         let x0 = rx.max(0) as usize;
         let y0 = ry.max(0) as usize;
-        let x1 = ((rx + rw).max(0) as usize).min(w);
-        let y1 = ((ry + rh).max(0) as usize).min(h);
+        let x1 = ((rx.saturating_add(rw)).max(0) as usize).min(w);
+        let y1 = ((ry.saturating_add(rh)).max(0) as usize).min(h);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
