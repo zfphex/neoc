@@ -129,8 +129,12 @@ ReturnType :
     | "(" Type ( "," Type )+ ","? ")"
 
 SetParam :
-      "set" Identifier ":" Type "=" Expr NEWLINE
-    | "set" ".." Identifier ( "(" NamedArgList? ")" )? ( "as" Identifier )? NEWLINE
+      "set" SetEntry NEWLINE
+    | "set" ":" NEWLINE INDENT ( SetEntry NEWLINE )+ DEDENT
+
+SetEntry :
+      Identifier ":" Type "=" Expr
+    | ".." Identifier ( "(" NamedArgList? ")" )? ( "as" Identifier )?
 ```
 ]
 
@@ -167,8 +171,9 @@ SetParam :
   Functions MAY return multiple values `-> (T1, T2, ...)` via `return e1, e2, ...`.
   Callers destructure multi-returns with either `a, b = f(...)` or `(a, b) = f(...)`,
   supporting per-target `mut`, optional `: Type` annotations, and `_` wildcard discards.
-  Values are returned directly in registers (falling back automatically to an `sret`
-  stack buffer when the return count exceeds register capacity).
+  Arguments and return values are passed directly in registers, falling back automatically
+  to stack slots (and an `sret` buffer for returns) whenever the count exceeds target
+  register capacity.
 ]
 
 === Origin Tracking (`from`)
@@ -193,9 +198,11 @@ SetParam :
 ]
 
 #rule("items.fn.set.lowering")[
-  A function header MAY begin with one or more `set` declarations defining named optional
-  configuration properties with compile-time default values, or a struct spread
-  `set ..StructName(overrides...) as alias`:
+  A function header MAY begin with one or more `set` declarations—written either as
+  individual `set` lines or grouped inside an indented `set:` block—defining named
+  optional configuration properties with compile-time default values (including `str`
+  literals and aggregate defaults), or struct spreads
+  `..StructName(overrides...) as alias`:
   - When a call `f(req_args...)` targets a function with `set` parameters, the compiler
     allocates a stack configuration block initialized with the required arguments and
     default `set` values, and pushes `f` onto an internal pending-call stack.

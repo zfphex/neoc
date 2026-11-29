@@ -912,8 +912,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     IrType::Ptr,
                                     Op::Add(col_ptr, byte_off),
                                 );
-                                let ir_ty = self.scalar_ty(col_ty);
                                 let rhs = self.lower_expr(*value);
+                                if !self.index.is_scalar_ir(col_ty) {
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Void,
+                                        Op::Memcpy {
+                                            dst: elem_ptr,
+                                            src: rhs,
+                                            size: esz as u32,
+                                        },
+                                    );
+                                    return None;
+                                }
+                                let ir_ty = self.scalar_ty(col_ty);
                                 let rhs = self.coerce_value(rhs, col_ty);
                                 let final_val = if *op == AssignOp::Assign {
                                     rhs
@@ -969,8 +981,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     IrType::Ptr,
                                     Op::Add(col_ptr, byte_off),
                                 );
-                                let ir_ty = self.scalar_ty(col_ty);
                                 let rhs = self.lower_expr(*value);
+                                if !self.index.is_scalar_ir(col_ty) {
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Void,
+                                        Op::Memcpy {
+                                            dst: elem_ptr,
+                                            src: rhs,
+                                            size: esz as u32,
+                                        },
+                                    );
+                                    return None;
+                                }
+                                let ir_ty = self.scalar_ty(col_ty);
                                 let rhs = self.coerce_value(rhs, col_ty);
                                 let final_val = if *op == AssignOp::Assign {
                                     rhs
@@ -3441,6 +3465,32 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn emit_const_val(&mut self, cv: ConstVal, ty: TypeId) -> ValueId {
+        if ty == TypeId::STR {
+            let slot = self.ir.new_slot(16, 8);
+            let p = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+            let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::Store {
+                    ptr: p,
+                    offset: 0,
+                    val: zero,
+                },
+            );
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::Store {
+                    ptr: p,
+                    offset: 8,
+                    val: zero,
+                },
+            );
+            return p;
+        }
         let ir_ty = self.scalar_ty(ty);
         match cv {
             ConstVal::Int(n) => self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(n)),
@@ -5122,6 +5172,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let eptr = self
                         .ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::Add(col_ptr, off));
+                    if !self.index.is_scalar_ir(col_ty) {
+                        return eptr;
+                    }
                     return self.ir.push_inst(
                         self.cur_bb,
                         self.scalar_ty(col_ty),
@@ -5157,6 +5210,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let eptr = self
                         .ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::Add(col_ptr, off));
+                    if !self.index.is_scalar_ir(col_ty) {
+                        return eptr;
+                    }
                     return self.ir.push_inst(
                         self.cur_bb,
                         self.scalar_ty(col_ty),
@@ -5528,6 +5584,31 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ResolvedCall::ArrayLen(n) => self
                 .ir
                 .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(n as i64)),
+            ResolvedCall::AsBytes { arg, arg_ty } => {
+                let val = self.lower_expr(arg);
+                let meta = self.tmeta(arg_ty);
+                let size = meta.size;
+                let align = meta.align.max(1);
+                let ptr = if self.ir.val_ty(val) == IrType::Ptr {
+                    val
+                } else {
+                    let slot = self.ir.new_slot(size.max(1), align);
+                    let sp = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: sp,
+                            offset: 0,
+                            val,
+                        },
+                    );
+                    sp
+                };
+                self.emit_array_to_slice(ptr, size)
+            }
             ResolvedCall::ArraySplat(arr_ty) => {
                 if args.len == 0 {
                     return ValueId::NONE;
@@ -6321,6 +6402,36 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     SliceOp::AsPtr => {
                         self.ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: sp, offset: 0 })
+                    }
+                    SliceOp::AsBytes => {
+                        let dp = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::Load { ptr: sp, offset: 0 },
+                        );
+                        let ln = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: sp, offset: 8 },
+                        );
+                        let esz = self.tmeta(elem_ty).size as i64;
+                        let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let blen = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(ln, eszv));
+                        let slot = self.ir.new_slot(16, 8);
+                        let out = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store { ptr: out, offset: 0, val: dp },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store { ptr: out, offset: 8, val: blen },
+                        );
+                        out
                     }
                     SliceOp::Fill => {
                         let val = self.lower_expr(call_args[0].expr);

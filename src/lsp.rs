@@ -1284,6 +1284,7 @@ fn hover_from_resolved_call(
                 SliceOp::SplitAt => format!("fn [{t}].split_at(self, mid: i64) -> ([{t}], [{t}])"),
                 SliceOp::Fill => format!("fn mut [{t}].fill(mut self, val: {t})"),
                 SliceOp::CopyFrom => format!("fn mut [{t}].copy_from(mut self, src: [{t}])"),
+                SliceOp::AsBytes => format!("fn [{t}].as_bytes(self) -> [u8]"),
             };
             Some(format!("```neolang\n{sig}\n```"))
         }
@@ -1388,6 +1389,10 @@ fn hover_from_resolved_call(
         ),
         ResolvedCall::Noop => Some(
             "```neolang\ncomptime fn static_assert(cond: bool, msg?)\n```\nCompile-time assertion (`test.assert`)."
+                .to_string(),
+        ),
+        ResolvedCall::AsBytes { .. } => Some(
+            "```neolang\nfn as_bytes(val: T) -> [u8]\n```\nZero-copy read-only byte view of a POD value (`builtins.as_bytes`)."
                 .to_string(),
         ),
     }

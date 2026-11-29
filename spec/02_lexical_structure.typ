@@ -137,8 +137,11 @@ BoolLiteral :
 
 #rule("lex.lit.float")[
   Floating-point literals require digits on both sides of the decimal point (so `0..10`
-  lexes unambiguously as `IntLiteral` `DotDot` `IntLiteral`). Float literals default to
-  `f32` or `f64` according to context.
+  lexes unambiguously as `IntLiteral` `DotDot` `IntLiteral`). Float literals are
+  contextually typed as `f32` or `f64` from their surrounding target type—including binary
+  operations with a concrete float operand (e.g., `1.0 / x`), `if`/`match` branches where
+  another branch has a concrete float type, and polymorphic math intrinsics (`min`, `max`,
+  `clamp`)—and default to `f64` only when unconstrained.
 ]
 
 == Operators and Punctuation

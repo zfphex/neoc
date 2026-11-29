@@ -350,6 +350,9 @@ pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
     if let Some(addr) = crate::runtime_window::resolve_window_symbol(name) {
         return Some(addr);
     }
+    if let Some(addr) = crate::runtime_gpu::resolve_gpu_symbol(name) {
+        return Some(addr);
+    }
     if let Some(rt) = RuntimeFn::from_symbol_name(name) {
         return Some(rt.addr());
     }

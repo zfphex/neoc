@@ -1,0 +1,289 @@
+# Standard GPU Host Bindings (`--profile=native`, backed by `noapi` C-ABI FFI)
+
+const STAGE_COMPUTE: i32 = 0
+const STAGE_VERTEX: i32 = 1
+const STAGE_FRAGMENT: i32 = 2
+
+const FORMAT_RGBA8_UNORM: i32 = 0
+const FORMAT_RGBA8_SRGB: i32 = 1
+const FORMAT_BGRA8_UNORM: i32 = 2
+const FORMAT_BGRA8_SRGB: i32 = 3
+const FORMAT_RGBA16_FLOAT: i32 = 4
+const FORMAT_RGBA32_FLOAT: i32 = 5
+const FORMAT_R8_UNORM: i32 = 6
+const FORMAT_R16_FLOAT: i32 = 7
+const FORMAT_R32_FLOAT: i32 = 8
+const FORMAT_R32_UINT: i32 = 9
+const FORMAT_D32_FLOAT: i32 = 10
+const FORMAT_D16_UNORM: i32 = 11
+
+const USAGE_SAMPLED: u32 = 1
+const USAGE_STORAGE: u32 = 2
+const USAGE_COLOR: u32 = 4
+const USAGE_DEPTH: u32 = 8
+
+# Packed DrawState bitmasks (matches `decode_draw_state` in `runtime_gpu.rs`)
+# bits 0..3: blend (0=Opaque, 1=Alpha, 2=Premul, 3=Additive)
+# bits 4..8: depth_compare (7=Always, 1=Less)
+# bit  8:    depth_write
+const DRAW_OPAQUE: u64 = 112       # blend=0, compare=Always(7 << 4), write=0
+const DRAW_ALPHA: u64 = 113        # blend=1, compare=Always(7 << 4), write=0
+const DRAW_DEPTH_WRITE: u64 = 272  # blend=0, compare=Less(1 << 4), write=1(1 << 8)
+
+@scope_exit(gpu_scope_exit)
+@repr(c)
+struct Gpu:
+    handle: i64
+    last_ticket: u64
+
+@repr(c)
+struct GpuSurface:
+    handle: i64
+
+@repr(c)
+struct GpuShader:
+    id: u32
+
+@repr(c)
+struct GpuBuffer:
+    block: u32
+    byte_len: u64
+    gpu_addr: u64
+    cpu_addr: u64
+
+@repr(c)
+struct GpuTexture:
+    id: u32
+    width: u32
+    height: u32
+    format: i32
+    bindless: u32
+
+@repr(c)
+struct GpuSampler:
+    id: u32
+    bindless: u32
+
+extern:
+    fn neolang_gpu_f32_bits(v: f32) -> u32
+    fn neolang_gpu_create() -> i64
+    fn neolang_gpu_destroy(handle: i64)
+    fn neolang_gpu_wait(handle: i64, ticket: u64)
+    fn neolang_gpu_wait_idle(handle: i64)
+    fn neolang_gpu_shader_msl(handle: i64, entry_ptr: Ptr[u8], entry_len: i64, msl_ptr: Ptr[u8], msl_len: i64, stage_and_wg: u64) -> i32
+    fn neolang_gpu_buffer_alloc(handle: i64, byte_len: u64, align: u64, out_meta: Ptr[u64]) -> i32
+    fn neolang_gpu_buffer_alloc_init(handle: i64, byte_len: u64, align: u64, init_ptr: Ptr[u8], out_meta: Ptr[u64]) -> i32
+    fn neolang_gpu_buffer_write(cpu_addr: u64, byte_offset: u64, src_ptr: Ptr[u8], byte_len: u64)
+    fn neolang_gpu_buffer_read(cpu_addr: u64, byte_offset: u64, dst_ptr: Ptr[u8], byte_len: u64)
+    fn neolang_gpu_buffer_free(handle: i64, block: u32)
+    fn neolang_gpu_texture_create(handle: i64, width: u32, height: u32, format: i32, usage: u32, out_bindless: Ptr[u32]) -> i32
+    fn neolang_gpu_texture_create_init(handle: i64, width: u32, height: u32, format: i32, usage: u32, init_ptr: Ptr[u8], init_len: u64, out_bindless: Ptr[u32]) -> i32
+    fn neolang_gpu_texture_read(handle: i64, tex_id: u32, dst_ptr: Ptr[u8], dst_len: u64) -> i32
+    fn neolang_gpu_texture_free(handle: i64, tex_id: u32)
+    fn neolang_gpu_sampler_create(handle: i64, out_bindless: Ptr[u32]) -> i32
+    fn neolang_gpu_sampler_free(handle: i64, samp_id: u32)
+    fn neolang_gpu_surface_create(handle: i64, native_view: i64, width: u32, height: u32, depth_fmt: i32) -> i64
+    fn neolang_gpu_surface_destroy(surface: i64)
+    fn neolang_gpu_frame_begin(handle: i64, surface: i64, width: u32, height: u32) -> i32
+    fn neolang_gpu_submit_begin(handle: i64) -> i32
+    fn neolang_gpu_frame_end(handle: i64) -> u64
+    fn neolang_gpu_dispatch(handle: i64, shader_id: u32, root_ptr: Ptr[u8], root_len: u64, tx: u32, ty: u32, tz: u32)
+    fn neolang_gpu_barrier(handle: i64)
+    fn neolang_gpu_render_begin_surface(handle: i64, do_clear: i32, r: f32, g: f32, b: f32, a: f32) -> i32
+    fn neolang_gpu_render_begin_texture(handle: i64, tex_id: u32, do_clear: i32, r: f32, g: f32, b: f32, a: f32) -> i32
+    fn neolang_gpu_render_end(handle: i64)
+    fn neolang_gpu_draw(handle: i64, vs_id: u32, fs_id: u32, state_bits: u64, root_ptr: Ptr[u8], root_len: u64, first_vertex: u32, vertex_count: u32)
+
+fn f32_bits(v: f32) -> u32:
+    mut b: u32 = 0
+    unsafe:
+        b = neolang_gpu_f32_bits(v)
+    return b
+
+fn gpu_create() -> Gpu:
+    mut h: i64 = 0
+    unsafe:
+        h = neolang_gpu_create()
+    return Gpu(handle: h, last_ticket: 0)
+
+fn gpu_destroy(gpu: Gpu):
+    unsafe:
+        neolang_gpu_destroy(gpu.handle)
+
+fn wait(gpu: Gpu, ticket: u64):
+    unsafe:
+        neolang_gpu_wait(gpu.handle, ticket)
+
+fn wait_last(gpu: Gpu):
+    unsafe:
+        neolang_gpu_wait(gpu.handle, gpu.last_ticket)
+
+fn wait_idle(gpu: Gpu):
+    unsafe:
+        neolang_gpu_wait_idle(gpu.handle)
+
+# -- Shaders ------------------------------------------------------------------------------
+
+fn pack_stage_wg(stage: i32, wg_x: u32, wg_y: u32, wg_z: u32) -> u64:
+    s = ((stage as u64) & 0xFFFF) << 48
+    x = (wg_x as u64) & 0xFFFF
+    y = ((wg_y as u64) & 0xFFFF) << 16
+    z = ((wg_z as u64) & 0xFFFF) << 32
+    return s | z | y | x
+
+fn shader_compute(gpu: Gpu, entry: str, msl: str, wg_x: u32, wg_y: u32, wg_z: u32) -> GpuShader:
+    packed = pack_stage_wg(STAGE_COMPUTE, wg_x, wg_y, wg_z)
+    mut id: i32 = -1
+    unsafe:
+        id = neolang_gpu_shader_msl(gpu.handle, entry.as_ptr(), entry.len as i64, msl.as_ptr(), msl.len as i64, packed)
+    return GpuShader(id: id as u32)
+
+fn shader_vertex(gpu: Gpu, entry: str, msl: str) -> GpuShader:
+    packed = pack_stage_wg(STAGE_VERTEX, 1, 1, 1)
+    mut id: i32 = -1
+    unsafe:
+        id = neolang_gpu_shader_msl(gpu.handle, entry.as_ptr(), entry.len as i64, msl.as_ptr(), msl.len as i64, packed)
+    return GpuShader(id: id as u32)
+
+fn shader_fragment(gpu: Gpu, entry: str, msl: str) -> GpuShader:
+    packed = pack_stage_wg(STAGE_FRAGMENT, 1, 1, 1)
+    mut id: i32 = -1
+    unsafe:
+        id = neolang_gpu_shader_msl(gpu.handle, entry.as_ptr(), entry.len as i64, msl.as_ptr(), msl.len as i64, packed)
+    return GpuShader(id: id as u32)
+
+# -- Buffers ------------------------------------------------------------------------------
+
+fn buffer_alloc(gpu: Gpu, byte_len: u64, align: u64) -> GpuBuffer:
+    mut meta = Vec[u64]()
+    meta.push(0)
+    meta.push(0)
+    meta.push(0)
+    unsafe:
+        neolang_gpu_buffer_alloc(gpu.handle, byte_len, align, meta.as_slice().as_ptr())
+    return GpuBuffer(block: meta[0] as u32, byte_len: byte_len, gpu_addr: meta[1], cpu_addr: meta[2])
+
+fn buffer_from_bytes(gpu: Gpu, data: [u8], align: u64) -> GpuBuffer:
+    mut meta = Vec[u64]()
+    meta.push(0)
+    meta.push(0)
+    meta.push(0)
+    unsafe:
+        neolang_gpu_buffer_alloc_init(gpu.handle, data.len as u64, align, data.as_ptr(), meta.as_slice().as_ptr())
+    return GpuBuffer(block: meta[0] as u32, byte_len: data.len as u64, gpu_addr: meta[1], cpu_addr: meta[2])
+
+fn write_bytes(buf: GpuBuffer, byte_offset: u64, data: [u8]):
+    unsafe:
+        neolang_gpu_buffer_write(buf.cpu_addr, byte_offset, data.as_ptr(), data.len as u64)
+
+fn read_bytes(buf: GpuBuffer, byte_offset: u64, mut dst: Vec[u8]):
+    unsafe:
+        neolang_gpu_buffer_read(buf.cpu_addr, byte_offset, dst.as_slice().as_ptr(), dst.len as u64)
+
+fn free_buffer(gpu: Gpu, buf: GpuBuffer):
+    unsafe:
+        neolang_gpu_buffer_free(gpu.handle, buf.block)
+
+# -- Textures & Samplers ------------------------------------------------------------------
+
+fn texture_create(gpu: Gpu, width: u32, height: u32, format: i32, usage: u32) -> GpuTexture:
+    mut slot = Vec[u32]()
+    slot.push(0)
+    mut tid: i32 = -1
+    unsafe:
+        tid = neolang_gpu_texture_create(gpu.handle, width, height, format, usage, slot.as_slice().as_ptr())
+    return GpuTexture(id: tid as u32, width: width, height: height, format: format, bindless: slot[0])
+
+fn texture_create_init(gpu: Gpu, width: u32, height: u32, format: i32, usage: u32, data: [u8]) -> GpuTexture:
+    mut slot = Vec[u32]()
+    slot.push(0)
+    mut tid: i32 = -1
+    unsafe:
+        tid = neolang_gpu_texture_create_init(gpu.handle, width, height, format, usage, data.as_ptr(), data.len as u64, slot.as_slice().as_ptr())
+    return GpuTexture(id: tid as u32, width: width, height: height, format: format, bindless: slot[0])
+
+fn texture_read(gpu: Gpu, tex: GpuTexture, mut dst: Vec[u8]) -> bool:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_gpu_texture_read(gpu.handle, tex.id, dst.as_slice().as_ptr(), dst.len as u64)
+    return ok != 0
+
+fn free_texture(gpu: Gpu, tex: GpuTexture):
+    unsafe:
+        neolang_gpu_texture_free(gpu.handle, tex.id)
+
+fn sampler_create(gpu: Gpu) -> GpuSampler:
+    mut slot = Vec[u32]()
+    slot.push(0)
+    mut sid: i32 = -1
+    unsafe:
+        sid = neolang_gpu_sampler_create(gpu.handle, slot.as_slice().as_ptr())
+    return GpuSampler(id: sid as u32, bindless: slot[0])
+
+fn free_sampler(gpu: Gpu, samp: GpuSampler):
+    unsafe:
+        neolang_gpu_sampler_free(gpu.handle, samp.id)
+
+# -- Surfaces -----------------------------------------------------------------------------
+
+fn surface_create(gpu: Gpu, native_view: i64, width: u32, height: u32) -> GpuSurface:
+    mut sh: i64 = 0
+    unsafe:
+        sh = neolang_gpu_surface_create(gpu.handle, native_view, width, height, -1)
+    return GpuSurface(handle: sh)
+
+fn surface_create_with_depth(gpu: Gpu, native_view: i64, width: u32, height: u32, depth_fmt: i32) -> GpuSurface:
+    mut sh: i64 = 0
+    unsafe:
+        sh = neolang_gpu_surface_create(gpu.handle, native_view, width, height, depth_fmt)
+    return GpuSurface(handle: sh)
+
+fn destroy_surface(surf: GpuSurface):
+    unsafe:
+        neolang_gpu_surface_destroy(surf.handle)
+
+# -- Scoped Recording (`with gpu.frame(...)`, `with gpu.submit_scope()`, `with gpu.render_*`)
+
+fn gpu_scope_exit(mut gpu: Gpu, kind: i32):
+    if kind == 1:
+        unsafe:
+            gpu.last_ticket = neolang_gpu_frame_end(gpu.handle)
+    else if kind == 2:
+        unsafe:
+            neolang_gpu_render_end(gpu.handle)
+
+fn frame(mut gpu: Gpu, surf: GpuSurface, width: u32, height: u32) -> i32:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_gpu_frame_begin(gpu.handle, surf.handle, width, height)
+    return ok
+
+fn submit_scope(mut gpu: Gpu) -> i32:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_gpu_submit_begin(gpu.handle)
+    return ok
+
+fn render_surface(mut gpu: Gpu, r: f32, g: f32, b: f32, a: f32) -> i32:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_gpu_render_begin_surface(gpu.handle, 1, r, g, b, a)
+    return ok
+
+fn render_texture(mut gpu: Gpu, tex: GpuTexture, r: f32, g: f32, b: f32, a: f32) -> i32:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_gpu_render_begin_texture(gpu.handle, tex.id, 1, r, g, b, a)
+    return ok
+
+fn dispatch(gpu: Gpu, cs: GpuShader, root_bytes: [u8], tx: u32, ty: u32, tz: u32):
+    unsafe:
+        neolang_gpu_dispatch(gpu.handle, cs.id, root_bytes.as_ptr(), root_bytes.len as u64, tx, ty, tz)
+
+fn barrier(gpu: Gpu):
+    unsafe:
+        neolang_gpu_barrier(gpu.handle)
+
+fn draw(gpu: Gpu, vs: GpuShader, fs: GpuShader, state_bits: u64, root_bytes: [u8], first_vertex: u32, vertex_count: u32):
+    unsafe:
+        neolang_gpu_draw(gpu.handle, vs.id, fs.id, state_bits, root_bytes.as_ptr(), root_bytes.len as u64, first_vertex, vertex_count)

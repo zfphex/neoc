@@ -57,7 +57,10 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
   Borrows CANNOT escape their lexical scope. They CANNOT be stored in structs, tables,
   globals, or detached tasks. Multi-statement borrows use an explicit `with place:` or
   `with mut place:` block (optionally with `as alias` and comma-separated multi-resource
-  headers such as `with ui.panel().pad(8), mut state.selection as sel:`).
+  headers such as `with ui.panel().pad(8), mut state.selection as sel:`). When `with mut
+  place as alias:` targets a local, struct field, or indexed element of an array, slice,
+  or `Vec[T]`, `alias` binds directly to `place`'s storage so mutations through `alias`
+  update `place` in-place for both aggregate and scalar types.
 ]
 
 #rule("mem.borrow.origin")[

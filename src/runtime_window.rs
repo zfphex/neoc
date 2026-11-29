@@ -346,6 +346,35 @@ mod imp {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_create_gpu(
+        title_ptr: *const u8,
+        title_len: i64,
+        width: i32,
+        height: i32,
+    ) -> i64 {
+        let title = if title_ptr.is_null() || title_len <= 0 {
+            "Neolang GPU"
+        } else {
+            unsafe {
+                let bytes = std::slice::from_raw_parts(title_ptr, title_len as usize);
+                std::str::from_utf8(bytes).unwrap_or("Neolang GPU")
+            }
+        };
+        let w = width.max(1);
+        let h = height.max(1);
+        let win = create_window(title, None, w, h, true, WindowStyle::Standard);
+        Box::into_raw(Box::new(win)) as usize as i64
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_native_handle(handle: i64) -> i64 {
+        if handle == 0 {
+            return 0;
+        }
+        unsafe { get_win(handle).handle() as i64 }
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn neolang_window_destroy(handle: i64) {
         if handle != 0 {
             let win = unsafe { Box::from_raw(handle as usize as *mut Pin<Box<Window>>) };
@@ -465,6 +494,19 @@ mod imp {
     #[unsafe(no_mangle)]
     pub extern "C" fn neolang_window_close(_handle: i64) {}
     #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_create_gpu(
+        _title_ptr: *const u8,
+        _title_len: i64,
+        _width: i32,
+        _height: i32,
+    ) -> i64 {
+        0
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_native_handle(_handle: i64) -> i64 {
+        0
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn neolang_window_destroy(_handle: i64) {}
 }
 
@@ -475,6 +517,8 @@ pub fn resolve_window_symbol(name: &str) -> Option<usize> {
     let addr = match name {
         "neolang_window_create" => neolang_window_create as *const () as usize,
         "neolang_window_create_titled" => neolang_window_create_titled as *const () as usize,
+        "neolang_window_create_gpu" => neolang_window_create_gpu as *const () as usize,
+        "neolang_window_native_handle" => neolang_window_native_handle as *const () as usize,
         "neolang_window_is_open" => neolang_window_is_open as *const () as usize,
         "neolang_window_poll_events" => neolang_window_poll_events as *const () as usize,
         "neolang_window_present" => neolang_window_present as *const () as usize,

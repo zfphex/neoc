@@ -90,8 +90,21 @@ ProfileStmt :
 #rule("builtins.math")[
   Hardware-accelerated math intrinsics are built in and callable either as free functions
   or via UFCS (`x.cos()`): `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sqrt`,
-  `pow`, and multi-return `sincos(x) -> (f64, f64)` computing sine and cosine
-  simultaneously.
+  `pow`, and multi-return `sincos(x) -> (T, T)` computing sine and cosine simultaneously.
+  All math intrinsics are polymorphic over `f32` and `f64` and preserve the operand's
+  floating-point precision (`f32 -> f32`, `f64 -> f64`).
+]
+
+#rule("builtins.as_bytes")[
+  `as_bytes(val) -> [u8]` (also callable via UFCS as `val.as_bytes()` and `slice.as_bytes()`)
+  returns a zero-copy read-only `[u8]` byte view of any POD value (primitives, payloadless
+  enums, `flags`, distinct wrappers over POD types, fixed-size `[T, N]` arrays of POD, and
+  structs whose fields are all POD and have no `@drop`), or of any slice `[T]` of a POD
+  element type:
+  - Calling `as_bytes` on a type containing heap handles, pointers, slices, `str`, or `@drop`
+    is a compile-time error.
+  - Because the returned `[u8]` slice is read-only and bounds-checked, `as_bytes` is memory-safe
+    and permitted in both `native` and `sandbox` profiles without `unsafe:`.
 ]
 
 == Built-In Testing and Assertions (`@test`, `assert`) #status("Core v1")
@@ -181,9 +194,12 @@ UnsafeStmt :
   `Ptr[T]` (and opaque `Ptr[void]`) is an 8-byte raw pointer available *only* in the
   `native` profile for crossing FFI boundaries:
   - Pointer arithmetic is NOT supported.
-  - Invoking any `extern:` function or obtaining a raw pointer via `slice.as_ptr()` /
-    `str.as_ptr()` MUST occur inside an `unsafe:` block.
+  - Invoking any `extern:` function, obtaining a raw pointer via `slice.as_ptr()` /
+    `str.as_ptr()`, or bridging a raw FFI buffer into a lexically scoped, bounds-checked
+    slice via `slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]` /
+    `slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]` MUST occur inside an
+    `unsafe:` block.
   - Idiomatic native libraries quarantine all `extern:` and `unsafe:` code inside a small
-    wrapper module exposing safe `@drop` structs so application and UI code remains 100%
-    safe and portable to the `sandbox` profile.
+    wrapper module exposing safe `@drop` structs and bounded slices so application and UI
+    code remains 100% safe and portable to the `sandbox` profile.
 ]

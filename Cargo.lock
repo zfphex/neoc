@@ -9,6 +9,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17ab85f84ca42c5ec520e6f3c9966ba1fd62909ce260f8837e248857d2560509"
 
 [[package]]
+name = "minmetal"
+version = "0.1.0"
+
+[[package]]
 name = "minwin"
 version = "0.1.0"
 
@@ -18,7 +22,15 @@ version = "0.1.0"
 dependencies = [
  "jzon",
  "minwin",
+ "noapi",
  "rustc-hash",
+]
+
+[[package]]
+name = "noapi"
+version = "0.1.0"
+dependencies = [
+ "minmetal",
 ]
 
 [[package]]

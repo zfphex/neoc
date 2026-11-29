@@ -326,8 +326,9 @@ SliceType :
     subtraction without allocation, with bounds checks.
   - `s.split_at(idx)` partitions a `mut [T]` into two provably disjoint mutable slices
     `(mut [T], mut [T])` safe for concurrent use in `parallel:` blocks.
-  - Table columns coerce to slices via `table.col.as_slice()`, acquiring a read or write
-    borrow on that column's access bit.
+  - Table columns, fixed-size arrays `[T, N]`, and `Vec[T]` borrow as `[T]` via
+    `.as_slice()` and as `mut [T]` via `.as_mut_slice()` (requiring a `mut` binding; on
+    table columns this acquires a read or write borrow on that column's access bit).
 ]
 
 #rule("types.slice.scope")[
@@ -377,9 +378,9 @@ SliceType :
   queues `Vec[Handle[T]]`) where SoA layout is unnecessary.
   - `Vec[T]` follows affine ownership and frees its backing buffer automatically on scope
     exit (`Drop`).
-  - `Vec[T]` coerces to a lexically scoped slice `[T]` or `mut [T]` via `.as_slice()`;
-    mutating capacity (`push`, `pop`, `reserve`, `clear`) is a compile-time error while a
-    slice borrow is live.
+  - `Vec[T]` borrows as a lexically scoped slice `[T]` via `.as_slice()` and as `mut [T]`
+    via `.as_mut_slice()` (requiring a `mut` binding); mutating capacity (`push`, `pop`,
+    `reserve`, `clear`) is a compile-time error while a slice borrow is live.
 ]
 
 #rule("types.table")[

@@ -1286,6 +1286,16 @@ pub struct CopyMove {
     pub ty: IrType,
 }
 
+#[inline]
+fn loc_conflicts(a: Loc, ty_a: IrType, b: Loc, ty_b: IrType) -> bool {
+    match (a, b) {
+        (Loc::Reg(ra), Loc::Reg(rb)) => {
+            ra == rb && TargetDesc::reg_class(ty_a) == TargetDesc::reg_class(ty_b)
+        }
+        _ => a == b,
+    }
+}
+
 /// Resolves simultaneous `(dst_i <- src_i)` assignments into an ordered sequence
 /// of non-clobbering moves, breaking cycles via `scratch_reg` (`PReg`).
 /// Zero heap allocations for <= 16 copies (99.99% of calls and block edges!).
@@ -1331,8 +1341,11 @@ pub fn resolve_parallel_copies(
         while stack_len > 0 {
             let mut found = None;
             for i in 0..stack_len {
-                let d = stack_buf[i].0;
-                if !stack_buf[..stack_len].iter().any(|&(_, s, _)| s == d) {
+                let (d, _, dty) = stack_buf[i];
+                if !stack_buf[..stack_len]
+                    .iter()
+                    .any(|&(_, s, sty)| loc_conflicts(s, sty, d, dty))
+                {
                     found = Some(i);
                     break;
                 }
@@ -1354,7 +1367,7 @@ pub fn resolve_parallel_copies(
                     ty,
                 });
                 for item in &mut stack_buf[..stack_len] {
-                    if item.1 == src {
+                    if loc_conflicts(item.1, item.2, src, ty) {
                         item.1 = scratch;
                     }
                 }
@@ -1365,10 +1378,11 @@ pub fn resolve_parallel_copies(
 
     let mut pending = overflow;
     while !pending.is_empty() {
-        if let Some(idx) = pending
-            .iter()
-            .position(|&(d, _, _)| !pending.iter().any(|&(_, s, _)| s == d))
-        {
+        if let Some(idx) = pending.iter().position(|&(d, _, dty)| {
+            !pending
+                .iter()
+                .any(|&(_, s, sty)| loc_conflicts(s, sty, d, dty))
+        }) {
             let (dst, src, ty) = pending.swap_remove(idx);
             out.push(CopyMove { dst, src, ty });
         } else {
@@ -1383,7 +1397,7 @@ pub fn resolve_parallel_copies(
                 ty,
             });
             for item in &mut pending {
-                if item.1 == src {
+                if loc_conflicts(item.1, item.2, src, ty) {
                     item.1 = scratch;
                 }
             }

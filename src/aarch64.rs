@@ -1990,7 +1990,17 @@ fn emit_arm64_inst(
         Op::SlotAddr(slot) => {
             let off = frame.slot_offsets[slot.0 as usize];
             let rd = dst_gp_reg(dst_loc, S0);
-            Arm64Enc::new(buf).add_imm(true, rd, Gpr::SP, off as u16, false);
+            let mut e = Arm64Enc::new(buf);
+            if off < 4096 {
+                e.add_imm(true, rd, Gpr::SP, off as u16, false);
+            } else {
+                let hi = (off >> 12) as u16;
+                let lo = (off & 0xFFF) as u16;
+                e.add_imm(true, rd, Gpr::SP, hi, true);
+                if lo != 0 {
+                    e.add_imm(true, rd, rd, lo, false);
+                }
+            }
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::DataAddr(did) => {

@@ -12,10 +12,12 @@ crate-type = ["lib", "cdylib"]
 rustc-hash = "2.1.3"
 jzon = "0.12"
 minwin = { path = "../minwin", optional = true }
+noapi = { path = "../noapi", optional = true }
 
 [features]
-default = ["window"]
+default = ["window", "gpu"]
 window = ["dep:minwin"]
+gpu = ["dep:noapi"]
 
 [[bin]]
 name = "ab_bench"

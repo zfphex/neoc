@@ -1,0 +1,71 @@
+# Native Metal 4 Spinning Triangle in Neolang (`use window` + `use gpu` + `use math` + `as_bytes`)
+
+use window
+use gpu
+use math
+
+@repr(c)
+struct Vertex:
+    pos: f32x3
+    color: f32x3
+
+@repr(c)
+struct DrawRoot:
+    vertices: u64
+    pad: u64
+    mvp: f32x4x4
+
+fn main() -> i32:
+    win = window_create_gpu("Neolang + noapi (Metal 4)", 800, 600)
+    mut g = gpu_create()
+    surf = g.surface_create(win.native_handle(), win.scaled_width() as u32, win.scaled_height() as u32)
+
+    msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct Vertex { packed_float3 pos; packed_float3 color; };\nstruct DrawRoot { device const Vertex* vertices; ulong pad; float4x4 mvp; };\nstruct VsOut { float4 pos [[position]]; float3 color; };\nvertex VsOut vs_main(constant DrawRoot& root [[buffer(0)]], uint vid [[vertex_id]]) {\n    Vertex v = root.vertices[vid];\n    VsOut o;\n    o.pos = root.mvp * float4(float3(v.pos), 1.0);\n    o.color = float3(v.color);\n    return o;\n}\nfragment float4 fs_main(VsOut in [[stage_in]]) { return float4(in.color, 1.0); }\n"
+
+    vs = g.shader_vertex("vs_main", msl)
+    fs = g.shader_fragment("fs_main", msl)
+
+    verts: [Vertex, 3] = [
+        Vertex(pos: f32x3(0.0, 0.6, 0.0), color: f32x3(1.0, 0.2, 0.2)),
+        Vertex(pos: f32x3(-0.6, -0.5, 0.0), color: f32x3(0.2, 1.0, 0.3)),
+        Vertex(pos: f32x3(0.6, -0.5, 0.0), color: f32x3(0.3, 0.4, 1.0)),
+    ]
+    vbuf = g.buffer_from_bytes(verts.as_bytes(), 16)
+
+    mut angle: f64 = 0.0
+    loop win.is_open():
+        win.poll_events()
+        if win.is_escape_pressed():
+            win.close()
+            break
+
+        w = win.scaled_width() as u32
+        h = win.scaled_height() as u32
+        aspect = (h as f32) / (w as f32)
+        s = sin(angle) as f32
+        c = cos(angle) as f32
+
+        root = DrawRoot(
+            vertices: vbuf.gpu_addr,
+            pad: 0,
+            mvp: f32x4x4(
+                c0: f32x4(c * aspect, s, 0.0, 0.0),
+                c1: f32x4(-s * aspect, c, 0.0, 0.0),
+                c2: f32x4(0.0, 0.0, 1.0, 0.0),
+                c3: f32x4(0.0, 0.0, 0.0, 1.0),
+            ),
+        )
+
+        with g.frame(surf, w, h):
+            with g.render_surface(0.05, 0.05, 0.07, 1.0):
+                g.draw(vs, fs, DRAW_OPAQUE, root.as_bytes(), 0, 3)
+
+        angle += 0.02
+        win.wait_for_vsync()
+
+    g.free_buffer(vbuf)
+    g.wait_idle()
+    destroy_surface(surf)
+    g.gpu_destroy()
+    win.destroy()
+    return 0

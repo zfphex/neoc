@@ -2340,6 +2340,7 @@ pub enum RegionOp {
 pub enum SliceOp {
     Len,
     AsPtr,
+    AsBytes,
     SplitAt,
     Fill,
     CopyFrom,
@@ -2433,6 +2434,11 @@ pub enum ResolvedCall {
     },
     /// Fixed-size array `.len()` -> `u64`
     ArrayLen(u64),
+    /// Zero-copy read-only byte view `as_bytes(val)` / `val.as_bytes()` -> `[u8]` for POD values.
+    AsBytes {
+        arg: ExprId,
+        arg_ty: TypeId,
+    },
     /// Fixed-size array `splat(val)` / `splat(val, N)` -> `[T, N]`
     ArraySplat(TypeId),
     /// Enum variant constructor `E.V(...)`
@@ -2975,6 +2981,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     #[inline]
     fn tmeta(&self, tid: TypeId) -> &TypeMeta {
         self.out.type_meta(self.index, tid)
+    }
+
+    fn is_pod_bytes_type(&self, tid: TypeId) -> bool {
+        if tid == TypeId::BOOL || tid.is_numeric() {
+            return true;
+        }
+        match &self.tmeta(tid).kind {
+            TypeKind::Enum(em) => !em.has_payload,
+            TypeKind::Flags(_) => true,
+            TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
+                self.is_pod_bytes_type(*underlying)
+            }
+            TypeKind::Array { elem, .. } => self.is_pod_bytes_type(*elem),
+            TypeKind::Struct(sm) => {
+                sm.drop_fn.is_none() && sm.fields.iter().all(|f| self.is_pod_bytes_type(f.ty))
+            }
+            _ => false,
+        }
     }
 
     fn intern_local_type(
@@ -4724,7 +4748,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         }
                     } else {
-                        *self.move_states = saved_moves;
+                        for (i, st) in saved_moves.into_iter().enumerate() {
+                            self.move_states[i] = st;
+                        }
                     }
                     ft
                 } else {
@@ -5775,6 +5801,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         return self.intern_local_type(TypeKind::Ptr(elem), 8, 8, true);
                     }
+                    "as_bytes" if arg_list.is_empty() => {
+                        if !self.is_pod_bytes_type(elem) {
+                            self.diags.error(
+                                span,
+                                "builtins.as_bytes",
+                                "`as_bytes` requires a POD element type without pointers or heap handles",
+                            );
+                            return TypeId::ERROR;
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: SliceOp::AsBytes,
+                        };
+                        return self.intern_local_slice(TypeId::U8, false);
+                    }
                     _ => {}
                 },
                 TypeKind::Primitive if recv_ty == TypeId::STR && mname == "as_ptr" && arg_list.is_empty() => {
@@ -5986,6 +6028,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsDebug(base);
                 return recv_ty;
             }
+            if mname == "as_bytes" && arg_list.is_empty() {
+                if !self.is_pod_bytes_type(recv_ty) {
+                    self.diags.error(
+                        span,
+                        "builtins.as_bytes",
+                        "`as_bytes` requires a POD value without pointers or heap handles",
+                    );
+                    return TypeId::ERROR;
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::AsBytes {
+                    arg: base,
+                    arg_ty: recv_ty,
+                };
+                return self.intern_local_slice(TypeId::U8, false);
+            }
             if let Some(op) = lookup_poly_math(mname) {
                 return self.check_poly_math_call(eid, op, Some((base, recv_ty)), &arg_list, span);
             }
@@ -6106,6 +6163,39 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let t = self.check_expr(arg_list[0].expr, None);
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinDebug;
                 return t;
+            }
+            if name == "as_bytes" && arg_list.len() == 1 {
+                let arg = arg_list[0].expr;
+                let t = self.check_expr(arg, None);
+                if let TypeKind::Slice { elem, .. } = self.tmeta(t).kind.clone() {
+                    if !self.is_pod_bytes_type(elem) {
+                        self.diags.error(
+                            span,
+                            "builtins.as_bytes",
+                            "`as_bytes` requires a POD element type without pointers or heap handles",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                        recv: arg,
+                        elem_ty: elem,
+                        op: SliceOp::AsBytes,
+                    };
+                    return self.intern_local_slice(TypeId::U8, false);
+                }
+                if !self.is_pod_bytes_type(t) {
+                    self.diags.error(
+                        span,
+                        "builtins.as_bytes",
+                        "`as_bytes` requires a POD value without pointers or heap handles",
+                    );
+                    return TypeId::ERROR;
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::AsBytes {
+                    arg,
+                    arg_ty: t,
+                };
+                return self.intern_local_slice(TypeId::U8, false);
             }
             // `Region(cap)` constructor (`mem.region`) and `sincos(x) -> (f64, f64)` intrinsic
             if name == "Region" {
@@ -6759,7 +6849,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let saved_moves = self.move_states.clone();
             let tt = self.check_block(then_stmts, expected);
             let then_moves = self.move_states.clone();
-            *self.move_states = saved_moves;
+            for (i, st) in saved_moves.into_iter().enumerate() {
+                self.move_states[i] = st;
+            }
 
             let et = if else_stmts.len > 0 {
                 self.check_block(else_stmts, expected.or(Some(tt)))
