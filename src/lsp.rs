@@ -1431,7 +1431,9 @@ fn hover_from_resolved_field(
         ResolvedField::SliceLen => Some("```neolang\n(property) len: u64\n```".into()),
         ResolvedField::ArrayLen(n) => Some(format!("```neolang\n(property) len: u64  // = {n}\n```")),
         ResolvedField::TableCount => Some("```neolang\n(property) count: i64\n```".into()),
-        ResolvedField::TableRows => Some("```neolang\n(property) rows: Range[i64]\n```".into()),
+        ResolvedField::TableRows | ResolvedField::TableRowSlice | ResolvedField::ZipIter => {
+            Some("```neolang\n(property) rows: Range[i64]\n```".into())
+        }
         ResolvedField::TableCol { col_ty, col_idx, .. } => Some(format!(
             "```neolang\n(table column #{col_idx}) {field_name}: [{}]\n```",
             format_type(index, Some(typed), col_ty)

@@ -3247,3 +3247,244 @@ fn main() -> i32:
     let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
     assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 42 + 10 + 0 + 8);
 }
+
+#[test]
+fn test_view_composition() {
+    let src = r#"
+struct Entity:
+    px: i32
+    py: i32
+    vx: i32
+    color: u32
+
+view PosView:
+    mut px: i32
+    py: i32
+
+view Renderable:
+    ..PosView
+    mut color: u32
+
+fn step_and_tint(v: Renderable):
+    loop i in v.rows:
+        v.px[i] = v.px[i] + v.py[i]
+        v.color[i] = v.color[i] + 1
+
+fn main() -> i32:
+    mut tbl = Table[Entity]()
+    tbl.push(Entity(10, 5, 1, 100))
+    tbl.push(Entity(20, 7, 2, 200))
+    step_and_tint(tbl)
+    return tbl.px[0] + tbl.px[1] + (tbl.color[0] as i32) + (tbl.color[1] as i32)
+"#;
+    let prog = compile_source("view_compose.neo", src, CompileOptions::default()).unwrap();
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 15 + 27 + 101 + 201);
+
+    // Cycle rejection
+    expect_error_rule(
+        "view A:\n    ..B\n    x: i32\nview B:\n    ..A\n    y: i32\nfn main():\n    return\n",
+        "data.view.compose",
+    );
+    // Conflicting column types when composing
+    expect_error_rule(
+        "view A:\n    x: i32\nview B:\n    ..A\n    x: f32\nfn main():\n    return\n",
+        "data.view.compose",
+    );
+}
+
+#[test]
+fn test_packed_table_fields() {
+    let src = r#"
+@simd
+struct Rect:
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+
+struct UiNode:
+    @packed bounds: Rect
+    z: i32
+
+fn main() -> i32:
+    mut t = Table[UiNode]()
+    t.push(UiNode(Rect(1.0, 2.0, 10.0, 20.0), 1))
+    t.push(UiNode(Rect(3.0, 4.0, 30.0, 40.0), 2))
+    offset = Rect(5.0, 5.0, 0.0, 0.0)
+    t.bounds[0] = t.bounds[0] + offset
+    b0 = t.bounds[0]
+    b1 = t.bounds[1]
+    return (b0.x + b0.y + b1.w) as i32 + t.z[1]
+"#;
+    let prog = compile_source("packed_table.neo", src, CompileOptions::default()).unwrap();
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 6 + 7 + 30 + 2);
+
+    // Dotted sub-column access on a `@packed` column is a compile-time error
+    expect_error_rule(
+        "@simd\nstruct Rect:\n    x: f32\n    y: f32\n    w: f32\n    h: f32\nstruct Node:\n    @packed bounds: Rect\nfn main():\n    mut t = Table[Node]()\n    v = t.bounds.x[0]\n",
+        "data.table.packed",
+    );
+    // `@packed` on a scalar field is a compile-time error
+    expect_error_rule(
+        "struct Bad:\n    @packed x: i32\nfn main():\n    return\n",
+        "data.table.packed",
+    );
+}
+
+#[test]
+fn test_table_row_subranges() {
+    let src = r#"
+struct Item:
+    val: i32
+
+view ValView:
+    mut val: i32
+
+fn bump_view(v: ValView, s: u32, e: u32):
+    simd loop i in v.rows[s..e]:
+        v.val[i] = v.val[i] + 10
+
+fn main() -> i32:
+    mut t = Table[Item]()
+    loop k in 0..10:
+        t.push(Item(k as i32))
+    # Only rows [2..7) get +10 via simd loop on view.rows[s..e]
+    bump_view(t, 2, 7)
+    # Only rows [5..9) get +100 via par loop on t.rows[5..9]
+    par loop i in t.rows[5..9]:
+        t.val[i] = t.val[i] + 100
+    # Expected:
+    # 0: 0, 1: 1, 2: 12, 3: 13, 4: 14, 5: 115, 6: 116, 7: 107, 8: 108, 9: 9
+    mut sum = 0
+    loop i in t.rows:
+        sum += t.val[i]
+    return sum
+"#;
+    let prog = compile_source("row_subranges.neo", src, CompileOptions::default()).unwrap();
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 45 + 50 + 400);
+
+    // Out-of-bounds sub-range must trap
+    let oob_src = r#"
+struct Item:
+    val: i32
+fn main() -> i32:
+    mut t = Table[Item]()
+    t.push(Item(1))
+    loop i in t.rows[0..5]:
+        t.val[i] = 2
+    return 0
+"#;
+    let (p, ir) = compile_source_with_ir("row_oob.neo", oob_src, CompileOptions::default()).unwrap();
+    let res = interp_program_with_rodata(&ir, &p.rodata, p.index.entry_fn.unwrap().0 as usize, &[]);
+    assert!(res.is_err(), "out-of-bounds t.rows[0..5] must trap");
+}
+
+#[test]
+fn test_zipped_simd_loop() {
+    let src = r#"
+struct A:
+    x: i32
+
+struct B:
+    y: i32
+
+fn main() -> i32:
+    mut a = Table[A]()
+    mut b = Table[B]()
+    loop k in 0..16:
+        a.push(A(k as i32))
+        b.push(B((k as i32) * 2))
+    simd loop i in zip(a.rows, b.rows):
+        a.x[i] = a.x[i] + b.y[i]
+    mut sum = 0
+    loop i in a.rows:
+        sum += a.x[i]
+    return sum
+"#;
+    let prog = compile_source("zip_simd.neo", src, CompileOptions::default()).unwrap();
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    // sum_{k=0..15} 3*k = 3 * 120 = 360
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 360);
+
+    // Mismatched lengths in zip(...) must trap before the loop
+    let mismatch_src = r#"
+struct A:
+    x: i32
+fn main() -> i32:
+    mut a = Table[A]()
+    mut b = Table[A]()
+    a.push(A(1))
+    a.push(A(2))
+    b.push(A(3))
+    simd loop i in zip(a.rows, b.rows):
+        a.x[i] = a.x[i] + b.x[i]
+    return 0
+"#;
+    let (p, ir) = compile_source_with_ir("zip_mismatch.neo", mismatch_src, CompileOptions::default()).unwrap();
+    let res = interp_program_with_rodata(&ir, &p.rodata, p.index.entry_fn.unwrap().0 as usize, &[]);
+    assert!(res.is_err(), "zip(...) with mismatched lengths must trap");
+
+    // Calling zip(...) outside simd loop is a compile-time error
+    expect_error_rule(
+        "fn main():\n    x = zip(1, 2)\n",
+        "data.simd-loop",
+    );
+}
+
+#[test]
+fn test_par_loop_collect() {
+    let src = r#"
+struct Row:
+    v: i32
+
+fn main() -> i32:
+    mut src = Table[Row]()
+    loop k in 0..64:
+        src.push(Row(k as i32))
+
+    mut out_vec = Vec[i32]()
+    par loop i in src.rows with collect(out_vec):
+        if src.v[i] % 2 == 0:
+            out_vec.push(src.v[i])
+
+    mut out_tbl = Table[Row]()
+    par loop i in src.rows with collect(out_tbl):
+        if src.v[i] % 4 == 0:
+            out_tbl.push(Row(src.v[i]))
+
+    # Verify deterministic ordering and exact sums
+    mut vsum = 0
+    mut ordered = 1
+    mut prev = -1
+    loop k in 0..out_vec.len:
+        cur = out_vec[k]
+        if cur <= prev:
+            ordered = 0
+        prev = cur
+        vsum += cur
+
+    mut tsum = 0
+    loop i in out_tbl.rows:
+        tsum += out_tbl.v[i]
+
+    return vsum + tsum + ordered
+"#;
+    let prog = compile_source("par_collect.neo", src, CompileOptions::default()).unwrap();
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    // even 0..64: 2 * (31*32/2) = 992; mult of 4 0..64: 4 * (15*16/2) = 480; ordered = 1 => 1473
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 992 + 480 + 1);
+
+    // Reading out.len inside par loop with collect(out) must fail
+    expect_error_rule(
+        "fn main():\n    mut out = Vec[i32]()\n    par loop i in 0..10 with collect(out):\n        n = out.len\n        out.push(n as i32)\n",
+        "conc.parloop.collect",
+    );
+    // Non-Vec/Table collect target must fail
+    expect_error_rule(
+        "fn main():\n    mut x = 0\n    par loop i in 0..10 with collect(x):\n        return\n",
+        "conc.parloop.collect",
+    );
+}

@@ -661,6 +661,11 @@ impl<'a> TokCursor<'a> {
             if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
                 break;
             }
+            let mut fattrs = Vec::new();
+            while self.peek() == TokKind::At {
+                self.parse_attr_line(&mut fattrs);
+                self.skip_newlines();
+            }
             let (fname, fstart) = self.expect_ident("types.struct.layout")?;
             self.expect(TokKind::Colon, "types.struct.layout")?;
             let fty = self.parse_type_ref()?;
@@ -679,6 +684,7 @@ impl<'a> TokCursor<'a> {
                 fend = Span::new(self.file, d_start, d_end);
             }
             fields.push(StructFieldDecl {
+                attrs: fattrs,
                 name: fname,
                 ty: fty,
                 default_span,
@@ -817,11 +823,19 @@ impl<'a> TokCursor<'a> {
         self.expect(TokKind::Colon, "data.view.structural")?;
         self.skip_newlines();
         self.expect(TokKind::Indent, "data.view.structural")?;
+        let mut embeds = Vec::new();
         let mut fields = Vec::new();
         while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
             self.skip_newlines();
             if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
                 break;
+            }
+            if self.peek() == TokKind::DotDot {
+                let dd_sp = self.bump().1;
+                let (base_name, b_sp) = self.expect_ident("data.view.compose")?;
+                embeds.push((base_name, dd_sp.merge(b_sp)));
+                self.skip_newlines();
+                continue;
             }
             let mut_sp = if self.peek() == TokKind::KwMut {
                 Some(self.bump().1)
@@ -850,6 +864,7 @@ impl<'a> TokCursor<'a> {
         Some(ViewHeader {
             attrs,
             name,
+            embeds,
             fields,
             span: start.merge(end),
         })
@@ -1895,6 +1910,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     "max" => ReduceOp::Max,
                     "bit_or" => ReduceOp::BitOr,
                     "bit_and" => ReduceOp::BitAnd,
+                    "collect" => ReduceOp::Collect,
                     other => {
                         self.diags.error(
                             op_sp,

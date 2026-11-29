@@ -143,6 +143,7 @@ pub enum CallableKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructFieldDecl {
+    pub attrs: Vec<Attr>,
     pub name: SymId,
     pub ty: TypeRef,
     /// Optional raw byte span of the default expression (parsed in Pass 1.5/const-eval).
@@ -203,6 +204,7 @@ pub struct ViewFieldDecl {
 pub struct ViewHeader {
     pub attrs: Vec<Attr>,
     pub name: SymId,
+    pub embeds: Vec<(SymId, Span)>,
     pub fields: Vec<ViewFieldDecl>,
     pub span: Span,
 }
@@ -586,6 +588,7 @@ pub enum ReduceOp {
     Max,
     BitOr,
     BitAnd,
+    Collect,
 }
 
 #[derive(Clone, Copy, Debug)]

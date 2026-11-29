@@ -130,6 +130,7 @@ pub struct StructFieldMeta {
     pub ty: TypeId,
     pub offset: u32,
     pub decl_index: u32,
+    pub is_packed: bool,
     pub default_val: Option<ConstVal>,
     pub default_span: Option<Span>,
 }
@@ -564,18 +565,25 @@ impl ProgramIndex {
             }
         }
         self.recompute_distinct_and_array_layouts();
+        let view_decls: FxHashMap<SymId, &ViewHeader> = items
+            .iter()
+            .filter_map(|it| match it {
+                TopItem::View(v) => Some((v.name, v)),
+                _ => None,
+            })
+            .collect();
+        let mut resolved_views: FxHashMap<SymId, Vec<ViewColMeta>> = FxHashMap::default();
+        let mut visiting_views: Vec<SymId> = Vec::new();
         for item in items {
             if let TopItem::View(v) = item {
+                let cols = self.resolve_view_cols(
+                    v.name,
+                    &view_decls,
+                    &mut resolved_views,
+                    &mut visiting_views,
+                    diags,
+                );
                 let tid = self.type_by_name[&v.name];
-                let mut cols = Vec::with_capacity(v.fields.len());
-                for vf in &v.fields {
-                    let fty = self.resolve_type_ref(&vf.ty, diags);
-                    cols.push(ViewColMeta {
-                        path: vf.path.clone(),
-                        ty: fty,
-                        is_mut: vf.is_mut,
-                    });
-                }
                 let size = 8 + (cols.len() as u32) * 8;
                 let meta = &mut self.types[tid.0 as usize];
                 meta.size = size;
@@ -1301,11 +1309,23 @@ impl ProgramIndex {
                     })
                     .map(|(_, cv)| cv)
             });
+            let is_packed = has_attr_arg(&f.attrs, &self.interner, "packed", None);
+            if is_packed
+                && !matches!(self.type_meta(fty).kind, TypeKind::Struct(_))
+                && fty != TypeId::ERROR
+            {
+                diags.error(
+                    f.span,
+                    "data.table.packed",
+                    "`@packed` can only be applied to nested `struct` fields",
+                );
+            }
             fields.push(StructFieldMeta {
                 name: f.name,
                 ty: fty,
                 offset: 0,
                 decl_index: i as u32,
+                is_packed,
                 default_val,
                 default_span: f.default_span,
             });
@@ -1611,6 +1631,77 @@ impl ProgramIndex {
         self.resolve_array_len_with(alen, span, &self.interner, diags)
     }
 
+    fn resolve_view_cols(
+        &mut self,
+        name: SymId,
+        view_decls: &FxHashMap<SymId, &ViewHeader>,
+        resolved: &mut FxHashMap<SymId, Vec<ViewColMeta>>,
+        visiting: &mut Vec<SymId>,
+        diags: &mut DiagBag,
+    ) -> Vec<ViewColMeta> {
+        if let Some(cols) = resolved.get(&name) {
+            return cols.clone();
+        }
+        let Some(&v) = view_decls.get(&name) else {
+            return Vec::new();
+        };
+        visiting.push(name);
+        let mut cols: Vec<ViewColMeta> = Vec::new();
+        let mut merge_col = |c: ViewColMeta, span: Span, diags: &mut DiagBag| {
+            if let Some(existing) = cols.iter_mut().find(|e| e.path == c.path) {
+                if existing.ty != c.ty && existing.ty != TypeId::ERROR && c.ty != TypeId::ERROR {
+                    diags.error(
+                        span,
+                        "data.view.compose",
+                        "conflicting column types when composing `view`",
+                    );
+                }
+                existing.is_mut |= c.is_mut;
+            } else {
+                cols.push(c);
+            }
+        };
+        for &(base_name, esp) in &v.embeds {
+            if visiting.contains(&base_name) {
+                let bname = self.interner.resolve(base_name).to_string();
+                diags.error(
+                    esp,
+                    "data.view.compose",
+                    format!("cyclic `view` composition involving `{bname}`"),
+                );
+                continue;
+            }
+            if !view_decls.contains_key(&base_name) {
+                let bname = self.interner.resolve(base_name).to_string();
+                diags.error(
+                    esp,
+                    "data.view.compose",
+                    format!("unknown `view` `{bname}` in `..{bname}`"),
+                );
+                continue;
+            }
+            let base_cols = self.resolve_view_cols(base_name, view_decls, resolved, visiting, diags);
+            for bc in base_cols {
+                merge_col(bc, esp, diags);
+            }
+        }
+        for vf in &v.fields {
+            let fty = self.resolve_type_ref(&vf.ty, diags);
+            merge_col(
+                ViewColMeta {
+                    path: vf.path.clone(),
+                    ty: fty,
+                    is_mut: vf.is_mut,
+                },
+                vf.span,
+                diags,
+            );
+        }
+        visiting.pop();
+        resolved.insert(name, cols.clone());
+        cols
+    }
+
     pub fn resolve_type_ref(&mut self, tr: &TypeRef, diags: &mut DiagBag) -> TypeId {
         match &tr.kind {
             TypeRefKind::Named(sym) => {
@@ -1791,7 +1882,16 @@ impl ProgramIndex {
         if let TypeKind::Struct(sm) = &self.type_meta(ty).kind {
             for f in &sm.fields {
                 prefix.push(f.name);
-                self.flatten_table_columns(f.ty, base_offset + f.offset, prefix, out);
+                if f.is_packed {
+                    out.push(FlatCol {
+                        path: prefix.clone(),
+                        ty: f.ty,
+                        struct_offset: base_offset + f.offset,
+                        elem_size: self.type_meta(f.ty).size,
+                    });
+                } else {
+                    self.flatten_table_columns(f.ty, base_offset + f.offset, prefix, out);
+                }
                 prefix.pop();
             }
         } else {
@@ -2523,6 +2623,8 @@ pub enum ResolvedField {
     ArrayLen(u64),
     TableCount,
     TableRows,
+    TableRowSlice,
+    ZipIter,
     TableCol {
         tbl_ty: TypeId,
         col_idx: u16,
@@ -3316,6 +3418,183 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         last_ty
     }
 
+    fn check_collect_uses_stmts(&mut self, stmts: IdRange, collects: &[LocalId]) {
+        for i in 0..stmts.len as usize {
+            let sid = self.ast.stmt_ids[stmts.start as usize + i];
+            match self.ast.stmt(sid).kind {
+                StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) => {
+                    self.check_collect_uses_expr(init, collects);
+                }
+                StmtKind::Assign { target, value, .. } => {
+                    self.check_collect_uses_expr(target, collects);
+                    self.check_collect_uses_expr(value, collects);
+                }
+                StmtKind::MultiAssign { values, .. } | StmtKind::Return(values) => {
+                    for j in 0..values.len as usize {
+                        let e = self.ast.expr_ids[values.start as usize + j];
+                        self.check_collect_uses_expr(e, collects);
+                    }
+                }
+                StmtKind::LoopInfinite { body } | StmtKind::Unsafe { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
+                    self.check_collect_uses_stmts(body, collects);
+                }
+                StmtKind::LoopCond { cond, body } => {
+                    self.check_collect_uses_expr(cond, collects);
+                    self.check_collect_uses_stmts(body, collects);
+                }
+                StmtKind::LoopFor { iter, filter, body, .. }
+                | StmtKind::ParLoop { iter, filter, body, .. } => {
+                    self.check_collect_uses_expr(iter, collects);
+                    if let Some(f) = filter {
+                        self.check_collect_uses_expr(f, collects);
+                    }
+                    self.check_collect_uses_stmts(body, collects);
+                }
+                StmtKind::With { expr, body, .. } => {
+                    self.check_collect_uses_expr(expr, collects);
+                    self.check_collect_uses_stmts(body, collects);
+                }
+                StmtKind::Break | StmtKind::Continue => {}
+                StmtKind::Defer(e) => self.check_collect_uses_expr(e, collects),
+            }
+        }
+    }
+
+    fn check_collect_uses_expr(&mut self, eid: ExprId, collects: &[LocalId]) {
+        let span = self.ast.expr(eid).span;
+        match self.ast.expr(eid).kind {
+            ExprKind::Ident(_) => {
+                if let Some(lid) = self.out.expr_locals[eid.0 as usize] {
+                    if collects.contains(&lid) {
+                        self.diags.error(
+                            span,
+                            "conc.parloop.collect",
+                            "`collect` target may only be used with `.push(...)` inside `par loop`",
+                        );
+                    }
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
+                let is_allowed_push = matches!(
+                    self.out.call_targets[eid.0 as usize],
+                    ResolvedCall::VecMethod { op: VecOp::Push, .. }
+                        | ResolvedCall::TableMethod { op: TableOp::Push, .. }
+                );
+                if !is_allowed_push {
+                    self.check_collect_uses_expr(callee, collects);
+                }
+                for j in 0..args.len as usize {
+                    let a = self.ast.call_args[args.start as usize + j].expr;
+                    self.check_collect_uses_expr(a, collects);
+                }
+            }
+            ExprKind::Field(base, _)
+            | ExprKind::Unary(_, base)
+            | ExprKind::Try(base)
+            | ExprKind::Cast(base, _)
+            | ExprKind::Paren(base)
+            | ExprKind::Spawn(base) => {
+                self.check_collect_uses_expr(base, collects);
+            }
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::OrElse(a, b) => {
+                self.check_collect_uses_expr(a, collects);
+                self.check_collect_uses_expr(b, collects);
+            }
+            ExprKind::OrReturn(a, b) => {
+                self.check_collect_uses_expr(a, collects);
+                if let Some(be) = b {
+                    self.check_collect_uses_expr(be, collects);
+                }
+            }
+            ExprKind::OrElseBlock(a, b) => {
+                self.check_collect_uses_expr(a, collects);
+                self.check_collect_uses_stmts(b, collects);
+            }
+            ExprKind::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => {
+                self.check_collect_uses_expr(cond, collects);
+                self.check_collect_uses_stmts(then_stmts, collects);
+                self.check_collect_uses_stmts(else_stmts, collects);
+            }
+            ExprKind::IfLet {
+                scrutinee,
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                self.check_collect_uses_expr(scrutinee, collects);
+                self.check_collect_uses_stmts(then_stmts, collects);
+                self.check_collect_uses_stmts(else_stmts, collects);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_collect_uses_expr(scrutinee, collects);
+                for j in 0..arms.len as usize {
+                    let arm = self.ast.match_arms[arms.start as usize + j];
+                    if let Some(g) = arm.guard {
+                        self.check_collect_uses_expr(g, collects);
+                    }
+                    self.check_collect_uses_stmts(arm.body, collects);
+                }
+            }
+            ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
+                for j in 0..es.len as usize {
+                    let e = self.ast.expr_ids[es.start as usize + j];
+                    self.check_collect_uses_expr(e, collects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_zip_iter(&mut self, iter: ExprId, is_simd: bool, span: Span) -> Option<TypeId> {
+        let ExprKind::Call { callee, args, .. } = self.ast.expr(iter).kind else {
+            return None;
+        };
+        let ExprKind::Ident(sym) = self.ast.expr(callee).kind else {
+            return None;
+        };
+        if self.interner.resolve_sym(sym) != "zip" {
+            return None;
+        }
+        if !is_simd {
+            self.diags.error(
+                span,
+                "data.simd-loop",
+                "`zip(...)` is only valid in `simd loop` or `par simd loop`",
+            );
+        }
+        let astart = args.start as usize;
+        let alen = args.len as usize;
+        if alen < 2 {
+            self.diags.error(
+                span,
+                "data.simd-loop",
+                "`zip(...)` requires at least two iterator sources",
+            );
+        }
+        for i in 0..alen {
+            let arg_e = self.ast.call_args[astart + i].expr;
+            let aty = self.check_expr(arg_e, None);
+            let ok = matches!(
+                self.out.field_targets[arg_e.0 as usize],
+                ResolvedField::TableRows | ResolvedField::TableRowSlice
+            ) || matches!(self.tmeta(aty).kind, TypeKind::Slice { .. });
+            if !ok {
+                self.diags.error(
+                    self.ast.expr(arg_e).span,
+                    "data.simd-loop",
+                    "`zip(...)` arguments must be `Table.rows`, `view.rows`, row sub-ranges, or slices",
+                );
+            }
+        }
+        self.out.expr_types[iter.0 as usize] = TypeId::U32;
+        self.out.field_targets[iter.0 as usize] = ResolvedField::ZipIter;
+        Some(TypeId::U32)
+    }
+
     fn begin_simd_plan(
         &mut self,
         var_lid: LocalId,
@@ -3326,7 +3605,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     ) -> Option<ActiveSimdLoop> {
         let valid_iter = matches!(
             self.out.field_targets[iter.0 as usize],
-            ResolvedField::TableRows
+            ResolvedField::TableRows | ResolvedField::TableRowSlice | ResolvedField::ZipIter
         ) || matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. })
             || matches!(
                 self.ast.expr(iter).kind,
@@ -3908,10 +4187,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "nested loops are forbidden inside `simd loop`",
                     );
                 }
-                let iter_ty = self.check_expr(*iter, None);
+                let iter_ty = self
+                    .check_zip_iter(*iter, *is_simd, span)
+                    .unwrap_or_else(|| self.check_expr(*iter, None));
                 let is_table_rows = matches!(
                     self.out.field_targets[iter.0 as usize],
                     ResolvedField::TableRows
+                        | ResolvedField::TableRowSlice
+                        | ResolvedField::ZipIter
                 );
                 let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
                 let is_range = matches!(self.ast.expr(*iter).kind, ExprKind::Binary(BinOp::Range, ..));
@@ -3919,7 +4202,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.diags.error(
                         span,
                         "data.simd-loop",
-                        "`simd loop` must iterate over `Table.rows`, `view.rows`, or a slice",
+                        "`simd loop` must iterate over `Table.rows`, `view.rows`, row sub-ranges, `zip(...)`, or a slice",
                     );
                 }
                 let elem_ty = match &self.tmeta(iter_ty).kind {
@@ -4116,10 +4399,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "`par simd loop` requires a single loop target, not a 2D tuple",
                     );
                 }
-                let iter_ty = self.check_expr(*iter, None);
+                let iter_ty = self
+                    .check_zip_iter(*iter, *is_simd, span)
+                    .unwrap_or_else(|| self.check_expr(*iter, None));
                 let is_table_rows = matches!(
                     self.out.field_targets[iter.0 as usize],
                     ResolvedField::TableRows
+                        | ResolvedField::TableRowSlice
+                        | ResolvedField::ZipIter
                 );
                 let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
                 let is_range = matches!(self.ast.expr(*iter).kind, ExprKind::Binary(BinOp::Range, ..));
@@ -4127,7 +4414,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.diags.error(
                         span,
                         "data.simd-loop",
-                        "`par simd loop` must iterate over `Table.rows`, `view.rows`, or a slice",
+                        "`par simd loop` must iterate over `Table.rows`, `view.rows`, row sub-ranges, `zip(...)`, or a slice",
                     );
                 }
                 let elem_ty = match self.tmeta(iter_ty).kind {
@@ -4142,18 +4429,41 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 };
-                // Collect declared reduction locals (`conc.parloop.reduce`).
+                // Collect declared reduction and `collect` locals (`conc.parloop.reduce`, `conc.parloop.collect`).
                 let mut red_locals: Vec<LocalId> = Vec::new();
+                let mut collect_locals: Vec<LocalId> = Vec::new();
                 for red in &self.ast.reductions[reductions.as_usize()] {
                     if let Some(rlid) = self.lookup_local(red.var) {
-                        if !self.out.locals[rlid.0 as usize].is_mut {
-                            self.diags.error(
-                                red.span,
-                                "conc.parloop.reduce",
-                                "reduction target variable must be declared `mut`",
-                            );
+                        let is_mut = self.out.locals[rlid.0 as usize].is_mut;
+                        let rty = self.out.locals[rlid.0 as usize].ty;
+                        if red.op == ReduceOp::Collect {
+                            if !is_mut {
+                                self.diags.error(
+                                    red.span,
+                                    "conc.parloop.collect",
+                                    "`collect` target variable must be declared `mut`",
+                                );
+                            }
+                            if !matches!(self.tmeta(rty).kind, TypeKind::Vec(_) | TypeKind::Table(_))
+                                && rty != TypeId::ERROR
+                            {
+                                self.diags.error(
+                                    red.span,
+                                    "conc.parloop.collect",
+                                    "`collect` target must be a `Vec[T]` or `Table[T]`",
+                                );
+                            }
+                            collect_locals.push(rlid);
+                        } else {
+                            if !is_mut {
+                                self.diags.error(
+                                    red.span,
+                                    "conc.parloop.reduce",
+                                    "reduction target variable must be declared `mut`",
+                                );
+                            }
+                            red_locals.push(rlid);
                         }
-                        red_locals.push(rlid);
                     } else {
                         self.diags.error(
                             red.span,
@@ -4192,7 +4502,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.move_states.push(MoveState::Live);
                 self.out.stmt_locals[sid.0 as usize] = Some(vlid);
                 self.scopes.push((*var, vlid));
-                let prev_simd = if *is_simd {
+                let prev_simd = if *is_simd && collect_locals.is_empty() {
                     self.simd_loop_depth += 1;
                     self.begin_simd_plan(vlid, *iter, iter_ty, true, &red_locals)
                 } else {
@@ -4202,16 +4512,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.check_expr(*f, Some(TypeId::BOOL));
                 }
                 self.check_block(*body, None);
-                if *is_simd {
+                if *is_simd && collect_locals.is_empty() {
                     self.simd_loop_depth -= 1;
                     self.finish_simd_plan(sid, prev_simd);
+                }
+                if !collect_locals.is_empty() {
+                    self.check_collect_uses_stmts(*body, &collect_locals);
                 }
                 // `conc.parloop.disjoint`: reject mutation of outer `mut` locals not in `reductions`!
                 for &bsid in &self.ast.stmt_ids[body.as_usize()] {
                     if let StmtKind::Assign { target, .. } = self.ast.stmt(bsid).kind {
                         if let ExprKind::Ident(_) = self.ast.expr(target).kind {
                             if let Some(alid) = self.out.stmt_locals[bsid.0 as usize] {
-                                if alid.0 < outer_local_limit && !red_locals.contains(&alid) {
+                                if alid.0 < outer_local_limit
+                                    && !red_locals.contains(&alid)
+                                    && !collect_locals.contains(&alid)
+                                {
                                     self.diags.error(
                                         self.ast.stmt(bsid).span,
                                         "conc.parloop.disjoint",
@@ -4662,6 +4978,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let bty = self.check_expr(*base, None);
                 // Table / View column indexing: `t.col[i]` or `v.col[i]`!
                 let res = match self.out.field_targets[base.0 as usize] {
+                    ResolvedField::TableRows => {
+                        if let ExprKind::Binary(BinOp::Range, lo, hi) = self.ast.expr(*idx).kind {
+                            self.check_expr(lo, Some(TypeId::U32));
+                            self.check_expr(hi, Some(TypeId::U32));
+                            self.out.field_targets[eid.0 as usize] = ResolvedField::TableRowSlice;
+                            TypeId::U32
+                        } else {
+                            self.check_expr(*idx, None);
+                            self.diags.error(
+                                span,
+                                "data.table.access",
+                                "`.rows` can only be sliced with a range `start..end`",
+                            );
+                            TypeId::ERROR
+                        }
+                    }
                     ResolvedField::TableCol {
                         col_idx, col_ty, ..
                     }
@@ -5313,6 +5645,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
 
         let bty = self.check_expr(base, None);
+        if matches!(
+            self.out.field_targets[base.0 as usize],
+            ResolvedField::TableCol { .. } | ResolvedField::ViewCol { .. }
+        ) {
+            self.diags.error(
+                span,
+                "data.table.packed",
+                "cannot access dotted sub-column on a `@packed` column; index the column first (`t.col[i].field`)",
+            );
+            return TypeId::ERROR;
+        }
         let found_res: Option<(ResolvedField, TypeId)> = match &self.tmeta(bty).kind {
             TypeKind::Struct(sm) => {
                 if let Some(f) = sm.fields.iter().find(|f| f.name == field_sym) {
@@ -6263,6 +6606,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 return TypeId::VOID;
             }
             // Built-in I/O & Debug (`builtins.io`)
+            if name == "zip" {
+                self.diags.error(
+                    span,
+                    "data.simd-loop",
+                    "`zip(...)` is only valid as the iterator of `simd loop` or `par simd loop`",
+                );
+                return TypeId::ERROR;
+            }
             if name == "print" || name == "write" {
                 if self.simd_loop_depth > 0 {
                     self.diags.error(

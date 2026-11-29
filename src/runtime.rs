@@ -24,6 +24,7 @@ pub enum RuntimeFn {
     VecPop,
     VecReserve,
     VecClear,
+    VecAppend,
     VecDrop,
 
     // Map[K, V]
@@ -44,6 +45,7 @@ pub enum RuntimeFn {
 
     // Table[T] (SoA, 64B-aligned, SIMD-padded, lazy slot map)
     TableNew,
+    TableCloneEmpty,
     TableReserve,
     TableClear,
     TablePushRow,
@@ -118,6 +120,7 @@ impl RuntimeFn {
             Self::VecPop => rt_vec_pop as *const () as usize,
             Self::VecReserve => rt_vec_reserve as *const () as usize,
             Self::VecClear => rt_vec_clear as *const () as usize,
+            Self::VecAppend => rt_vec_append as *const () as usize,
             Self::VecDrop => rt_vec_drop as *const () as usize,
             Self::MapNew => rt_map_new as *const () as usize,
             Self::MapInsert => rt_map_insert as *const () as usize,
@@ -132,6 +135,7 @@ impl RuntimeFn {
             Self::RegionRestore => rt_region_restore as *const () as usize,
             Self::RegionDrop => rt_region_drop as *const () as usize,
             Self::TableNew => rt_table_new as *const () as usize,
+            Self::TableCloneEmpty => rt_table_clone_empty as *const () as usize,
             Self::TableReserve => rt_table_reserve as *const () as usize,
             Self::TableClear => rt_table_clear as *const () as usize,
             Self::TablePushRow => rt_table_push_row as *const () as usize,
@@ -194,6 +198,7 @@ impl RuntimeFn {
             Self::VecPop => "rt_vec_pop",
             Self::VecReserve => "rt_vec_reserve",
             Self::VecClear => "rt_vec_clear",
+            Self::VecAppend => "rt_vec_append",
             Self::VecDrop => "rt_vec_drop",
             Self::MapNew => "rt_map_new",
             Self::MapInsert => "rt_map_insert",
@@ -208,6 +213,7 @@ impl RuntimeFn {
             Self::RegionRestore => "rt_region_restore",
             Self::RegionDrop => "rt_region_drop",
             Self::TableNew => "rt_table_new",
+            Self::TableCloneEmpty => "rt_table_clone_empty",
             Self::TableReserve => "rt_table_reserve",
             Self::TableClear => "rt_table_clear",
             Self::TablePushRow => "rt_table_push_row",
@@ -268,6 +274,7 @@ impl RuntimeFn {
         Self::VecPop,
         Self::VecReserve,
         Self::VecClear,
+        Self::VecAppend,
         Self::VecDrop,
         Self::MapNew,
         Self::MapInsert,
@@ -282,6 +289,7 @@ impl RuntimeFn {
         Self::RegionRestore,
         Self::RegionDrop,
         Self::TableNew,
+        Self::TableCloneEmpty,
         Self::TableReserve,
         Self::TableClear,
         Self::TablePushRow,
@@ -519,6 +527,26 @@ pub extern "C" fn rt_vec_clear(v: *mut NeoVec) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_append(dst: *mut NeoVec, src: *const NeoVec, elem_size: u64) {
+    unsafe {
+        let s = &*src;
+        if s.len == 0 {
+            return;
+        }
+        let d_len = (*dst).len;
+        rt_vec_reserve(dst, elem_size, d_len + s.len);
+        let d = &mut *dst;
+        let esz = elem_size as usize;
+        std::ptr::copy_nonoverlapping(
+            s.ptr,
+            d.ptr.add(d.len as usize * esz),
+            s.len as usize * esz,
+        );
+        d.len += s.len;
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_drop(v: *mut NeoVec, elem_size: u64) {
     unsafe {
         let rv = &mut *v;
@@ -733,6 +761,14 @@ pub extern "C" fn rt_table_new(
         rt_table_reserve(&mut *table as *mut NeoTable as *mut u8, initial_cap);
     }
     Box::into_raw(table) as *mut u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_table_clone_empty(src_tbl: *const u8) -> *mut u8 {
+    unsafe {
+        let s = &*(src_tbl as *const NeoTable);
+        rt_table_new(s.num_cols, s.col_elem_sizes.as_ptr(), 0)
+    }
 }
 
 #[unsafe(no_mangle)]
