@@ -853,6 +853,7 @@ pub struct Arm64EmitScratch {
     tmp_copies: Vec<(Loc, Loc, IrType)>,
     resolved: Vec<CopyMove>,
     pre_locs: Vec<Loc>,
+    stack_params: Vec<(Loc, u32, IrType)>,
 }
 
 impl Arm64EmitScratch {
@@ -1089,24 +1090,39 @@ pub fn emit_arm64_with_mode(
 
     let emit_entry_param_moves = |tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
                                   resolved: &mut Vec<CopyMove>,
+                                  stack_params: &mut Vec<(Loc, u32, IrType)>,
                                   buf: &mut CodeBuf| {
         let entry = &func.blocks[0];
         tmp_copies.clear();
+        stack_params.clear();
         let mut gp_i = 0usize;
         let mut fp_i = 0usize;
+        let mut stack_i = 0u32;
         for &pv in &func.block_params[entry.params_range()] {
             let dst = alloc.loc(pv);
             let ty = func.val_ty(pv);
             let src = match TargetDesc::reg_class(ty) {
                 Some(RegClass::Gp) => {
-                    let r = PReg(target.gp_args[gp_i]);
-                    gp_i += 1;
-                    Loc::Reg(r)
+                    if gp_i < target.gp_args.len() {
+                        let r = PReg(target.gp_args[gp_i]);
+                        gp_i += 1;
+                        Loc::Reg(r)
+                    } else {
+                        stack_params.push((dst, sp_adjust + stack_i * 8, ty));
+                        stack_i += 1;
+                        continue;
+                    }
                 }
                 Some(RegClass::Fp) => {
-                    let r = PReg(target.fp_args[fp_i]);
-                    fp_i += 1;
-                    Loc::Reg(r)
+                    if fp_i < target.fp_args.len() {
+                        let r = PReg(target.fp_args[fp_i]);
+                        fp_i += 1;
+                        Loc::Reg(r)
+                    } else {
+                        stack_params.push((dst, sp_adjust + stack_i * 8, ty));
+                        stack_i += 1;
+                        continue;
+                    }
                 }
                 None => continue,
             };
@@ -1116,13 +1132,37 @@ pub fn emit_arm64_with_mode(
         for &mv in resolved.iter() {
             emit_arm64_move(mv.dst, mv.src, mv.ty, frame, cfg, buf);
         }
+        for &(dst, off, ty) in stack_params.iter() {
+            if dst == Loc::None {
+                continue;
+            }
+            match TargetDesc::reg_class(ty) {
+                Some(RegClass::Fp) => {
+                    let is_f64 = ty == IrType::F64;
+                    let fd = dst_fp_reg(dst, FS0);
+                    Arm64Enc::new(buf).ldr_fp_uoff(is_f64, fd, Gpr::SP, off);
+                    store_if_spilled_fp(dst, fd, is_f64, frame, buf);
+                }
+                Some(RegClass::Gp) => {
+                    let rd = dst_gp_reg(dst, S0);
+                    Arm64Enc::new(buf).ldr_uoff(3, rd, Gpr::SP, off);
+                    store_if_spilled_gp(dst, rd, frame, buf);
+                }
+                None => {}
+            }
+        }
     };
 
     if frame.shrink_wrap.is_none() {
         if !frame.omit_frame {
             emit_arm64_prologue(alloc, frame, sp_adjust, buf);
         }
-        emit_entry_param_moves(&mut scratch.tmp_copies, &mut scratch.resolved, buf);
+        emit_entry_param_moves(
+            &mut scratch.tmp_copies,
+            &mut scratch.resolved,
+            &mut scratch.stack_params,
+            buf,
+        );
     }
 
     for ord_idx in 0..scratch.order.len() {
@@ -1139,7 +1179,12 @@ pub fn emit_arm64_with_mode(
             .is_some_and(|sw| sw.slow_entry_bb.0 as usize == bi)
         {
             emit_arm64_prologue(alloc, frame, sp_adjust, buf);
-            emit_entry_param_moves(&mut scratch.tmp_copies, &mut scratch.resolved, buf);
+            emit_entry_param_moves(
+            &mut scratch.tmp_copies,
+            &mut scratch.resolved,
+            &mut scratch.stack_params,
+            buf,
+        );
         }
 
         let cur_locs: &[Loc] = if is_pre_prologue {
@@ -2843,22 +2888,36 @@ fn emit_arm64_call_args(
     tmp_copies.clear();
     let mut gp_i = 0usize;
     let mut fp_i = 0usize;
+    let mut stack_i = 0u32;
     for &a in &func.args[args.as_usize()] {
         let ty = func.val_ty(a);
-        let dst = match TargetDesc::reg_class(ty) {
+        let src = locs[a.0 as usize];
+        match TargetDesc::reg_class(ty) {
             Some(RegClass::Gp) => {
-                let r = Loc::Reg(PReg(target.gp_args[gp_i]));
-                gp_i += 1;
-                r
+                if gp_i < target.gp_args.len() {
+                    let r = Loc::Reg(PReg(target.gp_args[gp_i]));
+                    gp_i += 1;
+                    tmp_copies.push((r, src, ty));
+                } else {
+                    let rs = load_gp_reg(src, S0, true, frame, buf);
+                    Arm64Enc::new(buf).str_uoff(3, rs, Gpr::SP, stack_i * 8);
+                    stack_i += 1;
+                }
             }
             Some(RegClass::Fp) => {
-                let r = Loc::Reg(PReg(target.fp_args[fp_i]));
-                fp_i += 1;
-                r
+                if fp_i < target.fp_args.len() {
+                    let r = Loc::Reg(PReg(target.fp_args[fp_i]));
+                    fp_i += 1;
+                    tmp_copies.push((r, src, ty));
+                } else {
+                    let is_f64 = ty == IrType::F64;
+                    let fs = load_fp_reg(src, FS0, is_f64, frame, buf);
+                    Arm64Enc::new(buf).str_fp_uoff(is_f64, fs, Gpr::SP, stack_i * 8);
+                    stack_i += 1;
+                }
             }
             None => continue,
-        };
-        tmp_copies.push((dst, locs[a.0 as usize], ty));
+        }
     }
     resolve_parallel_copies(tmp_copies, PReg(S0.0), PReg(FS0.0), resolved);
     for &mv in resolved.iter() {

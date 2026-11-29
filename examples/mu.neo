@@ -473,7 +473,7 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Ta
             rows_h: f32 = 36.0 + (s_cnt as f32) * 38.0
             block_h: f32 = max(148.0 as f32, rows_h)
             blk_idx = emit_quad(ui, content_w, block_h, 0, 0.0)
-            blk = quad_rect(ui.quads, blk_idx)
+            blk = ui.quads.rect[blk_idx]
 
             draw_artwork(ui, blk.x, blk.y, 148.0, 8.0, albums.art_color[alb_id], albums.art_accent[alb_id])
 
@@ -551,7 +551,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
             is_play = app.queue_playing_idx == i && app.has_playing_song && app.playing_song == sid
             is_drag = app.is_dragging && app.drag_idx == i
             r_idx = emit_quad(ui, content_w, ROW_HEIGHT, 0, 0.0)
-            rb = quad_rect(ui.quads, r_idx)
+            rb = ui.quads.rect[r_idx]
 
             hov = ui.mouse_x >= rb.x && ui.mouse_x < rb.x + row_w && ui.mouse_y >= rb.y && ui.mouse_y < rb.y + ROW_HEIGHT && ui.mouse_y >= view_y && ui.mouse_y < bh
             bg = if is_drag: GRAY_850 else if is_play: ROW_SELECTED else if hov && !app.is_dragging: ROW_SELECTED else: BODY
@@ -655,14 +655,14 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: [i32], songs: Table[Song]
         app.volume = (((ui.mouse_x - vol_x) / vol_w).clamp(0.0 as f32, 1.0 as f32) * 100.0) as i32
 
 fn main() -> i32:
-    mut artists = Table[Artist]()
-    mut albums = Table[Album]()
-    mut songs = Table[Song]()
+    mut artists = Table[Artist](cap: 32)
+    mut albums = Table[Album](cap: 64)
+    mut songs = Table[Song](cap: 256)
     seed_library(artists, albums, songs)
 
     mut queue: [i32, 64] = splat(0)
     mut app = AppState(..default)
-    load_artist_queue(app, queue.as_slice(), artists, 2)
+    load_artist_queue(app, queue.as_mut_slice(), artists, 2)
     app.playing_song = queue[0]
     app.duration = songs.duration[app.playing_song]
 
@@ -670,51 +670,51 @@ fn main() -> i32:
     defer win.destroy()
     mut tracker = DamageTracker(..default)
     mut cache = render_cache_create(4096)
-    mut ui = ui_create(Table[Quad](), 0.0, 0.0, false, false, 0)
+    mut ui = ui_create(Table[Quad](cap: 512), 0.0, 0.0, false, false, 0)
     mut prev_win_w = 0
     mut prev_win_h = 0
 
     loop win.is_open():
         win.poll_events()
 
-        if win.is_key_pressed(KeyCode.Escape as i32):
+        if win.is_key_pressed(KeyCode.Escape):
             win.close()
             break
 
-        if win.is_key_pressed(KeyCode.Tab as i32):
+        if win.is_key_pressed(KeyCode.Tab):
             app.sidebar_active = !app.sidebar_active
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.Num1 as i32):
+        if win.is_key_pressed(KeyCode.Num1):
             app.selected_mode = Mode.Library as i32
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.Num2 as i32):
+        if win.is_key_pressed(KeyCode.Num2):
             app.selected_mode = Mode.Queue as i32
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.Num3 as i32):
+        if win.is_key_pressed(KeyCode.Num3):
             app.selected_mode = Mode.Playlist as i32
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.Num4 as i32):
+        if win.is_key_pressed(KeyCode.Num4):
             app.selected_mode = Mode.Settings as i32
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.Space as i32):
+        if win.is_key_pressed(KeyCode.Space):
             app.playing = !app.playing
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.W as i32):
+        if win.is_key_pressed(KeyCode.W):
             app.volume = min(100, app.volume + 5)
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.S as i32):
+        if win.is_key_pressed(KeyCode.S):
             app.volume = max(0, app.volume - 5)
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.A as i32):
+        if win.is_key_pressed(KeyCode.A):
             queue_prev(app, queue.as_slice(), songs)
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.D as i32):
+        if win.is_key_pressed(KeyCode.D):
             queue_next(app, queue.as_slice(), songs)
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.Q as i32):
-            app.elapsed = max(0.0 as f32, app.elapsed - 10.0)
+        if win.is_key_pressed(KeyCode.Q):
+            app.elapsed = max(0.0, app.elapsed - 10.0)
             tracker.force_redraw = true
-        if win.is_key_pressed(KeyCode.E as i32):
+        if win.is_key_pressed(KeyCode.E):
             app.elapsed = min(app.duration, app.elapsed + 10.0)
             tracker.force_redraw = true
 
@@ -740,17 +740,17 @@ fn main() -> i32:
 
         mx = win.mouse_x() as f32
         my = win.mouse_y() as f32
-        m_down = win.is_mouse_down(MouseButton.Left as i32)
-        m_pressed = win.is_mouse_pressed(MouseButton.Left as i32)
+        m_down = win.is_mouse_down(MouseButton.Left)
+        m_pressed = win.is_mouse_pressed(MouseButton.Left)
         s_dy = win.scroll_dy()
 
         if s_dy != 0:
             if mx < app.sidebar_width:
-                app.artist_scroll = (app.artist_scroll - (s_dy as f32) * 24.0).clamp(0.0 as f32, 200.0 as f32)
+                app.artist_scroll = (app.artist_scroll - (s_dy as f32) * 24.0).clamp(0.0, 200.0)
             else if app.selected_mode == (Mode.Library as i32):
-                app.library_scroll = (app.library_scroll - (s_dy as f32) * 24.0).clamp(0.0 as f32, 600.0 as f32)
+                app.library_scroll = (app.library_scroll - (s_dy as f32) * 24.0).clamp(0.0, 600.0)
             else if app.selected_mode == (Mode.Queue as i32):
-                app.queue_scroll = (app.queue_scroll - (s_dy as f32) * 24.0).clamp(0.0 as f32, 600.0 as f32)
+                app.queue_scroll = (app.queue_scroll - (s_dy as f32) * 24.0).clamp(0.0, 600.0)
 
         win_w_i = win.width()
         win_h_i = win.height()
@@ -771,9 +771,9 @@ fn main() -> i32:
             win_h = win_h_i as f32
             sb_w = app.sidebar_width
             body_x = sb_w
-            body_w: f32 = max(0.0 as f32, win_w - sb_w)
+            body_w = max(0.0, win_w - sb_w)
             controls_h: f32 = 84.0
-            body_h: f32 = max(0.0 as f32, win_h - controls_h)
+            body_h = max(0.0, win_h - controls_h)
 
             if sb_w > 168.0:
                 draw_sidebar(ui, app, artists, sb_w, win_h)
@@ -781,9 +781,9 @@ fn main() -> i32:
                 draw_rail(ui, app, sb_w, win_h)
 
             if app.selected_mode == (Mode.Library as i32):
-                draw_library(ui, app, queue.as_slice(), artists, albums, songs, body_x, body_w, body_h)
+                draw_library(ui, app, queue.as_mut_slice(), artists, albums, songs, body_x, body_w, body_h)
             else if app.selected_mode == (Mode.Queue as i32):
-                draw_queue(ui, app, queue.as_slice(), artists, songs, body_x, body_w, body_h)
+                draw_queue(ui, app, queue.as_mut_slice(), artists, songs, body_x, body_w, body_h)
             else if app.selected_mode == (Mode.Playlist as i32):
                 push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
                 draw_text_at(ui, body_x + 36.0, 18.0, "Playlist", TEXT, 3)

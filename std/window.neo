@@ -199,6 +199,13 @@ fn framebuffer(win: Window) -> Ptr[u32]:
     unsafe:
         return neolang_window_framebuffer(win.handle)
 
+fn framebuffer_slice(mut win: Window) -> mut [u32] from win:
+    w = win.scaled_width()
+    h = win.scaled_height()
+    count: u64 = if w > 0 && h > 0: ((w as i64) * (h as i64)) as u64 else: 0
+    unsafe:
+        return slice_from_raw_parts_mut(neolang_window_framebuffer(win.handle), count)
+
 fn clear(win: Window, color: u32):
     unsafe:
         neolang_window_clear(win.handle, color)
@@ -211,22 +218,22 @@ fn fill_rect(win: Window, x: i32, y: i32, w: i32, h: i32, color: u32):
     unsafe:
         neolang_window_fill_rect(win.handle, x, y, w, h, color)
 
-fn is_key_down(win: Window, key: i32) -> bool:
+fn is_key_down(win: Window, key: KeyCode) -> bool:
     mut v: i32 = 0
     unsafe:
-        v = neolang_window_key_down(win.handle, key)
+        v = neolang_window_key_down(win.handle, key as i32)
     return v != 0
 
-fn is_key_pressed(win: Window, key: i32) -> bool:
+fn is_key_pressed(win: Window, key: KeyCode) -> bool:
     mut v: i32 = 0
     unsafe:
-        v = neolang_window_key_pressed(win.handle, key)
+        v = neolang_window_key_pressed(win.handle, key as i32)
     return v != 0
 
-fn is_key_released(win: Window, key: i32) -> bool:
+fn is_key_released(win: Window, key: KeyCode) -> bool:
     mut v: i32 = 0
     unsafe:
-        v = neolang_window_key_released(win.handle, key)
+        v = neolang_window_key_released(win.handle, key as i32)
     return v != 0
 
 fn is_escape_pressed(win: Window) -> bool:
@@ -241,16 +248,16 @@ fn is_space_pressed(win: Window) -> bool:
         v = neolang_window_key_pressed(win.handle, KeyCode.Space as i32)
     return v != 0
 
-fn is_mouse_down(win: Window, button: i32) -> bool:
+fn is_mouse_down(win: Window, button: MouseButton) -> bool:
     mut v: i32 = 0
     unsafe:
-        v = neolang_window_mouse_down(win.handle, button)
+        v = neolang_window_mouse_down(win.handle, button as i32)
     return v != 0
 
-fn is_mouse_pressed(win: Window, button: i32) -> bool:
+fn is_mouse_pressed(win: Window, button: MouseButton) -> bool:
     mut v: i32 = 0
     unsafe:
-        v = neolang_window_mouse_pressed(win.handle, button)
+        v = neolang_window_mouse_pressed(win.handle, button as i32)
     return v != 0
 
 fn mouse_x(win: Window) -> i32:

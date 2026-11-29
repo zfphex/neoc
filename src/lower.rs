@@ -212,15 +212,12 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         out.param_types.push(pt);
         scratch.tys_buf.push(pt);
     }
-    // `items.fn.set.lowering`: append `set` fields as direct parameters!
-    let mut set_param_count = 0usize;
+    // `items.fn.set.lowering`: append all `set` fields (including spread fields) as direct parameters!
+    let set_param_count = sig.set_fields.len();
     for sf in &sig.set_fields {
-        if sf.spread_alias.is_none() {
-            let pt = lower_scalar_type(index, sf.ty);
-            out.param_types.push(pt);
-            scratch.tys_buf.push(pt);
-            set_param_count += 1;
-        }
+        let pt = lower_scalar_type(index, sf.ty);
+        out.param_types.push(pt);
+        scratch.tys_buf.push(pt);
     }
 
     let entry_bb = out.create_block(&scratch.tys_buf);
@@ -240,6 +237,71 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         if i < scratch.local_vals.len() {
             scratch.local_vals[i] = out.block_param(entry_bb, i + param_offset);
         }
+    }
+    // Synthesize `set ..StructName(...) as alias` local structs from their expanded set params.
+    // Spread expansion emits each struct's fields contiguously in `sig.set_fields` in field order.
+    let mut alias_idx = sig.params.len() + set_param_count;
+    let mut si = 0usize;
+    while si < sig.set_fields.len() {
+        let sf = &sig.set_fields[si];
+        let (Some(alias), Some(stid)) = (sf.spread_alias, sf.spread_struct) else {
+            si += 1;
+            continue;
+        };
+        let m = index.type_meta(stid);
+        let slot = out.new_slot(m.size.max(1), m.align);
+        let sptr = out.push_inst(entry_bb, IrType::Ptr, Op::SlotAddr(slot));
+        let mut fi = 0usize;
+        while si < sig.set_fields.len() && sig.set_fields[si].spread_alias == Some(alias) {
+            if let TypeKind::Struct(sm) = &m.kind {
+                let sfield = &sig.set_fields[si];
+                let fmeta = sm
+                    .fields
+                    .get(fi)
+                    .filter(|f| f.name == sfield.name)
+                    .or_else(|| sm.fields.iter().find(|f| f.name == sfield.name));
+                if let Some(fmeta) = fmeta {
+                    let val = out.block_param(entry_bb, sig.params.len() + si + param_offset);
+                    if index.is_scalar_ir(fmeta.ty) {
+                        out.push_inst(
+                            entry_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: sptr,
+                                offset: fmeta.offset as i32,
+                                val,
+                            },
+                        );
+                    } else {
+                        let dst = if fmeta.offset == 0 {
+                            sptr
+                        } else {
+                            let off_v = out.push_inst(
+                                entry_bb,
+                                IrType::Ptr,
+                                Op::ConstInt(fmeta.offset as i64),
+                            );
+                            out.push_inst(entry_bb, IrType::Ptr, Op::Add(sptr, off_v))
+                        };
+                        out.push_inst(
+                            entry_bb,
+                            IrType::Void,
+                            Op::Memcpy {
+                                dst,
+                                src: val,
+                                size: index.type_meta(fmeta.ty).size,
+                            },
+                        );
+                    }
+                }
+            }
+            si += 1;
+            fi += 1;
+        }
+        if alias_idx < scratch.local_vals.len() {
+            scratch.local_vals[alias_idx] = sptr;
+        }
+        alias_idx += 1;
     }
 
     let mut lowerer = Lowerer {
@@ -1083,27 +1145,38 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 // Case A2: Index assignment `s[i] = v`, `v[i] = v`, `t.col[i] = v`, `view.col[i] = v`
                 if let ExprKind::Index(base, idx_expr) = self.ast.expr(*target).kind {
                     match self.typed.field_targets[base.0 as usize] {
+                        ResolvedField::TableColGroup {
+                            root_expr,
+                            is_view,
+                            owner_ty,
+                            col_start,
+                            col_count,
+                            ..
+                        } => {
+                            let owner_ptr = self.lower_expr(root_expr);
+                            let idx_64 = self.coerce_index_u64(idx_expr);
+                            self.emit_count_bounds_check(owner_ptr, idx_64);
+                            let rhs_ptr = self.lower_expr(*value);
+                            self.emit_col_group_transfer(
+                                owner_ptr,
+                                idx_64,
+                                is_view,
+                                owner_ty,
+                                col_start,
+                                col_count,
+                                rhs_ptr,
+                                true,
+                            );
+                            return None;
+                        }
                         ResolvedField::TableCol {
                             col_idx, col_ty, ..
                         } => {
-                            if let ExprKind::Field(tbl_expr, _) = self.ast.expr(base).kind {
+                            if let Some(tbl_expr) = self.table_or_view_root_expr(base) {
                                 let tbl_ptr = self.lower_expr(tbl_expr);
                                 let idx_64 = self.coerce_index_u64(idx_expr);
                                 self.emit_count_bounds_check(tbl_ptr, idx_64);
-                                let ci_v = self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::I32,
-                                    Op::ConstInt(col_idx as i64),
-                                );
-                                let cargs = self.ir.push_args(&[tbl_ptr, ci_v]);
-                                let col_ptr = self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::Ptr,
-                                    Op::CallRuntime {
-                                        func: RuntimeFn::TableColPtr,
-                                        args: cargs,
-                                    },
-                                );
+                                let col_ptr = self.emit_col_ptr(tbl_ptr, col_idx as usize, false);
                                 let esz = self.tmeta(col_ty).size.max(1) as i64;
                                 let esz_v =
                                     self.ir
@@ -1161,7 +1234,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         ResolvedField::ViewCol {
                             col_idx, col_ty, ..
                         } => {
-                            if let ExprKind::Field(view_expr, _) = self.ast.expr(base).kind {
+                            if let Some(view_expr) = self.table_or_view_root_expr(base) {
                                 let view_ptr = self.lower_expr(view_expr);
                                 let idx_64 = self.coerce_index_u64(idx_expr);
                                 self.emit_count_bounds_check(view_ptr, idx_64);
@@ -1362,6 +1435,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 args: r2,
                             },
                         );
+                        let x_is_f32 = self.typed.expr_types[x_expr.0 as usize] == TypeId::F32;
+                        let sv = if x_is_f32 {
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::F32, Op::FloatCast(sv))
+                        } else {
+                            sv
+                        };
+                        let cv = if x_is_f32 {
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::F32, Op::FloatCast(cv))
+                        } else {
+                            cv
+                        };
                         rhs_vals.push(sv);
                         rhs_vals.push(cv);
                     } else {
@@ -1537,7 +1623,65 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 body,
             } => {
                 let cleanup_mark = self.cleanups.len();
-                let val = self.lower_expr(*expr);
+                let ety = self.typed.expr_types[expr.0 as usize];
+                let mut orig_scalar_place: Option<(ValueId, i32)> = None;
+                let val = if *is_mut
+                    && alias.is_some()
+                    && self.index.is_scalar_ir(ety)
+                    && self.typed.expr_locals[expr.0 as usize].is_none()
+                {
+                    match self.ast.expr(*expr).kind {
+                        ExprKind::Field(base, _) => {
+                            if let ResolvedField::StructField { offset, .. } =
+                                self.typed.field_targets[expr.0 as usize]
+                            {
+                                let bp = self.lower_expr(base);
+                                orig_scalar_place = Some((bp, offset as i32));
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    self.scalar_ty(ety),
+                                    Op::Load {
+                                        ptr: bp,
+                                        offset: offset as i32,
+                                    },
+                                )
+                            } else {
+                                self.lower_expr(*expr)
+                            }
+                        }
+                        ExprKind::Index(base, idx_expr) => {
+                            let bty = self.typed.expr_types[base.0 as usize];
+                            match self.tmeta(bty).kind {
+                                TypeKind::Array { elem, len } => {
+                                    let bp = self.lower_expr(base);
+                                    let iv64 = self.coerce_index_u64(idx_expr);
+                                    let ep = self.emit_array_bounds_checked_elem_ptr(bp, len, iv64, elem);
+                                    orig_scalar_place = Some((ep, 0));
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        self.scalar_ty(ety),
+                                        Op::Load { ptr: ep, offset: 0 },
+                                    )
+                                }
+                                TypeKind::Slice { elem, .. } | TypeKind::Vec(elem) => {
+                                    let bp = self.lower_expr(base);
+                                    let iv64 = self.coerce_index_u64(idx_expr);
+                                    let ep = self.emit_bounds_checked_elem_ptr(bp, iv64, elem);
+                                    orig_scalar_place = Some((ep, 0));
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        self.scalar_ty(ety),
+                                        Op::Load { ptr: ep, offset: 0 },
+                                    )
+                                }
+                                _ => self.lower_expr(*expr),
+                            }
+                        }
+                        _ => self.lower_expr(*expr),
+                    }
+                } else {
+                    self.lower_expr(*expr)
+                };
                 let alias_lid = if alias.is_some() {
                     let lid = self.typed.stmt_locals[sid.0 as usize];
                     if let Some(lid) = lid {
@@ -1548,7 +1692,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     None
                 };
                 let orig_scalar_lid = if *is_mut && alias_lid.is_some() {
-                    let ety = self.typed.expr_types[expr.0 as usize];
                     if self.index.is_scalar_ir(ety) {
                         self.typed.expr_locals[expr.0 as usize]
                     } else {
@@ -1596,6 +1739,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if !self.terminated {
                     if let (Some(orig), Some(alid)) = (orig_scalar_lid, alias_lid) {
                         self.local_vals[orig.0 as usize] = self.local_vals[alid.0 as usize];
+                    }
+                    if let (Some((p, off)), Some(alid)) = (orig_scalar_place, alias_lid) {
+                        let v = self.local_vals[alid.0 as usize];
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: p,
+                                offset: off,
+                                val: v,
+                            },
+                        );
                     }
                     self.emit_cleanups_to(cleanup_mark);
                     self.cleanups.truncate(cleanup_mark);
@@ -2356,29 +2511,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let mut col_ptrs = Vec::with_capacity(plan.cols.len());
         for &(blid, col_idx, is_table, col_ty) in &plan.cols {
             let bptr = self.local_vals[blid.0 as usize];
-            let cptr = if is_table {
-                let ci = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(col_idx as i64));
-                let cargs = self.ir.push_args(&[bptr, ci]);
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Ptr,
-                    Op::CallRuntime {
-                        func: RuntimeFn::TableColPtr,
-                        args: cargs,
-                    },
-                )
-            } else {
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Ptr,
-                    Op::Load {
-                        ptr: bptr,
-                        offset: 8 + (col_idx as i32) * 8,
-                    },
-                )
-            };
+            let cptr = self.emit_col_ptr(bptr, col_idx as usize, !is_table);
             col_ptrs.push((blid, col_idx, cptr, col_ty));
         }
 
@@ -4411,6 +4544,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             | ResolvedField::TableRowSlice
             | ResolvedField::ZipIter
             | ResolvedField::TableCol { .. }
+            | ResolvedField::TableColGroup { .. }
             | ResolvedField::ViewCol { .. }
             | ResolvedField::None => ValueId::NONE,
         }
@@ -5552,6 +5686,190 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.ir.block_param(exit_bb, 0)
     }
 
+    fn table_or_view_root_expr(&self, expr: ExprId) -> Option<ExprId> {
+        if let ExprKind::Field(base, _) = self.ast.expr(expr).kind {
+            match self.typed.field_targets[base.0 as usize] {
+                ResolvedField::TableColGroup { root_expr, .. } => Some(root_expr),
+                _ => Some(base),
+            }
+        } else {
+            None
+        }
+    }
+
+    fn emit_runtime_call_f32_compat(
+        &mut self,
+        rt: RuntimeFn,
+        receiver: Option<ExprId>,
+        call_args: &[CallArg],
+        ir_ty: IrType,
+    ) -> ValueId {
+        let mut arg_vals = Vec::with_capacity(call_args.len() + usize::from(receiver.is_some()));
+        if let Some(recv) = receiver {
+            let rv = self.lower_expr(recv);
+            let rv = if self.ir.val_ty(rv) == IrType::F32 {
+                self.ir
+                    .push_inst(self.cur_bb, IrType::F64, Op::FloatCast(rv))
+            } else {
+                rv
+            };
+            arg_vals.push(rv);
+        }
+        for a in call_args {
+            let v = self.lower_expr(a.expr);
+            let v = if self.ir.val_ty(v) == IrType::F32 {
+                self.ir
+                    .push_inst(self.cur_bb, IrType::F64, Op::FloatCast(v))
+            } else {
+                v
+            };
+            arg_vals.push(v);
+        }
+        let r = self.ir.push_args(&arg_vals);
+        if ir_ty == IrType::F32 {
+            let v64 = self.ir.push_inst(
+                self.cur_bb,
+                IrType::F64,
+                Op::CallRuntime { func: rt, args: r },
+            );
+            self.ir
+                .push_inst(self.cur_bb, IrType::F32, Op::FloatCast(v64))
+        } else {
+            self.ir
+                .push_inst(self.cur_bb, ir_ty, Op::CallRuntime { func: rt, args: r })
+        }
+    }
+
+    fn emit_col_ptr(&mut self, owner_ptr: ValueId, col_idx: usize, is_view: bool) -> ValueId {
+        let base_off = if is_view {
+            8i32
+        } else {
+            crate::runtime::TABLE_COL_PTRS_OFFSET as i32
+        };
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Ptr,
+            Op::Load {
+                ptr: owner_ptr,
+                offset: base_off + (col_idx as i32) * 8,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_col_group_transfer(
+        &mut self,
+        owner_ptr: ValueId,
+        idx_64: ValueId,
+        is_view: bool,
+        owner_ty: TypeId,
+        col_start: u16,
+        col_count: u16,
+        struct_ptr: ValueId,
+        is_write: bool,
+    ) {
+        let mut last_esz: Option<(i64, ValueId)> = None;
+        for k in 0..(col_count as usize) {
+            let ci = (col_start as usize) + k;
+            let (col_ty, rel_off) = if is_view {
+                let TypeKind::View(vm) = &self.tmeta(owner_ty).kind else {
+                    return;
+                };
+                let vc = &vm.columns[ci];
+                (vc.ty, vc.struct_offset as i32)
+            } else {
+                let TypeKind::Table(tm) = &self.tmeta(owner_ty).kind else {
+                    return;
+                };
+                let base_off = tm.cols[col_start as usize].struct_offset;
+                let col = &tm.cols[ci];
+                (col.ty, (col.struct_offset - base_off) as i32)
+            };
+            let col_ptr = self.emit_col_ptr(owner_ptr, ci, is_view);
+            let esz = self.tmeta(col_ty).size.max(1) as i64;
+            let byte_off = match last_esz {
+                Some((prev_esz, prev_off)) if prev_esz == esz => prev_off,
+                _ => {
+                    let esz_v = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                    let off = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_64, esz_v));
+                    last_esz = Some((esz, off));
+                    off
+                }
+            };
+            let elem_ptr = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::Add(col_ptr, byte_off));
+            if !self.index.is_scalar_ir(col_ty) {
+                let field_ptr = if rel_off == 0 {
+                    struct_ptr
+                } else {
+                    let off_v =
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(rel_off as i64));
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(struct_ptr, off_v))
+                };
+                let (dst, src) = if is_write {
+                    (elem_ptr, field_ptr)
+                } else {
+                    (field_ptr, elem_ptr)
+                };
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Memcpy {
+                        dst,
+                        src,
+                        size: esz as u32,
+                    },
+                );
+            } else {
+                let ir_ty = self.scalar_ty(col_ty);
+                if is_write {
+                    let fv = self.ir.push_inst(
+                        self.cur_bb,
+                        ir_ty,
+                        Op::Load {
+                            ptr: struct_ptr,
+                            offset: rel_off,
+                        },
+                    );
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: elem_ptr,
+                            offset: 0,
+                            val: fv,
+                        },
+                    );
+                } else {
+                    let fv = self.ir.push_inst(
+                        self.cur_bb,
+                        ir_ty,
+                        Op::Load {
+                            ptr: elem_ptr,
+                            offset: 0,
+                        },
+                    );
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: struct_ptr,
+                            offset: rel_off,
+                            val: fv,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     fn lower_index(
         &mut self,
         _eid: ExprId,
@@ -5560,25 +5878,43 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         result_ty: TypeId,
     ) -> ValueId {
         match self.typed.field_targets[base.0 as usize] {
+            ResolvedField::TableColGroup {
+                root_expr,
+                is_view,
+                owner_ty,
+                struct_ty,
+                col_start,
+                col_count,
+                ..
+            } => {
+                let owner_ptr = self.lower_expr(root_expr);
+                let iv64 = self.coerce_index_u64(idx);
+                self.emit_count_bounds_check(owner_ptr, iv64);
+                let smeta = self.tmeta(struct_ty);
+                let slot = self.ir.new_slot(smeta.size.max(1), smeta.align);
+                let dst_ptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.emit_col_group_transfer(
+                    owner_ptr,
+                    iv64,
+                    is_view,
+                    owner_ty,
+                    col_start,
+                    col_count,
+                    dst_ptr,
+                    false,
+                );
+                return dst_ptr;
+            }
             ResolvedField::TableCol {
                 col_idx, col_ty, ..
             } => {
-                if let ExprKind::Field(tbl_expr, _) = self.ast.expr(base).kind {
+                if let Some(tbl_expr) = self.table_or_view_root_expr(base) {
                     let tbl_ptr = self.lower_expr(tbl_expr);
                     let iv64 = self.coerce_index_u64(idx);
                     self.emit_count_bounds_check(tbl_ptr, iv64);
-                    let ci =
-                        self.ir
-                            .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(col_idx as i64));
-                    let cargs = self.ir.push_args(&[tbl_ptr, ci]);
-                    let col_ptr = self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::Ptr,
-                        Op::CallRuntime {
-                            func: RuntimeFn::TableColPtr,
-                            args: cargs,
-                        },
-                    );
+                    let col_ptr = self.emit_col_ptr(tbl_ptr, col_idx as usize, false);
                     let esz = self.tmeta(col_ty).size.max(1) as i64;
                     let esz_v = self
                         .ir
@@ -5605,7 +5941,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ResolvedField::ViewCol {
                 col_idx, col_ty, ..
             } => {
-                if let ExprKind::Field(view_expr, _) = self.ast.expr(base).kind {
+                if let Some(view_expr) = self.table_or_view_root_expr(base) {
                     let view_ptr = self.lower_expr(view_expr);
                     let iv64 = self.coerce_index_u64(idx);
                     self.emit_count_bounds_check(view_ptr, iv64);
@@ -5867,18 +6203,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         dst_row_ptr: ValueId,
     ) {
         for (ci, col) in tm.cols.iter().enumerate() {
-            let ci_v = self
-                .ir
-                .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(ci as i64));
-            let cargs = self.ir.push_args(&[tbl_ptr, ci_v]);
-            let col_ptr = self.ir.push_inst(
-                self.cur_bb,
-                IrType::Ptr,
-                Op::CallRuntime {
-                    func: RuntimeFn::TableColPtr,
-                    args: cargs,
-                },
-            );
+            let col_ptr = self.emit_col_ptr(tbl_ptr, ci, false);
             let esz = col.elem_size.max(1) as i64;
             let esz_v = self
                 .ir
@@ -6392,44 +6717,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 )
             }
             ResolvedCall::UfcsRuntime { func: rt, receiver } => {
-                let mut arg_vals = Vec::with_capacity(call_args.len() + 1);
-                let rv = self.lower_expr(receiver);
-                let rv = if self.ir.val_ty(rv) == IrType::F32 {
-                    self.ir
-                        .push_inst(self.cur_bb, IrType::F64, Op::FloatCast(rv))
-                } else {
-                    rv
-                };
-                arg_vals.push(rv);
-                for a in call_args {
-                    let v = self.lower_expr(a.expr);
-                    let v = if self.ir.val_ty(v) == IrType::F32 {
-                        self.ir
-                            .push_inst(self.cur_bb, IrType::F64, Op::FloatCast(v))
-                    } else {
-                        v
-                    };
-                    arg_vals.push(v);
-                }
-                let r = self.ir.push_args(&arg_vals);
-                self.ir
-                    .push_inst(self.cur_bb, ir_ty, Op::CallRuntime { func: rt, args: r })
+                self.emit_runtime_call_f32_compat(rt, Some(receiver), call_args, ir_ty)
             }
             ResolvedCall::Runtime(rt) => {
-                let mut arg_vals = Vec::with_capacity(call_args.len());
-                for a in call_args {
-                    let v = self.lower_expr(a.expr);
-                    let v = if self.ir.val_ty(v) == IrType::F32 {
-                        self.ir
-                            .push_inst(self.cur_bb, IrType::F64, Op::FloatCast(v))
-                    } else {
-                        v
-                    };
-                    arg_vals.push(v);
-                }
-                let r = self.ir.push_args(&arg_vals);
-                self.ir
-                    .push_inst(self.cur_bb, ir_ty, Op::CallRuntime { func: rt, args: r })
+                self.emit_runtime_call_f32_compat(rt, None, call_args, ir_ty)
             }
             ResolvedCall::BuiltinPrint { newline } => {
                 self.emit_print_args(call_args, newline);
@@ -7129,20 +7420,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let rv = self.lower_expr(call_args[1].expr);
                         let rp = self.spill_scalar_to_temp(rv, tm.row_ty);
                         for (ci, col) in tm.cols.iter().enumerate() {
-                            let ci_v = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::I32,
-                                Op::ConstInt(ci as i64),
-                            );
-                            let cargs = self.ir.push_args(&[tp, ci_v]);
-                            let col_ptr = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Ptr,
-                                Op::CallRuntime {
-                                    func: RuntimeFn::TableColPtr,
-                                    args: cargs,
-                                },
-                            );
+                            let col_ptr = self.emit_col_ptr(tp, ci, false);
                             let esz = col.elem_size.max(1) as i64;
                             let eszv =
                                 self.ir
@@ -7259,6 +7537,34 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         opt_ptr
                     }
                 }
+            }
+            ResolvedCall::SliceFromRawParts { .. } => {
+                let ptr_v = self.lower_expr(call_args[0].expr);
+                let len_v = self.lower_expr(call_args[1].expr);
+                let len_64 = self.coerce_value(len_v, TypeId::U64);
+                let slot = self.ir.new_slot(16, 8);
+                let sp = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sp,
+                        offset: 0,
+                        val: ptr_v,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sp,
+                        offset: 8,
+                        val: len_64,
+                    },
+                );
+                sp
             }
             ResolvedCall::MathSinCos => {
                 let xv = self.lower_expr(call_args[0].expr);
@@ -7394,20 +7700,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     .iter()
                                     .position(|c| c.path == vcol.path)
                                     .unwrap_or(0);
-                                let ci_v = self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::I32,
-                                    Op::ConstInt(ci as i64),
-                                );
-                                let cargs = self.ir.push_args(&[v, ci_v]);
-                                let cp = self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::Ptr,
-                                    Op::CallRuntime {
-                                        func: RuntimeFn::TableColPtr,
-                                        args: cargs,
-                                    },
-                                );
+                                let cp = self.emit_col_ptr(v, ci, false);
                                 self.ir.push_inst(
                                     self.cur_bb,
                                     IrType::Void,
@@ -7481,20 +7774,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
                 // Append `set` parameters (overridden or compile-time default)!
                 for (fi, sf) in target_sig.set_fields.iter().enumerate() {
-                    if sf.spread_alias.is_none() {
-                        let ov = ov_arr[..ov_len]
-                            .iter()
-                            .chain(ov_extra.iter())
-                            .find(|&&(idx, _)| idx == fi as u16)
-                            .map(|&(_, e)| e);
-                        let sv = if let Some(ov_expr) = ov {
-                            let v = self.lower_expr(ov_expr);
-                            self.coerce_value(v, sf.ty)
-                        } else {
-                            self.emit_const_val(sf.default_val, sf.ty)
-                        };
-                        self.vals_buf.push(sv);
-                    }
+                    let ov = ov_arr[..ov_len]
+                        .iter()
+                        .chain(ov_extra.iter())
+                        .find(|&&(idx, _)| idx == fi as u16)
+                        .map(|&(_, e)| e);
+                    let sv = if let Some(ov_expr) = ov {
+                        let v = self.lower_expr(ov_expr);
+                        self.coerce_value(v, sf.ty)
+                    } else {
+                        self.emit_const_val(sf.default_val, sf.ty)
+                    };
+                    self.vals_buf.push(sv);
                 }
 
                 let call_ret_ty = if target_sig.ret_ty == TypeId::VOID

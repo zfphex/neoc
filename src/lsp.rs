@@ -1217,6 +1217,11 @@ fn hover_from_resolved_call(
             "```neolang\nfn splat(val) -> {}\n```",
             format_type(index, Some(typed), arr_ty)
         )),
+        ResolvedCall::SliceFromRawParts { is_mut } => Some(if is_mut {
+            "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```".into()
+        } else {
+            "```neolang\nunsafe fn slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]\n```".into()
+        }),
         ResolvedCall::EnumInit {
             enum_ty,
             variant_idx,
@@ -1437,6 +1442,16 @@ fn hover_from_resolved_field(
         ResolvedField::TableCol { col_ty, col_idx, .. } => Some(format!(
             "```neolang\n(table column #{col_idx}) {field_name}: [{}]\n```",
             format_type(index, Some(typed), col_ty)
+        )),
+        ResolvedField::TableColGroup {
+            struct_ty,
+            col_start,
+            col_count,
+            ..
+        } => Some(format!(
+            "```neolang\n(table column group #{col_start}..{}) {field_name}: [{}]\n```",
+            col_start + col_count,
+            format_type(index, Some(typed), struct_ty)
         )),
         ResolvedField::ViewCol {
             col_ty, is_mut, ..

@@ -9,7 +9,7 @@
 
 use crate::ast::*;
 use crate::config::CompileProfile;
-use crate::lexer::{TokKind, Tokens, lex_slice};
+use crate::lexer::Tokens;
 use crate::parser::{ParserScratch, parse_body_with_scratch, parse_expr_span};
 use crate::runtime::RuntimeFn;
 use crate::span::{DiagBag, Interner, LocalInterner, Span, SymId, SymInterner};
@@ -201,6 +201,8 @@ pub struct ViewColMeta {
     pub path: Vec<SymId>,
     pub ty: TypeId,
     pub is_mut: bool,
+    pub group_ty: Option<TypeId>,
+    pub struct_offset: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -1344,11 +1346,11 @@ impl ProgramIndex {
         let bytes = full_src.as_bytes();
         let mut pos = body_span.start as usize;
         let end = (body_span.end as usize).min(bytes.len());
-        let mut out = Vec::new();
-        let mut seen: Vec<SymId> = Vec::new();
 
+        // Zero-lex fast early-out: skip leading whitespace/comments; if the first
+        // non-blank line does not start with `set ` or `set:`, there are no set params.
+        let mut has_set = false;
         while pos < end {
-            // Skip leading whitespace/blank lines/comments
             while pos < end && matches!(bytes[pos], b' ' | b'\t') {
                 pos += 1;
             }
@@ -1360,161 +1362,104 @@ impl ProgramIndex {
                 pos = if nl < end { nl + 1 } else { end };
                 continue;
             }
-            // Only peek lines starting with `set `
-            if !(pos + 4 <= end && &bytes[pos..pos + 4] == b"set ") {
-                break;
-            }
-            let nl = crate::lexer::find_newline(bytes, pos);
-            let line_end = nl.min(end);
-            // Zero-lex fast path for `set name: Type = literal` (99.9% of `set` declarations!).
-            let rest = &full_src[pos + 4..line_end];
-            let rest_trimmed = rest.trim();
-            if !rest_trimmed.starts_with("..") {
-                if let Some((lhs, rhs)) = rest_trimmed.split_once('=') {
-                    if let Some((name_part, ty_part)) = lhs.split_once(':') {
-                        let fname_str = name_part.trim();
-                        let ty_str = ty_part.trim();
-                        if !fname_str.is_empty() && !ty_str.is_empty() {
-                            let ty_sym = self.interner.intern(ty_str);
-                            let fty = self
-                                .type_by_name
-                                .get(&ty_sym)
-                                .copied()
-                                .unwrap_or(TypeId::I32);
-                            if let Some(val) = fast_eval_simple_const(rhs, fty) {
-                                let fname = self.interner.intern(fname_str);
-                                if seen.contains(&fname) {
-                                    diags.error(
-                                        Span::new(body_span.file, pos as u32, line_end as u32),
-                                        "items.fn.set.errors",
-                                        "duplicate `set` parameter name",
-                                    );
-                                } else {
-                                    seen.push(fname);
-                                    out.push(SetFieldSig {
-                                        name: fname,
-                                        ty: fty,
-                                        default_val: val,
-                                        spread_alias: None,
-                                        spread_struct: None,
-                                    });
-                                }
-                                pos = if nl < end { nl + 1 } else { end };
-                                continue;
-                            }
-                        }
+            has_set = pos + 4 <= end
+                && (&bytes[pos..pos + 4] == b"set " || &bytes[pos..pos + 4] == b"set:");
+            break;
+        }
+        if !has_set {
+            return Vec::new();
+        }
+
+        ast.clear();
+        let mut tmp_diags = DiagBag::default();
+        let set_range = crate::parser::parse_leading_set_params(
+            full_src,
+            body_span,
+            toks,
+            ast,
+            &mut self.interner,
+            &mut tmp_diags,
+        );
+
+        let mut out = Vec::new();
+        let mut seen: Vec<SymId> = Vec::new();
+        let empty_consts = FxHashMap::default();
+        let params: Vec<SetParam> = ast.set_params[set_range.as_usize()].to_vec();
+        for sp in params {
+            match sp {
+                SetParam::Field {
+                    name,
+                    ty,
+                    default_expr,
+                    span,
+                } => {
+                    let fty = self.resolve_type_ref(&ast.type_refs[ty.0 as usize], diags);
+                    let default_val = eval_const_expr(self, ast, default_expr, Some(fty), &empty_consts)
+                        .map(|(_, cv)| cv)
+                        .unwrap_or(ConstVal::Int(0));
+                    if seen.contains(&name) {
+                        diags.error(
+                            span,
+                            "items.fn.set.errors",
+                            "duplicate `set` parameter name",
+                        );
+                    } else {
+                        seen.push(name);
+                        out.push(SetFieldSig {
+                            name,
+                            ty: fty,
+                            default_val,
+                            spread_alias: None,
+                            spread_struct: None,
+                        });
                     }
                 }
-            }
-            lex_slice(
-                full_src,
-                pos as u32,
-                line_end as u32,
-                body_span.file,
-                0,
-                toks,
-                diags,
-            );
-            // Parse `set name: Type = const_expr` or `set ..Struct(...) as alias`
-            if toks.len() >= 2 && toks.kind(0) == TokKind::KwSet {
-                if toks.kind(1) == TokKind::DotDot
-                    && toks.len() >= 3
-                    && toks.kind(2) == TokKind::Ident
-                {
-                    let sname_str = &full_src[toks.start(2) as usize..toks.end(2) as usize];
-                    let sname = self.interner.intern(sname_str);
-                    if let Some(&stid) = self.type_by_name.get(&sname) {
-                        // Optional `as alias`
-                        let mut alias = None;
-                        for ti in 3..toks.len() {
-                            if toks.kind(ti) == TokKind::KwAs
-                                && ti + 1 < toks.len()
-                                && toks.kind(ti + 1) == TokKind::Ident
-                            {
-                                let a = &full_src
-                                    [toks.start(ti + 1) as usize..toks.end(ti + 1) as usize];
-                                alias = Some(self.interner.intern(a));
-                            }
-                        }
-                        if let TypeKind::Struct(sm) = self.type_meta(stid).kind.clone() {
-                            for sf in &sm.fields {
-                                if seen.contains(&sf.name) {
-                                    diags.error(
-                                        Span::new(body_span.file, pos as u32, line_end as u32),
-                                        "items.fn.set.errors",
-                                        "duplicate `set` parameter name exposed by spread",
-                                    );
-                                } else {
-                                    seen.push(sf.name);
-                                    out.push(SetFieldSig {
-                                        name: sf.name,
-                                        ty: sf.ty,
-                                        default_val: sf.default_val.unwrap_or(ConstVal::Int(0)),
-                                        spread_alias: alias,
-                                        spread_struct: Some(stid),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                } else if toks.kind(1) == TokKind::Ident {
-                    let fname_str = &full_src[toks.start(1) as usize..toks.end(1) as usize];
-                    let fname = self.interner.intern(fname_str);
-                    // Find `:` and `=`
-                    if let (Some(colon_i), Some(eq_i)) = (
-                        toks.items.iter().position(|t| t.kind == TokKind::Colon),
-                        toks.items.iter().position(|t| t.kind == TokKind::Eq),
-                    ) {
-                        let ty_str = &full_src
-                            [toks.start(colon_i + 1) as usize..toks.end(colon_i + 1) as usize];
-                        let ty_sym = self.interner.intern(ty_str);
-                        let fty = self
-                            .type_by_name
-                            .get(&ty_sym)
-                            .copied()
-                            .unwrap_or(TypeId::I32);
-                        let expr_start = toks.start(eq_i + 1);
-                        let raw = &full_src[expr_start as usize..line_end];
-                        let val = if let Some(cv) = fast_eval_simple_const(raw, fty) {
-                            cv
-                        } else {
-                            ast.clear();
-                            parse_expr_span(
-                                full_src,
-                                Span::new(body_span.file, expr_start, line_end as u32),
-                                toks,
-                                ast,
-                                &mut self.interner,
-                                diags,
-                            )
-                            .and_then(|eid| {
-                                eval_const_expr(self, ast, eid, Some(fty), &FxHashMap::default())
-                            })
-                            .map(|(_, cv)| cv)
-                            .unwrap_or(ConstVal::Int(0))
-                        };
-                        if seen.contains(&fname) {
+                SetParam::Spread {
+                    struct_name,
+                    overrides,
+                    alias,
+                    span,
+                } => {
+                    let Some(&stid) = self.type_by_name.get(&struct_name) else {
+                        continue;
+                    };
+                    let TypeKind::Struct(sm) = self.type_meta(stid).kind.clone() else {
+                        continue;
+                    };
+                    let ov_args = &ast.call_args[overrides.as_usize()];
+                    for sf in &sm.fields {
+                        if seen.contains(&sf.name) {
                             diags.error(
-                                Span::new(body_span.file, pos as u32, line_end as u32),
+                                span,
                                 "items.fn.set.errors",
-                                "duplicate `set` parameter name",
+                                "duplicate `set` parameter name exposed by spread",
                             );
                         } else {
-                            seen.push(fname);
+                            seen.push(sf.name);
+                            let mut default_val = sf.default_val.unwrap_or(ConstVal::Int(0));
+                            if let Some(ov) = ov_args.iter().find(|a| a.name == Some(sf.name)) {
+                                if let Some((_, cv)) = eval_const_expr(
+                                    self,
+                                    ast,
+                                    ov.expr,
+                                    Some(sf.ty),
+                                    &empty_consts,
+                                ) {
+                                    default_val = cv;
+                                }
+                            }
                             out.push(SetFieldSig {
-                                name: fname,
-                                ty: fty,
-                                default_val: val,
-                                spread_alias: None,
-                                spread_struct: None,
+                                name: sf.name,
+                                ty: sf.ty,
+                                default_val,
+                                spread_alias: alias,
+                                spread_struct: Some(stid),
                             });
                         }
                     }
                 }
             }
-            pos = if nl < end { nl + 1 } else { end };
         }
-
         out
     }
 
@@ -1687,15 +1632,36 @@ impl ProgramIndex {
         }
         for vf in &v.fields {
             let fty = self.resolve_type_ref(&vf.ty, diags);
-            merge_col(
-                ViewColMeta {
-                    path: vf.path.clone(),
-                    ty: fty,
-                    is_mut: vf.is_mut,
-                },
-                vf.span,
-                diags,
-            );
+            if let TypeKind::Struct(_) = self.type_meta(fty).kind {
+                let mut flat = Vec::new();
+                let mut prefix = vf.path.clone();
+                self.flatten_table_columns(fty, 0, &mut prefix, &mut flat);
+                for fc in flat {
+                    merge_col(
+                        ViewColMeta {
+                            path: fc.path,
+                            ty: fc.ty,
+                            is_mut: vf.is_mut,
+                            group_ty: Some(fty),
+                            struct_offset: fc.struct_offset,
+                        },
+                        vf.span,
+                        diags,
+                    );
+                }
+            } else {
+                merge_col(
+                    ViewColMeta {
+                        path: vf.path.clone(),
+                        ty: fty,
+                        is_mut: vf.is_mut,
+                        group_ty: None,
+                        struct_offset: 0,
+                    },
+                    vf.span,
+                    diags,
+                );
+            }
         }
         visiting.pop();
         resolved.insert(name, cols.clone());
@@ -2541,6 +2507,10 @@ pub enum ResolvedCall {
     },
     /// Fixed-size array `splat(val)` / `splat(val, N)` -> `[T, N]`
     ArraySplat(TypeId),
+    /// `slice_from_raw_parts(ptr, len)` / `slice_from_raw_parts_mut(ptr, len)` (`ffi.ptr.quarantine`)
+    SliceFromRawParts {
+        is_mut: bool,
+    },
     /// Enum variant constructor `E.V(...)`
     EnumInit {
         enum_ty: TypeId,
@@ -2629,6 +2599,15 @@ pub enum ResolvedField {
         tbl_ty: TypeId,
         col_idx: u16,
         col_ty: TypeId,
+    },
+    TableColGroup {
+        root_expr: ExprId,
+        is_view: bool,
+        owner_ty: TypeId,
+        struct_ty: TypeId,
+        col_start: u16,
+        col_count: u16,
+        is_mut: bool,
     },
     ViewCol {
         view_ty: TypeId,
@@ -2851,24 +2830,46 @@ pub fn check_body_with_scratch<I: SymInterner>(
     }
 
     // Bind `set` parameters into local scope inside the function body.
+    let mut spread_aliases: Vec<(SymId, TypeId)> = Vec::new();
     for sf in &sig.set_fields {
-        if sf.spread_alias.is_none() {
-            let lid = LocalId(out.locals.len() as u32);
-            if !index.type_meta(sf.ty).is_copy {
-                has_non_copy = true;
-            }
-            out.locals.push(LocalInfo {
-                name: sf.name,
-                ty: sf.ty,
-                is_mut: false,
-                is_param: true,
-                needs_drop_flag: false,
-                slice_origin: None,
-                span: sig.header_span,
-            });
-            scratch.move_states.push(MoveState::Live);
-            scratch.scopes.push((sf.name, lid));
+        let lid = LocalId(out.locals.len() as u32);
+        if !index.type_meta(sf.ty).is_copy {
+            has_non_copy = true;
         }
+        out.locals.push(LocalInfo {
+            name: sf.name,
+            ty: sf.ty,
+            is_mut: false,
+            is_param: true,
+            needs_drop_flag: false,
+            slice_origin: None,
+            span: sig.header_span,
+        });
+        scratch.move_states.push(MoveState::Live);
+        if sf.spread_alias.is_none() {
+            scratch.scopes.push((sf.name, lid));
+        } else if let (Some(alias), Some(stid)) = (sf.spread_alias, sf.spread_struct) {
+            if !spread_aliases.iter().any(|&(a, _)| a == alias) {
+                spread_aliases.push((alias, stid));
+            }
+        }
+    }
+    for (alias, stid) in spread_aliases {
+        let lid = LocalId(out.locals.len() as u32);
+        if !index.type_meta(stid).is_copy {
+            has_non_copy = true;
+        }
+        out.locals.push(LocalInfo {
+            name: alias,
+            ty: stid,
+            is_mut: false,
+            is_param: false,
+            needs_drop_flag: false,
+            slice_origin: None,
+            span: sig.header_span,
+        });
+        scratch.move_states.push(MoveState::Live);
+        scratch.scopes.push((alias, lid));
     }
 
     let mut checker = BodyChecker {
@@ -3122,6 +3123,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let (l, _) = self.resolve_place(base)?;
                 Some((l, Some(field)))
             }
+            ExprKind::Index(base, _) => self.resolve_place(base),
             _ => None,
         }
     }
@@ -4708,6 +4710,35 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 }
+                ResolvedField::TableColGroup {
+                    is_view,
+                    col_start,
+                    col_count,
+                    is_mut,
+                    ..
+                } => {
+                    is_view_col_write = is_view;
+                    is_col_write = true;
+                    if is_view && !is_mut {
+                        self.diags.error(
+                            span,
+                            "data.view.usage",
+                            "cannot write to read-only column in `view` (declare field with `mut`)",
+                        );
+                    }
+                    if self.track_accesses {
+                        if let Some(last) = self.accesses.last_mut() {
+                            let mut mask = 0u64;
+                            for k in 0..col_count {
+                                mask |= 1u64 << ((col_start + k) & 63);
+                            }
+                            if is_plain_assign {
+                                last.1 &= !mask;
+                            }
+                            last.2 |= mask;
+                        }
+                    }
+                }
                 ResolvedField::TableCol { col_idx, .. } => {
                     is_col_write = true;
                     if self.track_accesses {
@@ -4833,6 +4864,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Call { args, .. } => {
                 let arg_list = &self.ast.call_args[args.as_usize()];
                 match self.out.call_targets[eid.0 as usize] {
+                    ResolvedCall::SliceFromRawParts { .. } => Some(0),
                     ResolvedCall::DirectFn(fid) => {
                         let tsig = &self.index.fns[fid.0 as usize];
                         if tsig.origin_params.is_empty() {
@@ -4993,6 +5025,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             );
                             TypeId::ERROR
                         }
+                    }
+                    ResolvedField::TableColGroup {
+                        root_expr,
+                        struct_ty,
+                        col_start,
+                        col_count,
+                        ..
+                    } => {
+                        self.check_expr(*idx, Some(TypeId::U32));
+                        if struct_ty == TypeId::ERROR {
+                            self.diags.error(
+                                span,
+                                "data.view.usage",
+                                "cannot index partial column group; access its leaf columns directly",
+                            );
+                            return TypeId::ERROR;
+                        }
+                        if self.track_accesses {
+                            if let Some((lid, _)) = self.resolve_place(root_expr) {
+                                let mut mask = 0u64;
+                                for k in 0..col_count {
+                                    mask |= 1u64 << ((col_start + k) & 63);
+                                }
+                                self.accesses.push((lid, mask, 0));
+                            }
+                        }
+                        struct_ty
                     }
                     ResolvedField::TableCol {
                         col_idx, col_ty, ..
@@ -5332,6 +5391,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         None
     }
 
+    fn is_untyped_float_lit(&self, eid: ExprId) -> bool {
+        match self.ast.expr(eid).kind {
+            ExprKind::Float(_) => true,
+            ExprKind::Unary(UnOp::Neg, inner) => {
+                matches!(self.ast.expr(inner).kind, ExprKind::Float(_))
+            }
+            _ => false,
+        }
+    }
+
     fn check_binary(
         &mut self,
         eid: ExprId,
@@ -5359,7 +5428,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::BOOL
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let lt = self.check_expr(lhs, None);
+                let mut lt = self.check_expr(lhs, None);
                 // Allow `(flags & mask) != 0` per `types.flags.typing`!
                 let rhs_exp = if matches!(self.tmeta(lt).kind, TypeKind::Flags(_) if matches!(op, BinOp::Eq | BinOp::Ne))
                 {
@@ -5375,6 +5444,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     Some(lt)
                 };
                 let rt = self.check_expr(rhs, rhs_exp);
+                if lt == TypeId::F64 && rt == TypeId::F32 && self.is_untyped_float_lit(lhs) {
+                    lt = self.check_expr(lhs, Some(TypeId::F32));
+                }
                 if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     return rty;
@@ -5473,6 +5545,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     Some(lt)
                 };
                 let mut rt = self.check_expr(rhs, rhs_exp);
+                // Contextual float literal typing (`lex.lit.float`): `1.0 / x_f32` -> `f32`.
+                if expected.is_none()
+                    && lt == TypeId::F64
+                    && rt == TypeId::F32
+                    && self.is_untyped_float_lit(lhs)
+                {
+                    lt = self.check_expr(lhs, Some(TypeId::F32));
+                }
                 // Re-type untyped literal on RHS for `@simd` scalar broadcast (`v * 2.0`, `v + 1.0`).
                 if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
                     if sm.is_simd && is_broadcast_op {
@@ -5645,6 +5725,59 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
 
         let bty = self.check_expr(base, None);
+        if let ResolvedField::TableColGroup {
+            is_view,
+            owner_ty,
+            col_start,
+            col_count,
+            ..
+        } = self.out.field_targets[base.0 as usize]
+        {
+            let resolved = if is_view {
+                if let TypeKind::View(vm) = &self.tmeta(owner_ty).kind {
+                    let end = ((col_start + col_count) as usize).min(vm.columns.len());
+                    ((col_start as usize)..end).find_map(|ci| {
+                        let vcol = &vm.columns[ci];
+                        (vcol.path.last() == Some(&field_sym)).then_some((
+                            ResolvedField::ViewCol {
+                                view_ty: owner_ty,
+                                col_idx: ci as u16,
+                                col_ty: vcol.ty,
+                                is_mut: vcol.is_mut,
+                            },
+                            vcol.ty,
+                        ))
+                    })
+                } else {
+                    None
+                }
+            } else if let TypeKind::Table(tm) = &self.tmeta(owner_ty).kind {
+                let end = ((col_start + col_count) as usize).min(tm.cols.len());
+                ((col_start as usize)..end).find_map(|ci| {
+                    let col = &tm.cols[ci];
+                    (col.path.last() == Some(&field_sym)).then_some((
+                        ResolvedField::TableCol {
+                            tbl_ty: owner_ty,
+                            col_idx: ci as u16,
+                            col_ty: col.ty,
+                        },
+                        col.ty,
+                    ))
+                })
+            } else {
+                None
+            };
+            if let Some((rf, ty)) = resolved {
+                self.out.field_targets[eid.0 as usize] = rf;
+                return ty;
+            }
+            self.diags.error(
+                span,
+                "data.table.access",
+                format!("unknown nested column `{field_name}`"),
+            );
+            return TypeId::ERROR;
+        }
         if matches!(
             self.out.field_targets[base.0 as usize],
             ResolvedField::TableCol { .. } | ResolvedField::ViewCol { .. }
@@ -5705,21 +5838,54 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     Some((ResolvedField::TableCount, TypeId::U32))
                 } else if field_name == "rows" {
                     Some((ResolvedField::TableRows, TypeId::U32))
+                } else if let Some((ci, col)) = tm
+                    .cols
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.path.len() == 1 && c.path[0] == field_sym)
+                {
+                    Some((
+                        ResolvedField::TableCol {
+                            tbl_ty: bty,
+                            col_idx: ci as u16,
+                            col_ty: col.ty,
+                        },
+                        col.ty,
+                    ))
+                } else if let Some(first_ci) = tm
+                    .cols
+                    .iter()
+                    .position(|c| c.path.len() > 1 && c.path[0] == field_sym)
+                {
+                    let mut count = 0u16;
+                    while (first_ci + count as usize) < tm.cols.len()
+                        && tm.cols[first_ci + count as usize].path.first() == Some(&field_sym)
+                    {
+                        count += 1;
+                    }
+                    let struct_ty = if let TypeKind::Struct(sm) = &self.tmeta(tm.row_ty).kind {
+                        sm.fields
+                            .iter()
+                            .find(|f| f.name == field_sym)
+                            .map(|f| f.ty)
+                            .unwrap_or(TypeId::ERROR)
+                    } else {
+                        TypeId::ERROR
+                    };
+                    Some((
+                        ResolvedField::TableColGroup {
+                            root_expr: base,
+                            is_view: false,
+                            owner_ty: bty,
+                            struct_ty,
+                            col_start: first_ci as u16,
+                            col_count: count,
+                            is_mut: true,
+                        },
+                        struct_ty,
+                    ))
                 } else {
-                    tm.cols
-                        .iter()
-                        .enumerate()
-                        .find(|(_, c)| c.path.last() == Some(&field_sym))
-                        .map(|(ci, col)| {
-                            (
-                                ResolvedField::TableCol {
-                                    tbl_ty: bty,
-                                    col_idx: ci as u16,
-                                    col_ty: col.ty,
-                                },
-                                col.ty,
-                            )
-                        })
+                    None
                 }
             }
             TypeKind::View(vm) => {
@@ -5727,22 +5893,49 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     Some((ResolvedField::TableCount, TypeId::U32))
                 } else if field_name == "rows" {
                     Some((ResolvedField::TableRows, TypeId::U32))
+                } else if let Some((ci, vcol)) = vm
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .find(|(_, vcol)| vcol.path.len() == 1 && vcol.path[0] == field_sym)
+                {
+                    Some((
+                        ResolvedField::ViewCol {
+                            view_ty: bty,
+                            col_idx: ci as u16,
+                            col_ty: vcol.ty,
+                            is_mut: vcol.is_mut,
+                        },
+                        vcol.ty,
+                    ))
+                } else if let Some(first_ci) = vm
+                    .columns
+                    .iter()
+                    .position(|vcol| vcol.path.len() > 1 && vcol.path[0] == field_sym)
+                {
+                    let mut count = 0u16;
+                    let mut all_mut = true;
+                    while (first_ci + count as usize) < vm.columns.len()
+                        && vm.columns[first_ci + count as usize].path.first() == Some(&field_sym)
+                    {
+                        all_mut &= vm.columns[first_ci + count as usize].is_mut;
+                        count += 1;
+                    }
+                    let struct_ty = vm.columns[first_ci].group_ty.unwrap_or(TypeId::ERROR);
+                    Some((
+                        ResolvedField::TableColGroup {
+                            root_expr: base,
+                            is_view: true,
+                            owner_ty: bty,
+                            struct_ty,
+                            col_start: first_ci as u16,
+                            col_count: count,
+                            is_mut: all_mut,
+                        },
+                        struct_ty,
+                    ))
                 } else {
-                    vm.columns
-                        .iter()
-                        .enumerate()
-                        .find(|(_, vcol)| vcol.path.last() == Some(&field_sym))
-                        .map(|(ci, vcol)| {
-                            (
-                                ResolvedField::ViewCol {
-                                    view_ty: bty,
-                                    col_idx: ci as u16,
-                                    col_ty: vcol.ty,
-                                    is_mut: vcol.is_mut,
-                                },
-                                vcol.ty,
-                            )
-                        })
+                    None
                 }
             }
             TypeKind::Slice { .. } | TypeKind::Vec(_) if field_name == "len" => {
@@ -6064,14 +6257,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             };
                             return TypeId::VOID;
                         }
-                        "as_slice" if arg_list.is_empty() => {
+                        "as_slice" | "as_mut_slice" if arg_list.is_empty() => {
+                            let is_mut_req = mname == "as_mut_slice";
                             // Live slice locks `Vec` against structural mutation (`types.vec`)!
                             if let Some((lid, _)) = self.resolve_place(base) {
-                                self.check_borrow_conflict(lid, None, false, span);
+                                if is_mut_req && !self.out.locals[lid.0 as usize].is_mut {
+                                    self.diags.error(
+                                        span,
+                                        "types.vec",
+                                        "cannot borrow immutable `Vec` as `mut [T]`",
+                                    );
+                                }
+                                self.check_borrow_conflict(lid, None, is_mut_req, span);
                                 self.borrows.push(ActiveBorrow {
                                     local: lid,
                                     field: None,
-                                    is_mut: false,
+                                    is_mut: is_mut_req,
                                     scope_depth: self.scope_depth,
                                 });
                             }
@@ -6080,7 +6281,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 elem_ty,
                                 op: VecOp::AsSlice,
                             };
-                            return self.intern_local_slice(elem_ty, false);
+                            return self.intern_local_slice(elem_ty, is_mut_req);
                         }
                         _ => {}
                     }
@@ -6154,11 +6355,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::ArrayLen(len as u64);
                         return TypeId::U64;
                     }
-                    "as_slice" if arg_list.is_empty() => {
-                        let want_mut = matches!(
-                            expected.map(|t| &self.tmeta(t).kind),
-                            Some(TypeKind::Slice { is_mut: true, .. })
-                        );
+                    "as_slice" | "as_mut_slice" if arg_list.is_empty() => {
+                        let want_mut = mname == "as_mut_slice"
+                            || matches!(
+                                expected.map(|t| &self.tmeta(t).kind),
+                                Some(TypeKind::Slice { is_mut: true, .. })
+                            );
                         if let Some((lid, _)) = self.resolve_place(base) {
                             if want_mut && !self.out.locals[lid.0 as usize].is_mut {
                                 self.diags.error(
@@ -6510,23 +6712,34 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 return self.check_poly_math_call(eid, op, Some((base, recv_ty)), &arg_list, span);
             }
             if mname == "sincos" && arg_list.is_empty() && recv_ty.is_numeric() {
+                let res_ty = if recv_ty == TypeId::F32 {
+                    TypeId::F32
+                } else {
+                    TypeId::F64
+                };
+                let (sz, al) = if res_ty == TypeId::F32 { (8, 4) } else { (16, 8) };
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsMathSinCos(base);
                 return self.intern_local_type(
-                    TypeKind::Tuple(vec![TypeId::F64, TypeId::F64]),
-                    16,
-                    8,
+                    TypeKind::Tuple(vec![res_ty, res_ty]),
+                    sz,
+                    al,
                     true,
                 );
             }
             if let Some(rt) = lookup_math_intrinsic(mname) {
+                let res_ty = if recv_ty == TypeId::F32 {
+                    TypeId::F32
+                } else {
+                    TypeId::F64
+                };
                 for a in arg_list {
-                    self.check_expr(a.expr, Some(TypeId::F64));
+                    self.check_expr(a.expr, Some(res_ty));
                 }
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsRuntime {
                     func: rt,
                     receiver: base,
                 };
-                return TypeId::F64;
+                return res_ty;
             }
             self.diags.error(
                 span,
@@ -6721,23 +6934,71 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ArraySplat(arr_ty);
                 return arr_ty;
             }
+            if (name == "slice_from_raw_parts" || name == "slice_from_raw_parts_mut")
+                && arg_list.len() == 2
+            {
+                let is_mut = name == "slice_from_raw_parts_mut";
+                if self.index.profile != CompileProfile::Native {
+                    self.diags.error(
+                        span,
+                        "ffi.profiles",
+                        format!("`{name}` is forbidden in the `sandbox` profile"),
+                    );
+                } else if self.unsafe_depth == 0 {
+                    self.diags.error(
+                        span,
+                        "ffi.ptr.quarantine",
+                        format!("`{name}` requires an `unsafe:` block"),
+                    );
+                }
+                let ptr_ty = self.check_expr(arg_list[0].expr, None);
+                self.check_expr(arg_list[1].expr, Some(TypeId::U64));
+                let elem_ty = match self.tmeta(ptr_ty).kind {
+                    TypeKind::Ptr(e) => e,
+                    _ => {
+                        if ptr_ty != TypeId::ERROR {
+                            self.diags.error(
+                                arg_list[0].span,
+                                "ffi.ptr.quarantine",
+                                format!("`{name}` expects a `Ptr[T]` first argument"),
+                            );
+                        }
+                        return TypeId::ERROR;
+                    }
+                };
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceFromRawParts { is_mut };
+                return self.intern_local_slice(elem_ty, is_mut);
+            }
             if name == "sincos" && arg_list.len() == 1 {
-                self.check_expr(arg_list[0].expr, Some(TypeId::F64));
+                let a0 = self.check_expr(arg_list[0].expr, None);
+                let res_ty = if a0 == TypeId::F32 {
+                    TypeId::F32
+                } else {
+                    TypeId::F64
+                };
+                let (sz, al) = if res_ty == TypeId::F32 { (8, 4) } else { (16, 8) };
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::MathSinCos;
                 return self.intern_local_type(
-                    TypeKind::Tuple(vec![TypeId::F64, TypeId::F64]),
-                    16,
-                    8,
+                    TypeKind::Tuple(vec![res_ty, res_ty]),
+                    sz,
+                    al,
                     true,
                 );
             }
             // Hardware math & clock intrinsics
             if let Some(rt) = lookup_math_intrinsic(name) {
-                for a in arg_list {
-                    self.check_expr(a.expr, Some(TypeId::F64));
+                let mut res_ty = TypeId::F64;
+                if let Some(first) = arg_list.first() {
+                    let a0 = self.check_expr(first.expr, expected.filter(|t| t.is_float()));
+                    if a0 == TypeId::F32 {
+                        res_ty = TypeId::F32;
+                    }
+                    for a in &arg_list[1..] {
+                        self.check_expr(a.expr, Some(res_ty));
+                    }
                 }
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
-                return TypeId::F64;
+                return res_ty;
             }
             if let Some(rt) = lookup_clock_intrinsic(name) {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
@@ -6966,7 +7227,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         };
 
         let start_idx = if receiver.is_some() { 0 } else { 1 };
-        let hint = if common_ty.is_numeric() {
+        let first_is_untyped_flt =
+            receiver.is_none() && common_ty == TypeId::F64 && self.is_untyped_float_lit(arg_list[0].expr);
+        let hint = if first_is_untyped_flt {
+            None
+        } else if common_ty.is_numeric() {
             Some(common_ty)
         } else {
             None
@@ -6976,7 +7241,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if common_ty == TypeId::ERROR || aty == TypeId::ERROR {
                 return TypeId::ERROR;
             }
-            if let Some(merged) = common_numeric(common_ty, aty) {
+            if first_is_untyped_flt && common_ty == TypeId::F64 && aty == TypeId::F32 {
+                common_ty = self.check_expr(arg_list[0].expr, Some(TypeId::F32));
+            } else if let Some(merged) = common_numeric(common_ty, aty) {
                 common_ty = merged;
             } else {
                 self.diags.error(
@@ -7355,6 +7622,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         } else if et == TypeId::NEVER {
             tt
         } else if tt == et {
+            tt
+        } else if expected.is_none() && tt == TypeId::F64 && et == TypeId::F32 {
+            let last_sid = self.ast.stmt_ids[then_stmts.as_usize()].last().copied();
+            if let Some(sid) = last_sid {
+                if let StmtKind::Expr(te) = self.ast.stmt(sid).kind {
+                    if self.is_untyped_float_lit(te) {
+                        self.check_expr(te, Some(TypeId::F32));
+                        return TypeId::F32;
+                    }
+                }
+            }
             tt
         } else if tt.can_widen_to(et) {
             et

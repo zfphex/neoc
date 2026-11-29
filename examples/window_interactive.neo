@@ -24,7 +24,7 @@ fn main() -> i32:
         if raw_mx >= 0 && raw_my >= 0:
             mx = raw_mx * scale
             my = raw_my * scale
-            if win.is_mouse_down(mouse_left()):
+            if win.is_mouse_down(MouseButton.Left):
                 # Red box when dragging left click
                 win.fill_rect(mx - 8 * scale, my - 8 * scale, 16 * scale, 16 * scale, 0xFFF38BA8)
             else:

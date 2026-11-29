@@ -53,7 +53,6 @@ pub enum RuntimeFn {
     TableDestroyHandle,
     TableResolveHandle,
     TableAppend,
-    TableColPtr,
     TableDrop,
 
     // Channel[T]
@@ -143,7 +142,6 @@ impl RuntimeFn {
             Self::TableDestroyHandle => rt_table_destroy_handle as *const () as usize,
             Self::TableResolveHandle => rt_table_resolve_handle as *const () as usize,
             Self::TableAppend => rt_table_append as *const () as usize,
-            Self::TableColPtr => rt_table_col_ptr as *const () as usize,
             Self::TableDrop => rt_table_drop as *const () as usize,
             Self::ChannelNew => rt_channel_new as *const () as usize,
             Self::ChannelSend => rt_channel_send as *const () as usize,
@@ -221,7 +219,6 @@ impl RuntimeFn {
             Self::TableDestroyHandle => "rt_table_destroy_handle",
             Self::TableResolveHandle => "rt_table_resolve_handle",
             Self::TableAppend => "rt_table_append",
-            Self::TableColPtr => "rt_table_col_ptr",
             Self::TableDrop => "rt_table_drop",
             Self::ChannelNew => "rt_channel_new",
             Self::ChannelSend => "rt_channel_send",
@@ -297,7 +294,6 @@ impl RuntimeFn {
         Self::TableDestroyHandle,
         Self::TableResolveHandle,
         Self::TableAppend,
-        Self::TableColPtr,
         Self::TableDrop,
         Self::ChannelNew,
         Self::ChannelSend,
@@ -721,16 +717,52 @@ pub struct TableSlot {
     pub generation: u32,
 }
 
+/// Byte offset of the inline trailing `[*mut u8; num_cols]` column-pointer array inside `NeoTableHeader`.
+pub const TABLE_COL_PTRS_OFFSET: usize = 24;
+
 #[repr(C)]
-pub struct NeoTable {
-    pub count: u32,
-    pub capacity: u32,
+pub struct NeoTableHeader {
+    pub count: u32,              // offset 0 (matches View count)
+    pub capacity: u32,           // offset 4
+    pub num_cols: u32,           // offset 8
+    pub _pad: u32,               // offset 12
+    pub cold: *mut NeoTableCold, // offset 16
+    // offset 24: inline trailing `[*mut u8; num_cols]`
+}
+
+const _: () = assert!(std::mem::size_of::<NeoTableHeader>() == TABLE_COL_PTRS_OFFSET);
+
+pub struct NeoTableCold {
     pub free_head: u32,
-    pub num_cols: u32,
     pub slots: Vec<TableSlot>,
     pub dense_to_slot: Vec<u32>,
     pub col_elem_sizes: Vec<u32>,
-    pub col_ptrs: Vec<*mut u8>,
+}
+
+fn table_header_layout(num_cols: u32) -> Layout {
+    let col_bytes = (num_cols as usize)
+        .checked_mul(std::mem::size_of::<*mut u8>())
+        .expect("table col_ptrs size overflow");
+    let total = TABLE_COL_PTRS_OFFSET
+        .checked_add(col_bytes)
+        .expect("table header size overflow");
+    Layout::from_size_align(total, std::mem::align_of::<NeoTableHeader>()).unwrap()
+}
+
+#[inline]
+unsafe fn table_col_ptrs<'a>(tbl: *const u8, num_cols: u32) -> &'a [*mut u8] {
+    unsafe {
+        let base = tbl.add(TABLE_COL_PTRS_OFFSET) as *const *mut u8;
+        std::slice::from_raw_parts(base, num_cols as usize)
+    }
+}
+
+#[inline]
+unsafe fn table_col_ptrs_mut<'a>(tbl: *mut u8, num_cols: u32) -> &'a mut [*mut u8] {
+    unsafe {
+        let base = tbl.add(TABLE_COL_PTRS_OFFSET) as *mut *mut u8;
+        std::slice::from_raw_parts_mut(base, num_cols as usize)
+    }
 }
 
 const SIMD_PAD_ROWS: u32 = 16; // Pads up to 16-row multiples (64 bytes for 32-bit lanes)
@@ -747,27 +779,39 @@ pub extern "C" fn rt_table_new(
     initial_cap: u32,
 ) -> *mut u8 {
     let elem_sizes = unsafe { std::slice::from_raw_parts(elem_sizes_ptr, num_cols as usize) };
-    let mut table = Box::new(NeoTable {
-        count: 0,
-        capacity: 0,
+    let cold = Box::into_raw(Box::new(NeoTableCold {
         free_head: u32::MAX,
-        num_cols,
         slots: Vec::new(),
         dense_to_slot: Vec::new(),
         col_elem_sizes: elem_sizes.to_vec(),
-        col_ptrs: vec![std::ptr::null_mut(); num_cols as usize],
-    });
+    }));
+    let layout = table_header_layout(num_cols);
+    let raw = unsafe {
+        let raw = alloc_zeroed_checked(layout.size(), layout.align());
+        std::ptr::write(
+            raw as *mut NeoTableHeader,
+            NeoTableHeader {
+                count: 0,
+                capacity: 0,
+                num_cols,
+                _pad: 0,
+                cold,
+            },
+        );
+        raw
+    };
     if initial_cap > 0 {
-        rt_table_reserve(&mut *table as *mut NeoTable as *mut u8, initial_cap);
+        rt_table_reserve(raw, initial_cap);
     }
-    Box::into_raw(table) as *mut u8
+    raw
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_table_clone_empty(src_tbl: *const u8) -> *mut u8 {
     unsafe {
-        let s = &*(src_tbl as *const NeoTable);
-        rt_table_new(s.num_cols, s.col_elem_sizes.as_ptr(), 0)
+        let s = &*(src_tbl as *const NeoTableHeader);
+        let cold = &*s.cold;
+        rt_table_new(s.num_cols, cold.col_elem_sizes.as_ptr(), 0)
     }
 }
 
@@ -777,13 +821,18 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
         rt_trap_bounds();
     }
     unsafe {
-        let t = &mut *(tbl as *mut NeoTable);
-        if needed <= t.capacity {
-            return;
-        }
-        let new_cap = pad_capacity(needed.max(t.capacity.saturating_mul(2)));
-        for c in 0..t.num_cols as usize {
-            let esz = t.col_elem_sizes[c] as usize;
+        let (count, capacity, num_cols, cold_ptr) = {
+            let t = &*(tbl as *const NeoTableHeader);
+            if needed <= t.capacity {
+                return;
+            }
+            (t.count, t.capacity, t.num_cols, t.cold)
+        };
+        let cold = &*cold_ptr;
+        let col_ptrs = table_col_ptrs_mut(tbl, num_cols);
+        let new_cap = pad_capacity(needed.max(capacity.saturating_mul(2)));
+        for c in 0..num_cols as usize {
+            let esz = cold.col_elem_sizes[c] as usize;
             let Some(raw_bytes) = (new_cap as usize).checked_mul(esz) else {
                 eprintln!("neoc runtime abort: Table column byte-size overflow");
                 std::process::abort();
@@ -794,29 +843,29 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
             };
             let new_bytes = (padded & !63).max(64);
             let new_ptr = alloc_zeroed_checked(new_bytes, 64);
-            if !t.col_ptrs[c].is_null() {
-                if t.count > 0 {
-                    std::ptr::copy_nonoverlapping(t.col_ptrs[c], new_ptr, t.count as usize * esz);
+            if !col_ptrs[c].is_null() {
+                if count > 0 {
+                    std::ptr::copy_nonoverlapping(col_ptrs[c], new_ptr, count as usize * esz);
                 }
-                let old_bytes = ((t.capacity as usize * esz) + 63) & !63;
+                let old_bytes = ((capacity as usize * esz) + 63) & !63;
                 let old_layout = Layout::from_size_align_unchecked(old_bytes.max(64), 64);
-                dealloc(t.col_ptrs[c], old_layout);
+                dealloc(col_ptrs[c], old_layout);
             }
-            t.col_ptrs[c] = new_ptr;
+            col_ptrs[c] = new_ptr;
         }
-        t.capacity = new_cap;
+        (*(tbl as *mut NeoTableHeader)).capacity = new_cap;
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_table_clear(tbl: *mut u8) {
     unsafe {
-        let t = &mut *(tbl as *mut NeoTable);
-        // Zero padded SIMD tail / active rows if reused by SIMD kernels.
+        let t = &mut *(tbl as *mut NeoTableHeader);
         t.count = 0;
-        t.slots.clear();
-        t.dense_to_slot.clear();
-        t.free_head = u32::MAX;
+        let cold = &mut *t.cold;
+        cold.slots.clear();
+        cold.dense_to_slot.clear();
+        cold.free_head = u32::MAX;
     }
 }
 
@@ -828,22 +877,26 @@ pub extern "C" fn rt_table_push_row(
 ) -> u32 {
     unsafe {
         let (count, capacity) = {
-            let t = &*(tbl as *const NeoTable);
+            let t = &*(tbl as *const NeoTableHeader);
             (t.count, t.capacity)
         };
         if count == capacity {
             rt_table_reserve(tbl, count + 1);
         }
-        let t = &mut *(tbl as *mut NeoTable);
-        let idx = t.count as usize;
-        let offsets = std::slice::from_raw_parts(field_offsets_ptr, t.num_cols as usize);
-        for c in 0..t.num_cols as usize {
-            let esz = t.col_elem_sizes[c] as usize;
+        let (idx, num_cols, cold_ptr) = {
+            let t = &*(tbl as *const NeoTableHeader);
+            (t.count as usize, t.num_cols, t.cold)
+        };
+        let cold = &*cold_ptr;
+        let col_ptrs = table_col_ptrs(tbl, num_cols);
+        let offsets = std::slice::from_raw_parts(field_offsets_ptr, num_cols as usize);
+        for c in 0..num_cols as usize {
+            let esz = cold.col_elem_sizes[c] as usize;
             let src = row_ptr.add(offsets[c] as usize);
-            let dst = t.col_ptrs[c].add(idx * esz);
+            let dst = col_ptrs[c].add(idx * esz);
             std::ptr::copy_nonoverlapping(src, dst, esz);
         }
-        t.count += 1;
+        (*(tbl as *mut NeoTableHeader)).count += 1;
         idx as u32
     }
 }
@@ -857,24 +910,24 @@ pub extern "C" fn rt_table_spawn_row(
 ) -> u64 {
     let dense_idx = rt_table_push_row(tbl, row_ptr, field_offsets_ptr);
     unsafe {
-        let t = &mut *(tbl as *mut NeoTable);
-        let (slot_idx, generation) = if t.free_head != u32::MAX {
-            let s = t.free_head;
-            t.free_head = t.slots[s as usize].dense_idx;
-            t.slots[s as usize].dense_idx = dense_idx;
-            (s, t.slots[s as usize].generation)
+        let cold = &mut *(*(tbl as *const NeoTableHeader)).cold;
+        let (slot_idx, generation) = if cold.free_head != u32::MAX {
+            let s = cold.free_head;
+            cold.free_head = cold.slots[s as usize].dense_idx;
+            cold.slots[s as usize].dense_idx = dense_idx;
+            (s, cold.slots[s as usize].generation)
         } else {
-            let s = t.slots.len() as u32;
-            t.slots.push(TableSlot {
+            let s = cold.slots.len() as u32;
+            cold.slots.push(TableSlot {
                 dense_idx,
                 generation: 1,
             });
             (s, 1)
         };
-        if t.dense_to_slot.len() <= dense_idx as usize {
-            t.dense_to_slot.resize(dense_idx as usize + 1, u32::MAX);
+        if cold.dense_to_slot.len() <= dense_idx as usize {
+            cold.dense_to_slot.resize(dense_idx as usize + 1, u32::MAX);
         }
-        t.dense_to_slot[dense_idx as usize] = slot_idx;
+        cold.dense_to_slot[dense_idx as usize] = slot_idx;
         (slot_idx as u64) | ((generation as u64) << 32)
     }
 }
@@ -883,10 +936,11 @@ pub extern "C" fn rt_table_spawn_row(
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_table_resolve_handle(tbl: *mut u8, handle: u64) -> i64 {
     unsafe {
-        let t = &*(tbl as *const NeoTable);
+        let t = &*(tbl as *const NeoTableHeader);
+        let cold = &*t.cold;
         let slot_idx = (handle & 0xFFFF_FFFF) as u32;
         let generation = (handle >> 32) as u32;
-        if let Some(slot) = t.slots.get(slot_idx as usize) {
+        if let Some(slot) = cold.slots.get(slot_idx as usize) {
             if slot.generation == generation && slot.dense_idx < t.count {
                 return slot.dense_idx as i64;
             }
@@ -898,42 +952,47 @@ pub extern "C" fn rt_table_resolve_handle(tbl: *mut u8, handle: u64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
     unsafe {
-        let t = &mut *(tbl as *mut NeoTable);
+        let (count, num_cols, cold_ptr) = {
+            let t = &*(tbl as *const NeoTableHeader);
+            (t.count, t.num_cols, t.cold)
+        };
+        let cold = &mut *cold_ptr;
         let slot_idx = (handle & 0xFFFF_FFFF) as u32;
         let generation = (handle >> 32) as u32;
-        let Some(slot) = t.slots.get(slot_idx as usize) else {
+        let Some(slot) = cold.slots.get(slot_idx as usize) else {
             return 0;
         };
-        if slot.generation != generation || slot.dense_idx >= t.count {
+        if slot.generation != generation || slot.dense_idx >= count {
             return 0;
         }
         let dead_dense = slot.dense_idx as usize;
-        let last_dense = (t.count - 1) as usize;
+        let last_dense = (count - 1) as usize;
+        let col_ptrs = table_col_ptrs(tbl, num_cols);
 
         if dead_dense != last_dense {
             // Swap-and-pop every column.
-            for c in 0..t.num_cols as usize {
-                let esz = t.col_elem_sizes[c] as usize;
-                let dst = t.col_ptrs[c].add(dead_dense * esz);
-                let src = t.col_ptrs[c].add(last_dense * esz);
+            for c in 0..num_cols as usize {
+                let esz = cold.col_elem_sizes[c] as usize;
+                let dst = col_ptrs[c].add(dead_dense * esz);
+                let src = col_ptrs[c].add(last_dense * esz);
                 std::ptr::copy_nonoverlapping(src, dst, esz);
                 std::ptr::write_bytes(src, 0, esz);
             }
-            let moved_slot = t.dense_to_slot[last_dense];
-            t.dense_to_slot[dead_dense] = moved_slot;
-            if (moved_slot as usize) < t.slots.len() {
-                t.slots[moved_slot as usize].dense_idx = dead_dense as u32;
+            let moved_slot = cold.dense_to_slot[last_dense];
+            cold.dense_to_slot[dead_dense] = moved_slot;
+            if (moved_slot as usize) < cold.slots.len() {
+                cold.slots[moved_slot as usize].dense_idx = dead_dense as u32;
             }
         } else {
-            for c in 0..t.num_cols as usize {
-                let esz = t.col_elem_sizes[c] as usize;
-                std::ptr::write_bytes(t.col_ptrs[c].add(last_dense * esz), 0, esz);
+            for c in 0..num_cols as usize {
+                let esz = cold.col_elem_sizes[c] as usize;
+                std::ptr::write_bytes(col_ptrs[c].add(last_dense * esz), 0, esz);
             }
         }
-        t.count -= 1;
-        t.slots[slot_idx as usize].generation = generation.wrapping_add(1);
-        t.slots[slot_idx as usize].dense_idx = t.free_head;
-        t.free_head = slot_idx;
+        (*(tbl as *mut NeoTableHeader)).count -= 1;
+        cold.slots[slot_idx as usize].generation = generation.wrapping_add(1);
+        cold.slots[slot_idx as usize].dense_idx = cold.free_head;
+        cold.free_head = slot_idx;
         1
     }
 }
@@ -941,29 +1000,28 @@ pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
     unsafe {
-        let s = &*(src_tbl as *const NeoTable);
-        if s.count == 0 {
+        let (s_count, s_num_cols) = {
+            let s = &*(src_tbl as *const NeoTableHeader);
+            (s.count, s.num_cols)
+        };
+        if s_count == 0 {
             return;
         }
-        let d_count = (*(dst_tbl as *const NeoTable)).count;
-        rt_table_reserve(dst_tbl, d_count + s.count);
-        let d = &mut *(dst_tbl as *mut NeoTable);
-        for c in 0..d.num_cols as usize {
-            let esz = d.col_elem_sizes[c] as usize;
-            let dst = d.col_ptrs[c].add(d.count as usize * esz);
-            std::ptr::copy_nonoverlapping(s.col_ptrs[c], dst, s.count as usize * esz);
+        let d_count = (*(dst_tbl as *const NeoTableHeader)).count;
+        rt_table_reserve(dst_tbl, d_count + s_count);
+        let (d_num_cols, d_cold_ptr) = {
+            let d = &*(dst_tbl as *const NeoTableHeader);
+            (d.num_cols, d.cold)
+        };
+        let d_cold = &*d_cold_ptr;
+        let d_ptrs = table_col_ptrs(dst_tbl, d_num_cols);
+        let s_ptrs = table_col_ptrs(src_tbl, s_num_cols);
+        for c in 0..d_num_cols as usize {
+            let esz = d_cold.col_elem_sizes[c] as usize;
+            let dst = d_ptrs[c].add(d_count as usize * esz);
+            std::ptr::copy_nonoverlapping(s_ptrs[c], dst, s_count as usize * esz);
         }
-        d.count += s.count;
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_table_col_ptr(tbl: *mut u8, col_idx: u32) -> *mut u8 {
-    debug_assert!(!tbl.is_null());
-    unsafe {
-        let t = &*(tbl as *const NeoTable);
-        debug_assert!((col_idx as usize) < t.col_ptrs.len());
-        *t.col_ptrs.get_unchecked(col_idx as usize)
+        (*(dst_tbl as *mut NeoTableHeader)).count += s_count;
     }
 }
 
@@ -973,17 +1031,25 @@ pub extern "C" fn rt_table_drop(tbl: *mut u8) {
         return;
     }
     unsafe {
-        let t = Box::from_raw(tbl as *mut NeoTable);
-        if t.capacity > 0 {
-            for c in 0..t.num_cols as usize {
-                if !t.col_ptrs[c].is_null() {
-                    let esz = t.col_elem_sizes[c] as usize;
-                    let bytes = ((t.capacity as usize * esz) + 63) & !63;
+        let (capacity, num_cols, cold_ptr) = {
+            let t = &*(tbl as *const NeoTableHeader);
+            (t.capacity, t.num_cols, t.cold)
+        };
+        let cold = Box::from_raw(cold_ptr);
+        if capacity > 0 {
+            let col_ptrs = table_col_ptrs(tbl, num_cols);
+            for c in 0..num_cols as usize {
+                if !col_ptrs[c].is_null() {
+                    let esz = cold.col_elem_sizes[c] as usize;
+                    let bytes = ((capacity as usize * esz) + 63) & !63;
                     let layout = Layout::from_size_align(bytes.max(64), 64).unwrap();
-                    dealloc(t.col_ptrs[c], layout);
+                    dealloc(col_ptrs[c], layout);
                 }
             }
         }
+        drop(cold);
+        let hdr_layout = table_header_layout(num_cols);
+        dealloc(tbl, hdr_layout);
     }
 }
 

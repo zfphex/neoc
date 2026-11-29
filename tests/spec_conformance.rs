@@ -3488,3 +3488,169 @@ fn main() -> i32:
         "conc.parloop.collect",
     );
 }
+
+#[test]
+fn test_float_literal_context_math_and_as_mut_slice() {
+    let src = r#"
+fn fill_slice(mut s: mut [i32]):
+    loop i in 0..s.len:
+        s[i] = (i as i32) * 10
+
+fn main() -> i32:
+    x: f32 = 4.0
+    a = 8.0 / x
+    b = max(1.0, x)
+    c = if x > 0.0: 3.0 else: x
+    d = sqrt(x)
+    s, co = x.sincos()
+    total_f: f32 = a + b + c + d + (s * s + co * co)
+
+    mut arr: [i32, 3] = splat(0)
+    fill_slice(arr.as_mut_slice())
+
+    mut v = Vec[i32]()
+    v.push(0)
+    v.push(0)
+    fill_slice(v.as_mut_slice())
+
+    return (total_f as i32) + arr[2] + v[1]
+"#;
+    // a=2, b=4, c=3, d=2, s^2+co^2=1 => total_f=12; arr[2]=20; v[1]=10 => 42
+    let res = run_jit_i32(src, CompileOptions::default()).expect("float/math/as_mut_slice JIT");
+    assert_eq!(res, 42);
+
+    expect_error_rule(
+        "fn main():\n    arr: [i32, 2] = [1, 2]\n    _ = arr.as_mut_slice()\n",
+        "types.array.ops",
+    );
+    expect_error_rule(
+        "fn main():\n    v = Vec[i32]()\n    _ = v.as_mut_slice()\n",
+        "types.vec",
+    );
+}
+
+#[test]
+fn test_set_blocks_and_struct_spreads() {
+    let src = r#"
+struct BoxProps:
+    w: i32 = 10
+    h: i32 = 20
+    pad: i32 = 4
+
+fn make_box(id: i32) -> i32:
+    set:
+        ..BoxProps(w: 30, pad: 6) as p
+        extra: i32 = 1
+    return id + p.w + p.h + p.pad + extra
+
+fn main() -> i32:
+    a = make_box(1)
+    b = make_box(2).h(50).extra(5)
+    return a + b
+"#;
+    // a = 1 + 30 + 20 + 6 + 1 = 58
+    // b = 2 + 30 + 50 + 6 + 5 = 93
+    // total = 151
+    let res = run_jit_i32(src, CompileOptions::default()).expect("set blocks & spreads JIT");
+    assert_eq!(res, 151);
+}
+
+#[test]
+fn test_nested_simd_struct_in_table_and_view() {
+    let src = r#"
+@simd
+struct Rect:
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+
+struct Quad:
+    rect: Rect = Rect(..default)
+    alpha: f32 = 1.0
+
+view RectView:
+    rect: Rect
+    mut alpha: f32
+
+view MutRectView:
+    mut rect: Rect
+
+fn step(v: RectView):
+    loop i in v.rows:
+        r = v.rect[i]
+        v.alpha[i] = r.x + r.y + v.rect.x[i] - r.x
+
+fn shift(v: MutRectView):
+    loop i in v.rows:
+        r = v.rect[i]
+        v.rect[i] = Rect(r.x + 1.0, r.y + 1.0, r.w, r.h)
+
+fn main() -> i32:
+    mut q = Table[Quad](cap: 16)
+    idx = q.push(Quad(rect: Rect(3.0, 4.0, 10.0, 20.0), alpha: 0.0))
+    q.rect.x[idx] = 5.0
+    r = q.rect[idx]
+    q.rect[idx] = Rect(r.x + 1.0, r.y + 2.0, r.w, r.h)
+    shift(q)
+    step(q)
+    return (q.alpha[idx] + q.rect[idx].w) as i32
+"#;
+    // rect becomes (6, 6, 10, 20) -> shift -> (7, 7, 10, 20); alpha = 14; 14 + 10 = 24
+    let res = run_jit_i32(src, CompileOptions::default()).expect("nested simd struct in Table/view");
+    assert_eq!(res, 24);
+
+    // Writing to an immutable nested struct column group on a `view` must fail.
+    expect_error_rule(
+        r#"
+@simd
+struct Rect:
+    x: f32 = 0.0
+    y: f32 = 0.0
+
+view ReadRectView:
+    rect: Rect
+
+fn bad(v: ReadRectView):
+    loop i in v.rows:
+        v.rect[i] = Rect(1.0, 2.0)
+
+fn main():
+    pass
+"#,
+        "data.view.usage",
+    );
+}
+
+#[test]
+fn test_with_mut_scalar_writeback_and_raw_slice_and_stack_args() {
+    let src = r#"
+struct Counter:
+    val: i32
+
+fn sum12(a1: i32, a2: i32, a3: i32, a4: i32, a5: i32, a6: i32, a7: i32, a8: i32, a9: i32, a10: i32, a11: i32, a12: i32) -> i32:
+    return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12
+
+fn main() -> i32:
+    mut c = Counter(val: 10)
+    with mut c.val as v:
+        v += 5
+    mut arr: [i32, 3] = [1, 2, 3]
+    with mut arr[1] as elem:
+        elem += 10
+    unsafe:
+        p = arr.as_mut_slice().as_ptr()
+        mut s = slice_from_raw_parts_mut(p, 3)
+        s[2] = 30
+    big = sum12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+    return c.val + arr[1] + arr[2] + big
+"#;
+    // c.val=15, arr[1]=12, arr[2]=30, big=78 => 135
+    let res = run_jit_i32(src, CompileOptions::default()).expect("with_mut/raw_slice/stack_args");
+    assert_eq!(res, 135);
+
+    expect_error_rule(
+        "fn main():\n    mut arr: [i32, 2] = [1, 2]\n    unsafe:\n        p = arr.as_slice().as_ptr()\n    _ = slice_from_raw_parts(p, 2)\n",
+        "ffi.ptr.quarantine",
+    );
+}

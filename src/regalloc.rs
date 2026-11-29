@@ -941,14 +941,15 @@ pub fn plan_frame_into(
     cfg: &OptConfig,
     out: &mut FramePlan,
 ) {
-    let mut off = if target.arch == TargetArch::X86_64 && alloc.has_calls {
-        let mut max_out = if cfg!(windows) { 32u32 } else { 0u32 };
+    let mut off = if alloc.has_calls {
+        let is_win64 = target.arch == TargetArch::X86_64 && cfg!(windows);
+        let mut max_out = if is_win64 { 32u32 } else { 0u32 };
         for inst in &func.insts {
             let args = match inst.op {
                 Op::Call { args, .. } | Op::CallRuntime { args, .. } => args,
                 _ => continue,
             };
-            if cfg!(windows) {
+            if is_win64 {
                 let mut pos = 0u32;
                 for &a in &func.args[args.as_usize()] {
                     if TargetDesc::reg_class(func.val_ty(a)).is_some() {

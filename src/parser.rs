@@ -1059,6 +1059,44 @@ pub fn parse_body<I: SymInterner>(
 }
 
 /// Zero-allocation version of `parse_body` reusing `WorkerScratch::parser`.
+/// Lex and parse only the leading `set` / `set:` clauses of a function body into `arena`.
+pub fn parse_leading_set_params<I: SymInterner>(
+    full_src: &str,
+    body_span: Span,
+    toks: &mut Tokens,
+    arena: &mut AstArena,
+    interner: &mut I,
+    diags: &mut DiagBag,
+) -> IdRange {
+    lex_slice(
+        full_src,
+        body_span.start,
+        body_span.end,
+        body_span.file,
+        0,
+        toks,
+        diags,
+    );
+    let mut scratch = ParserScratch::default();
+    let mut p = BodyParser {
+        toks,
+        src: full_src,
+        file: body_span.file,
+        pos: 0,
+        arena,
+        scratch: &mut scratch,
+        interner,
+        diags,
+    };
+    p.skip_newlines();
+    let _ = p.eat(TokKind::Indent);
+    while p.peek() == TokKind::KwSet {
+        p.parse_set_clause();
+        p.skip_newlines();
+    }
+    p.arena.push_set_params(&p.scratch.set_buf)
+}
+
 pub fn parse_body_with_scratch<I: SymInterner>(
     full_src: &str,
     body_span: Span,
@@ -1093,9 +1131,7 @@ pub fn parse_body_with_scratch<I: SymInterner>(
     let indented = p.eat(TokKind::Indent);
     let set_mark = p.scratch.set_buf.len();
     while p.peek() == TokKind::KwSet {
-        if let Some(sp) = p.parse_set_param() {
-            p.scratch.set_buf.push(sp);
-        }
+        p.parse_set_clause();
         p.skip_newlines();
     }
     let set_range = p.arena.push_set_params(&p.scratch.set_buf[set_mark..]);
@@ -1358,8 +1394,41 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         }
     }
 
-    fn parse_set_param(&mut self) -> Option<SetParam> {
-        let start = self.expect(TokKind::KwSet, "items.fn.set.lowering")?;
+    fn parse_set_clause(&mut self) {
+        let Some(start) = self.expect(TokKind::KwSet, "items.fn.set.lowering") else {
+            return;
+        };
+        if self.eat(TokKind::Colon) {
+            self.skip_newlines();
+            if self.eat(TokKind::Indent) {
+                while self.peek() != TokKind::Dedent && self.peek() != TokKind::Eof {
+                    self.skip_newlines();
+                    if self.peek() == TokKind::Dedent || self.peek() == TokKind::Eof {
+                        break;
+                    }
+                    let entry_start = self.cur_span();
+                    if let Some(sp) = self.parse_set_entry(entry_start) {
+                        self.scratch.set_buf.push(sp);
+                    } else {
+                        while !matches!(
+                            self.peek(),
+                            TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                        ) {
+                            self.bump();
+                        }
+                    }
+                    self.skip_newlines();
+                }
+                self.eat(TokKind::Dedent);
+            }
+            return;
+        }
+        if let Some(sp) = self.parse_set_entry(start) {
+            self.scratch.set_buf.push(sp);
+        }
+    }
+
+    fn parse_set_entry(&mut self, start: Span) -> Option<SetParam> {
         if self.eat(TokKind::DotDot) {
             let (struct_name, mut end_sp) = self.expect_ident("items.fn.set.lowering")?;
             let mut overrides = Vec::new();
@@ -2230,13 +2299,22 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     let mark = self.scratch.arg_buf.len();
                     while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
                         let astart = self.cur_span();
+                        let name = if self.peek() == TokKind::Ident
+                            && self.peek_at(1) == TokKind::Colon
+                        {
+                            let (n, _) = self.expect_ident("items.generics.builtins")?;
+                            self.bump();
+                            Some(n)
+                        } else {
+                            None
+                        };
                         let Some(expr) = self.parse_expr(0) else {
                             self.scratch.arg_buf.truncate(mark);
                             return None;
                         };
                         let sp = astart.merge(self.arena.expr(expr).span);
                         self.scratch.arg_buf.push(CallArg {
-                            name: None,
+                            name,
                             mode: ParamMode::Borrow,
                             expr,
                             span: sp,
