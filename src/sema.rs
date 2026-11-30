@@ -253,6 +253,12 @@ pub enum GpuStage {
 }
 
 #[derive(Clone, Debug)]
+pub enum CompiledShader {
+    Msl(String),
+    Spirv(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
 pub struct FnSig {
     pub id: FnId,
     pub kind: CallableKind,
@@ -283,7 +289,7 @@ pub struct ProgramIndex {
     pub entry_fn: Option<FnId>,
     pub test_fns: Vec<(FnId, String)>,
     pub has_gpu_fns: bool,
-    pub gpu_shaders: FxHashMap<FnId, String>,
+    pub gpu_shaders: FxHashMap<FnId, CompiledShader>,
     pub profile: CompileProfile,
     /// Composite type deduplication cache (Option[T], Result[T,E], Slice[T], etc.).
     composite_cache: FxHashMap<CompositeKey, TypeId>,

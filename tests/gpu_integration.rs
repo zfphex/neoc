@@ -26,6 +26,7 @@ fn run_gpu_neo_jit(name: &str, src: &str) -> Result<i32, String> {
     Ok(jit.call_i32(entry))
 }
 
+#[cfg(target_vendor = "apple")]
 #[test]
 fn neolang_gpu_compute_and_barrier_jit() {
     let src = r##"
@@ -81,6 +82,7 @@ fn main() -> i32:
     assert_eq!(res, 72);
 }
 
+#[cfg(target_vendor = "apple")]
 #[test]
 fn neolang_gpu_offscreen_raster_jit() {
     let src = r##"
@@ -196,6 +198,7 @@ fn main() -> i32:
     );
 }
 
+#[cfg(target_vendor = "apple")]
 #[test]
 fn neolang_gpu_typed_buffer_slice_compute_jit() {
     let src = r##"
@@ -542,4 +545,189 @@ fn main() -> i32:
         "expected gpu.attr.entries, got: {:?}",
         err.items()
     );
+}
+
+#[test]
+fn neolang_native_gpu_bindless_textures_and_control_flow_jit() {
+    let src = r#"
+use gpu
+use math
+
+@repr(c)
+struct TexRoot:
+    dst: Tex2dRw
+    src: Tex2d
+    samp: SamplerId
+    out_buf: GpuSliceRw[u32]
+
+@gpu(compute, 4, 4, 1)
+fn fill_tex(root: Gpu[TexRoot]):
+    tid = gpu.thread_id()
+    if tid.x < 4 && tid.y < 4:
+        c = i32x2(tid.x as i32, tid.y as i32)
+        root.dst.write(c, f32x4(0.25, 0.5, 0.75, 1.0))
+
+@gpu(compute, 1, 1, 1)
+fn read_and_sample(root: Gpu[TexRoot]):
+    tid = gpu.thread_id()
+    if tid.x == 0:
+        px = root.dst.read(i32x2(2, 2))
+        sp = root.src.sample(root.samp, f32x2(0.5, 0.5))
+        mut acc: u32 = 0
+        loop i in 0..4:
+            if i == 1:
+                continue
+            acc += (i as u32)
+        gpu.group_barrier()
+        # px.y ~= 0.5 (-> 50), sp.z ~= 0.75 (-> 75), acc = 0 + 2 + 3 = 5 => total 130
+        a = (px.y * 100.0 + 0.5) as u32
+        b = (sp.z * 100.0 + 0.5) as u32
+        root.out_buf[0] = a + b + acc
+
+fn main() -> i32:
+    mut g = gpu_create()
+    cs_fill = g.shader(fill_tex)
+    cs_read = g.shader(read_and_sample)
+
+    tex = g.texture_create(4, 4, FORMAT_RGBA8_UNORM, USAGE_STORAGE | USAGE_SAMPLED)
+    samp = g.sampler_create()
+    out_buf = GpuBuffer[u32](g, 4)
+
+    root = TexRoot(
+        dst: tex.storage(),
+        src: tex.sampled(),
+        samp: samp.sampler_id(),
+        out_buf: out_buf.slice_rw(),
+    )
+
+    with g.submit_scope():
+        g.dispatch(cs_fill, root.as_bytes(), 4, 4, 1)
+        g.barrier()
+        g.dispatch(cs_read, root.as_bytes(), 1, 1, 1)
+
+    g.wait_last()
+    res = out_buf.read()
+    total = res[0] as i32
+
+    out_buf.free(g)
+    g.free_sampler(samp)
+    g.free_texture(tex)
+    g.wait_idle()
+    g.gpu_destroy()
+    return total
+"#;
+    let res = run_gpu_neo_jit("test_native_gpu_bindless_cf", src)
+        .expect("native @gpu bindless texture + control flow JIT failed");
+    assert_eq!(res, 130);
+}
+
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn spirv_modules_pass_spirv_val() {
+    use neoc::sema::CompiledShader;
+    use std::process::Command;
+
+    if Command::new("spirv-val").arg("--version").output().is_err() {
+        return;
+    }
+
+    let validate = |name: &str, src: &str, profile: CompileProfile| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{name}.neo"));
+        std::fs::write(&file, src).unwrap();
+        let opts = CompileOptions {
+            profile,
+            ..CompileOptions::default()
+        };
+        let prog = compile_file(&file, opts)
+            .unwrap_or_else(|d| panic!("{name} failed to compile: {:?}", d.items()));
+        assert!(!prog.index.gpu_shaders.is_empty());
+        for (fid, sh) in &prog.index.gpu_shaders {
+            let CompiledShader::Spirv(bytes) = sh else {
+                panic!("expected SPIR-V shader on non-Apple target");
+            };
+            let spv_path = dir.join(format!("{name}_{}.spv", fid.0));
+            std::fs::write(&spv_path, bytes).unwrap();
+            let out = Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3", "--scalar-block-layout"])
+                .arg(&spv_path)
+                .output()
+                .expect("failed to invoke spirv-val");
+            assert!(
+                out.status.success(),
+                "spirv-val failed for {name} fn {}:\n{}",
+                fid.0,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+
+    let compute_and_raster = r#"
+use math
+
+@repr(c)
+struct Vertex:
+    pos: f32x3
+    color: f32x3
+
+@repr(c)
+struct Root:
+    verts: GpuSlice[Vertex]
+    out_vals: GpuSliceRw[u32]
+    mvp: f32x4x4
+
+struct VsOut:
+    pos: f32x4
+    color: f32x3
+
+@gpu
+fn helper(x: u32) -> u32:
+    mut acc = x
+    loop i in 0..4:
+        acc += (i as u32)
+    return acc
+
+@gpu(compute, 64, 1, 1)
+fn comp_main(r: Gpu[Root]):
+    gid = gpu.thread_id().x
+    if (gid as u64) < r.out_vals.len:
+        r.out_vals[gid] = helper(gid)
+    gpu.group_barrier()
+
+@gpu(vertex)
+fn vert_main(r: Gpu[Root]) -> VsOut:
+    v = r.verts[gpu.vertex_id()]
+    return VsOut(
+        pos: r.mvp * f32x4(v.pos.x, v.pos.y, v.pos.z, 1.0),
+        color: v.color,
+    )
+
+@gpu(fragment)
+fn frag_main(inp: VsOut) -> f32x4:
+    return f32x4(inp.color.x, inp.color.y, inp.color.z, 1.0)
+"#;
+
+    let bindless = r#"
+use gpu
+use math
+
+@repr(c)
+struct TexRoot:
+    dst: Tex2dRw
+    src: Tex2d
+    samp: SamplerId
+
+@gpu(compute, 4, 4, 1)
+fn rw_tex(r: Gpu[TexRoot]):
+    tid = gpu.thread_id()
+    c = i32x2(tid.x as i32, tid.y as i32)
+    v = r.src.sample(r.samp, f32x2(0.5, 0.5))
+    old = r.dst.read(c)
+    r.dst.write(c, v + old)
+"#;
+
+    validate("spv_native", compute_and_raster, CompileProfile::Native);
+    validate("spv_sandbox", compute_and_raster, CompileProfile::Sandbox);
+    validate("spv_bindless", bindless, CompileProfile::Native);
 }

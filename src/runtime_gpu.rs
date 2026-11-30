@@ -171,6 +171,51 @@ mod imp {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_gpu_shader_spirv(
+        handle: i64,
+        entry_ptr: *const u8,
+        entry_len: i64,
+        spv_ptr: *const u8,
+        spv_len: i64,
+        stage_and_wg: u64,
+    ) -> i32 {
+        if handle == 0 || entry_ptr.is_null() || spv_ptr.is_null() || entry_len <= 0 || spv_len <= 0
+        {
+            return -1;
+        }
+        let session = unsafe { get_session(handle) };
+        let entry = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(entry_ptr, entry_len as usize))
+                .unwrap_or("")
+        };
+        let spirv = unsafe { std::slice::from_raw_parts(spv_ptr, spv_len as usize) };
+        let stage = ((stage_and_wg >> 48) & 0xFFFF) as i32;
+        let wg_x = (stage_and_wg & 0xFFFF) as u32;
+        let wg_y = ((stage_and_wg >> 16) & 0xFFFF) as u32;
+        let wg_z = ((stage_and_wg >> 32) & 0xFFFF) as u32;
+        let st = match stage {
+            0 => Stage::Compute,
+            1 => Stage::Vertex,
+            2 => Stage::Fragment,
+            _ => return -1,
+        };
+        let desc = ShaderDesc {
+            entry,
+            stage: st,
+            msl: "",
+            spirv,
+            workgroup: [wg_x.max(1), wg_y.max(1), wg_z.max(1)],
+        };
+        match session.gpu_mut().shader(desc) {
+            Ok(sh) => sh.raw() as i32,
+            Err(e) => {
+                eprintln!("[neolang_gpu] spirv shader compile failed: {e}");
+                -1
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn neolang_gpu_buffer_alloc(
         handle: i64,
         byte_len: u64,
@@ -598,6 +643,10 @@ mod imp {
         _handle: i64, _ep: *const u8, _el: i64, _mp: *const u8, _ml: i64, _swg: u64,
     ) -> i32 { -1 }
     #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_gpu_shader_spirv(
+        _handle: i64, _ep: *const u8, _el: i64, _sp: *const u8, _sl: i64, _swg: u64,
+    ) -> i32 { -1 }
+    #[unsafe(no_mangle)]
     pub extern "C" fn neolang_gpu_buffer_alloc(
         _handle: i64, _len: u64, _align: u64, _out: *mut u64,
     ) -> i32 { 0 }
@@ -670,6 +719,7 @@ pub fn resolve_gpu_symbol(name: &str) -> Option<usize> {
         "neolang_gpu_wait" => neolang_gpu_wait as *const () as usize,
         "neolang_gpu_wait_idle" => neolang_gpu_wait_idle as *const () as usize,
         "neolang_gpu_shader_msl" => neolang_gpu_shader_msl as *const () as usize,
+        "neolang_gpu_shader_spirv" => neolang_gpu_shader_spirv as *const () as usize,
         "neolang_gpu_buffer_alloc" => neolang_gpu_buffer_alloc as *const () as usize,
         "neolang_gpu_buffer_alloc_init" => neolang_gpu_buffer_alloc_init as *const () as usize,
         "neolang_gpu_buffer_write" => neolang_gpu_buffer_write as *const () as usize,

@@ -116,6 +116,7 @@ pub enum RuntimeFn {
     GpuBufferRead,
     GpuBufferFree,
     GpuShaderMsl,
+    GpuShaderSpirv,
 }
 
 impl RuntimeFn {
@@ -201,6 +202,9 @@ impl RuntimeFn {
             Self::GpuBufferRead => crate::runtime_gpu::neolang_gpu_buffer_read as *const () as usize,
             Self::GpuBufferFree => crate::runtime_gpu::neolang_gpu_buffer_free as *const () as usize,
             Self::GpuShaderMsl => crate::runtime_gpu::neolang_gpu_shader_msl as *const () as usize,
+            Self::GpuShaderSpirv => {
+                crate::runtime_gpu::neolang_gpu_shader_spirv as *const () as usize
+            }
         }
     }
 
@@ -284,6 +288,7 @@ impl RuntimeFn {
             Self::GpuBufferRead => "neolang_gpu_buffer_read",
             Self::GpuBufferFree => "neolang_gpu_buffer_free",
             Self::GpuShaderMsl => "neolang_gpu_shader_msl",
+            Self::GpuShaderSpirv => "neolang_gpu_shader_spirv",
         }
     }
 
@@ -365,6 +370,7 @@ impl RuntimeFn {
         Self::GpuBufferRead,
         Self::GpuBufferFree,
         Self::GpuShaderMsl,
+        Self::GpuShaderSpirv,
     ];
 
     pub fn from_u16(raw: u16) -> Option<Self> {

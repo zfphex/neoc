@@ -1,4 +1,4 @@
-# Native Metal 4 Spinning Triangle in 100% Neolang (`@gpu(vertex)` + `@gpu(fragment)` + `noapi`)
+# Native GPU Spinning Triangle in 100% Neolang (`@gpu(vertex)` + `@gpu(fragment)` + `noapi`)
 
 use window
 use gpu
@@ -31,7 +31,7 @@ fn tri_frag(inp: VertexOut) -> f32x4:
     return f32x4(inp.color.x, inp.color.y, inp.color.z, 1.0)
 
 fn main() -> i32:
-    win = window_create_gpu("Neolang + noapi (Metal 4)", 800, 600)
+    win = window_create_gpu("Neolang + noapi", 800, 600)
     mut g = gpu_create()
     surf = g.surface_create(win.native_handle(), win.scaled_width() as u32, win.scaled_height() as u32)
 

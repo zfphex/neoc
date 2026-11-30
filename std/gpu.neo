@@ -76,6 +76,7 @@ extern:
     fn neolang_gpu_wait(handle: i64, ticket: u64)
     fn neolang_gpu_wait_idle(handle: i64)
     fn neolang_gpu_shader_msl(handle: i64, entry_ptr: Ptr[u8], entry_len: i64, msl_ptr: Ptr[u8], msl_len: i64, stage_and_wg: u64) -> i32
+    fn neolang_gpu_shader_spirv(handle: i64, entry_ptr: Ptr[u8], entry_len: i64, spv_ptr: Ptr[u8], spv_len: i64, stage_and_wg: u64) -> i32
     fn neolang_gpu_buffer_alloc(handle: i64, byte_len: u64, align: u64, out_meta: Ptr[u64]) -> i32
     fn neolang_gpu_buffer_alloc_init(handle: i64, byte_len: u64, align: u64, init_ptr: Ptr[u8], out_meta: Ptr[u64]) -> i32
     fn neolang_gpu_buffer_write(cpu_addr: u64, byte_offset: u64, src_ptr: Ptr[u8], byte_len: u64)
@@ -155,6 +156,27 @@ fn shader_fragment(gpu: Gpu, entry: str, msl: str) -> GpuShader:
     mut id: i32 = -1
     unsafe:
         id = neolang_gpu_shader_msl(gpu.handle, entry.as_ptr(), entry.len as i64, msl.as_ptr(), msl.len as i64, packed)
+    return GpuShader(id: id as u32)
+
+fn shader_compute_spirv(gpu: Gpu, entry: str, spv: [u8], wg_x: u32, wg_y: u32, wg_z: u32) -> GpuShader:
+    packed = pack_stage_wg(STAGE_COMPUTE, wg_x, wg_y, wg_z)
+    mut id: i32 = -1
+    unsafe:
+        id = neolang_gpu_shader_spirv(gpu.handle, entry.as_ptr(), entry.len as i64, spv.as_ptr(), spv.len as i64, packed)
+    return GpuShader(id: id as u32)
+
+fn shader_vertex_spirv(gpu: Gpu, entry: str, spv: [u8]) -> GpuShader:
+    packed = pack_stage_wg(STAGE_VERTEX, 1, 1, 1)
+    mut id: i32 = -1
+    unsafe:
+        id = neolang_gpu_shader_spirv(gpu.handle, entry.as_ptr(), entry.len as i64, spv.as_ptr(), spv.len as i64, packed)
+    return GpuShader(id: id as u32)
+
+fn shader_fragment_spirv(gpu: Gpu, entry: str, spv: [u8]) -> GpuShader:
+    packed = pack_stage_wg(STAGE_FRAGMENT, 1, 1, 1)
+    mut id: i32 = -1
+    unsafe:
+        id = neolang_gpu_shader_spirv(gpu.handle, entry.as_ptr(), entry.len as i64, spv.as_ptr(), spv.len as i64, packed)
     return GpuShader(id: id as u32)
 
 # -- Buffers ------------------------------------------------------------------------------

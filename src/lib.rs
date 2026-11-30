@@ -11,6 +11,7 @@ pub mod ast;
 pub mod config;
 pub mod driver;
 pub mod gpu_msl;
+pub mod gpu_spirv;
 pub mod ir;
 pub mod lexer;
 pub mod link;

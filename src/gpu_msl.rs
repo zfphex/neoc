@@ -16,35 +16,36 @@ use crate::lexer::Tokens;
 use crate::parser::{ParserScratch, parse_body_with_scratch};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    FnId, GpuIntrinsicOp, GpuStage, GpuTexOp, PolyMathOp, ProgramIndex, ResolvedCall, SemaScratch,
-    StructFieldMeta, StructMeta, TypeId, TypeKind, TypedBody, check_body_with_scratch,
+    CompiledShader, FnId, GpuIntrinsicOp, GpuStage, GpuTexOp, PolyMathOp, ProgramIndex,
+    ResolvedCall, SemaScratch, StructFieldMeta, StructMeta, TypeId, TypeKind, TypedBody,
+    check_body_with_scratch,
 };
 use crate::span::{DiagBag, LocalInterner, LocalSymSnapshot};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write as _;
 
 /// Parsed + type-checked GPU function or dual-compiled POD helper cached for the pre-pass.
-struct CheckedGpuFn {
-    fid: FnId,
-    ast: AstArena,
-    body_stmts: IdRange,
-    typed: TypedBody,
-    locals: LocalSymSnapshot,
+pub(crate) struct CheckedGpuFn {
+    pub(crate) fid: FnId,
+    pub(crate) ast: AstArena,
+    pub(crate) body_stmts: IdRange,
+    pub(crate) typed: TypedBody,
+    pub(crate) locals: LocalSymSnapshot,
 }
 
 #[derive(Default)]
-struct ShaderUsage {
-    uses_vertex_id: bool,
-    uses_instance_id: bool,
-    uses_base_instance: bool,
-    uses_frag_coord: bool,
-    uses_thread_id: bool,
-    uses_group_id: bool,
-    uses_local_id: bool,
-    uses_bindless: bool,
-    helpers: Vec<FnId>,
-    structs: Vec<TypeId>,
-    slices: Vec<(TypeId, bool)>,
+pub(crate) struct ShaderUsage {
+    pub(crate) uses_vertex_id: bool,
+    pub(crate) uses_instance_id: bool,
+    pub(crate) uses_base_instance: bool,
+    pub(crate) uses_frag_coord: bool,
+    pub(crate) uses_thread_id: bool,
+    pub(crate) uses_group_id: bool,
+    pub(crate) uses_local_id: bool,
+    pub(crate) uses_bindless: bool,
+    pub(crate) helpers: Vec<FnId>,
+    pub(crate) structs: Vec<TypeId>,
+    pub(crate) slices: Vec<(TypeId, bool)>,
 }
 
 /// Pre-compiles every `@gpu(vertex|fragment|compute)` entry point into `index.gpu_shaders`.
@@ -137,18 +138,35 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
         }
     }
 
-    let mut shaders: FxHashMap<FnId, String> =
+    let mut shaders: FxHashMap<FnId, CompiledShader> =
         FxHashMap::with_capacity_and_hasher(entry_fids.len(), Default::default());
+    #[cfg(not(target_vendor = "apple"))]
+    let mut spv_scratch = crate::gpu_spirv::SpvScratch::default();
     for &fid in &entry_fids {
         let stage = index.fns[fid.0 as usize].gpu_stage.unwrap();
-        let mut msl = String::with_capacity(2048);
-        emit_entry_msl(index, &checked, fid, stage, &mut msl, diags);
-        shaders.insert(fid, msl);
+        #[cfg(target_vendor = "apple")]
+        {
+            let mut msl = String::with_capacity(2048);
+            emit_entry_msl(index, &checked, fid, stage, &mut msl, diags);
+            shaders.insert(fid, CompiledShader::Msl(msl));
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let spv = crate::gpu_spirv::emit_entry_spirv(
+                index,
+                &checked,
+                fid,
+                stage,
+                &mut spv_scratch,
+                diags,
+            );
+            shaders.insert(fid, CompiledShader::Spirv(spv));
+        }
     }
     index.gpu_shaders = shaders;
 }
 
-fn is_simd_vec(sm: &StructMeta) -> bool {
+pub(crate) fn is_simd_vec(sm: &StructMeta) -> bool {
     sm.is_simd && sm.simd_lane.is_some() && matches!(sm.simd_lanes, 2 | 3 | 4)
 }
 
@@ -267,7 +285,7 @@ fn collect_type_deps(
     }
 }
 
-fn collect_fn_usage(
+pub(crate) fn collect_fn_usage(
     index: &ProgramIndex,
     checked: &FxHashMap<FnId, CheckedGpuFn>,
     fid: FnId,
@@ -394,6 +412,7 @@ fn emit_struct_def(
     out.push_str("};\n\n");
 }
 
+#[allow(dead_code)]
 fn emit_entry_msl(
     index: &ProgramIndex,
     checked: &FxHashMap<FnId, CheckedGpuFn>,
