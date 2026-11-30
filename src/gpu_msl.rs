@@ -21,7 +21,6 @@ use crate::sema::{
     check_body_with_scratch,
 };
 use crate::span::{DiagBag, LocalInterner, LocalSymSnapshot};
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write as _;
 
 /// Parsed + type-checked GPU function or dual-compiled POD helper cached for the pre-pass.
@@ -31,6 +30,24 @@ pub(crate) struct CheckedGpuFn {
     pub(crate) body_stmts: IdRange,
     pub(crate) typed: TypedBody,
     pub(crate) locals: LocalSymSnapshot,
+}
+
+/// Flat SoA lookup table for checked GPU functions and reachable POD helpers.
+pub(crate) struct CheckedGpuTable {
+    pub(crate) fids: Vec<FnId>,
+    pub(crate) fns: Vec<CheckedGpuFn>,
+}
+
+impl CheckedGpuTable {
+    #[inline]
+    pub(crate) fn get(&self, fid: FnId) -> Option<&CheckedGpuFn> {
+        for i in 0..self.fids.len() {
+            if self.fids[i] == fid {
+                return Some(&self.fns[i]);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -48,6 +65,22 @@ pub(crate) struct ShaderUsage {
     pub(crate) slices: Vec<(TypeId, bool)>,
 }
 
+impl ShaderUsage {
+    fn clear(&mut self) {
+        self.uses_vertex_id = false;
+        self.uses_instance_id = false;
+        self.uses_base_instance = false;
+        self.uses_frag_coord = false;
+        self.uses_thread_id = false;
+        self.uses_group_id = false;
+        self.uses_local_id = false;
+        self.uses_bindless = false;
+        self.helpers.clear();
+        self.structs.clear();
+        self.slices.clear();
+    }
+}
+
 /// Pre-compiles every `@gpu(vertex|fragment|compute)` entry point into `index.gpu_shaders`.
 /// Returns immediately with zero allocations when `!index.has_gpu_fns`.
 pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: &mut DiagBag) {
@@ -55,21 +88,24 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
         return;
     }
 
-    let entry_fids: Vec<FnId> = index
-        .fns
-        .iter()
-        .filter_map(|sig| match sig.gpu_stage {
-            Some(GpuStage::Vertex | GpuStage::Fragment | GpuStage::Compute(_)) => Some(sig.id),
-            _ => None,
-        })
-        .collect();
+    let mut entry_fids: Vec<FnId> = Vec::new();
+    for sig in &index.fns {
+        if matches!(
+            sig.gpu_stage,
+            Some(GpuStage::Vertex | GpuStage::Fragment | GpuStage::Compute(_))
+        ) {
+            entry_fids.push(sig.id);
+        }
+    }
 
     if entry_fids.is_empty() {
         return;
     }
 
-    let mut checked: FxHashMap<FnId, CheckedGpuFn> =
-        FxHashMap::with_capacity_and_hasher(entry_fids.len() * 2, Default::default());
+    let mut checked = CheckedGpuTable {
+        fids: Vec::with_capacity(entry_fids.len() * 2),
+        fns: Vec::with_capacity(entry_fids.len() * 2),
+    };
     {
         let mut tokens = Tokens::new();
         let mut parser_scratch = ParserScratch::new();
@@ -78,7 +114,6 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
 
         // Check all entry points and transitively discover any called helper functions.
         let mut queue: Vec<FnId> = entry_fids.clone();
-        let mut enqueued: FxHashSet<FnId> = entry_fids.iter().copied().collect();
         let mut q_idx = 0;
         while q_idx < queue.len() {
             let fid = queue[q_idx];
@@ -117,7 +152,7 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
             for call in &typed.call_targets {
                 match *call {
                     ResolvedCall::DirectFn(callee) | ResolvedCall::UfcsFn { fid: callee, .. } => {
-                        if !index.fns[callee.0 as usize].is_extern && enqueued.insert(callee) {
+                        if !index.fns[callee.0 as usize].is_extern && !queue.contains(&callee) {
                             queue.push(callee);
                         }
                     }
@@ -125,30 +160,45 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
                 }
             }
 
-            checked.insert(
+            checked.fids.push(fid);
+            checked.fns.push(CheckedGpuFn {
                 fid,
-                CheckedGpuFn {
-                    fid,
-                    ast,
-                    body_stmts: parsed.stmts,
-                    typed,
-                    locals: local_interner.snapshot_locals(),
-                },
-            );
+                ast,
+                body_stmts: parsed.stmts,
+                typed,
+                locals: local_interner.snapshot_locals(),
+            });
         }
     }
 
-    let mut shaders: FxHashMap<FnId, CompiledShader> =
-        FxHashMap::with_capacity_and_hasher(entry_fids.len(), Default::default());
+    let mut shaders: Vec<(FnId, CompiledShader)> = Vec::with_capacity(entry_fids.len());
+    let mut usage = ShaderUsage::default();
+    let mut visiting_fns = Vec::new();
+    let mut visiting_structs = Vec::new();
     #[cfg(not(target_vendor = "apple"))]
     let mut spv_scratch = crate::gpu_spirv::SpvScratch::default();
+
     for &fid in &entry_fids {
         let stage = index.fns[fid.0 as usize].gpu_stage.unwrap();
+        usage.clear();
+        visiting_fns.clear();
+        visiting_structs.clear();
+        collect_fn_usage(
+            index,
+            &checked,
+            fid,
+            true,
+            &mut visiting_fns,
+            &mut visiting_structs,
+            &mut usage,
+            diags,
+        );
+
         #[cfg(target_vendor = "apple")]
         {
             let mut msl = String::with_capacity(2048);
-            emit_entry_msl(index, &checked, fid, stage, &mut msl, diags);
-            shaders.insert(fid, CompiledShader::Msl(msl));
+            emit_entry_msl(index, &checked, fid, stage, &usage, &mut msl);
+            shaders.push((fid, CompiledShader::Msl(msl)));
         }
         #[cfg(not(target_vendor = "apple"))]
         {
@@ -157,10 +207,10 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
                 &checked,
                 fid,
                 stage,
+                &usage,
                 &mut spv_scratch,
-                diags,
             );
-            shaders.insert(fid, CompiledShader::Spirv(spv));
+            shaders.push((fid, CompiledShader::Spirv(spv)));
         }
     }
     index.gpu_shaders = shaders;
@@ -285,9 +335,9 @@ fn collect_type_deps(
     }
 }
 
-pub(crate) fn collect_fn_usage(
+fn collect_fn_usage(
     index: &ProgramIndex,
-    checked: &FxHashMap<FnId, CheckedGpuFn>,
+    checked: &CheckedGpuTable,
     fid: FnId,
     is_entry: bool,
     visiting_fns: &mut Vec<FnId>,
@@ -311,7 +361,7 @@ pub(crate) fn collect_fn_usage(
     }
     collect_type_deps(index, None, sig.ret_ty, visiting_structs, usage);
 
-    if let Some(cf) = checked.get(&fid) {
+    if let Some(cf) = checked.get(fid) {
         for &ty in &cf.typed.expr_types {
             if ty != TypeId::ERROR && ty != TypeId::VOID {
                 collect_type_deps(index, Some(&cf.typed), ty, visiting_structs, usage);
@@ -359,7 +409,30 @@ pub(crate) fn collect_fn_usage(
 }
 
 fn fields_are_offset_sorted(fields: &[StructFieldMeta]) -> bool {
-    fields.windows(2).all(|w| w[0].offset <= w[1].offset)
+    for i in 1..fields.len() {
+        if fields[i - 1].offset > fields[i].offset {
+            return false;
+        }
+    }
+    true
+}
+
+fn sort_field_indices_by_offset(fields: &[StructFieldMeta], order: &mut [usize]) {
+    let n = fields.len();
+    for i in 0..n {
+        order[i] = i;
+    }
+    // Insertion sort: zero allocations, optimal for small struct field counts.
+    for i in 1..n {
+        let key = order[i];
+        let key_off = fields[key].offset;
+        let mut j = i;
+        while j > 0 && fields[order[j - 1]].offset > key_off {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = key;
+    }
 }
 
 fn emit_struct_def(
@@ -371,39 +444,41 @@ fn emit_struct_def(
     is_stage_io: bool,
 ) {
     let _ = writeln!(out, "struct _neo_s_{} {{", stid.0);
-    let mut emit_field =
-        |f: &StructFieldMeta, cursor: &mut u32, pad_idx: &mut u32, marked_pos: &mut bool| {
-            if !is_stage_io && f.offset > *cursor {
-                let gap = f.offset - *cursor;
-                let _ = writeln!(out, "    uchar _pad{}[{gap}];", *pad_idx);
-                *pad_idx += 1;
-            }
-            let fname = index.interner.resolve(f.name);
-            let fmeta = index.type_meta(f.ty);
-            out.push_str("    ");
-            write_msl_type(out, index, None, f.ty, !is_stage_io);
-            if is_stage_io && !*marked_pos && (fname == "pos" || fname == "position") {
-                let _ = writeln!(out, " {fname} [[position]];");
-                *marked_pos = true;
-            } else {
-                let _ = writeln!(out, " {fname};");
-            }
-            *cursor = f.offset + fmeta.size;
-        };
+    let mut stack_order = [0usize; 32];
+    let mut heap_order;
+    let sorted = fields_are_offset_sorted(fields);
+    let order: &[usize] = if sorted {
+        &[]
+    } else if fields.len() <= stack_order.len() {
+        sort_field_indices_by_offset(fields, &mut stack_order[..fields.len()]);
+        &stack_order[..fields.len()]
+    } else {
+        heap_order = vec![0usize; fields.len()];
+        sort_field_indices_by_offset(fields, &mut heap_order);
+        &heap_order
+    };
 
     let mut cursor: u32 = 0;
     let mut pad_idx = 0u32;
     let mut marked_pos = false;
-    if fields_are_offset_sorted(fields) {
-        for f in fields {
-            emit_field(f, &mut cursor, &mut pad_idx, &mut marked_pos);
+    for i in 0..fields.len() {
+        let f = if sorted { &fields[i] } else { &fields[order[i]] };
+        if !is_stage_io && f.offset > cursor {
+            let gap = f.offset - cursor;
+            let _ = writeln!(out, "    uchar _pad{pad_idx}[{gap}];");
+            pad_idx += 1;
         }
-    } else {
-        let mut sorted: Vec<&StructFieldMeta> = fields.iter().collect();
-        sorted.sort_by_key(|f| f.offset);
-        for f in sorted {
-            emit_field(f, &mut cursor, &mut pad_idx, &mut marked_pos);
+        let fname = index.interner.resolve(f.name);
+        let fmeta = index.type_meta(f.ty);
+        out.push_str("    ");
+        write_msl_type(out, index, None, f.ty, !is_stage_io);
+        if is_stage_io && !marked_pos && (fname == "pos" || fname == "position") {
+            let _ = writeln!(out, " {fname} [[position]];");
+            marked_pos = true;
+        } else {
+            let _ = writeln!(out, " {fname};");
         }
+        cursor = f.offset + fmeta.size;
     }
     if !is_stage_io && size > cursor {
         let gap = size - cursor;
@@ -415,26 +490,12 @@ fn emit_struct_def(
 #[allow(dead_code)]
 fn emit_entry_msl(
     index: &ProgramIndex,
-    checked: &FxHashMap<FnId, CheckedGpuFn>,
+    checked: &CheckedGpuTable,
     entry_fid: FnId,
     stage: GpuStage,
+    usage: &ShaderUsage,
     out: &mut String,
-    diags: &mut DiagBag,
 ) {
-    let mut usage = ShaderUsage::default();
-    let mut visiting_fns = Vec::new();
-    let mut visiting_structs = Vec::new();
-    collect_fn_usage(
-        index,
-        checked,
-        entry_fid,
-        true,
-        &mut visiting_fns,
-        &mut visiting_structs,
-        &mut usage,
-        diags,
-    );
-
     let sig = &index.fns[entry_fid.0 as usize];
     let stage_io_struct = match stage {
         GpuStage::Vertex => {
@@ -503,14 +564,14 @@ fn emit_entry_msl(
         if hfid == entry_fid {
             continue;
         }
-        if let Some(cf) = checked.get(&hfid) {
-            emit_helper_fn(index, cf, &usage, out);
+        if let Some(cf) = checked.get(hfid) {
+            emit_helper_fn(index, cf, usage, out);
         }
     }
 
     // Emit the entry point itself.
-    if let Some(cf) = checked.get(&entry_fid) {
-        emit_entry_fn(index, cf, stage, &usage, out);
+    if let Some(cf) = checked.get(entry_fid) {
+        emit_entry_fn(index, cf, stage, usage, out);
     }
 }
 
@@ -570,15 +631,12 @@ fn emit_entry_fn(
     }
     let _ = write!(out, " {name}(");
     let mut first = true;
-    let mut sep = |out: &mut String| {
+
+    for (i, p) in sig.params.iter().enumerate() {
         if !first {
             out.push_str(", ");
         }
         first = false;
-    };
-
-    for (i, p) in sig.params.iter().enumerate() {
-        sep(out);
         let pname = index.interner.resolve(p.name);
         match (stage, i, &index.type_meta(p.ty).kind) {
             (_, _, TypeKind::GpuPtr { elem, .. }) => {
@@ -597,37 +655,24 @@ fn emit_entry_fn(
         }
     }
 
-    if usage.uses_bindless {
-        sep(out);
-        out.push_str("constant ulong* _noapi_res [[buffer(1)]]");
-    }
-    if usage.uses_vertex_id {
-        sep(out);
-        out.push_str("uint _neo_vid [[vertex_id]]");
-    }
-    if usage.uses_instance_id {
-        sep(out);
-        out.push_str("uint _neo_iid [[instance_id]]");
-    }
-    if usage.uses_base_instance {
-        sep(out);
-        out.push_str("uint _neo_bi [[base_instance]]");
-    }
-    if usage.uses_frag_coord {
-        sep(out);
-        out.push_str("float4 _neo_frag_coord [[position]]");
-    }
-    if usage.uses_thread_id {
-        sep(out);
-        out.push_str("uint3 _neo_tid [[thread_position_in_grid]]");
-    }
-    if usage.uses_group_id {
-        sep(out);
-        out.push_str("uint3 _neo_gid [[threadgroup_position_in_grid]]");
-    }
-    if usage.uses_local_id {
-        sep(out);
-        out.push_str("uint3 _neo_lid [[thread_position_in_threadgroup]]");
+    let builtins: [(bool, &str); 8] = [
+        (usage.uses_bindless, "constant ulong* _noapi_res [[buffer(1)]]"),
+        (usage.uses_vertex_id, "uint _neo_vid [[vertex_id]]"),
+        (usage.uses_instance_id, "uint _neo_iid [[instance_id]]"),
+        (usage.uses_base_instance, "uint _neo_bi [[base_instance]]"),
+        (usage.uses_frag_coord, "float4 _neo_frag_coord [[position]]"),
+        (usage.uses_thread_id, "uint3 _neo_tid [[thread_position_in_grid]]"),
+        (usage.uses_group_id, "uint3 _neo_gid [[threadgroup_position_in_grid]]"),
+        (usage.uses_local_id, "uint3 _neo_lid [[thread_position_in_threadgroup]]"),
+    ];
+    for (used, decl) in builtins {
+        if used {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            out.push_str(decl);
+        }
     }
 
     out.push_str(") {\n");
@@ -1115,12 +1160,29 @@ impl<'a> BodyEmitter<'a> {
                         for (i, f) in sm.fields.iter().enumerate() {
                             self.emit_struct_init_field(i, i, f, astart, alen);
                         }
+                    } else if sm.fields.len() <= 32 {
+                        let mut order = [0usize; 32];
+                        sort_field_indices_by_offset(&sm.fields, &mut order[..sm.fields.len()]);
+                        for (out_i, &decl_i) in order[..sm.fields.len()].iter().enumerate() {
+                            self.emit_struct_init_field(
+                                out_i,
+                                decl_i,
+                                &sm.fields[decl_i],
+                                astart,
+                                alen,
+                            );
+                        }
                     } else {
-                        let mut ordered: Vec<(usize, &StructFieldMeta)> =
-                            sm.fields.iter().enumerate().collect();
-                        ordered.sort_by_key(|(_, f)| f.offset);
-                        for (out_i, (decl_i, f)) in ordered.into_iter().enumerate() {
-                            self.emit_struct_init_field(out_i, decl_i, f, astart, alen);
+                        let mut order = vec![0usize; sm.fields.len()];
+                        sort_field_indices_by_offset(&sm.fields, &mut order);
+                        for (out_i, decl_i) in order.into_iter().enumerate() {
+                            self.emit_struct_init_field(
+                                out_i,
+                                decl_i,
+                                &sm.fields[decl_i],
+                                astart,
+                                alen,
+                            );
                         }
                     }
                     self.out.push('}');

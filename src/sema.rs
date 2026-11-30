@@ -289,7 +289,7 @@ pub struct ProgramIndex {
     pub entry_fn: Option<FnId>,
     pub test_fns: Vec<(FnId, String)>,
     pub has_gpu_fns: bool,
-    pub gpu_shaders: FxHashMap<FnId, CompiledShader>,
+    pub gpu_shaders: Vec<(FnId, CompiledShader)>,
     pub profile: CompileProfile,
     /// Composite type deduplication cache (Option[T], Result[T,E], Slice[T], etc.).
     composite_cache: FxHashMap<CompositeKey, TypeId>,
@@ -362,7 +362,7 @@ impl ProgramIndex {
             entry_fn: None,
             test_fns: Vec::new(),
             has_gpu_fns: false,
-            gpu_shaders: FxHashMap::default(),
+            gpu_shaders: Vec::new(),
             profile,
             composite_cache: FxHashMap::default(),
         }

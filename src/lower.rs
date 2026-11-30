@@ -7540,7 +7540,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 };
                 let sig = &self.index.fns[fn_id.0 as usize];
                 let entry_name = self.index.interner.resolve(sig.name);
-                let (shader_bytes, rt_fn) = match &self.index.gpu_shaders[&fn_id] {
+                let compiled = &self
+                    .index
+                    .gpu_shaders
+                    .iter()
+                    .find(|(f, _)| *f == fn_id)
+                    .expect("missing compiled GPU shader")
+                    .1;
+                let (shader_bytes, rt_fn) = match compiled {
                     crate::sema::CompiledShader::Msl(s) => (s.as_bytes(), RuntimeFn::GpuShaderMsl),
                     crate::sema::CompiledShader::Spirv(b) => {
                         (b.as_slice(), RuntimeFn::GpuShaderSpirv)

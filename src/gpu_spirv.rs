@@ -13,14 +13,13 @@
 
 use crate::ast::*;
 use crate::config::CompileProfile;
-use crate::gpu_msl::{CheckedGpuFn, ShaderUsage, collect_fn_usage, is_simd_vec};
+use crate::gpu_msl::{CheckedGpuFn, CheckedGpuTable, ShaderUsage, is_simd_vec};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
     FnId, GpuIntrinsicOp, GpuStage, GpuTexOp, PolyMathOp, ProgramIndex, ResolvedCall, TypeId,
     TypeKind, TypedBody,
 };
-use crate::span::{DiagBag, SymId};
-use rustc_hash::FxHashMap;
+use crate::span::SymId;
 
 // -- SPIR-V 1.5 constants ----------------------------------------------------------------
 
@@ -2794,26 +2793,12 @@ fn runtime_math_glsl_op(rt: RuntimeFn) -> u32 {
 
 pub(crate) fn emit_entry_spirv(
     index: &ProgramIndex,
-    checked: &FxHashMap<FnId, CheckedGpuFn>,
+    checked: &CheckedGpuTable,
     entry_fid: FnId,
     stage: GpuStage,
+    usage: &ShaderUsage,
     scratch: &mut SpvScratch,
-    diags: &mut DiagBag,
 ) -> Vec<u8> {
-    let mut usage = ShaderUsage::default();
-    let mut visiting_fns = Vec::new();
-    let mut visiting_structs = Vec::new();
-    collect_fn_usage(
-        index,
-        checked,
-        entry_fid,
-        true,
-        &mut visiting_fns,
-        &mut visiting_structs,
-        &mut usage,
-        diags,
-    );
-
     let mut m = SpvModule::new(index, scratch);
 
     for &hfid in &usage.helpers {
@@ -2828,14 +2813,14 @@ pub(crate) fn emit_entry_spirv(
         if hfid == entry_fid {
             continue;
         }
-        if let Some(cf) = checked.get(&hfid) {
+        if let Some(cf) = checked.get(hfid) {
             emit_helper_spv(&mut m, cf, stage);
         }
     }
 
     let entry_fn_id = m.alloc_id();
     let entry_name = index.interner.resolve(index.fns[entry_fid.0 as usize].name);
-    if let Some(cf) = checked.get(&entry_fid) {
+    if let Some(cf) = checked.get(entry_fid) {
         emit_entry_fn_spv(&mut m, cf, stage, entry_fn_id);
     }
 
