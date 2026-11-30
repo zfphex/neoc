@@ -453,6 +453,12 @@ impl<'a> TokCursor<'a> {
                             args.push(AttrArg::Ident(first_sym));
                         }
                     }
+                    TokKind::IntLit => {
+                        let txt = self.cur_text();
+                        self.bump();
+                        let val = parse_int_literal(txt).unwrap_or(0) as i64;
+                        args.push(AttrArg::Int(val));
+                    }
                     TokKind::StrLit => {
                         let txt = self.cur_text();
                         self.bump();

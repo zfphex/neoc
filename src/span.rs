@@ -415,6 +415,47 @@ impl<'a> LocalInterner<'a> {
             }
         }
     }
+
+    /// Snapshots only the local-only symbols into a compact, lifetime-free table
+    /// so the 16 KB `LocalInterner` cache can be cleared and reused across functions.
+    pub fn snapshot_locals(&self) -> LocalSymSnapshot {
+        let total_bytes: usize = self.local_entries.iter().map(|&(_, len)| len as usize).sum();
+        let mut buf = String::with_capacity(total_bytes);
+        let mut entries = Vec::with_capacity(self.local_entries.len());
+        for &(start, len) in &self.local_entries {
+            let new_start = buf.len() as u32;
+            buf.push_str(&self.buf[start as usize..(start + len) as usize]);
+            entries.push((new_start, len));
+        }
+        LocalSymSnapshot {
+            base_len: self.base_len,
+            buf,
+            entries,
+        }
+    }
+}
+
+/// Compact snapshot of local-only symbols produced by `LocalInterner::snapshot_locals`.
+pub struct LocalSymSnapshot {
+    base_len: u32,
+    buf: String,
+    entries: Vec<(u32, u32)>,
+}
+
+impl LocalSymSnapshot {
+    #[inline]
+    pub fn resolve<'a>(&'a self, base: &'a Interner, id: SymId) -> &'a str {
+        if id.0 < self.base_len {
+            base.resolve(id)
+        } else {
+            let lidx = (id.0 - self.base_len) as usize;
+            if let Some(&(start, len)) = self.entries.get(lidx) {
+                &self.buf[start as usize..(start + len) as usize]
+            } else {
+                ""
+            }
+        }
+    }
 }
 
 /// Unified symbol-table trait implemented by both `Interner` and `LocalInterner`.

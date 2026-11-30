@@ -7526,6 +7526,86 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
             }
+            ResolvedCall::GpuShaderCompile { recv, fn_id } => {
+                let g_ty = self.typed.expr_types[recv.0 as usize];
+                let gv = self.lower_expr(recv);
+                let handle = if g_ty.is_int() {
+                    self.coerce_value(gv, TypeId::I64)
+                } else {
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load { ptr: gv, offset: 0 },
+                    )
+                };
+                let sig = &self.index.fns[fn_id.0 as usize];
+                let entry_name = self.index.interner.resolve(sig.name);
+                let msl = &self.index.gpu_shaders[&fn_id];
+                let entry_id = DataId(self.rodata.len() as u32);
+                self.rodata.push(entry_name.as_bytes().to_vec());
+                let msl_id = DataId(self.rodata.len() as u32);
+                self.rodata.push(msl.as_bytes().to_vec());
+
+                let (stage_num, wg_x, wg_y, wg_z): (u64, u64, u64, u64) = match sig.gpu_stage {
+                    Some(GpuStage::Compute([x, y, z])) => (0, x as u64, y as u64, z as u64),
+                    Some(GpuStage::Vertex) => (1, 1, 1, 1),
+                    Some(GpuStage::Fragment) => (2, 1, 1, 1),
+                    Some(GpuStage::Helper) | None => (0, 1, 1, 1),
+                };
+                let packed = ((stage_num & 0xFFFF) << 48)
+                    | ((wg_z & 0xFFFF) << 32)
+                    | ((wg_y & 0xFFFF) << 16)
+                    | (wg_x & 0xFFFF);
+
+                let entry_ptr =
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(entry_id));
+                let entry_len = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I64,
+                    Op::ConstInt(entry_name.len() as i64),
+                );
+                let msl_ptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(msl_id));
+                let msl_len = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I64,
+                    Op::ConstInt(msl.len() as i64),
+                );
+                let packed_v =
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(packed as i64));
+                let r = self.ir.push_args(&[
+                    handle, entry_ptr, entry_len, msl_ptr, msl_len, packed_v,
+                ]);
+                let id32 = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I32,
+                    Op::CallRuntime {
+                        func: RuntimeFn::GpuShaderMsl,
+                        args: r,
+                    },
+                );
+                // Pack into 4-byte `GpuShader { id: u32 }` slot (or scalar if u32).
+                if self.typed.is_scalar_ir(self.index, ty) {
+                    id32
+                } else {
+                    let slot = self.ir.new_slot(4, 4);
+                    let out = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: out,
+                            offset: 0,
+                            val: id32,
+                        },
+                    );
+                    out
+                }
+            }
+            ResolvedCall::GpuIntrinsic(_) | ResolvedCall::GpuTexMethod { .. } => ValueId::NONE,
             ResolvedCall::SliceMethod { recv, elem_ty, op } => {
                 let sp = self.lower_expr(recv);
                 match op {

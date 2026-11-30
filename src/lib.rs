@@ -10,6 +10,7 @@ pub mod aarch64;
 pub mod ast;
 pub mod config;
 pub mod driver;
+pub mod gpu_msl;
 pub mod ir;
 pub mod lexer;
 pub mod link;

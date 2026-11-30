@@ -292,6 +292,9 @@ fn compile_parallel_chunks(
     let mut index = ProgramIndex::new(master_interner, opts.profile);
     index.register_items(src, &all_items, &mut diags);
     drop(all_items); // Release Pass 1 header AST immediately to keep Peak RSS low!
+    if !diags.has_errors() && index.has_gpu_fns {
+        crate::gpu_msl::compile_all_gpu_shaders(&mut index, src, &mut diags);
+    }
     let pass1_sema = t_sema.elapsed();
     if diags.has_errors() {
         return Err(diags);
@@ -338,7 +341,9 @@ fn compile_parallel_chunks(
                         for fi in b_start..b_end {
                             let fid = FnId(fi as u32);
                             let sig = &index_ref.fns[fi];
-                            if sig.test_name.is_some() && !opts.test_mode {
+                            if (sig.test_name.is_some() && !opts.test_mode)
+                                || sig.gpu_stage.is_some()
+                            {
                                 continue;
                             }
                             if sig.is_extern {
@@ -560,6 +565,9 @@ fn compile_source_single(
     let t_sema = Instant::now();
     let mut index = ProgramIndex::new(interner, opts.profile);
     index.register_items(src, &items, &mut diags);
+    if !diags.has_errors() && index.has_gpu_fns {
+        crate::gpu_msl::compile_all_gpu_shaders(&mut index, src, &mut diags);
+    }
     let pass1_sema = t_sema.elapsed();
     if diags.has_errors() {
         return Err(diags);
@@ -583,7 +591,9 @@ fn compile_source_single(
     for fi in 0..index.fns.len() {
         let fid = FnId(fi as u32);
         let body_span = index.fns[fi].body_span;
-        if index.fns[fi].test_name.is_some() && !opts.test_mode {
+        if (index.fns[fi].test_name.is_some() && !opts.test_mode)
+            || index.fns[fi].gpu_stage.is_some()
+        {
             fn_bufs.push(CodeBuf::new());
             if keep_ir {
                 ir_funcs.push(IrFunc::new());

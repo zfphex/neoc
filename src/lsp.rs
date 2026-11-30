@@ -1445,6 +1445,18 @@ fn hover_from_resolved_call(
             };
             Some(format!("```neolang\n{sig}\n```\nPersistent GPU buffer operation (`gpu.types.ptrs`)."))
         }
+        ResolvedCall::GpuIntrinsic(op) => Some(format!(
+            "```neolang\ngpu.{op:?}()\n```\nBuilt-in GPU shader intrinsic (`gpu.intrinsics`)."
+        )),
+        ResolvedCall::GpuTexMethod { op, .. } => Some(format!(
+            "```neolang\nTex2d.{op:?}(...)\n```\nBindless GPU texture operation (`gpu.intrinsics`)."
+        )),
+        ResolvedCall::GpuShaderCompile { fn_id, .. } => {
+            let name = index.interner.resolve(index.fns[fn_id.0 as usize].name);
+            Some(format!(
+                "```neolang\nfn shader(gpu: Gpu, entry: {name}) -> GpuShader\n```\nLoads the compiler-generated MSL shader for `@gpu` entry point `{name}` (`gpu.compile.direct`)."
+            ))
+        }
     }
 }
 

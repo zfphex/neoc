@@ -109,12 +109,13 @@ pub enum RuntimeFn {
     AssertFailBool,
     AssertFailCmp,
 
-    // GPU Buffer Host Intrinsics (`std/gpu.neo` / `noapi`)
+    // GPU Buffer & Shader Host Intrinsics (`std/gpu.neo` / `noapi`)
     GpuBufferAlloc,
     GpuBufferAllocInit,
     GpuBufferWrite,
     GpuBufferRead,
     GpuBufferFree,
+    GpuShaderMsl,
 }
 
 impl RuntimeFn {
@@ -199,6 +200,7 @@ impl RuntimeFn {
             Self::GpuBufferWrite => crate::runtime_gpu::neolang_gpu_buffer_write as *const () as usize,
             Self::GpuBufferRead => crate::runtime_gpu::neolang_gpu_buffer_read as *const () as usize,
             Self::GpuBufferFree => crate::runtime_gpu::neolang_gpu_buffer_free as *const () as usize,
+            Self::GpuShaderMsl => crate::runtime_gpu::neolang_gpu_shader_msl as *const () as usize,
         }
     }
 
@@ -281,6 +283,7 @@ impl RuntimeFn {
             Self::GpuBufferWrite => "neolang_gpu_buffer_write",
             Self::GpuBufferRead => "neolang_gpu_buffer_read",
             Self::GpuBufferFree => "neolang_gpu_buffer_free",
+            Self::GpuShaderMsl => "neolang_gpu_shader_msl",
         }
     }
 
@@ -361,6 +364,7 @@ impl RuntimeFn {
         Self::GpuBufferWrite,
         Self::GpuBufferRead,
         Self::GpuBufferFree,
+        Self::GpuShaderMsl,
     ];
 
     pub fn from_u16(raw: u16) -> Option<Self> {

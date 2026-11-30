@@ -1,4 +1,4 @@
-# Native Metal 4 Spinning Triangle in Neolang (`use window` + `use gpu` + `use math` + `as_bytes`)
+# Native Metal 4 Spinning Triangle in 100% Neolang (`@gpu(vertex)` + `@gpu(fragment)` + `noapi`)
 
 use window
 use gpu
@@ -14,15 +14,29 @@ struct DrawRoot:
     vertices: GpuSlice[Vertex]
     mvp: f32x4x4
 
+struct VertexOut:
+    pos: f32x4
+    color: f32x3
+
+@gpu(vertex)
+fn tri_vert(root: Gpu[DrawRoot]) -> VertexOut:
+    v = root.vertices[gpu.vertex_id()]
+    return VertexOut(
+        pos: root.mvp * f32x4(v.pos.x, v.pos.y, v.pos.z, 1.0),
+        color: v.color,
+    )
+
+@gpu(fragment)
+fn tri_frag(inp: VertexOut) -> f32x4:
+    return f32x4(inp.color.x, inp.color.y, inp.color.z, 1.0)
+
 fn main() -> i32:
     win = window_create_gpu("Neolang + noapi (Metal 4)", 800, 600)
     mut g = gpu_create()
     surf = g.surface_create(win.native_handle(), win.scaled_width() as u32, win.scaled_height() as u32)
 
-    msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct Vertex { packed_float3 pos; packed_float3 color; };\nstruct VertexSlice { device const Vertex* ptr; ulong len; };\nstruct DrawRoot { VertexSlice vertices; float4x4 mvp; };\nstruct VsOut { float4 pos [[position]]; float3 color; };\nvertex VsOut vs_main(constant DrawRoot& root [[buffer(0)]], uint vid [[vertex_id]]) {\n    Vertex v = root.vertices.ptr[vid];\n    VsOut o;\n    o.pos = root.mvp * float4(float3(v.pos), 1.0);\n    o.color = float3(v.color);\n    return o;\n}\nfragment float4 fs_main(VsOut in [[stage_in]]) { return float4(in.color, 1.0); }\n"
-
-    vs = g.shader_vertex("vs_main", msl)
-    fs = g.shader_fragment("fs_main", msl)
+    vs = g.shader(tri_vert)
+    fs = g.shader(tri_frag)
 
     verts: [Vertex, 3] = [
         Vertex(pos: f32x3(0.0, 0.6, 0.0), color: f32x3(1.0, 0.2, 0.2)),

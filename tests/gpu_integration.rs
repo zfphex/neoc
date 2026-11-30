@@ -326,3 +326,220 @@ fn check_size(x: GpuLayoutCheck) -> u64:
     assert_eq!(meta.size, 24);
     assert_eq!(meta.align, 8);
 }
+
+#[test]
+fn neolang_native_gpu_compute_shader_jit() {
+    let src = r#"
+use gpu
+use math
+
+@repr(c)
+struct ComputeRoot:
+    input: GpuSlice[u32]
+    output: GpuSliceRw[u32]
+
+@gpu
+fn scale_add(x: u32) -> u32:
+    return x * 5 + 3
+
+@gpu(compute, 64, 1, 1)
+fn run_kernel(root: Gpu[ComputeRoot]):
+    gid = gpu.thread_id().x
+    if (gid as u64) < root.input.len:
+        root.output[gid] = scale_add(root.input[gid])
+
+fn main() -> i32:
+    mut g = gpu_create()
+    cs = g.shader(run_kernel)
+
+    vals: [u32, 6] = [1, 2, 3, 4, 5, 6]
+    in_buf = GpuBuffer[u32](g, vals)
+    out_buf = GpuBuffer[u32](g, 6)
+    root = ComputeRoot(input: in_buf.slice(), output: out_buf.slice_rw())
+
+    with g.submit_scope():
+        g.dispatch(cs, root.as_bytes(), 6, 1, 1)
+
+    g.wait_last()
+    res = out_buf.read()
+    # res[0] = 8, res[3] = 23, res[5] = 33 -> sum = 64
+    total = (res[0] + res[3] + res[5]) as i32
+
+    in_buf.free(g)
+    out_buf.free(g)
+    g.wait_idle()
+    g.gpu_destroy()
+    return total
+"#;
+    let res = run_gpu_neo_jit("test_native_gpu_compute", src)
+        .expect("native @gpu(compute) shader JIT failed");
+    assert_eq!(res, 64);
+}
+
+#[test]
+fn neolang_native_gpu_raster_dual_math_and_bindless_jit() {
+    let src = r#"
+use gpu
+use math
+
+@repr(c)
+struct Vertex:
+    pos: f32x3
+    color: f32x3
+
+@repr(c)
+struct DrawRoot:
+    vertices: GpuSlice[Vertex]
+    mvp: f32x4x4
+
+struct VsOut:
+    pos: f32x4
+    color: f32x3
+
+@gpu(vertex)
+fn vs_main(root: Gpu[DrawRoot]) -> VsOut:
+    v = root.vertices[gpu.vertex_id()]
+    return VsOut(
+        pos: root.mvp * f32x4(v.pos.x, v.pos.y, v.pos.z, 1.0),
+        color: v.color,
+    )
+
+@gpu(fragment)
+fn fs_main(inp: VsOut) -> f32x4:
+    return f32x4(inp.color.x, inp.color.y, inp.color.z, 1.0)
+
+fn main() -> i32:
+    mut g = gpu_create()
+    vs = g.shader(vs_main)
+    fs = g.shader(fs_main)
+
+    verts: [Vertex, 3] = [
+        Vertex(pos: f32x3(-1.0, -1.0, 0.0), color: f32x3(0.0, 1.0, 0.0)),
+        Vertex(pos: f32x3(3.0, -1.0, 0.0), color: f32x3(0.0, 1.0, 0.0)),
+        Vertex(pos: f32x3(-1.0, 3.0, 0.0), color: f32x3(0.0, 1.0, 0.0)),
+    ]
+    vbuf = GpuBuffer[Vertex](g, verts)
+    tex = g.texture_create(8, 8, FORMAT_RGBA8_UNORM, USAGE_COLOR | USAGE_SAMPLED)
+    root = DrawRoot(vertices: vbuf.slice(), mvp: f32x4x4.identity())
+
+    with g.submit_scope():
+        with g.render_texture(tex, 0.0, 0.0, 0.0, 1.0):
+            g.draw(vs, fs, DRAW_OPAQUE, root.as_bytes(), 0, 3)
+
+    g.wait_last()
+
+    mut pixels = Vec[u8]()
+    mut i = 0
+    loop i < 8 * 8 * 4:
+        pixels.push(0)
+        i += 1
+    ok = g.texture_read(tex, mut pixels)
+
+    # Center pixel (4, 4) should be R=0, G=255, B=0, A=255
+    idx = (4 * 8 + 4) * 4
+    r = pixels[idx] as i32
+    gr = pixels[idx + 1] as i32
+    a = pixels[idx + 3] as i32
+
+    vbuf.free(g)
+    g.free_texture(tex)
+    g.wait_idle()
+    g.gpu_destroy()
+    if !ok:
+        return -1
+    return r + gr + a
+"#;
+    let res = run_gpu_neo_jit("test_native_gpu_raster", src)
+        .expect("native @gpu(vertex)+@gpu(fragment) raster JIT failed");
+    assert_eq!(res, 510);
+}
+
+#[test]
+fn neolang_gpu_attr_restrictions_rejected() {
+    use neoc::driver::compile_source;
+
+    // 1. Writing through read-only GpuSlice[T] is rejected
+    let ro_write = r#"
+struct R:
+    s: GpuSlice[u32]
+
+@gpu(compute)
+fn bad(r: Gpu[R]):
+    r.s[0] = 1
+"#;
+    let err = compile_source("<test>", ro_write, native_opts())
+        .err()
+        .expect("writing through GpuSlice[u32] must fail");
+    assert!(
+        err.has_rule("gpu.types.ptrs"),
+        "expected gpu.types.ptrs, got: {:?}",
+        err.items()
+    );
+
+    // 2. Recursion inside @gpu is rejected
+    let rec = r#"
+@gpu
+fn rec(x: u32) -> u32:
+    if x == 0:
+        return 0
+    return rec(x - 1)
+
+@gpu(compute)
+fn entry():
+    _ = rec(3)
+"#;
+    let err = compile_source("<test>", rec, native_opts())
+        .err()
+        .expect("recursion inside @gpu must fail");
+    assert!(
+        err.has_rule("gpu.restrictions"),
+        "expected gpu.restrictions, got: {:?}",
+        err.items()
+    );
+
+    // 3. Mutual recursion inside @gpu is rejected (must not stack overflow)
+    let mutual_rec = r#"
+@gpu
+fn even(x: u32) -> u32:
+    if x == 0:
+        return 1
+    return odd(x - 1)
+
+@gpu
+fn odd(x: u32) -> u32:
+    if x == 0:
+        return 0
+    return even(x - 1)
+
+@gpu(compute)
+fn entry():
+    _ = even(3)
+"#;
+    let err = compile_source("<test>", mutual_rec, native_opts())
+        .err()
+        .expect("mutual recursion inside @gpu must fail");
+    assert!(
+        err.has_rule("gpu.restrictions"),
+        "expected gpu.restrictions, got: {:?}",
+        err.items()
+    );
+
+    // 4. Calling @gpu function directly from CPU is rejected
+    let cpu_call = r#"
+@gpu(compute)
+fn k():
+    return
+
+fn main() -> i32:
+    k()
+    return 0
+"#;
+    let err = compile_source("<test>", cpu_call, native_opts())
+        .err()
+        .expect("CPU calling @gpu fn directly must fail");
+    assert!(
+        err.has_rule("gpu.attr.entries"),
+        "expected gpu.attr.entries, got: {:?}",
+        err.items()
+    );
+}

@@ -87,6 +87,7 @@ pub enum AttrArg {
     Path(Vec<SymId>),
     Str(String),
     Op(AttrOp),
+    Int(i64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,7 +290,7 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
                             r(s);
                         }
                     }
-                    AttrArg::Str(_) | AttrArg::Op(_) => {}
+                    AttrArg::Str(_) | AttrArg::Op(_) | AttrArg::Int(_) => {}
                 }
             }
         }

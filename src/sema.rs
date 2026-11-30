@@ -244,6 +244,14 @@ pub struct SetFieldSig {
     pub spread_struct: Option<TypeId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuStage {
+    Helper,
+    Compute([u16; 3]),
+    Vertex,
+    Fragment,
+}
+
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub id: FnId,
@@ -257,6 +265,7 @@ pub struct FnSig {
     pub is_extern: bool,
     pub profile_tag: Option<String>,
     pub test_name: Option<String>,
+    pub gpu_stage: Option<GpuStage>,
     pub allow_set_collision: bool,
     pub header_span: Span,
     pub body_span: Span,
@@ -273,6 +282,8 @@ pub struct ProgramIndex {
     pub method_by_key: FxHashMap<(TypeId, SymId), FnId>,
     pub entry_fn: Option<FnId>,
     pub test_fns: Vec<(FnId, String)>,
+    pub has_gpu_fns: bool,
+    pub gpu_shaders: FxHashMap<FnId, String>,
     pub profile: CompileProfile,
     /// Composite type deduplication cache (Option[T], Result[T,E], Slice[T], etc.).
     composite_cache: FxHashMap<CompositeKey, TypeId>,
@@ -344,9 +355,17 @@ impl ProgramIndex {
             method_by_key: FxHashMap::default(),
             entry_fn: None,
             test_fns: Vec::new(),
+            has_gpu_fns: false,
+            gpu_shaders: FxHashMap::default(),
             profile,
             composite_cache: FxHashMap::default(),
         }
+    }
+
+    #[inline]
+    pub fn lookup_type_by_str(&self, name: &str) -> Option<TypeId> {
+        let sym = self.interner.lookup(name)?;
+        self.type_by_name.get(&sym).copied()
     }
 
     #[inline]
@@ -771,6 +790,11 @@ impl ProgramIndex {
                         }
                         self.test_fns.push((fid, tname.clone()));
                     }
+                    let gpu_stage =
+                        extract_gpu_stage(&hdr.attrs, &self.interner, hdr.header_span, diags);
+                    if gpu_stage.is_some() {
+                        self.has_gpu_fns = true;
+                    }
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
 
@@ -795,6 +819,7 @@ impl ProgramIndex {
                         is_extern: false,
                         profile_tag,
                         test_name,
+                        gpu_stage,
                         allow_set_collision,
                         header_span: hdr.header_span,
                         body_span: hdr.body_span,
@@ -889,6 +914,7 @@ impl ProgramIndex {
                             is_extern: true,
                             profile_tag: None,
                             test_name: None,
+                            gpu_stage: None,
                             allow_set_collision: false,
                             header_span: ef.span,
                             body_span: Span::DUMMY,
@@ -2385,7 +2411,7 @@ fn has_attr_arg(attrs: &[Attr], interner: &Interner, name: &str, arg: Option<&st
             Some(expected) => a.args.iter().any(|aa| match aa {
                 AttrArg::Ident(id) => interner.resolve(*id) == expected,
                 AttrArg::Str(s) => s == expected,
-                AttrArg::Path(_) | AttrArg::Op(_) => false,
+                AttrArg::Path(_) | AttrArg::Op(_) | AttrArg::Int(_) => false,
             }),
         }
     })
@@ -2427,6 +2453,66 @@ fn extract_test_name(attrs: &[Attr], interner: &Interner, fn_name: SymId) -> Opt
                 }
             }
             return Some(interner.resolve(fn_name).to_string());
+        }
+    }
+    None
+}
+
+fn extract_gpu_stage(
+    attrs: &[Attr],
+    interner: &Interner,
+    span: Span,
+    diags: &mut DiagBag,
+) -> Option<GpuStage> {
+    for a in attrs {
+        if interner.resolve(a.name) == "gpu" {
+            if a.args.is_empty() {
+                return Some(GpuStage::Helper);
+            }
+            let stage_name = match &a.args[0] {
+                AttrArg::Ident(id) => interner.resolve(*id),
+                _ => {
+                    diags.error(
+                        a.span,
+                        "gpu.attr.entries",
+                        "expected `vertex`, `fragment`, or `compute` inside `@gpu(...)`",
+                    );
+                    return Some(GpuStage::Helper);
+                }
+            };
+            match stage_name {
+                "vertex" => return Some(GpuStage::Vertex),
+                "fragment" => return Some(GpuStage::Fragment),
+                "compute" => {
+                    if a.args.len() == 1 {
+                        return Some(GpuStage::Compute([64, 1, 1]));
+                    }
+                    if a.args.len() == 4 {
+                        if let (AttrArg::Int(x), AttrArg::Int(y), AttrArg::Int(z)) =
+                            (&a.args[1], &a.args[2], &a.args[3])
+                        {
+                            let max = u16::MAX as i64;
+                            if *x > 0 && *x <= max && *y > 0 && *y <= max && *z > 0 && *z <= max {
+                                return Some(GpuStage::Compute([*x as u16, *y as u16, *z as u16]));
+                            }
+                        }
+                    }
+                    diags.error(
+                        span,
+                        "gpu.attr.entries",
+                        "`@gpu(compute)` expects either no dimensions or 3 positive integers `@gpu(compute, x, y, z)`",
+                    );
+                    return Some(GpuStage::Compute([64, 1, 1]));
+                }
+                _ => {
+                    diags.error(
+                        a.span,
+                        "gpu.attr.entries",
+                        format!("unknown `@gpu` stage `{stage_name}` (expected `vertex`, `fragment`, or `compute`)"),
+                    );
+                    return Some(GpuStage::Helper);
+                }
+            }
         }
     }
     None
@@ -2591,6 +2677,15 @@ pub enum ResolvedCall {
         elem_ty: TypeId,
         op: GpuBufferOp,
     },
+    GpuIntrinsic(GpuIntrinsicOp),
+    GpuTexMethod {
+        recv: ExprId,
+        op: GpuTexOp,
+    },
+    GpuShaderCompile {
+        recv: ExprId,
+        fn_id: FnId,
+    },
     /// Struct constructor `T(...)`
     StructInit(TypeId),
     /// Distinct newtype constructor `Name(val)`
@@ -2693,6 +2788,25 @@ pub enum GpuBufferOp {
     Write,
     Read,
     Free,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuIntrinsicOp {
+    VertexId,
+    InstanceId,
+    BaseInstance,
+    FragCoord,
+    ThreadId,
+    GroupId,
+    LocalId,
+    GroupBarrier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuTexOp {
+    Sample,
+    Read,
+    Write,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4582,6 +4696,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             StmtKind::Defer(e) => {
+                if self.sig.gpu_stage.is_some() {
+                    self.diags.error(
+                        span,
+                        "gpu.restrictions",
+                        "`defer` is forbidden inside `@gpu` functions",
+                    );
+                }
                 self.check_expr(*e, None);
                 TypeId::VOID
             }
@@ -4967,19 +5088,35 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 _ => {}
             }
         }
-        // Check slice mutability on `s[i] = v` (`types.slice`).
+        // Check slice mutability on `s[i] = v` (`types.slice`) and GPU device mutability (`gpu.types.ptrs`).
+        let mut is_gpu_rw_write = false;
         if let ExprKind::Index(base, _) = self.ast.expr(target).kind {
             let bty = self.out.expr_types[base.0 as usize];
-            if let TypeKind::Slice { is_mut: false, .. } = self.tmeta(bty).kind {
-                self.diags.error(
-                    span,
-                    "types.slice",
-                    "cannot mutate elements through an immutable slice `[T]` (requires `mut [T]`)",
-                );
+            match self.tmeta(bty).kind {
+                TypeKind::Slice { is_mut: false, .. } => {
+                    self.diags.error(
+                        span,
+                        "types.slice",
+                        "cannot mutate elements through an immutable slice `[T]` (requires `mut [T]`)",
+                    );
+                }
+                TypeKind::GpuPtr { is_rw: false, .. }
+                | TypeKind::GpuSlice { is_rw: false, .. } => {
+                    self.diags.error(
+                        span,
+                        "gpu.types.ptrs",
+                        "cannot write through read-only GPU device memory (requires `GpuRw[T]` or `GpuSliceRw[T]`)",
+                    );
+                }
+                TypeKind::GpuPtr { is_rw: true, .. }
+                | TypeKind::GpuSlice { is_rw: true, .. } => {
+                    is_gpu_rw_write = true;
+                }
+                _ => {}
             }
         }
         if let Some((lid, field)) = self.resolve_place(target) {
-            if !is_view_col_write && !self.out.locals[lid.0 as usize].is_mut {
+            if !is_view_col_write && !is_gpu_rw_write && !self.out.locals[lid.0 as usize].is_mut {
                 self.diags.error(
                     span,
                     "stmt.var.immutable",
@@ -5209,6 +5346,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 let tid = self.resolve_local_type_ref(*type_ref);
+                if self.sig.gpu_stage.is_some() {
+                    self.diags.error(
+                        span,
+                        "gpu.restrictions",
+                        "heap container allocation is forbidden inside `@gpu` functions",
+                    );
+                }
                 let astart = args.start as usize;
                 let alen = args.len as usize;
                 let mut arg_tys = Vec::with_capacity(alen);
@@ -5373,13 +5517,36 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 TypeKind::Slice { elem, .. }
                                 | TypeKind::Array { elem, .. }
                                 | TypeKind::Vec(elem) => elem,
-                                TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. } => {
-                                    self.diags.error(
-                                        span,
-                                        "gpu.types.ptrs",
-                                        "cannot dereference or index GPU device memory on the host CPU",
-                                    );
-                                    TypeId::ERROR
+                                TypeKind::GpuPtr { elem, .. } => {
+                                    if self.sig.gpu_stage.is_none() {
+                                        self.diags.error(
+                                            span,
+                                            "gpu.types.ptrs",
+                                            "cannot dereference or index GPU device memory on the host CPU",
+                                        );
+                                        TypeId::ERROR
+                                    } else if self.index.profile == CompileProfile::Sandbox {
+                                        self.diags.error(
+                                            span,
+                                            "gpu.profiles.safety",
+                                            "unbounded `Gpu[T]` indexing is forbidden in `sandbox` profile; use `GpuSlice[T]`",
+                                        );
+                                        elem
+                                    } else {
+                                        elem
+                                    }
+                                }
+                                TypeKind::GpuSlice { elem, .. } => {
+                                    if self.sig.gpu_stage.is_none() {
+                                        self.diags.error(
+                                            span,
+                                            "gpu.types.ptrs",
+                                            "cannot dereference or index GPU device memory on the host CPU",
+                                        );
+                                        TypeId::ERROR
+                                    } else {
+                                        elem
+                                    }
                                 }
                                 TypeKind::Primitive if bty == TypeId::STR => TypeId::U8,
                                 _ => TypeId::I32,
@@ -6037,7 +6204,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             );
             return TypeId::ERROR;
         }
-        let found_res: Option<(ResolvedField, TypeId)> = match &self.tmeta(bty).kind {
+        let eff_bty = if self.sig.gpu_stage.is_some() {
+            match self.tmeta(bty).kind {
+                TypeKind::GpuPtr { elem, .. } => elem,
+                _ => bty,
+            }
+        } else {
+            bty
+        };
+        let found_res: Option<(ResolvedField, TypeId)> = match &self.tmeta(eff_bty).kind {
             TypeKind::Struct(sm) => {
                 if let Some(f) = sm.fields.iter().find(|f| f.name == field_sym) {
                     Some((
@@ -6323,6 +6498,44 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return rt;
                     }
                 }
+                // Built-in `gpu.*` shader intrinsics (`gpu.intrinsics`)
+                if bname == "gpu" && self.lookup_local(bsym).is_none() {
+                    if self.sig.gpu_stage.is_none() {
+                        self.diags.error(
+                            span,
+                            "gpu.intrinsics",
+                            format!("`gpu.{mname}()` can only be called inside `@gpu` functions"),
+                        );
+                        return TypeId::ERROR;
+                    }
+                    let intr = match mname {
+                        "vertex_id" if arg_list.is_empty() => Some((GpuIntrinsicOp::VertexId, TypeId::U32)),
+                        "instance_id" if arg_list.is_empty() => Some((GpuIntrinsicOp::InstanceId, TypeId::U32)),
+                        "base_instance" if arg_list.is_empty() => Some((GpuIntrinsicOp::BaseInstance, TypeId::U32)),
+                        "frag_coord" if arg_list.is_empty() => Some((
+                            GpuIntrinsicOp::FragCoord,
+                            self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR),
+                        )),
+                        "thread_id" if arg_list.is_empty() => Some((
+                            GpuIntrinsicOp::ThreadId,
+                            self.index.lookup_type_by_str("u32x3").unwrap_or(TypeId::ERROR),
+                        )),
+                        "group_id" if arg_list.is_empty() => Some((
+                            GpuIntrinsicOp::GroupId,
+                            self.index.lookup_type_by_str("u32x3").unwrap_or(TypeId::ERROR),
+                        )),
+                        "local_id" if arg_list.is_empty() => Some((
+                            GpuIntrinsicOp::LocalId,
+                            self.index.lookup_type_by_str("u32x3").unwrap_or(TypeId::ERROR),
+                        )),
+                        "group_barrier" if arg_list.is_empty() => Some((GpuIntrinsicOp::GroupBarrier, TypeId::VOID)),
+                        _ => None,
+                    };
+                    if let Some((op, rty)) = intr {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuIntrinsic(op);
+                        return rty;
+                    }
+                }
                 // Static type-qualified `Type.method(...)` or `Enum.Variant(...)` or `Enum.from_int(...)`
                 if self.lookup_local(bsym).is_none() {
                     if let Some(&tid) = self.index.type_by_name.get(&bsym) {
@@ -6364,6 +6577,64 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
             // UFCS, `set` builder chains, or built-in container methods on receiver `base.method(args...)`
             let recv_ty = self.check_expr(base, None);
+
+            // Built-in host shader loader: `g.shader(gpu_entry_fn)` -> `GpuShader`
+            if mname == "shader" && arg_list.len() == 1 {
+                if let ExprKind::Ident(fn_sym) = self.ast.expr(arg_list[0].expr).kind {
+                    if let Some(&fid) = self.index.fn_by_name.get(&fn_sym) {
+                        if let Some(st) = self.index.fns[fid.0 as usize].gpu_stage {
+                            if matches!(st, GpuStage::Helper) {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "gpu.attr.entries",
+                                    "`g.shader(...)` requires a `@gpu(vertex)`, `@gpu(fragment)`, or `@gpu(compute)` entry point",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] =
+                                ResolvedCall::GpuShaderCompile {
+                                    recv: base,
+                                    fn_id: fid,
+                                };
+                            return self.index.lookup_type_by_str("GpuShader").unwrap_or(TypeId::U32);
+                        }
+                    }
+                }
+            }
+
+            // Built-in bindless texture intrinsics inside `@gpu` (`Tex2d.sample`, `Tex2dRw.read`/`write`)
+            if self.sig.gpu_stage.is_some() {
+                let rname = if self.tmeta(recv_ty).name != SymId::INVALID {
+                    self.index.interner.resolve(self.tmeta(recv_ty).name)
+                } else {
+                    ""
+                };
+                if rname == "Tex2d" && mname == "sample" && arg_list.len() == 2 {
+                    self.check_expr(arg_list[0].expr, None);
+                    self.check_expr(arg_list[1].expr, None);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
+                        recv: base,
+                        op: GpuTexOp::Sample,
+                    };
+                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
+                }
+                if rname == "Tex2dRw" && mname == "read" && arg_list.len() == 1 {
+                    self.check_expr(arg_list[0].expr, None);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
+                        recv: base,
+                        op: GpuTexOp::Read,
+                    };
+                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
+                }
+                if rname == "Tex2dRw" && mname == "write" && arg_list.len() == 2 {
+                    self.check_expr(arg_list[0].expr, None);
+                    self.check_expr(arg_list[1].expr, None);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
+                        recv: base,
+                        op: GpuTexOp::Write,
+                    };
+                    return TypeId::VOID;
+                }
+            }
 
             // Check `set` builder chain (`items.fn.set.lowering`, `items.fn.set.finalize`, `items.fn.set.errors`).
             // Note: `ExprKind::Paren(...)` breaks the chain and forces finalization!
@@ -7671,6 +7942,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         let target_sig = &self.index.fns[fid.0 as usize];
+        if self.sig.gpu_stage.is_none() && target_sig.gpu_stage.is_some() {
+            self.diags.error(
+                span,
+                "gpu.attr.entries",
+                "cannot call `@gpu` function directly from CPU code; load it with `gpu.shader(fn_name)`",
+            );
+        }
+        if self.sig.gpu_stage.is_some() {
+            if fid == self.sig.id {
+                self.diags.error(
+                    span,
+                    "gpu.restrictions",
+                    "recursion is forbidden inside `@gpu` functions",
+                );
+            }
+            if target_sig.is_extern {
+                self.diags.error(
+                    span,
+                    "gpu.restrictions",
+                    "calling `extern:` functions is forbidden inside `@gpu` functions",
+                );
+            }
+        }
         if self.simd_loop_depth > 0 {
             self.diags.error(
                 span,
