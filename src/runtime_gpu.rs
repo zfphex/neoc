@@ -13,9 +13,19 @@ mod imp {
         Surface, SurfaceConfig, TextureDesc, TextureUsage, Topology, Winding,
     };
 
+    struct GpuHost {
+        session: Session,
+        frame_skipped: bool,
+    }
+
+    #[inline(always)]
+    unsafe fn get_host<'a>(handle: i64) -> &'a mut GpuHost {
+        unsafe { &mut *(handle as usize as *mut GpuHost) }
+    }
+
     #[inline(always)]
     unsafe fn get_session<'a>(handle: i64) -> &'a mut Session {
-        unsafe { &mut *(handle as usize as *mut Session) }
+        unsafe { &mut get_host(handle).session }
     }
 
     #[inline(always)]
@@ -87,7 +97,10 @@ mod imp {
     #[unsafe(no_mangle)]
     pub extern "C" fn neolang_gpu_create() -> i64 {
         match Session::new() {
-            Ok(session) => Box::into_raw(Box::new(session)) as usize as i64,
+            Ok(session) => Box::into_raw(Box::new(GpuHost {
+                session,
+                frame_skipped: false,
+            })) as usize as i64,
             Err(e) => {
                 eprintln!("[neolang_gpu] create failed: {e}");
                 0
@@ -100,8 +113,8 @@ mod imp {
         if handle == 0 {
             return;
         }
-        let mut session = unsafe { Box::from_raw(handle as usize as *mut Session) };
-        let _ = session.gpu_mut().wait_idle();
+        let mut host = unsafe { Box::from_raw(handle as usize as *mut GpuHost) };
+        let _ = host.session.gpu_mut().wait_idle();
     }
 
     #[unsafe(no_mangle)]
@@ -461,12 +474,19 @@ mod imp {
         if handle == 0 || surface == 0 {
             return 0;
         }
-        let session = unsafe { get_session(handle) };
+        let host = unsafe { get_host(handle) };
         let surf = unsafe { get_surface(surface) };
-        match session.begin_frame(surf, (width, height)) {
-            Ok(true) => 1,
-            Ok(false) => 0,
+        match host.session.begin_frame(surf, (width, height)) {
+            Ok(true) => {
+                host.frame_skipped = false;
+                1
+            }
+            Ok(false) => {
+                host.frame_skipped = true;
+                0
+            }
             Err(e) => {
+                host.frame_skipped = true;
                 eprintln!("[neolang_gpu] frame begin failed: {e}");
                 0
             }
@@ -478,10 +498,14 @@ mod imp {
         if handle == 0 {
             return 0;
         }
-        let session = unsafe { get_session(handle) };
-        match session.begin_submit() {
-            Ok(()) => 1,
+        let host = unsafe { get_host(handle) };
+        match host.session.begin_submit() {
+            Ok(()) => {
+                host.frame_skipped = false;
+                1
+            }
             Err(e) => {
+                host.frame_skipped = true;
                 eprintln!("[neolang_gpu] submit begin failed: {e}");
                 0
             }
@@ -493,8 +517,12 @@ mod imp {
         if handle == 0 {
             return 0;
         }
-        let session = unsafe { get_session(handle) };
-        match session.end_frame() {
+        let host = unsafe { get_host(handle) };
+        if host.frame_skipped {
+            host.frame_skipped = false;
+            return 0;
+        }
+        match host.session.end_frame() {
             Ok(ticket) => ticket,
             Err(e) => {
                 eprintln!("[neolang_gpu] frame end failed: {e}");
@@ -516,13 +544,19 @@ mod imp {
         if handle == 0 {
             return;
         }
-        let session = unsafe { get_session(handle) };
+        let host = unsafe { get_host(handle) };
+        if host.frame_skipped {
+            return;
+        }
         let bytes = if root_ptr.is_null() || root_len == 0 {
             &[][..]
         } else {
             unsafe { std::slice::from_raw_parts(root_ptr, root_len as usize) }
         };
-        if let Err(e) = session.dispatch_bytes(Shader::from_raw(shader_id), bytes, [tx, ty, tz]) {
+        if let Err(e) = host
+            .session
+            .dispatch_bytes(Shader::from_raw(shader_id), bytes, [tx, ty, tz])
+        {
             eprintln!("[neolang_gpu] dispatch failed: {e}");
         }
     }
@@ -532,8 +566,11 @@ mod imp {
         if handle == 0 {
             return;
         }
-        let session = unsafe { get_session(handle) };
-        let _ = session.barrier();
+        let host = unsafe { get_host(handle) };
+        if host.frame_skipped {
+            return;
+        }
+        let _ = host.session.barrier();
     }
 
     #[unsafe(no_mangle)]
@@ -548,9 +585,12 @@ mod imp {
         if handle == 0 {
             return 0;
         }
-        let session = unsafe { get_session(handle) };
+        let host = unsafe { get_host(handle) };
+        if host.frame_skipped {
+            return 0;
+        }
         let clear = if do_clear != 0 { Some([r, g, b, a]) } else { None };
-        match session.begin_render_surface(clear) {
+        match host.session.begin_render_surface(clear) {
             Ok(()) => 2,
             Err(e) => {
                 eprintln!("[neolang_gpu] render_begin_surface failed: {e}");
@@ -572,9 +612,12 @@ mod imp {
         if handle == 0 {
             return 0;
         }
-        let session = unsafe { get_session(handle) };
+        let host = unsafe { get_host(handle) };
+        if host.frame_skipped {
+            return 0;
+        }
         let clear = if do_clear != 0 { Some([r, g, b, a]) } else { None };
-        match session.begin_render_texture(tex_id, clear) {
+        match host.session.begin_render_texture(tex_id, clear) {
             Ok(()) => 2,
             Err(e) => {
                 eprintln!("[neolang_gpu] render_begin_texture failed: {e}");
@@ -588,8 +631,11 @@ mod imp {
         if handle == 0 {
             return;
         }
-        let session = unsafe { get_session(handle) };
-        session.end_render();
+        let host = unsafe { get_host(handle) };
+        if host.frame_skipped {
+            return;
+        }
+        host.session.end_render();
     }
 
     #[unsafe(no_mangle)]
@@ -606,13 +652,16 @@ mod imp {
         if handle == 0 {
             return;
         }
-        let session = unsafe { get_session(handle) };
+        let host = unsafe { get_host(handle) };
+        if host.frame_skipped {
+            return;
+        }
         let bytes = if root_ptr.is_null() || root_len == 0 {
             &[][..]
         } else {
             unsafe { std::slice::from_raw_parts(root_ptr, root_len as usize) }
         };
-        if let Err(e) = session.draw_bytes(
+        if let Err(e) = host.session.draw_bytes(
             Shader::from_raw(vs_id),
             Shader::from_raw(fs_id),
             decode_draw_state(state_bits),

@@ -48,12 +48,16 @@ fn main() -> i32:
     mut angle: f64 = 0.0
     loop win.is_open():
         win.poll_events()
+        if !win.is_open():
+            break
         if win.is_escape_pressed():
             win.close()
             break
 
         w = win.scaled_width() as u32
         h = win.scaled_height() as u32
+        if w == 0 || h == 0:
+            continue
         aspect = (h as f32) / (w as f32)
         s = sin(angle) as f32
         c = cos(angle) as f32

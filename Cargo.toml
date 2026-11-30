@@ -29,5 +29,3 @@ path = "benches/massive_bench.rs"
 
 [profile.release]
 debug = true
-lto = "thin"
-codegen-units = 1
