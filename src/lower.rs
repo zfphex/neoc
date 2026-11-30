@@ -30,7 +30,7 @@ pub fn lower_scalar_type(index: &ProgramIndex, ty: TypeId) -> IrType {
             TypeKind::Distinct { underlying } => lower_scalar_type(index, *underlying),
             TypeKind::Enum(em) if !em.has_payload => lower_scalar_type(index, em.repr_ty),
             TypeKind::Flags(fm) => lower_scalar_type(index, fm.repr_ty),
-            TypeKind::Handle(_) => IrType::I64,
+            TypeKind::Handle(_) | TypeKind::GpuPtr { .. } => IrType::I64,
             _ => IrType::Ptr,
         },
     }
@@ -596,7 +596,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             lower_scalar_type(self.index, tid)
         } else {
             match self.tmeta(tid).kind {
-                TypeKind::Handle(_) => IrType::I64,
+                TypeKind::Handle(_) | TypeKind::GpuPtr { .. } => IrType::I64,
                 TypeKind::Task(_) => IrType::Ptr,
                 _ => IrType::Ptr,
             }
@@ -4495,6 +4495,28 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 ptr
             }
+            ResolvedField::GpuSlicePtr => {
+                let bptr = self.lower_expr(base);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I64,
+                    Op::Load {
+                        ptr: bptr,
+                        offset: 0,
+                    },
+                )
+            }
+            ResolvedField::GpuBufferBlock => {
+                let bptr = self.lower_expr(base);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I32,
+                    Op::Load {
+                        ptr: bptr,
+                        offset: 0,
+                    },
+                )
+            }
             ResolvedField::SliceLen => {
                 let bptr = self.lower_expr(base);
                 self.ir.push_inst(
@@ -6836,6 +6858,166 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         },
                     )
                 }
+                TypeKind::GpuBuffer(elem) => {
+                    let g_expr = call_args[0].expr;
+                    let g_ty = self.typed.expr_types[g_expr.0 as usize];
+                    let gv = self.lower_expr(g_expr);
+                    let handle = if g_ty.is_int() {
+                        self.coerce_value(gv, TypeId::I64)
+                    } else {
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: gv, offset: 0 },
+                        )
+                    };
+                    let em = self.tmeta(elem);
+                    let esz = em.size.max(1) as i64;
+                    let ealign = em.align.max(16) as i64;
+                    let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                    let align_v = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(ealign));
+                    let meta_slot = self.ir.new_slot(24, 8);
+                    let meta_ptr =
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(meta_slot));
+
+                    let arg1 = call_args[1].expr;
+                    let arg1_ty = self.typed.expr_types[arg1.0 as usize];
+                    let elem_count = if arg1_ty.is_int() {
+                        let c = self.lower_expr(arg1);
+                        let c64 = self.coerce_value(c, TypeId::U64);
+                        let byte_len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Mul(c64, esz_v),
+                        );
+                        let r = self.ir.push_args(&[handle, byte_len, align_v, meta_ptr]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I32,
+                            Op::CallRuntime {
+                                func: RuntimeFn::GpuBufferAlloc,
+                                args: r,
+                            },
+                        );
+                        c64
+                    } else {
+                        let (data_ptr, c64) = match self.tmeta(arg1_ty).kind {
+                            TypeKind::Array { len, .. } => {
+                                let p = self.lower_expr(arg1);
+                                let l = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::ConstInt(len as i64),
+                                );
+                                (p, l)
+                            }
+                            _ => {
+                                let sp = self.lower_expr(arg1);
+                                let p = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Load { ptr: sp, offset: 0 },
+                                );
+                                let l = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::Load { ptr: sp, offset: 8 },
+                                );
+                                (p, l)
+                            }
+                        };
+                        let byte_len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Mul(c64, esz_v),
+                        );
+                        let r =
+                            self.ir
+                                .push_args(&[handle, byte_len, align_v, data_ptr, meta_ptr]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I32,
+                            Op::CallRuntime {
+                                func: RuntimeFn::GpuBufferAllocInit,
+                                args: r,
+                            },
+                        );
+                        c64
+                    };
+
+                    // Pack 32-byte GpuBuffer[T]: { block: u32 @ 0, _pad: u32 @ 4, len: u64 @ 8, gpu: u64 @ 16, cpu: u64 @ 24 }
+                    let out_slot = self.ir.new_slot(32, 8);
+                    let out_ptr =
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(out_slot));
+                    let block64 = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load {
+                            ptr: meta_ptr,
+                            offset: 0,
+                        },
+                    );
+                    let block32 = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I32, Op::Trunc(block64));
+                    let gpu_addr = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load {
+                            ptr: meta_ptr,
+                            offset: 8,
+                        },
+                    );
+                    let cpu_addr = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load {
+                            ptr: meta_ptr,
+                            offset: 16,
+                        },
+                    );
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: out_ptr,
+                            offset: 0,
+                            val: block32,
+                        },
+                    );
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: out_ptr,
+                            offset: 8,
+                            val: elem_count,
+                        },
+                    );
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: out_ptr,
+                            offset: 16,
+                            val: gpu_addr,
+                        },
+                    );
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: out_ptr,
+                            offset: 24,
+                            val: cpu_addr,
+                        },
+                    );
+                    out_ptr
+                }
                 _ => ValueId::NONE,
             },
             ResolvedCall::VecMethod { recv, elem_ty, op } => {
@@ -7083,6 +7265,264 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 args: r,
                             },
                         )
+                    }
+                }
+            }
+            ResolvedCall::GpuPtrMethod { recv, elem_ty, op } => {
+                let pv = self.lower_expr(recv);
+                match op {
+                    GpuPtrOp::Addr | GpuPtrOp::AsRw | GpuPtrOp::AsRo => pv,
+                    GpuPtrOp::Add => {
+                        let cnt = self.lower_expr(call_args[0].expr);
+                        let cnt64 = self.coerce_value(cnt, TypeId::U64);
+                        let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                        let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let byte_off =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::I64, Op::Mul(cnt64, esz_v));
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Add(pv, byte_off))
+                    }
+                }
+            }
+            ResolvedCall::GpuSliceMethod { recv, op, .. } => {
+                let sp = self.lower_expr(recv);
+                match op {
+                    GpuSliceOp::AsRo => {
+                        let slot = self.ir.new_slot(16, 8);
+                        let out = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let p = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: sp, offset: 0 },
+                        );
+                        let l = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: sp, offset: 8 },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: out,
+                                offset: 0,
+                                val: p,
+                            },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: out,
+                                offset: 8,
+                                val: l,
+                            },
+                        );
+                        out
+                    }
+                }
+            }
+            ResolvedCall::GpuBufferMethod { recv, elem_ty, op } => {
+                let bp = self.lower_expr(recv);
+                let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                match op {
+                    GpuBufferOp::Ptr | GpuBufferOp::PtrRw => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load {
+                            ptr: bp,
+                            offset: 16,
+                        },
+                    ),
+                    GpuBufferOp::Slice | GpuBufferOp::SliceRw => {
+                        let slot = self.ir.new_slot(16, 8);
+                        let out = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let gpu_addr = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load {
+                                ptr: bp,
+                                offset: 16,
+                            },
+                        );
+                        let len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: bp, offset: 8 },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: out,
+                                offset: 0,
+                                val: gpu_addr,
+                            },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: out,
+                                offset: 8,
+                                val: len,
+                            },
+                        );
+                        out
+                    }
+                    GpuBufferOp::Write => {
+                        let cpu_addr = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load {
+                                ptr: bp,
+                                offset: 24,
+                            },
+                        );
+                        let off = self.lower_expr(call_args[0].expr);
+                        let off64 = self.coerce_value(off, TypeId::U64);
+                        let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let byte_off =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::I64, Op::Mul(off64, esz_v));
+                        let data_expr = call_args[1].expr;
+                        let data_ty = self.typed.expr_types[data_expr.0 as usize];
+                        let (data_ptr, cnt64) = match self.tmeta(data_ty).kind {
+                            TypeKind::Array { len, .. } => {
+                                let p = self.lower_expr(data_expr);
+                                let l = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::ConstInt(len as i64),
+                                );
+                                (p, l)
+                            }
+                            _ => {
+                                let sp = self.lower_expr(data_expr);
+                                let p = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Load { ptr: sp, offset: 0 },
+                                );
+                                let l = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::Load { ptr: sp, offset: 8 },
+                                );
+                                (p, l)
+                            }
+                        };
+                        let byte_len =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::I64, Op::Mul(cnt64, esz_v));
+                        let r = self
+                            .ir
+                            .push_args(&[cpu_addr, byte_off, data_ptr, byte_len]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::GpuBufferWrite,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    GpuBufferOp::Read => {
+                        let len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: bp, offset: 8 },
+                        );
+                        let cpu_addr = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load {
+                                ptr: bp,
+                                offset: 24,
+                            },
+                        );
+                        let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let byte_len =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::I64, Op::Mul(len, esz_v));
+                        let vec_slot = self.ir.new_slot(24, 8);
+                        let vp =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(vec_slot));
+                        let r_new = self.ir.push_args(&[vp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecNew,
+                                args: r_new,
+                            },
+                        );
+                        let r_res = self.ir.push_args(&[vp, esz_v, len]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecReserve,
+                                args: r_res,
+                            },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: vp,
+                                offset: 8,
+                                val: len,
+                            },
+                        );
+                        let dst_ptr = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::Load { ptr: vp, offset: 0 },
+                        );
+                        let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                        let r_rd = self.ir.push_args(&[cpu_addr, zero, dst_ptr, byte_len]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::GpuBufferRead,
+                                args: r_rd,
+                            },
+                        );
+                        vp
+                    }
+                    GpuBufferOp::Free => {
+                        let g_expr = call_args[0].expr;
+                        let g_ty = self.typed.expr_types[g_expr.0 as usize];
+                        let gv = self.lower_expr(g_expr);
+                        let handle = if g_ty.is_int() {
+                            self.coerce_value(gv, TypeId::I64)
+                        } else {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::Load { ptr: gv, offset: 0 },
+                            )
+                        };
+                        let block = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I32,
+                            Op::Load { ptr: bp, offset: 0 },
+                        );
+                        let r = self.ir.push_args(&[handle, block]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::GpuBufferFree,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
                     }
                 }
             }

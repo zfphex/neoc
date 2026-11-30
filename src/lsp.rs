@@ -18,9 +18,9 @@ use crate::lexer::{TokKind, Tokens, lex_slice};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    ChanOp, ConstVal, FnId, FnSig, LocalInfo, MapOp, PolyMathOp, ProgramIndex, RegionOp,
-    ResolvedCall, ResolvedField, SemaScratch, SliceOp, TableOp, TypeId, TypeKind, TypedBody, VecOp,
-    check_body_with_scratch,
+    ChanOp, ConstVal, FnId, FnSig, GpuBufferOp, GpuPtrOp, GpuSliceOp, LocalInfo, MapOp, PolyMathOp,
+    ProgramIndex, RegionOp, ResolvedCall, ResolvedField, SemaScratch, SliceOp, TableOp, TypeId,
+    TypeKind, TypedBody, VecOp, check_body_with_scratch,
 };
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, Severity, Span, SymId};
 use jzon::{JsonValue, array, object};
@@ -848,6 +848,21 @@ fn format_type(index: &ProgramIndex, typed: Option<&TypedBody>, tid: TypeId) -> 
         TypeKind::Task(e) => format!("Task[{}]", format_type(index, typed, *e)),
         TypeKind::Channel(e) => format!("Channel[{}]", format_type(index, typed, *e)),
         TypeKind::Ptr(e) => format!("Ptr[{}]", format_type(index, typed, *e)),
+        TypeKind::GpuPtr { elem, is_rw } => {
+            if *is_rw {
+                format!("GpuRw[{}]", format_type(index, typed, *elem))
+            } else {
+                format!("Gpu[{}]", format_type(index, typed, *elem))
+            }
+        }
+        TypeKind::GpuSlice { elem, is_rw } => {
+            if *is_rw {
+                format!("GpuSliceRw[{}]", format_type(index, typed, *elem))
+            } else {
+                format!("GpuSlice[{}]", format_type(index, typed, *elem))
+            }
+        }
+        TypeKind::GpuBuffer(e) => format!("GpuBuffer[{}]", format_type(index, typed, *e)),
         TypeKind::Tuple(elems) => {
             let parts: Vec<String> = elems
                 .iter()
@@ -1400,6 +1415,36 @@ fn hover_from_resolved_call(
             "```neolang\nfn as_bytes(val: T) -> [u8]\n```\nZero-copy read-only byte view of a POD value (`builtins.as_bytes`)."
                 .to_string(),
         ),
+        ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            let sig = match op {
+                GpuPtrOp::Addr => "fn addr(self) -> u64".to_string(),
+                GpuPtrOp::Add => format!("fn add(self, count: u64) -> Gpu[{et}]"),
+                GpuPtrOp::AsRw => format!("fn as_rw(self) -> GpuRw[{et}]"),
+                GpuPtrOp::AsRo => format!("fn as_ro(self) -> Gpu[{et}]"),
+            };
+            Some(format!("```neolang\n{sig}\n```\nGPU 64-bit device pointer operation (`gpu.types.ptrs`)."))
+        }
+        ResolvedCall::GpuSliceMethod { elem_ty, op, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            let sig = match op {
+                GpuSliceOp::AsRo => format!("fn as_ro(self) -> GpuSlice[{et}]"),
+            };
+            Some(format!("```neolang\n{sig}\n```\nGPU device slice operation (`gpu.types.ptrs`)."))
+        }
+        ResolvedCall::GpuBufferMethod { elem_ty, op, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            let sig = match op {
+                GpuBufferOp::Ptr => format!("fn ptr(self) -> Gpu[{et}]"),
+                GpuBufferOp::PtrRw => format!("fn ptr_rw(self) -> GpuRw[{et}]"),
+                GpuBufferOp::Slice => format!("fn slice(self) -> GpuSlice[{et}]"),
+                GpuBufferOp::SliceRw => format!("fn slice_rw(self) -> GpuSliceRw[{et}]"),
+                GpuBufferOp::Write => format!("fn write(self, offset: u64, data: [{et}])"),
+                GpuBufferOp::Read => format!("fn read(self) -> Vec[{et}]"),
+                GpuBufferOp::Free => "fn free(self, gpu: Gpu)".to_string(),
+            };
+            Some(format!("```neolang\n{sig}\n```\nPersistent GPU buffer operation (`gpu.types.ptrs`)."))
+        }
     }
 }
 
@@ -1413,6 +1458,8 @@ fn hover_from_resolved_field(
     let typed = &fa.typed;
     match rf {
         ResolvedField::None => None,
+        ResolvedField::GpuSlicePtr => Some("```neolang\n(property) ptr: Gpu[T]\n```".into()),
+        ResolvedField::GpuBufferBlock => Some("```neolang\n(property) block: u32\n```".into()),
         ResolvedField::StructField { offset, field_ty } => Some(format!(
             "```neolang\n(field) {field_name}: {}\n```\n*Offset: {offset} bytes*",
             format_type(index, Some(typed), field_ty)

@@ -2291,7 +2291,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             TokKind::Ident => {
                 let txt = self.cur_text();
                 if self.peek_at(1) == TokKind::LBracket
-                    && matches!(txt, "Vec" | "Map" | "Table" | "Channel")
+                    && matches!(txt, "Vec" | "Map" | "Table" | "Channel" | "GpuBuffer")
                 {
                     let tr = self.parse_type_ref()?;
                     let tr_id = self.arena.alloc_type_ref(tr);

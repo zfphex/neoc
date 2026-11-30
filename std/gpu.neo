@@ -51,6 +51,11 @@ struct GpuBuffer:
     gpu_addr: u64
     cpu_addr: u64
 
+# Compact 4-byte bindless resource handles (matches `noapi::Tex2d`, `Tex2dRw`, `SamplerId`)
+type Tex2d = u32
+type Tex2dRw = u32
+type SamplerId = u32
+
 @repr(c)
 struct GpuTexture:
     id: u32
@@ -212,6 +217,12 @@ fn free_texture(gpu: Gpu, tex: GpuTexture):
     unsafe:
         neolang_gpu_texture_free(gpu.handle, tex.id)
 
+fn sampled(tex: GpuTexture) -> Tex2d:
+    return Tex2d(tex.bindless)
+
+fn storage(tex: GpuTexture) -> Tex2dRw:
+    return Tex2dRw(tex.bindless)
+
 fn sampler_create(gpu: Gpu) -> GpuSampler:
     mut slot = Vec[u32]()
     slot.push(0)
@@ -219,6 +230,9 @@ fn sampler_create(gpu: Gpu) -> GpuSampler:
     unsafe:
         sid = neolang_gpu_sampler_create(gpu.handle, slot.as_slice().as_ptr())
     return GpuSampler(id: sid as u32, bindless: slot[0])
+
+fn sampler_id(samp: GpuSampler) -> SamplerId:
+    return SamplerId(samp.bindless)
 
 fn free_sampler(gpu: Gpu, samp: GpuSampler):
     unsafe:

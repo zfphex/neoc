@@ -119,6 +119,9 @@ pub enum TypeKind {
     Task(TypeId),
     Channel(TypeId),
     Ptr(TypeId),
+    GpuPtr { elem: TypeId, is_rw: bool },
+    GpuSlice { elem: TypeId, is_rw: bool },
+    GpuBuffer(TypeId),
     Tuple(Vec<TypeId>),
     Error,
     Never,
@@ -288,6 +291,9 @@ enum CompositeKey {
     Task(TypeId),
     Channel(TypeId),
     Ptr(TypeId),
+    GpuPtr(TypeId, bool),
+    GpuSlice(TypeId, bool),
+    GpuBuffer(TypeId),
 }
 
 impl ProgramIndex {
@@ -372,11 +378,31 @@ impl ProgramIndex {
             TypeKind::Flags(_)
             | TypeKind::Handle(_)
             | TypeKind::Ptr(_)
+            | TypeKind::GpuPtr { .. }
             | TypeKind::Table(_)
             | TypeKind::Map(..)
             | TypeKind::Task(_)
             | TypeKind::Channel(_)
             | TypeKind::Region => true,
+            _ => false,
+        }
+    }
+
+    /// True if `tid` is a POD type safe to place in GPU device memory (no CPU pointers or heap handles).
+    pub fn is_gpu_pod_type(&self, tid: TypeId) -> bool {
+        if tid == TypeId::BOOL || tid.is_numeric() {
+            return true;
+        }
+        match &self.type_meta(tid).kind {
+            TypeKind::Enum(em) => !em.has_payload,
+            TypeKind::Flags(_) | TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. } => true,
+            TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
+                self.is_gpu_pod_type(*underlying)
+            }
+            TypeKind::Array { elem, .. } => self.is_gpu_pod_type(*elem),
+            TypeKind::Struct(sm) => {
+                sm.drop_fn.is_none() && sm.fields.iter().all(|f| self.is_gpu_pod_type(f.ty))
+            }
             _ => false,
         }
     }
@@ -1825,6 +1851,69 @@ impl ProgramIndex {
                         self.composite_cache.insert(k, t);
                         t
                     }
+                    "Gpu" | "GpuRw" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        if elem != TypeId::ERROR && !self.is_gpu_pod_type(elem) {
+                            diags.error(
+                                tr.span,
+                                "gpu.types.ptrs",
+                                format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
+                            );
+                        }
+                        let is_rw = gname == "GpuRw";
+                        let k = CompositeKey::GpuPtr(elem, is_rw);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(
+                            TypeKind::GpuPtr { elem, is_rw },
+                            8,
+                            8,
+                            true,
+                        );
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "GpuSlice" | "GpuSliceRw" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        if elem != TypeId::ERROR && !self.is_gpu_pod_type(elem) {
+                            diags.error(
+                                tr.span,
+                                "gpu.types.ptrs",
+                                format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
+                            );
+                        }
+                        let is_rw = gname == "GpuSliceRw";
+                        let k = CompositeKey::GpuSlice(elem, is_rw);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(
+                            TypeKind::GpuSlice { elem, is_rw },
+                            16,
+                            8,
+                            true,
+                        );
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "GpuBuffer" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        if elem != TypeId::ERROR && !self.is_gpu_pod_type(elem) {
+                            diags.error(
+                                tr.span,
+                                "gpu.types.ptrs",
+                                "`GpuBuffer[T]` requires a POD element type without CPU pointers or heap containers",
+                            );
+                        }
+                        let k = CompositeKey::GpuBuffer(elem);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::GpuBuffer(elem), 32, 8, true);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
                     _ => {
                         diags.error(
                             tr.span,
@@ -2487,6 +2576,21 @@ pub enum ResolvedCall {
         elem_ty: TypeId,
         op: ChanOp,
     },
+    GpuPtrMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: GpuPtrOp,
+    },
+    GpuSliceMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: GpuSliceOp,
+    },
+    GpuBufferMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: GpuBufferOp,
+    },
     /// Struct constructor `T(...)`
     StructInit(TypeId),
     /// Distinct newtype constructor `Name(val)`
@@ -2568,8 +2672,34 @@ pub enum ResolvedCall {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuPtrOp {
+    Addr,
+    Add,
+    AsRw,
+    AsRo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuSliceOp {
+    AsRo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuBufferOp {
+    Ptr,
+    PtrRw,
+    Slice,
+    SliceRw,
+    Write,
+    Read,
+    Free,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedField {
     None,
+    GpuSlicePtr,
+    GpuBufferBlock,
     StructField {
         offset: u32,
         field_ty: TypeId,
@@ -2731,6 +2861,7 @@ impl TypedBody {
                     | TypeKind::Task(_)
                     | TypeKind::Channel(_)
                     | TypeKind::Ptr(_)
+                    | TypeKind::GpuPtr { .. }
                     | TypeKind::Region
             )
         }
@@ -3001,6 +3132,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (TypeKind::Channel(a), TypeKind::Channel(b)) => a == b,
             (TypeKind::Task(a), TypeKind::Task(b)) => a == b,
             (TypeKind::Ptr(a), TypeKind::Ptr(b)) => a == b || *b == TypeId::VOID,
+            (
+                TypeKind::GpuPtr { elem: a, is_rw: ra },
+                TypeKind::GpuPtr { elem: b, is_rw: rb },
+            ) => a == b && ra == rb,
+            (
+                TypeKind::GpuSlice { elem: a, is_rw: ra },
+                TypeKind::GpuSlice { elem: b, is_rw: rb },
+            ) => a == b && ra == rb,
+            (TypeKind::GpuBuffer(a), TypeKind::GpuBuffer(b)) => a == b,
             (TypeKind::Table(tm), TypeKind::View(vm)) => {
                 // `data.view.usage`: structural coercion if table contains all view columns with matching types!
                 vm.columns.iter().all(|vcol| {
@@ -3139,7 +3279,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         match &self.tmeta(tid).kind {
             TypeKind::Enum(em) => !em.has_payload,
-            TypeKind::Flags(_) => true,
+            TypeKind::Flags(_) | TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. } => true,
             TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
                 self.is_pod_bytes_type(*underlying)
             }
@@ -3190,6 +3330,46 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return t;
         }
         self.intern_local_type(TypeKind::Slice { elem, is_mut }, 16, 8, !is_mut)
+    }
+
+    fn intern_local_gpu_ptr(&mut self, elem: TypeId, is_rw: bool) -> TypeId {
+        if let Some(&t) = self
+            .index
+            .composite_cache
+            .get(&CompositeKey::GpuPtr(elem, is_rw))
+        {
+            return t;
+        }
+        self.intern_local_type(TypeKind::GpuPtr { elem, is_rw }, 8, 8, true)
+    }
+
+    fn intern_local_gpu_slice(&mut self, elem: TypeId, is_rw: bool) -> TypeId {
+        if let Some(&t) = self
+            .index
+            .composite_cache
+            .get(&CompositeKey::GpuSlice(elem, is_rw))
+        {
+            return t;
+        }
+        self.intern_local_type(TypeKind::GpuSlice { elem, is_rw }, 16, 8, true)
+    }
+
+    fn intern_local_gpu_buffer(&mut self, elem: TypeId) -> TypeId {
+        if let Some(&t) = self
+            .index
+            .composite_cache
+            .get(&CompositeKey::GpuBuffer(elem))
+        {
+            return t;
+        }
+        self.intern_local_type(TypeKind::GpuBuffer(elem), 32, 8, true)
+    }
+
+    fn intern_local_vec(&mut self, elem: TypeId) -> TypeId {
+        if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Vec(elem)) {
+            return t;
+        }
+        self.intern_local_type(TypeKind::Vec(elem), 24, 8, false)
     }
 
     fn intern_local_handle(&mut self, row_ty: TypeId) -> TypeId {
@@ -3387,6 +3567,39 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             );
                         }
                         self.intern_local_type(TypeKind::Ptr(arg_tids[0]), 8, 8, true)
+                    }
+                    "Gpu" | "GpuRw" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        if elem != TypeId::ERROR && !self.is_pod_bytes_type(elem) {
+                            self.diags.error(
+                                tr.span,
+                                "gpu.types.ptrs",
+                                format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
+                            );
+                        }
+                        self.intern_local_gpu_ptr(elem, gname == "GpuRw")
+                    }
+                    "GpuSlice" | "GpuSliceRw" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        if elem != TypeId::ERROR && !self.is_pod_bytes_type(elem) {
+                            self.diags.error(
+                                tr.span,
+                                "gpu.types.ptrs",
+                                format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
+                            );
+                        }
+                        self.intern_local_gpu_slice(elem, gname == "GpuSliceRw")
+                    }
+                    "GpuBuffer" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        if elem != TypeId::ERROR && !self.is_pod_bytes_type(elem) {
+                            self.diags.error(
+                                tr.span,
+                                "gpu.types.ptrs",
+                                "`GpuBuffer[T]` requires a POD element type without CPU pointers or heap containers",
+                            );
+                        }
+                        self.intern_local_gpu_buffer(elem)
                     }
                     _ => {
                         self.diags.error(
@@ -4998,9 +5211,36 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let tid = self.resolve_local_type_ref(*type_ref);
                 let astart = args.start as usize;
                 let alen = args.len as usize;
+                let mut arg_tys = Vec::with_capacity(alen);
                 for i in 0..alen {
                     let a = self.ast.call_args[astart + i];
-                    self.check_expr(a.expr, None);
+                    arg_tys.push(self.check_expr(a.expr, None));
+                }
+                if let TypeKind::GpuBuffer(elem) = self.tmeta(tid).kind.clone() {
+                    if alen != 2 {
+                        self.diags.error(
+                            span,
+                            "gpu.types.ptrs",
+                            "`GpuBuffer[T](gpu, len_or_data)` expects 2 arguments: `(gpu, count)` or `(gpu, data)`",
+                        );
+                    } else {
+                        let data_ty = arg_tys[1];
+                        let ok_data = data_ty == TypeId::ERROR
+                            || data_ty.is_int()
+                            || match self.tmeta(data_ty).kind {
+                                TypeKind::Slice { elem: e, .. }
+                                | TypeKind::Array { elem: e, .. }
+                                | TypeKind::Vec(e) => self.types_compatible(e, elem),
+                                _ => false,
+                            };
+                        if !ok_data {
+                            self.diags.error(
+                                span,
+                                "gpu.types.ptrs",
+                                "`GpuBuffer[T]` second argument must be an element count (integer) or `[T]` / `[T, N]` / `Vec[T]`",
+                            );
+                        }
+                    }
                 }
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ContainerInit(tid);
                 tid
@@ -5133,6 +5373,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 TypeKind::Slice { elem, .. }
                                 | TypeKind::Array { elem, .. }
                                 | TypeKind::Vec(elem) => elem,
+                                TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. } => {
+                                    self.diags.error(
+                                        span,
+                                        "gpu.types.ptrs",
+                                        "cannot dereference or index GPU device memory on the host CPU",
+                                    );
+                                    TypeId::ERROR
+                                }
                                 TypeKind::Primitive if bty == TypeId::STR => TypeId::U8,
                                 _ => TypeId::I32,
                             }
@@ -5941,6 +6189,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             TypeKind::Slice { .. } | TypeKind::Vec(_) if field_name == "len" => {
                 Some((ResolvedField::SliceLen, TypeId::U64))
             }
+            TypeKind::GpuSlice { elem, is_rw } if field_name == "ptr" => {
+                let (e, rw) = (*elem, *is_rw);
+                let ptr_ty = self.intern_local_gpu_ptr(e, rw);
+                Some((ResolvedField::GpuSlicePtr, ptr_ty))
+            }
+            TypeKind::GpuSlice { .. } if field_name == "len" => {
+                Some((ResolvedField::SliceLen, TypeId::U64))
+            }
+            TypeKind::GpuBuffer(_) if field_name == "len" => {
+                Some((ResolvedField::SliceLen, TypeId::U64))
+            }
+            TypeKind::GpuBuffer(_) if field_name == "block" => {
+                Some((ResolvedField::GpuBufferBlock, TypeId::U32))
+            }
             TypeKind::Array { len, .. } if field_name == "len" => {
                 Some((ResolvedField::ArrayLen(*len as u64), TypeId::U64))
             }
@@ -6474,6 +6736,129 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             op: SliceOp::AsBytes,
                         };
                         return self.intern_local_slice(TypeId::U8, false);
+                    }
+                    _ => {}
+                },
+                TypeKind::GpuPtr { elem, is_rw } => match mname {
+                    "addr" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuPtrMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuPtrOp::Addr,
+                        };
+                        return TypeId::U64;
+                    }
+                    "add" if arg_list.len() == 1 => {
+                        self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuPtrMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuPtrOp::Add,
+                        };
+                        return recv_ty;
+                    }
+                    "as_rw" if !is_rw && arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuPtrMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuPtrOp::AsRw,
+                        };
+                        return self.intern_local_gpu_ptr(elem, true);
+                    }
+                    "as_ro" if is_rw && arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuPtrMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuPtrOp::AsRo,
+                        };
+                        return self.intern_local_gpu_ptr(elem, false);
+                    }
+                    _ => {}
+                },
+                TypeKind::GpuSlice { elem, is_rw } => match mname {
+                    "as_ro" if is_rw && arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuSliceMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuSliceOp::AsRo,
+                        };
+                        return self.intern_local_gpu_slice(elem, false);
+                    }
+                    _ => {}
+                },
+                TypeKind::GpuBuffer(elem) => match mname {
+                    "ptr" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuBufferOp::Ptr,
+                        };
+                        return self.intern_local_gpu_ptr(elem, false);
+                    }
+                    "ptr_rw" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuBufferOp::PtrRw,
+                        };
+                        return self.intern_local_gpu_ptr(elem, true);
+                    }
+                    "slice" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuBufferOp::Slice,
+                        };
+                        return self.intern_local_gpu_slice(elem, false);
+                    }
+                    "slice_rw" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuBufferOp::SliceRw,
+                        };
+                        return self.intern_local_gpu_slice(elem, true);
+                    }
+                    "write" if arg_list.len() == 2 => {
+                        self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        let dty = self.check_expr(arg_list[1].expr, None);
+                        let ok = dty == TypeId::ERROR
+                            || match self.tmeta(dty).kind {
+                                TypeKind::Slice { elem: e, .. }
+                                | TypeKind::Array { elem: e, .. }
+                                | TypeKind::Vec(e) => self.types_compatible(e, elem),
+                                _ => false,
+                            };
+                        if !ok {
+                            self.diags.error(
+                                span,
+                                "gpu.types.ptrs",
+                                "`GpuBuffer[T].write(offset, data)` requires `[T]`, `[T, N]`, or `Vec[T]`",
+                            );
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuBufferOp::Write,
+                        };
+                        return TypeId::VOID;
+                    }
+                    "read" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuBufferOp::Read,
+                        };
+                        return self.intern_local_vec(elem);
+                    }
+                    "free" if arg_list.len() == 1 => {
+                        self.check_expr(arg_list[0].expr, None);
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: GpuBufferOp::Free,
+                        };
+                        return TypeId::VOID;
                     }
                     _ => {}
                 },

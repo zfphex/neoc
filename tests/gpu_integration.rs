@@ -195,3 +195,134 @@ fn main() -> i32:
         err.items()
     );
 }
+
+#[test]
+fn neolang_gpu_typed_buffer_slice_compute_jit() {
+    let src = r##"
+use gpu
+
+@repr(c)
+struct SliceComputeRoot:
+    input: GpuSlice[u32]
+    output: GpuSliceRw[u32]
+
+fn main() -> i32:
+    mut g = gpu_create()
+    msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct U32Slice { device const uint* ptr; ulong len; };\nstruct U32SliceRw { device uint* ptr; ulong len; };\nstruct Root { U32Slice input; U32SliceRw output; };\nkernel void mul3(constant Root& r [[buffer(0)]], uint gid [[thread_position_in_grid]]) { if (gid < r.input.len) r.output.ptr[gid] = r.input.ptr[gid] * 3 + 1; }\n"
+
+    cs = g.shader_compute("mul3", msl, 64, 1, 1)
+
+    init_vals: [u32, 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    in_buf = GpuBuffer[u32](g, init_vals)
+    patch: [u32, 1] = [20]
+    in_buf.write(2, patch)
+
+    out_buf = GpuBuffer[u32](g, 8)
+    root = SliceComputeRoot(input: in_buf.slice(), output: out_buf.slice_rw())
+
+    if root.as_bytes().len != 32 || in_buf.len != 8 || root.input.len != 8:
+        return -1
+
+    with g.submit_scope():
+        g.dispatch(cs, root.as_bytes(), 8, 1, 1)
+
+    g.wait_last()
+
+    res = out_buf.read()
+    # res[0] = 1*3+1 = 4, res[2] = 20*3+1 = 61, res[7] = 8*3+1 = 25 -> sum = 90
+    total = (res[0] + res[2] + res[7]) as i32
+
+    in_buf.free(g)
+    out_buf.free(g)
+    g.wait_idle()
+    g.gpu_destroy()
+    return total
+"##;
+
+    let res = run_gpu_neo_jit("test_gpu_typed_buffer_slice", src)
+        .expect("typed GpuBuffer/GpuSlice compute JIT failed");
+    assert_eq!(res, 90);
+}
+
+#[test]
+fn neolang_gpu_types_layout_and_safety_checks() {
+    use neoc::driver::compile_source;
+
+    // 1. Host CPU cannot index Gpu[T] or GpuSlice[T]
+    let host_index_ptr = r#"
+fn bad(p: Gpu[f32]) -> f32:
+    return p[0]
+"#;
+    let err = compile_source("<test>", host_index_ptr, native_opts())
+        .err()
+        .expect("host indexing Gpu[f32] must fail");
+    assert!(
+        err.has_rule("gpu.types.ptrs"),
+        "expected gpu.types.ptrs diagnostic, got: {:?}",
+        err.items()
+    );
+
+    let host_index_slice = r#"
+fn bad(s: GpuSlice[f32]) -> f32:
+    return s[0]
+"#;
+    let err = compile_source("<test>", host_index_slice, native_opts())
+        .err()
+        .expect("host indexing GpuSlice[f32] must fail");
+    assert!(
+        err.has_rule("gpu.types.ptrs"),
+        "expected gpu.types.ptrs diagnostic, got: {:?}",
+        err.items()
+    );
+
+    // 2. Non-POD element types must be rejected
+    let non_pod = r#"
+fn bad(p: Gpu[Vec[i32]]):
+    _ = p.addr()
+"#;
+    let err = compile_source("<test>", non_pod, native_opts())
+        .err()
+        .expect("Gpu[Vec[i32]] must fail POD check");
+    assert!(
+        err.has_rule("gpu.types.ptrs"),
+        "expected gpu.types.ptrs diagnostic, got: {:?}",
+        err.items()
+    );
+
+    // 3. Gpu[T] and GpuRw[T] are distinct types
+    let ro_to_rw = r#"
+fn take_rw(p: GpuRw[f32]) -> u64:
+    return p.addr()
+
+fn bad(p: Gpu[f32]) -> u64:
+    return take_rw(p)
+"#;
+    assert!(
+        compile_source("<test>", ro_to_rw, native_opts()).is_err(),
+        "passing Gpu[f32] to GpuRw[f32] must fail type check"
+    );
+
+    // 4. Sizes match noapi: Gpu[T] = 8B, GpuSlice[T] = 16B
+    let layout_src = r#"
+@repr(c)
+struct GpuLayoutCheck:
+    p: Gpu[f32]
+    s: GpuSlice[f32]
+
+fn check_size(x: GpuLayoutCheck) -> u64:
+    return x.as_bytes().len
+"#;
+    let prog = compile_source("<test>", layout_src, native_opts())
+        .expect("GpuLayoutCheck must compile");
+    let meta = prog
+        .index
+        .types
+        .iter()
+        .find(|m| {
+            m.name != neoc::span::SymId::INVALID
+                && prog.index.interner.resolve(m.name) == "GpuLayoutCheck"
+        })
+        .expect("GpuLayoutCheck TypeMeta");
+    assert_eq!(meta.size, 24);
+    assert_eq!(meta.align, 8);
+}

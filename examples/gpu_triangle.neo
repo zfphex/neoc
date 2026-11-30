@@ -11,8 +11,7 @@ struct Vertex:
 
 @repr(c)
 struct DrawRoot:
-    vertices: u64
-    pad: u64
+    vertices: GpuSlice[Vertex]
     mvp: f32x4x4
 
 fn main() -> i32:
@@ -20,7 +19,7 @@ fn main() -> i32:
     mut g = gpu_create()
     surf = g.surface_create(win.native_handle(), win.scaled_width() as u32, win.scaled_height() as u32)
 
-    msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct Vertex { packed_float3 pos; packed_float3 color; };\nstruct DrawRoot { device const Vertex* vertices; ulong pad; float4x4 mvp; };\nstruct VsOut { float4 pos [[position]]; float3 color; };\nvertex VsOut vs_main(constant DrawRoot& root [[buffer(0)]], uint vid [[vertex_id]]) {\n    Vertex v = root.vertices[vid];\n    VsOut o;\n    o.pos = root.mvp * float4(float3(v.pos), 1.0);\n    o.color = float3(v.color);\n    return o;\n}\nfragment float4 fs_main(VsOut in [[stage_in]]) { return float4(in.color, 1.0); }\n"
+    msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct Vertex { packed_float3 pos; packed_float3 color; };\nstruct VertexSlice { device const Vertex* ptr; ulong len; };\nstruct DrawRoot { VertexSlice vertices; float4x4 mvp; };\nstruct VsOut { float4 pos [[position]]; float3 color; };\nvertex VsOut vs_main(constant DrawRoot& root [[buffer(0)]], uint vid [[vertex_id]]) {\n    Vertex v = root.vertices.ptr[vid];\n    VsOut o;\n    o.pos = root.mvp * float4(float3(v.pos), 1.0);\n    o.color = float3(v.color);\n    return o;\n}\nfragment float4 fs_main(VsOut in [[stage_in]]) { return float4(in.color, 1.0); }\n"
 
     vs = g.shader_vertex("vs_main", msl)
     fs = g.shader_fragment("fs_main", msl)
@@ -30,7 +29,7 @@ fn main() -> i32:
         Vertex(pos: f32x3(-0.6, -0.5, 0.0), color: f32x3(0.2, 1.0, 0.3)),
         Vertex(pos: f32x3(0.6, -0.5, 0.0), color: f32x3(0.3, 0.4, 1.0)),
     ]
-    vbuf = g.buffer_from_bytes(verts.as_bytes(), 16)
+    vbuf = GpuBuffer[Vertex](g, verts)
 
     mut angle: f64 = 0.0
     loop win.is_open():
@@ -46,8 +45,7 @@ fn main() -> i32:
         c = cos(angle) as f32
 
         root = DrawRoot(
-            vertices: vbuf.gpu_addr,
-            pad: 0,
+            vertices: vbuf.slice(),
             mvp: f32x4x4(
                 c0: f32x4(c * aspect, s, 0.0, 0.0),
                 c1: f32x4(-s * aspect, c, 0.0, 0.0),
@@ -63,7 +61,7 @@ fn main() -> i32:
         angle += 0.02
         win.wait_for_vsync()
 
-    g.free_buffer(vbuf)
+    vbuf.free(g)
     g.wait_idle()
     destroy_surface(surf)
     g.gpu_destroy()

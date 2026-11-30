@@ -108,6 +108,13 @@ pub enum RuntimeFn {
     AssertMsgBegin,
     AssertFailBool,
     AssertFailCmp,
+
+    // GPU Buffer Host Intrinsics (`std/gpu.neo` / `noapi`)
+    GpuBufferAlloc,
+    GpuBufferAllocInit,
+    GpuBufferWrite,
+    GpuBufferRead,
+    GpuBufferFree,
 }
 
 impl RuntimeFn {
@@ -185,6 +192,13 @@ impl RuntimeFn {
             Self::AssertMsgBegin => rt_assert_msg_begin as *const () as usize,
             Self::AssertFailBool => rt_assert_fail_bool as *const () as usize,
             Self::AssertFailCmp => rt_assert_fail_cmp as *const () as usize,
+            Self::GpuBufferAlloc => crate::runtime_gpu::neolang_gpu_buffer_alloc as *const () as usize,
+            Self::GpuBufferAllocInit => {
+                crate::runtime_gpu::neolang_gpu_buffer_alloc_init as *const () as usize
+            }
+            Self::GpuBufferWrite => crate::runtime_gpu::neolang_gpu_buffer_write as *const () as usize,
+            Self::GpuBufferRead => crate::runtime_gpu::neolang_gpu_buffer_read as *const () as usize,
+            Self::GpuBufferFree => crate::runtime_gpu::neolang_gpu_buffer_free as *const () as usize,
         }
     }
 
@@ -262,6 +276,11 @@ impl RuntimeFn {
             Self::AssertMsgBegin => "rt_assert_msg_begin",
             Self::AssertFailBool => "rt_assert_fail_bool",
             Self::AssertFailCmp => "rt_assert_fail_cmp",
+            Self::GpuBufferAlloc => "neolang_gpu_buffer_alloc",
+            Self::GpuBufferAllocInit => "neolang_gpu_buffer_alloc_init",
+            Self::GpuBufferWrite => "neolang_gpu_buffer_write",
+            Self::GpuBufferRead => "neolang_gpu_buffer_read",
+            Self::GpuBufferFree => "neolang_gpu_buffer_free",
         }
     }
 
@@ -337,6 +356,11 @@ impl RuntimeFn {
         Self::AssertMsgBegin,
         Self::AssertFailBool,
         Self::AssertFailCmp,
+        Self::GpuBufferAlloc,
+        Self::GpuBufferAllocInit,
+        Self::GpuBufferWrite,
+        Self::GpuBufferRead,
+        Self::GpuBufferFree,
     ];
 
     pub fn from_u16(raw: u16) -> Option<Self> {
