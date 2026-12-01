@@ -88,6 +88,8 @@ pub fn scan_top_level(
                 let mut p = TokCursor::new(&hdr_toks, full_src, file, interner, diags);
                 if let Some(mut hdr) = p.parse_callable_header(attrs) {
                     hdr.body_span = Span::new(file, body_start as u32, body_end as u32);
+                    hdr.leading_set =
+                        peek_leading_set_hint(full_src, body_start, body_end, file, interner);
                     items.push(TopItem::Callable(hdr));
                 }
                 pos = body_end;
@@ -253,6 +255,113 @@ fn scan_ident_end(bytes: &[u8], mut i: usize, end: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Fast parallel Pass 1 peek for leading `set` parameters while the body's
+/// first lines are still hot in L1 cache.
+fn peek_leading_set_hint(
+    full_src: &str,
+    body_start: usize,
+    body_end: usize,
+    file: FileId,
+    interner: &mut Interner,
+) -> crate::ast::LeadingSetHint {
+    use crate::ast::LeadingSetHint;
+    let bytes = full_src.as_bytes();
+    let end = body_end.min(bytes.len());
+    let mut pos = body_start;
+    while pos < end {
+        while pos < end && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+            pos += 1;
+        }
+        if pos >= end {
+            return LeadingSetHint::None;
+        }
+        if bytes[pos] == b'\n' || bytes[pos] == b'\r' || bytes[pos] == b'#' {
+            let nl = find_newline(bytes, pos);
+            pos = if nl < end { nl + 1 } else { end };
+            continue;
+        }
+        if pos + 4 > end {
+            return LeadingSetHint::None;
+        }
+        let prefix = &bytes[pos..pos + 4];
+        if prefix == b"set:" {
+            return LeadingSetHint::Complex;
+        }
+        if prefix != b"set " {
+            return LeadingSetHint::None;
+        }
+        let nl = find_newline(bytes, pos);
+        let line_end = nl.min(end);
+        // Check if any subsequent non-blank/non-comment line starts with `set ` or `set:`.
+        let mut next = if nl < end { nl + 1 } else { end };
+        while next < end {
+            while next < end && (bytes[next] == b' ' || bytes[next] == b'\t') {
+                next += 1;
+            }
+            if next >= end {
+                break;
+            }
+            if bytes[next] == b'\n' || bytes[next] == b'\r' || bytes[next] == b'#' {
+                let nnl = find_newline(bytes, next);
+                next = if nnl < end { nnl + 1 } else { end };
+                continue;
+            }
+            if next + 4 <= end
+                && (&bytes[next..next + 4] == b"set " || &bytes[next..next + 4] == b"set:")
+            {
+                return LeadingSetHint::Complex;
+            }
+            break;
+        }
+        let rest_start = pos + 4;
+        let rest = &full_src[rest_start..line_end];
+        let rest_no_comment = if let Some(h) = rest.find('#') {
+            if !rest[..h].contains('"') {
+                &rest[..h]
+            } else {
+                rest
+            }
+        } else {
+            rest
+        };
+        let rest_trimmed = rest_no_comment.trim();
+        if rest_trimmed.starts_with("..") {
+            return LeadingSetHint::Complex;
+        }
+        let Some(eq_idx) = rest_no_comment.find('=') else {
+            return LeadingSetHint::Complex;
+        };
+        let lhs = &rest_no_comment[..eq_idx];
+        let rhs_raw = &rest_no_comment[eq_idx + 1..];
+        let Some((name_part, ty_part)) = lhs.split_once(':') else {
+            return LeadingSetHint::Complex;
+        };
+        let fname_str = name_part.trim();
+        let ty_str = ty_part.trim();
+        let valid_ident = !fname_str.is_empty()
+            && fname_str
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()));
+        if !valid_ident || ty_str.is_empty() {
+            return LeadingSetHint::Complex;
+        }
+        let rhs_trim = rhs_raw.trim();
+        if rhs_trim.is_empty() {
+            return LeadingSetHint::Complex;
+        }
+        let rhs_off = (rhs_trim.as_ptr() as usize) - (full_src.as_ptr() as usize);
+        let name = interner.intern(fname_str);
+        let ty = interner.intern(ty_str);
+        return LeadingSetHint::SingleSimple {
+            name,
+            ty,
+            rhs_span: Span::new(file, rhs_off as u32, (rhs_off + rhs_trim.len()) as u32),
+        };
+    }
+    LeadingSetHint::None
 }
 
 /// Finds the byte position immediately after the newline terminating a top-level
@@ -652,6 +761,7 @@ impl<'a> TokCursor<'a> {
             origin_params,
             header_span: start.merge(colon),
             body_span: Span::DUMMY,
+            leading_set: crate::ast::LeadingSetHint::Complex,
         })
     }
 
@@ -1025,6 +1135,7 @@ pub struct ParserScratch {
     target_buf: Vec<MultiTarget>,
     pat_buf: Vec<PatId>,
     set_buf: Vec<SetParam>,
+    with_buf: Vec<(bool, ExprId, Option<SymId>, Span)>,
 }
 
 impl ParserScratch {
@@ -1040,6 +1151,7 @@ impl ParserScratch {
         self.target_buf.clear();
         self.pat_buf.clear();
         self.set_buf.clear();
+        self.with_buf.clear();
     }
 }
 
@@ -2057,7 +2169,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             self.bump(); // consume `(`
         }
 
-        let mut items: Vec<(bool, ExprId, Option<SymId>, Span)> = Vec::new();
+        let with_mark = self.scratch.with_buf.len();
         loop {
             if parenthesized && self.peek() == TokKind::RParen {
                 break;
@@ -2067,7 +2179,10 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             }
             let item_start = self.cur_span();
             let is_mut = self.eat(TokKind::KwMut);
-            let mut expr = self.parse_expr(0)?;
+            let Some(mut expr) = self.parse_expr(0) else {
+                self.scratch.with_buf.truncate(with_mark);
+                return None;
+            };
             let mut alias = None;
             // Because `as` is a postfix cast operator in `parse_expr`, a trailing `as alias`
             // on a `with` item is parsed as `ExprKind::Cast(inner, Named(alias))`; unwrap it.
@@ -2078,18 +2193,26 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 }
             }
             if alias.is_none() && self.eat(TokKind::KwAs) {
-                alias = Some(self.expect_ident("stmt.with.modes")?.0);
+                let Some((a, _)) = self.expect_ident("stmt.with.modes") else {
+                    self.scratch.with_buf.truncate(with_mark);
+                    return None;
+                };
+                alias = Some(a);
             }
             let item_end = self.cur_span();
-            items.push((is_mut, expr, alias, item_start.merge(item_end)));
+            self.scratch
+                .with_buf
+                .push((is_mut, expr, alias, item_start.merge(item_end)));
             if !self.eat(TokKind::Comma) {
                 break;
             }
         }
-        if parenthesized {
-            self.expect(TokKind::RParen, "stmt.with.modes")?;
+        if parenthesized && self.expect(TokKind::RParen, "stmt.with.modes").is_none() {
+            self.scratch.with_buf.truncate(with_mark);
+            return None;
         }
-        if items.is_empty() {
+        let with_end = self.scratch.with_buf.len();
+        if with_end == with_mark {
             self.diags.error(
                 start,
                 "stmt.with.modes",
@@ -2097,13 +2220,20 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             );
             return None;
         }
-        self.expect(TokKind::Colon, "stmt.with.modes")?;
-        let mut cur_body = self.parse_block()?;
+        if self.expect(TokKind::Colon, "stmt.with.modes").is_none() {
+            self.scratch.with_buf.truncate(with_mark);
+            return None;
+        }
+        let Some(mut cur_body) = self.parse_block() else {
+            self.scratch.with_buf.truncate(with_mark);
+            return None;
+        };
         let end = self.cur_span();
         // Desugar `with a, b:` right-to-left into nested `with a: with b:`.
         let mut outermost = None;
-        for (idx, (is_mut, expr, alias, item_sp)) in items.into_iter().enumerate().rev() {
-            let sp = if idx == 0 {
+        for i in (with_mark..with_end).rev() {
+            let (is_mut, expr, alias, item_sp) = self.scratch.with_buf[i];
+            let sp = if i == with_mark {
                 start.merge(end)
             } else {
                 item_sp.merge(end)
@@ -2117,12 +2247,13 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 },
                 sp,
             );
-            if idx == 0 {
+            if i == with_mark {
                 outermost = Some(stmt);
             } else {
                 cur_body = self.arena.push_stmt_ids(&[stmt]);
             }
         }
+        self.scratch.with_buf.truncate(with_mark);
         outermost
     }
 

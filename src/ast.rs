@@ -120,6 +120,19 @@ pub struct ParamDecl {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadingSetHint {
+    None,
+    /// Single simple `set name: Type = rhs` line pre-scanned in parallel Pass 1.
+    SingleSimple {
+        name: SymId,
+        ty: SymId,
+        rhs_span: Span,
+    },
+    /// Multi-line, block `set:`, spread `set ..`, or complex expression.
+    Complex,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnHeader {
     pub attrs: Vec<Attr>,
@@ -134,6 +147,8 @@ pub struct FnHeader {
     pub header_span: Span,
     /// Raw byte span of the indented body (NOT tokenized in Pass 1!).
     pub body_span: Span,
+    /// Parallel Pass 1 pre-scan hint for leading `set` parameters.
+    pub leading_set: LeadingSetHint,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,6 +419,10 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
             }
             for op in &mut h.origin_params {
                 r(op);
+            }
+            if let LeadingSetHint::SingleSimple { name, ty, .. } = &mut h.leading_set {
+                r(name);
+                r(ty);
             }
         }
         TopItem::ExternBlock(fns, _) => {

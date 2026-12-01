@@ -286,6 +286,9 @@ pub struct ProgramIndex {
     pub fns: Vec<FnSig>,
     pub fn_by_name: FxHashMap<SymId, FnId>,
     pub method_by_key: FxHashMap<(TypeId, SymId), FnId>,
+    /// Dense O(1) lookup tables indexed by `SymId.0` (`u32::MAX` = absent), built at end of Pass 1.
+    type_by_sym: Vec<u32>,
+    fn_by_sym: Vec<u32>,
     pub entry_fn: Option<FnId>,
     pub test_fns: Vec<(FnId, String)>,
     pub has_gpu_fns: bool,
@@ -359,6 +362,8 @@ impl ProgramIndex {
             fns: Vec::new(),
             fn_by_name: FxHashMap::default(),
             method_by_key: FxHashMap::default(),
+            type_by_sym: Vec::new(),
+            fn_by_sym: Vec::new(),
             entry_fn: None,
             test_fns: Vec::new(),
             has_gpu_fns: false,
@@ -371,7 +376,49 @@ impl ProgramIndex {
     #[inline]
     pub fn lookup_type_by_str(&self, name: &str) -> Option<TypeId> {
         let sym = self.interner.lookup(name)?;
+        self.get_type_fast(sym)
+    }
+
+    #[inline]
+    pub fn get_type_fast(&self, sym: SymId) -> Option<TypeId> {
+        let idx = sym.0 as usize;
+        if !self.type_by_sym.is_empty() {
+            if idx < self.type_by_sym.len() {
+                let v = self.type_by_sym[idx];
+                return if v != u32::MAX {
+                    Some(TypeId(v))
+                } else {
+                    None
+                };
+            }
+            return None;
+        }
         self.type_by_name.get(&sym).copied()
+    }
+
+    #[inline]
+    pub fn get_fn_fast(&self, sym: SymId) -> Option<FnId> {
+        let idx = sym.0 as usize;
+        if !self.fn_by_sym.is_empty() {
+            if idx < self.fn_by_sym.len() {
+                let v = self.fn_by_sym[idx];
+                return if v != u32::MAX {
+                    Some(FnId(v))
+                } else {
+                    None
+                };
+            }
+            return None;
+        }
+        self.fn_by_name.get(&sym).copied()
+    }
+
+    #[inline]
+    pub fn get_method_fast(&self, ty: TypeId, sym: SymId) -> Option<FnId> {
+        if self.method_by_key.is_empty() {
+            return None;
+        }
+        self.method_by_key.get(&(ty, sym)).copied()
     }
 
     #[inline]
@@ -806,14 +853,50 @@ impl ProgramIndex {
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
 
                     // Fast Pass 1 peek for leading `set` builder declarations in the body!
-                    let set_fields = self.scan_leading_set_params(
-                        full_src,
-                        hdr.body_span,
-                        &mut scratch_toks,
-                        &mut scratch_ast,
-                        &mut scratch_parser,
-                        diags,
-                    );
+                    let set_fields = match hdr.leading_set {
+                        crate::ast::LeadingSetHint::None => Vec::new(),
+                        crate::ast::LeadingSetHint::SingleSimple { name, ty, rhs_span } => {
+                            if let Some(&fty) = self.type_by_name.get(&ty) {
+                                let rhs = &full_src
+                                    [rhs_span.start as usize..rhs_span.end as usize];
+                                if let Some(val) = fast_eval_simple_const(rhs, fty) {
+                                    vec![SetFieldSig {
+                                        name,
+                                        ty: fty,
+                                        default_val: val,
+                                        spread_alias: None,
+                                        spread_struct: None,
+                                    }]
+                                } else {
+                                    self.scan_leading_set_params(
+                                        full_src,
+                                        hdr.body_span,
+                                        &mut scratch_toks,
+                                        &mut scratch_ast,
+                                        &mut scratch_parser,
+                                        diags,
+                                    )
+                                }
+                            } else {
+                                self.scan_leading_set_params(
+                                    full_src,
+                                    hdr.body_span,
+                                    &mut scratch_toks,
+                                    &mut scratch_ast,
+                                    &mut scratch_parser,
+                                    diags,
+                                )
+                            }
+                        }
+                        crate::ast::LeadingSetHint::Complex => self.scan_leading_set_params(
+                            full_src,
+                            hdr.body_span,
+                            &mut scratch_toks,
+                            &mut scratch_ast,
+                            &mut scratch_parser,
+                            diags,
+                        ),
+                    };
 
                     self.fns.push(FnSig {
                         id: fid,
@@ -1061,6 +1144,23 @@ impl ProgramIndex {
                         }
                     }
                 }
+            }
+        }
+
+        // Build dense O(1) `SymId`-indexed lookup tables for Pass 1.5 parallel Sema.
+        let nsyms = self.interner.len();
+        self.type_by_sym.clear();
+        self.type_by_sym.resize(nsyms, u32::MAX);
+        for (&sym, &tid) in &self.type_by_name {
+            if (sym.0 as usize) < nsyms {
+                self.type_by_sym[sym.0 as usize] = tid.0;
+            }
+        }
+        self.fn_by_sym.clear();
+        self.fn_by_sym.resize(nsyms, u32::MAX);
+        for (&sym, &fid) in &self.fn_by_name {
+            if (sym.0 as usize) < nsyms {
+                self.fn_by_sym[sym.0 as usize] = fid.0;
             }
         }
     }
@@ -3675,9 +3775,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         match &tr.kind {
             TypeRefKind::Named(sym) => {
                 self.index
-                    .type_by_name
-                    .get(sym)
-                    .copied()
+                    .get_type_fast(*sym)
                     .unwrap_or_else(|| {
                         self.diags
                             .error(tr.span, "types.resolve", "unknown type annotation");
@@ -5434,10 +5532,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.accesses.push((lid, u64::MAX, 0));
                     }
                     lty
-                } else if let Some(&(cty, cval)) = self.index.consts.get(sym) {
+                } else if !self.index.consts.is_empty()
+                    && let Some(&(cty, cval)) = self.index.consts.get(sym)
+                {
                     self.out.expr_consts[eid.0 as usize] = Some(cval);
                     cty
-                } else if let Some(&tid) = self.index.type_by_name.get(sym) {
+                } else if let Some(tid) = self.index.get_type_fast(*sym) {
                     tid
                 } else {
                     self.diags
@@ -6259,7 +6359,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 return ty;
             }
             // Check `EnumName.Variant` or `FlagsName.Bit`
-            if let Some(&tid) = self.index.type_by_name.get(&bsym) {
+            if let Some(tid) = self.index.get_type_fast(bsym) {
                 match &self.index.type_meta(tid).kind {
                     TypeKind::Enum(em) => {
                         if let Some(v) = em.variants.iter().find(|v| v.name == field_sym) {
@@ -6614,7 +6714,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::OptionSome(opt_ty);
                     return opt_ty;
                 }
-                let is_user_result = self.index.type_by_name.contains_key(&bsym);
+                let is_user_result = self.index.get_type_fast(bsym).is_some();
                 if bname == "Result"
                     && ((mname == "Ok" && arg_list.len() <= 1)
                         || (mname == "Err" && arg_list.len() == 1))
@@ -6684,8 +6784,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 // Static type-qualified `Type.method(...)` or `Enum.Variant(...)` or `Enum.from_int(...)`
                 if self.lookup_local(bsym).is_none() {
-                    if let Some(&tid) = self.index.type_by_name.get(&bsym) {
-                        if let Some(&fid) = self.index.method_by_key.get(&(tid, method_sym)) {
+                    if let Some(tid) = self.index.get_type_fast(bsym) {
+                        if let Some(fid) = self.index.get_method_fast(tid, method_sym) {
                             return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
                         }
                         if let TypeKind::Enum(em) = &self.index.type_meta(tid).kind {
@@ -7485,10 +7585,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 _ => {}
             }
             // Check `Type.method(receiver, args...)` first (`items.fn.qualified`), then free `method(receiver, args...)` (`items.fn.ufcs`).
-            if let Some(&fid) = self.index.method_by_key.get(&(recv_ty, method_sym)) {
+            if let Some(fid) = self.index.get_method_fast(recv_ty, method_sym) {
                 return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
             }
-            if let Some(&fid) = self.index.fn_by_name.get(&method_sym) {
+            if let Some(fid) = self.index.get_fn_fast(method_sym) {
                 return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
             }
             if mname == "debug" && arg_list.is_empty() {
@@ -7807,7 +7907,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 return TypeId::U64;
             }
             // Struct or Distinct newtype constructor `T(args...)`
-            if let Some(&tid) = self.index.type_by_name.get(&sym) {
+            if let Some(tid) = self.index.get_type_fast(sym) {
                 if let TypeKind::Distinct { underlying } = self.index.type_meta(tid).kind {
                     if arg_list.len() != 1 || arg_list[0].name.is_some() {
                         self.diags.error(
@@ -7978,7 +8078,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             // Direct free function call
-            if let Some(&fid) = self.index.fn_by_name.get(&sym) {
+            if let Some(fid) = self.index.get_fn_fast(sym) {
                 return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
             }
         }

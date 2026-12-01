@@ -276,7 +276,7 @@ pub struct LocalInterner<'a> {
     next_local: u32,
     /// Worker-persistent cache of `base.lookup(s)` results (`0` = empty, `u32::MAX` = None, `id + 1` = Some(id)).
     base_cache_buf: String,
-    base_cache: [(u32, u16, u32); 1024],
+    base_cache: Box<[(u32, u16, u32); 4096]>,
 }
 
 impl<'a> LocalInterner<'a> {
@@ -290,8 +290,8 @@ impl<'a> LocalInterner<'a> {
             local_entries: Vec::with_capacity(32),
             mini_table: [0; 64],
             next_local: base_len,
-            base_cache_buf: String::with_capacity(8192),
-            base_cache: [(0, 0, 0); 1024],
+            base_cache_buf: String::with_capacity(32 * 1024),
+            base_cache: Box::new([(0, 0, 0); 4096]),
         }
     }
 
@@ -303,9 +303,9 @@ impl<'a> LocalInterner<'a> {
         self.mini_table = [0; 64];
         self.next_local = self.base_len;
         // Keep `base_cache` warm across functions! Reset only if its backing buffer grew huge.
-        if self.base_cache_buf.len() > 24 * 1024 {
+        if self.base_cache_buf.len() > 128 * 1024 {
             self.base_cache_buf.clear();
-            self.base_cache = [(0, 0, 0); 1024];
+            self.base_cache.fill((0, 0, 0));
         }
     }
 
@@ -314,7 +314,7 @@ impl<'a> LocalInterner<'a> {
         let sb = s.as_bytes();
         let slen = sb.len();
         if slen <= u16::MAX as usize {
-            let slot = h & 1023;
+            let slot = h & 4095;
             let (cs, cl, ctag) = self.base_cache[slot];
             if ctag != 0 && (cl as usize) == slen {
                 let cbytes = &self.base_cache_buf.as_bytes()[cs as usize..(cs as usize) + slen];
@@ -344,19 +344,34 @@ impl<'a> LocalInterner<'a> {
         let sb = s.as_bytes();
         let slen = sb.len() as u32;
         let buf_b = self.buf.as_bytes();
-        // Fast low-latency hash mixing first, middle, last byte + length.
-        let h = if slen >= 3 {
-            let mid = sb[(slen >> 1) as usize] as usize;
-            (sb[0] as usize)
-                .wrapping_mul(31)
-                .wrapping_add(mid.wrapping_mul(17))
-                .wrapping_add(sb[(slen - 1) as usize] as usize)
-                .wrapping_add((slen as usize).wrapping_mul(131))
+        // Fast low-latency hash mixing prefix, middle, and suffix bytes + length.
+        let h = if slen >= 8 {
+            let head = u32::from_ne_bytes([sb[0], sb[1], sb[2], sb[3]]) as u64;
+            let tail = u32::from_ne_bytes([
+                sb[(slen - 4) as usize],
+                sb[(slen - 3) as usize],
+                sb[(slen - 2) as usize],
+                sb[(slen - 1) as usize],
+            ]) as u64;
+            let mid = sb[(slen >> 1) as usize] as u64;
+            let x = (head << 32) ^ tail ^ (mid.wrapping_mul(0x9E37_79B9)) ^ (slen as u64);
+            (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as usize
+        } else if slen >= 4 {
+            let head = u32::from_ne_bytes([sb[0], sb[1], sb[2], sb[3]]) as u64;
+            let tail = u32::from_ne_bytes([
+                sb[(slen - 4) as usize],
+                sb[(slen - 3) as usize],
+                sb[(slen - 2) as usize],
+                sb[(slen - 1) as usize],
+            ]) as u64;
+            let x = (head << 32) ^ tail ^ (slen as u64);
+            (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as usize
+        } else if slen == 3 {
+            let x = (sb[0] as u64) | ((sb[1] as u64) << 8) | ((sb[2] as u64) << 16) | (3 << 24);
+            (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as usize
         } else if slen == 2 {
-            (sb[0] as usize)
-                .wrapping_mul(31)
-                .wrapping_add(sb[1] as usize)
-                .wrapping_add(262)
+            let x = (sb[0] as u64) | ((sb[1] as u64) << 8) | (2 << 24);
+            (x.wrapping_mul(0x517C_C1B7_2722_0A95) >> 32) as usize
         } else if slen == 1 {
             sb[0] as usize
         } else {

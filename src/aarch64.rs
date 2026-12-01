@@ -488,6 +488,13 @@ impl<'a> Arm64Enc<'a> {
         self.buf.add_fixup(off, label, FixupKind::Arm64B19);
     }
 
+    #[inline]
+    pub fn b_cond_raw_label(&mut self, cond_bits: u32, label: Label) {
+        let off = self.buf.len() as u32;
+        self.emit(0x5400_0000 | (cond_bits & 0xF));
+        self.buf.add_fixup(off, label, FixupKind::Arm64B19);
+    }
+
     pub fn cbz(&mut self, is_64: bool, rt: Gpr, label: Label) {
         let off = self.buf.len() as u32;
         self.emit(Self::sf(is_64) | 0x3400_0000 | rt.enc());
@@ -924,7 +931,7 @@ pub fn emit_arm64_with_mode(
     scratch.use_counts.clear();
     scratch.use_counts.resize(nvals, 0);
     scratch.mul_defs.clear();
-    scratch.mul_defs.resize(nvals, None);
+    let mut has_mul = false;
     scratch.def_inst.clear();
     scratch.def_inst.resize(nvals, u32::MAX);
     scratch.def_block.clear();
@@ -946,7 +953,13 @@ pub fn emit_arm64_with_mode(
                     scratch.def_block[di] = bi as u32;
                     match inst.op {
                         Op::ConstInt(c) => scratch.const_ints[di] = Some(c),
-                        Op::Mul(a, b) => scratch.mul_defs[di] = Some((a, b)),
+                        Op::Mul(a, b) => {
+                            if !has_mul {
+                                scratch.mul_defs.resize(nvals, None);
+                                has_mul = true;
+                            }
+                            scratch.mul_defs[di] = Some((a, b));
+                        }
                         _ => {}
                     }
                 }
@@ -972,7 +985,7 @@ pub fn emit_arm64_with_mode(
                             {
                                 scratch.fused_skip[scratch.def_inst[ri] as usize] = true;
                             }
-                        } else if let Some((mx, my)) = scratch.mul_defs[ri] {
+                        } else if has_mul && let Some((mx, my)) = scratch.mul_defs[ri] {
                             let di = scratch.def_inst[ri] as usize;
                             // Only fuse `madd` when immediately adjacent (no intervening reg clobber)
                             // and all 3 operands are in physical registers (no scratch clobber).
@@ -985,7 +998,7 @@ pub fn emit_arm64_with_mode(
                             {
                                 scratch.fused_skip[di] = true;
                             }
-                        } else if let Some((mx, my)) = scratch.mul_defs[li] {
+                        } else if has_mul && let Some((mx, my)) = scratch.mul_defs[li] {
                             let di = scratch.def_inst[li] as usize;
                             if scratch.use_counts[li] == 1
                                 && scratch.def_block[li] == bi_u32
@@ -1007,7 +1020,7 @@ pub fn emit_arm64_with_mode(
                             {
                                 scratch.fused_skip[scratch.def_inst[ri] as usize] = true;
                             }
-                        } else if let Some((mx, my)) = scratch.mul_defs[ri] {
+                        } else if has_mul && let Some((mx, my)) = scratch.mul_defs[ri] {
                             let di = scratch.def_inst[ri] as usize;
                             if scratch.use_counts[ri] == 1
                                 && scratch.def_block[ri] == bi_u32
@@ -1208,6 +1221,8 @@ pub fn emit_arm64_with_mode(
         );
     }
 
+    let mut overflow_trap_label: Option<Label> = None;
+
     for ord_idx in 0..scratch.order.len() {
         let bi = scratch.order[ord_idx];
         let next_bb = scratch.order.get(ord_idx + 1).copied();
@@ -1261,6 +1276,7 @@ pub fn emit_arm64_with_mode(
                 &scratch.def_inst,
                 &scratch.def_block,
                 &scratch.fused_skip,
+                &mut overflow_trap_label,
                 &mut scratch.tmp_copies,
                 &mut scratch.resolved,
                 buf,
@@ -1459,6 +1475,11 @@ pub fn emit_arm64_with_mode(
         }
     }
 
+    if let Some(trap_lbl) = overflow_trap_label {
+        buf.bind_label(trap_lbl);
+        Arm64Enc::new(buf).brk(0xFFF0);
+    }
+
     buf.finish_labels()
 }
 
@@ -1597,6 +1618,7 @@ fn emit_arm64_inst(
     def_inst: &[u32],
     def_block: &[u32],
     fused_skip: &[bool],
+    overflow_trap_label: &mut Option<Label>,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
@@ -1645,24 +1667,26 @@ fn emit_arm64_inst(
                         return;
                     }
                 }
-                if let Some((mx, my)) = mul_defs[bi] {
-                    if def_block[bi] == cur_bi && fused_skip[def_inst[bi] as usize] {
-                        let rx = load_gp_reg(loc_of(mx), S0, is_64, frame, buf);
-                        let ry = load_gp_reg(loc_of(my), S1, is_64, frame, buf);
-                        let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
-                        Arm64Enc::new(buf).madd(is_64, rd, rx, ry, ra);
-                        store_if_spilled_gp(dst_loc, rd, frame, buf);
-                        return;
+                if !mul_defs.is_empty() {
+                    if let Some((mx, my)) = mul_defs[bi] {
+                        if def_block[bi] == cur_bi && fused_skip[def_inst[bi] as usize] {
+                            let rx = load_gp_reg(loc_of(mx), S0, is_64, frame, buf);
+                            let ry = load_gp_reg(loc_of(my), S1, is_64, frame, buf);
+                            let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
+                            Arm64Enc::new(buf).madd(is_64, rd, rx, ry, ra);
+                            store_if_spilled_gp(dst_loc, rd, frame, buf);
+                            return;
+                        }
                     }
-                }
-                if let Some((mx, my)) = mul_defs[ai] {
-                    if def_block[ai] == cur_bi && fused_skip[def_inst[ai] as usize] {
-                        let rx = load_gp_reg(loc_of(mx), S0, is_64, frame, buf);
-                        let ry = load_gp_reg(loc_of(my), S1, is_64, frame, buf);
-                        let rb = load_gp_reg(loc_of(b), S0, is_64, frame, buf);
-                        Arm64Enc::new(buf).madd(is_64, rd, rx, ry, rb);
-                        store_if_spilled_gp(dst_loc, rd, frame, buf);
-                        return;
+                    if let Some((mx, my)) = mul_defs[ai] {
+                        if def_block[ai] == cur_bi && fused_skip[def_inst[ai] as usize] {
+                            let rx = load_gp_reg(loc_of(mx), S0, is_64, frame, buf);
+                            let ry = load_gp_reg(loc_of(my), S1, is_64, frame, buf);
+                            let rb = load_gp_reg(loc_of(b), S0, is_64, frame, buf);
+                            Arm64Enc::new(buf).madd(is_64, rd, rx, ry, rb);
+                            store_if_spilled_gp(dst_loc, rd, frame, buf);
+                            return;
+                        }
                     }
                 }
             }
@@ -1683,7 +1707,9 @@ fn emit_arm64_inst(
                         return;
                     }
                 }
-                if let Some((mx, my)) = mul_defs[bi] {
+                if !mul_defs.is_empty()
+                    && let Some((mx, my)) = mul_defs[bi]
+                {
                     if def_block[bi] == cur_bi && fused_skip[def_inst[bi] as usize] {
                         let rx = load_gp_reg(loc_of(mx), S0, is_64, frame, buf);
                         let ry = load_gp_reg(loc_of(my), S1, is_64, frame, buf);
@@ -1712,6 +1738,16 @@ fn emit_arm64_inst(
         | Op::USubTrap(a, b)
         | Op::SMulTrap(a, b)
         | Op::UMulTrap(a, b) => {
+            let emit_cond_trap =
+                |e: &mut Arm64Enc<'_>, ok_cond: u32, trap_cond: u32, trap_lbl: &mut Option<Label>| {
+                    if e.buf.len() < 512 * 1024 {
+                        let lbl = *trap_lbl.get_or_insert_with(|| e.buf.new_label());
+                        e.b_cond_raw_label(trap_cond, lbl);
+                    } else {
+                        e.b_cond_raw_imm(ok_cond, 2);
+                        e.brk(0xFFF0);
+                    }
+                };
             let rd = dst_gp_reg(dst_loc, S0);
             if cfg.addr_folding
                 && !matches!(inst.ty, IrType::I8 | IrType::I16)
@@ -1728,23 +1764,19 @@ fn emit_arm64_inst(
                         match inst.op {
                             Op::SAddTrap(..) => {
                                 e.adds_imm(is_64, rd, ra, c as u16, false);
-                                e.b_cond_raw_imm(0x7, 2); // B.VC +8
-                                e.brk(0xFFF0);
+                                emit_cond_trap(&mut e, 0x7, 0x6, overflow_trap_label);
                             }
                             Op::UAddTrap(..) => {
                                 e.adds_imm(is_64, rd, ra, c as u16, false);
-                                e.b_cond_raw_imm(0x3, 2); // B.CC +8
-                                e.brk(0xFFF0);
+                                emit_cond_trap(&mut e, 0x3, 0x2, overflow_trap_label);
                             }
                             Op::SSubTrap(..) => {
                                 e.subs_imm(is_64, rd, ra, c as u16, false);
-                                e.b_cond_raw_imm(0x7, 2); // B.VC +8
-                                e.brk(0xFFF0);
+                                emit_cond_trap(&mut e, 0x7, 0x6, overflow_trap_label);
                             }
                             Op::USubTrap(..) => {
                                 e.subs_imm(is_64, rd, ra, c as u16, false);
-                                e.b_cond_raw_imm(0x2, 2); // B.CS +8
-                                e.brk(0xFFF0);
+                                emit_cond_trap(&mut e, 0x2, 0x3, overflow_trap_label);
                             }
                             _ => unreachable!(),
                         }
@@ -1796,8 +1828,7 @@ fn emit_arm64_inst(
                         e.and_low_mask(false, S1, S0, 16);
                     }
                     e.cmp(false, S0, S1);
-                    e.b_cond_raw_imm(0x0, 2); // B.EQ +8 (skip BRK)
-                    e.brk(0xFFF0);
+                    emit_cond_trap(&mut e, 0x0, 0x1, overflow_trap_label);
                     if is_8 {
                         e.and_low_mask(false, rd, S0, 8);
                     } else {
@@ -1807,38 +1838,32 @@ fn emit_arm64_inst(
                 _ => match inst.op {
                     Op::SAddTrap(..) => {
                         e.adds(is_64, rd, ra, rb);
-                        e.b_cond_raw_imm(0x7, 2); // B.VC +8
-                        e.brk(0xFFF0);
+                        emit_cond_trap(&mut e, 0x7, 0x6, overflow_trap_label);
                     }
                     Op::UAddTrap(..) => {
                         e.adds(is_64, rd, ra, rb);
-                        e.b_cond_raw_imm(0x3, 2); // B.CC +8
-                        e.brk(0xFFF0);
+                        emit_cond_trap(&mut e, 0x3, 0x2, overflow_trap_label);
                     }
                     Op::SSubTrap(..) => {
                         e.subs(is_64, rd, ra, rb);
-                        e.b_cond_raw_imm(0x7, 2); // B.VC +8
-                        e.brk(0xFFF0);
+                        emit_cond_trap(&mut e, 0x7, 0x6, overflow_trap_label);
                     }
                     Op::USubTrap(..) => {
                         e.subs(is_64, rd, ra, rb);
-                        e.b_cond_raw_imm(0x2, 2); // B.CS +8
-                        e.brk(0xFFF0);
+                        emit_cond_trap(&mut e, 0x2, 0x3, overflow_trap_label);
                     }
                     Op::SMulTrap(..) => {
                         if !is_64 {
                             e.smull(S0, ra, rb);
                             e.sxtw(S1, S0);
                             e.cmp(true, S0, S1);
-                            e.b_cond_raw_imm(0x0, 2); // B.EQ +8
-                            e.brk(0xFFF0);
+                            emit_cond_trap(&mut e, 0x0, 0x1, overflow_trap_label);
                             e.mov(false, rd, S0);
                         } else {
                             e.smulh(S1, ra, rb);
                             e.mul(true, S0, ra, rb);
                             e.cmp_asr63(S1, S0);
-                            e.b_cond_raw_imm(0x0, 2); // B.EQ +8
-                            e.brk(0xFFF0);
+                            emit_cond_trap(&mut e, 0x0, 0x1, overflow_trap_label);
                             e.mov(true, rd, S0);
                         }
                     }
@@ -1846,14 +1871,26 @@ fn emit_arm64_inst(
                         if !is_64 {
                             e.umull(S0, ra, rb);
                             e.lsr_imm(true, S1, S0, 32);
-                            e.cbz_imm(true, S1, 2);
-                            e.brk(0xFFF0);
+                            if e.buf.len() < 512 * 1024 {
+                                let lbl = *overflow_trap_label
+                                    .get_or_insert_with(|| e.buf.new_label());
+                                e.cbnz(true, S1, lbl);
+                            } else {
+                                e.cbz_imm(true, S1, 2);
+                                e.brk(0xFFF0);
+                            }
                             e.mov(false, rd, S0);
                         } else {
                             e.umulh(S1, ra, rb);
                             e.mul(true, S0, ra, rb);
-                            e.cbz_imm(true, S1, 2);
-                            e.brk(0xFFF0);
+                            if e.buf.len() < 512 * 1024 {
+                                let lbl = *overflow_trap_label
+                                    .get_or_insert_with(|| e.buf.new_label());
+                                e.cbnz(true, S1, lbl);
+                            } else {
+                                e.cbz_imm(true, S1, 2);
+                                e.brk(0xFFF0);
+                            }
                             e.mov(true, rd, S0);
                         }
                     }

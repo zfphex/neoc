@@ -346,6 +346,7 @@ fn compute_liveness(
 
     // Assign monotonic program points and build per-block use/def sets + hints.
     let mut pos = 0u32;
+    let mut has_backedge = false;
     for (bi, b) in func.blocks.iter().enumerate() {
         scratch.block_start.push(pos);
         for (pi, &pv) in func.block_params[b.params_range()].iter().enumerate() {
@@ -487,17 +488,31 @@ fn compute_liveness(
                 _ => {}
             }
         }
+        match b.term {
+            Term::Br { target, .. } => {
+                if (target.0 as usize) <= bi {
+                    has_backedge = true;
+                }
+            }
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                if (then_bb.0 as usize) <= bi || (else_bb.0 as usize) <= bi {
+                    has_backedge = true;
+                }
+            }
+            _ => {}
+        }
         scratch.block_end.push(end_pos);
         pos += 2;
     }
 
-    // Fixed-point backward liveness over bitsets (skip completely for 1-block functions!).
+    // Fixed-point backward liveness over bitsets (skip completely for 1-block functions,
+    // and run a single exact backward pass for acyclic CFGs with no backedges!).
     // Note: block parameters are in `def_bits[s]` and never in `use_bits[s]`, so they are
     // already absent from `live_in[s]` without per-iteration clearing.
     if multi_block {
-        let mut changed = true;
-        while changed {
-            changed = false;
+        if !has_backedge {
             for bi in (0..nblocks).rev() {
                 let base = bi * words;
                 match func.blocks[bi].term {
@@ -506,12 +521,9 @@ fn compute_liveness(
                         for w in 0..words {
                             let new_out = scratch.live_in[tbase + w];
                             let idx = base + w;
-                            let new_in = scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
-                            if new_out != scratch.live_out[idx] || new_in != scratch.live_in[idx] {
-                                scratch.live_out[idx] = new_out;
-                                scratch.live_in[idx] = new_in;
-                                changed = true;
-                            }
+                            scratch.live_out[idx] = new_out;
+                            scratch.live_in[idx] =
+                                scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
                         }
                     }
                     Term::BrIf {
@@ -522,21 +534,68 @@ fn compute_liveness(
                         for w in 0..words {
                             let new_out = scratch.live_in[tbase + w] | scratch.live_in[ebase + w];
                             let idx = base + w;
-                            let new_in = scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
-                            if new_out != scratch.live_out[idx] || new_in != scratch.live_in[idx] {
-                                scratch.live_out[idx] = new_out;
-                                scratch.live_in[idx] = new_in;
-                                changed = true;
-                            }
+                            scratch.live_out[idx] = new_out;
+                            scratch.live_in[idx] =
+                                scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
                         }
                     }
                     _ => {
                         for w in 0..words {
                             let idx = base + w;
-                            let new_in = scratch.use_bits[idx];
-                            if new_in != scratch.live_in[idx] {
-                                scratch.live_in[idx] = new_in;
-                                changed = true;
+                            scratch.live_in[idx] = scratch.use_bits[idx];
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in (0..nblocks).rev() {
+                    let base = bi * words;
+                    match func.blocks[bi].term {
+                        Term::Br { target, .. } => {
+                            let tbase = (target.0 as usize) * words;
+                            for w in 0..words {
+                                let new_out = scratch.live_in[tbase + w];
+                                let idx = base + w;
+                                let new_in =
+                                    scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
+                                if new_out != scratch.live_out[idx] || new_in != scratch.live_in[idx]
+                                {
+                                    scratch.live_out[idx] = new_out;
+                                    scratch.live_in[idx] = new_in;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Term::BrIf {
+                            then_bb, else_bb, ..
+                        } => {
+                            let tbase = (then_bb.0 as usize) * words;
+                            let ebase = (else_bb.0 as usize) * words;
+                            for w in 0..words {
+                                let new_out =
+                                    scratch.live_in[tbase + w] | scratch.live_in[ebase + w];
+                                let idx = base + w;
+                                let new_in =
+                                    scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
+                                if new_out != scratch.live_out[idx] || new_in != scratch.live_in[idx]
+                                {
+                                    scratch.live_out[idx] = new_out;
+                                    scratch.live_in[idx] = new_in;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            for w in 0..words {
+                                let idx = base + w;
+                                let new_in = scratch.use_bits[idx];
+                                if new_in != scratch.live_in[idx] {
+                                    scratch.live_in[idx] = new_in;
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -591,11 +650,15 @@ fn compute_liveness(
             RegClass::Gp => scratch.has_gp = true,
             RegClass::Fp => scratch.has_fp = true,
         }
-        let crosses_call = has_calls
-            && scratch
-                .call_positions
-                .iter()
-                .any(|&cp| start < cp && end > cp);
+        let crosses_call = if !has_calls {
+            false
+        } else if scratch.call_positions.len() == 1 {
+            let cp = scratch.call_positions[0];
+            start < cp && end > cp
+        } else {
+            let idx = scratch.call_positions.partition_point(|&cp| cp <= start);
+            idx < scratch.call_positions.len() && scratch.call_positions[idx] < end
+        };
         out.intervals.push(LiveInterval {
             val: ValueId(vi as u32),
             cls,
@@ -617,15 +680,11 @@ fn run_linear_scan(
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) -> (u64, u64) {
-    // Check if intervals are already sorted by `(start, end)` (O(N) fast path for DAGs;
-    // falls back to driftsort `sort_by_key` which is O(N) on nearly-sorted loop bodies!).
-    let already_sorted = out
-        .intervals
-        .windows(2)
-        .all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end));
+    // Linear scan only requires intervals sorted by `start` (O(N) fast path for SSA;
+    // falls back to driftsort `sort_unstable_by_key` when out-of-order blocks pull starts earlier).
+    let already_sorted = out.intervals.windows(2).all(|w| w[0].start <= w[1].start);
     if !already_sorted {
-        out.intervals
-            .sort_unstable_by_key(|iv| ((iv.start as u64) << 32) | (iv.end as u64));
+        out.intervals.sort_unstable_by_key(|iv| iv.start);
     }
 
     let mut ever_used_gp = 0u64;
@@ -1043,6 +1102,19 @@ fn detect_shrink_wrap(
         return None;
     }
     let bb0 = &func.blocks[0];
+    let Term::BrIf {
+        then_bb,
+        then_args,
+        else_bb,
+        else_args,
+        ..
+    } = bb0.term
+    else {
+        return None;
+    };
+    if then_args.len != 0 || else_args.len != 0 || then_bb == else_bb {
+        return None;
+    }
     // Collect entry block parameters (live in ABI arg registers before prologue!).
     let entry_params = &func.block_params[bb0.params_range()];
     let mut entry_gp_mask = 0u64;
@@ -1105,21 +1177,6 @@ fn detect_shrink_wrap(
         entry_gp_mask,
         entry_fp_mask,
     ) {
-        return None;
-    }
-
-    let Term::BrIf {
-        then_bb,
-        then_args,
-        else_bb,
-        else_args,
-        ..
-    } = bb0.term
-    else {
-        return None;
-    };
-
-    if then_args.len != 0 || else_args.len != 0 || then_bb == else_bb {
         return None;
     }
 

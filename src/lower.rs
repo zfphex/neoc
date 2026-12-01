@@ -2922,8 +2922,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         red_ops: &[(LocalId, ReduceOp)],
         active_mask: Option<ValueId>,
     ) {
-        let stmts: Vec<StmtId> = self.ast.stmt_ids[body.as_usize()].to_vec();
-        for bsid in stmts {
+        let s_start = body.start as usize;
+        let s_len = body.len as usize;
+        for si in 0..s_len {
+            let bsid = self.ast.stmt_ids[s_start + si];
             match self.ast.stmt(bsid).kind {
                 StmtKind::VarDecl { init, .. } => {
                     let vv = self.lower_simd_expr(
@@ -3568,22 +3570,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             };
 
         let mut_mark = self.mutated_buf.len();
-        let has_bc = self.collect_assigned_locals_into(body);
-        self.mutated_buf[mut_mark..].sort_unstable_by_key(|l| l.0);
-        let mut write = mut_mark;
-        for read in mut_mark..self.mutated_buf.len() {
-            let l = self.mutated_buf[read];
-            if self.local_vals[l.0 as usize] == ValueId::NONE {
-                continue;
-            }
-            if write > mut_mark && self.mutated_buf[write - 1] == l {
-                continue;
-            }
-            self.mutated_buf[write] = l;
-            write += 1;
-        }
-        self.mutated_buf.truncate(write);
-        let mut_end = self.mutated_buf.len();
+        let mut mask = 0u64;
+        let has_bc = self.collect_assigned_locals_mask(body, &mut mask);
+        let mut_end = self.finalize_mutated_from_mask(mut_mark, mask, None);
 
         let tys_mark = self.tys_buf.len();
         self.tys_buf.push(idx_ir);
@@ -3777,23 +3766,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn lower_loop(&mut self, cond: Option<ExprId>, body: IdRange) {
         let mut_mark = self.mutated_buf.len();
-        let has_break_or_cont = self.collect_assigned_locals_into(body);
-        self.mutated_buf[mut_mark..].sort_unstable_by_key(|l| l.0);
-        // Deduplicate & retain live locals in-place above `mut_mark`.
-        let mut write = mut_mark;
-        for read in mut_mark..self.mutated_buf.len() {
-            let l = self.mutated_buf[read];
-            if self.local_vals[l.0 as usize] == ValueId::NONE {
-                continue;
-            }
-            if write > mut_mark && self.mutated_buf[write - 1] == l {
-                continue;
-            }
-            self.mutated_buf[write] = l;
-            write += 1;
-        }
-        self.mutated_buf.truncate(write);
-        let mut_end = self.mutated_buf.len();
+        let mut mask = 0u64;
+        let has_break_or_cont = self.collect_assigned_locals_mask(body, &mut mask);
+        let mut_end = self.finalize_mutated_from_mask(mut_mark, mask, None);
 
         let tys_mark = self.tys_buf.len();
         for i in mut_mark..mut_end {
@@ -8669,22 +8644,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
         // Collect outer locals mutated inside the `or else` block so `join_bb` merges them in valid SSA form.
         let mut_mark = self.mutated_buf.len();
-        self.collect_assigned_locals_into(stmts);
-        self.mutated_buf[mut_mark..].sort_unstable_by_key(|l| l.0);
-        let mut write = mut_mark;
-        for read in mut_mark..self.mutated_buf.len() {
-            let l = self.mutated_buf[read];
-            if self.local_vals[l.0 as usize] == ValueId::NONE {
-                continue;
-            }
-            if write > mut_mark && self.mutated_buf[write - 1] == l {
-                continue;
-            }
-            self.mutated_buf[write] = l;
-            write += 1;
-        }
-        self.mutated_buf.truncate(write);
-        let mut_end = self.mutated_buf.len();
+        let mut mask = 0u64;
+        self.collect_assigned_locals_mask(stmts, &mut mask);
+        let mut_end = self.finalize_mutated_from_mask(mut_mark, mask, None);
 
         let saved_mark = self.saved_locals_stack.len();
         for i in mut_mark..mut_end {
@@ -8830,28 +8792,32 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.emit_pat_cond(pat, sval, sty)
         };
 
-        let saved_locals = self.local_vals.clone();
+        let save_mark = self.saved_locals_stack.len();
+        self.saved_locals_stack.extend_from_slice(self.local_vals);
+        let n_locals = self.local_vals.len();
         let yield_ir = self.scalar_ty(result_ty);
         let produces = yield_ir != IrType::Void;
 
-        let mut mutated = Vec::new();
-        self.collect_assigned_locals(then_stmts, &mut mutated);
-        self.collect_assigned_locals(else_stmts, &mut mutated);
-        mutated.sort_unstable_by_key(|l| l.0);
-        mutated.dedup();
-        mutated.retain(|l| saved_locals[l.0 as usize] != ValueId::NONE);
+        let mut_mark = self.mutated_buf.len();
+        let mut mask = 0u64;
+        self.collect_assigned_locals_mask(then_stmts, &mut mask);
+        self.collect_assigned_locals_mask(else_stmts, &mut mask);
+        let mut_end = self.finalize_mutated_from_mask(mut_mark, mask, Some(save_mark));
 
-        let mut join_tys: Vec<IrType> = mutated
-            .iter()
-            .map(|l| self.scalar_ty(self.typed.locals[l.0 as usize].ty))
-            .collect();
+        let tys_mark = self.tys_buf.len();
+        for i in mut_mark..mut_end {
+            let lid = self.mutated_buf[i];
+            self.tys_buf
+                .push(self.scalar_ty(self.typed.locals[lid.0 as usize].ty));
+        }
         if produces {
-            join_tys.push(yield_ir);
+            self.tys_buf.push(yield_ir);
         }
 
         let then_bb = self.ir.create_block(&[]);
         let else_bb = self.ir.create_block(&[]);
-        let join_bb = self.ir.create_block(&join_tys);
+        let join_bb = self.ir.create_block(&self.tys_buf[tys_mark..]);
+        self.tys_buf.truncate(tys_mark);
 
         self.ir.set_term(
             self.cur_bb,
@@ -8880,15 +8846,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let tv = self.lower_block(then_stmts, false);
         let then_ft = !self.terminated;
         if then_ft {
-            let mut args: Vec<ValueId> = mutated
-                .iter()
-                .map(|l| self.local_vals[l.0 as usize])
-                .collect();
+            let vm = self.vals_buf.len();
+            for i in mut_mark..mut_end {
+                let lid = self.mutated_buf[i];
+                self.vals_buf.push(self.local_vals[lid.0 as usize]);
+            }
             if produces {
                 let v = self.coerce_value(tv.unwrap(), result_ty);
-                args.push(v);
+                self.vals_buf.push(v);
             }
-            let r = self.ir.push_args(&args);
+            let r = self.ir.push_args(&self.vals_buf[vm..]);
+            self.vals_buf.truncate(vm);
             self.ir.set_term(
                 self.cur_bb,
                 Term::Br {
@@ -8898,7 +8866,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             );
         }
 
-        self.local_vals.copy_from_slice(&saved_locals);
+        self.local_vals
+            .copy_from_slice(&self.saved_locals_stack[save_mark..save_mark + n_locals]);
+        self.saved_locals_stack.truncate(save_mark);
         self.cur_bb = else_bb;
         self.terminated = false;
         self.ir.begin_block(else_bb);
@@ -8909,15 +8879,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         };
         let else_ft = !self.terminated;
         if else_ft {
-            let mut args: Vec<ValueId> = mutated
-                .iter()
-                .map(|l| self.local_vals[l.0 as usize])
-                .collect();
+            let vm = self.vals_buf.len();
+            for i in mut_mark..mut_end {
+                let lid = self.mutated_buf[i];
+                self.vals_buf.push(self.local_vals[lid.0 as usize]);
+            }
             if produces {
                 let v = self.coerce_value(ev.unwrap(), result_ty);
-                args.push(v);
+                self.vals_buf.push(v);
             }
-            let r = self.ir.push_args(&args);
+            let r = self.ir.push_args(&self.vals_buf[vm..]);
+            self.vals_buf.truncate(vm);
             self.ir.set_term(
                 self.cur_bb,
                 Term::Br {
@@ -8930,16 +8902,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.cur_bb = join_bb;
         self.ir.begin_block(join_bb);
         if !then_ft && !else_ft {
+            self.mutated_buf.truncate(mut_mark);
             self.ir.set_term(join_bb, Term::Unreachable);
             self.terminated = true;
             return ValueId::NONE;
         }
         self.terminated = false;
-        for (i, &lid) in mutated.iter().enumerate() {
-            self.local_vals[lid.0 as usize] = self.ir.block_param(join_bb, i);
+        let num_mut = mut_end - mut_mark;
+        for (idx, i) in (mut_mark..mut_end).enumerate() {
+            let lid = self.mutated_buf[i];
+            self.local_vals[lid.0 as usize] = self.ir.block_param(join_bb, idx);
         }
+        self.mutated_buf.truncate(mut_mark);
         if produces {
-            self.ir.block_param(join_bb, mutated.len())
+            self.ir.block_param(join_bb, num_mut)
         } else {
             ValueId::NONE
         }
@@ -8955,25 +8931,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
         // Collect all outer locals mutated in any match arm (zero-alloc via `mutated_buf`).
         let mut_mark = self.mutated_buf.len();
+        let mut mask = 0u64;
         for ai in 0..alen {
             let arm = self.ast.match_arms[astart + ai];
-            self.collect_assigned_locals_into(arm.body);
+            self.collect_assigned_locals_mask(arm.body, &mut mask);
         }
-        self.mutated_buf[mut_mark..].sort_unstable_by_key(|l| l.0);
-        let mut write = mut_mark;
-        for read in mut_mark..self.mutated_buf.len() {
-            let l = self.mutated_buf[read];
-            if self.local_vals[l.0 as usize] == ValueId::NONE {
-                continue;
-            }
-            if write > mut_mark && self.mutated_buf[write - 1] == l {
-                continue;
-            }
-            self.mutated_buf[write] = l;
-            write += 1;
-        }
-        self.mutated_buf.truncate(write);
-        let mut_end = self.mutated_buf.len();
+        let mut_end = self.finalize_mutated_from_mask(mut_mark, mask, None);
 
         let tys_mark = self.tys_buf.len();
         for i in mut_mark..mut_end {
@@ -9469,23 +9432,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let produces_val = yield_ir != IrType::Void;
 
         let mut_mark = self.mutated_buf.len();
-        self.collect_assigned_locals_into(then_stmts);
-        self.collect_assigned_locals_into(else_stmts);
-        self.mutated_buf[mut_mark..].sort_unstable_by_key(|l| l.0);
-        let mut write = mut_mark;
-        for read in mut_mark..self.mutated_buf.len() {
-            let l = self.mutated_buf[read];
-            if self.saved_locals_stack[save_mark + l.0 as usize] == ValueId::NONE {
-                continue;
-            }
-            if write > mut_mark && self.mutated_buf[write - 1] == l {
-                continue;
-            }
-            self.mutated_buf[write] = l;
-            write += 1;
-        }
-        self.mutated_buf.truncate(write);
-        let mut_end = self.mutated_buf.len();
+        let mut mask = 0u64;
+        self.collect_assigned_locals_mask(then_stmts, &mut mask);
+        self.collect_assigned_locals_mask(else_stmts, &mut mask);
+        let mut_end = self.finalize_mutated_from_mask(mut_mark, mask, Some(save_mark));
 
         let tys_mark = self.tys_buf.len();
         for i in mut_mark..mut_end {
@@ -9695,7 +9645,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     /// Collects locals assigned inside `stmts` into `self.mutated_buf` and returns
     /// `true` if `stmts` contains a `break` or `continue` targeting the enclosing loop.
-    fn collect_assigned_locals_into(&mut self, stmts: IdRange) -> bool {
+    fn collect_assigned_locals_mask(&mut self, stmts: IdRange, mask: &mut u64) -> bool {
         let start = stmts.start as usize;
         let len = stmts.len as usize;
         let mut has_bc = false;
@@ -9707,14 +9657,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 StmtKind::Assign { .. } => {
                     if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
-                        self.mutated_buf.push(lid);
+                        if lid.0 < 64 {
+                            *mask |= 1u64 << lid.0;
+                        } else {
+                            self.mutated_buf.push(lid);
+                        }
                     }
                 }
                 StmtKind::LoopInfinite { body }
                 | StmtKind::LoopCond { body, .. }
                 | StmtKind::LoopFor { body, .. } => {
                     let b = *body;
-                    let _ = self.collect_assigned_locals_into(b);
+                    let _ = self.collect_assigned_locals_mask(b, mask);
                 }
                 StmtKind::Expr(e) => match self.ast.expr(*e).kind {
                     ExprKind::If {
@@ -9727,15 +9681,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         else_stmts,
                         ..
                     } => {
-                        has_bc |= self.collect_assigned_locals_into(then_stmts);
-                        has_bc |= self.collect_assigned_locals_into(else_stmts);
+                        has_bc |= self.collect_assigned_locals_mask(then_stmts, mask);
+                        has_bc |= self.collect_assigned_locals_mask(else_stmts, mask);
                     }
                     ExprKind::Match { arms, .. } => {
                         let a_start = arms.start as usize;
                         let a_len = arms.len as usize;
                         for ai in 0..a_len {
                             let body = self.ast.match_arms[a_start + ai].body;
-                            has_bc |= self.collect_assigned_locals_into(body);
+                            has_bc |= self.collect_assigned_locals_mask(body, mask);
                         }
                     }
                     _ => {}
@@ -9746,43 +9700,53 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         has_bc
     }
 
-    fn collect_assigned_locals(&self, stmts: IdRange, out: &mut Vec<LocalId>) {
-        for &sid in &self.ast.stmt_ids[stmts.as_usize()] {
-            match &self.ast.stmt(sid).kind {
-                StmtKind::Assign { .. } => {
-                    if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
-                        out.push(lid);
-                    }
+    #[inline]
+    fn finalize_mutated_from_mask(
+        &mut self,
+        mut_mark: usize,
+        mut mask: u64,
+        saved_mark: Option<usize>,
+    ) -> usize {
+        if self.mutated_buf.len() == mut_mark {
+            // Fast path: all mutated locals have `lid.0 < 64` (zero sorting, zero dedup!).
+            while mask != 0 {
+                let tz = mask.trailing_zeros();
+                mask &= mask - 1;
+                let live = match saved_mark {
+                    Some(sm) => self.saved_locals_stack[sm + tz as usize],
+                    None => self.local_vals[tz as usize],
+                };
+                if live != ValueId::NONE {
+                    self.mutated_buf.push(LocalId(tz));
                 }
-                StmtKind::LoopInfinite { body }
-                | StmtKind::LoopCond { body, .. }
-                | StmtKind::LoopFor { body, .. } => {
-                    self.collect_assigned_locals(*body, out);
-                }
-                StmtKind::Expr(e) => match self.ast.expr(*e).kind {
-                    ExprKind::If {
-                        then_stmts,
-                        else_stmts,
-                        ..
-                    }
-                    | ExprKind::IfLet {
-                        then_stmts,
-                        else_stmts,
-                        ..
-                    } => {
-                        self.collect_assigned_locals(then_stmts, out);
-                        self.collect_assigned_locals(else_stmts, out);
-                    }
-                    ExprKind::Match { arms, .. } => {
-                        for arm in &self.ast.match_arms[arms.as_usize()] {
-                            self.collect_assigned_locals(arm.body, out);
-                        }
-                    }
-                    _ => {}
-                },
-                _ => {}
             }
+            return self.mutated_buf.len();
         }
+        // Slow path: function has >= 64 locals and some >= 64 were mutated.
+        while mask != 0 {
+            let tz = mask.trailing_zeros();
+            mask &= mask - 1;
+            self.mutated_buf.push(LocalId(tz));
+        }
+        self.mutated_buf[mut_mark..].sort_unstable_by_key(|l| l.0);
+        let mut write = mut_mark;
+        for read in mut_mark..self.mutated_buf.len() {
+            let l = self.mutated_buf[read];
+            let live = match saved_mark {
+                Some(sm) => self.saved_locals_stack[sm + l.0 as usize],
+                None => self.local_vals[l.0 as usize],
+            };
+            if live == ValueId::NONE {
+                continue;
+            }
+            if write > mut_mark && self.mutated_buf[write - 1] == l {
+                continue;
+            }
+            self.mutated_buf[write] = l;
+            write += 1;
+        }
+        self.mutated_buf.truncate(write);
+        self.mutated_buf.len()
     }
 
     // -----------------------------------------------------------------------

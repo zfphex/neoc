@@ -336,8 +336,6 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
             continue;
         }
         let nvals = func.value_types.len();
-        scratch.replacements.clear();
-        scratch.replacements.resize(nvals, None);
         let mut changed = false;
         for lb in hdr..=bi {
             let range = func.blocks[lb].insts_range();
@@ -354,9 +352,13 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                         .iter()
                         .find(|&&(t, cv, _)| t == inst.ty && cv == c)
                     {
+                        if !changed {
+                            scratch.replacements.clear();
+                            scratch.replacements.resize(nvals, None);
+                            changed = true;
+                        }
                         scratch.replacements[inst.dst.0 as usize] = Some(pv);
                         func.insts[ii].op = Op::Nop;
-                        changed = true;
                     }
                 }
             }

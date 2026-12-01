@@ -321,7 +321,7 @@ fn compile_parallel_chunks(
                     let mut local_interner = LocalInterner::new(&index_ref.interner);
                     let est_fns = num_fns.div_ceil(workers);
                     let mut chunk = WorkerCodeChunk {
-                        code: Vec::with_capacity(est_fns * 2048),
+                        code: Vec::with_capacity(est_fns * 1664),
                         fn_offsets: Vec::with_capacity(est_fns),
                         relocs: Vec::with_capacity(est_fns),
                         rodata: Vec::new(),
@@ -332,12 +332,21 @@ fn compile_parallel_chunks(
                     let sample_worker = w == 0;
 
                     loop {
+                        let rem = num_fns
+                            .saturating_sub(next_ref.load(std::sync::atomic::Ordering::Relaxed));
+                        let bs = if rem > workers * 64 {
+                            batch_size
+                        } else if rem > workers * 16 {
+                            4
+                        } else {
+                            1
+                        };
                         let b_start =
-                            next_ref.fetch_add(batch_size, std::sync::atomic::Ordering::Relaxed);
+                            next_ref.fetch_add(bs, std::sync::atomic::Ordering::Relaxed);
                         if b_start >= num_fns {
                             break;
                         }
-                        let b_end = (b_start + batch_size).min(num_fns);
+                        let b_end = (b_start + bs).min(num_fns);
                         for fi in b_start..b_end {
                             let fid = FnId(fi as u32);
                             let sig = &index_ref.fns[fi];

@@ -250,6 +250,10 @@ pub fn lex_slice(
     let bytes = full_src.as_bytes();
     let end = (byte_end as usize).min(bytes.len());
     let mut i = byte_start as usize;
+    let est_toks = (end.saturating_sub(i)) / 4 + 8;
+    if out.items.capacity() < est_toks {
+        out.items.reserve(est_toks - out.items.len());
+    }
 
     let mut indent_stack = std::mem::take(&mut out.indent_stack);
     indent_stack.clear();
