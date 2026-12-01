@@ -3568,7 +3568,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             };
 
         let mut_mark = self.mutated_buf.len();
-        self.collect_assigned_locals_into(body);
+        let has_bc = self.collect_assigned_locals_into(body);
         self.mutated_buf[mut_mark..].sort_unstable_by_key(|l| l.0);
         let mut write = mut_mark;
         for read in mut_mark..self.mutated_buf.len() {
@@ -3729,7 +3729,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.ir.begin_block(run_bb);
         }
 
-        let has_bc = self.block_has_break_or_continue(body);
         if has_bc {
             self.loop_stack.push(LoopCtx {
                 header_bb,
@@ -3778,7 +3777,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn lower_loop(&mut self, cond: Option<ExprId>, body: IdRange) {
         let mut_mark = self.mutated_buf.len();
-        self.collect_assigned_locals_into(body);
+        let has_break_or_cont = self.collect_assigned_locals_into(body);
         self.mutated_buf[mut_mark..].sort_unstable_by_key(|l| l.0);
         // Deduplicate & retain live locals in-place above `mut_mark`.
         let mut write = mut_mark;
@@ -3860,7 +3859,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             );
         }
 
-        let has_break_or_cont = self.block_has_break_or_continue(body);
         if has_break_or_cont {
             self.loop_stack.push(LoopCtx {
                 header_bb,
@@ -9695,12 +9693,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
-    fn collect_assigned_locals_into(&mut self, stmts: IdRange) {
+    /// Collects locals assigned inside `stmts` into `self.mutated_buf` and returns
+    /// `true` if `stmts` contains a `break` or `continue` targeting the enclosing loop.
+    fn collect_assigned_locals_into(&mut self, stmts: IdRange) -> bool {
         let start = stmts.start as usize;
         let len = stmts.len as usize;
+        let mut has_bc = false;
         for i in 0..len {
             let sid = self.ast.stmt_ids[start + i];
             match &self.ast.stmt(sid).kind {
+                StmtKind::Break | StmtKind::Continue => {
+                    has_bc = true;
+                }
                 StmtKind::Assign { .. } => {
                     if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
                         self.mutated_buf.push(lid);
@@ -9710,7 +9714,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 | StmtKind::LoopCond { body, .. }
                 | StmtKind::LoopFor { body, .. } => {
                     let b = *body;
-                    self.collect_assigned_locals_into(b);
+                    let _ = self.collect_assigned_locals_into(b);
                 }
                 StmtKind::Expr(e) => match self.ast.expr(*e).kind {
                     ExprKind::If {
@@ -9723,15 +9727,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         else_stmts,
                         ..
                     } => {
-                        self.collect_assigned_locals_into(then_stmts);
-                        self.collect_assigned_locals_into(else_stmts);
+                        has_bc |= self.collect_assigned_locals_into(then_stmts);
+                        has_bc |= self.collect_assigned_locals_into(else_stmts);
                     }
                     ExprKind::Match { arms, .. } => {
                         let a_start = arms.start as usize;
                         let a_len = arms.len as usize;
                         for ai in 0..a_len {
                             let body = self.ast.match_arms[a_start + ai].body;
-                            self.collect_assigned_locals_into(body);
+                            has_bc |= self.collect_assigned_locals_into(body);
                         }
                     }
                     _ => {}
@@ -9739,42 +9743,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 _ => {}
             }
         }
-    }
-
-    fn block_has_break_or_continue(&self, stmts: IdRange) -> bool {
-        for &sid in &self.ast.stmt_ids[stmts.as_usize()] {
-            match &self.ast.stmt(sid).kind {
-                StmtKind::Break | StmtKind::Continue => return true,
-                StmtKind::Expr(e) => match self.ast.expr(*e).kind {
-                    ExprKind::If {
-                        then_stmts,
-                        else_stmts,
-                        ..
-                    }
-                    | ExprKind::IfLet {
-                        then_stmts,
-                        else_stmts,
-                        ..
-                    } => {
-                        if self.block_has_break_or_continue(then_stmts)
-                            || self.block_has_break_or_continue(else_stmts)
-                        {
-                            return true;
-                        }
-                    }
-                    ExprKind::Match { arms, .. } => {
-                        for arm in &self.ast.match_arms[arms.as_usize()] {
-                            if self.block_has_break_or_continue(arm.body) {
-                                return true;
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        false
+        has_bc
     }
 
     fn collect_assigned_locals(&self, stmts: IdRange, out: &mut Vec<LocalId>) {

@@ -671,16 +671,21 @@ pub mod jit {
 
             // Compute exact layout & offsets first.
             let mut chunk_bases = Vec::with_capacity(chunks.len());
+            let mut data_base_indices = Vec::with_capacity(chunks.len());
             let mut fn_offsets = vec![0usize; num_fns];
             let mut cursor = 0usize;
+            let mut data_cursor = 0u32;
             for c in chunks {
                 cursor = (cursor + 15) & !15;
                 chunk_bases.push(cursor);
+                data_base_indices.push(data_cursor);
+                data_cursor += c.rodata.len() as u32;
                 for &(fid, loff) in &c.fn_offsets {
                     fn_offsets[fid] = cursor + loff;
                 }
                 cursor += c.code.len();
             }
+            let code_end = cursor;
             let mut data_offsets = Vec::new();
             for c in chunks {
                 for blob in &c.rodata {
@@ -728,128 +733,238 @@ pub mod jit {
                 return Err("VirtualAlloc failed for JIT memory".into());
             }
 
-            let patch_result: Result<(), String> = unsafe {
-                #[cfg(target_os = "macos")]
-                pthread_jit_write_protect_np(0);
-
-                let out = std::slice::from_raw_parts_mut(ptr, total_len);
-                let mut cur = 0usize;
-                for (ci, c) in chunks.iter().enumerate() {
-                    let base = chunk_bases[ci];
-                    while cur < base {
-                        match arch {
-                            TargetArch::X86_64 => {
-                                out[cur] = 0x90;
+            let copy_and_patch_chunk = |chunk_slice: &mut [u8],
+                                        base: usize,
+                                        data_base_idx: u32,
+                                        c: &super::WorkerCodeChunk,
+                                        fn_offsets: &[usize],
+                                        data_offsets: &[usize]|
+             -> Result<(), String> {
+                chunk_slice[..c.code.len()].copy_from_slice(&c.code);
+                let mut cur = c.code.len();
+                let slice_len = chunk_slice.len();
+                while cur < slice_len {
+                    match arch {
+                        TargetArch::X86_64 => {
+                            chunk_slice[cur] = 0x90;
+                            cur += 1;
+                        }
+                        TargetArch::AArch64 => {
+                            if cur + 4 <= slice_len {
+                                chunk_slice[cur..cur + 4]
+                                    .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                                cur += 4;
+                            } else {
+                                chunk_slice[cur] = 0;
                                 cur += 1;
                             }
-                            TargetArch::AArch64 => {
-                                if cur + 4 <= base {
-                                    out[cur..cur + 4]
-                                        .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
-                                    cur += 4;
-                                } else {
-                                    out[cur] = 0;
-                                    cur += 1;
-                                }
-                            }
                         }
                     }
-                    out[base..base + c.code.len()].copy_from_slice(&c.code);
-                    cur = base + c.code.len();
                 }
-
-                let mut di = 0usize;
-                for c in chunks {
-                    for blob in &c.rodata {
-                        let off = data_offsets[di];
-                        out[off..off + blob.len()].copy_from_slice(blob);
-                        di += 1;
+                for &(site_local, target_id, kind) in &c.relocs {
+                    let site = base + site_local;
+                    match kind {
+                        RelocKind::X86Rel32 => {
+                            let target = fn_offsets[target_id as usize];
+                            let delta = (target as i64) - (site as i64 + 4);
+                            let Ok(disp) = i32::try_from(delta) else {
+                                return Err(format!("x86 rel32 overflow: {delta}"));
+                            };
+                            chunk_slice[site_local..site_local + 4]
+                                .copy_from_slice(&disp.to_le_bytes());
+                        }
+                        RelocKind::Arm64Branch26 => {
+                            let target = fn_offsets[target_id as usize];
+                            let delta = (target as i64) - (site as i64);
+                            let imm26 = delta >> 2;
+                            if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
+                                return Err(format!("arm64 branch reloc out of range: {delta}"));
+                            }
+                            let mut inst = u32::from_le_bytes(
+                                chunk_slice[site_local..site_local + 4].try_into().unwrap(),
+                            );
+                            inst = (inst & !0x03FF_FFFF) | ((imm26 as u32) & 0x03FF_FFFF);
+                            chunk_slice[site_local..site_local + 4]
+                                .copy_from_slice(&inst.to_le_bytes());
+                        }
+                        RelocKind::Arm64DataAdr => {
+                            let target = data_offsets[(data_base_idx + target_id) as usize];
+                            let delta = (target as i64) - (site as i64);
+                            if !(-(1 << 20)..(1 << 20)).contains(&delta) {
+                                return Err(format!("arm64 adr data overflow: {delta}"));
+                            }
+                            let u = delta as u32;
+                            let immlo = u & 0x3;
+                            let immhi = (u >> 2) & 0x7_FFFF;
+                            let mut inst = u32::from_le_bytes(
+                                chunk_slice[site_local..site_local + 4].try_into().unwrap(),
+                            );
+                            inst = (inst & !(0x3 << 29) & !(0x7_FFFF << 5))
+                                | (immlo << 29)
+                                | (immhi << 5);
+                            chunk_slice[site_local..site_local + 4]
+                                .copy_from_slice(&inst.to_le_bytes());
+                        }
+                        RelocKind::X86DataRipRel32 => {
+                            let target = data_offsets[(data_base_idx + target_id) as usize];
+                            let delta = (target as i64) - (site as i64 + 4);
+                            let Ok(disp) = i32::try_from(delta) else {
+                                return Err(format!("x86 rip-rel overflow: {delta}"));
+                            };
+                            chunk_slice[site_local..site_local + 4]
+                                .copy_from_slice(&disp.to_le_bytes());
+                        }
+                        RelocKind::Arm64FnAdr => {
+                            let target = fn_offsets[target_id as usize];
+                            let delta = (target as i64) - (site as i64);
+                            if !(-(1 << 20)..(1 << 20)).contains(&delta) {
+                                return Err(format!(
+                                    "aarch64 adr delta out of +-1MB range: {delta}"
+                                ));
+                            }
+                            let u = delta as u32;
+                            let immlo = u & 0x3;
+                            let immhi = (u >> 2) & 0x7_FFFF;
+                            let mut inst = u32::from_le_bytes(
+                                chunk_slice[site_local..site_local + 4].try_into().unwrap(),
+                            );
+                            inst = (inst & !(0x3 << 29) & !(0x7_FFFF << 5))
+                                | (immlo << 29)
+                                | (immhi << 5);
+                            chunk_slice[site_local..site_local + 4]
+                                .copy_from_slice(&inst.to_le_bytes());
+                        }
+                        RelocKind::X86FnRipRel32 => {
+                            let target = fn_offsets[target_id as usize];
+                            let delta = (target as i64) - (site as i64 + 4);
+                            let Ok(disp) = i32::try_from(delta) else {
+                                return Err(format!("x86 fn rip-rel overflow: {delta}"));
+                            };
+                            chunk_slice[site_local..site_local + 4]
+                                .copy_from_slice(&disp.to_le_bytes());
+                        }
+                        RelocKind::Arm64RuntimeBranch26
+                        | RelocKind::X86RuntimeRel32
+                        | RelocKind::Abs64 => {}
                     }
                 }
+                Ok(())
+            };
 
-                let mut data_base_idx = 0u32;
+            let patch_result: Result<(), String> = unsafe {
+                let out = std::slice::from_raw_parts_mut(ptr, total_len);
+                let (code_out, data_out) = out.split_at_mut(code_end);
                 let mut err: Option<String> = None;
-                'outer: for (ci, c) in chunks.iter().enumerate() {
-                    let base = chunk_bases[ci];
-                    for &(site_local, target_id, kind) in &c.relocs {
-                        let site = base + site_local;
-                        match kind {
-                            RelocKind::X86Rel32 => {
-                                let target = fn_offsets[target_id as usize];
-                                let delta = (target as i64) - (site as i64 + 4);
-                                let Ok(disp) = i32::try_from(delta) else {
-                                    err = Some(format!("x86 rel32 overflow: {delta}"));
-                                    break 'outer;
-                                };
-                                out[site..site + 4].copy_from_slice(&disp.to_le_bytes());
-                            }
-                            RelocKind::Arm64Branch26 => {
-                                let target = fn_offsets[target_id as usize];
-                                let delta = (target as i64) - (site as i64);
-                                let imm26 = delta >> 2;
-                                if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
-                                    err = Some(format!("arm64 branch reloc out of range: {delta}"));
-                                    break 'outer;
-                                }
-                                let mut inst =
-                                    u32::from_le_bytes(out[site..site + 4].try_into().unwrap());
-                                inst = (inst & !0x03FF_FFFF) | ((imm26 as u32) & 0x03FF_FFFF);
-                                out[site..site + 4].copy_from_slice(&inst.to_le_bytes());
-                            }
-                            RelocKind::Arm64DataAdr => {
-                                let target = data_offsets[(data_base_idx + target_id) as usize];
-                                let delta = (target as i64) - (site as i64);
-                                if !(-(1 << 20)..(1 << 20)).contains(&delta) {
-                                    err = Some(format!("arm64 adr data overflow: {delta}"));
-                                    break 'outer;
-                                }
-                                let u = delta as u32;
-                                let immlo = u & 0x3;
-                                let immhi = (u >> 2) & 0x7_FFFF;
-                                let mut inst =
-                                    u32::from_le_bytes(out[site..site + 4].try_into().unwrap());
-                                inst = (inst & !(0x3 << 29) & !(0x7_FFFF << 5))
-                                    | (immlo << 29)
-                                    | (immhi << 5);
-                                out[site..site + 4].copy_from_slice(&inst.to_le_bytes());
-                            }
-                            RelocKind::X86DataRipRel32 => {
-                                let target = data_offsets[(data_base_idx + target_id) as usize];
-                                let delta = (target as i64) - (site as i64 + 4);
-                                let Ok(disp) = i32::try_from(delta) else {
-                                    err = Some(format!("x86 rip-rel overflow: {delta}"));
-                                    break 'outer;
-                                };
-                                out[site..site + 4].copy_from_slice(&disp.to_le_bytes());
-                            }
-                            RelocKind::Arm64FnAdr => {
-                                let target = fn_offsets[target_id as usize];
-                                if let Err(e) = super::patch_arm64_adr(out, site, target) {
-                                    err = Some(e);
-                                    break 'outer;
-                                }
-                            }
-                            RelocKind::X86FnRipRel32 => {
-                                let target = fn_offsets[target_id as usize];
-                                let delta = (target as i64) - (site as i64 + 4);
-                                let Ok(disp) = i32::try_from(delta) else {
-                                    err = Some(format!("x86 fn rip-rel overflow: {delta}"));
-                                    break 'outer;
-                                };
-                                out[site..site + 4].copy_from_slice(&disp.to_le_bytes());
-                            }
-                            RelocKind::Arm64RuntimeBranch26
-                            | RelocKind::X86RuntimeRel32
-                            | RelocKind::Abs64 => {}
+
+                if chunks.len() > 1 && total_len >= 256 * 1024 {
+                    // Split `code_out` into disjoint per-chunk slices and copy + patch + flush in parallel.
+                    let mut slices: Vec<&mut [u8]> = Vec::with_capacity(chunks.len());
+                    let mut rem = code_out;
+                    for ci in 0..chunks.len() {
+                        let base = chunk_bases[ci];
+                        let next_base = if ci + 1 < chunks.len() {
+                            chunk_bases[ci + 1]
+                        } else {
+                            code_end
+                        };
+                        let (s, rest) = rem.split_at_mut(next_base - base);
+                        slices.push(s);
+                        rem = rest;
+                    }
+                    let fn_offs_ref = &fn_offsets;
+                    let data_offs_ref = &data_offsets;
+                    let patch_fn = &copy_and_patch_chunk;
+                    let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = slices
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ci, chunk_slice)| {
+                                let base = chunk_bases[ci];
+                                let data_base_idx = data_base_indices[ci];
+                                let c = &chunks[ci];
+                                s.spawn(move || {
+                                    #[cfg(target_os = "macos")]
+                                    pthread_jit_write_protect_np(0);
+                                    let r = patch_fn(
+                                        chunk_slice,
+                                        base,
+                                        data_base_idx,
+                                        c,
+                                        fn_offs_ref,
+                                        data_offs_ref,
+                                    );
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        pthread_jit_write_protect_np(1);
+                                        sys_icache_invalidate(
+                                            chunk_slice.as_mut_ptr(),
+                                            chunk_slice.len(),
+                                        );
+                                    }
+                                    r
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    for r in results {
+                        if let Err(e) = r {
+                            err = Some(e);
+                            break;
                         }
                     }
-                    data_base_idx += c.rodata.len() as u32;
-                }
-
-                #[cfg(target_os = "macos")]
-                {
-                    pthread_jit_write_protect_np(1);
-                    sys_icache_invalidate(ptr, total_len);
+                    if !data_offsets.is_empty() {
+                        #[cfg(target_os = "macos")]
+                        pthread_jit_write_protect_np(0);
+                        let mut di = 0usize;
+                        for c in chunks {
+                            for blob in &c.rodata {
+                                let off = data_offsets[di] - code_end;
+                                data_out[off..off + blob.len()].copy_from_slice(blob);
+                                di += 1;
+                            }
+                        }
+                        #[cfg(target_os = "macos")]
+                        pthread_jit_write_protect_np(1);
+                    }
+                } else {
+                    #[cfg(target_os = "macos")]
+                    pthread_jit_write_protect_np(0);
+                    let mut rem = code_out;
+                    for (ci, c) in chunks.iter().enumerate() {
+                        let base = chunk_bases[ci];
+                        let next_base = if ci + 1 < chunks.len() {
+                            chunk_bases[ci + 1]
+                        } else {
+                            code_end
+                        };
+                        let (chunk_slice, rest) = rem.split_at_mut(next_base - base);
+                        rem = rest;
+                        if let Err(e) = copy_and_patch_chunk(
+                            chunk_slice,
+                            base,
+                            data_base_indices[ci],
+                            c,
+                            &fn_offsets,
+                            &data_offsets,
+                        ) {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                    let mut di = 0usize;
+                    for c in chunks {
+                        for blob in &c.rodata {
+                            let off = data_offsets[di] - code_end;
+                            data_out[off..off + blob.len()].copy_from_slice(blob);
+                            di += 1;
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        pthread_jit_write_protect_np(1);
+                        sys_icache_invalidate(ptr, total_len);
+                    }
                 }
                 #[cfg(all(unix, not(target_os = "macos")))]
                 {

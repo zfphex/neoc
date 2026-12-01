@@ -1062,7 +1062,8 @@ pub fn emit_arm64_with_mode(
                         let ri = rhs.0 as usize;
                         if let Some(c) = scratch.const_ints[ri] {
                             let max = if inst.ty.is_64() { 64 } else { 32 };
-                            if (0..max).contains(&c)
+                            let min = if matches!(inst.op, Op::Shl(..)) { 0 } else { 1 };
+                            if (min..max).contains(&c)
                                 && scratch.use_counts[ri] == 1
                                 && scratch.def_block[ri] == bi_u32
                             {

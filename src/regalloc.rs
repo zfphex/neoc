@@ -635,11 +635,12 @@ fn run_linear_scan(
         if (cls == RegClass::Gp && !scratch.has_gp) || (cls == RegClass::Fp && !scratch.has_fp) {
             continue;
         }
-        scratch.active.clear();
         let (caller_mask, callee_mask) = match cls {
             RegClass::Gp => (target.gp_caller_mask, target.gp_callee_mask),
             RegClass::Fp => (target.fp_caller_mask, target.fp_callee_mask),
         };
+        let mut reg_end = [0u32; 32];
+        let mut reg_val = [ValueId::NONE; 32];
         let mut used_mask: u64 = 0;
         let mut ever_used: u64 = 0;
         let mut min_active_end: u32 = u32::MAX;
@@ -649,20 +650,18 @@ fn run_linear_scan(
             if iv.cls != cls {
                 continue;
             }
-            // Expire intervals ending at or before `iv.start` (skip scan completely if none expire!).
+            // Expire active registers ending at or before `iv.start` via set-bit iteration.
             if iv.start >= min_active_end {
-                let mut i = 0;
+                let mut m = used_mask;
                 let mut next_min = u32::MAX;
-                while i < scratch.active.len() {
-                    let aend = scratch.active[i].1;
+                while m != 0 {
+                    let r = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let aend = reg_end[r];
                     if aend <= iv.start {
-                        used_mask &= !(1u64 << scratch.active[i].2.0);
-                        scratch.active.swap_remove(i);
-                    } else {
-                        if aend < next_min {
-                            next_min = aend;
-                        }
-                        i += 1;
+                        used_mask &= !(1u64 << r);
+                    } else if aend < next_min {
+                        next_min = aend;
                     }
                 }
                 min_active_end = next_min;
@@ -686,38 +685,43 @@ fn run_linear_scan(
             );
 
             if let Some(reg) = chosen {
-                let bit = 1u64 << reg.0;
+                let r = reg.0 as usize;
+                let bit = 1u64 << r;
                 used_mask |= bit;
                 ever_used |= bit;
                 out.locs[iv.val.0 as usize] = Loc::Reg(reg);
-                scratch.active.push((iv.start, iv.end, reg, iv.val));
+                reg_end[r] = iv.end;
+                reg_val[r] = iv.val;
                 if iv.end < min_active_end {
                     min_active_end = iv.end;
                 }
             } else {
                 // Spill the active interval with the farthest end (if farther than `iv.end`),
                 // respecting `crosses_call` eligibility.
-                let spill_candidate = scratch
-                    .active
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (_, _, r, _))| !iv.crosses_call || target.is_callee_saved(cls, *r))
-                    .max_by_key(|(_, (_, end, _, _))| *end);
-
-                if let Some((ai, &(_, aend, areg, aval))) = spill_candidate {
-                    if aend > iv.end {
-                        let slot = out.num_spills;
-                        out.num_spills += 1;
-                        out.locs[aval.0 as usize] = Loc::Spill(slot);
-                        scratch.active[ai] = (iv.start, iv.end, areg, iv.val);
-                        out.locs[iv.val.0 as usize] = Loc::Reg(areg);
-                        if iv.end < min_active_end {
-                            min_active_end = iv.end;
-                        }
-                    } else {
-                        let slot = out.num_spills;
-                        out.num_spills += 1;
-                        out.locs[iv.val.0 as usize] = Loc::Spill(slot);
+                let mut m = if iv.crosses_call {
+                    used_mask & callee_mask
+                } else {
+                    used_mask
+                };
+                let mut best_r = usize::MAX;
+                let mut best_end = iv.end;
+                while m != 0 {
+                    let r = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if reg_end[r] > best_end {
+                        best_end = reg_end[r];
+                        best_r = r;
+                    }
+                }
+                if best_r != usize::MAX {
+                    let slot = out.num_spills;
+                    out.num_spills += 1;
+                    out.locs[reg_val[best_r].0 as usize] = Loc::Spill(slot);
+                    reg_end[best_r] = iv.end;
+                    reg_val[best_r] = iv.val;
+                    out.locs[iv.val.0 as usize] = Loc::Reg(PReg(best_r as u8));
+                    if iv.end < min_active_end {
+                        min_active_end = iv.end;
                     }
                 } else {
                     let slot = out.num_spills;
