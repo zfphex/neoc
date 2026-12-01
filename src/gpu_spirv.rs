@@ -584,7 +584,11 @@ impl<'a, 's> SpvModule<'a, 's> {
             return id;
         }
         let id = self.alloc_id();
-        push_inst(&mut self.s.types_consts, OP_TYPE_POINTER, &[id, sc, pointee]);
+        push_inst(
+            &mut self.s.types_consts,
+            OP_TYPE_POINTER,
+            &[id, sc, pointee],
+        );
         self.insert_dyn_type(key, id);
         id
     }
@@ -616,7 +620,11 @@ impl<'a, 's> SpvModule<'a, 's> {
             }
             let u64_ty = self.ty_u64();
             let id = self.alloc_id();
-            push_inst(&mut self.s.types_consts, OP_TYPE_STRUCT, &[id, u64_ty, u64_ty]);
+            push_inst(
+                &mut self.s.types_consts,
+                OP_TYPE_STRUCT,
+                &[id, u64_ty, u64_ty],
+            );
             self.ty_slice_val = id;
             id
         } else {
@@ -625,7 +633,11 @@ impl<'a, 's> SpvModule<'a, 's> {
             }
             let u64_ty = self.ty_u64();
             let id = self.alloc_id();
-            push_inst(&mut self.s.types_consts, OP_TYPE_STRUCT, &[id, u64_ty, u64_ty]);
+            push_inst(
+                &mut self.s.types_consts,
+                OP_TYPE_STRUCT,
+                &[id, u64_ty, u64_ty],
+            );
             self.member_decorate(id, 0, DEC_OFFSET, &[0]);
             self.member_decorate(id, 1, DEC_OFFSET, &[8]);
             self.ty_slice_layout = id;
@@ -761,7 +773,11 @@ impl<'a, 's> SpvModule<'a, 's> {
                 }
                 let len_c = self.const_u32(len_val);
                 let id = self.alloc_id();
-                push_inst(&mut self.s.types_consts, OP_TYPE_ARRAY, &[id, elem_spv, len_c]);
+                push_inst(
+                    &mut self.s.types_consts,
+                    OP_TYPE_ARRAY,
+                    &[id, elem_spv, len_c],
+                );
                 if layout {
                     let elem_size = match typed {
                         Some(tb) => tb.type_meta(self.index, elem_ty).size,
@@ -782,7 +798,11 @@ impl<'a, 's> SpvModule<'a, 's> {
             return id;
         }
         let id = self.alloc_id();
-        push_inst(&mut self.s.types_consts, OP_TYPE_STRUCT, &[id, inner_layout_ty]);
+        push_inst(
+            &mut self.s.types_consts,
+            OP_TYPE_STRUCT,
+            &[id, inner_layout_ty],
+        );
         self.decorate(id, DEC_BLOCK, &[]);
         self.member_decorate(id, 0, DEC_OFFSET, &[0]);
         self.insert_dyn_type(key, id);
@@ -801,7 +821,11 @@ impl<'a, 's> SpvModule<'a, 's> {
         let id = self.alloc_id();
         push_inst(
             &mut self.s.types_consts,
-            if v { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE },
+            if v {
+                OP_CONSTANT_TRUE
+            } else {
+                OP_CONSTANT_FALSE
+            },
             &[bty, id],
         );
         self.const_bool[idx] = id;
@@ -936,7 +960,11 @@ impl<'a, 's> SpvModule<'a, 's> {
         }
         let ptr_ty = self.ty_ptr(SC_INPUT, val_spv_ty);
         let var_id = self.alloc_id();
-        push_inst(&mut self.s.globals, OP_VARIABLE, &[ptr_ty, var_id, SC_INPUT]);
+        push_inst(
+            &mut self.s.globals,
+            OP_VARIABLE,
+            &[ptr_ty, var_id, SC_INPUT],
+        );
         self.decorate(var_id, DEC_BUILTIN, &[builtin]);
         self.add_interface(var_id);
         self.builtin_vars[slot] = var_id;
@@ -1594,7 +1622,11 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     self.emit_label(header_bb);
                     let cur = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ivar_spv_ty, cur, ivar]);
-                    let cmp_op = if self.is_signed(vty) { OP_S_LT } else { OP_U_LT };
+                    let cmp_op = if self.is_signed(vty) {
+                        OP_S_LT
+                    } else {
+                        OP_U_LT
+                    };
                     let bty = self.m.ty_bool();
                     let cond = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, cmp_op, &[bty, cond, cur, hi_v]);
@@ -1632,7 +1664,11 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ivar_spv_ty, cur2, ivar]);
                     let one = self.m.const_int_for_ty(vty, 1);
                     let next = self.m.alloc_id();
-                    push_inst(&mut self.m.s.body, OP_I_ADD, &[ivar_spv_ty, next, cur2, one]);
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_I_ADD,
+                        &[ivar_spv_ty, next, cur2, one],
+                    );
                     push_inst(&mut self.m.s.body, OP_STORE, &[ivar, next]);
                     self.emit_branch(header_bb);
                     self.emit_label(merge_bb);
@@ -1839,11 +1875,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         } else {
                             let off_c = self.m.const_u64(off as u64);
                             let a = self.m.alloc_id();
-                            push_inst(
-                                &mut self.m.s.body,
-                                OP_I_ADD,
-                                &[u64_ty, a, base_u64, off_c],
-                            );
+                            push_inst(&mut self.m.s.body, OP_I_ADD, &[u64_ty, a, base_u64, off_c]);
                             a
                         };
                         let val = if matches!(op, AssignOp::Assign) {
@@ -1901,7 +1933,11 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 let espv = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
                 let eptr_ty = self.m.ty_ptr(SC_FUNCTION, espv);
                 let ptr = self.m.alloc_id();
-                push_inst(&mut self.m.s.body, OP_ACCESS_CHAIN, &[eptr_ty, ptr, bptr, iv]);
+                push_inst(
+                    &mut self.m.s.body,
+                    OP_ACCESS_CHAIN,
+                    &[eptr_ty, ptr, bptr, iv],
+                );
                 Some((ptr, espv))
             }
             _ => None,
@@ -2003,11 +2039,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         } else {
                             let off_c = self.m.const_u64(off as u64);
                             let a = self.m.alloc_id();
-                            push_inst(
-                                &mut self.m.s.body,
-                                OP_I_ADD,
-                                &[u64_ty, a, base_u64, off_c],
-                            );
+                            push_inst(&mut self.m.s.body, OP_I_ADD, &[u64_ty, a, base_u64, off_c]);
                             a
                         };
                         return self.bda_load(addr, fty);
@@ -2015,9 +2047,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
                     return self.m.const_null(spv_ty);
                 }
-                if kind_tag == 2
-                    && self.cf.locals.resolve(&self.m.index.interner, fsym) == "len"
-                {
+                if kind_tag == 2 && self.cf.locals.resolve(&self.m.index.interner, fsym) == "len" {
                     let sv = self.emit_expr(base);
                     let u64_ty = self.m.ty_u64();
                     let id = self.m.alloc_id();
@@ -2247,13 +2277,25 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         let is_bool_lhs = self.m.unwrap_distinct(Some(&self.cf.typed), lty) == TypeId::BOOL;
         let opc = match op {
             BinOp::Add | BinOp::WrappingAdd | BinOp::SaturatingAdd | BinOp::Range => {
-                if is_flt { OP_F_ADD } else { OP_I_ADD }
+                if is_flt {
+                    OP_F_ADD
+                } else {
+                    OP_I_ADD
+                }
             }
             BinOp::Sub | BinOp::WrappingSub | BinOp::SaturatingSub => {
-                if is_flt { OP_F_SUB } else { OP_I_SUB }
+                if is_flt {
+                    OP_F_SUB
+                } else {
+                    OP_I_SUB
+                }
             }
             BinOp::Mul | BinOp::WrappingMul | BinOp::SaturatingMul => {
-                if is_flt { OP_F_MUL } else { OP_I_MUL }
+                if is_flt {
+                    OP_F_MUL
+                } else {
+                    OP_I_MUL
+                }
             }
             BinOp::Div => {
                 if is_flt {
@@ -2408,10 +2450,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         self.m.s.body.push(ret_spv);
         self.m.s.body.push(id);
         self.m.s.body.push(callee_id);
-        self.m
-            .s
-            .body
-            .extend_from_slice(&self.m.s.tmp_ids[base..]);
+        self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
         self.m.s.tmp_ids.truncate(base);
         id
     }
@@ -2426,10 +2465,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         self.m.s.body.push(id);
         self.m.s.body.push(ext);
         self.m.s.body.push(glsl_op);
-        self.m
-            .s
-            .body
-            .extend_from_slice(&self.m.s.tmp_ids[base..]);
+        self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
         self.m.s.tmp_ids.truncate(base);
         id
     }
@@ -2442,16 +2478,18 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             ResolvedCall::GpuIntrinsic(op) => match op {
                 GpuIntrinsicOp::VertexId => {
                     let ty = self.m.ty_u32();
-                    let v = self.m.ensure_builtin_input(BI_VERTEX_ID, BUILTIN_VERTEX_INDEX, ty);
+                    let v = self
+                        .m
+                        .ensure_builtin_input(BI_VERTEX_ID, BUILTIN_VERTEX_INDEX, ty);
                     let id = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ty, id, v]);
                     id
                 }
                 GpuIntrinsicOp::InstanceId => {
                     let ty = self.m.ty_u32();
-                    let v =
-                        self.m
-                            .ensure_builtin_input(BI_INSTANCE_ID, BUILTIN_INSTANCE_INDEX, ty);
+                    let v = self
+                        .m
+                        .ensure_builtin_input(BI_INSTANCE_ID, BUILTIN_INSTANCE_INDEX, ty);
                     let id = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ty, id, v]);
                     id
@@ -2467,36 +2505,36 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 }
                 GpuIntrinsicOp::FragCoord => {
                     let ty = self.m.ty_vec(SC_F32, 4);
-                    let v = self.m.ensure_builtin_input(BI_FRAG_COORD, BUILTIN_FRAG_COORD, ty);
+                    let v = self
+                        .m
+                        .ensure_builtin_input(BI_FRAG_COORD, BUILTIN_FRAG_COORD, ty);
                     let id = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ty, id, v]);
                     id
                 }
                 GpuIntrinsicOp::ThreadId => {
                     let ty = self.m.ty_vec(SC_U32, 3);
-                    let v = self.m.ensure_builtin_input(
-                        BI_THREAD_ID,
-                        BUILTIN_GLOBAL_INVOCATION_ID,
-                        ty,
-                    );
+                    let v =
+                        self.m
+                            .ensure_builtin_input(BI_THREAD_ID, BUILTIN_GLOBAL_INVOCATION_ID, ty);
                     let id = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ty, id, v]);
                     id
                 }
                 GpuIntrinsicOp::GroupId => {
                     let ty = self.m.ty_vec(SC_U32, 3);
-                    let v = self.m.ensure_builtin_input(BI_GROUP_ID, BUILTIN_WORKGROUP_ID, ty);
+                    let v = self
+                        .m
+                        .ensure_builtin_input(BI_GROUP_ID, BUILTIN_WORKGROUP_ID, ty);
                     let id = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ty, id, v]);
                     id
                 }
                 GpuIntrinsicOp::LocalId => {
                     let ty = self.m.ty_vec(SC_U32, 3);
-                    let v = self.m.ensure_builtin_input(
-                        BI_LOCAL_ID,
-                        BUILTIN_LOCAL_INVOCATION_ID,
-                        ty,
-                    );
+                    let v =
+                        self.m
+                            .ensure_builtin_input(BI_LOCAL_ID, BUILTIN_LOCAL_INVOCATION_ID, ty);
                     let id = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ty, id, v]);
                     id
@@ -2588,7 +2626,11 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
 
                     let f4_ty = self.m.ty_vec(SC_F32, 4);
                     let res = self.m.alloc_id();
-                    push_inst(&mut self.m.s.body, OP_IMAGE_READ, &[f4_ty, res, img_val, coord]);
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_IMAGE_READ,
+                        &[f4_ty, res, img_val, coord],
+                    );
                     res
                 }
                 GpuTexOp::Write => {
@@ -2644,10 +2686,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     push_head(&mut self.m.s.body, OP_COMPOSITE_CONSTRUCT, 2 + nfields);
                     self.m.s.body.push(spv_ty);
                     self.m.s.body.push(id);
-                    self.m
-                        .s
-                        .body
-                        .extend_from_slice(&self.m.s.tmp_ids[base..]);
+                    self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
                     self.m.s.tmp_ids.truncate(base);
                     id
                 } else {
@@ -2667,10 +2706,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     push_head(&mut self.m.s.body, OP_COMPOSITE_CONSTRUCT, 2 + alen);
                     self.m.s.body.push(spv_ty);
                     self.m.s.body.push(id);
-                    self.m
-                        .s
-                        .body
-                        .extend_from_slice(&self.m.s.tmp_ids[base..]);
+                    self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
                     self.m.s.tmp_ids.truncate(base);
                     id
                 }
@@ -2707,16 +2743,38 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 let is_sgn = self.is_signed(ret_ty);
                 let glsl_op = match op {
                     PolyMathOp::Min => {
-                        if is_flt { GLSL_FMIN } else if is_sgn { GLSL_SMIN } else { GLSL_UMIN }
+                        if is_flt {
+                            GLSL_FMIN
+                        } else if is_sgn {
+                            GLSL_SMIN
+                        } else {
+                            GLSL_UMIN
+                        }
                     }
                     PolyMathOp::Max => {
-                        if is_flt { GLSL_FMAX } else if is_sgn { GLSL_SMAX } else { GLSL_UMAX }
+                        if is_flt {
+                            GLSL_FMAX
+                        } else if is_sgn {
+                            GLSL_SMAX
+                        } else {
+                            GLSL_UMAX
+                        }
                     }
                     PolyMathOp::Abs => {
-                        if is_flt { GLSL_FABS } else { GLSL_SABS }
+                        if is_flt {
+                            GLSL_FABS
+                        } else {
+                            GLSL_SABS
+                        }
                     }
                     PolyMathOp::Clamp => {
-                        if is_flt { GLSL_FCLAMP } else if is_sgn { GLSL_SCLAMP } else { GLSL_UCLAMP }
+                        if is_flt {
+                            GLSL_FCLAMP
+                        } else if is_sgn {
+                            GLSL_SCLAMP
+                        } else {
+                            GLSL_UCLAMP
+                        }
                     }
                 };
                 self.emit_glsl_ext_from_tmp(glsl_op, base, ret_ty)
@@ -2791,6 +2849,7 @@ fn runtime_math_glsl_op(rt: RuntimeFn) -> u32 {
 
 // -- Top-level entry point compilation ---------------------------------------------------
 
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 pub(crate) fn emit_entry_spirv(
     index: &ProgramIndex,
     checked: &CheckedGpuTable,
@@ -3056,7 +3115,11 @@ fn emit_entry_fn_spv<'a>(
         push_inst(&mut fe.m.s.body, OP_RETURN, &[]);
     }
 
-    push_inst(&mut m.s.functions, OP_FUNCTION, &[void_ty, entry_fn_id, 0, fn_ty]);
+    push_inst(
+        &mut m.s.functions,
+        OP_FUNCTION,
+        &[void_ty, entry_fn_id, 0, fn_ty],
+    );
     push_inst(&mut m.s.functions, OP_LABEL, &[entry_label]);
     m.s.functions.extend_from_slice(&m.s.var_decls);
     m.s.functions.extend_from_slice(&m.s.body);

@@ -36,7 +36,7 @@ dependencies = [
 [[package]]
 name = "minmetal"
 version = "0.1.0"
-source = "git+https://github.com/zfphex/minmetal.git#78838e36a66818ecd93f5c5239dbee960e379af5"
+source = "git+https://github.com/zfphex/minmetal.git#0010c51be7e218d030a6993b1f3ea571b4f56c5f"
 
 [[package]]
 name = "minwin"
