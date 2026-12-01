@@ -1128,9 +1128,9 @@ impl<'a> BodyEmitter<'a> {
                     self.out
                         .push_str("_noapi_get<texture2d<float, access::read_write>>(_noapi_res, ");
                     self.emit_expr(recv);
-                    self.out.push_str(").read(");
+                    self.out.push_str(").read(uint2(");
                     self.emit_expr(self.cf.ast.call_args[astart].expr);
-                    self.out.push(')');
+                    self.out.push_str("))");
                 }
                 GpuTexOp::Write => {
                     self.out
@@ -1138,9 +1138,9 @@ impl<'a> BodyEmitter<'a> {
                     self.emit_expr(recv);
                     self.out.push_str(").write(");
                     self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
-                    self.out.push_str(", ");
+                    self.out.push_str(", uint2(");
                     self.emit_expr(self.cf.ast.call_args[astart].expr);
-                    self.out.push(')');
+                    self.out.push_str("))");
                 }
             },
             ResolvedCall::StructInit(stid) => {

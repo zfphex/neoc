@@ -288,6 +288,32 @@ impl<'a> Arm64Enc<'a> {
         );
     }
 
+    pub fn adds_imm(&mut self, is_64: bool, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool) {
+        assert!(imm12 < 4096, "adds_imm out of 12-bit range: {imm12}");
+        let sh = if shift12 { 1 << 22 } else { 0 };
+        self.emit(
+            Self::sf(is_64)
+                | 0x3100_0000
+                | sh
+                | ((imm12 as u32) << 10)
+                | (rn.enc() << 5)
+                | rd.enc(),
+        );
+    }
+
+    pub fn subs_imm(&mut self, is_64: bool, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool) {
+        assert!(imm12 < 4096, "subs_imm out of 12-bit range: {imm12}");
+        let sh = if shift12 { 1 << 22 } else { 0 };
+        self.emit(
+            Self::sf(is_64)
+                | 0x7100_0000
+                | sh
+                | ((imm12 as u32) << 10)
+                | (rn.enc() << 5)
+                | rd.enc(),
+        );
+    }
+
     pub fn cmp_imm(&mut self, is_64: bool, rn: Gpr, imm12: u16) {
         assert!(imm12 < 4096, "cmp_imm out of 12-bit range: {imm12}");
         self.emit(
@@ -994,6 +1020,22 @@ pub fn emit_arm64_with_mode(
                             }
                         }
                     }
+                    Op::SAddTrap(_, rhs)
+                    | Op::UAddTrap(_, rhs)
+                    | Op::SSubTrap(_, rhs)
+                    | Op::USubTrap(_, rhs) => {
+                        if !matches!(inst.ty, IrType::I8 | IrType::I16) {
+                            let ri = rhs.0 as usize;
+                            if let Some(c) = scratch.const_ints[ri] {
+                                if (0..4096).contains(&c)
+                                    && scratch.use_counts[ri] == 1
+                                    && scratch.def_block[ri] == bi_u32
+                                {
+                                    scratch.fused_skip[scratch.def_inst[ri] as usize] = true;
+                                }
+                            }
+                        }
+                    }
                     Op::ICmp(_, _, rhs) => {
                         let ri = rhs.0 as usize;
                         if let Some(c) = scratch.const_ints[ri] {
@@ -1670,6 +1712,46 @@ fn emit_arm64_inst(
         | Op::SMulTrap(a, b)
         | Op::UMulTrap(a, b) => {
             let rd = dst_gp_reg(dst_loc, S0);
+            if cfg.addr_folding
+                && !matches!(inst.ty, IrType::I8 | IrType::I16)
+                && matches!(
+                    inst.op,
+                    Op::SAddTrap(..) | Op::UAddTrap(..) | Op::SSubTrap(..) | Op::USubTrap(..)
+                )
+            {
+                let bi = b.0 as usize;
+                if let Some(c) = const_ints[bi] {
+                    if (0..4096).contains(&c) && use_counts[bi] == 1 && def_block[bi] == cur_bi {
+                        let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
+                        let mut e = Arm64Enc::new(buf);
+                        match inst.op {
+                            Op::SAddTrap(..) => {
+                                e.adds_imm(is_64, rd, ra, c as u16, false);
+                                e.b_cond_raw_imm(0x7, 2); // B.VC +8
+                                e.brk(0xFFF0);
+                            }
+                            Op::UAddTrap(..) => {
+                                e.adds_imm(is_64, rd, ra, c as u16, false);
+                                e.b_cond_raw_imm(0x3, 2); // B.CC +8
+                                e.brk(0xFFF0);
+                            }
+                            Op::SSubTrap(..) => {
+                                e.subs_imm(is_64, rd, ra, c as u16, false);
+                                e.b_cond_raw_imm(0x7, 2); // B.VC +8
+                                e.brk(0xFFF0);
+                            }
+                            Op::USubTrap(..) => {
+                                e.subs_imm(is_64, rd, ra, c as u16, false);
+                                e.b_cond_raw_imm(0x2, 2); // B.CS +8
+                                e.brk(0xFFF0);
+                            }
+                            _ => unreachable!(),
+                        }
+                        store_if_spilled_gp(dst_loc, rd, frame, buf);
+                        return;
+                    }
+                }
+            }
             let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
             let rb = load_gp_reg(loc_of(b), S1, is_64, frame, buf);
             let mut e = Arm64Enc::new(buf);

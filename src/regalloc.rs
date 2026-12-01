@@ -195,6 +195,8 @@ pub struct RegAllocation {
     pub used_callee_gp: Vec<PReg>,
     pub used_callee_fp: Vec<PReg>,
     pub has_calls: bool,
+    pub has_v128: bool,
+    pub max_out_bytes: u32,
 }
 
 impl RegAllocation {
@@ -205,6 +207,8 @@ impl RegAllocation {
         self.used_callee_gp.clear();
         self.used_callee_fp.clear();
         self.has_calls = false;
+        self.has_v128 = false;
+        self.max_out_bytes = 0;
     }
 
     #[inline]
@@ -376,28 +380,49 @@ fn compute_liveness(
             if let Op::Call { args, .. } | Op::CallRuntime { args, .. } = inst.op {
                 out.has_calls = true;
                 scratch.call_positions.push(cur_pos);
-                if cfg.reg_hints {
-                    let mut gp_i = 0;
-                    let mut fp_i = 0;
-                    for &a in &func.args[args.as_usize()] {
-                        if scratch.val_hint[a.0 as usize].is_none() {
-                            match TargetDesc::reg_class(func.val_ty(a)) {
-                                Some(RegClass::Gp) => {
-                                    if let Some(&r) = target.gp_args.get(gp_i) {
-                                        scratch.val_hint[a.0 as usize] = Some(PReg(r));
-                                    }
-                                    gp_i += 1;
-                                }
-                                Some(RegClass::Fp) => {
-                                    if let Some(&r) = target.fp_args.get(fp_i) {
-                                        scratch.val_hint[a.0 as usize] = Some(PReg(r));
-                                    }
-                                    fp_i += 1;
-                                }
-                                None => {}
+                let is_win64 = target.arch == TargetArch::X86_64 && cfg!(windows);
+                let mut gp_i = 0usize;
+                let mut fp_i = 0usize;
+                let mut stack_n = 0u32;
+                let mut win_pos = 0u32;
+                for &a in &func.args[args.as_usize()] {
+                    match TargetDesc::reg_class(func.val_ty(a)) {
+                        Some(RegClass::Gp) => {
+                            if is_win64 {
+                                win_pos += 1;
+                            } else if gp_i >= target.gp_args.len() {
+                                stack_n += 1;
                             }
+                            if cfg.reg_hints && scratch.val_hint[a.0 as usize].is_none() {
+                                if let Some(&r) = target.gp_args.get(gp_i) {
+                                    scratch.val_hint[a.0 as usize] = Some(PReg(r));
+                                }
+                            }
+                            gp_i += 1;
                         }
+                        Some(RegClass::Fp) => {
+                            if is_win64 {
+                                win_pos += 1;
+                            } else if fp_i >= target.fp_args.len() {
+                                stack_n += 1;
+                            }
+                            if cfg.reg_hints && scratch.val_hint[a.0 as usize].is_none() {
+                                if let Some(&r) = target.fp_args.get(fp_i) {
+                                    scratch.val_hint[a.0 as usize] = Some(PReg(r));
+                                }
+                            }
+                            fp_i += 1;
+                        }
+                        None => {}
                     }
+                }
+                let call_out = if is_win64 {
+                    win_pos.max(4) * 8
+                } else {
+                    stack_n * 8
+                };
+                if call_out > out.max_out_bytes {
+                    out.max_out_bytes = call_out;
                 }
             }
             if inst.dst != ValueId::NONE {
@@ -523,25 +548,20 @@ fn compute_liveness(
         for bi in 0..nblocks {
             let bs = scratch.block_start[bi];
             let be = scratch.block_end[bi];
+            let base = bi * words;
             for w in 0..words {
-                let mut in_w = scratch.live_in[bi * words + w];
-                while in_w != 0 {
-                    let tz = in_w.trailing_zeros() as usize;
-                    in_w &= in_w - 1;
+                let in_w = scratch.live_in[base + w];
+                let out_w = scratch.live_out[base + w];
+                let mut both = in_w | out_w;
+                while both != 0 {
+                    let tz = both.trailing_zeros() as usize;
+                    let bit = 1u64 << tz;
+                    both &= both - 1;
                     let vi = (w << 6) + tz;
                     if vi < nvals {
                         scratch.val_start[vi] = scratch.val_start[vi].min(bs);
-                        scratch.val_end[vi] = scratch.val_end[vi].max(bs);
-                    }
-                }
-                let mut out_w = scratch.live_out[bi * words + w];
-                while out_w != 0 {
-                    let tz = out_w.trailing_zeros() as usize;
-                    out_w &= out_w - 1;
-                    let vi = (w << 6) + tz;
-                    if vi < nvals {
-                        scratch.val_start[vi] = scratch.val_start[vi].min(bs);
-                        scratch.val_end[vi] = scratch.val_end[vi].max(be);
+                        let ext = if (out_w & bit) != 0 { be } else { bs };
+                        scratch.val_end[vi] = scratch.val_end[vi].max(ext);
                     }
                 }
             }
@@ -555,12 +575,16 @@ fn compute_liveness(
     scratch.has_gp = false;
     scratch.has_fp = false;
     for vi in 0..nvals {
+        let ty = func.value_types[vi];
+        if matches!(ty, IrType::V128(_)) {
+            out.has_v128 = true;
+        }
         let start = scratch.val_start[vi];
         if start == u32::MAX {
             continue;
         }
         let end = scratch.val_end[vi].max(start + 1);
-        let Some(cls) = TargetDesc::reg_class(func.value_types[vi]) else {
+        let Some(cls) = TargetDesc::reg_class(ty) else {
             continue;
         };
         match cls {
@@ -601,7 +625,7 @@ fn run_linear_scan(
         .all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end));
     if !already_sorted {
         out.intervals
-            .sort_by_key(|iv| ((iv.start as u64) << 32) | (iv.end as u64));
+            .sort_unstable_by_key(|iv| ((iv.start as u64) << 32) | (iv.end as u64));
     }
 
     let mut ever_used_gp = 0u64;
@@ -942,54 +966,7 @@ pub fn plan_frame_into(
     out: &mut FramePlan,
 ) {
     let mut off = if alloc.has_calls {
-        let is_win64 = target.arch == TargetArch::X86_64 && cfg!(windows);
-        let mut max_out = if is_win64 { 32u32 } else { 0u32 };
-        for inst in &func.insts {
-            let args = match inst.op {
-                Op::Call { args, .. } | Op::CallRuntime { args, .. } => args,
-                _ => continue,
-            };
-            if is_win64 {
-                let mut pos = 0u32;
-                for &a in &func.args[args.as_usize()] {
-                    if TargetDesc::reg_class(func.val_ty(a)).is_some() {
-                        pos += 1;
-                    }
-                }
-                let bytes = pos.max(4) * 8;
-                if bytes > max_out {
-                    max_out = bytes;
-                }
-            } else {
-                let mut gp_i = 0usize;
-                let mut fp_i = 0usize;
-                let mut stack_n = 0u32;
-                for &a in &func.args[args.as_usize()] {
-                    match TargetDesc::reg_class(func.val_ty(a)) {
-                        Some(RegClass::Gp) => {
-                            if gp_i < target.gp_args.len() {
-                                gp_i += 1;
-                            } else {
-                                stack_n += 1;
-                            }
-                        }
-                        Some(RegClass::Fp) => {
-                            if fp_i < target.fp_args.len() {
-                                fp_i += 1;
-                            } else {
-                                stack_n += 1;
-                            }
-                        }
-                        None => {}
-                    }
-                }
-                let bytes = stack_n * 8;
-                if bytes > max_out {
-                    max_out = bytes;
-                }
-            }
-        }
-        max_out
+        alloc.max_out_bytes
     } else {
         0u32
     };
@@ -1002,15 +979,7 @@ pub fn plan_frame_into(
     }
 
     // Spill slots (8 bytes each, or 16 bytes when V128 values are present).
-    let spill_stride = if func
-        .value_types
-        .iter()
-        .any(|t| matches!(t, IrType::V128(_)))
-    {
-        16u32
-    } else {
-        8u32
-    };
+    let spill_stride = if alloc.has_v128 { 16u32 } else { 8u32 };
     off = (off + spill_stride - 1) & !(spill_stride - 1);
     let spill_base = off;
     off += (alloc.num_spills as u32) * spill_stride;

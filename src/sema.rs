@@ -543,6 +543,7 @@ impl ProgramIndex {
         // Sub-pass 1b: Evaluate top-level `const` items.
         let mut scratch_toks = Tokens::with_capacity(32);
         let mut scratch_ast = AstArena::new();
+        let mut scratch_parser = ParserScratch::new();
         for item in items {
             if let TopItem::Const(c) = item {
                 let ann = c.ty.as_ref().map(|tr| self.resolve_type_ref(tr, diags));
@@ -810,6 +811,7 @@ impl ProgramIndex {
                         hdr.body_span,
                         &mut scratch_toks,
                         &mut scratch_ast,
+                        &mut scratch_parser,
                         diags,
                     );
 
@@ -1179,10 +1181,22 @@ impl ProgramIndex {
     fn recompute_payload_enum_layouts(&mut self) {
         let n = self.types.len();
         for ti in 0..n {
-            let variants_snap = match &self.types[ti].kind {
-                TypeKind::Enum(em) if em.has_payload => em.variants.clone(),
-                _ => continue,
+            // Fast check: skip cloning if no variant payload contains a non-primitive type
+            // whose layout might have changed since `finish_enum`.
+            let needs_recompute = match &self.types[ti].kind {
+                TypeKind::Enum(em) if em.has_payload => em
+                    .variants
+                    .iter()
+                    .any(|v| v.payload.iter().any(|&pty| !pty.is_numeric() && pty != TypeId::BOOL)),
+                _ => false,
             };
+            if !needs_recompute {
+                continue;
+            }
+            let TypeKind::Enum(em) = &self.types[ti].kind else {
+                continue;
+            };
+            let variants_snap = em.variants.clone();
             let mut max_payload_align = 1u32;
             let mut max_payload_size = 0u32;
             let mut is_copy = true;
@@ -1399,18 +1413,31 @@ impl ProgramIndex {
         body_span: Span,
         toks: &mut Tokens,
         ast: &mut AstArena,
+        parser_scratch: &mut ParserScratch,
         diags: &mut DiagBag,
     ) -> Vec<SetFieldSig> {
         let bytes = full_src.as_bytes();
         let mut pos = body_span.start as usize;
         let end = (body_span.end as usize).min(bytes.len());
+        let mut out = Vec::new();
+        let mut seen: Vec<SymId> = Vec::new();
+        let mut body_indent: Option<usize> = None;
 
-        // Zero-lex fast early-out: skip leading whitespace/comments; if the first
-        // non-blank line does not start with `set ` or `set:`, there are no set params.
-        let mut has_set = false;
         while pos < end {
-            while pos < end && matches!(bytes[pos], b' ' | b'\t') {
-                pos += 1;
+            let line_start = pos;
+            let mut col = 0usize;
+            while pos < end {
+                match bytes[pos] {
+                    b' ' => {
+                        col += 1;
+                        pos += 1;
+                    }
+                    b'\t' => {
+                        col += 4;
+                        pos += 1;
+                    }
+                    _ => break,
+                }
             }
             if pos >= end {
                 break;
@@ -1420,103 +1447,216 @@ impl ProgramIndex {
                 pos = if nl < end { nl + 1 } else { end };
                 continue;
             }
-            has_set = pos + 4 <= end
+            let base_col = *body_indent.get_or_insert(col);
+            let is_set_line = pos + 4 <= end
                 && (&bytes[pos..pos + 4] == b"set " || &bytes[pos..pos + 4] == b"set:");
-            break;
-        }
-        if !has_set {
-            return Vec::new();
-        }
+            if !is_set_line {
+                break;
+            }
 
-        ast.clear();
-        let mut tmp_diags = DiagBag::default();
-        let set_range = crate::parser::parse_leading_set_params(
-            full_src,
-            body_span,
-            toks,
-            ast,
-            &mut self.interner,
-            &mut tmp_diags,
-        );
+            let nl = crate::lexer::find_newline(bytes, pos);
+            let line_end = nl.min(end);
 
-        let mut out = Vec::new();
-        let mut seen: Vec<SymId> = Vec::new();
-        let empty_consts = FxHashMap::default();
-        let params: Vec<SetParam> = ast.set_params[set_range.as_usize()].to_vec();
-        for sp in params {
-            match sp {
-                SetParam::Field {
-                    name,
-                    ty,
-                    default_expr,
-                    span,
-                } => {
-                    let fty = self.resolve_type_ref(&ast.type_refs[ty.0 as usize], diags);
-                    let default_val = eval_const_expr(self, ast, default_expr, Some(fty), &empty_consts)
-                        .map(|(_, cv)| cv)
-                        .unwrap_or(ConstVal::Int(0));
-                    if seen.contains(&name) {
-                        diags.error(
-                            span,
-                            "items.fn.set.errors",
-                            "duplicate `set` parameter name",
-                        );
+            // Zero-lex fast path for single-line `set name: Type = literal` (99%+ of `set` clauses).
+            if &bytes[pos..pos + 4] == b"set " {
+                let rest = &full_src[pos + 4..line_end];
+                // Strip trailing `#` comment if any (outside quotes, simple check).
+                let rest_no_comment = if let Some(h) = rest.find('#') {
+                    if !rest[..h].contains('"') {
+                        &rest[..h]
                     } else {
-                        seen.push(name);
-                        out.push(SetFieldSig {
-                            name,
-                            ty: fty,
-                            default_val,
-                            spread_alias: None,
-                            spread_struct: None,
-                        });
+                        rest
                     }
-                }
-                SetParam::Spread {
-                    struct_name,
-                    overrides,
-                    alias,
-                    span,
-                } => {
-                    let Some(&stid) = self.type_by_name.get(&struct_name) else {
-                        continue;
-                    };
-                    let TypeKind::Struct(sm) = self.type_meta(stid).kind.clone() else {
-                        continue;
-                    };
-                    let ov_args = &ast.call_args[overrides.as_usize()];
-                    for sf in &sm.fields {
-                        if seen.contains(&sf.name) {
-                            diags.error(
-                                span,
-                                "items.fn.set.errors",
-                                "duplicate `set` parameter name exposed by spread",
-                            );
-                        } else {
-                            seen.push(sf.name);
-                            let mut default_val = sf.default_val.unwrap_or(ConstVal::Int(0));
-                            if let Some(ov) = ov_args.iter().find(|a| a.name == Some(sf.name)) {
-                                if let Some((_, cv)) = eval_const_expr(
-                                    self,
-                                    ast,
-                                    ov.expr,
-                                    Some(sf.ty),
-                                    &empty_consts,
-                                ) {
-                                    default_val = cv;
+                } else {
+                    rest
+                };
+                let rest_trimmed = rest_no_comment.trim();
+                if !rest_trimmed.starts_with("..") {
+                    if let Some((lhs, rhs)) = rest_trimmed.split_once('=') {
+                        if let Some((name_part, ty_part)) = lhs.split_once(':') {
+                            let fname_str = name_part.trim();
+                            let ty_str = ty_part.trim();
+                            let valid_ident = !fname_str.is_empty()
+                                && fname_str
+                                    .bytes()
+                                    .enumerate()
+                                    .all(|(i, b)| {
+                                        b.is_ascii_alphabetic()
+                                            || b == b'_'
+                                            || (i > 0 && b.is_ascii_digit())
+                                    });
+                            if valid_ident && !ty_str.is_empty() {
+                                if let Some(ty_sym) = self.interner.lookup(ty_str) {
+                                    if let Some(&fty) = self.type_by_name.get(&ty_sym) {
+                                        if let Some(val) = fast_eval_simple_const(rhs, fty) {
+                                            let fname = self.interner.intern(fname_str);
+                                            if seen.contains(&fname) {
+                                                diags.error(
+                                                    Span::new(
+                                                        body_span.file,
+                                                        pos as u32,
+                                                        line_end as u32,
+                                                    ),
+                                                    "items.fn.set.errors",
+                                                    "duplicate `set` parameter name",
+                                                );
+                                            } else {
+                                                seen.push(fname);
+                                                out.push(SetFieldSig {
+                                                    name: fname,
+                                                    ty: fty,
+                                                    default_val: val,
+                                                    spread_alias: None,
+                                                    spread_struct: None,
+                                                });
+                                            }
+                                            pos = if nl < end { nl + 1 } else { end };
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
-                            out.push(SetFieldSig {
-                                name: sf.name,
-                                ty: sf.ty,
-                                default_val,
-                                spread_alias: alias,
-                                spread_struct: Some(stid),
-                            });
                         }
                     }
                 }
             }
+
+            // Fallback for `set:` blocks, `set ..Struct(...)` spreads, or complex expressions:
+            // scan only to the end of the leading `set` region instead of lexing the whole body!
+            let mut set_end = if nl < end { nl + 1 } else { end };
+            let mut scan = set_end;
+            while scan < end {
+                let s_line_start = scan;
+                let mut scol = 0usize;
+                while scan < end {
+                    match bytes[scan] {
+                        b' ' => {
+                            scol += 1;
+                            scan += 1;
+                        }
+                        b'\t' => {
+                            scol += 4;
+                            scan += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if scan >= end {
+                    set_end = end;
+                    break;
+                }
+                let snl = crate::lexer::find_newline(bytes, scan);
+                let next_scan = if snl < end { snl + 1 } else { end };
+                if bytes[scan] == b'\n' || bytes[scan] == b'\r' || bytes[scan] == b'#' {
+                    scan = next_scan;
+                    continue;
+                }
+                if scol > base_col
+                    || (scol == base_col
+                        && scan + 4 <= end
+                        && (&bytes[scan..scan + 4] == b"set "
+                            || &bytes[scan..scan + 4] == b"set:"))
+                {
+                    set_end = next_scan;
+                    scan = next_scan;
+                    continue;
+                }
+                set_end = s_line_start;
+                break;
+            }
+
+            ast.clear();
+            let mut tmp_diags = DiagBag::default();
+            let set_span = Span::new(body_span.file, line_start as u32, set_end as u32);
+            let set_range = crate::parser::parse_leading_set_params(
+                full_src,
+                set_span,
+                toks,
+                ast,
+                parser_scratch,
+                &mut self.interner,
+                &mut tmp_diags,
+            );
+
+            let empty_consts = FxHashMap::default();
+            let params: Vec<SetParam> = ast.set_params[set_range.as_usize()].to_vec();
+            for sp in params {
+                match sp {
+                    SetParam::Field {
+                        name,
+                        ty,
+                        default_expr,
+                        span,
+                    } => {
+                        let fty = self.resolve_type_ref(&ast.type_refs[ty.0 as usize], diags);
+                        let default_val =
+                            eval_const_expr(self, ast, default_expr, Some(fty), &empty_consts)
+                                .map(|(_, cv)| cv)
+                                .unwrap_or(ConstVal::Int(0));
+                        if seen.contains(&name) {
+                            diags.error(
+                                span,
+                                "items.fn.set.errors",
+                                "duplicate `set` parameter name",
+                            );
+                        } else {
+                            seen.push(name);
+                            out.push(SetFieldSig {
+                                name,
+                                ty: fty,
+                                default_val,
+                                spread_alias: None,
+                                spread_struct: None,
+                            });
+                        }
+                    }
+                    SetParam::Spread {
+                        struct_name,
+                        overrides,
+                        alias,
+                        span,
+                    } => {
+                        let Some(&stid) = self.type_by_name.get(&struct_name) else {
+                            continue;
+                        };
+                        let TypeKind::Struct(sm) = self.type_meta(stid).kind.clone() else {
+                            continue;
+                        };
+                        let ov_args = &ast.call_args[overrides.as_usize()];
+                        for sf in &sm.fields {
+                            if seen.contains(&sf.name) {
+                                diags.error(
+                                    span,
+                                    "items.fn.set.errors",
+                                    "duplicate `set` parameter name exposed by spread",
+                                );
+                            } else {
+                                seen.push(sf.name);
+                                let mut default_val = sf.default_val.unwrap_or(ConstVal::Int(0));
+                                if let Some(ov) = ov_args.iter().find(|a| a.name == Some(sf.name)) {
+                                    if let Some((_, cv)) = eval_const_expr(
+                                        self,
+                                        ast,
+                                        ov.expr,
+                                        Some(sf.ty),
+                                        &empty_consts,
+                                    ) {
+                                        default_val = cv;
+                                    }
+                                }
+                                out.push(SetFieldSig {
+                                    name: sf.name,
+                                    ty: sf.ty,
+                                    default_val,
+                                    spread_alias: alias,
+                                    spread_struct: Some(stid),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            break;
         }
         out
     }
@@ -3527,8 +3667,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn resolve_local_type_ref(&mut self, tid: TypeRefId) -> TypeId {
-        let tr = self.ast.type_ref(tid).clone();
-        self.resolve_local_type_ref_node(&tr)
+        let tr = self.ast.type_ref(tid);
+        self.resolve_local_type_ref_node(tr)
     }
 
     fn resolve_local_type_ref_node(&mut self, tr: &TypeRef) -> TypeId {
@@ -7692,7 +7832,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DistinctInit(tid);
                     return tid;
                 }
-                if let TypeKind::Struct(sm) = self.index.type_meta(tid).kind.clone() {
+                if let TypeKind::Struct(sm) = &self.index.type_meta(tid).kind {
                     let named = arg_list.iter().any(|a| a.name.is_some());
                     if matches!(spread, Some(StructSpread::Base(_))) {
                         for a in arg_list {
@@ -8489,7 +8629,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn bind_pattern(&mut self, pid: PatId, scrutinee_ty: TypeId) {
-        let pat = self.ast.pat(pid).clone();
+        let pat = self.ast.pat(pid);
         match pat.kind {
             PatKind::Ident(sym) => {
                 let lid = LocalId(self.out.locals.len() as u32);

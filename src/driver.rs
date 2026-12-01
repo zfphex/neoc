@@ -321,7 +321,7 @@ fn compile_parallel_chunks(
                     let mut local_interner = LocalInterner::new(&index_ref.interner);
                     let est_fns = num_fns.div_ceil(workers);
                     let mut chunk = WorkerCodeChunk {
-                        code: Vec::with_capacity(est_fns * 1024),
+                        code: Vec::with_capacity(est_fns * 2048),
                         fn_offsets: Vec::with_capacity(est_fns),
                         relocs: Vec::with_capacity(est_fns),
                         rodata: Vec::new(),

@@ -975,6 +975,8 @@ pub fn emit_x64_with_mode(
             used_callee_gp: Vec::new(),
             used_callee_fp: Vec::new(),
             has_calls: alloc.has_calls,
+            has_v128: alloc.has_v128,
+            max_out_bytes: alloc.max_out_bytes,
         };
         let cur_alloc = if is_pre_prologue { &view_alloc } else { alloc };
 

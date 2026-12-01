@@ -1071,9 +1071,11 @@ pub fn parse_leading_set_params<I: SymInterner>(
     body_span: Span,
     toks: &mut Tokens,
     arena: &mut AstArena,
+    scratch: &mut ParserScratch,
     interner: &mut I,
     diags: &mut DiagBag,
 ) -> IdRange {
+    scratch.clear();
     lex_slice(
         full_src,
         body_span.start,
@@ -1083,14 +1085,13 @@ pub fn parse_leading_set_params<I: SymInterner>(
         toks,
         diags,
     );
-    let mut scratch = ParserScratch::default();
     let mut p = BodyParser {
         toks,
         src: full_src,
         file: body_span.file,
         pos: 0,
         arena,
-        scratch: &mut scratch,
+        scratch,
         interner,
         diags,
     };
