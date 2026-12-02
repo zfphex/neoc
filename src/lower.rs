@@ -1646,17 +1646,36 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     if t.is_wildcard {
                         continue;
                     }
-                    if let Some((idx, _)) = self
-                        .typed
-                        .locals
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(_, l)| l.name == t.name && l.span == t.span)
-                    {
-                        if let Some(&v) = rhs_vals.get(i) {
-                            let v = self.coerce_value(v, self.typed.locals[idx].ty);
-                            self.local_vals[idx] = v;
+                    let Some(lid) = self.typed.multi_target_locals[targets.start as usize + i]
+                    else {
+                        continue;
+                    };
+                    if let Some(&v) = rhs_vals.get(i) {
+                        let idx = lid.0 as usize;
+                        let dst_ty = self.typed.locals[idx].ty;
+                        let is_new = self.local_vals[idx] == ValueId::NONE;
+                        let v = self.coerce_value(v, dst_ty);
+                        if !is_new && !self.tmeta(dst_ty).is_copy {
+                            self.emit_drop_local(lid);
+                        }
+                        self.local_vals[idx] = v;
+                        self.local_live[idx] = true;
+                        if is_new {
+                            self.register_local_drop(lid);
+                        } else if let Some(slot) = self.drop_flag_slots[idx] {
+                            let fptr = self
+                                .ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                            let one = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr: fptr,
+                                    offset: 0,
+                                    val: one,
+                                },
+                            );
                         }
                     }
                 }
@@ -11629,6 +11648,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                     }
                 }
+                StmtKind::MultiAssign { targets, .. } => {
+                    for &mlid in &self.typed.multi_target_locals[targets.as_usize()] {
+                        if let Some(lid) = mlid {
+                            if lid.0 < 64 {
+                                *mask |= 1u64 << lid.0;
+                            } else {
+                                self.mutated_buf.push(lid);
+                            }
+                        }
+                    }
+                }
                 StmtKind::LoopInfinite { body }
                 | StmtKind::LoopCond { body, .. }
                 | StmtKind::LoopFor { body, .. } => {
@@ -12024,6 +12054,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             StmtKind::VarDecl { .. } | StmtKind::Assign { .. } => {
                 if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
                     out.push(lid);
+                }
+            }
+            StmtKind::MultiAssign { targets, .. } => {
+                for &mlid in &self.typed.multi_target_locals[targets.as_usize()] {
+                    if let Some(lid) = mlid {
+                        out.push(lid);
+                    }
                 }
             }
             StmtKind::LoopInfinite { body }

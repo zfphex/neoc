@@ -4137,6 +4137,7 @@ pub struct TypedBody {
     pub call_targets: Vec<ResolvedCall>,
     pub field_targets: Vec<ResolvedField>,
     pub stmt_locals: Vec<Option<LocalId>>,
+    pub multi_target_locals: Vec<Option<LocalId>>,
     pub locals: Vec<LocalInfo>,
     /// Body-local composite types synthesized without mutating `ProgramIndex`.
     pub extra_types: Vec<TypeMeta>,
@@ -4163,6 +4164,7 @@ impl TypedBody {
         self.call_targets.clear();
         self.field_targets.clear();
         self.stmt_locals.clear();
+        self.multi_target_locals.clear();
         self.locals.clear();
         self.extra_types.clear();
         self.pipeline_batches.clear();
@@ -4305,6 +4307,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
     out.field_targets
         .resize(ast.exprs.len(), ResolvedField::None);
     out.stmt_locals.resize(ast.stmts.len(), None);
+    out.multi_target_locals.resize(ast.multi_targets.len(), None);
 
     let sig = &index.fns[fn_id.0 as usize];
 
@@ -5985,6 +5988,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let mut rhs_types = Vec::new();
                 if vlist.len() == 1 && tlist.len() > 1 {
                     let vt = self.check_expr(vlist[0], None);
+                    self.consume_expr(vlist[0]);
                     if let TypeKind::Tuple(elems) = &self.tmeta(vt).kind {
                         rhs_types.extend_from_slice(elems);
                     } else {
@@ -5995,8 +5999,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                 } else {
-                    for &ve in &vlist {
-                        rhs_types.push(self.check_expr(ve, None));
+                    for (i, &ve) in vlist.iter().enumerate() {
+                        let expected = tlist.get(i).and_then(|t| {
+                            if t.is_wildcard {
+                                None
+                            } else if let Some(tr) = t.ty {
+                                Some(self.resolve_local_type_ref(tr))
+                            } else if !t.is_mut {
+                                self.lookup_local(t.name)
+                                    .map(|lid| self.out.locals[lid.0 as usize].ty)
+                            } else {
+                                None
+                            }
+                        });
+                        rhs_types.push(self.check_expr(ve, expected));
+                        self.consume_expr(ve);
                     }
                 }
                 if !rhs_types.is_empty() && rhs_types.len() != tlist.len() {
@@ -6015,9 +6032,45 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         continue;
                     }
                     let inferred = rhs_types.get(i).copied().unwrap_or(TypeId::ERROR);
+                    if !t.is_mut && t.ty.is_none() {
+                        if let Some(lid) = self.lookup_local(t.name) {
+                            let info = self.out.locals[lid.0 as usize];
+                            if !info.is_mut {
+                                self.diags.error(
+                                    t.span,
+                                    "stmt.var.immutable",
+                                    "cannot assign to immutable binding (declare with `mut`)",
+                                );
+                            }
+                            self.check_borrow_conflict(lid, FieldPath::EMPTY, true, t.span);
+                            if self.track_accesses {
+                                self.accesses.push((lid, 0, u64::MAX));
+                            }
+                            if !self.types_compatible(inferred, info.ty) {
+                                self.diags.error(
+                                    t.span,
+                                    "types.prim.widening",
+                                    format!("cannot assign {:?} to {:?}", inferred, info.ty),
+                                );
+                            }
+                            let prev_state = self.move_states[lid.0 as usize];
+                            self.move_states[lid.0 as usize] = MoveState::Live;
+                            if !self.tmeta(info.ty).is_copy
+                                && (lid.0 < self.loop_local_mark
+                                    || prev_state == MoveState::MaybeMoved)
+                            {
+                                self.out.locals[lid.0 as usize].needs_drop_flag = true;
+                            }
+                            self.out.multi_target_locals[targets.start as usize + i] = Some(lid);
+                            continue;
+                        }
+                    }
                     let final_ty =
                         t.ty.map(|tr| self.resolve_local_type_ref(tr))
                             .unwrap_or(inferred);
+                    if !self.tmeta(final_ty).is_copy {
+                        self.has_non_copy = true;
+                    }
                     let lid = LocalId(self.out.locals.len() as u32);
                     self.out.locals.push(LocalInfo {
                         name: t.name,
@@ -6029,6 +6082,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         span: t.span,
                     });
                     self.move_states.push(MoveState::Live);
+                    self.out.multi_target_locals[targets.start as usize + i] = Some(lid);
                     self.scopes.push((t.name, lid));
                 }
                 TypeId::VOID
