@@ -59,6 +59,7 @@ pub struct CodeBuf {
     labels: Vec<Option<u32>>,
     fixups: Vec<Fixup>,
     relocs: Vec<Reloc>,
+    asm: Option<String>,
 }
 
 impl CodeBuf {
@@ -71,6 +72,46 @@ impl CodeBuf {
         self.labels.clear();
         self.fixups.clear();
         self.relocs.clear();
+        if let Some(s) = &mut self.asm {
+            s.clear();
+        }
+    }
+
+    /// Enables assembly text recording on this buffer (retained across `clear()`).
+    pub fn enable_asm(&mut self) {
+        if self.asm.is_none() {
+            self.asm = Some(String::with_capacity(512));
+        }
+    }
+
+    #[inline(always)]
+    pub fn asm_enabled(&self) -> bool {
+        self.asm.is_some()
+    }
+
+    #[inline]
+    pub fn asm(&self) -> Option<&str> {
+        self.asm.as_deref()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn push_asm(&mut self, args: std::fmt::Arguments<'_>) {
+        if let Some(s) = &mut self.asm {
+            use std::fmt::Write;
+            let _ = s.write_str("    ");
+            let _ = s.write_fmt(args);
+            s.push('\n');
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn push_asm_label(&mut self, label: Label) {
+        if let Some(s) = &mut self.asm {
+            use std::fmt::Write;
+            let _ = writeln!(s, ".L{}:", label.0);
+        }
     }
 
     #[inline]
@@ -128,6 +169,9 @@ impl CodeBuf {
         let slot = &mut self.labels[label.0 as usize];
         assert!(slot.is_none(), "label {:?} bound more than once", label);
         *slot = Some(self.bytes.len() as u32);
+        if self.asm_enabled() {
+            self.push_asm_label(label);
+        }
     }
 
     pub fn add_fixup(&mut self, offset: u32, label: Label, kind: FixupKind) {

@@ -1,4 +1,4 @@
-//! CLI entry point for `neoc` (`run`, `build`, `check`, `lsp`, `--opt=...`, `--profile=...`, `--target=...`).
+//! CLI entry point for `neoc` (`run`, `build`, `check`, `test`, `asm`, `lsp`, `--opt=...`, `--profile=...`, `--target=...`).
 
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
 use neoc::driver::{compile_file, run_compiled_tests};
@@ -6,6 +6,7 @@ use neoc::link::{emit_macho_64_with_runtime, emit_pe_64, jit::JitMemory};
 use neoc::lsp::LspServer;
 use std::env;
 use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process;
 
@@ -13,13 +14,13 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc [run|build|check|test|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [-o OUT]"
+            "Usage: neoc [run|build|check|test|asm|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [--fn=NAME] [-o OUT]"
         );
         process::exit(1);
     }
 
     let (cmd, mut i) = match args[0].as_str() {
-        c @ ("run" | "build" | "check" | "test" | "lsp") => (c, 1),
+        c @ ("run" | "build" | "check" | "test" | "asm" | "lsp") => (c, 1),
         _ => ("run", 0),
     };
     if cmd == "lsp" {
@@ -33,11 +34,15 @@ fn main() {
     let mut out_path: Option<String> = None;
     let mut format_override: Option<String> = None;
     let mut runtime_lib_override: Option<String> = None;
+    let mut fn_filter: Option<String> = None;
     let mut opts = CompileOptions::default();
     if cmd == "build" {
         opts.aot = true;
     } else if cmd == "test" {
         opts.test_mode = true;
+    } else if cmd == "asm" {
+        opts.aot = true;
+        opts.emit_asm = true;
     }
 
     while i < args.len() {
@@ -80,6 +85,8 @@ fn main() {
             format_override = Some(fmt.to_string());
         } else if let Some(rt) = a.strip_prefix("--runtime-lib=") {
             runtime_lib_override = Some(rt.to_string());
+        } else if let Some(f) = a.strip_prefix("--fn=") {
+            fn_filter = Some(f.to_string());
         } else if a == "-o" && i + 1 < args.len() {
             i += 1;
             out_path = Some(args[i].clone());
@@ -215,8 +222,50 @@ fn main() {
                 bin.len()
             );
         }
+        "asm" => {
+            let write_all = |w: &mut dyn Write| -> io::Result<()> {
+                let mut matched = false;
+                for (name, body) in &prog.asm_funcs {
+                    if let Some(filter) = fn_filter.as_deref() {
+                        if name != filter {
+                            continue;
+                        }
+                    }
+                    if matched {
+                        writeln!(w)?;
+                    }
+                    writeln!(w, "{name}:")?;
+                    w.write_all(body.as_bytes())?;
+                    matched = true;
+                }
+                if !matched {
+                    if let Some(filter) = fn_filter.as_deref() {
+                        eprintln!("error: no function named `{filter}`");
+                        process::exit(1);
+                    }
+                }
+                Ok(())
+            };
+            if let Some(out_file) = out_path {
+                let mut buf = Vec::new();
+                let _ = write_all(&mut buf);
+                fs::write(&out_file, &buf).unwrap_or_else(|e| {
+                    eprintln!("error writing `{out_file}`: {e}");
+                    process::exit(1);
+                });
+            } else {
+                let stdout = io::stdout();
+                let mut w = BufWriter::new(stdout.lock());
+                if let Err(e) = write_all(&mut w).and_then(|()| w.flush()) {
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        eprintln!("error writing stdout: {e}");
+                        process::exit(1);
+                    }
+                }
+            }
+        }
         other => {
-            eprintln!("error: unknown command `{other}` (expected `run`, `build`, or `check`)");
+            eprintln!("error: unknown command `{other}` (expected `run`, `build`, `check`, `test`, `asm`, or `lsp`)");
             process::exit(1);
         }
     }

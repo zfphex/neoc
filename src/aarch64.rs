@@ -47,6 +47,47 @@ impl Gpr {
         debug_assert!(self.0 < 32);
         self.0 as u32
     }
+
+    #[inline]
+    pub const fn name(self, is_64: bool) -> &'static str {
+        const X: [&str; 32] = [
+            "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+            "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+            "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23",
+            "x24", "x25", "x26", "x27", "x28", "fp", "lr", "xzr",
+        ];
+        const W: [&str; 32] = [
+            "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7",
+            "w8", "w9", "w10", "w11", "w12", "w13", "w14", "w15",
+            "w16", "w17", "w18", "w19", "w20", "w21", "w22", "w23",
+            "w24", "w25", "w26", "w27", "w28", "w29", "w30", "wzr",
+        ];
+        if is_64 { X[self.0 as usize] } else { W[self.0 as usize] }
+    }
+
+    #[inline]
+    pub const fn sp_name(self, is_64: bool) -> &'static str {
+        if self.0 == 31 {
+            if is_64 { "sp" } else { "wsp" }
+        } else {
+            self.name(is_64)
+        }
+    }
+
+    #[inline]
+    pub const fn x(self) -> &'static str {
+        self.name(true)
+    }
+
+    #[inline]
+    pub const fn sp(self) -> &'static str {
+        self.sp_name(true)
+    }
+
+    #[inline]
+    pub const fn w(self) -> &'static str {
+        self.name(false)
+    }
 }
 
 /// Scalar / vector floating-point register `V0..=V31` (`S`/`D`/`Q`).
@@ -67,6 +108,45 @@ impl Fpr {
     pub const fn enc(self) -> u32 {
         debug_assert!(self.0 < 32);
         self.0 as u32
+    }
+
+    #[inline]
+    pub const fn sd(self, is_f64: bool) -> &'static str {
+        const S: [&str; 32] = [
+            "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+            "s8", "s9", "s10", "s11", "s12", "s13", "s14", "s15",
+            "s16", "s17", "s18", "s19", "s20", "s21", "s22", "s23",
+            "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31",
+        ];
+        const D: [&str; 32] = [
+            "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
+            "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15",
+            "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23",
+            "d24", "d25", "d26", "d27", "d28", "d29", "d30", "d31",
+        ];
+        if is_f64 { D[self.0 as usize] } else { S[self.0 as usize] }
+    }
+
+    #[inline]
+    pub const fn q(self) -> &'static str {
+        const Q: [&str; 32] = [
+            "q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7",
+            "q8", "q9", "q10", "q11", "q12", "q13", "q14", "q15",
+            "q16", "q17", "q18", "q19", "q20", "q21", "q22", "q23",
+            "q24", "q25", "q26", "q27", "q28", "q29", "q30", "q31",
+        ];
+        Q[self.0 as usize]
+    }
+
+    #[inline]
+    pub const fn v(self) -> &'static str {
+        const V: [&str; 32] = [
+            "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+            "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+            "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+            "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+        ];
+        V[self.0 as usize]
     }
 }
 
@@ -102,6 +182,28 @@ impl Cond {
             Cond::Le => Cond::Gt,
         }
     }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        arm64_cond_bits_name(self as u32)
+    }
+}
+
+#[inline]
+const fn arm64_cond_bits_name(bits: u32) -> &'static str {
+    const NAMES: [&str; 16] = [
+        "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc",
+        "hi", "ls", "ge", "lt", "gt", "le", "al", "nv",
+    ];
+    NAMES[(bits & 0xF) as usize]
+}
+
+macro_rules! asm {
+    ($enc:expr, $($arg:tt)*) => {
+        if $enc.buf.asm_enabled() {
+            $enc.buf.push_asm(format_args!($($arg)*));
+        }
+    };
 }
 
 /// Pure AArch64 instruction emitter writing 32-bit LE words into a `CodeBuf`.
@@ -129,39 +231,52 @@ impl<'a> Arm64Enc<'a> {
 
     pub fn add(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x0B00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "add {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     pub fn adds(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x2B00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "adds {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     pub fn sub(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x4B00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        if rn == Gpr::XZR {
+            asm!(self, "neg {}, {}", rd.name(is_64), rm.name(is_64));
+        } else {
+            asm!(self, "sub {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
+        }
     }
 
     pub fn subs(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x6B00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "subs {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     pub fn smull(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(0x9B20_7C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "smull {}, {}, {}", rd.x(), rn.w(), rm.w());
     }
 
     pub fn umull(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(0x9BA0_7C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "umull {}, {}, {}", rd.x(), rn.w(), rm.w());
     }
 
     pub fn smulh(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(0x9B40_7C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "smulh {}, {}, {}", rd.x(), rn.x(), rm.x());
     }
 
     pub fn umulh(&mut self, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(0x9BC0_7C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "umulh {}, {}, {}", rd.x(), rn.x(), rm.x());
     }
 
     /// `B.<cond> +imm_words*4` (raw 4-bit ARM64 condition code, e.g., `0x7` = VC, `0x3` = CC, `0x2` = CS, `0x0` = EQ).
     pub fn b_cond_raw_imm(&mut self, cond_bits: u32, imm_words: i32) {
         self.emit(0x5400_0000 | (((imm_words as u32) & 0x7_FFFF) << 5) | (cond_bits & 0xF));
+        asm!(self, "b.{} #{:+}", arm64_cond_bits_name(cond_bits), imm_words * 4);
     }
 
     /// `CBZ <reg>, +imm_words*4`
@@ -169,11 +284,13 @@ impl<'a> Arm64Enc<'a> {
         self.emit(
             Self::sf(is_64) | 0x3400_0000 | (((imm_words as u32) & 0x7_FFFF) << 5) | rt.enc(),
         );
+        asm!(self, "cbz {}, #{:+}", rt.name(is_64), imm_words * 4);
     }
 
     /// `CMP Xn, Xm, ASR #63`
     pub fn cmp_asr63(&mut self, rn: Gpr, rm: Gpr) {
         self.emit(0xEB80_FC1F | (rm.enc() << 16) | (rn.enc() << 5));
+        asm!(self, "cmp {}, {}, asr #63", rn.x(), rm.x());
     }
 
     pub fn neg(&mut self, is_64: bool, rd: Gpr, rm: Gpr) {
@@ -184,6 +301,7 @@ impl<'a> Arm64Enc<'a> {
         self.emit(
             Self::sf(is_64) | 0x6B00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | Gpr::XZR.enc(),
         );
+        asm!(self, "cmp {}, {}", rn.name(is_64), rm.name(is_64));
     }
 
     pub fn madd(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr, ra: Gpr) {
@@ -195,6 +313,11 @@ impl<'a> Arm64Enc<'a> {
                 | (rn.enc() << 5)
                 | rd.enc(),
         );
+        if ra == Gpr::XZR {
+            asm!(self, "mul {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
+        } else {
+            asm!(self, "madd {}, {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64), ra.name(is_64));
+        }
     }
 
     pub fn msub(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr, ra: Gpr) {
@@ -206,6 +329,7 @@ impl<'a> Arm64Enc<'a> {
                 | (rn.enc() << 5)
                 | rd.enc(),
         );
+        asm!(self, "msub {}, {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64), ra.name(is_64));
     }
 
     pub fn mul(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
@@ -214,22 +338,31 @@ impl<'a> Arm64Enc<'a> {
 
     pub fn sdiv(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x1AC0_0C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "sdiv {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     pub fn udiv(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x1AC0_0800 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "udiv {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     pub fn and(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x0A00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "and {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     pub fn orr(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x2A00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        if rn == Gpr::XZR {
+            asm!(self, "mov {}, {}", rd.name(is_64), rm.name(is_64));
+        } else {
+            asm!(self, "orr {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
+        }
     }
 
     pub fn eor(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x4A00_0000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "eor {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     pub fn mvn(&mut self, is_64: bool, rd: Gpr, rm: Gpr) {
@@ -237,18 +370,22 @@ impl<'a> Arm64Enc<'a> {
         self.emit(
             Self::sf(is_64) | 0x2A20_0000 | (rm.enc() << 16) | (Gpr::XZR.enc() << 5) | rd.enc(),
         );
+        asm!(self, "mvn {}, {}", rd.name(is_64), rm.name(is_64));
     }
 
     pub fn lslv(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x1AC0_2000 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "lsl {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     pub fn lsrv(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x1AC0_2400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "lsr {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     pub fn asrv(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr) {
         self.emit(Self::sf(is_64) | 0x1AC0_2800 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "asr {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64));
     }
 
     /// `mov rd, rm` (handles `SP` safely via `add rd, rm, #0` when either is `SP`).
@@ -273,6 +410,13 @@ impl<'a> Arm64Enc<'a> {
                 | (rn.enc() << 5)
                 | rd.enc(),
         );
+        if shift12 {
+            asm!(self, "add {}, {}, #{}, lsl #12", rd.sp_name(is_64), rn.sp_name(is_64), imm12);
+        } else if imm12 == 0 && (rd == Gpr::SP || rn == Gpr::SP) {
+            asm!(self, "mov {}, {}", rd.sp_name(is_64), rn.sp_name(is_64));
+        } else {
+            asm!(self, "add {}, {}, #{}", rd.sp_name(is_64), rn.sp_name(is_64), imm12);
+        }
     }
 
     pub fn sub_imm(&mut self, is_64: bool, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool) {
@@ -286,6 +430,11 @@ impl<'a> Arm64Enc<'a> {
                 | (rn.enc() << 5)
                 | rd.enc(),
         );
+        if shift12 {
+            asm!(self, "sub {}, {}, #{}, lsl #12", rd.sp_name(is_64), rn.sp_name(is_64), imm12);
+        } else {
+            asm!(self, "sub {}, {}, #{}", rd.sp_name(is_64), rn.sp_name(is_64), imm12);
+        }
     }
 
     pub fn adds_imm(&mut self, is_64: bool, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool) {
@@ -299,6 +448,11 @@ impl<'a> Arm64Enc<'a> {
                 | (rn.enc() << 5)
                 | rd.enc(),
         );
+        if shift12 {
+            asm!(self, "adds {}, {}, #{}, lsl #12", rd.name(is_64), rn.sp_name(is_64), imm12);
+        } else {
+            asm!(self, "adds {}, {}, #{}", rd.name(is_64), rn.sp_name(is_64), imm12);
+        }
     }
 
     pub fn subs_imm(&mut self, is_64: bool, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool) {
@@ -312,6 +466,11 @@ impl<'a> Arm64Enc<'a> {
                 | (rn.enc() << 5)
                 | rd.enc(),
         );
+        if shift12 {
+            asm!(self, "subs {}, {}, #{}, lsl #12", rd.name(is_64), rn.sp_name(is_64), imm12);
+        } else {
+            asm!(self, "subs {}, {}, #{}", rd.name(is_64), rn.sp_name(is_64), imm12);
+        }
     }
 
     pub fn cmp_imm(&mut self, is_64: bool, rn: Gpr, imm12: u16) {
@@ -323,6 +482,7 @@ impl<'a> Arm64Enc<'a> {
                 | (rn.enc() << 5)
                 | Gpr::XZR.enc(),
         );
+        asm!(self, "cmp {}, #{}", rn.sp_name(is_64), imm12);
     }
 
     pub fn movz(&mut self, is_64: bool, rd: Gpr, imm16: u16, hw: u8) {
@@ -330,6 +490,11 @@ impl<'a> Arm64Enc<'a> {
         self.emit(
             Self::sf(is_64) | 0x5280_0000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.enc(),
         );
+        if hw == 0 {
+            asm!(self, "movz {}, #0x{:x}", rd.name(is_64), imm16);
+        } else {
+            asm!(self, "movz {}, #0x{:x}, lsl #{}", rd.name(is_64), imm16, hw as u32 * 16);
+        }
     }
 
     pub fn movn(&mut self, is_64: bool, rd: Gpr, imm16: u16, hw: u8) {
@@ -337,6 +502,11 @@ impl<'a> Arm64Enc<'a> {
         self.emit(
             Self::sf(is_64) | 0x1280_0000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.enc(),
         );
+        if hw == 0 {
+            asm!(self, "movn {}, #0x{:x}", rd.name(is_64), imm16);
+        } else {
+            asm!(self, "movn {}, #0x{:x}, lsl #{}", rd.name(is_64), imm16, hw as u32 * 16);
+        }
     }
 
     pub fn movk(&mut self, is_64: bool, rd: Gpr, imm16: u16, hw: u8) {
@@ -344,6 +514,11 @@ impl<'a> Arm64Enc<'a> {
         self.emit(
             Self::sf(is_64) | 0x7280_0000 | ((hw as u32) << 21) | ((imm16 as u32) << 5) | rd.enc(),
         );
+        if hw == 0 {
+            asm!(self, "movk {}, #0x{:x}", rd.name(is_64), imm16);
+        } else {
+            asm!(self, "movk {}, #0x{:x}, lsl #{}", rd.name(is_64), imm16, hw as u32 * 16);
+        }
     }
 
     /// Materializes an arbitrary 64-bit constant in the minimum number of
@@ -404,6 +579,7 @@ impl<'a> Arm64Enc<'a> {
                 | (Gpr::XZR.enc() << 5)
                 | rd.enc(),
         );
+        asm!(self, "cset {}, {}", rd.name(is_64), cond.name());
     }
 
     pub fn csel(&mut self, is_64: bool, rd: Gpr, rn: Gpr, rm: Gpr, cond: Cond) {
@@ -415,6 +591,7 @@ impl<'a> Arm64Enc<'a> {
                 | (rn.enc() << 5)
                 | rd.enc(),
         );
+        asm!(self, "csel {}, {}, {}, {}", rd.name(is_64), rn.name(is_64), rm.name(is_64), cond.name());
     }
 
     // --- Memory (loads, stores, pairs) ---
@@ -433,6 +610,16 @@ impl<'a> Arm64Enc<'a> {
         self.emit(
             ((size_log2 as u32) << 30) | 0x3940_0000 | (imm12 << 10) | (rn.enc() << 5) | rt.enc(),
         );
+        let mn = match size_log2 {
+            0 => "ldrb",
+            1 => "ldrh",
+            _ => "ldr",
+        };
+        if offset_bytes == 0 {
+            asm!(self, "{mn} {}, [{}]", rt.name(size_log2 == 3), rn.sp());
+        } else {
+            asm!(self, "{mn} {}, [{}, #{}]", rt.name(size_log2 == 3), rn.sp(), offset_bytes);
+        }
     }
 
     /// Unsigned-offset store: `str{b,h,w,x} rt, [rn, #offset_bytes]`.
@@ -448,30 +635,52 @@ impl<'a> Arm64Enc<'a> {
         self.emit(
             ((size_log2 as u32) << 30) | 0x3900_0000 | (imm12 << 10) | (rn.enc() << 5) | rt.enc(),
         );
+        let mn = match size_log2 {
+            0 => "strb",
+            1 => "strh",
+            _ => "str",
+        };
+        if offset_bytes == 0 {
+            asm!(self, "{mn} {}, [{}]", rt.name(size_log2 == 3), rn.sp());
+        } else {
+            asm!(self, "{mn} {}, [{}, #{}]", rt.name(size_log2 == 3), rn.sp(), offset_bytes);
+        }
     }
 
     /// `stp rt, rt2, [rn, #imm_bytes]!` (64-bit pre-indexed).
     pub fn stp_pre(&mut self, rt: Gpr, rt2: Gpr, rn: Gpr, imm_bytes: i16) {
         let imm7 = encode_pair_imm7(imm_bytes);
         self.emit(0xA980_0000 | (imm7 << 15) | (rt2.enc() << 10) | (rn.enc() << 5) | rt.enc());
+        asm!(self, "stp {}, {}, [{}, #{}]!", rt.x(), rt2.x(), rn.sp(), imm_bytes);
     }
 
     /// `ldp rt, rt2, [rn], #imm_bytes` (64-bit post-indexed).
     pub fn ldp_post(&mut self, rt: Gpr, rt2: Gpr, rn: Gpr, imm_bytes: i16) {
         let imm7 = encode_pair_imm7(imm_bytes);
         self.emit(0xA8C0_0000 | (imm7 << 15) | (rt2.enc() << 10) | (rn.enc() << 5) | rt.enc());
+        asm!(self, "ldp {}, {}, [{}], #{}", rt.x(), rt2.x(), rn.sp(), imm_bytes);
     }
 
     /// `stp rt, rt2, [rn, #imm_bytes]` (64-bit signed offset).
     pub fn stp_off(&mut self, rt: Gpr, rt2: Gpr, rn: Gpr, imm_bytes: i16) {
         let imm7 = encode_pair_imm7(imm_bytes);
         self.emit(0xA900_0000 | (imm7 << 15) | (rt2.enc() << 10) | (rn.enc() << 5) | rt.enc());
+        if imm_bytes == 0 {
+            asm!(self, "stp {}, {}, [{}]", rt.x(), rt2.x(), rn.sp());
+        } else {
+            asm!(self, "stp {}, {}, [{}, #{}]", rt.x(), rt2.x(), rn.sp(), imm_bytes);
+        }
     }
 
     /// `ldp rt, rt2, [rn, #imm_bytes]` (64-bit signed offset).
     pub fn ldp_off(&mut self, rt: Gpr, rt2: Gpr, rn: Gpr, imm_bytes: i16) {
         let imm7 = encode_pair_imm7(imm_bytes);
         self.emit(0xA940_0000 | (imm7 << 15) | (rt2.enc() << 10) | (rn.enc() << 5) | rt.enc());
+        if imm_bytes == 0 {
+            asm!(self, "ldp {}, {}, [{}]", rt.x(), rt2.x(), rn.sp());
+        } else {
+            asm!(self, "ldp {}, {}, [{}, #{}]", rt.x(), rt2.x(), rn.sp(), imm_bytes);
+        }
     }
 
     // --- Control Flow ---
@@ -480,12 +689,14 @@ impl<'a> Arm64Enc<'a> {
         let off = self.buf.len() as u32;
         self.emit(0x1400_0000);
         self.buf.add_fixup(off, label, FixupKind::Arm64B26);
+        asm!(self, "b .L{}", label.0);
     }
 
     pub fn b_cond(&mut self, cond: Cond, label: Label) {
         let off = self.buf.len() as u32;
         self.emit(0x5400_0000 | (cond as u32));
         self.buf.add_fixup(off, label, FixupKind::Arm64B19);
+        asm!(self, "b.{} .L{}", cond.name(), label.0);
     }
 
     #[inline]
@@ -493,24 +704,28 @@ impl<'a> Arm64Enc<'a> {
         let off = self.buf.len() as u32;
         self.emit(0x5400_0000 | (cond_bits & 0xF));
         self.buf.add_fixup(off, label, FixupKind::Arm64B19);
+        asm!(self, "b.{} .L{}", arm64_cond_bits_name(cond_bits), label.0);
     }
 
     pub fn cbz(&mut self, is_64: bool, rt: Gpr, label: Label) {
         let off = self.buf.len() as u32;
         self.emit(Self::sf(is_64) | 0x3400_0000 | rt.enc());
         self.buf.add_fixup(off, label, FixupKind::Arm64B19);
+        asm!(self, "cbz {}, .L{}", rt.name(is_64), label.0);
     }
 
     pub fn cbnz(&mut self, is_64: bool, rt: Gpr, label: Label) {
         let off = self.buf.len() as u32;
         self.emit(Self::sf(is_64) | 0x3500_0000 | rt.enc());
         self.buf.add_fixup(off, label, FixupKind::Arm64B19);
+        asm!(self, "cbnz {}, .L{}", rt.name(is_64), label.0);
     }
 
     pub fn bl_reloc(&mut self, target_fn: u32) {
         let off = self.buf.len() as u32;
         self.emit(0x9400_0000);
         self.buf.add_reloc(off, target_fn, RelocKind::Arm64Branch26);
+        asm!(self, "bl @fn#{}", target_fn);
     }
 
     pub fn bl_runtime_reloc(&mut self, rt_id: u32) {
@@ -518,28 +733,39 @@ impl<'a> Arm64Enc<'a> {
         self.emit(0x9400_0000);
         self.buf
             .add_reloc(off, rt_id, RelocKind::Arm64RuntimeBranch26);
+        if self.buf.asm_enabled() {
+            let sym = crate::runtime::RuntimeFn::from_u16(rt_id as u16)
+                .map(|r| r.symbol_name())
+                .unwrap_or("rt_unknown");
+            self.buf.push_asm(format_args!("bl {sym}"));
+        }
     }
 
     pub fn b_reloc(&mut self, target_fn: u32) {
         let off = self.buf.len() as u32;
         self.emit(0x1400_0000);
         self.buf.add_reloc(off, target_fn, RelocKind::Arm64Branch26);
+        asm!(self, "b @fn#{}", target_fn);
     }
 
     pub fn blr(&mut self, rn: Gpr) {
         self.emit(0xD63F_0000 | (rn.enc() << 5));
+        asm!(self, "blr {}", rn.x());
     }
 
     pub fn br(&mut self, rn: Gpr) {
         self.emit(0xD61F_0000 | (rn.enc() << 5));
+        asm!(self, "br {}", rn.x());
     }
 
     pub fn ret(&mut self) {
         self.emit(0xD65F_03C0);
+        asm!(self, "ret");
     }
 
     pub fn brk(&mut self, imm16: u16) {
         self.emit(0xD420_0000 | ((imm16 as u32) << 5));
+        asm!(self, "brk #0x{:x}", imm16);
     }
 
     // --- Scalar Floating-Point (`is_f64`: false = S/f32, true = D/f64) ---
@@ -553,56 +779,67 @@ impl<'a> Arm64Enc<'a> {
         self.emit(
             0x1E20_2800 | Self::ftype(is_f64) | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc(),
         );
+        asm!(self, "fadd {}, {}, {}", rd.sd(is_f64), rn.sd(is_f64), rm.sd(is_f64));
     }
 
     pub fn fsub(&mut self, is_f64: bool, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(
             0x1E20_3800 | Self::ftype(is_f64) | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc(),
         );
+        asm!(self, "fsub {}, {}, {}", rd.sd(is_f64), rn.sd(is_f64), rm.sd(is_f64));
     }
 
     pub fn fmul(&mut self, is_f64: bool, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(
             0x1E20_0800 | Self::ftype(is_f64) | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc(),
         );
+        asm!(self, "fmul {}, {}, {}", rd.sd(is_f64), rn.sd(is_f64), rm.sd(is_f64));
     }
 
     pub fn fdiv(&mut self, is_f64: bool, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(
             0x1E20_1800 | Self::ftype(is_f64) | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc(),
         );
+        asm!(self, "fdiv {}, {}, {}", rd.sd(is_f64), rn.sd(is_f64), rm.sd(is_f64));
     }
 
     pub fn fneg(&mut self, is_f64: bool, rd: Fpr, rn: Fpr) {
         self.emit(0x1E21_4000 | Self::ftype(is_f64) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fneg {}, {}", rd.sd(is_f64), rn.sd(is_f64));
     }
 
     pub fn fmov(&mut self, is_f64: bool, rd: Fpr, rn: Fpr) {
         self.emit(0x1E20_4000 | Self::ftype(is_f64) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fmov {}, {}", rd.sd(is_f64), rn.sd(is_f64));
     }
 
     pub fn fcmp(&mut self, is_f64: bool, rn: Fpr, rm: Fpr) {
         self.emit(0x1E20_2000 | Self::ftype(is_f64) | (rm.enc() << 16) | (rn.enc() << 5));
+        asm!(self, "fcmp {}, {}", rn.sd(is_f64), rm.sd(is_f64));
     }
 
     pub fn scvtf(&mut self, src_64: bool, dst_f64: bool, rd: Fpr, rn: Gpr) {
         self.emit(
             Self::sf(src_64) | 0x1E22_0000 | Self::ftype(dst_f64) | (rn.enc() << 5) | rd.enc(),
         );
+        asm!(self, "scvtf {}, {}", rd.sd(dst_f64), rn.name(src_64));
     }
 
     pub fn fcvtzs(&mut self, dst_64: bool, src_f64: bool, rd: Gpr, rn: Fpr) {
         self.emit(
             Self::sf(dst_64) | 0x1E38_0000 | Self::ftype(src_f64) | (rn.enc() << 5) | rd.enc(),
         );
+        asm!(self, "fcvtzs {}, {}", rd.name(dst_64), rn.sd(src_f64));
     }
 
     pub fn fmov_gp_to_fp(&mut self, is_64: bool, rd: Fpr, rn: Gpr) {
         self.emit(Self::sf(is_64) | 0x1E27_0000 | Self::ftype(is_64) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fmov {}, {}", rd.sd(is_64), rn.name(is_64));
     }
 
     pub fn fmov_fp_to_gp(&mut self, is_64: bool, rd: Gpr, rn: Fpr) {
         self.emit(Self::sf(is_64) | 0x1E26_0000 | Self::ftype(is_64) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fmov {}, {}", rd.name(is_64), rn.sd(is_64));
     }
 
     pub fn ldr_fp_uoff(&mut self, is_f64: bool, rt: Fpr, rn: Gpr, offset_bytes: u32) {
@@ -613,6 +850,11 @@ impl<'a> Arm64Enc<'a> {
         assert!(imm12 < 4096);
         let base = if is_f64 { 0xFD40_0000 } else { 0xBD40_0000 };
         self.emit(base | (imm12 << 10) | (rn.enc() << 5) | rt.enc());
+        if offset_bytes == 0 {
+            asm!(self, "ldr {}, [{}]", rt.sd(is_f64), rn.sp());
+        } else {
+            asm!(self, "ldr {}, [{}, #{}]", rt.sd(is_f64), rn.sp(), offset_bytes);
+        }
     }
 
     pub fn str_fp_uoff(&mut self, is_f64: bool, rt: Fpr, rn: Gpr, offset_bytes: u32) {
@@ -623,32 +865,42 @@ impl<'a> Arm64Enc<'a> {
         assert!(imm12 < 4096);
         let base = if is_f64 { 0xFD00_0000 } else { 0xBD00_0000 };
         self.emit(base | (imm12 << 10) | (rn.enc() << 5) | rt.enc());
+        if offset_bytes == 0 {
+            asm!(self, "str {}, [{}]", rt.sd(is_f64), rn.sp());
+        } else {
+            asm!(self, "str {}, [{}, #{}]", rt.sd(is_f64), rn.sp(), offset_bytes);
+        }
     }
 
     /// `sxtw xd, wn` (sign-extend 32-bit to 64-bit: `sbfm xd, xn, #0, #31`).
     pub fn sxtw(&mut self, rd: Gpr, rn: Gpr) {
         self.emit(0x9340_7C00 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "sxtw {}, {}", rd.x(), rn.w());
     }
 
     /// `sxtb rd, rn` (`sbfm rd, rn, #0, #7`).
     pub fn sxtb(&mut self, is_64: bool, rd: Gpr, rn: Gpr) {
         let base = if is_64 { 0x9340_1C00 } else { 0x1300_1C00 };
         self.emit(base | (rn.enc() << 5) | rd.enc());
+        asm!(self, "sxtb {}, {}", rd.name(is_64), rn.w());
     }
 
     /// `sxth rd, rn` (`sbfm rd, rn, #0, #15`).
     pub fn sxth(&mut self, is_64: bool, rd: Gpr, rn: Gpr) {
         let base = if is_64 { 0x9340_3C00 } else { 0x1300_3C00 };
         self.emit(base | (rn.enc() << 5) | rd.enc());
+        asm!(self, "sxth {}, {}", rd.name(is_64), rn.w());
     }
 
     /// `fcvt` between f32 and f64.
     pub fn fcvt_s_to_d(&mut self, rd: Fpr, rn: Fpr) {
         self.emit(0x1E22_C000 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fcvt {}, {}", rd.sd(true), rn.sd(false));
     }
 
     pub fn fcvt_d_to_s(&mut self, rd: Fpr, rn: Fpr) {
         self.emit(0x1E62_4000 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fcvt {}, {}", rd.sd(false), rn.sd(true));
     }
 
     /// `lsr rd, rn, #shift` (unsigned right shift by immediate `1..63` / `1..31`).
@@ -660,6 +912,7 @@ impl<'a> Arm64Enc<'a> {
             assert!(shift < 32);
             self.emit(0x5300_7C00 | ((shift as u32) << 16) | (rn.enc() << 5) | rd.enc());
         }
+        asm!(self, "lsr {}, {}, #{}", rd.name(is_64), rn.name(is_64), shift);
     }
 
     /// `asr rd, rn, #shift` (arithmetic right shift by immediate).
@@ -671,6 +924,7 @@ impl<'a> Arm64Enc<'a> {
             assert!(shift < 32);
             self.emit(0x1300_7C00 | ((shift as u32) << 16) | (rn.enc() << 5) | rd.enc());
         }
+        asm!(self, "asr {}, {}, #{}", rd.name(is_64), rn.name(is_64), shift);
     }
 
     /// `lsl rd, rn, #shift` (logical left shift by immediate `1..63` / `1..31`).
@@ -690,18 +944,21 @@ impl<'a> Arm64Enc<'a> {
             let imms = (31 - shift) as u32;
             self.emit(0x5300_0000 | (immr << 16) | (imms << 10) | (rn.enc() << 5) | rd.enc());
         }
+        asm!(self, "lsl {}, {}, #{}", rd.name(is_64), rn.name(is_64), shift);
     }
 
     pub fn adr_data_reloc(&mut self, rd: Gpr, data_id: u32) {
         let off = self.buf.len() as u32;
         self.emit(0x1000_0000 | rd.enc());
         self.buf.add_reloc(off, data_id, RelocKind::Arm64DataAdr);
+        asm!(self, "adr {}, @rodata#{}", rd.x(), data_id);
     }
 
     pub fn adr_fn_reloc(&mut self, rd: Gpr, fn_id: u32) {
         let off = self.buf.len() as u32;
         self.emit(0x1000_0000 | rd.enc());
         self.buf.add_reloc(off, fn_id, RelocKind::Arm64FnAdr);
+        asm!(self, "adr {}, @fn#{}", rd.x(), fn_id);
     }
 
     /// `and rd, rn, #((1 << bits) - 1)` for common low-bit masks (1..=31 or 1..=63).
@@ -710,6 +967,7 @@ impl<'a> Arm64Enc<'a> {
         let n = if is_64 { 1u32 << 22 } else { 0 };
         let imms = (bits - 1) as u32;
         self.emit(Self::sf(is_64) | 0x1200_0000 | n | (imms << 10) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "and {}, {}, #0x{:x}", rd.name(is_64), rn.name(is_64), (1u64 << bits) - 1);
     }
 
     // --- 128-bit NEON SIMD (`@simd` & `sys` kernels) ---
@@ -720,6 +978,11 @@ impl<'a> Arm64Enc<'a> {
         let imm12 = offset_bytes >> 4;
         assert!(imm12 < 4096);
         self.emit(0x3DC0_0000 | (imm12 << 10) | (rn.enc() << 5) | rt.enc());
+        if offset_bytes == 0 {
+            asm!(self, "ldr {}, [{}]", rt.q(), rn.sp());
+        } else {
+            asm!(self, "ldr {}, [{}, #{}]", rt.q(), rn.sp(), offset_bytes);
+        }
     }
 
     /// `str qt, [rn, #offset_bytes]` (16-byte aligned unsigned offset).
@@ -728,6 +991,11 @@ impl<'a> Arm64Enc<'a> {
         let imm12 = offset_bytes >> 4;
         assert!(imm12 < 4096);
         self.emit(0x3D80_0000 | (imm12 << 10) | (rn.enc() << 5) | rt.enc());
+        if offset_bytes == 0 {
+            asm!(self, "str {}, [{}]", rt.q(), rn.sp());
+        } else {
+            asm!(self, "str {}, [{}, #{}]", rt.q(), rn.sp(), offset_bytes);
+        }
     }
 
     /// `ldur qt, [rn, #simm9]` (unaligned 9-bit signed byte offset).
@@ -735,6 +1003,7 @@ impl<'a> Arm64Enc<'a> {
         assert!((-256..=255).contains(&offset_bytes));
         let imm9 = (offset_bytes as u32) & 0x1FF;
         self.emit(0x3CC0_0000 | (imm9 << 12) | (rn.enc() << 5) | rt.enc());
+        asm!(self, "ldur {}, [{}, #{}]", rt.q(), rn.sp(), offset_bytes);
     }
 
     /// `stur qt, [rn, #simm9]` (unaligned 9-bit signed byte offset).
@@ -742,118 +1011,181 @@ impl<'a> Arm64Enc<'a> {
         assert!((-256..=255).contains(&offset_bytes));
         let imm9 = (offset_bytes as u32) & 0x1FF;
         self.emit(0x3C80_0000 | (imm9 << 12) | (rn.enc() << 5) | rt.enc());
+        asm!(self, "stur {}, [{}, #{}]", rt.q(), rn.sp(), offset_bytes);
     }
 
     /// `orr vd.16b, vn.16b, vn.16b` (128-bit vector move).
     pub fn mov_v128(&mut self, rd: Fpr, rn: Fpr) {
         self.emit(0x4EA0_1C00 | (rn.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "mov {}.16b, {}.16b", rd.v(), rn.v());
     }
 
     /// `dup vd.4s, vn.s[0]` (broadcast lane 0 float/int across 4x32-bit lanes).
     pub fn dup_4s_elem0(&mut self, rd: Fpr, rn: Fpr) {
         self.emit(0x4E04_0400 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "dup {}.4s, {}.s[0]", rd.v(), rn.v());
     }
 
     /// `dup vd.4s, wn` (broadcast 32-bit GP reg across 4x32-bit lanes).
     pub fn dup_4s_gp(&mut self, rd: Fpr, rn: Gpr) {
         self.emit(0x4E04_0C00 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "dup {}.4s, {}", rd.v(), rn.w());
     }
 
     pub fn fadd_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4E20_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fadd {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     pub fn fsub_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4EA0_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fsub {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     pub fn fmul_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6E20_DC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fmul {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     pub fn fdiv_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6E20_FC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fdiv {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     pub fn add_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4EA0_8400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "add {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     pub fn sub_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6EA0_8400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "sub {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     pub fn mul_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4EA0_9C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "mul {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     /// `cmeq vd.4s, vn.4s, vm.4s`
     pub fn cmeq_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6EA0_8C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "cmeq {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     /// `cmgt vd.4s, vn.4s, vm.4s` (signed int >)
     pub fn cmgt_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4EA0_3400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "cmgt {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     /// `fcmeq vd.4s, vn.4s, vm.4s`
     pub fn fcmeq_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4E20_E400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fcmeq {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     /// `fcmgt vd.4s, vn.4s, vm.4s`
     pub fn fcmgt_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6EA0_E400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fcmgt {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     /// `bsl vd.16b, vn.16b, vm.16b` (bitwise select: `vd = (vd & vn) | (~vd & vm)`).
     pub fn bsl_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6E60_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "bsl {}.16b, {}.16b, {}.16b", rd.v(), rn.v(), rm.v());
     }
     /// `uminv sd, vn.4s` (unsigned minimum across 4 lanes -> lane 0: 0xFFFF_FFFF iff all lanes equal).
     pub fn uminv_4s(&mut self, rd: Fpr, rn: Fpr) {
         self.emit(0x6EB1_A800 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "uminv {}, {}.4s", rd.sd(false), rn.v());
     }
     /// `faddp vd.4s, vn.4s, vm.4s` (pairwise float add for deterministic tree reduction!).
     pub fn faddp_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6E20_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "faddp {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     /// `addp vd.4s, vn.4s, vm.4s` (pairwise integer add).
     pub fn addp_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4EA0_BC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "addp {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     pub fn fadd_2d(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4E60_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fadd {}.2d, {}.2d, {}.2d", rd.v(), rn.v(), rm.v());
     }
     pub fn fsub_2d(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4EE0_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fsub {}.2d, {}.2d, {}.2d", rd.v(), rn.v(), rm.v());
     }
     pub fn fmul_2d(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6E60_DC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fmul {}.2d, {}.2d, {}.2d", rd.v(), rn.v(), rm.v());
     }
     pub fn fdiv_2d(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6E60_FC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "fdiv {}.2d, {}.2d, {}.2d", rd.v(), rn.v(), rm.v());
     }
     pub fn and_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4E20_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "and {}.16b, {}.16b, {}.16b", rd.v(), rn.v(), rm.v());
     }
     pub fn bic_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4E60_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "bic {}.16b, {}.16b, {}.16b", rd.v(), rn.v(), rm.v());
     }
     pub fn orr_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4EA0_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "orr {}.16b, {}.16b, {}.16b", rd.v(), rn.v(), rm.v());
     }
     pub fn eor_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6E20_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "eor {}.16b, {}.16b, {}.16b", rd.v(), rn.v(), rm.v());
     }
     pub fn not_16b(&mut self, rd: Fpr, rn: Fpr) {
         self.emit(0x6E20_5800 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "not {}.16b, {}.16b", rd.v(), rn.v());
     }
     pub fn dup_vec_gp(&mut self, imm5: u32, rd: Fpr, rn: Gpr) {
         self.emit(0x4E00_0C00 | (imm5 << 16) | (rn.enc() << 5) | rd.enc());
+        let (arr, is_64) = match imm5 {
+            1 => ("16b", false),
+            2 => ("8h", false),
+            4 => ("4s", false),
+            _ => ("2d", true),
+        };
+        asm!(self, "dup {}.{}, {}", rd.v(), arr, rn.name(is_64));
     }
     pub fn dup_vec_elem0(&mut self, imm5: u32, rd: Fpr, rn: Fpr) {
         self.emit(0x4E00_0400 | (imm5 << 16) | (rn.enc() << 5) | rd.enc());
+        let (arr, elem) = match imm5 {
+            1 => ("16b", "b"),
+            2 => ("8h", "h"),
+            4 => ("4s", "s"),
+            _ => ("2d", "d"),
+        };
+        asm!(self, "dup {}.{}, {}.{}[0]", rd.v(), arr, rn.v(), elem);
     }
     pub fn ins_gp(&mut self, imm5: u32, rd: Fpr, rn: Gpr) {
         self.emit(0x4E00_1C00 | (imm5 << 16) | (rn.enc() << 5) | rd.enc());
+        let (elem, idx, is_64) = if imm5 & 1 != 0 {
+            ("b", imm5 >> 1, false)
+        } else if imm5 & 2 != 0 {
+            ("h", imm5 >> 2, false)
+        } else if imm5 & 4 != 0 {
+            ("s", imm5 >> 3, false)
+        } else {
+            ("d", imm5 >> 4, true)
+        };
+        asm!(self, "ins {}.{}[{}], {}", rd.v(), elem, idx, rn.name(is_64));
     }
     pub fn umov_gp(&mut self, q: bool, imm5: u32, rd: Gpr, rn: Fpr) {
         let base = if q { 0x4E00_3C00 } else { 0x0E00_3C00 };
         self.emit(base | (imm5 << 16) | (rn.enc() << 5) | rd.enc());
+        let (elem, idx) = if imm5 & 1 != 0 {
+            ("b", imm5 >> 1)
+        } else if imm5 & 2 != 0 {
+            ("h", imm5 >> 2)
+        } else if imm5 & 4 != 0 {
+            ("s", imm5 >> 3)
+        } else {
+            ("d", imm5 >> 4)
+        };
+        asm!(self, "umov {}, {}.{}[{}]", rd.name(q), rn.v(), elem, idx);
     }
     pub fn ext_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr, imm4: u32) {
         self.emit(0x6E00_0000 | (rm.enc() << 16) | ((imm4 & 0xF) << 11) | (rn.enc() << 5) | rd.enc());
+        asm!(self, "ext {}.16b, {}.16b, {}.16b, #{}", rd.v(), rn.v(), rm.v(), imm4 & 0xF);
     }
 }
 
@@ -2406,13 +2738,21 @@ fn emit_arm64_inst(
                 (Op::VMul(..), IrType::V128(V128Lane::F64x2)) => e.fmul_2d(fd, fa, fb),
                 (Op::VDiv(..), IrType::V128(V128Lane::F64x2)) => e.fdiv_2d(fd, fa, fb),
                 // ADD Vd.<T>, Vn.<T>, Vm.<T> (`0x4E20_8400 | (sz << 22)`)
-                (Op::VAdd(..), _) => e.emit(
-                    0x4E20_8400 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
-                ),
+                (Op::VAdd(..), _) => {
+                    e.emit(
+                        0x4E20_8400 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                    );
+                    let arr = ["16b", "8h", "4s", "2d"][sz_bits as usize];
+                    asm!(e, "add {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
+                }
                 // SUB Vd.<T>, Vn.<T>, Vm.<T> (`0x6E20_8400 | (sz << 22)`)
-                (Op::VSub(..), _) => e.emit(
-                    0x6E20_8400 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
-                ),
+                (Op::VSub(..), _) => {
+                    e.emit(
+                        0x6E20_8400 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                    );
+                    let arr = ["16b", "8h", "4s", "2d"][sz_bits as usize];
+                    asm!(e, "sub {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
+                }
                 (Op::VMul(..), IrType::V128(V128Lane::I64x2)) => {
                     // 2x i64 lane multiply via GP registers
                     e.umov_gp(true, 8, S0, fa);
@@ -2429,25 +2769,45 @@ fn emit_arm64_inst(
                     }
                 }
                 // MUL Vd.<T>, Vn.<T>, Vm.<T> (`0x4E20_9C00 | (sz << 22)` for 16b/8h/4s)
-                (Op::VMul(..), _) => e.emit(
-                    0x4E20_9C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
-                ),
+                (Op::VMul(..), _) => {
+                    e.emit(
+                        0x4E20_9C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                    );
+                    let arr = ["16b", "8h", "4s", "2d"][sz_bits as usize];
+                    asm!(e, "mul {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
+                }
                 // UQADD Vd.<T>, Vn.<T>, Vm.<T> (`0x6E20_0C00 | (sz << 22)`)
-                (Op::VUAddSat(..), _) => e.emit(
-                    0x6E20_0C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
-                ),
+                (Op::VUAddSat(..), _) => {
+                    e.emit(
+                        0x6E20_0C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                    );
+                    let arr = ["16b", "8h", "4s", "2d"][sz_bits as usize];
+                    asm!(e, "uqadd {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
+                }
                 // SQADD Vd.<T>, Vn.<T>, Vm.<T> (`0x4E20_0C00 | (sz << 22)`)
-                (Op::VSAddSat(..), _) => e.emit(
-                    0x4E20_0C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
-                ),
+                (Op::VSAddSat(..), _) => {
+                    e.emit(
+                        0x4E20_0C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                    );
+                    let arr = ["16b", "8h", "4s", "2d"][sz_bits as usize];
+                    asm!(e, "sqadd {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
+                }
                 // UQSUB Vd.<T>, Vn.<T>, Vm.<T> (`0x6E20_2C00 | (sz << 22)`)
-                (Op::VUSubSat(..), _) => e.emit(
-                    0x6E20_2C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
-                ),
+                (Op::VUSubSat(..), _) => {
+                    e.emit(
+                        0x6E20_2C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                    );
+                    let arr = ["16b", "8h", "4s", "2d"][sz_bits as usize];
+                    asm!(e, "uqsub {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
+                }
                 // SQSUB Vd.<T>, Vn.<T>, Vm.<T> (`0x4E20_2C00 | (sz << 22)`)
-                (Op::VSSubSat(..), _) => e.emit(
-                    0x4E20_2C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
-                ),
+                (Op::VSSubSat(..), _) => {
+                    e.emit(
+                        0x4E20_2C00 | (sz_bits << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc(),
+                    );
+                    let arr = ["16b", "8h", "4s", "2d"][sz_bits as usize];
+                    asm!(e, "sqsub {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
+                }
                 _ => e.brk(2),
             }
             store_if_spilled_v128(dst_loc, fd, frame, buf);
@@ -2457,8 +2817,14 @@ fn emit_arm64_inst(
             let fd = dst_fp_reg(dst_loc, FS0);
             let mut e = Arm64Enc::new(buf);
             match inst.ty {
-                IrType::V128(V128Lane::F32x4) => e.emit(0x6EA0_F800 | (fa.enc() << 5) | fd.enc()),
-                IrType::V128(V128Lane::F64x2) => e.emit(0x6EE0_F800 | (fa.enc() << 5) | fd.enc()),
+                IrType::V128(V128Lane::F32x4) => {
+                    e.emit(0x6EA0_F800 | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "fneg {}.4s, {}.4s", fd.v(), fa.v());
+                }
+                IrType::V128(V128Lane::F64x2) => {
+                    e.emit(0x6EE0_F800 | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "fneg {}.2d, {}.2d", fd.v(), fa.v());
+                }
                 IrType::V128(lane) => {
                     let sz: u32 = match lane {
                         V128Lane::I8x16 => 0,
@@ -2467,6 +2833,8 @@ fn emit_arm64_inst(
                         _ => 3,
                     };
                     e.emit(0x6E20_B800 | (sz << 22) | (fa.enc() << 5) | fd.enc());
+                    let arr = ["16b", "8h", "4s", "2d"][sz as usize];
+                    asm!(e, "neg {}.{}, {}.{}", fd.v(), arr, fa.v(), arr);
                 }
                 _ => {}
             }
@@ -2501,10 +2869,12 @@ fn emit_arm64_inst(
                 IrType::V128(V128Lane::F32x4) => {
                     let op = if is_min { 0x4EA0_C400 } else { 0x4E20_C400 };
                     e.emit(op | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "{} {}.4s, {}.4s, {}.4s", if is_min { "fminnm" } else { "fmaxnm" }, fd.v(), fa.v(), fb.v());
                 }
                 IrType::V128(V128Lane::F64x2) => {
                     let op = if is_min { 0x4EE0_C400 } else { 0x4E60_C400 };
                     e.emit(op | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "{} {}.2d, {}.2d, {}.2d", if is_min { "fminnm" } else { "fmaxnm" }, fd.v(), fa.v(), fb.v());
                 }
                 IrType::V128(V128Lane::I64x2) => {
                     // cmgt/cmhi + bsl
@@ -2512,6 +2882,7 @@ fn emit_arm64_inst(
                     let (lhs, rhs) = if is_min { (fb, fa) } else { (fa, fb) };
                     let mask_reg = if fd != fa && fd != fb { fd } else { FS0 };
                     e.emit(cmp_op | (rhs.enc() << 16) | (lhs.enc() << 5) | mask_reg.enc());
+                    asm!(e, "{} {}.2d, {}.2d, {}.2d", if unsigned { "cmhi" } else { "cmgt" }, mask_reg.v(), lhs.v(), rhs.v());
                     e.bsl_16b(mask_reg, fa, fb);
                     if mask_reg != fd {
                         e.mov_v128(fd, mask_reg);
@@ -2523,13 +2894,15 @@ fn emit_arm64_inst(
                         V128Lane::I16x8 => 1,
                         _ => 2,
                     };
-                    let base = match (is_min, unsigned) {
-                        (true, false) => 0x4E20_6C00,
-                        (true, true) => 0x6E20_6C00,
-                        (false, false) => 0x4E20_6400,
-                        (false, true) => 0x6E20_6400,
+                    let (base, mn) = match (is_min, unsigned) {
+                        (true, false) => (0x4E20_6C00, "smin"),
+                        (true, true) => (0x6E20_6C00, "umin"),
+                        (false, false) => (0x4E20_6400, "smax"),
+                        (false, true) => (0x6E20_6400, "umax"),
                     };
                     e.emit(base | (sz << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                    let arr = ["16b", "8h", "4s"][sz as usize];
+                    asm!(e, "{mn} {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
                 }
                 _ => {}
             }
@@ -2687,18 +3060,22 @@ fn emit_arm64_inst(
                 (IrType::V128(V128Lane::I32x4), IrType::V128(V128Lane::F32x4)) => {
                     let op = if signed { 0x4E21_D800 } else { 0x6E21_D800 };
                     e.emit(op | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "{} {}.4s, {}.4s", if signed { "scvtf" } else { "ucvtf" }, fd.v(), fa.v());
                 }
                 (IrType::V128(V128Lane::F32x4), IrType::V128(V128Lane::I32x4)) => {
                     let op = if signed { 0x4EA1_B800 } else { 0x6EA1_B800 };
                     e.emit(op | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "{} {}.4s, {}.4s", if signed { "fcvtzs" } else { "fcvtzu" }, fd.v(), fa.v());
                 }
                 (IrType::V128(V128Lane::I64x2), IrType::V128(V128Lane::F64x2)) => {
                     let op = if signed { 0x4E61_D800 } else { 0x6E61_D800 };
                     e.emit(op | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "{} {}.2d, {}.2d", if signed { "scvtf" } else { "ucvtf" }, fd.v(), fa.v());
                 }
                 (IrType::V128(V128Lane::F64x2), IrType::V128(V128Lane::I64x2)) => {
                     let op = if signed { 0x4EE1_B800 } else { 0x6EE1_B800 };
                     e.emit(op | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "{} {}.2d, {}.2d", if signed { "fcvtzs" } else { "fcvtzu" }, fd.v(), fa.v());
                 }
                 _ => {
                     if fd != fa {
@@ -2736,14 +3113,18 @@ fn emit_arm64_inst(
                     } else {
                         0
                     };
+                    let arr = if sz == 1 { "2d" } else { "4s" };
                     let fcmeq = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
                         e.emit(0x4E20_E400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                        asm!(e, "fcmeq {}.{}, {}.{}, {}.{}", d.v(), arr, n.v(), arr, m.v(), arr);
                     };
                     let fcmgt = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
                         e.emit(0x6EA0_E400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                        asm!(e, "fcmgt {}.{}, {}.{}, {}.{}", d.v(), arr, n.v(), arr, m.v(), arr);
                     };
                     let fcmge = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
                         e.emit(0x6E20_E400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                        asm!(e, "fcmge {}.{}, {}.{}, {}.{}", d.v(), arr, n.v(), arr, m.v(), arr);
                     };
                     match cc {
                         ICmpCond::Eq => fcmeq(&mut e, fd, fa, fb),
@@ -2764,20 +3145,26 @@ fn emit_arm64_inst(
                         V128Lane::I32x4 => 2,
                         _ => 3,
                     };
+                    let arr = ["16b", "8h", "4s", "2d"][sz as usize];
                     let cmeq = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
                         e.emit(0x6E20_8C00 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                        asm!(e, "cmeq {}.{}, {}.{}, {}.{}", d.v(), arr, n.v(), arr, m.v(), arr);
                     };
                     let cmgt = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
                         e.emit(0x4E20_3400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                        asm!(e, "cmgt {}.{}, {}.{}, {}.{}", d.v(), arr, n.v(), arr, m.v(), arr);
                     };
                     let cmge = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
                         e.emit(0x4E20_3C00 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                        asm!(e, "cmge {}.{}, {}.{}, {}.{}", d.v(), arr, n.v(), arr, m.v(), arr);
                     };
                     let cmhi = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
                         e.emit(0x6E20_3400 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                        asm!(e, "cmhi {}.{}, {}.{}, {}.{}", d.v(), arr, n.v(), arr, m.v(), arr);
                     };
                     let cmhs = |e: &mut Arm64Enc, d: Fpr, n: Fpr, m: Fpr| {
                         e.emit(0x6E20_3C00 | (sz << 22) | (m.enc() << 16) | (n.enc() << 5) | d.enc());
+                        asm!(e, "cmhs {}.{}, {}.{}, {}.{}", d.v(), arr, n.v(), arr, m.v(), arr);
                     };
                     match cc {
                         ICmpCond::Eq => cmeq(&mut e, fd, fa, fb),
@@ -2867,22 +3254,27 @@ fn emit_arm64_inst(
                     (V128Lane::F32x4, VReduceOp::Prod) => e.fmul_4s(dst, lhs, rhs),
                     (V128Lane::F32x4, VReduceOp::Min) => {
                         e.emit(0x4EA0_C400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                        asm!(e, "fminnm {}.4s, {}.4s, {}.4s", dst.v(), lhs.v(), rhs.v());
                     }
                     (V128Lane::F32x4, VReduceOp::Max) => {
                         e.emit(0x4E20_C400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                        asm!(e, "fmaxnm {}.4s, {}.4s, {}.4s", dst.v(), lhs.v(), rhs.v());
                     }
                     (V128Lane::F64x2, VReduceOp::Sum) => e.fadd_2d(dst, lhs, rhs),
                     (V128Lane::F64x2, VReduceOp::Prod) => e.fmul_2d(dst, lhs, rhs),
                     (V128Lane::F64x2, VReduceOp::Min) => {
                         e.emit(0x4EE0_C400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                        asm!(e, "fminnm {}.2d, {}.2d, {}.2d", dst.v(), lhs.v(), rhs.v());
                     }
                     (V128Lane::F64x2, VReduceOp::Max) => {
                         e.emit(0x4E60_C400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                        asm!(e, "fmaxnm {}.2d, {}.2d, {}.2d", dst.v(), lhs.v(), rhs.v());
                     }
                     (_, VReduceOp::BitOr) => e.orr_16b(dst, lhs, rhs),
                     (_, VReduceOp::BitAnd) => e.and_16b(dst, lhs, rhs),
                     (V128Lane::I64x2, VReduceOp::Sum) => {
                         e.emit(0x4EE0_8400 | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                        asm!(e, "add {}.2d, {}.2d, {}.2d", dst.v(), lhs.v(), rhs.v());
                     }
                     (V128Lane::I64x2, VReduceOp::Prod) => {
                         e.umov_gp(true, 8, S0, lhs);
@@ -2913,20 +3305,29 @@ fn emit_arm64_inst(
                             V128Lane::I16x8 => 1,
                             _ => 2,
                         };
+                        let arr = ["16b", "8h", "4s"][sz as usize];
                         match op {
-                            VReduceOp::Sum => e.emit(
-                                0x4E20_8400 | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc(),
-                            ),
-                            VReduceOp::Prod => e.emit(
-                                0x4E20_9C00 | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc(),
-                            ),
+                            VReduceOp::Sum => {
+                                e.emit(
+                                    0x4E20_8400 | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc(),
+                                );
+                                asm!(e, "add {}.{}, {}.{}, {}.{}", dst.v(), arr, lhs.v(), arr, rhs.v(), arr);
+                            }
+                            VReduceOp::Prod => {
+                                e.emit(
+                                    0x4E20_9C00 | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc(),
+                                );
+                                asm!(e, "mul {}.{}, {}.{}, {}.{}", dst.v(), arr, lhs.v(), arr, rhs.v(), arr);
+                            }
                             VReduceOp::Min => {
                                 let base = if unsigned { 0x6E20_6C00 } else { 0x4E20_6C00 };
                                 e.emit(base | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                                asm!(e, "{} {}.{}, {}.{}, {}.{}", if unsigned { "umin" } else { "smin" }, dst.v(), arr, lhs.v(), arr, rhs.v(), arr);
                             }
                             VReduceOp::Max => {
                                 let base = if unsigned { 0x6E20_6400 } else { 0x4E20_6400 };
                                 e.emit(base | (sz << 22) | (rhs.enc() << 16) | (lhs.enc() << 5) | dst.enc());
+                                asm!(e, "{} {}.{}, {}.{}, {}.{}", if unsigned { "umax" } else { "smax" }, dst.v(), arr, lhs.v(), arr, rhs.v(), arr);
                             }
                             _ => {}
                         }

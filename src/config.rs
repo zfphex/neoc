@@ -226,6 +226,8 @@ pub struct CompileOptions {
     /// When `true`, compiles `@test` functions for execution under `neoc test`.
     /// When `false`, `@test` bodies are skipped during Pass 1.5 (zero codegen cost).
     pub test_mode: bool,
+    /// When `true`, records human-readable assembly text during codegen (`neoc asm`).
+    pub emit_asm: bool,
 }
 
 impl CompileOptions {
@@ -245,6 +247,7 @@ impl Default for CompileOptions {
             check_overflow: true,
             aot: false,
             test_mode: false,
+            emit_asm: false,
         }
     }
 }

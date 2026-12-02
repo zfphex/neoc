@@ -105,9 +105,60 @@ pub struct CompiledProgram {
     pub index: ProgramIndex,
     pub linked: LinkedProgram,
     pub rodata: Vec<Vec<u8>>,
+    /// Per-function assembly listings `(fn_name, asm_text)` populated when `CompileOptions::emit_asm` is `true`.
+    pub asm_funcs: Vec<(String, String)>,
     pub total_spills: usize,
     pub timings: CompileTimings,
     pub diags: DiagBag,
+}
+
+/// Resolves `@fn#<id>` placeholders emitted by `Arm64Enc` / `X64Enc` into function names.
+fn resolve_asm_fn_refs(raw: &str, index: &ProgramIndex) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("@fn#") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 4..];
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            if let Ok(id) = after[..digits_len].parse::<usize>() {
+                if let Some(sig) = index.fns.get(id) {
+                    out.push_str(index.interner.resolve(sig.name));
+                } else {
+                    use std::fmt::Write;
+                    let _ = write!(out, "__thunk_{}", id.saturating_sub(index.fns.len()));
+                }
+                rest = &after[digits_len..];
+                continue;
+            }
+        }
+        out.push_str("@fn#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn collect_asm_funcs(index: &ProgramIndex, fn_bufs: &[CodeBuf]) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(fn_bufs.len());
+    for (fi, buf) in fn_bufs.iter().enumerate() {
+        let Some(raw) = buf.asm() else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let name = if let Some(sig) = index.fns.get(fi) {
+            if sig.is_extern {
+                continue;
+            }
+            index.interner.resolve(sig.name).to_string()
+        } else {
+            format!("__thunk_{}", fi - index.fns.len())
+        };
+        out.push((name, resolve_asm_fn_refs(raw, index)));
+    }
+    out
 }
 
 /// Compiles a Neolang source string. Automatically engages parallel Pass 1 &
@@ -117,7 +168,7 @@ pub fn compile_source(
     src: &str,
     opts: CompileOptions,
 ) -> Result<CompiledProgram, DiagBag> {
-    if !opts.aot && src.len() >= 128 * 1024 {
+    if !opts.aot && !opts.emit_asm && src.len() >= 128 * 1024 {
         compile_source_parallel(name, src, opts)
     } else {
         let (prog, _) = compile_source_single(name, src, opts, false)?;
@@ -208,6 +259,7 @@ pub fn compile_source_parallel(
         index,
         linked,
         rodata: Vec::new(),
+        asm_funcs: Vec::new(),
         total_spills,
         timings: CompileTimings {
             pass1_scan,
@@ -794,6 +846,9 @@ fn compile_source_single(
             &opts.opt,
             &mut scratch.frame,
         );
+        if opts.emit_asm {
+            scratch.code.enable_asm();
+        }
         let emit_res = match opts.target {
             TargetArch::AArch64 => emit_arm64_with_mode(
                 &scratch.ir,
@@ -850,6 +905,9 @@ fn compile_source_single(
             &opts.opt,
             &mut scratch.frame,
         );
+        if opts.emit_asm {
+            scratch.code.enable_asm();
+        }
         let emit_res = match opts.target {
             TargetArch::AArch64 => emit_arm64_with_mode(
                 &thunk_ir,
@@ -926,6 +984,11 @@ fn compile_source_single(
             }
         }
     }
+    let asm_funcs = if opts.emit_asm {
+        collect_asm_funcs(&index, &fn_bufs)
+    } else {
+        Vec::new()
+    };
     let link = t_link.elapsed();
 
     Ok((
@@ -934,6 +997,7 @@ fn compile_source_single(
             index,
             linked,
             rodata,
+            asm_funcs,
             total_spills,
             timings: CompileTimings {
                 pass1_scan,
@@ -1322,6 +1386,9 @@ pub fn compile_package(
             &opts.opt,
             &mut scratch.frame,
         );
+        if opts.emit_asm {
+            scratch.code.enable_asm();
+        }
         let emit_res = match opts.target {
             TargetArch::AArch64 => emit_arm64_with_mode(
                 &scratch.ir,
@@ -1368,6 +1435,9 @@ pub fn compile_package(
             &mut scratch.frame,
         );
         scratch.code.clear();
+        if opts.emit_asm {
+            scratch.code.enable_asm();
+        }
         let emit_res = match opts.target {
             TargetArch::AArch64 => emit_arm64_with_mode(
                 &thunk_ir,
@@ -1425,6 +1495,11 @@ pub fn compile_package(
         diags.error(Span::DUMMY, "link", e);
         diags.clone()
     })?;
+    let asm_funcs = if opts.emit_asm {
+        collect_asm_funcs(&index, &fn_bufs)
+    } else {
+        Vec::new()
+    };
     let link = t_link.elapsed();
 
     Ok(CompiledProgram {
@@ -1432,6 +1507,7 @@ pub fn compile_package(
         index,
         linked,
         rodata,
+        asm_funcs,
         total_spills,
         timings: CompileTimings {
             pass1_scan,
@@ -1545,4 +1621,67 @@ pub fn compile_file(
     }
     let combined = modules.join("\n");
     compile_source(&entry_path.display().to_string(), &combined, opts)
+}
+
+#[cfg(test)]
+mod asm_tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+fn helper(a: i32, b: i32) -> i32:
+    if a > b:
+        return a - b
+    return a + b
+
+fn main() -> i32:
+    x: i32 = helper(10, 3)
+    return x + 1
+"#;
+
+    #[test]
+    fn emit_asm_matches_bytes_and_resolves_symbols() {
+        let mut opt = crate::config::OptConfig::default();
+        opt.inline = false;
+        for arch in [TargetArch::AArch64, TargetArch::X86_64] {
+            let base_opts = CompileOptions {
+                target: arch,
+                opt,
+                aot: true,
+                emit_asm: false,
+                ..CompileOptions::default()
+            };
+            let asm_opts = CompileOptions {
+                emit_asm: true,
+                ..base_opts
+            };
+
+            let p_plain = compile_source("test.neo", SAMPLE, base_opts).unwrap();
+            let p_asm = compile_source("test.neo", SAMPLE, asm_opts).unwrap();
+
+            assert!(p_plain.asm_funcs.is_empty());
+            assert_eq!(p_plain.linked.code, p_asm.linked.code);
+            assert_eq!(p_asm.asm_funcs.len(), 2);
+
+            let (_, main_asm) = p_asm
+                .asm_funcs
+                .iter()
+                .find(|(n, _)| n == "main")
+                .expect("main asm missing");
+            assert!(main_asm.contains(".L0:"));
+            assert!(main_asm.contains("ret"));
+            assert!(!main_asm.contains("@fn#"));
+            match arch {
+                TargetArch::AArch64 => assert!(main_asm.contains("bl helper")),
+                TargetArch::X86_64 => assert!(main_asm.contains("call helper")),
+            }
+
+            let (_, helper_asm) = p_asm
+                .asm_funcs
+                .iter()
+                .find(|(n, _)| n == "helper")
+                .expect("helper asm missing");
+            assert!(helper_asm.contains(".L0:"));
+            assert!(helper_asm.contains("ret"));
+        }
+    }
 }
