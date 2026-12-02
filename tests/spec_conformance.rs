@@ -4346,3 +4346,72 @@ fn main() -> i32:
         "mem.own.affine",
     );
 }
+
+#[test]
+fn test_parallel_pass15_concurrency_outlining() {
+    let src = r#"
+struct Item:
+    x: i32
+    y: i32
+
+view VX:
+    mut x: i32
+
+view VY:
+    mut y: i32
+
+fn bump_x(v: VX):
+    loop i in v.rows:
+        v.x[i] = v.x[i] + 5
+
+fn bump_y(v: VY):
+    loop i in v.rows:
+        v.y[i] = v.y[i] + 7
+
+pipeline step_both(mut t: Table[Item]):
+    bump_x(t)
+    bump_y(t)
+
+fn compute(n: i32) -> i32:
+    return n * 3
+
+fn run_spawn_and_parallel() -> i32:
+    t1 = spawn compute(10)
+    t2 = spawn compute(20)
+    mut a = 0
+    mut b = 0
+    parallel:
+        a = compute(4)
+        b = compute(6)
+    return t1.join() + t2.join() + a + b
+
+fn run_par_loop() -> i32:
+    mut total = 0
+    par loop i in 1..11 with sum(total):
+        total += i
+    return total
+
+fn main() -> i32:
+    mut t = Table[Item]()
+    t.push(Item(1, 2))
+    t.push(Item(3, 4))
+    step_both(t)
+    # t.x = [6, 8] -> 14, t.y = [9, 11] -> 20 => 34
+    # run_spawn_and_parallel = 30 + 60 + 12 + 18 = 120
+    # run_par_loop = 55
+    return t.x.sum() + t.y.sum() + run_spawn_and_parallel() + run_par_loop()
+"#;
+    // Test 1: `compile_source_parallel` (WorkerCodeChunk -> LinkedProgram -> JitMemory)
+    let prog = neoc::driver::compile_source_parallel("par_outlining.neo", src, CompileOptions::default())
+        .expect("compile_source_parallel with concurrency outlining");
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 34 + 120 + 55);
+
+    // Test 2: `compile_source_parallel_jit` (direct WorkerCodeChunk -> JitMemory)
+    let jit_prog = neoc::driver::compile_source_parallel_jit(src, CompileOptions::default())
+        .expect("compile_source_parallel_jit with concurrency outlining");
+    assert_eq!(
+        jit_prog.jit.call_i32(jit_prog.entry_offset.unwrap()),
+        34 + 120 + 55
+    );
+}

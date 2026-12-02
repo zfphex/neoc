@@ -9,10 +9,11 @@ use crate::ir::IrFunc;
 use crate::ir::verify_ir;
 use crate::lexer::{Tokens, split_top_level_chunks};
 use crate::link::{
-    CodeBuf, LineEntry, LinkedProgram, WorkerCodeChunk, jit::JitMemory, link_functions_full,
-    link_worker_chunks,
+    CodeBuf, LineEntry, LinkedProgram, WORKER_THUNK_TAG, WorkerCodeChunk, jit::JitMemory,
+    link_functions_full, link_worker_chunks,
 };
-use crate::lower::{LowerScratch, lower_fn_with_outlining, lower_fn_with_scratch};
+use crate::lower::lower_fn_with_outlining;
+use crate::lower::LowerScratch;
 use crate::opt::{OptScratch, run_ir_opts};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::regalloc::{
@@ -116,12 +117,7 @@ pub fn compile_source(
     src: &str,
     opts: CompileOptions,
 ) -> Result<CompiledProgram, DiagBag> {
-    let has_concurrency = src.contains("spawn ")
-        || src.contains("par loop")
-        || src.contains("par simd")
-        || src.contains("parallel:")
-        || src.contains("pipeline ");
-    if !opts.aot && !has_concurrency && src.len() >= 128 * 1024 {
+    if !opts.aot && src.len() >= 128 * 1024 {
         compile_source_parallel(name, src, opts)
     } else {
         let (prog, _) = compile_source_single(name, src, opts, false)?;
@@ -324,10 +320,12 @@ fn compile_parallel_chunks(
                     let mut chunk = WorkerCodeChunk {
                         code: Vec::with_capacity(est_fns * 1664),
                         fn_offsets: Vec::with_capacity(est_fns),
+                        thunk_offsets: Vec::new(),
                         relocs: Vec::with_capacity(est_fns),
                         rodata: Vec::new(),
                         total_spills: 0,
                     };
+                    let mut worker_thunks: Vec<IrFunc> = Vec::new();
                     let mut w_diags = DiagBag::new();
                     let mut sub = [Duration::ZERO; 6];
                     let sample_worker = w == 0;
@@ -426,7 +424,10 @@ fn compile_parallel_chunks(
                             }
 
                             let t2 = if sample { Some(Instant::now()) } else { None };
-                            lower_fn_with_scratch(
+                            worker_thunks.clear();
+                            let thunk_base_id =
+                                WORKER_THUNK_TAG | (chunk.thunk_offsets.len() as u32);
+                            lower_fn_with_outlining(
                                 src,
                                 index_ref,
                                 &local_interner,
@@ -438,6 +439,9 @@ fn compile_parallel_chunks(
                                 opts.enable_profiling,
                                 opts.overflow_checks_enabled(),
                                 &mut chunk.rodata,
+                                thunk_base_id,
+                                &mut worker_thunks,
+                                true,
                                 &mut scratch.ir,
                             );
                             if let Some(t) = t2 {
@@ -524,6 +528,81 @@ fn compile_parallel_chunks(
                                     rel.target_fn,
                                     rel.kind,
                                 ));
+                            }
+
+                            // Immediately compile any worker-local outlined concurrency thunks
+                            // (`spawn`, `parallel:`, `par loop`, `pipeline`) right after the
+                            // parent function so PC-relative relocs stay local and Pass 1.5
+                            // remains 100% lock-free and parallel!
+                            for mut thunk_ir in worker_thunks.drain(..) {
+                                #[cfg(any(debug_assertions, test))]
+                                if let Err(e) = verify_ir(&thunk_ir) {
+                                    panic!(
+                                        "IR verifier failed on worker thunk for fn #{fi}: {e}\n{}",
+                                        thunk_ir.dump()
+                                    );
+                                }
+                                run_ir_opts(&mut thunk_ir, &opts.opt, &mut scratch.opt);
+                                allocate_regs(
+                                    &thunk_ir,
+                                    &target,
+                                    &opts.opt,
+                                    &mut scratch.ra_scratch,
+                                    &mut scratch.alloc,
+                                );
+                                chunk.total_spills += scratch.alloc.num_spills as usize;
+                                plan_frame_into(
+                                    &thunk_ir,
+                                    &target,
+                                    &scratch.alloc,
+                                    &opts.opt,
+                                    &mut scratch.frame,
+                                );
+                                scratch.code.clear();
+                                let t_emit = match opts.target {
+                                    TargetArch::AArch64 => emit_arm64_with_mode(
+                                        &thunk_ir,
+                                        &target,
+                                        &scratch.alloc,
+                                        &scratch.frame,
+                                        &opts.opt,
+                                        opts.aot,
+                                        &mut scratch.arm_emit,
+                                        &mut scratch.code,
+                                    ),
+                                    TargetArch::X86_64 => emit_x64_with_mode(
+                                        &thunk_ir,
+                                        &target,
+                                        &scratch.alloc,
+                                        &scratch.frame,
+                                        &opts.opt,
+                                        opts.aot,
+                                        &mut scratch.code,
+                                    ),
+                                };
+                                if let Err(e) = t_emit {
+                                    w_diags.error(sig.header_span, "codegen.emit", e);
+                                    chunk.thunk_offsets.push(0);
+                                    continue;
+                                }
+                                while chunk.code.len() & 15 != 0 {
+                                    match opts.target {
+                                        TargetArch::X86_64 => chunk.code.push(0x90),
+                                        TargetArch::AArch64 => chunk
+                                            .code
+                                            .extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+                                    }
+                                }
+                                let t_base = chunk.code.len();
+                                chunk.thunk_offsets.push(t_base);
+                                chunk.code.extend_from_slice(scratch.code.bytes());
+                                for &rel in scratch.code.relocs() {
+                                    chunk.relocs.push((
+                                        t_base + rel.offset as usize,
+                                        rel.target_fn,
+                                        rel.kind,
+                                    ));
+                                }
                             }
                         }
                     }

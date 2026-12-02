@@ -761,11 +761,18 @@ pub mod jit {
                         }
                     }
                 }
+                let resolve_fn = |target_id: u32| -> usize {
+                    if (target_id & super::WORKER_THUNK_TAG) != 0 {
+                        base + c.thunk_offsets[(target_id & !super::WORKER_THUNK_TAG) as usize]
+                    } else {
+                        fn_offsets[target_id as usize]
+                    }
+                };
                 for &(site_local, target_id, kind) in &c.relocs {
                     let site = base + site_local;
                     match kind {
                         RelocKind::X86Rel32 => {
-                            let target = fn_offsets[target_id as usize];
+                            let target = resolve_fn(target_id);
                             let delta = (target as i64) - (site as i64 + 4);
                             let Ok(disp) = i32::try_from(delta) else {
                                 return Err(format!("x86 rel32 overflow: {delta}"));
@@ -774,7 +781,7 @@ pub mod jit {
                                 .copy_from_slice(&disp.to_le_bytes());
                         }
                         RelocKind::Arm64Branch26 => {
-                            let target = fn_offsets[target_id as usize];
+                            let target = resolve_fn(target_id);
                             let delta = (target as i64) - (site as i64);
                             let imm26 = delta >> 2;
                             if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
@@ -815,7 +822,7 @@ pub mod jit {
                                 .copy_from_slice(&disp.to_le_bytes());
                         }
                         RelocKind::Arm64FnAdr => {
-                            let target = fn_offsets[target_id as usize];
+                            let target = resolve_fn(target_id);
                             let delta = (target as i64) - (site as i64);
                             if !(-(1 << 20)..(1 << 20)).contains(&delta) {
                                 return Err(format!(
@@ -835,7 +842,7 @@ pub mod jit {
                                 .copy_from_slice(&inst.to_le_bytes());
                         }
                         RelocKind::X86FnRipRel32 => {
-                            let target = fn_offsets[target_id as usize];
+                            let target = resolve_fn(target_id);
                             let delta = (target as i64) - (site as i64 + 4);
                             let Ok(disp) = i32::try_from(delta) else {
                                 return Err(format!("x86 fn rip-rel overflow: {delta}"));
@@ -1190,11 +1197,16 @@ pub mod jit {
 // ---------------------------------------------------------------------------
 
 /// Output of one Pass 1.5 worker thread (contiguous code buffer + relocs).
+/// High-bit tag identifying a worker-local outlined concurrency thunk in `WorkerCodeChunk::relocs`.
+pub const WORKER_THUNK_TAG: u32 = 0x8000_0000;
+
 #[derive(Debug, Default)]
 pub struct WorkerCodeChunk {
     pub code: Vec<u8>,
     /// `(fn_id, local_offset_in_chunk)`
     pub fn_offsets: Vec<(usize, usize)>,
+    /// Local byte offset of each worker-local outlined thunk (`WORKER_THUNK_TAG | idx`).
+    pub thunk_offsets: Vec<usize>,
     /// `(site_offset_in_chunk, target_fn_or_data, kind)`
     pub relocs: Vec<(usize, u32, RelocKind)>,
     pub rodata: Vec<Vec<u8>>,
@@ -1247,18 +1259,25 @@ pub fn link_worker_chunks(
     let mut data_base_idx = 0u32;
     for (ci, c) in chunks.iter().enumerate() {
         let base = chunk_bases[ci];
+        let resolve_fn = |target_id: u32| -> usize {
+            if (target_id & WORKER_THUNK_TAG) != 0 {
+                base + c.thunk_offsets[(target_id & !WORKER_THUNK_TAG) as usize]
+            } else {
+                fn_offsets[target_id as usize]
+            }
+        };
         for &(site_local, target_id, kind) in &c.relocs {
             let site = base + site_local;
             match kind {
                 RelocKind::X86Rel32 => {
-                    let target = fn_offsets[target_id as usize];
+                    let target = resolve_fn(target_id);
                     let delta = (target as i64) - (site as i64 + 4);
                     let disp =
                         i32::try_from(delta).map_err(|_| format!("x86 rel32 overflow: {delta}"))?;
                     code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
                 }
                 RelocKind::Arm64Branch26 => {
-                    let target = fn_offsets[target_id as usize];
+                    let target = resolve_fn(target_id);
                     let delta = (target as i64) - (site as i64);
                     let imm26 = delta >> 2;
                     if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
@@ -1289,11 +1308,11 @@ pub fn link_worker_chunks(
                     code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
                 }
                 RelocKind::Arm64FnAdr => {
-                    let target = fn_offsets[target_id as usize];
+                    let target = resolve_fn(target_id);
                     patch_arm64_adr(&mut code, site, target)?;
                 }
                 RelocKind::X86FnRipRel32 => {
-                    let target = fn_offsets[target_id as usize];
+                    let target = resolve_fn(target_id);
                     let delta = (target as i64) - (site as i64 + 4);
                     let disp = i32::try_from(delta)
                         .map_err(|_| format!("x86 fn rip-rel overflow: {delta}"))?;
