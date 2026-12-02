@@ -3654,3 +3654,154 @@ fn main() -> i32:
         "ffi.ptr.quarantine",
     );
 }
+
+#[test]
+fn test_set_str_aggregate_defaults_eval_order_and_allow_collision() {
+    // 1. `str` literal + POD struct / `@simd` / `[T, N]` defaults and `..Struct` spread defaults.
+    let src_defaults = r#"
+@simd
+struct Vec2:
+    x: f32
+    y: f32
+
+struct Style:
+    pad: i32 = 4
+    label: str = "hello"
+    offset: Vec2 = Vec2(2.0, 3.0)
+
+fn widget() -> i32:
+    set:
+        title: str = "world"
+        pos: Vec2 = Vec2(10.0)
+        weights: [i32, 3] = [1, 2, 3]
+        ..Style(pad: 6) as st
+    return (title.len as i32) + (st.label.len as i32) + st.pad + (st.offset.x as i32) + (st.offset.y as i32) + (pos.x as i32) + (pos.y as i32) + weights[0] + weights[1] + weights[2]
+
+fn main() -> i32:
+    # default: title.len=5, st.label.len=5, st.pad=6, offset=(2,3), pos=(10,10), weights=1+2+3=6 => 47
+    a = widget()
+    # override title="ok"(2) and pad=10 => 47 - 5 + 2 - 6 + 10 = 48
+    b = widget().title("ok").pad(10)
+    return a * 100 + b
+"#;
+    let res = run_jit_i32(src_defaults, CompileOptions::default())
+        .expect("set str/aggregate defaults JIT");
+    assert_eq!(res, 4748);
+
+    // 2. Strict left-to-right override evaluation order (including >8 overrides).
+    let src_order = r#"
+fn rec(mut log: Vec[i32], v: i32) -> i32:
+    log.push(v)
+    return v
+
+fn ten_set() -> i32:
+    set:
+        p0: i32 = 0
+        p1: i32 = 0
+        p2: i32 = 0
+        p3: i32 = 0
+        p4: i32 = 0
+        p5: i32 = 0
+        p6: i32 = 0
+        p7: i32 = 0
+        p8: i32 = 0
+        p9: i32 = 0
+    return p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
+
+fn main() -> i32:
+    mut log = Vec[i32]()
+    # Call overrides in reverse declaration order: p9 first, p0 last!
+    total = (ten_set()
+        .p9(rec(mut log, 1))
+        .p8(rec(mut log, 2))
+        .p7(rec(mut log, 3))
+        .p6(rec(mut log, 4))
+        .p5(rec(mut log, 5))
+        .p4(rec(mut log, 6))
+        .p3(rec(mut log, 7))
+        .p2(rec(mut log, 8))
+        .p1(rec(mut log, 9))
+        .p0(rec(mut log, 10)))
+    # Verify exact left-to-right order: log[0]==1, log[1]==2, ..., log[9]==10
+    mut ok = 1
+    mut i = 0
+    loop i < 10:
+        if log[i] != i + 1:
+            ok = 0
+        i += 1
+    return ok * 100 + total
+"#;
+    let res = run_jit_i32(src_order, CompileOptions::default()).expect("set eval order JIT");
+    assert_eq!(res, 155);
+
+    // 3. Non-const and type-mismatched `set` defaults are compile errors (not silently 0).
+    expect_error_rule(
+        r#"
+fn runtime_val() -> i32:
+    return 7
+fn f() -> i32:
+    set x: i32 = runtime_val()
+    return x
+fn main() -> i32:
+    return f()
+"#,
+        "items.fn.set.errors",
+    );
+    expect_error_rule(
+        r#"
+fn f() -> i32:
+    set x: i32 = "not an int"
+    return x
+fn main() -> i32:
+    return f()
+"#,
+        "items.fn.set.errors",
+    );
+
+    // 4. `@allow(set_collision)` suppresses the `set_collision` warning.
+    let warn_src = r#"
+struct Box:
+    w: i32
+fn Box.pad(b: Box, n: i32) -> Box:
+    return Box(w: b.w + n)
+fn make_box() -> Box:
+    set pad: i32 = 4
+    return Box(w: pad)
+fn main() -> i32:
+    return make_box().pad(8).w
+"#;
+    let prog_warn = compile_source("<warn>", warn_src, CompileOptions::default())
+        .expect("collision warning should still compile");
+    assert!(
+        prog_warn
+            .diags
+            .items()
+            .iter()
+            .any(|d| d.rule == Some("items.fn.set.finalize")),
+        "expected set_collision warning without @allow(set_collision)"
+    );
+
+    let allow_src = r#"
+struct Box:
+    w: i32
+fn Box.pad(b: Box, n: i32) -> Box:
+    return Box(w: b.w + n)
+@allow(set_collision)
+fn make_box() -> Box:
+    set pad: i32 = 4
+    return Box(w: pad)
+fn main() -> i32:
+    return make_box().pad(8).w
+"#;
+    let prog_allow = compile_source("<allow>", allow_src, CompileOptions::default())
+        .expect("allowed collision should compile");
+    assert!(
+        !prog_allow
+            .diags
+            .items()
+            .iter()
+            .any(|d| d.rule == Some("items.fn.set.finalize")),
+        "expected @allow(set_collision) to suppress set_collision warning, got: {:?}",
+        prog_allow.diags.items()
+    );
+}

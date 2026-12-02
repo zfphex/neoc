@@ -198,17 +198,19 @@ SetEntry :
 ]
 
 #rule("items.fn.set.lowering")[
-  A function header MAY begin with one or more `set` declarations—written either as
+  A function body MAY begin with one or more `set` declarations—written either as
   individual `set` lines or grouped inside an indented `set:` block—defining named
-  optional configuration properties with compile-time default values (including `str`
-  literals and aggregate defaults), or struct spreads
+  optional configuration properties with compile-time constant default values (including
+  `str` literals and POD aggregate defaults), or struct spreads
   `..StructName(overrides...) as alias`:
-  - When a call `f(req_args...)` targets a function with `set` parameters, the compiler
-    allocates a stack configuration block initialized with the required arguments and
-    default `set` values, and pushes `f` onto an internal pending-call stack.
+  - When a call `f(req_args...)` targets a function with `set` parameters, the call
+    remains pending while chained `.prop(expr)` overrides are parsed. On finalization,
+    all `set` fields (overridden values or their compile-time defaults) are passed as
+    trailing parameters to `f` (in registers where available, spilling to the stack only
+    beyond target register capacity).
   - Evaluation is strictly left-to-right: required arguments are evaluated first, then
-    each chained `.prop(expr)` evaluates `expr` (allowing nested `set` calls) and stores
-    the result directly into the stack configuration slot.
+    each chained `.prop(expr)` evaluates `expr` in call-chain order (allowing nested
+    `set` calls) before `f` is invoked.
 ]
 
 #rule("items.fn.set.finalize")[
@@ -230,6 +232,9 @@ SetEntry :
     compile-time error.
   - Declaring two `set` parameters (or struct spreads) in the same function that expose
     the same field name is a compile-time error.
+  - A `set` default value or `..StructName(...)` spread override that is not a
+    compile-time constant (or whose type does not match the declared field type) is a
+    compile-time error.
 ]
 
 == Built-In Parameterized Types & Polymorphism #status("Core v1")

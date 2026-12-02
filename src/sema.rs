@@ -88,6 +88,10 @@ pub enum ConstVal {
     Int(i64),
     Float(f64),
     Bool(bool),
+    /// Raw string literal span in `full_src` (`Span::DUMMY` denotes empty `""`).
+    Str(Span),
+    /// Index into `ProgramIndex::const_aggregates` (fields in `StructMeta.fields` order, or `[T, N]` elements).
+    Aggregate(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -283,6 +287,7 @@ pub struct ProgramIndex {
     pub types: Vec<TypeMeta>,
     pub type_by_name: FxHashMap<SymId, TypeId>,
     pub consts: FxHashMap<SymId, (TypeId, ConstVal)>,
+    pub const_aggregates: Vec<Vec<ConstVal>>,
     pub fns: Vec<FnSig>,
     pub fn_by_name: FxHashMap<SymId, FnId>,
     pub method_by_key: FxHashMap<(TypeId, SymId), FnId>,
@@ -359,6 +364,7 @@ impl ProgramIndex {
             types,
             type_by_name,
             consts: FxHashMap::default(),
+            const_aggregates: Vec::new(),
             fns: Vec::new(),
             fn_by_name: FxHashMap::default(),
             method_by_key: FxHashMap::default(),
@@ -1678,6 +1684,10 @@ impl ProgramIndex {
                 &mut tmp_diags,
             );
 
+            if tmp_diags.has_errors() {
+                diags.extend(tmp_diags);
+            }
+
             let empty_consts = FxHashMap::default();
             let params: Vec<SetParam> = ast.set_params[set_range.as_usize()].to_vec();
             for sp in params {
@@ -1689,10 +1699,41 @@ impl ProgramIndex {
                         span,
                     } => {
                         let fty = self.resolve_type_ref(&ast.type_refs[ty.0 as usize], diags);
-                        let default_val =
-                            eval_const_expr(self, ast, default_expr, Some(fty), &empty_consts)
-                                .map(|(_, cv)| cv)
-                                .unwrap_or(ConstVal::Int(0));
+                        let default_val = match eval_const_expr(
+                            self,
+                            ast,
+                            default_expr,
+                            Some(fty),
+                            &empty_consts,
+                        ) {
+                            Some((got_ty, cv))
+                                if fty == TypeId::ERROR
+                                    || const_type_compatible(self, got_ty, fty) =>
+                            {
+                                cv
+                            }
+                            Some((got_ty, _)) => {
+                                diags.error(
+                                    span,
+                                    "items.fn.set.errors",
+                                    format!(
+                                        "`set` default value type mismatch: got {:?}, expected {:?}",
+                                        got_ty, fty
+                                    ),
+                                );
+                                ConstVal::Int(0)
+                            }
+                            None => {
+                                if fty != TypeId::ERROR {
+                                    diags.error(
+                                        span,
+                                        "items.fn.set.errors",
+                                        "`set` default value must be a compile-time constant",
+                                    );
+                                }
+                                ConstVal::Int(0)
+                            }
+                        };
                         if seen.contains(&name) {
                             diags.error(
                                 span,
@@ -1732,16 +1773,46 @@ impl ProgramIndex {
                                 );
                             } else {
                                 seen.push(sf.name);
-                                let mut default_val = sf.default_val.unwrap_or(ConstVal::Int(0));
+                                let mut default_val = if let Some(dv) = sf.default_val {
+                                    dv
+                                } else {
+                                    let mut aggs = std::mem::take(&mut self.const_aggregates);
+                                    let zv = default_zero_const(self, sf.ty, &mut aggs)
+                                        .unwrap_or(ConstVal::Int(0));
+                                    self.const_aggregates = aggs;
+                                    zv
+                                };
                                 if let Some(ov) = ov_args.iter().find(|a| a.name == Some(sf.name)) {
-                                    if let Some((_, cv)) = eval_const_expr(
+                                    match eval_const_expr(
                                         self,
                                         ast,
                                         ov.expr,
                                         Some(sf.ty),
                                         &empty_consts,
                                     ) {
-                                        default_val = cv;
+                                        Some((got_ty, cv))
+                                            if sf.ty == TypeId::ERROR
+                                                || const_type_compatible(self, got_ty, sf.ty) =>
+                                        {
+                                            default_val = cv;
+                                        }
+                                        Some((got_ty, _)) => {
+                                            diags.error(
+                                                ov.span,
+                                                "items.fn.set.errors",
+                                                format!(
+                                                    "`set` spread override type mismatch: got {:?}, expected {:?}",
+                                                    got_ty, sf.ty
+                                                ),
+                                            );
+                                        }
+                                        None => {
+                                            diags.error(
+                                                ov.span,
+                                                "items.fn.set.errors",
+                                                "`set` spread override default must be a compile-time constant",
+                                            );
+                                        }
                                     }
                                 }
                                 out.push(SetFieldSig {
@@ -2342,14 +2413,90 @@ impl ProgramIndex {
     }
 }
 
-fn eval_const_expr(
+fn const_type_compatible(index: &ProgramIndex, got: TypeId, expected: TypeId) -> bool {
+    if got == expected || got == TypeId::ERROR || expected == TypeId::ERROR {
+        return true;
+    }
+    if got.can_widen_to(expected) {
+        return true;
+    }
+    if got.is_int() && expected.is_int() {
+        return true;
+    }
+    if got.is_float() && expected.is_float() {
+        return true;
+    }
+    let gp = index.peel_distinct(got);
+    let ep = index.peel_distinct(expected);
+    if gp == got && ep == expected {
+        return false;
+    }
+    false
+}
+
+fn default_zero_const(
     index: &ProgramIndex,
+    ty: TypeId,
+    aggs: &mut Vec<Vec<ConstVal>>,
+) -> Option<ConstVal> {
+    if ty == TypeId::STR {
+        return Some(ConstVal::Str(Span::DUMMY));
+    }
+    if ty == TypeId::BOOL {
+        return Some(ConstVal::Bool(false));
+    }
+    if ty.is_float() {
+        return Some(ConstVal::Float(0.0));
+    }
+    if ty.is_int() {
+        return Some(ConstVal::Int(0));
+    }
+    match &index.type_meta(ty).kind {
+        TypeKind::Distinct { underlying } => default_zero_const(index, *underlying, aggs),
+        TypeKind::Flags(_) => Some(ConstVal::Int(0)),
+        TypeKind::Enum(em) if !em.has_payload => Some(ConstVal::Int(0)),
+        TypeKind::Struct(sm) if index.type_meta(ty).is_copy => {
+            let mut vals = Vec::with_capacity(sm.fields.len());
+            for f in &sm.fields {
+                if let Some(dv) = f.default_val {
+                    vals.push(dv);
+                } else {
+                    vals.push(default_zero_const(index, f.ty, aggs)?);
+                }
+            }
+            let idx = aggs.len() as u32;
+            aggs.push(vals);
+            Some(ConstVal::Aggregate(idx))
+        }
+        TypeKind::Array { elem, len } if index.type_meta(ty).is_copy => {
+            let ev = default_zero_const(index, *elem, aggs)?;
+            let idx = aggs.len() as u32;
+            aggs.push(vec![ev; *len as usize]);
+            Some(ConstVal::Aggregate(idx))
+        }
+        _ => None,
+    }
+}
+
+fn eval_const_expr(
+    index: &mut ProgramIndex,
     ast: &AstArena,
     eid: ExprId,
     expected: Option<TypeId>,
     local_consts: &FxHashMap<SymId, ConstVal>,
 ) -> Option<(TypeId, ConstVal)> {
-    eval_const_expr_inner(index, &index.interner, ast, eid, expected, local_consts)
+    let mut aggs = std::mem::take(&mut index.const_aggregates);
+    let res = eval_const_expr_inner(
+        index,
+        &index.interner,
+        ast,
+        eid,
+        expected,
+        local_consts,
+        Some(&mut aggs),
+    );
+    index.const_aggregates = aggs;
+    res
 }
 
 fn eval_comptime_reflection_call<I: SymInterner>(
@@ -2430,10 +2577,11 @@ fn eval_const_expr_inner<I: SymInterner>(
     eid: ExprId,
     expected: Option<TypeId>,
     local_consts: &FxHashMap<SymId, ConstVal>,
+    mut aggs: Option<&mut Vec<Vec<ConstVal>>>,
 ) -> Option<(TypeId, ConstVal)> {
     match &ast.expr(eid).kind {
         ExprKind::Paren(inner) => {
-            eval_const_expr_inner(index, interner, ast, *inner, expected, local_consts)
+            eval_const_expr_inner(index, interner, ast, *inner, expected, local_consts, aggs)
         }
         ExprKind::Int(v) => {
             if expected.is_some_and(|t| t.is_float()) {
@@ -2444,6 +2592,7 @@ fn eval_const_expr_inner<I: SymInterner>(
         }
         ExprKind::Float(v) => Some((expected.unwrap_or(TypeId::F64), ConstVal::Float(*v))),
         ExprKind::Bool(b) => Some((TypeId::BOOL, ConstVal::Bool(*b))),
+        ExprKind::Str(sp) => Some((TypeId::STR, ConstVal::Str(*sp))),
         ExprKind::Ident(sym) => {
             if let Some(&cv) = local_consts.get(sym) {
                 Some((expected.unwrap_or(TypeId::I32), cv))
@@ -2455,18 +2604,243 @@ fn eval_const_expr_inner<I: SymInterner>(
                 index.consts.get(&p1).copied()
             }
         }
-        ExprKind::Call { callee, args, .. } => {
+        ExprKind::Field(base, field_sym) => {
+            let ExprKind::Ident(base_sym) = ast.expr(*base).kind else {
+                return None;
+            };
+            let b_p1 = index.interner.lookup(interner.resolve_sym(base_sym))?;
+            let f_p1 = index.interner.lookup(interner.resolve_sym(*field_sym))?;
+            let &tid = index.type_by_name.get(&b_p1)?;
+            match &index.type_meta(tid).kind {
+                TypeKind::Enum(em) if !em.has_payload => {
+                    let v = em.variants.iter().find(|v| v.name == f_p1)?;
+                    Some((tid, ConstVal::Int(v.tag)))
+                }
+                TypeKind::Flags(fm) => {
+                    let &(_, val) = fm.variants.iter().find(|(n, _)| *n == f_p1)?;
+                    Some((tid, ConstVal::Int(val)))
+                }
+                _ => None,
+            }
+        }
+        ExprKind::ArrayLit(elems_range) => {
+            let arr_tid = expected?;
+            let TypeKind::Array { elem, len } = index.type_meta(arr_tid).kind else {
+                return None;
+            };
+            let elems = &ast.expr_ids[elems_range.as_usize()];
+            if !index.type_meta(arr_tid).is_copy || elems.len() != len as usize {
+                return None;
+            }
+            let aggs = aggs.as_deref_mut()?;
+            let mut vals = Vec::with_capacity(elems.len());
+            for &el in elems {
+                let (et, cv) = eval_const_expr_inner(
+                    index,
+                    interner,
+                    ast,
+                    el,
+                    Some(elem),
+                    local_consts,
+                    Some(&mut *aggs),
+                )?;
+                if !const_type_compatible(index, et, elem) {
+                    return None;
+                }
+                vals.push(cv);
+            }
+            let idx = aggs.len() as u32;
+            aggs.push(vals);
+            Some((arr_tid, ConstVal::Aggregate(idx)))
+        }
+        ExprKind::Call {
+            callee,
+            args,
+            spread,
+        } => {
             let ExprKind::Ident(sym) = ast.expr(*callee).kind else {
                 return None;
             };
             let name = interner.resolve_sym(sym);
             let call_args = &ast.call_args[args.as_usize()];
-            let v = eval_comptime_reflection_call(index, interner, ast, name, call_args)?;
-            Some((TypeId::U64, ConstVal::Int(v)))
+            if name == "splat" && call_args.len() == 1 && spread.is_none() {
+                if let Some(arr_tid) = expected {
+                    if let TypeKind::Array { elem, len } = index.type_meta(arr_tid).kind {
+                        if index.type_meta(arr_tid).is_copy {
+                            let aggs = aggs.as_deref_mut()?;
+                            let (et, cv) = eval_const_expr_inner(
+                                index,
+                                interner,
+                                ast,
+                                call_args[0].expr,
+                                Some(elem),
+                                local_consts,
+                                Some(&mut *aggs),
+                            )?;
+                            if !const_type_compatible(index, et, elem) {
+                                return None;
+                            }
+                            let idx = aggs.len() as u32;
+                            aggs.push(vec![cv; len as usize]);
+                            return Some((arr_tid, ConstVal::Aggregate(idx)));
+                        }
+                    }
+                }
+            }
+            if let Some(v) = eval_comptime_reflection_call(index, interner, ast, name, call_args) {
+                return Some((TypeId::U64, ConstVal::Int(v)));
+            }
+            let p1_sym = index.interner.lookup(name)?;
+            let &tid = index.type_by_name.get(&p1_sym)?;
+            match &index.type_meta(tid).kind {
+                TypeKind::Distinct { underlying } if call_args.len() == 1 && spread.is_none() => {
+                    let (et, cv) = eval_const_expr_inner(
+                        index,
+                        interner,
+                        ast,
+                        call_args[0].expr,
+                        Some(*underlying),
+                        local_consts,
+                        aggs,
+                    )?;
+                    if !const_type_compatible(index, et, *underlying) {
+                        return None;
+                    }
+                    Some((tid, cv))
+                }
+                TypeKind::Struct(sm)
+                    if index.type_meta(tid).is_copy
+                        && !matches!(spread, Some(StructSpread::Base(_))) =>
+                {
+                    let aggs = aggs.as_deref_mut()?;
+                    let named = call_args.iter().any(|a| a.name.is_some());
+                    // `@simd` scalar splat: `Vec4(1.0)`
+                    if sm.is_simd && !named && spread.is_none() && call_args.len() == 1 {
+                        let lane_ty = sm.simd_lane?;
+                        let (et, cv) = eval_const_expr_inner(
+                            index,
+                            interner,
+                            ast,
+                            call_args[0].expr,
+                            Some(lane_ty),
+                            local_consts,
+                            Some(&mut *aggs),
+                        )?;
+                        if const_type_compatible(index, et, lane_ty) {
+                            let idx = aggs.len() as u32;
+                            aggs.push(vec![cv; sm.fields.len()]);
+                            return Some((tid, ConstVal::Aggregate(idx)));
+                        }
+                    }
+                    // `@simd` sub-vector concatenation: `Vec4(xy, 0.0, 1.0)`
+                    if sm.is_simd
+                        && !named
+                        && spread.is_none()
+                        && call_args.len() < sm.fields.len()
+                    {
+                        let lane_ty = sm.simd_lane?;
+                        let mut lanes = Vec::with_capacity(sm.fields.len());
+                        let mut ok = true;
+                        for ca in call_args {
+                            let Some((et, cv)) = eval_const_expr_inner(
+                                index,
+                                interner,
+                                ast,
+                                ca.expr,
+                                Some(lane_ty),
+                                local_consts,
+                                Some(&mut *aggs),
+                            ) else {
+                                ok = false;
+                                break;
+                            };
+                            if let ConstVal::Aggregate(sub_idx) = cv {
+                                if let TypeKind::Struct(sub_sm) = &index.type_meta(et).kind {
+                                    if sub_sm.is_simd && sub_sm.simd_lane == Some(lane_ty) {
+                                        let sub_vals = aggs[sub_idx as usize].clone();
+                                        lanes.extend(sub_vals);
+                                        continue;
+                                    }
+                                }
+                                ok = false;
+                                break;
+                            } else if const_type_compatible(index, et, lane_ty) {
+                                lanes.push(cv);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok && lanes.len() == sm.fields.len() {
+                            let idx = aggs.len() as u32;
+                            aggs.push(lanes);
+                            return Some((tid, ConstVal::Aggregate(idx)));
+                        }
+                    }
+                    // Standard positional or named struct construction (with optional `..default`).
+                    if !named && call_args.len() > sm.fields.len() {
+                        return None;
+                    }
+                    if named {
+                        for ca in call_args {
+                            let aname = ca.name?;
+                            let aname_p1 = index.interner.lookup(interner.resolve_sym(aname))?;
+                            if !sm.fields.iter().any(|f| f.name == aname_p1) {
+                                return None;
+                            }
+                        }
+                    }
+                    let mut vals = Vec::with_capacity(sm.fields.len());
+                    for f in &sm.fields {
+                        let provided = if named {
+                            call_args.iter().find(|a| {
+                                a.name.and_then(|n| {
+                                    index.interner.lookup(interner.resolve_sym(n))
+                                }) == Some(f.name)
+                            })
+                        } else {
+                            call_args.get(f.decl_index as usize)
+                        };
+                        let cv = if let Some(ca) = provided {
+                            let (et, v) = eval_const_expr_inner(
+                                index,
+                                interner,
+                                ast,
+                                ca.expr,
+                                Some(f.ty),
+                                local_consts,
+                                Some(&mut *aggs),
+                            )?;
+                            if !const_type_compatible(index, et, f.ty) {
+                                return None;
+                            }
+                            v
+                        } else if let Some(dv) = f.default_val {
+                            dv
+                        } else if matches!(spread, Some(StructSpread::Default)) {
+                            default_zero_const(index, f.ty, aggs)?
+                        } else {
+                            return None;
+                        };
+                        vals.push(cv);
+                    }
+                    let idx = aggs.len() as u32;
+                    aggs.push(vals);
+                    Some((tid, ConstVal::Aggregate(idx)))
+                }
+                _ => None,
+            }
         }
         ExprKind::Unary(op, inner) => {
-            let (ty, val) =
-                eval_const_expr_inner(index, interner, ast, *inner, expected, local_consts)?;
+            let (ty, val) = eval_const_expr_inner(
+                index,
+                interner,
+                ast,
+                *inner,
+                expected,
+                local_consts,
+                aggs,
+            )?;
             match (op, val) {
                 (UnOp::Neg, ConstVal::Int(n)) => Some((ty, ConstVal::Int(n.wrapping_neg()))),
                 (UnOp::Neg, ConstVal::Float(f)) => Some((ty, ConstVal::Float(-f))),
@@ -2476,10 +2850,17 @@ fn eval_const_expr_inner<I: SymInterner>(
             }
         }
         ExprKind::Binary(op, l, r) => {
-            let (lt, lv) =
-                eval_const_expr_inner(index, interner, ast, *l, None, local_consts)?;
+            let (lt, lv) = eval_const_expr_inner(
+                index,
+                interner,
+                ast,
+                *l,
+                None,
+                local_consts,
+                aggs.as_deref_mut(),
+            )?;
             let (_, rv) =
-                eval_const_expr_inner(index, interner, ast, *r, Some(lt), local_consts)?;
+                eval_const_expr_inner(index, interner, ast, *r, Some(lt), local_consts, aggs)?;
             match (lv, rv) {
                 (ConstVal::Int(a), ConstVal::Int(b)) => match op {
                     BinOp::Eq => Some((TypeId::BOOL, ConstVal::Bool(a == b))),
@@ -2578,6 +2959,7 @@ fn eval_static_assert<I: SymInterner>(
         args[0].expr,
         Some(TypeId::BOOL),
         &empty_locals,
+        None,
     ) {
         Some((_, ConstVal::Bool(true))) => {}
         Some((_, ConstVal::Bool(false))) => {
@@ -6925,10 +7307,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             cur = base_expr;
                         }
                         // Warn on `set_collision` if return type also has a method with this name.
-                        if self
-                            .index
-                            .method_by_key
-                            .contains_key(&(root_sig.ret_ty, method_sym))
+                        if !root_sig.allow_set_collision
+                            && self
+                                .index
+                                .method_by_key
+                                .contains_key(&(root_sig.ret_ty, method_sym))
                         {
                             self.diags.warning(
                                 span,

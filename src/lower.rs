@@ -3879,6 +3879,139 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn emit_const_val(&mut self, cv: ConstVal, ty: TypeId) -> ValueId {
+        match cv {
+            ConstVal::Str(sp) => {
+                let slot = self.ir.new_slot(16, 8);
+                let sptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                let (dptr, lval) = if sp.start == sp.end {
+                    let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                    (zero, zero)
+                } else {
+                    let raw = &self.full_src[sp.start as usize..sp.end as usize];
+                    let unescaped = unescape_string_literal(raw);
+                    let len = unescaped.len() as i64;
+                    let data_id = DataId(self.rodata.len() as u32);
+                    self.rodata.push(unescaped.into_bytes());
+                    let dp = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(data_id));
+                    let lv = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(len));
+                    (dp, lv)
+                };
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sptr,
+                        offset: 0,
+                        val: dptr,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sptr,
+                        offset: 8,
+                        val: lval,
+                    },
+                );
+                return sptr;
+            }
+            ConstVal::Aggregate(agg_idx) => {
+                let eff_ty = self.index.peel_distinct(ty);
+                let meta = self.index.type_meta(eff_ty);
+                let slot = self.ir.new_slot(meta.size.max(1), meta.align);
+                let ptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                let vals = self.index.const_aggregates[agg_idx as usize].clone();
+                match self.index.type_meta(eff_ty).kind.clone() {
+                    TypeKind::Struct(sm) => {
+                        for (f, fv) in sm.fields.iter().zip(vals.into_iter()) {
+                            let v = self.emit_const_val(fv, f.ty);
+                            if self.index.is_scalar_ir(f.ty) {
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Store {
+                                        ptr,
+                                        offset: f.offset as i32,
+                                        val: v,
+                                    },
+                                );
+                            } else {
+                                let dst = if f.offset == 0 {
+                                    ptr
+                                } else {
+                                    let off_v = self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Ptr,
+                                        Op::ConstInt(f.offset as i64),
+                                    );
+                                    self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(ptr, off_v))
+                                };
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Memcpy {
+                                        dst,
+                                        src: v,
+                                        size: self.index.type_meta(f.ty).size,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    TypeKind::Array { elem, .. } => {
+                        let elem_sz = self.index.type_meta(elem).size;
+                        let is_scalar = self.index.is_scalar_ir(elem);
+                        for (i, ev) in vals.into_iter().enumerate() {
+                            let v = self.emit_const_val(ev, elem);
+                            let off = (i as u32) * elem_sz;
+                            if is_scalar {
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Store {
+                                        ptr,
+                                        offset: off as i32,
+                                        val: v,
+                                    },
+                                );
+                            } else {
+                                let dst = if off == 0 {
+                                    ptr
+                                } else {
+                                    let off_v = self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Ptr,
+                                        Op::ConstInt(off as i64),
+                                    );
+                                    self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(ptr, off_v))
+                                };
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Memcpy {
+                                        dst,
+                                        src: v,
+                                        size: elem_sz,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return ptr;
+            }
+            _ => {}
+        }
         if ty == TypeId::STR {
             let slot = self.ir.new_slot(16, 8);
             let p = self
@@ -3919,6 +4052,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ConstVal::Bool(b) => self
                 .ir
                 .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(b as i64)),
+            ConstVal::Str(_) | ConstVal::Aggregate(_) => unreachable!(),
         }
     }
 
@@ -8277,20 +8411,35 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
 
-                // Append `set` parameters (overridden or compile-time default)!
-                for (fi, sf) in target_sig.set_fields.iter().enumerate() {
-                    let ov = ov_arr[..ov_len]
-                        .iter()
-                        .chain(ov_extra.iter())
-                        .find(|&&(idx, _)| idx == fi as u16)
-                        .map(|&(_, e)| e);
-                    let sv = if let Some(ov_expr) = ov {
-                        let v = self.lower_expr(ov_expr);
-                        self.coerce_value(v, sf.ty)
+                // Append `set` parameters: evaluate overrides strictly left-to-right in call-chain
+                // order (`items.fn.set.lowering`), then pass all fields in `set_fields` order!
+                let n_set = target_sig.set_fields.len();
+                if n_set > 0 {
+                    let mut set_vals_arr = [ValueId::NONE; 16];
+                    let mut set_vals_vec: Vec<ValueId> = if n_set > 16 {
+                        vec![ValueId::NONE; n_set]
                     } else {
-                        self.emit_const_val(sf.default_val, sf.ty)
+                        Vec::new()
                     };
-                    self.vals_buf.push(sv);
+                    let set_vals: &mut [ValueId] = if n_set > 16 {
+                        &mut set_vals_vec
+                    } else {
+                        &mut set_vals_arr[..n_set]
+                    };
+                    // `ov_extra` holds earliest overrides (reversed) and `ov_arr[..ov_len]` holds latest (reversed).
+                    for &(fidx, ov_expr) in ov_extra.iter().chain(ov_arr[..ov_len].iter()) {
+                        let sf = &target_sig.set_fields[fidx as usize];
+                        let v = self.lower_expr(ov_expr);
+                        set_vals[fidx as usize] = self.coerce_value(v, sf.ty);
+                    }
+                    for (fi, sf) in target_sig.set_fields.iter().enumerate() {
+                        let sv = if set_vals[fi] != ValueId::NONE {
+                            set_vals[fi]
+                        } else {
+                            self.emit_const_val(sf.default_val, sf.ty)
+                        };
+                        self.vals_buf.push(sv);
+                    }
                 }
 
                 let call_ret_ty = if target_sig.ret_ty == TypeId::VOID

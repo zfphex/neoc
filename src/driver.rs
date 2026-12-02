@@ -397,6 +397,9 @@ fn compile_parallel_chunks(
                                 w_diags.extend(std::mem::take(&mut scratch.diags));
                                 continue;
                             }
+                            if !scratch.diags.items().is_empty() {
+                                w_diags.extend(std::mem::take(&mut scratch.diags));
+                            }
 
                             let t1 = if sample { Some(Instant::now()) } else { None };
                             check_body_with_scratch(
@@ -416,6 +419,9 @@ fn compile_parallel_chunks(
                             if scratch.diags.has_errors() {
                                 w_diags.extend(std::mem::take(&mut scratch.diags));
                                 continue;
+                            }
+                            if !scratch.diags.items().is_empty() {
+                                w_diags.extend(std::mem::take(&mut scratch.diags));
                             }
 
                             let t2 = if sample { Some(Instant::now()) } else { None };
@@ -637,6 +643,9 @@ fn compile_source_single(
             diags.extend(std::mem::take(&mut scratch.diags));
             continue;
         }
+        if !scratch.diags.items().is_empty() {
+            diags.extend(std::mem::take(&mut scratch.diags));
+        }
 
         check_body_with_scratch(
             src,
@@ -652,6 +661,9 @@ fn compile_source_single(
         if scratch.diags.has_errors() {
             diags.extend(std::mem::take(&mut scratch.diags));
             continue;
+        }
+        if !scratch.diags.items().is_empty() {
+            diags.extend(std::mem::take(&mut scratch.diags));
         }
 
         lower_fn_with_outlining(

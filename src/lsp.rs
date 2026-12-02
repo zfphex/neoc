@@ -880,6 +880,8 @@ fn format_const_val(v: ConstVal) -> String {
         ConstVal::Int(i) => i.to_string(),
         ConstVal::Float(f) => format!("{f}"),
         ConstVal::Bool(b) => b.to_string(),
+        ConstVal::Str(_) => "\"...\"".to_string(),
+        ConstVal::Aggregate(_) => "{...}".to_string(),
     }
 }
 
