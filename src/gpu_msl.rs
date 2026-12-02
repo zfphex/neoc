@@ -89,22 +89,26 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
     }
 
     let mut entry_fids: Vec<FnId> = Vec::new();
+    let mut all_gpu_fids: Vec<FnId> = Vec::new();
     for sig in &index.fns {
-        if matches!(
-            sig.gpu_stage,
-            Some(GpuStage::Vertex | GpuStage::Fragment | GpuStage::Compute(_))
-        ) {
-            entry_fids.push(sig.id);
+        if let Some(stage) = sig.gpu_stage {
+            all_gpu_fids.push(sig.id);
+            if matches!(
+                stage,
+                GpuStage::Vertex | GpuStage::Fragment | GpuStage::Compute(_)
+            ) {
+                entry_fids.push(sig.id);
+            }
         }
     }
 
-    if entry_fids.is_empty() {
+    if all_gpu_fids.is_empty() {
         return;
     }
 
     let mut checked = CheckedGpuTable {
-        fids: Vec::with_capacity(entry_fids.len() * 2),
-        fns: Vec::with_capacity(entry_fids.len() * 2),
+        fids: Vec::with_capacity(all_gpu_fids.len() * 2),
+        fns: Vec::with_capacity(all_gpu_fids.len() * 2),
     };
     {
         let mut tokens = Tokens::new();
@@ -112,8 +116,8 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
         let mut sema_scratch = SemaScratch::new();
         let mut local_interner = LocalInterner::new(&index.interner);
 
-        // Check all entry points and transitively discover any called helper functions.
-        let mut queue: Vec<FnId> = entry_fids.clone();
+        // Check all `@gpu` functions (entries and helpers) and transitively discover called POD helpers.
+        let mut queue: Vec<FnId> = all_gpu_fids;
         let mut q_idx = 0;
         while q_idx < queue.len() {
             let fid = queue[q_idx];

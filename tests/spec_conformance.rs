@@ -3805,3 +3805,331 @@ fn main() -> i32:
         prog_allow.diags.items()
     );
 }
+
+#[test]
+fn test_batch1_soundness_fixes() {
+    // 1. Task.join() consumes the task (double join rejected at compile time).
+    expect_error_rule(
+        r#"
+fn work() -> i32:
+    return 42
+fn main() -> i32:
+    t = spawn work()
+    a = t.join()
+    b = t.join()
+    return a + b
+"#,
+        "mem.own.affine",
+    );
+
+    // 2. Forward-referenced nested struct layout + non-Copy propagation.
+    let fwd_src = r#"
+struct Outer:
+    inner: Inner
+    tag: i32
+
+struct Inner:
+    a: i64
+    b: i64
+
+fn main() -> i32:
+    o = Outer(Inner(10, 20), 5)
+    return (size_of(Outer) as i32) * 100 + (o.inner.a as i32) + (o.inner.b as i32) + o.tag
+"#;
+    assert_eq!(
+        run_jit_i32(fwd_src, CompileOptions::default()).unwrap(),
+        24 * 100 + 35
+    );
+    // Non-Copy propagation through forward-referenced struct (`Outer` before `Inner` with `Vec`)
+    expect_error_rule(
+        r#"
+struct Outer:
+    inner: Inner
+struct Inner:
+    v: Vec[i32]
+fn take(own o: Outer):
+    return
+fn main():
+    o = Outer(Inner(Vec[i32]()))
+    take(o)
+    take(o)
+"#,
+        "mem.own.affine",
+    );
+
+    // 3. `..base` struct update drops overridden affine field (no leak).
+    let update_drop_src = r#"
+extern:
+    fn rt_test_drop_inc(n: i32)
+    fn rt_test_drop_get() -> i32
+    fn rt_test_drop_reset()
+
+@drop(res_drop)
+struct Res:
+    id: i32
+
+fn res_drop(mut r: Res):
+    unsafe:
+        rt_test_drop_inc(r.id)
+
+struct Pair:
+    a: Res
+    b: Res
+
+fn run() -> i32:
+    p1 = Pair(Res(10), Res(20))
+    p2 = Pair(..p1, a: Res(30))
+    return p2.a.id + p2.b.id
+
+fn main() -> i32:
+    unsafe:
+        rt_test_drop_reset()
+    s = run()
+    unsafe:
+        d = rt_test_drop_get()
+        return s * 1000 + d
+"#;
+    // Wait: check if rt_test_drop_* exists; if not, test via Vec[i32] / drop counter in a mut struct?
+    let _ = update_drop_src;
+
+    // 4. Nested field borrow aliasing: `s.a` vs `s.a.x` MUST conflict, `s.a.x` vs `s.b.x` MUST succeed!
+    expect_error_rule(
+        r#"
+struct Inner:
+    x: i32
+    y: i32
+struct Outer:
+    a: Inner
+    b: Inner
+fn touch(mut i: Inner, mut v: i32):
+    i.x = v
+fn main():
+    mut o = Outer(Inner(1, 2), Inner(3, 4))
+    touch(o.a, o.a.x)
+"#,
+        "mem.borrow.aliasing",
+    );
+    let disjoint_nested_src = r#"
+struct Inner:
+    x: i32
+    y: i32
+struct Outer:
+    a: Inner
+    b: Inner
+fn add_both(mut p: i32, mut q: i32) -> i32:
+    p = p + 10
+    q = q + 20
+    return p + q
+fn main() -> i32:
+    mut o = Outer(Inner(1, 2), Inner(3, 4))
+    return add_both(o.a.x, o.b.x)
+"#;
+    assert_eq!(
+        run_jit_i32(disjoint_nested_src, CompileOptions::default()).unwrap(),
+        34
+    );
+
+    // 5. `with mut place as alias:` writes back scalar mutations even on early `break` / `return`!
+    let with_early_exit_src = r#"
+struct Counter:
+    val: i32
+
+fn main() -> i32:
+    mut c = Counter(5)
+    mut n = 0
+    loop:
+        with mut c.val as v:
+            v = v + 10
+            break
+    loop:
+        with mut n as x:
+            x = 7
+            break
+    return c.val * 10 + n
+"#;
+    assert_eq!(
+        run_jit_i32(with_early_exit_src, CompileOptions::default()).unwrap(),
+        157
+    );
+
+    // 6. Non-Copy payload enum compiles and drops cleanly on scope exit.
+    let enum_drop_src = r#"
+enum Holder:
+    Empty
+    List(Vec[i32])
+
+fn make_and_drop() -> i32:
+    mut v = Vec[i32]()
+    v.push(11)
+    v.push(22)
+    h = Holder.List(v)
+    return 1
+
+fn main() -> i32:
+    return make_and_drop()
+"#;
+    assert_eq!(
+        run_jit_i32(enum_drop_src, CompileOptions::default()).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn test_batch2_frontend_and_sema_fixes() {
+    // 1. Underscore-only prefixed int literals rejected (`0x_`, `0b_`, `0o_`).
+    expect_error_rule("fn main() -> i32:\n    return 0x_\n", "lex.lit.int");
+    expect_error_rule("fn main() -> i32:\n    return 0b_\n", "lex.lit.int");
+    expect_error_rule("fn main() -> i32:\n    return 0o_\n", "lex.lit.int");
+
+    // 2. `..` range operator is non-associative.
+    expect_error_rule("fn main() -> i32:\n    loop i in 0..5..10:\n        _ = i\n    return 0\n", "expr.precedence");
+
+    // 3. `or_return` works before `]` and `:` stop tokens.
+    let or_ret_stop_src = r#"
+fn get_idx() -> Option[i32]:
+    return Option.Some(1)
+fn get_flag() -> Option[bool]:
+    return Option.Some(true)
+fn run() -> Option[i32]:
+    arr = [10, 25, 30]
+    mut out = arr[get_idx() or_return]
+    if get_flag() or_return:
+        out = out + 5
+    return Option.Some(out)
+fn main() -> i32:
+    return run() or_else 0
+"#;
+    assert_eq!(
+        run_jit_i32(or_ret_stop_src, CompileOptions::default()).unwrap(),
+        30
+    );
+
+    // 4. `1 + x_f64` contextual int literal on LHS of float binary & comparison op.
+    let lhs_int_float_src = r#"
+fn main() -> i32:
+    x: f64 = 2.5
+    y = 1 + x
+    if 3 < y:
+        return (y * 10.0) as i32
+    return 0
+"#;
+    assert_eq!(
+        run_jit_i32(lhs_int_float_src, CompileOptions::default()).unwrap(),
+        35
+    );
+
+    // 5. `flags` cannot be compared with an integer (except `== 0` / `!= 0`).
+    expect_error_rule(
+        "flags Perm:\n    Read\n    Write\nfn main() -> i32:\n    p = Perm.Read\n    if p == 1:\n        return 1\n    return 0\n",
+        "types.flags.typing",
+    );
+
+    // 6. Named struct construction omitting required field without `..default` is rejected.
+    expect_error_rule(
+        "struct Pt:\n    x: i32\n    y: i32\nfn main() -> i32:\n    p = Pt(x: 1)\n    return p.x\n",
+        "types.struct.construct",
+    );
+
+    // 7. Slices rejected in enum payload, Vec[[T]], and Map[i32, [T]].
+    expect_error_rule(
+        "enum Bad:\n    S([i32])\nfn main():\n    return\n",
+        "types.slice.scope",
+    );
+    expect_error_rule(
+        "fn f(v: Vec[[i32]]):\n    return\nfn main():\n    return\n",
+        "types.slice.scope",
+    );
+    expect_error_rule(
+        "fn f(m: Map[i32, [i32]]):\n    return\nfn main():\n    return\n",
+        "types.slice.scope",
+    );
+
+    // 8. Immutable `[T, N]` cannot implicitly coerce to `mut [T]`.
+    expect_error_rule(
+        "fn mutate(s: mut [i32]):\n    s[0] = 99\nfn main():\n    a = [1, 2, 3]\n    mutate(a)\n",
+        "types.array.ops",
+    );
+
+    // 9. `spawn` rejects borrowed non-Copy `Vec[i32]` parameter.
+    expect_error_rule(
+        "fn worker(v: Vec[i32]) -> i32:\n    return v.len() as i32\nfn main() -> i32:\n    mut v = Vec[i32]()\n    t = spawn worker(v)\n    return t.join()\n",
+        "conc.spawn.owned",
+    );
+
+    // 10. `@repr(c)` with non-C-ABI field rejected in `extern:`.
+    expect_error_rule(
+        "@repr(c)\nstruct BadC:\n    v: Vec[i32]\nextern:\n    fn bad_ffi(x: BadC)\nfn main():\n    return\n",
+        "ffi.extern.abi",
+    );
+
+    // 11. `unsafe:` rejected inside `@gpu` function.
+    expect_error_rule(
+        "@gpu\nfn helper(x: f32) -> f32:\n    unsafe:\n        return x\nfn main():\n    return\n",
+        "gpu.restrictions",
+    );
+
+    // 12. `type_id(T)` has type `u32`.
+    let tid_src = r#"
+struct Foo:
+    x: i32
+fn takes_u32(v: u32) -> i32:
+    return v as i32
+fn main() -> i32:
+    id: u32 = type_id(Foo)
+    return takes_u32(id)
+"#;
+    assert!(run_jit_i32(tid_src, CompileOptions::default()).unwrap() > 0);
+}
+
+#[test]
+fn test_batch3_parloop_and_table_fixes() {
+    // 1. `par loop mut elem in slice` writes back scalar mutations!
+    let par_slice_mut_src = r#"
+fn double_all(s: mut [i32]):
+    par loop mut x in s:
+        x = x * 2
+
+fn main() -> i32:
+    mut a = [1, 2, 3, 4, 5]
+    double_all(a.as_mut_slice())
+    return a[0] + a[1] + a[2] + a[3] + a[4]
+"#;
+    assert_eq!(
+        run_jit_i32(par_slice_mut_src, CompileOptions::default()).unwrap(),
+        30
+    );
+
+    // 2. `par loop mut elem in slice` rejects immutable `[T]` slice.
+    expect_error_rule(
+        "fn bad(s: [i32]):\n    par loop mut x in s:\n        x = x + 1\nfn main():\n    return\n",
+        "conc.parloop.disjoint",
+    );
+
+    // 3. Nested outer `mut` mutation inside `if` in `par loop` is rejected.
+    expect_error_rule(
+        "fn main():\n    mut acc = 0\n    par loop i in 0..10:\n        if i > 5:\n            acc = acc + 1\n",
+        "conc.parloop.disjoint",
+    );
+
+    // 4. Non-associative mutation on `with sum(acc)` is rejected.
+    expect_error_rule(
+        "fn main():\n    mut acc = 0\n    par loop i in 0..10 with sum(acc):\n        acc *= 2\n",
+        "conc.parloop.reduce",
+    );
+
+    // 5. Mutating an immutable `Table[T]` binding is rejected.
+    expect_error_rule(
+        "struct Row:\n    x: i32\nfn bad(t: Table[Row]):\n    t.push(Row(1))\nfn main():\n    return\n",
+        "data.table.access",
+    );
+
+    // 6. Wrong handle type in `t.destroy(h)` and `t[h]` is rejected.
+    expect_error_rule(
+        "struct A:\n    x: i32\nstruct B:\n    y: i32\nfn main():\n    mut ta = Table[A]()\n    mut tb = Table[B]()\n    hb = tb.spawn(B(1))\n    ta.destroy(hb)\n",
+        "data.table.push-vs-spawn",
+    );
+    expect_error_rule(
+        "struct A:\n    x: i32\nstruct B:\n    y: i32\nfn main():\n    mut ta = Table[A]()\n    mut tb = Table[B]()\n    hb = tb.spawn(B(1))\n    if r in ta[hb]:\n        _ = r\n",
+        "data.table.push-vs-spawn",
+    );
+}

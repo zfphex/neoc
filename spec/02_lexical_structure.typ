@@ -71,9 +71,10 @@ Identifier :
 
 #rule("lex.ident")[
   An identifier begins with an ASCII letter or underscore `_` followed by zero or more
-  ASCII letters, digits, or underscores, and MUST NOT be a reserved keyword. A lone `_`
-  is tokenized as `Underscore` and serves as a wildcard pattern or discarded assignment
-  target.
+  ASCII letters, digits, or underscores, and MUST NOT be a reserved keyword (except in
+  method/member position immediately following `.` for built-in methods such as `.set`,
+  `.spawn`, and `.from`). A lone `_` is tokenized as `Underscore` and serves as a wildcard
+  pattern or discarded assignment target.
 ]
 
 == Keywords
@@ -151,10 +152,10 @@ BoolLiteral :
   inset: 5pt,
   stroke: 0.5pt + luma(210),
   [*Category*], [*Tokens*],
-  [Arithmetic], [`+`, `-`, `*`, `/`, `%`],
+  [Arithmetic], [`+`, `-`, `*`, `/`, `%`, `+%`, `-%`, `*%`, `+|`, `-|`, `*|`],
   [Bitwise], [`&`, `|`, `^`, `~`, `<<`, `>>`],
   [Logical], [`&&`, `||`, `!`],
   [Comparison], [`==`, `!=`, `<`, `<=`, `>`, `>=`],
-  [Assignment], [`=`, `+=`, `-=`, `*=`, `/=`],
+  [Assignment], [`=`, `+=`, `-=`, `*=`, `/=`, `+=%`, `-=%`, `*=%`, `+=|`, `-=|`, `*=|`],
   [Delimiters & Structural], [`(`, `)`, `[`, `]`, `{`, `}`, `:`, `,`, `.`, `..`, `->`, `?`, `@`, `_`],
 )

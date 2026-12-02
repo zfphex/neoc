@@ -121,7 +121,7 @@ TestAttr :
   with `@test` (or `@test("display name")`) registers it as a unit test:
   - In normal (non-test) builds, `@test` functions are skipped during Pass 1.5 and emit
     zero code into the output binary.
-  - Under `neo test`, Pass 1 collects all `@test` functions, Pass 1.5 compiles them in
+  - Under `neoc test`, Pass 1 collects all `@test` functions, Pass 1.5 compiles them in
     parallel, and the built-in runner executes them in-process via the JIT, reporting
     pass/fail status, failure diagnostics, and elapsed time.
 ]

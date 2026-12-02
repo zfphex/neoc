@@ -143,8 +143,8 @@ fn tri_vert(root: Gpu[DrawRoot]) -> VertexOut:
     )
 
 @gpu(fragment)
-fn tri_frag(in: VertexOut) -> f32x4:
-    return f32x4(in.color, 1.0)
+fn tri_frag(v_in: VertexOut) -> f32x4:
+    return f32x4(v_in.color, 1.0)
 ```
 
 == Host Execution & Memory Model (`std.gpu`)

@@ -393,25 +393,34 @@ pub fn lex_slice(
                 {
                     let prefix = bytes[i + 1];
                     i += 2;
-                    let digits_start = i;
+                    let mut has_digit = false;
                     match prefix {
                         b'x' | b'X' => {
                             while i < end && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                                if bytes[i] != b'_' {
+                                    has_digit = true;
+                                }
                                 i += 1;
                             }
                         }
                         b'b' | b'B' => {
                             while i < end && matches!(bytes[i], b'0' | b'1' | b'_') {
+                                if bytes[i] != b'_' {
+                                    has_digit = true;
+                                }
                                 i += 1;
                             }
                         }
                         _ => {
                             while i < end && matches!(bytes[i], b'0'..=b'7' | b'_') {
+                                if bytes[i] != b'_' {
+                                    has_digit = true;
+                                }
                                 i += 1;
                             }
                         }
                     }
-                    if i == digits_start {
+                    if !has_digit {
                         diags.error(
                             Span::new(file, start as u32, i as u32),
                             "lex.lit.int",

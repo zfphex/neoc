@@ -367,6 +367,7 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
             remap_attrs(&mut s.attrs);
             r(&mut s.name);
             for f in &mut s.fields {
+                remap_attrs(&mut f.attrs);
                 r(&mut f.name);
                 remap_tr(&mut f.ty, remap);
             }
@@ -397,6 +398,9 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
         TopItem::View(v) => {
             remap_attrs(&mut v.attrs);
             r(&mut v.name);
+            for (emb, _) in &mut v.embeds {
+                r(emb);
+            }
             for f in &mut v.fields {
                 for seg in &mut f.path {
                     r(seg);

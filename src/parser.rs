@@ -530,13 +530,11 @@ impl<'a> TokCursor<'a> {
 
     fn parse_attr_item(&mut self, start: Span) -> Option<Attr> {
         let (name, mut end_sp) = match self.peek() {
-            TokKind::KwProfile => {
+            TokKind::Ident => self.expect_ident("items.attr")?,
+            k if (k as u8) >= (TokKind::KwUse as u8) && (k as u8) <= (TokKind::KwFalse as u8) => {
+                let txt = self.cur_text();
                 let sp = self.bump().1;
-                (self.interner.intern("profile"), sp)
-            }
-            TokKind::KwSimd => {
-                let sp = self.bump().1;
-                (self.interner.intern("simd"), sp)
+                (self.interner.intern(txt), sp)
             }
             _ => self.expect_ident("items.attr")?,
         };
@@ -2323,6 +2321,9 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         TokKind::Newline
                             | TokKind::Dedent
                             | TokKind::RParen
+                            | TokKind::RBracket
+                            | TokKind::RBrace
+                            | TokKind::Colon
                             | TokKind::Comma
                             | TokKind::Eof
                     ) {
@@ -2378,7 +2379,16 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             if l_bp < min_bp {
                 break;
             }
-            self.bump();
+            let op_sp = self.bump().1;
+            if op == BinOp::Range
+                && matches!(self.arena.expr(lhs).kind, ExprKind::Binary(BinOp::Range, _, _))
+            {
+                self.diags.error(
+                    op_sp,
+                    "expr.precedence",
+                    "range operator `..` is non-associative",
+                );
+            }
             let rhs = self.parse_expr(r_bp)?;
             let sp = self.arena.expr(lhs).span.merge(self.arena.expr(rhs).span);
             lhs = self.arena.alloc_expr(ExprKind::Binary(op, lhs, rhs), sp);

@@ -646,32 +646,11 @@ impl ProgramIndex {
                 self.finish_struct(full_src, s, &mut scratch_toks, &mut scratch_ast, diags);
             }
         }
-        // Re-layout payload enums, distinct types, arrays, and structs to convergence
-        // (handles forward references like `type MyPt = Point` or `enum Shape: At(Point)`
-        // declared before `struct Point`).
-        self.recompute_distinct_and_array_layouts();
-        self.recompute_payload_enum_layouts();
-        for item in items {
-            if let TopItem::Struct(s) = item {
-                let tid = self.type_by_name[&s.name];
-                if let TypeKind::Struct(sm) = &self.types[tid.0 as usize].kind {
-                    let needs_relayout = sm.fields.iter().any(|f| {
-                        matches!(
-                            self.types[f.ty.0 as usize].kind,
-                            TypeKind::Enum(ref em) if em.has_payload
-                        ) || matches!(
-                            self.types[f.ty.0 as usize].kind,
-                            TypeKind::Distinct { .. } | TypeKind::Array { .. }
-                        )
-                    });
-                    if needs_relayout {
-                        let fields = sm.fields.clone();
-                        self.compute_struct_layout(tid, fields, s.span, diags);
-                    }
-                }
-            }
-        }
-        self.recompute_distinct_and_array_layouts();
+        // Re-layout all composite types (structs, payload enums, distinct types, arrays,
+        // options, results, tuples) to fixed-point convergence so arbitrary forward
+        // references (`struct Outer { inner: Inner }` before `struct Inner`, `type MyPt = Point`,
+        // `enum Shape: At(Point)`, and `@drop` non-Copy propagation) all resolve identically.
+        self.recompute_all_layouts();
         let view_decls: FxHashMap<SymId, &ViewHeader> = items
             .iter()
             .filter_map(|it| match it {
@@ -1236,6 +1215,13 @@ impl ProgramIndex {
             let mut off = 0u32;
             for pt in &v.payload {
                 let pty = self.resolve_type_ref(pt, diags);
+                if self.type_contains_slice(pty) {
+                    diags.error(
+                        pt.span,
+                        "types.slice.scope",
+                        "lexically borrowed slice `[T]` cannot be stored in an `enum` payload",
+                    );
+                }
                 let pm = self.type_meta(pty);
                 max_payload_align = max_payload_align.max(pm.align);
                 is_copy &= pm.is_copy;
@@ -1280,57 +1266,6 @@ impl ProgramIndex {
             let opt_tid = self.intern_option(tid);
             if let TypeKind::Enum(em) = &mut self.types[tid.0 as usize].kind {
                 em.option_ty = opt_tid;
-            }
-        }
-    }
-
-    fn recompute_payload_enum_layouts(&mut self) {
-        let n = self.types.len();
-        for ti in 0..n {
-            // Fast check: skip cloning if no variant payload contains a non-primitive type
-            // whose layout might have changed since `finish_enum`.
-            let needs_recompute = match &self.types[ti].kind {
-                TypeKind::Enum(em) if em.has_payload => em
-                    .variants
-                    .iter()
-                    .any(|v| v.payload.iter().any(|&pty| !pty.is_numeric() && pty != TypeId::BOOL)),
-                _ => false,
-            };
-            if !needs_recompute {
-                continue;
-            }
-            let TypeKind::Enum(em) = &self.types[ti].kind else {
-                continue;
-            };
-            let variants_snap = em.variants.clone();
-            let mut max_payload_align = 1u32;
-            let mut max_payload_size = 0u32;
-            let mut is_copy = true;
-            let mut new_variants = Vec::with_capacity(variants_snap.len());
-            for mut v in variants_snap {
-                let mut off = 0u32;
-                v.payload_offsets.clear();
-                for &pty in &v.payload {
-                    let pm = &self.types[pty.0 as usize];
-                    max_payload_align = max_payload_align.max(pm.align);
-                    is_copy &= pm.is_copy;
-                    off = align_up(off, pm.align);
-                    v.payload_offsets.push(off);
-                    off += pm.size;
-                }
-                max_payload_size = max_payload_size.max(off);
-                new_variants.push(v);
-            }
-            let align = max_payload_align.max(4);
-            let p_off = align_up(4, max_payload_align);
-            let total = align_up(p_off + max_payload_size, align);
-            let meta = &mut self.types[ti];
-            meta.size = total;
-            meta.align = align;
-            meta.is_copy = is_copy;
-            if let TypeKind::Enum(em) = &mut meta.kind {
-                em.payload_offset = p_off;
-                em.variants = new_variants;
             }
         }
     }
@@ -1420,13 +1355,13 @@ impl ProgramIndex {
         meta.kind = TypeKind::Distinct { underlying };
     }
 
-    fn recompute_distinct_and_array_layouts(&mut self) {
+    fn recompute_all_layouts(&mut self) {
         let n = self.types.len();
-        for _ in 0..4 {
+        for _ in 0..16 {
             let mut changed = false;
             for ti in 0..n {
-                match self.types[ti].kind {
-                    TypeKind::Distinct { underlying } if underlying != TypeId::ERROR => {
+                match &self.types[ti].kind {
+                    TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
                         let um = &self.types[underlying.0 as usize];
                         let (sz, al, cp) = (um.size, um.align, um.is_copy);
                         let m = &mut self.types[ti];
@@ -1438,6 +1373,7 @@ impl ProgramIndex {
                         }
                     }
                     TypeKind::Array { elem, len } => {
+                        let (elem, len) = (*elem, *len);
                         let em = &self.types[elem.0 as usize];
                         let (sz, al, cp) = (em.size.saturating_mul(len), em.align, em.is_copy);
                         let m = &mut self.types[ti];
@@ -1445,6 +1381,147 @@ impl ProgramIndex {
                             m.size = sz;
                             m.align = al;
                             m.is_copy = cp;
+                            changed = true;
+                        }
+                    }
+                    TypeKind::Option(elem) => {
+                        let elem = *elem;
+                        let em = &self.types[elem.0 as usize];
+                        let al = em.align.max(1);
+                        let sz = align_up(align_up(1, al) + em.size, al);
+                        let cp = em.is_copy;
+                        let m = &mut self.types[ti];
+                        if m.size != sz || m.align != al || m.is_copy != cp {
+                            m.size = sz;
+                            m.align = al;
+                            m.is_copy = cp;
+                            changed = true;
+                        }
+                    }
+                    TypeKind::Result(ok, err) => {
+                        let (ok, err) = (*ok, *err);
+                        let om = &self.types[ok.0 as usize];
+                        let em = &self.types[err.0 as usize];
+                        let al = om.align.max(em.align).max(1);
+                        let sz = align_up(align_up(1, al) + om.size.max(em.size), al);
+                        let cp = om.is_copy && em.is_copy;
+                        let m = &mut self.types[ti];
+                        if m.size != sz || m.align != al || m.is_copy != cp {
+                            m.size = sz;
+                            m.align = al;
+                            m.is_copy = cp;
+                            changed = true;
+                        }
+                    }
+                    TypeKind::Tuple(tids) => {
+                        let mut offset = 0u32;
+                        let mut max_align = 1u32;
+                        let mut is_copy = true;
+                        for &t in tids {
+                            let fm = &self.types[t.0 as usize];
+                            max_align = max_align.max(fm.align);
+                            offset = align_up(offset, fm.align) + fm.size;
+                            is_copy &= fm.is_copy;
+                        }
+                        let sz = align_up(offset, max_align);
+                        let m = &mut self.types[ti];
+                        if m.size != sz || m.align != max_align || m.is_copy != is_copy {
+                            m.size = sz;
+                            m.align = max_align;
+                            m.is_copy = is_copy;
+                            changed = true;
+                        }
+                    }
+                    TypeKind::Enum(em) if em.has_payload => {
+                        let mut max_payload_align = 1u32;
+                        let mut max_payload_size = 0u32;
+                        let mut is_copy = true;
+                        let mut offsets_changed = false;
+                        for v in &em.variants {
+                            let mut off = 0u32;
+                            for (pi, &pty) in v.payload.iter().enumerate() {
+                                let pm = &self.types[pty.0 as usize];
+                                max_payload_align = max_payload_align.max(pm.align);
+                                is_copy &= pm.is_copy;
+                                off = align_up(off, pm.align);
+                                if v.payload_offsets.get(pi).copied() != Some(off) {
+                                    offsets_changed = true;
+                                }
+                                off += pm.size;
+                            }
+                            max_payload_size = max_payload_size.max(off);
+                        }
+                        let align = max_payload_align.max(4);
+                        let p_off = align_up(4, max_payload_align);
+                        let total = align_up(p_off + max_payload_size, align);
+                        let m = &self.types[ti];
+                        if m.size != total
+                            || m.align != align
+                            || m.is_copy != is_copy
+                            || em.payload_offset != p_off
+                            || offsets_changed
+                        {
+                            let mut new_variants = em.variants.clone();
+                            for v in &mut new_variants {
+                                let mut off = 0u32;
+                                v.payload_offsets.clear();
+                                for &pty in &v.payload {
+                                    let pm = &self.types[pty.0 as usize];
+                                    off = align_up(off, pm.align);
+                                    v.payload_offsets.push(off);
+                                    off += pm.size;
+                                }
+                            }
+                            let meta = &mut self.types[ti];
+                            meta.size = total;
+                            meta.align = align;
+                            meta.is_copy = is_copy;
+                            if let TypeKind::Enum(em_mut) = &mut meta.kind {
+                                em_mut.payload_offset = p_off;
+                                em_mut.variants = new_variants;
+                            }
+                            changed = true;
+                        }
+                    }
+                    TypeKind::Struct(sm) if !sm.is_simd => {
+                        let repr_c = sm.repr_c;
+                        let mut fields = sm.fields.clone();
+                        if !repr_c {
+                            fields.sort_by(|a, b| {
+                                let aa = self.types[a.ty.0 as usize].align;
+                                let ba = self.types[b.ty.0 as usize].align;
+                                ba.cmp(&aa).then(a.decl_index.cmp(&b.decl_index))
+                            });
+                        }
+                        let mut offset = 0u32;
+                        let mut max_align = 1u32;
+                        let mut is_copy = self.types[ti].is_copy;
+                        for f in &mut fields {
+                            let fm = &self.types[f.ty.0 as usize];
+                            max_align = max_align.max(fm.align);
+                            offset = align_up(offset, fm.align);
+                            f.offset = offset;
+                            offset += fm.size;
+                            is_copy &= fm.is_copy;
+                        }
+                        let total_size = align_up(offset, max_align);
+                        let layout_changed = self.types[ti].size != total_size
+                            || self.types[ti].align != max_align
+                            || self.types[ti].is_copy != is_copy
+                            || sm.fields.len() != fields.len()
+                            || sm
+                                .fields
+                                .iter()
+                                .zip(fields.iter())
+                                .any(|(a, b)| a.name != b.name || a.offset != b.offset);
+                        if layout_changed {
+                            let meta = &mut self.types[ti];
+                            meta.size = total_size;
+                            meta.align = max_align;
+                            meta.is_copy = is_copy;
+                            if let TypeKind::Struct(sm_mut) = &mut meta.kind {
+                                sm_mut.fields = fields;
+                            }
                             changed = true;
                         }
                     }
@@ -1852,7 +1929,9 @@ impl ProgramIndex {
         }
         match &self.type_meta(ty).kind {
             TypeKind::Ptr(_) => true,
-            TypeKind::Struct(sm) => sm.repr_c,
+            TypeKind::Struct(sm) => {
+                sm.repr_c && sm.fields.iter().all(|f| self.is_c_abi_compatible(f.ty))
+            }
             TypeKind::Enum(em) => em.has_explicit_discriminants && !em.has_payload,
             TypeKind::Flags(_) => true,
             TypeKind::Array { elem, .. } => self.is_c_abi_compatible(*elem),
@@ -2093,6 +2172,13 @@ impl ProgramIndex {
                     .collect();
                 match gname.as_str() {
                     "Vec" if arg_tids.len() == 1 => {
+                        if self.type_contains_slice(arg_tids[0]) {
+                            diags.error(
+                                tr.span,
+                                "types.slice.scope",
+                                "lexically borrowed slice `[T]` cannot be stored in `Vec[T]`",
+                            );
+                        }
                         let k = CompositeKey::Vec(arg_tids[0]);
                         if let Some(&t) = self.composite_cache.get(&k) {
                             return t;
@@ -2136,6 +2222,15 @@ impl ProgramIndex {
                         t
                     }
                     "Map" if arg_tids.len() == 2 => {
+                        if self.type_contains_slice(arg_tids[0])
+                            || self.type_contains_slice(arg_tids[1])
+                        {
+                            diags.error(
+                                tr.span,
+                                "types.slice.scope",
+                                "lexically borrowed slice `[T]` cannot be stored in `Map[K, V]`",
+                            );
+                        }
                         let k = CompositeKey::Map(arg_tids[0], arg_tids[1]);
                         if let Some(&t) = self.composite_cache.get(&k) {
                             return t;
@@ -3489,11 +3584,46 @@ pub enum ResolvedField {
     },
 }
 
+/// Fixed-capacity inline field path for sound nested-field borrow aliasing (`mem.borrow.aliasing`).
+/// Two paths are disjoint iff they diverge at some shared prefix index `i < min(a.len, b.len)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FieldPath {
+    segs: [SymId; 8],
+    len: u8,
+}
+
+impl FieldPath {
+    const EMPTY: Self = Self {
+        segs: [SymId(0); 8],
+        len: 0,
+    };
+
+    #[inline]
+    fn push(mut self, sym: SymId) -> Self {
+        if (self.len as usize) < self.segs.len() {
+            self.segs[self.len as usize] = sym;
+            self.len += 1;
+        }
+        self
+    }
+
+    #[inline]
+    fn is_disjoint(self, other: Self) -> bool {
+        let n = (self.len as usize).min(other.len as usize);
+        for i in 0..n {
+            if self.segs[i] != other.segs[i] {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Active lexical borrow tracked in `BodyChecker`.
 #[derive(Clone, Debug)]
 struct ActiveBorrow {
     local: LocalId,
-    field: Option<SymId>,
+    field: FieldPath,
     is_mut: bool,
     scope_depth: usize,
 }
@@ -3967,7 +4097,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     fn check_borrow_conflict(
         &mut self,
         lid: LocalId,
-        field: Option<SymId>,
+        field: FieldPath,
         is_mut: bool,
         span: Span,
     ) {
@@ -3979,10 +4109,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 continue;
             }
             // Disjoint struct fields may be borrowed simultaneously (`mem.borrow.aliasing`).
-            let disjoint = match (b.field, field) {
-                (Some(f1), Some(f2)) => f1 != f2,
-                _ => false,
-            };
+            let disjoint = b.field.is_disjoint(field);
             if !disjoint && (b.is_mut || is_mut) {
                 self.diags.error(
                     span,
@@ -3998,12 +4125,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
-    fn resolve_place(&self, eid: ExprId) -> Option<(LocalId, Option<SymId>)> {
+    fn resolve_place(&self, eid: ExprId) -> Option<(LocalId, FieldPath)> {
         match self.ast.expr(eid).kind {
-            ExprKind::Ident(sym) => self.lookup_local(sym).map(|l| (l, None)),
+            ExprKind::Ident(sym) => self.lookup_local(sym).map(|l| (l, FieldPath::EMPTY)),
             ExprKind::Field(base, field) => {
-                let (l, _) = self.resolve_place(base)?;
-                Some((l, Some(field)))
+                let (l, path) = self.resolve_place(base)?;
+                Some((l, path.push(field)))
             }
             ExprKind::Index(base, _) => self.resolve_place(base),
             _ => None,
@@ -4411,6 +4538,126 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 StmtKind::Break | StmtKind::Continue => {}
                 StmtKind::Defer(e) => self.check_collect_uses_expr(e, collects),
+            }
+        }
+    }
+
+    fn check_par_loop_mutations(
+        &mut self,
+        stmts: IdRange,
+        outer_local_limit: u32,
+        red_ops: &[(LocalId, ReduceOp)],
+        collect_locals: &[LocalId],
+    ) {
+        for i in 0..stmts.len as usize {
+            let bsid = self.ast.stmt_ids[stmts.start as usize + i];
+            let span = self.ast.stmt(bsid).span;
+            match self.ast.stmt(bsid).kind {
+                StmtKind::Assign { target, op, value } => {
+                    if let ExprKind::Ident(_) = self.ast.expr(target).kind {
+                        if let Some(alid) = self.out.stmt_locals[bsid.0 as usize] {
+                            if alid.0 < outer_local_limit {
+                                if let Some(&(_, rop)) = red_ops.iter().find(|&&(l, _)| l == alid) {
+                                    let valid = match rop {
+                                        ReduceOp::Sum => {
+                                            matches!(op, AssignOp::AddAssign | AssignOp::SubAssign)
+                                                || (op == AssignOp::Assign
+                                                    && matches!(
+                                                        self.ast.expr(value).kind,
+                                                        ExprKind::Binary(BinOp::Add | BinOp::Sub, ..)
+                                                    ))
+                                        }
+                                        ReduceOp::Prod => {
+                                            op == AssignOp::MulAssign
+                                                || (op == AssignOp::Assign
+                                                    && matches!(
+                                                        self.ast.expr(value).kind,
+                                                        ExprKind::Binary(BinOp::Mul, ..)
+                                                    ))
+                                        }
+                                        ReduceOp::BitOr => {
+                                            op == AssignOp::Assign
+                                                && matches!(
+                                                    self.ast.expr(value).kind,
+                                                    ExprKind::Binary(BinOp::BitOr, ..)
+                                                )
+                                        }
+                                        ReduceOp::BitAnd => {
+                                            op == AssignOp::Assign
+                                                && matches!(
+                                                    self.ast.expr(value).kind,
+                                                    ExprKind::Binary(BinOp::BitAnd, ..)
+                                                )
+                                        }
+                                        ReduceOp::Min | ReduceOp::Max => op == AssignOp::Assign,
+                                        ReduceOp::Collect => false,
+                                    };
+                                    if !valid {
+                                        self.diags.error(
+                                            span,
+                                            "conc.parloop.reduce",
+                                            "non-associative mutation on `with` reduction variable",
+                                        );
+                                    }
+                                } else if !collect_locals.contains(&alid) {
+                                    self.diags.error(
+                                        span,
+                                        "conc.parloop.disjoint",
+                                        "mutating an outer `mut` variable inside `par loop` requires a `with` reduction clause",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                StmtKind::Expr(e) => match self.ast.expr(e).kind {
+                    ExprKind::If {
+                        then_stmts,
+                        else_stmts,
+                        ..
+                    }
+                    | ExprKind::IfLet {
+                        then_stmts,
+                        else_stmts,
+                        ..
+                    } => {
+                        self.check_par_loop_mutations(
+                            then_stmts,
+                            outer_local_limit,
+                            red_ops,
+                            collect_locals,
+                        );
+                        self.check_par_loop_mutations(
+                            else_stmts,
+                            outer_local_limit,
+                            red_ops,
+                            collect_locals,
+                        );
+                    }
+                    ExprKind::Match { arms, .. } => {
+                        for ai in 0..arms.len as usize {
+                            let body = self.ast.match_arms[arms.start as usize + ai].body;
+                            self.check_par_loop_mutations(
+                                body,
+                                outer_local_limit,
+                                red_ops,
+                                collect_locals,
+                            );
+                        }
+                    }
+                    _ => {}
+                },
+                StmtKind::LoopInfinite { body }
+                | StmtKind::LoopCond { body, .. }
+                | StmtKind::LoopFor { body, .. }
+                | StmtKind::ParLoop { body, .. }
+                | StmtKind::With { body, .. }
+                | StmtKind::Unsafe { body }
+                | StmtKind::Parallel { body }
+                | StmtKind::Profile { body, .. } => {
+                    self.check_par_loop_mutations(body, outer_local_limit, red_ops, collect_locals);
+                }
+                _ => {}
             }
         }
     }
@@ -4842,10 +5089,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     "cannot borrow immutable table into `view` with `mut` columns",
                                 );
                             }
-                            self.check_borrow_conflict(tbl_lid, None, view_mut, span);
+                            self.check_borrow_conflict(tbl_lid, FieldPath::EMPTY, view_mut, span);
                             self.borrows.push(ActiveBorrow {
                                 local: tbl_lid,
-                                field: None,
+                                field: FieldPath::EMPTY,
                                 is_mut: view_mut,
                                 scope_depth: self.scope_depth,
                             });
@@ -5290,6 +5537,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             StmtKind::Unsafe { body } => {
+                if self.sig.gpu_stage.is_some() {
+                    self.diags.error(
+                        span,
+                        "gpu.restrictions",
+                        "`unsafe:` blocks are forbidden inside `@gpu` functions",
+                    );
+                }
                 if self.simd_loop_depth > 0 {
                     self.diags.error(
                         span,
@@ -5380,7 +5634,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 let elem_ty = match self.tmeta(iter_ty).kind {
-                    TypeKind::Slice { elem, .. } => elem,
+                    TypeKind::Slice { elem, is_mut } => {
+                        if *var_mut && !is_mut {
+                            self.diags.error(
+                                span,
+                                "conc.parloop.disjoint",
+                                "`par loop mut elem in slice` requires a `mut [T]` slice",
+                            );
+                        }
+                        elem
+                    }
                     _ => {
                         if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
                             self.out.expr_types[l.0 as usize]
@@ -5393,6 +5656,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 };
                 // Collect declared reduction and `collect` locals (`conc.parloop.reduce`, `conc.parloop.collect`).
                 let mut red_locals: Vec<LocalId> = Vec::new();
+                let mut red_ops: Vec<(LocalId, ReduceOp)> = Vec::new();
                 let mut collect_locals: Vec<LocalId> = Vec::new();
                 for red in &self.ast.reductions[reductions.as_usize()] {
                     if let Some(rlid) = self.lookup_local(red.var) {
@@ -5425,6 +5689,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                             }
                             red_locals.push(rlid);
+                            red_ops.push((rlid, red.op));
                         }
                     } else {
                         self.diags.error(
@@ -5481,25 +5746,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if !collect_locals.is_empty() {
                     self.check_collect_uses_stmts(*body, &collect_locals);
                 }
-                // `conc.parloop.disjoint`: reject mutation of outer `mut` locals not in `reductions`!
-                for &bsid in &self.ast.stmt_ids[body.as_usize()] {
-                    if let StmtKind::Assign { target, .. } = self.ast.stmt(bsid).kind {
-                        if let ExprKind::Ident(_) = self.ast.expr(target).kind {
-                            if let Some(alid) = self.out.stmt_locals[bsid.0 as usize] {
-                                if alid.0 < outer_local_limit
-                                    && !red_locals.contains(&alid)
-                                    && !collect_locals.contains(&alid)
-                                {
-                                    self.diags.error(
-                                        self.ast.stmt(bsid).span,
-                                        "conc.parloop.disjoint",
-                                        "mutating an outer `mut` variable inside `par loop` requires a `with` reduction clause",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
+                // `conc.parloop.disjoint` & `conc.parloop.reduce`: recursively check outer `mut`
+                // mutations and enforce matching associative operations on reduction targets.
+                self.check_par_loop_mutations(*body, outer_local_limit, &red_ops, &collect_locals);
                 self.scopes.truncate(mark);
                 self.scope_depth -= 1;
                 TypeId::VOID
@@ -5615,7 +5864,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             "cannot assign to immutable binding (declare with `mut`)",
                         );
                     }
-                    self.check_borrow_conflict(lid, None, true, span);
+                    self.check_borrow_conflict(lid, FieldPath::EMPTY, true, span);
                     if self.track_accesses {
                         self.accesses.push((lid, 0, u64::MAX));
                     }
@@ -6102,6 +6351,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                                 TypeId::ERROR
                             } else {
+                                if it != TypeId::ERROR
+                                    && !matches!(self.tmeta(it).kind, TypeKind::Handle(r) if r == tm.row_ty)
+                                {
+                                    self.diags.error(
+                                        span,
+                                        "data.table.push-vs-spawn",
+                                        "table indexing `t[h]` requires a `Handle[T]` matching the table row type",
+                                    );
+                                }
                                 if self.simd_loop_depth > 0 {
                                     self.diags.error(
                                         span,
@@ -6293,20 +6551,36 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::Spawn(inner) => {
                 let inner_ty = self.check_expr(*inner, None);
-                // `conc.spawn.owned`: verify no lexical borrows escape into `spawn`.
+                // `conc.spawn.owned`: verify no lexical borrows or non-Copy borrowed params escape into `spawn`.
                 if let ExprKind::Call { args, .. } = self.ast.expr(*inner).kind {
-                    for arg in &self.ast.call_args[args.as_usize()] {
+                    let target_fid = match self.out.call_targets[inner.0 as usize] {
+                        ResolvedCall::DirectFn(fid) => Some(fid),
+                        _ => None,
+                    };
+                    for (ai, arg) in self.ast.call_args[args.as_usize()].iter().enumerate() {
                         let at = self.out.expr_types[arg.expr.0 as usize];
-                        if at != TypeId::ERROR
-                            && matches!(
-                                self.tmeta(at).kind,
-                                TypeKind::Slice { .. } | TypeKind::View(_)
-                            )
+                        if at == TypeId::ERROR {
+                            continue;
+                        }
+                        let is_borrow_ty = matches!(
+                            self.tmeta(at).kind,
+                            TypeKind::Slice { .. } | TypeKind::View(_)
+                        ) || ((at.0 as usize) < self.index.types.len()
+                            && self.index.type_contains_slice(at));
+                        let is_non_owned_non_copy = if !self.tmeta(at).is_copy
+                            && !matches!(self.tmeta(at).kind, TypeKind::Channel(_))
                         {
+                            target_fid
+                                .and_then(|fid| self.index.fns[fid.0 as usize].params.get(ai))
+                                .is_some_and(|p| p.mode != ParamMode::Own)
+                        } else {
+                            false
+                        };
+                        if is_borrow_ty || is_non_owned_non_copy {
                             self.diags.error(
                                 arg.span,
                                 "conc.spawn.owned",
-                                "lexical borrows cannot be passed to `spawn`",
+                                "lexical borrows cannot be passed to `spawn` (arguments must be `own`, `Copy`, or `Handle[T]`)",
                             );
                         }
                     }
@@ -6444,6 +6718,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
+    fn is_untyped_int_lit(&self, eid: ExprId) -> bool {
+        match self.ast.expr(eid).kind {
+            ExprKind::Int(_) => true,
+            ExprKind::Unary(UnOp::Neg, inner) => {
+                matches!(self.ast.expr(inner).kind, ExprKind::Int(_))
+            }
+            _ => false,
+        }
+    }
+
     fn check_binary(
         &mut self,
         eid: ExprId,
@@ -6489,10 +6773,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let rt = self.check_expr(rhs, rhs_exp);
                 if lt == TypeId::F64 && rt == TypeId::F32 && self.is_untyped_float_lit(lhs) {
                     lt = self.check_expr(lhs, Some(TypeId::F32));
+                } else if rt.is_float() && self.is_untyped_int_lit(lhs) {
+                    lt = self.check_expr(lhs, Some(rt));
                 }
                 if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     return rty;
+                }
+                if lt != TypeId::ERROR
+                    && rt != TypeId::ERROR
+                    && (matches!(self.tmeta(lt).kind, TypeKind::Flags(_))
+                        || matches!(self.tmeta(rt).kind, TypeKind::Flags(_)))
+                    && lt != rt
+                {
+                    let is_zero_test = matches!(op, BinOp::Eq | BinOp::Ne)
+                        && matches!(self.tmeta(lt).kind, TypeKind::Flags(_))
+                        && matches!(self.ast.expr(rhs).kind, ExprKind::Int(0));
+                    if !is_zero_test {
+                        self.diags.error(
+                            span,
+                            "types.flags.typing",
+                            "cannot compare `flags` with a different type (use `.bits()` or an explicit cast)",
+                        );
+                    }
                 }
                 if lt != TypeId::ERROR
                     && rt != TypeId::ERROR
@@ -6588,13 +6891,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     Some(lt)
                 };
                 let mut rt = self.check_expr(rhs, rhs_exp);
-                // Contextual float literal typing (`lex.lit.float`): `1.0 / x_f32` -> `f32`.
+                // Contextual float/int literal typing (`lex.lit.float`, `lex.lit.int`):
+                // `1.0 / x_f32` -> `f32`, `1 + x_f64` -> `f64`.
                 if expected.is_none()
                     && lt == TypeId::F64
                     && rt == TypeId::F32
                     && self.is_untyped_float_lit(lhs)
                 {
                     lt = self.check_expr(lhs, Some(TypeId::F32));
+                } else if expected.is_none() && rt.is_float() && self.is_untyped_int_lit(lhs) {
+                    lt = self.check_expr(lhs, Some(rt));
                 }
                 // Re-type untyped literal on RHS for `@simd` scalar broadcast (`v * 2.0`, `v + 1.0`).
                 if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
@@ -7357,7 +7663,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Vec(elem_ty) => {
                     let is_mut_op = matches!(mname, "push" | "pop" | "clear" | "reserve");
                     if is_mut_op {
-                        if let Some((lid, _)) = self.resolve_place(base) {
+                        if let Some((lid, field)) = self.resolve_place(base) {
                             if !self.out.locals[lid.0 as usize].is_mut {
                                 self.diags.error(
                                     span,
@@ -7365,7 +7671,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     "mutating `Vec` requires a `mut` binding",
                                 );
                             }
-                            self.check_borrow_conflict(lid, None, true, span);
+                            self.check_borrow_conflict(lid, field, true, span);
                         }
                     }
                     match mname {
@@ -7422,7 +7728,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "as_slice" | "as_mut_slice" if arg_list.is_empty() => {
                             let is_mut_req = mname == "as_mut_slice";
                             // Live slice locks `Vec` against structural mutation (`types.vec`)!
-                            if let Some((lid, _)) = self.resolve_place(base) {
+                            if let Some((lid, field)) = self.resolve_place(base) {
                                 if is_mut_req && !self.out.locals[lid.0 as usize].is_mut {
                                     self.diags.error(
                                         span,
@@ -7430,10 +7736,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         "cannot borrow immutable `Vec` as `mut [T]`",
                                     );
                                 }
-                                self.check_borrow_conflict(lid, None, is_mut_req, span);
+                                self.check_borrow_conflict(lid, field, is_mut_req, span);
                                 self.borrows.push(ActiveBorrow {
                                     local: lid,
-                                    field: None,
+                                    field,
                                     is_mut: is_mut_req,
                                     scope_depth: self.scope_depth,
                                 });
@@ -7523,7 +7829,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 expected.map(|t| &self.tmeta(t).kind),
                                 Some(TypeKind::Slice { is_mut: true, .. })
                             );
-                        if let Some((lid, _)) = self.resolve_place(base) {
+                        if let Some((lid, field)) = self.resolve_place(base) {
                             if want_mut && !self.out.locals[lid.0 as usize].is_mut {
                                 self.diags.error(
                                     span,
@@ -7531,10 +7837,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     "cannot borrow immutable array as `mut [T]`",
                                 );
                             }
-                            self.check_borrow_conflict(lid, None, want_mut, span);
+                            self.check_borrow_conflict(lid, field, want_mut, span);
                             self.borrows.push(ActiveBorrow {
                                 local: lid,
-                                field: None,
+                                field,
                                 is_mut: want_mut,
                                 scope_depth: self.scope_depth,
                             });
@@ -7796,8 +8102,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                     if is_structural_mut || mname == "set" {
-                        if let Some((lid, _)) = self.resolve_place(base) {
-                            self.check_borrow_conflict(lid, None, true, span);
+                        if let Some((lid, field)) = self.resolve_place(base) {
+                            if !self.out.locals[lid.0 as usize].is_mut {
+                                self.diags.error(
+                                    span,
+                                    "data.table.access",
+                                    format!("mutating `Table` via `.{mname}` requires a `mut` binding"),
+                                );
+                            }
+                            self.check_borrow_conflict(lid, field, true, span);
                         }
                     }
                     if self.track_accesses {
@@ -7832,7 +8145,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return self.intern_local_handle(tm.row_ty);
                         }
                         "destroy" if arg_list.len() == 1 => {
-                            self.check_expr(arg_list[0].expr, None);
+                            let hty = self.check_expr(arg_list[0].expr, None);
+                            let valid_handle = hty == TypeId::ERROR
+                                || matches!(self.tmeta(hty).kind, TypeKind::Handle(r) if r == tm.row_ty);
+                            if !valid_handle {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "data.table.push-vs-spawn",
+                                    "`Table[T].destroy(h)` requires a `Handle[T]` matching the table row type",
+                                );
+                            }
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
                                 recv: base,
                                 tbl_ty: recv_ty,
@@ -7942,6 +8264,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 },
                 TypeKind::Task(inner) => {
                     if matches!(mname, "join" | "await") && arg_list.is_empty() {
+                        self.consume_expr(base);
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskJoin(base);
                         return inner;
                     }
@@ -8079,7 +8402,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             // Comptime reflection intrinsics (`refl.comptime`)
             if let Some(val) = self.try_comptime_reflection(name, &arg_list) {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeInt(val);
-                return TypeId::U64;
+                return if name == "type_id" {
+                    TypeId::U32
+                } else {
+                    TypeId::U64
+                };
             }
             // Runtime reflection `reflect_set` mutability check (`refl.runtime`)
             if name == "reflect_set" && arg_list.len() >= 1 {
@@ -8444,10 +8771,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         self.consume_expr(base_expr);
                     }
-                    if spread.is_none() && !named {
+                    if spread.is_none() {
                         for f in &sm.fields {
-                            if (f.decl_index as usize) >= arg_list.len() && f.default_val.is_none()
-                            {
+                            let provided = if named {
+                                seen_fields.contains(&f.name)
+                            } else {
+                                (f.decl_index as usize) < arg_list.len()
+                            };
+                            if !provided && f.default_val.is_none() {
                                 self.diags.error(
                                     span,
                                     "types.struct.construct",
@@ -8629,8 +8960,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         // Call-scoped borrow aliasing check across arguments (`mem.borrow.call-scoped`, `mem.borrow.aliasing`).
         // Stack-allocated for <= 16 args (zero heap allocation per call!).
         let call_borrow_mark = self.borrows.len();
-        let mut call_borrows: [(LocalId, Option<SymId>, bool, Option<(u64, u64)>); 16] =
-            [(LocalId(0), None, false, None); 16];
+        let mut call_borrows: [(LocalId, FieldPath, bool, Option<(u64, u64)>); 16] =
+            [(LocalId(0), FieldPath::EMPTY, false, None); 16];
         let mut cb_len = 0usize;
         let n_recv = usize::from(ufcs_recv.is_some());
 
@@ -8670,8 +9001,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                             self.check_borrow_conflict(lid, field, true, aspan);
                             for &(bl, bf, _, _) in &call_borrows[..cb_len] {
-                                let disjoint =
-                                    matches!((bf, field), (Some(f1), Some(f2)) if f1 != f2);
+                                let disjoint = bf.is_disjoint(field);
                                 if bl == lid && !disjoint {
                                     self.diags.error(
                                         aspan,
@@ -8697,6 +9027,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             } else {
                                 None
                             };
+                            if matches!(self.tmeta(at).kind, TypeKind::Array { .. })
+                                && matches!(self.tmeta(p.ty).kind, TypeKind::Slice { is_mut: true, .. })
+                                && !self.out.locals[lid.0 as usize].is_mut
+                            {
+                                self.diags.error(
+                                    aspan,
+                                    "types.array.ops",
+                                    "cannot implicitly borrow immutable array as `mut [T]`",
+                                );
+                            }
                             if view_has_mut
                                 && matches!(self.tmeta(at).kind, TypeKind::Table(_))
                                 && !self.out.locals[lid.0 as usize].is_mut
@@ -8713,7 +9053,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     (Some((pr, pw)), Some((rm, wm))) => {
                                         ((wm & (pr | pw)) | (pw & rm)) == 0
                                     }
-                                    _ => matches!((bf, field), (Some(f1), Some(f2)) if f1 != f2),
+                                    _ => bf.is_disjoint(field),
                                 };
                                 if bl == lid && !disjoint && (bmut || view_has_mut) {
                                     self.diags.error(

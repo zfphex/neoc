@@ -14,6 +14,7 @@ Type :
     | "[" Type "]"
     | "mut" "[" Type "]"
     | "[" Type "," ArrayLen "]"
+    | "(" Type ( "," Type )+ ","? ")"
 
 ArrayLen :
     IntLiteral | Identifier
@@ -61,7 +62,7 @@ StructDecl :
     INDENT StructField+ DEDENT
 
 StructField :
-    Identifier ":" Type ( "=" Expr )? NEWLINE
+    Attribute* Identifier ":" Type ( "=" Expr )? NEWLINE
 ```
 ]
 

@@ -271,11 +271,11 @@ DivergeStmt :
 ```
 Pattern :
       "_"
-    | IntLiteral ( ".." IntLiteral )?
+    | "-"? IntLiteral ( ".." "-"? IntLiteral )?
     | StringLiteral
     | BoolLiteral
     | Identifier
-    | Identifier "." Identifier
+    | Identifier "." Identifier ( "(" PatternList? ")" )?
     | Identifier "(" PatternList? ")"
     | Identifier ":" Type
     | Pattern ( "|" Pattern )+

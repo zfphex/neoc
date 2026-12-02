@@ -12,7 +12,7 @@ SourceFile :
 TopLevelItem :
     Attribute*
     ( UseDecl | ConstDecl | DistinctTypeDecl | StructDecl | EnumDecl | FlagsDecl
-    | FunctionDecl | ViewDecl | PipelineDecl | ExternDecl )
+    | FunctionDecl | ViewDecl | PipelineDecl | ExternDecl | StaticAssertDecl )
 
 Attribute :
     "@" AttrItem ( "," AttrItem )* ","? NEWLINE
@@ -24,7 +24,7 @@ AttrName :
     Identifier | Keyword
 
 AttrArg :
-    Identifier ( "." Identifier )* | StringLiteral | OperatorToken
+    Identifier ( "." Identifier )* | StringLiteral | IntLiteral | OperatorToken
 ```
 ]
 
@@ -54,7 +54,7 @@ AttrArg :
     and exit profiler timestamps (defaulting to the function name; compiles to zero
     instructions when profiling is disabled).
   - `@test` / `@test("name")` — marks a zero-parameter function (`fn()` or
-    `fn() -> Result[void, E]`) as a unit test executed by `neo test` via the JIT;
+    `fn() -> Result[void, E]`) as a unit test executed by `neoc test` via the JIT;
     skipped completely in normal builds (zero codegen overhead).
   - `@allow(lint, ...)` — suppresses specified compiler warnings (such as
     `@allow(set_collision)` or `@allow(unused)`) within the annotated item or scope.
