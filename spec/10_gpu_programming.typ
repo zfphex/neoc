@@ -1,11 +1,12 @@
 #import "template.typ": *
 
-= Native GPU Programming (`@gpu`) #status("Deferred / v2")
+= Native GPU Programming (`@gpu`) #status("v2")
 
-This chapter specifies Neolang's planned *v2* native GPU programming model, built on a
+This chapter specifies Neolang's *v2* native GPU programming model, built on a
 modern "No Graphics API" architecture (backed by `noapi`) targeting *Metal 4* (via MSL)
-and *Vulkan 1.4* (via SPIR-V). It is intentionally deferred past Core v1 while ensuring
-v1's type system, attributes, and `sandbox` / `native` profiles remain forward-compatible.
+and *Vulkan 1.4* (via SPIR-V). Core `@gpu` shader compilation, dual-compiled POD helpers,
+64-bit BDA pointers/slices, and 2D bindless textures are supported alongside Core v1's
+type system and `sandbox` / `native` profiles.
 
 == Compilation Model & ABI Sharing
 

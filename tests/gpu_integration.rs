@@ -731,3 +731,50 @@ fn rw_tex(r: Gpu[TexRoot]):
     validate("spv_sandbox", compute_and_raster, CompileProfile::Sandbox);
     validate("spv_bindless", bindless, CompileProfile::Native);
 }
+
+#[test]
+fn neolang_gpu_multi_file_package_compilation() {
+    use neoc::driver::compile_package;
+    let tmp = std::env::temp_dir().join("neoc_gpu_multi_pkg_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("geom")).unwrap();
+    std::fs::write(
+        tmp.join("geom/ops.neo"),
+        "fn double_val(x: f32) -> f32:\n    return x * 2.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("main.neo"),
+        r#"
+use geom
+use math
+
+@repr(c)
+struct Root:
+    data: GpuSliceRw[f32]
+
+@gpu(compute, 64, 1, 1)
+fn scale_kernel(r: Gpu[Root]):
+    i = gpu.thread_id().x
+    if i < r.data.len as u32:
+        r.data[i] = geom.double_val(r.data[i])
+
+fn main() -> i32:
+    return geom.double_val(21.0) as i32
+"#,
+    )
+    .unwrap();
+
+    let prog = compile_package(&tmp, CompileOptions::default()).unwrap_or_else(|d| {
+        panic!("multi-file GPU package failed: {:?}", d.items());
+    });
+    assert!(prog.index.has_gpu_fns);
+    assert_eq!(
+        prog.index.gpu_shaders.len(),
+        1,
+        "expected 1 compiled shader from multi-file package"
+    );
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 42);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

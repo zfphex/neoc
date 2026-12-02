@@ -1218,6 +1218,9 @@ pub fn compile_package(
     let mut index = ProgramIndex::new(interner, opts.profile);
     index.configure_packages(file_pkgs, &file_imports);
     index.register_items_multi(&file_srcs, &all_items, &mut diags);
+    if !diags.has_errors() && index.has_gpu_fns {
+        crate::gpu_msl::compile_all_gpu_shaders_multi(&mut index, &file_srcs, &mut diags);
+    }
     let pass1_sema = t_sema.elapsed();
     if diags.has_errors() {
         return Err(diags);

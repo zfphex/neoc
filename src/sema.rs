@@ -521,7 +521,17 @@ impl ProgramIndex {
     #[inline]
     pub fn lookup_type_by_str(&self, name: &str) -> Option<TypeId> {
         let sym = self.interner.lookup(name)?;
-        self.get_type_fast(sym)
+        if let Some(tid) = self.get_type_fast(sym) {
+            return Some(tid);
+        }
+        if self.multi_package {
+            for (&(_, s), &tid) in &self.pkg_types {
+                if s == sym {
+                    return Some(tid);
+                }
+            }
+        }
+        None
     }
 
     #[inline]
@@ -923,7 +933,7 @@ impl ProgramIndex {
                     let fid = FnId(self.fns.len() as u32);
                     let owner_type = hdr
                         .owner_type
-                        .and_then(|sym| self.type_by_name.get(&sym).copied());
+                        .and_then(|sym| self.resolve_type_in_file(hdr.header_span.file, sym));
                     let mut params = Vec::with_capacity(hdr.params.len());
                     for p in &hdr.params {
                         let pty = self.resolve_type_ref(&p.ty, diags);
@@ -1035,7 +1045,7 @@ impl ProgramIndex {
                     let set_fields = match hdr.leading_set {
                         crate::ast::LeadingSetHint::None => Vec::new(),
                         crate::ast::LeadingSetHint::SingleSimple { name, ty, rhs_span } => {
-                            if let Some(&fty) = self.type_by_name.get(&ty) {
+                            if let Some(fty) = self.resolve_type_in_file(hdr.header_span.file, ty) {
                                 let rhs = &full_src
                                     [rhs_span.start as usize..rhs_span.end as usize];
                                 if let Some(val) = fast_eval_simple_const(rhs, fty) {
@@ -1219,7 +1229,7 @@ impl ProgramIndex {
                     .resolve_type_in_file(s.span.file, s.name)
                     .unwrap_or(TypeId::ERROR);
                 if let Some(drop_sym) = find_attr_ident(&s.attrs, &self.interner, "drop") {
-                    if let Some(&fid) = self.fn_by_name.get(&drop_sym) {
+                    if let Some(fid) = self.resolve_fn_in_file(s.span.file, drop_sym) {
                         let sig = &self.fns[fid.0 as usize];
                         let ok = sig.params.len() == 1
                             && sig.params[0].mode == ParamMode::Mut
@@ -1243,7 +1253,7 @@ impl ProgramIndex {
                     }
                 }
                 if let Some(exit_sym) = find_attr_ident(&s.attrs, &self.interner, "scope_exit") {
-                    if let Some(&fid) = self.fn_by_name.get(&exit_sym) {
+                    if let Some(fid) = self.resolve_fn_in_file(s.span.file, exit_sym) {
                         if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
                             sm.scope_exit_fn = Some(fid);
                         }
@@ -1281,11 +1291,10 @@ impl ProgramIndex {
                             .method_by_key
                             .get(&(tid, *fn_sym))
                             .copied()
-                            .or_else(|| self.fn_by_name.get(fn_sym).copied()),
+                            .or_else(|| self.resolve_fn_in_file(s.span.file, *fn_sym)),
                         AttrArg::Path(segs) if segs.len() == 2 => self
-                            .type_by_name
-                            .get(&segs[0])
-                            .and_then(|&ot| self.method_by_key.get(&(ot, segs[1])).copied()),
+                            .resolve_type_in_file(s.span.file, segs[0])
+                            .and_then(|ot| self.method_by_key.get(&(ot, segs[1])).copied()),
                         _ => None,
                     };
                     let Some(fid) = resolved_fid else {
@@ -8303,23 +8312,35 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
             // Built-in host shader loader: `g.shader(gpu_entry_fn)` -> `GpuShader`
             if mname == "shader" && arg_list.len() == 1 {
-                if let ExprKind::Ident(fn_sym) = self.ast.expr(arg_list[0].expr).kind {
-                    if let Some(&fid) = self.index.fn_by_name.get(&fn_sym) {
-                        if let Some(st) = self.index.fns[fid.0 as usize].gpu_stage {
-                            if matches!(st, GpuStage::Helper) {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "gpu.attr.entries",
-                                    "`g.shader(...)` requires a `@gpu(vertex)`, `@gpu(fragment)`, or `@gpu(compute)` entry point",
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] =
-                                ResolvedCall::GpuShaderCompile {
-                                    recv: base,
-                                    fn_id: fid,
-                                };
-                            return self.index.lookup_type_by_str("GpuShader").unwrap_or(TypeId::U32);
+                let cur_file = self.sig.header_span.file;
+                let shader_fid = match self.ast.expr(arg_list[0].expr).kind {
+                    ExprKind::Ident(fn_sym) => self.index.resolve_fn_in_file(cur_file, fn_sym),
+                    ExprKind::Field(pkg_e, fn_sym) => {
+                        if let ExprKind::Ident(pkg_sym) = self.ast.expr(pkg_e).kind {
+                            self.index.resolve_qualified_fn(cur_file, pkg_sym, fn_sym)
+                        } else {
+                            None
                         }
+                    }
+                    _ => None,
+                };
+                if let Some(fid) = shader_fid {
+                    if let Some(st) = self.index.fns[fid.0 as usize].gpu_stage {
+                        if matches!(st, GpuStage::Helper) {
+                            self.diags.error(
+                                arg_list[0].span,
+                                "gpu.attr.entries",
+                                "`g.shader(...)` requires a `@gpu(vertex)`, `@gpu(fragment)`, or `@gpu(compute)` entry point",
+                            );
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuShaderCompile {
+                            recv: base,
+                            fn_id: fid,
+                        };
+                        return self
+                            .index
+                            .lookup_type_by_str("GpuShader")
+                            .unwrap_or(TypeId::U32);
                     }
                 }
             }

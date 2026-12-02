@@ -84,6 +84,15 @@ impl ShaderUsage {
 /// Pre-compiles every `@gpu(vertex|fragment|compute)` entry point into `index.gpu_shaders`.
 /// Returns immediately with zero allocations when `!index.has_gpu_fns`.
 pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: &mut DiagBag) {
+    compile_all_gpu_shaders_multi(index, &[full_src], diags);
+}
+
+/// Multi-file variant of `compile_all_gpu_shaders`, looking up each function's source text by `FileId`.
+pub fn compile_all_gpu_shaders_multi(
+    index: &mut ProgramIndex,
+    file_srcs: &[&str],
+    diags: &mut DiagBag,
+) {
     if !index.has_gpu_fns {
         return;
     }
@@ -131,8 +140,12 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
             let mut ast = AstArena::new();
             let mut typed = TypedBody::new();
 
+            let fsrc = file_srcs
+                .get(sig.header_span.file.0 as usize)
+                .copied()
+                .unwrap_or_else(|| file_srcs.first().copied().unwrap_or(""));
             let parsed = parse_body_with_scratch(
-                full_src,
+                fsrc,
                 sig.body_span,
                 &mut tokens,
                 &mut ast,
@@ -141,7 +154,7 @@ pub fn compile_all_gpu_shaders(index: &mut ProgramIndex, full_src: &str, diags: 
                 diags,
             );
             check_body_with_scratch(
-                full_src,
+                fsrc,
                 index,
                 &local_interner,
                 fid,
