@@ -4,8 +4,8 @@
 
 == Reflection #status("Core v1")
 
-Neolang provides two tiers of reflection backed by the compiler's `TypeMeta` and flat
-binary descriptor tables (`NEOREFL2`):
+Neolang provides zero-overhead compile-time reflection backed directly by the compiler's
+`TypeMeta` index:
 
 === Compile-Time $O(1)$ Intrinsics
 
@@ -24,20 +24,6 @@ binary descriptor tables (`NEOREFL2`):
   `loop field in fields_of(val):` (or `fields_of(Type)`) is statically unrolled during
   code generation with zero runtime metadata lookup and zero AST duplication, exposing
   `field.name`, `field.offset`, and (for value targets) `field.value`.
-]
-
-=== Runtime Dynamic Reflection #status("Core v1")
-
-#rule("refl.runtime")[
-  `reflect_get(val, tid, field_idx)`, `reflect_set(mut val, tid, field_idx, new_val)`,
-  and `reflect_print(val, tid)` inspect compact binary descriptors (`NEOREFL2`) for
-  debugging, UI inspectors, and serialization:
-  - `reflect_set` MUST take a `mut` borrow on `val`; calling `reflect_set` on an
-    immutable binding is a compile-time error.
-  - Descriptor emission is *demand-driven*: the compiler emits a `NEOREFL2` runtime
-    descriptor for a type `T` only when `type_id(T)` (or a `reflect_*` intrinsic on `T`)
-    is referenced in the program, avoiding unused metadata overhead without requiring
-    annotations.
 ]
 
 == Built-In Profiling #status("Core v1")
@@ -129,7 +115,7 @@ TestAttr :
 #rule("test.assert")[
   Neolang provides a single smart built-in `assert(expr, msg...)` intrinsic (plus
   compile-time `static_assert`) that requires no macros and reuses the compiler's source
-  spans and structural debug formatting (`%?` / `NEOREFL2`):
+  spans and structural debug formatting (`%?`):
   - `assert(expr, msg...)` evaluates `expr: bool` with standard strict semantics (including
     strict IEEE-754 float equality). When the top-level expression is a binary comparison
     (`==`, `!=`, `<`, `<=`, `>`, `>=`), the compiler evaluates `lhs` and `rhs` once in

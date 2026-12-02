@@ -1340,69 +1340,8 @@ pub fn link_worker_chunks(
 }
 
 // ---------------------------------------------------------------------------
-// Phase 6: Demand-Driven `NEOREFL2` Reflection Table & AOT Mach-O / PE Emitters
+// Phase 6: AOT Mach-O / PE Emitters
 // ---------------------------------------------------------------------------
-
-use crate::sema::{ProgramIndex, TypeId, TypeKind};
-
-/// Emits a compact binary `NEOREFL2` reflection descriptor table (`spec/09`)
-/// for the requested set of `TypeId`s (demand-driven: zero unused metadata).
-pub fn emit_neorefl2(index: &ProgramIndex, requested_types: &[TypeId]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"NEOREFL2");
-    out.extend_from_slice(&(requested_types.len() as u32).to_le_bytes());
-    for &tid in requested_types {
-        let meta = index.type_meta(tid);
-        let name = if meta.name != crate::span::SymId::INVALID {
-            index.interner.resolve(meta.name)
-        } else {
-            "<anon>"
-        };
-        out.extend_from_slice(&tid.0.to_le_bytes());
-        out.extend_from_slice(&meta.size.to_le_bytes());
-        out.extend_from_slice(&meta.align.to_le_bytes());
-        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
-        match &meta.kind {
-            TypeKind::Struct(sm) => {
-                out.push(1); // kind = struct
-                out.extend_from_slice(&(sm.fields.len() as u32).to_le_bytes());
-                for f in &sm.fields {
-                    let fname = index.interner.resolve(f.name);
-                    out.extend_from_slice(&(fname.len() as u32).to_le_bytes());
-                    out.extend_from_slice(fname.as_bytes());
-                    out.extend_from_slice(&f.ty.0.to_le_bytes());
-                    out.extend_from_slice(&f.offset.to_le_bytes());
-                }
-            }
-            TypeKind::Enum(em) => {
-                out.push(2); // kind = enum
-                out.extend_from_slice(&(em.variants.len() as u32).to_le_bytes());
-                for v in &em.variants {
-                    let vname = index.interner.resolve(v.name);
-                    out.extend_from_slice(&(vname.len() as u32).to_le_bytes());
-                    out.extend_from_slice(vname.as_bytes());
-                    out.extend_from_slice(&v.tag.to_le_bytes());
-                }
-            }
-            TypeKind::Flags(fm) => {
-                out.push(3); // kind = flags
-                out.extend_from_slice(&(fm.variants.len() as u32).to_le_bytes());
-                for &(vsym, val) in &fm.variants {
-                    let vname = index.interner.resolve(vsym);
-                    out.extend_from_slice(&(vname.len() as u32).to_le_bytes());
-                    out.extend_from_slice(vname.as_bytes());
-                    out.extend_from_slice(&val.to_le_bytes());
-                }
-            }
-            _ => {
-                out.push(0); // primitive / builtin
-                out.extend_from_slice(&0u32.to_le_bytes());
-            }
-        }
-    }
-    out
-}
 
 /// Minimal pure-Rust SHA-256 (FIPS 180-4) used for self-contained Mach-O ad-hoc
 /// `LC_CODE_SIGNATURE` generation (zero external `codesign` or `cc`/`ld` required).

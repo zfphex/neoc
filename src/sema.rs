@@ -3957,6 +3957,18 @@ pub enum ResolvedField {
         col_ty: TypeId,
         is_mut: bool,
     },
+    /// `fields_of(...)` static unrolling loop (`refl.unroll`), index into `TypedBody::fields_of_plans`.
+    FieldsOfLoop(u32),
+    /// `field.name` inside `loop field in fields_of(...)`, index into `TypedBody::comptime_strs`.
+    FieldsOfName(u32),
+    /// `field.offset` inside `loop field in fields_of(...)`, byte offset (`u64`).
+    FieldsOfOffset(u32),
+    /// `field.value` inside `loop field in fields_of(val)`.
+    FieldsOfValue {
+        plan_idx: u32,
+        offset: u32,
+        field_ty: TypeId,
+    },
 }
 
 /// Fixed-capacity inline field path for sound nested-field borrow aliasing (`mem.borrow.aliasing`).
@@ -4013,6 +4025,49 @@ pub struct SimdLoopPlan {
     pub slices: Vec<(LocalId, TypeId)>,
 }
 
+/// Per-expression typed metadata snapshot for one statically unrolled `fields_of` iteration.
+#[derive(Debug, Clone)]
+pub struct FieldsOfExprOverride {
+    pub eid: ExprId,
+    pub ty: TypeId,
+    pub local: Option<LocalId>,
+    pub is_move: bool,
+    pub const_val: Option<ConstVal>,
+    pub call: ResolvedCall,
+    pub field: ResolvedField,
+}
+
+/// One statically unrolled field iteration inside a `loop field in fields_of(...):` statement.
+#[derive(Debug, Clone)]
+pub struct FieldsOfIter {
+    pub field_idx: u16,
+    pub field_offset: u32,
+    pub field_ty: TypeId,
+    pub expr_overrides: Vec<FieldsOfExprOverride>,
+    pub stmt_overrides: Vec<(StmtId, Option<LocalId>)>,
+}
+
+/// Static unrolling plan for `loop field in fields_of(val_or_Type):` (`refl.unroll`).
+#[derive(Debug, Clone)]
+pub struct FieldsOfPlan {
+    pub stmt: StmtId,
+    pub struct_ty: TypeId,
+    pub target_expr: Option<ExprId>,
+    pub iterations: Vec<FieldsOfIter>,
+}
+
+/// Active `fields_of` iteration context during Pass 1.5 type-checking.
+struct ActiveFieldsOfCheck {
+    plan_idx: u32,
+    var_sym: SymId,
+    has_value: bool,
+    field_name_idx: u32,
+    field_offset: u32,
+    field_ty: TypeId,
+    touched_exprs: Vec<ExprId>,
+    touched_stmts: Vec<StmtId>,
+}
+
 /// Reusable typed metadata for a single function body inside `WorkerScratch`.
 #[derive(Debug, Default)]
 pub struct TypedBody {
@@ -4031,8 +4086,10 @@ pub struct TypedBody {
     pub pipeline_batches: Vec<(u32, u32)>,
     /// Precomputed SIMD plans for `simd loop` / `par simd loop` statements.
     pub simd_plans: Vec<SimdLoopPlan>,
-    /// Compile-time reflection strings referenced by `ResolvedCall::ComptimeStr(idx)`.
+    /// Compile-time reflection strings referenced by `ResolvedCall::ComptimeStr(idx)` / `FieldsOfName(idx)`.
     pub comptime_strs: Vec<String>,
+    /// Static unrolling plans for `loop field in fields_of(...):` (`refl.unroll`).
+    pub fields_of_plans: Vec<FieldsOfPlan>,
 }
 
 impl TypedBody {
@@ -4053,6 +4110,7 @@ impl TypedBody {
         self.pipeline_batches.clear();
         self.simd_plans.clear();
         self.comptime_strs.clear();
+        self.fields_of_plans.clear();
     }
 
     #[inline]
@@ -4272,6 +4330,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         simd_loop_depth: 0,
         active_simd: None,
         unsafe_depth: 0,
+        fields_of_stack: Vec::new(),
         diags,
     };
 
@@ -4335,6 +4394,7 @@ struct BodyChecker<'a, I: SymInterner> {
     simd_loop_depth: u32,
     active_simd: Option<ActiveSimdLoop>,
     unsafe_depth: u32,
+    fields_of_stack: Vec<ActiveFieldsOfCheck>,
     diags: &'a mut DiagBag,
 }
 
@@ -5445,7 +5505,184 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.active_simd = Some(plan);
     }
 
+    /// Detects and statically unrolls `loop field in fields_of(val_or_Type):` (`refl.unroll`).
+    fn try_check_fields_of_loop(
+        &mut self,
+        sid: StmtId,
+        is_simd: bool,
+        var: SymId,
+        iter: ExprId,
+        filter: Option<ExprId>,
+        body: IdRange,
+        span: Span,
+    ) -> bool {
+        let ExprKind::Call { callee, args, .. } = self.ast.expr(iter).kind else {
+            return false;
+        };
+        let ExprKind::Ident(csym) = self.ast.expr(callee).kind else {
+            return false;
+        };
+        if self.interner.resolve_sym(csym) != "fields_of" {
+            return false;
+        }
+        if is_simd {
+            self.diags.error(
+                span,
+                "refl.unroll",
+                "`fields_of(...)` cannot be used with `simd loop`",
+            );
+            return true;
+        }
+        let arg_list = &self.ast.call_args[args.as_usize()];
+        if arg_list.len() != 1 || arg_list[0].name.is_some() {
+            self.diags.error(
+                span,
+                "refl.unroll",
+                "`fields_of` expects exactly 1 positional argument (a struct value or struct type)",
+            );
+            return true;
+        }
+        let arg_expr = arg_list[0].expr;
+        let cur_file = self.sig.header_span.file;
+
+        // Distinguish `fields_of(Type)` from `fields_of(val)`.
+        let (struct_ty, target_expr) = match self.ast.expr(arg_expr).kind {
+            ExprKind::Ident(asym)
+                if self.lookup_local(asym).is_none()
+                    && !self.fields_of_stack.iter().any(|f| f.var_sym == asym) =>
+            {
+                if let Some(tid) = self.index.resolve_type_in_file(cur_file, asym) {
+                    (tid, None)
+                } else {
+                    (self.check_expr(arg_expr, None), Some(arg_expr))
+                }
+            }
+            ExprKind::Field(pkg_e, ty_sym) => {
+                if let ExprKind::Ident(pkg_sym) = self.ast.expr(pkg_e).kind {
+                    if self.lookup_local(pkg_sym).is_none()
+                        && !self.fields_of_stack.iter().any(|f| f.var_sym == pkg_sym)
+                    {
+                        if let Some(tid) =
+                            self.index.resolve_qualified_type(cur_file, pkg_sym, ty_sym)
+                        {
+                            (tid, None)
+                        } else {
+                            (self.check_expr(arg_expr, None), Some(arg_expr))
+                        }
+                    } else {
+                        (self.check_expr(arg_expr, None), Some(arg_expr))
+                    }
+                } else {
+                    (self.check_expr(arg_expr, None), Some(arg_expr))
+                }
+            }
+            _ => (self.check_expr(arg_expr, None), Some(arg_expr)),
+        };
+
+        let fields: Vec<(SymId, u32, TypeId)> = match &self.tmeta(struct_ty).kind {
+            TypeKind::Struct(sm) => sm.fields.iter().map(|f| (f.name, f.offset, f.ty)).collect(),
+            TypeKind::Error => return true,
+            _ => {
+                self.diags.error(
+                    span,
+                    "refl.unroll",
+                    "`fields_of(...)` requires a struct value or struct type",
+                );
+                return true;
+            }
+        };
+
+        // Reserve plan slot up front so nested `fields_of` loops get distinct indices.
+        let plan_idx = self.out.fields_of_plans.len() as u32;
+        self.out.fields_of_plans.push(FieldsOfPlan {
+            stmt: sid,
+            struct_ty,
+            target_expr,
+            iterations: Vec::with_capacity(fields.len()),
+        });
+        if let Some(outer) = self.fields_of_stack.last_mut() {
+            outer.touched_exprs.push(iter);
+        }
+        self.out.field_targets[iter.0 as usize] = ResolvedField::FieldsOfLoop(plan_idx);
+
+        let mut iterations = Vec::with_capacity(fields.len());
+        for (fi, &(fname, foffset, fty)) in fields.iter().enumerate() {
+            let field_name_idx = self.out.comptime_strs.len() as u32;
+            self.out
+                .comptime_strs
+                .push(self.interner.resolve_sym(fname).to_string());
+
+            self.fields_of_stack.push(ActiveFieldsOfCheck {
+                plan_idx,
+                var_sym: var,
+                has_value: target_expr.is_some(),
+                field_name_idx,
+                field_offset: foffset,
+                field_ty: fty,
+                touched_exprs: Vec::new(),
+                touched_stmts: Vec::new(),
+            });
+
+            self.scope_depth += 1;
+            let mark = self.scopes.len();
+            let prev_loop_mark = self.loop_local_mark;
+            self.loop_local_mark = self.out.locals.len() as u32;
+            self.loop_depth += 1;
+            if let Some(flt) = filter {
+                self.check_expr(flt, Some(TypeId::BOOL));
+            }
+            self.check_block(body, None);
+            self.loop_depth -= 1;
+            self.loop_local_mark = prev_loop_mark;
+            self.scopes.truncate(mark);
+            self.borrows.retain(|b| b.scope_depth < self.scope_depth);
+            self.scope_depth -= 1;
+
+            let active = self.fields_of_stack.pop().unwrap();
+            let mut expr_overrides = Vec::with_capacity(active.touched_exprs.len());
+            for eid in active.touched_exprs {
+                let i = eid.0 as usize;
+                let ov = FieldsOfExprOverride {
+                    eid,
+                    ty: self.out.expr_types[i],
+                    local: self.out.expr_locals[i],
+                    is_move: self.out.expr_moves.get(i).copied().unwrap_or(false),
+                    const_val: self.out.expr_consts[i],
+                    call: self.out.call_targets[i],
+                    field: self.out.field_targets[i],
+                };
+                if let Some(prev) = expr_overrides.iter_mut().find(|e: &&mut FieldsOfExprOverride| e.eid == eid) {
+                    *prev = ov;
+                } else {
+                    expr_overrides.push(ov);
+                }
+            }
+            let mut stmt_overrides = Vec::with_capacity(active.touched_stmts.len());
+            for tsid in active.touched_stmts {
+                let loc = self.out.stmt_locals[tsid.0 as usize];
+                if let Some(prev) = stmt_overrides.iter_mut().find(|(s, _)| *s == tsid) {
+                    prev.1 = loc;
+                } else {
+                    stmt_overrides.push((tsid, loc));
+                }
+            }
+            iterations.push(FieldsOfIter {
+                field_idx: fi as u16,
+                field_offset: foffset,
+                field_ty: fty,
+                expr_overrides,
+                stmt_overrides,
+            });
+        }
+        self.out.fields_of_plans[plan_idx as usize].iterations = iterations;
+        true
+    }
+
     fn check_stmt(&mut self, sid: StmtId, expected_tail: Option<TypeId>) -> TypeId {
+        if let Some(top) = self.fields_of_stack.last_mut() {
+            top.touched_stmts.push(sid);
+            self.out.stmt_locals[sid.0 as usize] = None;
+        }
         let stmt = self.ast.stmt(sid);
         let span = stmt.span;
         let res = match &stmt.kind {
@@ -5791,6 +6028,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "data.simd-loop",
                         "nested loops are forbidden inside `simd loop`",
                     );
+                }
+                // Static field unrolling: `loop field in fields_of(val_or_Type):` (`refl.unroll`).
+                if self.try_check_fields_of_loop(sid, *is_simd, *var, *iter, *filter, *body, span) {
+                    return TypeId::VOID;
                 }
                 let iter_ty = self
                     .check_zip_iter(*iter, *is_simd, span)
@@ -6544,6 +6785,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn check_expr(&mut self, eid: ExprId, expected: Option<TypeId>) -> TypeId {
+        if let Some(top) = self.fields_of_stack.last_mut() {
+            top.touched_exprs.push(eid);
+            let idx = eid.0 as usize;
+            self.out.expr_locals[idx] = None;
+            self.out.expr_consts[idx] = None;
+            self.out.call_targets[idx] = ResolvedCall::None;
+            self.out.field_targets[idx] = ResolvedField::None;
+            if let Some(m) = self.out.expr_moves.get_mut(idx) {
+                *m = false;
+            }
+        }
         let expr = self.ast.expr(eid);
         let span = expr.span;
         let ty = match &expr.kind {
@@ -6565,7 +6817,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Str(_) => TypeId::STR,
             ExprKind::Ident(sym) => {
                 let cur_file = self.sig.header_span.file;
-                if let Some(lid) = self.lookup_local(*sym) {
+                if self.fields_of_stack.iter().rev().any(|f| f.var_sym == *sym) {
+                    self.diags.error(
+                        span,
+                        "refl.unroll",
+                        "`fields_of` loop variable can only be accessed via `.name`, `.offset`, or `.value`",
+                    );
+                    TypeId::ERROR
+                } else if let Some(lid) = self.lookup_local(*sym) {
                     self.check_not_moved(lid, span);
                     self.out.expr_locals[eid.0 as usize] = Some(lid);
                     let lty = self.out.locals[lid.0 as usize].ty;
@@ -7450,6 +7709,55 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         let field_name = self.interner.resolve_sym(field_sym);
+
+        // Check `fields_of` loop variable properties: `field.name`, `field.offset`, `field.value` (`refl.unroll`).
+        if let ExprKind::Ident(bsym) = self.ast.expr(base).kind {
+            if let Some(active) = self.fields_of_stack.iter().rev().find(|f| f.var_sym == bsym) {
+                let plan_idx = active.plan_idx;
+                let has_value = active.has_value;
+                let field_name_idx = active.field_name_idx;
+                let field_offset = active.field_offset;
+                let field_ty = active.field_ty;
+                return match field_name {
+                    "name" => {
+                        self.out.field_targets[eid.0 as usize] =
+                            ResolvedField::FieldsOfName(field_name_idx);
+                        TypeId::STR
+                    }
+                    "offset" => {
+                        self.out.field_targets[eid.0 as usize] =
+                            ResolvedField::FieldsOfOffset(field_offset);
+                        TypeId::U64
+                    }
+                    "value" => {
+                        if !has_value {
+                            self.diags.error(
+                                span,
+                                "refl.unroll",
+                                "`field.value` is only available when iterating over a value with `fields_of(val)`, not a type",
+                            );
+                            return TypeId::ERROR;
+                        }
+                        self.out.field_targets[eid.0 as usize] = ResolvedField::FieldsOfValue {
+                            plan_idx,
+                            offset: field_offset,
+                            field_ty,
+                        };
+                        field_ty
+                    }
+                    _ => {
+                        self.diags.error(
+                            span,
+                            "refl.unroll",
+                            format!(
+                                "unknown `fields_of` property `.{field_name}`; expected `.name`, `.offset`, or `.value`"
+                            ),
+                        );
+                        TypeId::ERROR
+                    }
+                };
+            }
+        }
 
         // Check `Option.None`, package-qualified `pkg.CONST` / `pkg.Type`, and `EnumName.Variant`
         let cur_file = self.sig.header_span.file;
@@ -9143,34 +9451,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeStr(idx);
                 return TypeId::STR;
             }
-            // Runtime reflection `reflect_set` mutability check (`refl.runtime`)
-            if name == "reflect_set" && arg_list.len() >= 1 {
-                if let Some((lid, _)) = self.resolve_place(arg_list[0].expr) {
-                    if !self.out.locals[lid.0 as usize].is_mut {
-                        self.diags.error(
-                            span,
-                            "refl.runtime",
-                            "`reflect_set` requires a `mut` target binding",
-                        );
-                    }
-                }
-                for a in arg_list {
-                    self.check_expr(a.expr, None);
-                }
-                return TypeId::BOOL;
-            }
-            if name == "reflect_print" && arg_list.len() == 1 {
-                self.check_expr(arg_list[0].expr, None);
-                self.out.call_targets[eid.0 as usize] =
-                    ResolvedCall::BuiltinPrint { newline: true };
-                return TypeId::VOID;
-            }
             // Built-in I/O & Debug (`builtins.io`)
             if name == "zip" {
                 self.diags.error(
                     span,
                     "data.simd-loop",
                     "`zip(...)` is only valid as the iterator of `simd loop` or `par simd loop`",
+                );
+                return TypeId::ERROR;
+            }
+            if name == "fields_of" {
+                self.diags.error(
+                    span,
+                    "refl.unroll",
+                    "`fields_of(...)` is only valid as the iterator of `loop field in fields_of(...)`",
                 );
                 return TypeId::ERROR;
             }

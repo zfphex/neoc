@@ -983,7 +983,7 @@ fn phase5_differential_high_pressure_fuzzer() {
 fn phase6_reflection_profiling_ffi_packages_and_aot() {
     use neoc::config::CompileProfile;
     use neoc::driver::compile_package;
-    use neoc::link::{emit_macho_64, emit_neorefl2, emit_pe_64};
+    use neoc::link::{emit_macho_64, emit_pe_64};
     use neoc::runtime::{
         format_f64_spec, format_i64_spec, profile_event_count, reset_profile_events,
     };
@@ -1034,10 +1034,8 @@ fn main() -> i32:
         "profiling enabled must record enter/exit events"
     );
 
-    // 3. `NEOREFL2` demand-driven reflection table + AOT Mach-O & PE emission!
+    // 3. AOT Mach-O & PE emission!
     let prog = compile_source("aot.neo", prof_src, CompileOptions::default()).unwrap();
-    let refl = emit_neorefl2(&prog.index, &[neoc::sema::TypeId::I32]);
-    assert!(refl.starts_with(b"NEOREFL2"));
 
     let macho = emit_macho_64(&prog.linked);
     assert_eq!(&macho[0..4], &0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
@@ -1727,10 +1725,6 @@ fn phase7_expanded_spec_negative_diagnostics_02_to_09() {
         "extern:\n    fn labs(x: i64) -> i64\nfn main() -> i32:\n    return labs(-1) as i32\n",
         "ffi.ptr.quarantine",
         CompileProfile::Native,
-    );
-    expect_error_rule(
-        "fn main():\n    x = 1\n    reflect_set(x, \"a\", 2)\n",
-        "refl.runtime",
     );
 }
 
@@ -4443,5 +4437,80 @@ fn main() -> i32:
     assert_eq!(
         jit_prog.jit.call_i32(jit_prog.entry_offset.unwrap()),
         34 + 120 + 55
+    );
+}
+
+#[test]
+fn test_fields_of_static_unrolling() {
+    // 1. `fields_of(val)` with heterogeneous field types (`i32`, `f64`, `str`, `bool`)
+    //    plus `fields_of(Type)` with `.name` and `.offset`, plus `where`, `continue`, `break`.
+    let src = r#"
+struct Person:
+    id: i32
+    score: f64
+    name: str
+    active: bool
+
+struct Vec3:
+    x: i32
+    y: i32
+    z: i32
+
+fn main() -> i32:
+    p = Person(id: 7, score: 9.5, name: "ada", active: true)
+    mut out = String()
+    loop field in fields_of(p):
+        out.push_fmt("%=%|", field.name, field.value)
+    # Default `@repr(neo)` sorts fields by descending alignment: score(8), name(8), id(4), active(1).
+    assert(out.as_str() == "score=9.5|name=ada|id=7|active=true|")
+
+    # `fields_of(Type)` exposing `.name` and `.offset`
+    mut total_off: u64 = 0
+    mut name_count: i32 = 0
+    loop f in fields_of(Vec3):
+        total_off += f.offset
+        name_count += 1
+    # Vec3 offsets: 0 + 4 + 8 = 12, 3 fields
+    assert(total_off == 12)
+    assert(name_count == 3)
+
+    # `where` filter, `continue`, and `break` inside `fields_of(val)`
+    v = Vec3(x: 10, y: 20, z: 30)
+    mut sum: i32 = 0
+    loop f in fields_of(v) where f.offset >= 4:
+        sum += f.value
+    assert(sum == 50)
+
+    mut first_two: i32 = 0
+    loop f in fields_of(v):
+        if f.name == "z":
+            break
+        first_two += f.value
+    assert(first_two == 30)
+
+    return sum + first_two
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 80);
+
+    // 2. Negative diagnostics (`refl.unroll`)
+    expect_error_rule(
+        "struct S:\n    x: i32\nfn main():\n    loop f in fields_of(S):\n        v = f.value\n",
+        "refl.unroll",
+    );
+    expect_error_rule(
+        "fn main():\n    x = 42\n    loop f in fields_of(x):\n        print(f.name)\n",
+        "refl.unroll",
+    );
+    expect_error_rule(
+        "struct S:\n    x: i32\nfn main():\n    s = S(x: 1)\n    loop f in fields_of(s):\n        print(f.bogus)\n",
+        "refl.unroll",
+    );
+    expect_error_rule(
+        "struct S:\n    x: i32\nfn main():\n    s = S(x: 1)\n    _ = fields_of(s)\n",
+        "refl.unroll",
+    );
+    expect_error_rule(
+        "struct S:\n    x: i32\nfn main():\n    s = S(x: 1)\n    simd loop f in fields_of(s):\n        print(f.name)\n",
+        "refl.unroll",
     );
 }

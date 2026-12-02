@@ -118,7 +118,7 @@ pub fn lower_fn<I: SymInterner>(
     fn_id: FnId,
     ast: &AstArena,
     body: ParsedBody,
-    typed: &TypedBody,
+    typed: &mut TypedBody,
     rodata: &mut Vec<Vec<u8>>,
     out: &mut IrFunc,
 ) {
@@ -148,7 +148,7 @@ pub fn lower_fn_with_scratch<I: SymInterner>(
     fn_id: FnId,
     ast: &AstArena,
     body: ParsedBody,
-    typed: &TypedBody,
+    typed: &mut TypedBody,
     scratch: &mut LowerScratch,
     enable_profiling: bool,
     check_overflow: bool,
@@ -185,7 +185,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     fn_id: FnId,
     ast: &AstArena,
     body: ParsedBody,
-    typed: &TypedBody,
+    typed: &mut TypedBody,
     scratch: &mut LowerScratch,
     enable_profiling: bool,
     check_overflow: bool,
@@ -331,11 +331,13 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         enable_outlining,
         bounds_trap_bb: None,
         trap_bb: None,
+        fields_of_targets: Vec::new(),
     };
 
     // Register `own` non-Copy parameters for drop on scope exit (disarmed automatically if moved).
+    let num_locals = lowerer.typed.locals.len();
     for (i, p) in sig.params.iter().enumerate() {
-        if p.mode == ParamMode::Own && i < typed.locals.len() {
+        if p.mode == ParamMode::Own && i < num_locals {
             lowerer.register_local_drop(LocalId(i as u32));
         }
     }
@@ -349,10 +351,11 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     }
 
     let tail = if sig.kind == CallableKind::Pipeline
-        && !typed.pipeline_batches.is_empty()
+        && !lowerer.typed.pipeline_batches.is_empty()
         && enable_outlining
     {
-        for &(b_start, b_end) in &typed.pipeline_batches {
+        for bi in 0..lowerer.typed.pipeline_batches.len() {
+            let (b_start, b_end) = lowerer.typed.pipeline_batches[bi];
             if lowerer.terminated {
                 break;
             }
@@ -454,7 +457,7 @@ struct Lowerer<'a, I: SymInterner> {
     index: &'a ProgramIndex,
     interner: &'a I,
     ast: &'a AstArena,
-    typed: &'a TypedBody,
+    typed: &'a mut TypedBody,
     rodata: &'a mut Vec<Vec<u8>>,
     ir: &'a mut IrFunc,
     cur_bb: BlockId,
@@ -476,6 +479,7 @@ struct Lowerer<'a, I: SymInterner> {
     enable_outlining: bool,
     bounds_trap_bb: Option<BlockId>,
     trap_bb: Option<BlockId>,
+    fields_of_targets: Vec<(u32, ValueId)>,
 }
 
 impl<'a, I: SymInterner> Lowerer<'a, I> {
@@ -1941,6 +1945,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 body,
                 ..
             } => {
+                if let ResolvedField::FieldsOfLoop(plan_idx) =
+                    self.typed.field_targets[iter.0 as usize]
+                {
+                    self.lower_fields_of_loop(plan_idx, *filter, *body);
+                    return None;
+                }
                 if *is_simd && self.try_lower_simd_loop(sid, *iter, *filter, *body) {
                     return None;
                 }
@@ -3671,6 +3681,194 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         true
     }
 
+    /// Statically unrolls `loop field in fields_of(val_or_Type):` (`refl.unroll`).
+    fn lower_fields_of_loop(&mut self, plan_idx: u32, filter: Option<ExprId>, body: IdRange) {
+        let plan = self.typed.fields_of_plans[plan_idx as usize].clone();
+        let target_val = plan.target_expr.map(|e| self.lower_expr(e));
+        if plan.iterations.is_empty() {
+            return;
+        }
+        if let Some(tv) = target_val {
+            self.fields_of_targets.push((plan_idx, tv));
+        }
+
+        // Collect outer `mut` locals assigned across the unrolled body using iter 0's local bindings.
+        let mut_mark = self.mutated_buf.len();
+        let mut mask = 0u64;
+        let saved_probe = self.swap_fields_of_iter(&plan.iterations[0]);
+        let _ = self.collect_assigned_locals_mask(body, &mut mask);
+        self.restore_fields_of_iter(saved_probe);
+        let mut_end = self.finalize_mutated_from_mask(mut_mark, mask, None);
+
+        let tys_mark = self.tys_buf.len();
+        for i in mut_mark..mut_end {
+            let l = self.mutated_buf[i];
+            self.tys_buf
+                .push(self.scalar_ty(self.typed.locals[l.0 as usize].ty));
+        }
+        let exit_bb = self.ir.create_block(&self.tys_buf[tys_mark..]);
+        let cleanup_depth = self.cleanups.len();
+
+        for it in &plan.iterations {
+            let saved = self.swap_fields_of_iter(it);
+            let next_bb = self.ir.create_block(&self.tys_buf[tys_mark..]);
+            self.loop_stack.push(LoopCtx {
+                header_bb: next_bb,
+                exit_bb,
+                mut_start: mut_mark,
+                mut_end,
+                for_step: None,
+                cleanup_depth,
+            });
+
+            if let Some(flt) = filter {
+                let cond = self.lower_expr(flt);
+                let body_bb = self.ir.create_block(&[]);
+                let vm = self.vals_buf.len();
+                for i in mut_mark..mut_end {
+                    let l = self.mutated_buf[i];
+                    self.vals_buf.push(self.local_vals[l.0 as usize]);
+                }
+                let else_args = self.ir.push_args(&self.vals_buf[vm..]);
+                self.vals_buf.truncate(vm);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond,
+                        then_bb: body_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: next_bb,
+                        else_args,
+                    },
+                );
+                self.ir.begin_block(body_bb);
+                self.cur_bb = body_bb;
+                self.terminated = false;
+            }
+
+            let _ = self.lower_block(body, false);
+            self.loop_stack.pop();
+
+            if !self.terminated {
+                let vm = self.vals_buf.len();
+                for i in mut_mark..mut_end {
+                    let l = self.mutated_buf[i];
+                    self.vals_buf.push(self.local_vals[l.0 as usize]);
+                }
+                let args = self.ir.push_args(&self.vals_buf[vm..]);
+                self.vals_buf.truncate(vm);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: next_bb,
+                        args,
+                    },
+                );
+            }
+
+            self.ir.begin_block(next_bb);
+            self.cur_bb = next_bb;
+            self.terminated = false;
+            for (pi, i) in (mut_mark..mut_end).enumerate() {
+                let l = self.mutated_buf[i];
+                self.local_vals[l.0 as usize] = self.ir.block_param(next_bb, pi);
+            }
+            self.restore_fields_of_iter(saved);
+        }
+
+        // Branch from final iteration's `next_bb` into `exit_bb`.
+        let vm = self.vals_buf.len();
+        for i in mut_mark..mut_end {
+            let l = self.mutated_buf[i];
+            self.vals_buf.push(self.local_vals[l.0 as usize]);
+        }
+        let args = self.ir.push_args(&self.vals_buf[vm..]);
+        self.vals_buf.truncate(vm);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::Br {
+                target: exit_bb,
+                args,
+            },
+        );
+
+        self.ir.begin_block(exit_bb);
+        self.cur_bb = exit_bb;
+        self.terminated = false;
+        for (pi, i) in (mut_mark..mut_end).enumerate() {
+            let l = self.mutated_buf[i];
+            self.local_vals[l.0 as usize] = self.ir.block_param(exit_bb, pi);
+        }
+
+        self.tys_buf.truncate(tys_mark);
+        self.mutated_buf.truncate(mut_mark);
+        if target_val.is_some() {
+            self.fields_of_targets.pop();
+        }
+    }
+
+    fn swap_fields_of_iter(
+        &mut self,
+        it: &crate::sema::FieldsOfIter,
+    ) -> (
+        Vec<crate::sema::FieldsOfExprOverride>,
+        Vec<(StmtId, Option<LocalId>)>,
+    ) {
+        let mut saved_exprs = Vec::with_capacity(it.expr_overrides.len());
+        for ov in &it.expr_overrides {
+            let i = ov.eid.0 as usize;
+            let prev_move = self.typed.expr_moves.get(i).copied().unwrap_or(false);
+            saved_exprs.push(crate::sema::FieldsOfExprOverride {
+                eid: ov.eid,
+                ty: self.typed.expr_types[i],
+                local: self.typed.expr_locals[i],
+                is_move: prev_move,
+                const_val: self.typed.expr_consts[i],
+                call: self.typed.call_targets[i],
+                field: self.typed.field_targets[i],
+            });
+            self.typed.expr_types[i] = ov.ty;
+            self.typed.expr_locals[i] = ov.local;
+            if let Some(m) = self.typed.expr_moves.get_mut(i) {
+                *m = ov.is_move;
+            }
+            self.typed.expr_consts[i] = ov.const_val;
+            self.typed.call_targets[i] = ov.call;
+            self.typed.field_targets[i] = ov.field;
+        }
+        let mut saved_stmts = Vec::with_capacity(it.stmt_overrides.len());
+        for &(sid, loc) in &it.stmt_overrides {
+            let i = sid.0 as usize;
+            saved_stmts.push((sid, self.typed.stmt_locals[i]));
+            self.typed.stmt_locals[i] = loc;
+        }
+        (saved_exprs, saved_stmts)
+    }
+
+    fn restore_fields_of_iter(
+        &mut self,
+        saved: (
+            Vec<crate::sema::FieldsOfExprOverride>,
+            Vec<(StmtId, Option<LocalId>)>,
+        ),
+    ) {
+        let (saved_exprs, saved_stmts) = saved;
+        for ov in saved_exprs {
+            let i = ov.eid.0 as usize;
+            self.typed.expr_types[i] = ov.ty;
+            self.typed.expr_locals[i] = ov.local;
+            if let Some(m) = self.typed.expr_moves.get_mut(i) {
+                *m = ov.is_move;
+            }
+            self.typed.expr_consts[i] = ov.const_val;
+            self.typed.call_targets[i] = ov.call;
+            self.typed.field_targets[i] = ov.field;
+        }
+        for (sid, loc) in saved_stmts {
+            self.typed.stmt_locals[sid.0 as usize] = loc;
+        }
+    }
+
     fn lower_loop_for(&mut self, sid: StmtId, iter: ExprId, filter: Option<ExprId>, body: IdRange) {
         let var_lid = self.typed.stmt_locals[sid.0 as usize].expect("loop var");
         let var_ty = self.typed.locals[var_lid.0 as usize].ty;
@@ -4824,7 +5022,86 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 )
             }
-            ResolvedField::TableRows
+            ResolvedField::FieldsOfName(idx) => {
+                let s = self
+                    .typed
+                    .comptime_strs
+                    .get(idx as usize)
+                    .map(|s| s.as_bytes())
+                    .unwrap_or(b"");
+                let len = s.len() as i64;
+                let data_id = DataId(self.rodata.len() as u32);
+                self.rodata.push(s.to_vec());
+                let slot = self.ir.new_slot(16, 8);
+                let sptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                let dptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(data_id));
+                let lval = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(len));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sptr,
+                        offset: 0,
+                        val: dptr,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sptr,
+                        offset: 8,
+                        val: lval,
+                    },
+                );
+                sptr
+            }
+            ResolvedField::FieldsOfOffset(off) => self
+                .ir
+                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(off as i64)),
+            ResolvedField::FieldsOfValue {
+                plan_idx,
+                offset,
+                field_ty,
+            } => {
+                let bptr = self
+                    .fields_of_targets
+                    .iter()
+                    .rev()
+                    .find(|(p, _)| *p == plan_idx)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(ValueId::NONE);
+                if bptr == ValueId::NONE {
+                    return ValueId::NONE;
+                }
+                if self.index.is_scalar_ir(field_ty) {
+                    let ir_ty = lower_scalar_type(self.index, field_ty);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        ir_ty,
+                        Op::Load {
+                            ptr: bptr,
+                            offset: offset as i32,
+                        },
+                    )
+                } else if offset == 0 {
+                    bptr
+                } else {
+                    let off_v =
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(offset as i64));
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(bptr, off_v))
+                }
+            }
+            ResolvedField::FieldsOfLoop(_)
+            | ResolvedField::TableRows
             | ResolvedField::TableRowSlice
             | ResolvedField::ZipIter
             | ResolvedField::TableCol { .. }
@@ -10946,6 +11223,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 enable_outlining: self.enable_outlining,
                 bounds_trap_bb: None,
                 trap_bb: None,
+                fields_of_targets: Vec::new(),
             };
             build(&mut sub, entry_bb);
             if !sub.terminated {

@@ -1564,6 +1564,20 @@ fn hover_from_resolved_field(
                 format_type(index, Some(typed), col_ty)
             ))
         }
+        ResolvedField::FieldsOfLoop(_) => {
+            Some("```neolang\ncomptime fields_of(...) // static field unrolling\n```".into())
+        }
+        ResolvedField::FieldsOfName(idx) => {
+            let s = typed.comptime_strs.get(idx as usize).map(|s| s.as_str()).unwrap_or("");
+            Some(format!("```neolang\n(field metadata) name: str  // = \"{s}\"\n```"))
+        }
+        ResolvedField::FieldsOfOffset(off) => {
+            Some(format!("```neolang\n(field metadata) offset: u64  // = {off}\n```"))
+        }
+        ResolvedField::FieldsOfValue { field_ty, .. } => Some(format!(
+            "```neolang\n(field metadata) value: {}\n```",
+            format_type(index, Some(typed), field_ty)
+        )),
     }
 }
 
