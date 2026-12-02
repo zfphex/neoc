@@ -92,7 +92,7 @@ impl TargetDesc {
                 #[cfg(windows)]
                 const GP_CALLER: &[u8] = &[0, 1, 2, 8, 9];
                 #[cfg(windows)]
-                const GP_CALLEE: &[u8] = &[3, 6, 7, 12, 13, 14, 15];
+                const GP_CALLEE: &[u8] = &[3, 5, 6, 7, 12, 13, 14, 15];
                 #[cfg(windows)]
                 const FP_CALLER: &[u8] = &[0, 1, 2, 3];
                 #[cfg(windows)]
@@ -109,7 +109,7 @@ impl TargetDesc {
                 #[cfg(not(windows))]
                 const GP_CALLER: &[u8] = &[0, 7, 6, 2, 1, 8, 9];
                 #[cfg(not(windows))]
-                const GP_CALLEE: &[u8] = &[3, 12, 13, 14, 15];
+                const GP_CALLEE: &[u8] = &[3, 5, 12, 13, 14, 15];
                 #[cfg(not(windows))]
                 const FP_CALLER: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
                 #[cfg(not(windows))]
@@ -228,6 +228,7 @@ pub struct RegAllocScratch {
     val_hint: Vec<Option<PReg>>,
     /// Coalescing peer: `peer[dst] = Some(src)` so `dst` inherits `src`'s assigned reg.
     val_peer: Vec<Option<ValueId>>,
+    spill_ends: Vec<u32>,
     live_in: Vec<u64>,
     live_out: Vec<u64>,
     use_bits: Vec<u64>,
@@ -246,6 +247,7 @@ impl RegAllocScratch {
         self.val_end.clear();
         self.val_hint.clear();
         self.val_peer.clear();
+        self.spill_ends.clear();
         self.live_in.clear();
         self.live_out.clear();
         self.use_bits.clear();
@@ -380,7 +382,18 @@ fn compute_liveness(
             });
             if let Op::Call { args, .. } | Op::CallRuntime { args, .. } = inst.op {
                 out.has_calls = true;
-                scratch.call_positions.push(cur_pos);
+                let is_noreturn_trap = matches!(
+                    inst.op,
+                    Op::CallRuntime {
+                        func: crate::runtime::RuntimeFn::TrapBounds
+                            | crate::runtime::RuntimeFn::TrapDivZero
+                            | crate::runtime::RuntimeFn::TrapOverflow,
+                        ..
+                    }
+                );
+                if !is_noreturn_trap {
+                    scratch.call_positions.push(cur_pos);
+                }
                 let is_win64 = target.arch == TargetArch::X86_64 && cfg!(windows);
                 let mut gp_i = 0usize;
                 let mut fp_i = 0usize;
@@ -698,11 +711,14 @@ fn run_linear_scan(
             RegClass::Gp => (target.gp_caller_mask, target.gp_callee_mask),
             RegClass::Fp => (target.fp_caller_mask, target.fp_callee_mask),
         };
+        let mut reg_start = [0u32; 32];
         let mut reg_end = [0u32; 32];
         let mut reg_val = [ValueId::NONE; 32];
         let mut used_mask: u64 = 0;
         let mut ever_used: u64 = 0;
         let mut min_active_end: u32 = u32::MAX;
+        let slot_base = out.num_spills;
+        scratch.spill_ends.clear();
 
         for idx in 0..out.intervals.len() {
             let iv = out.intervals[idx];
@@ -749,6 +765,7 @@ fn run_linear_scan(
                 used_mask |= bit;
                 ever_used |= bit;
                 out.locs[iv.val.0 as usize] = Loc::Reg(reg);
+                reg_start[r] = iv.start;
                 reg_end[r] = iv.end;
                 reg_val[r] = iv.val;
                 if iv.end < min_active_end {
@@ -772,21 +789,35 @@ fn run_linear_scan(
                         best_r = r;
                     }
                 }
-                if best_r != usize::MAX {
-                    let slot = out.num_spills;
-                    out.num_spills += 1;
-                    out.locs[reg_val[best_r].0 as usize] = Loc::Spill(slot);
+                let (spill_val, sp_start, sp_end) = if best_r != usize::MAX {
+                    let ev = reg_val[best_r];
+                    let es = reg_start[best_r];
+                    let ee = reg_end[best_r];
+                    reg_start[best_r] = iv.start;
                     reg_end[best_r] = iv.end;
                     reg_val[best_r] = iv.val;
                     out.locs[iv.val.0 as usize] = Loc::Reg(PReg(best_r as u8));
                     if iv.end < min_active_end {
                         min_active_end = iv.end;
                     }
+                    (ev, es, ee)
                 } else {
-                    let slot = out.num_spills;
-                    out.num_spills += 1;
-                    out.locs[iv.val.0 as usize] = Loc::Spill(slot);
+                    (iv.val, iv.start, iv.end)
+                };
+                let mut slot = u16::MAX;
+                for (si, se) in scratch.spill_ends.iter_mut().enumerate() {
+                    if *se <= sp_start {
+                        *se = sp_end;
+                        slot = slot_base + si as u16;
+                        break;
+                    }
                 }
+                if slot == u16::MAX {
+                    slot = out.num_spills;
+                    out.num_spills += 1;
+                    scratch.spill_ends.push(sp_end);
+                }
+                out.locs[spill_val.0 as usize] = Loc::Spill(slot);
             }
         }
         match cls {

@@ -406,6 +406,10 @@ impl<'a> X64Enc<'a> {
         self.alu_rr(is_64, 0x09, dst, src);
         asm!(self, "or {}, {}", dst.name(is_64), src.name(is_64));
     }
+    pub fn or_imm(&mut self, is_64: bool, dst: Gpr, imm: i32) {
+        self.alu_ri(is_64, 1, dst, imm);
+        asm!(self, "or {}, {}", dst.name(is_64), imm);
+    }
     pub fn xor(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
         self.alu_rr(is_64, 0x31, dst, src);
         asm!(self, "xor {}, {}", dst.name(is_64), src.name(is_64));
@@ -980,23 +984,70 @@ pub fn emit_x64_with_mode(
     let nvals = func.value_types.len();
     let mut const_ints = vec![None; nvals];
     let mut vsplat_consts = vec![None; nvals];
-    for inst in &func.insts {
+    let mut const_def_ii = vec![u32::MAX; nvals];
+    for (ii, inst) in func.insts.iter().enumerate() {
         if inst.dst != ValueId::NONE {
             match inst.op {
-                Op::ConstInt(c) => const_ints[inst.dst.0 as usize] = Some(c),
+                Op::ConstInt(c) => {
+                    const_ints[inst.dst.0 as usize] = Some(c);
+                    const_def_ii[inst.dst.0 as usize] = ii as u32;
+                }
                 Op::VSplat(s) => vsplat_consts[inst.dst.0 as usize] = const_ints[s.0 as usize],
                 _ => {}
             }
         }
     }
     let mut use_counts = vec![0u32; nvals];
+    let mut folded_uses = vec![0u32; nvals];
     let mut fused_skip = vec![false; func.insts.len()];
-    if cfg.addr_folding {
-        for b in &func.blocks {
-            for inst in &func.insts[b.insts_range()] {
-                func.for_each_op_use(inst.op, |u| use_counts[u.0 as usize] += 1);
+    for b in &func.blocks {
+        for inst in &func.insts[b.insts_range()] {
+            func.for_each_op_use(inst.op, |u| use_counts[u.0 as usize] += 1);
+            let is_64 = inst.ty.is_64();
+            let fits_i32 = |c: i64| !is_64 || i32::try_from(c).is_ok();
+            match inst.op {
+                Op::Add(a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Xor(a, b) => {
+                    if const_ints[b.0 as usize].is_some_and(fits_i32) {
+                        folded_uses[b.0 as usize] += 1;
+                    } else if const_ints[a.0 as usize].is_some_and(fits_i32) {
+                        folded_uses[a.0 as usize] += 1;
+                    }
+                }
+                Op::Sub(_, b) => {
+                    if const_ints[b.0 as usize].is_some_and(fits_i32) {
+                        folded_uses[b.0 as usize] += 1;
+                    }
+                }
+                Op::ICmp(_, a, b) => {
+                    let a_64 = func.val_ty(a).is_64();
+                    if const_ints[b.0 as usize].is_some_and(|c| !a_64 || i32::try_from(c).is_ok()) {
+                        folded_uses[b.0 as usize] += 1;
+                    }
+                }
+                Op::Shl(_, b) | Op::LShr(_, b) | Op::AShr(_, b) => {
+                    if const_ints[b.0 as usize].is_some() {
+                        folded_uses[b.0 as usize] += 1;
+                    }
+                }
+                Op::Mul(a, b) => {
+                    let max_shift = if is_64 { 63u32 } else { 31u32 };
+                    let is_pow2 = |c: i64| {
+                        c > 0 && (c as u64).is_power_of_two() && {
+                            let s = (c as u64).trailing_zeros();
+                            s > 0 && s <= max_shift
+                        }
+                    };
+                    if const_ints[b.0 as usize].is_some_and(is_pow2) {
+                        folded_uses[b.0 as usize] += 1;
+                    } else if const_ints[a.0 as usize].is_some_and(is_pow2) {
+                        folded_uses[a.0 as usize] += 1;
+                    }
+                }
+                _ => {}
             }
-            func.for_each_term_use(b.term, |u| use_counts[u.0 as usize] += 1);
+        }
+        func.for_each_term_use(b.term, |u| use_counts[u.0 as usize] += 1);
+        if cfg.addr_folding {
             if let Term::BrIf { cond, .. } = b.term {
                 if use_counts[cond.0 as usize] == 1 {
                     if let Some(ci) = b
@@ -1010,6 +1061,12 @@ pub fn emit_x64_with_mode(
                     }
                 }
             }
+        }
+    }
+    for vi in 0..nvals {
+        let dii = const_def_ii[vi];
+        if dii != u32::MAX && use_counts[vi] > 0 && folded_uses[vi] == use_counts[vi] {
+            fused_skip[dii as usize] = true;
         }
     }
 
@@ -1314,46 +1371,97 @@ pub fn emit_x64_with_mode(
                     None
                 };
 
-                let l_else_edge = buf.new_label();
-                if let Some((cc, a, b)) = fused_cmp {
-                    let is_64 = func.val_ty(a).is_64();
-                    let ra = x64_load_gp(cur_alloc.loc(a), XS0, is_64, frame, buf);
-                    let rb = x64_load_gp(cur_alloc.loc(b), XS1, is_64, frame, buf);
-                    let mut e = X64Enc::new(buf);
-                    e.cmp(is_64, ra, rb);
-                    e.jcc(icmp_to_x64(cc).invert(), l_else_edge);
+                let emit_br_cond = |buf: &mut CodeBuf, invert: bool, target_lbl: Label| {
+                    if let Some((cc, a, b)) = fused_cmp {
+                        let is_64 = func.val_ty(a).is_64();
+                        let ra = x64_load_gp(cur_alloc.loc(a), XS0, is_64, frame, buf);
+                        let cond_x64 = if invert {
+                            icmp_to_x64(cc).invert()
+                        } else {
+                            icmp_to_x64(cc)
+                        };
+                        if let Some(c) =
+                            const_ints[b.0 as usize].filter(|&c| !is_64 || i32::try_from(c).is_ok())
+                        {
+                            let mut e = X64Enc::new(buf);
+                            e.cmp_imm(is_64, ra, c as i32);
+                            e.jcc(cond_x64, target_lbl);
+                        } else {
+                            let rb = x64_load_gp(cur_alloc.loc(b), XS1, is_64, frame, buf);
+                            let mut e = X64Enc::new(buf);
+                            e.cmp(is_64, ra, rb);
+                            e.jcc(cond_x64, target_lbl);
+                        }
+                    } else {
+                        let rc = x64_load_gp(cur_alloc.loc(cond), XS0, false, frame, buf);
+                        let mut e = X64Enc::new(buf);
+                        e.test(false, rc, rc);
+                        e.jcc(if invert { Cond::E } else { Cond::Ne }, target_lbl);
+                    }
+                };
+
+                if else_args.len == 0 && (then_args.len > 0 || next_bb != Some(else_bb.0 as usize)) {
+                    emit_br_cond(buf, true, labels[else_bb.0 as usize]);
+                    emit_x64_edge_copies(
+                        func,
+                        cur_alloc,
+                        frame,
+                        cfg,
+                        then_bb,
+                        then_args,
+                        &mut tmp_copies,
+                        &mut resolved,
+                        buf,
+                    );
+                    if !(cfg.peephole && next_bb == Some(then_bb.0 as usize)) {
+                        X64Enc::new(buf).jmp(labels[then_bb.0 as usize]);
+                    }
+                } else if then_args.len == 0 {
+                    emit_br_cond(buf, false, labels[then_bb.0 as usize]);
+                    emit_x64_edge_copies(
+                        func,
+                        cur_alloc,
+                        frame,
+                        cfg,
+                        else_bb,
+                        else_args,
+                        &mut tmp_copies,
+                        &mut resolved,
+                        buf,
+                    );
+                    if !(cfg.peephole && next_bb == Some(else_bb.0 as usize)) {
+                        X64Enc::new(buf).jmp(labels[else_bb.0 as usize]);
+                    }
                 } else {
-                    let rc = x64_load_gp(cur_alloc.loc(cond), XS0, false, frame, buf);
-                    let mut e = X64Enc::new(buf);
-                    e.test(false, rc, rc);
-                    e.jcc(Cond::E, l_else_edge);
-                }
-                emit_x64_edge_copies(
-                    func,
-                    cur_alloc,
-                    frame,
-                    cfg,
-                    then_bb,
-                    then_args,
-                    &mut tmp_copies,
-                    &mut resolved,
-                    buf,
-                );
-                X64Enc::new(buf).jmp(labels[then_bb.0 as usize]);
-                buf.bind_label(l_else_edge);
-                emit_x64_edge_copies(
-                    func,
-                    cur_alloc,
-                    frame,
-                    cfg,
-                    else_bb,
-                    else_args,
-                    &mut tmp_copies,
-                    &mut resolved,
-                    buf,
-                );
-                if !(cfg.peephole && next_bb == Some(else_bb.0 as usize)) {
-                    X64Enc::new(buf).jmp(labels[else_bb.0 as usize]);
+                    let l_else_edge = buf.new_label();
+                    emit_br_cond(buf, true, l_else_edge);
+                    emit_x64_edge_copies(
+                        func,
+                        cur_alloc,
+                        frame,
+                        cfg,
+                        then_bb,
+                        then_args,
+                        &mut tmp_copies,
+                        &mut resolved,
+                        buf,
+                    );
+                    X64Enc::new(buf).jmp(labels[then_bb.0 as usize]);
+                    buf.bind_label(l_else_edge);
+                    emit_x64_edge_copies(
+                        func,
+                        cur_alloc,
+                        frame,
+                        cfg,
+                        else_bb,
+                        else_args,
+                        &mut tmp_copies,
+                        &mut resolved,
+                        buf,
+                    );
+                    if !(cfg.peephole && next_bb == Some(else_bb.0 as usize)) {
+                        X64Enc::new(buf).jmp(labels[else_bb.0 as usize]);
+                    }
                 }
             }
         }
@@ -1474,6 +1582,39 @@ fn emit_x64_inst(
                         e.mov(is_64, rd, ra);
                     }
                     e.shl_imm(is_64, rd, shift);
+                    x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+                    return;
+                }
+            } else {
+                let fits_i32 = |c: i64| !is_64 || i32::try_from(c).is_ok();
+                let imm_pair = match inst.op {
+                    Op::Sub(sa, sb) => const_ints[sb.0 as usize]
+                        .filter(|&c| fits_i32(c))
+                        .map(|c| (sa, c as i32)),
+                    _ => const_ints[b.0 as usize]
+                        .filter(|&c| fits_i32(c))
+                        .map(|c| (a, c as i32))
+                        .or_else(|| {
+                            const_ints[a.0 as usize]
+                                .filter(|&c| fits_i32(c))
+                                .map(|c| (b, c as i32))
+                        }),
+                };
+                if let Some((src, imm)) = imm_pair {
+                    let ra = x64_load_gp(alloc.loc(src), XS0, is_64, frame, buf);
+                    let rd = x64_dst_gp(dst_loc, XS0);
+                    let mut e = X64Enc::new(buf);
+                    if rd != ra {
+                        e.mov(is_64, rd, ra);
+                    }
+                    match inst.op {
+                        Op::Add(..) => e.add_imm(is_64, rd, imm),
+                        Op::Sub(..) => e.sub_imm(is_64, rd, imm),
+                        Op::And(..) => e.and_imm(is_64, rd, imm),
+                        Op::Or(..) => e.or_imm(is_64, rd, imm),
+                        Op::Xor(..) => e.xor_imm(is_64, rd, imm),
+                        _ => unreachable!(),
+                    }
                     x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
                     return;
                 }
@@ -1769,12 +1910,21 @@ fn emit_x64_inst(
         Op::ICmp(cc, a, b) => {
             let a_64 = func.val_ty(a).is_64();
             let ra = x64_load_gp(alloc.loc(a), XS0, a_64, frame, buf);
-            let rb = x64_load_gp(alloc.loc(b), XS1, a_64, frame, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
-            let mut e = X64Enc::new(buf);
-            e.cmp(a_64, ra, rb);
-            e.setcc(icmp_to_x64(cc), rd);
-            e.movzx_r8(rd, rd);
+            if let Some(c) =
+                const_ints[b.0 as usize].filter(|&c| !a_64 || i32::try_from(c).is_ok())
+            {
+                let mut e = X64Enc::new(buf);
+                e.cmp_imm(a_64, ra, c as i32);
+                e.setcc(icmp_to_x64(cc), rd);
+                e.movzx_r8(rd, rd);
+            } else {
+                let rb = x64_load_gp(alloc.loc(b), XS1, a_64, frame, buf);
+                let mut e = X64Enc::new(buf);
+                e.cmp(a_64, ra, rb);
+                e.setcc(icmp_to_x64(cc), rd);
+                e.movzx_r8(rd, rd);
+            }
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::FCmp(cc, a, b) => {
