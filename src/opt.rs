@@ -727,6 +727,30 @@ fn pass_const_fold_and_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
                     scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(x.wrapping_neg()))
                 }
                 Op::Not(a) => scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(!x)),
+                Op::Ctz(a) => scratch.const_ints[a.0 as usize].map(|x| {
+                    let r = if func.val_ty(a).is_64() {
+                        (x as u64).trailing_zeros()
+                    } else {
+                        (x as u32).trailing_zeros()
+                    };
+                    Op::ConstInt(r as i64)
+                }),
+                Op::Clz(a) => scratch.const_ints[a.0 as usize].map(|x| {
+                    let r = if func.val_ty(a).is_64() {
+                        (x as u64).leading_zeros()
+                    } else {
+                        (x as u32).leading_zeros()
+                    };
+                    Op::ConstInt(r as i64)
+                }),
+                Op::Popcnt(a) => scratch.const_ints[a.0 as usize].map(|x| {
+                    let r = if func.val_ty(a).is_64() {
+                        (x as u64).count_ones()
+                    } else {
+                        (x as u32).count_ones()
+                    };
+                    Op::ConstInt(r as i64)
+                }),
                 _ => None,
             };
             if let Some(fop) = folded {
@@ -900,6 +924,30 @@ fn pass_const_fold(func: &mut IrFunc, scratch: &mut OptScratch) {
                     scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(x.wrapping_neg()))
                 }
                 Op::Not(a) => scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(!x)),
+                Op::Ctz(a) => scratch.const_ints[a.0 as usize].map(|x| {
+                    let r = if func.val_ty(a).is_64() {
+                        (x as u64).trailing_zeros()
+                    } else {
+                        (x as u32).trailing_zeros()
+                    };
+                    Op::ConstInt(r as i64)
+                }),
+                Op::Clz(a) => scratch.const_ints[a.0 as usize].map(|x| {
+                    let r = if func.val_ty(a).is_64() {
+                        (x as u64).leading_zeros()
+                    } else {
+                        (x as u32).leading_zeros()
+                    };
+                    Op::ConstInt(r as i64)
+                }),
+                Op::Popcnt(a) => scratch.const_ints[a.0 as usize].map(|x| {
+                    let r = if func.val_ty(a).is_64() {
+                        (x as u64).count_ones()
+                    } else {
+                        (x as u32).count_ones()
+                    };
+                    Op::ConstInt(r as i64)
+                }),
                 _ => None,
             };
             if let Some(op) = folded {
@@ -966,6 +1014,9 @@ fn cse_key(inst: &Inst) -> Option<(u64, u64)> {
         Op::FMul(a, b) => comm(13, a, b),
         Op::ConstFloat(bits) => Some((14 | (ty_bits << 8), bits)),
         Op::VSplat(a) => Some((15 | (ty_bits << 8), a.0 as u64)),
+        Op::Ctz(a) => Some((16 | (ty_bits << 8), a.0 as u64)),
+        Op::Clz(a) => Some((17 | (ty_bits << 8), a.0 as u64)),
+        Op::Popcnt(a) => Some((18 | (ty_bits << 8), a.0 as u64)),
         Op::ICmp(c, a, b) => ord(20 + (c as u64), a, b),
         _ => None,
     }
@@ -1178,6 +1229,9 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
         Op::AShr(a, b) => Op::AShr(r(a), r(b)),
         Op::Neg(a) => Op::Neg(r(a)),
         Op::Not(a) => Op::Not(r(a)),
+        Op::Ctz(a) => Op::Ctz(r(a)),
+        Op::Clz(a) => Op::Clz(r(a)),
+        Op::Popcnt(a) => Op::Popcnt(r(a)),
         Op::FAdd(a, b) => Op::FAdd(r(a), r(b)),
         Op::FSub(a, b) => Op::FSub(r(a), r(b)),
         Op::FMul(a, b) => Op::FMul(r(a), r(b)),
@@ -1221,10 +1275,16 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
             offset,
             val: r(val),
         },
-        Op::VStreamStore { ptr, offset, val } => Op::VStreamStore {
+        Op::VStreamStore {
+            ptr,
+            offset,
+            val,
+            aligned,
+        } => Op::VStreamStore {
             ptr: r(ptr),
             offset,
             val: r(val),
+            aligned,
         },
         Op::VMoveMask(a) => Op::VMoveMask(r(a)),
         Op::VSplat(a) => Op::VSplat(r(a)),

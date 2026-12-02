@@ -1187,6 +1187,22 @@ impl<'a> Arm64Enc<'a> {
         self.emit(0x6E00_0000 | (rm.enc() << 16) | ((imm4 & 0xF) << 11) | (rn.enc() << 5) | rd.enc());
         asm!(self, "ext {}.16b, {}.16b, {}.16b, #{}", rd.v(), rn.v(), rm.v(), imm4 & 0xF);
     }
+    pub fn rbit(&mut self, is_64: bool, rd: Gpr, rn: Gpr) {
+        self.emit(Self::sf(is_64) | 0x5AC0_0000 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "rbit {}, {}", rd.name(is_64), rn.name(is_64));
+    }
+    pub fn clz(&mut self, is_64: bool, rd: Gpr, rn: Gpr) {
+        self.emit(Self::sf(is_64) | 0x5AC0_1000 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "clz {}, {}", rd.name(is_64), rn.name(is_64));
+    }
+    pub fn cnt_8b(&mut self, rd: Fpr, rn: Fpr) {
+        self.emit(0x0E20_5800 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "cnt {}.8b, {}.8b", rd.v(), rn.v());
+    }
+    pub fn addv_8b(&mut self, rd: Fpr, rn: Fpr) {
+        self.emit(0x0E31_B800 | (rn.enc() << 5) | rd.enc());
+        asm!(self, "addv b{}, {}.8b", rd.0, rn.v());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2361,6 +2377,33 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).mvn(is_64, rd, ra);
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
+        Op::Ctz(a) => {
+            let src_64 = func.val_ty(a).is_64();
+            let rd = dst_gp_reg(dst_loc, S0);
+            let ra = load_gp_reg(loc_of(a), S0, src_64, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            e.rbit(src_64, rd, ra);
+            e.clz(src_64, rd, rd);
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::Clz(a) => {
+            let src_64 = func.val_ty(a).is_64();
+            let rd = dst_gp_reg(dst_loc, S0);
+            let ra = load_gp_reg(loc_of(a), S0, src_64, frame, buf);
+            Arm64Enc::new(buf).clz(src_64, rd, ra);
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::Popcnt(a) => {
+            let src_64 = func.val_ty(a).is_64();
+            let rd = dst_gp_reg(dst_loc, S0);
+            let ra = load_gp_reg(loc_of(a), S0, src_64, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            e.fmov_gp_to_fp(src_64, FS0, ra);
+            e.cnt_8b(FS0, FS0);
+            e.addv_8b(FS0, FS0);
+            e.umov_gp(false, 0b00001, rd, FS0);
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::FAdd(a, b) => {
             let f64 = inst.ty == IrType::F64;
             let rd = dst_fp_reg(dst_loc, FS0);
@@ -2733,7 +2776,9 @@ fn emit_arm64_inst(
                 Arm64Enc::new(buf).stur_q(fv, rp, offset as i16);
             }
         }
-        Op::VStreamStore { ptr, offset, val } => {
+        Op::VStreamStore {
+            ptr, offset, val, ..
+        } => {
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
             let fv = load_v128_reg(loc_of(val), FS0, frame, buf);
             let mut e = Arm64Enc::new(buf);

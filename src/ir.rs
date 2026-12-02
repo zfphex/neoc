@@ -208,6 +208,12 @@ pub enum Op {
     AShr(ValueId, ValueId),
     Neg(ValueId),
     Not(ValueId),
+    /// Count trailing zero bits (`I32` or `I64` operand -> `I32` result; returns 32/64 for 0).
+    Ctz(ValueId),
+    /// Count leading zero bits (`I32` or `I64` operand -> `I32` result; returns 32/64 for 0).
+    Clz(ValueId),
+    /// Count set bits (`I32` or `I64` operand -> `I32` result).
+    Popcnt(ValueId),
 
     // Float ALU
     FAdd(ValueId, ValueId),
@@ -270,10 +276,12 @@ pub enum Op {
     },
     /// Non-temporal streaming store of 16 bytes from a `V128` register to `[ptr + offset]`
     /// (`movntdq` on x86-64 when 16B-aligned, `stnp` on AArch64).
+    /// When `aligned` is true, x86-64 emits a branchless `movntdq` directly.
     VStreamStore {
         ptr: ValueId,
         offset: i32,
         val: ValueId,
+        aligned: bool,
     },
     /// Store fence for non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64).
     StoreFence,
@@ -561,6 +569,9 @@ impl IrFunc {
             Op::Copy(a)
             | Op::Neg(a)
             | Op::Not(a)
+            | Op::Ctz(a)
+            | Op::Clz(a)
+            | Op::Popcnt(a)
             | Op::FNeg(a)
             | Op::SExt(a)
             | Op::ZExt(a)
@@ -1466,6 +1477,36 @@ fn interp_call(
                         inst.ty,
                     ),
                     Op::Not(a) => mask_int(!vals[a.0 as usize], inst.ty),
+                    Op::Ctz(a) => {
+                        let is_64 = func.val_ty(a).is_64();
+                        let v = vals[a.0 as usize] as u64;
+                        let r = if is_64 {
+                            v.trailing_zeros()
+                        } else {
+                            (v as u32).trailing_zeros()
+                        };
+                        r as i64
+                    }
+                    Op::Clz(a) => {
+                        let is_64 = func.val_ty(a).is_64();
+                        let v = vals[a.0 as usize] as u64;
+                        let r = if is_64 {
+                            v.leading_zeros()
+                        } else {
+                            (v as u32).leading_zeros()
+                        };
+                        r as i64
+                    }
+                    Op::Popcnt(a) => {
+                        let is_64 = func.val_ty(a).is_64();
+                        let v = vals[a.0 as usize] as u64;
+                        let r = if is_64 {
+                            v.count_ones()
+                        } else {
+                            (v as u32).count_ones()
+                        };
+                        r as i64
+                    }
                     Op::FAdd(a, b) => {
                         eval_fbin(vals[a.0 as usize], vals[b.0 as usize], inst.ty, |x, y| {
                             x + y
@@ -1622,7 +1663,10 @@ fn interp_call(
                         vecs[inst.dst.0 as usize] = lanes;
                         0
                     }
-                    Op::VStore { ptr, offset, val } | Op::VStreamStore { ptr, offset, val } => {
+                    Op::VStore { ptr, offset, val }
+                    | Op::VStreamStore {
+                        ptr, offset, val, ..
+                    } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let lanes = vecs[val.0 as usize];
                         for (k, &lane) in lanes.iter().enumerate() {

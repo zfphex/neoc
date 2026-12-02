@@ -1968,6 +1968,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             StmtKind::LoopFor {
                 is_simd,
                 is_stream,
+                stream_unfenced,
+                simd_unroll,
                 iter,
                 filter,
                 body,
@@ -1981,7 +1983,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 if *is_simd {
                     assert!(
-                        self.try_lower_simd_loop(sid, *is_stream, *iter, *filter, *body),
+                        self.try_lower_simd_loop(
+                            sid,
+                            *is_stream,
+                            *stream_unfenced,
+                            *simd_unroll,
+                            *iter,
+                            *filter,
+                            *body,
+                        ),
                         "ICE: `simd loop` passed sema validation but failed SIMD lowering (scalar fallback is forbidden by `data.simd-loop`)"
                     );
                     return None;
@@ -3634,6 +3644,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             && active_mask.is_none()
                             && (esz as usize) * step == 16
                         {
+                            let is_table_col = matches!(
+                                self.typed.field_targets[base.0 as usize],
+                                ResolvedField::TableCol { .. }
+                            ) && matches!(
+                                self.ast.expr(idx).kind,
+                                ExprKind::Ident(_)
+                            );
                             let esz_c =
                                 self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
                             let off =
@@ -3648,6 +3665,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     ptr,
                                     offset: 0,
                                     val: new_val,
+                                    aligned: is_table_col,
                                 },
                             );
                             *used_stream_store = true;
@@ -3733,6 +3751,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         bounds_end_u64: Option<ValueId>,
         signed_tail_cmp: bool,
         loop_stream: bool,
+        stream_unfenced: bool,
+        simd_unroll: u8,
         filter: Option<ExprId>,
         body: IdRange,
         reds: &[(ReduceOp, LocalId, TypeId, ValueId)],
@@ -3759,7 +3779,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             init_vargs.push(vid);
         }
 
-        let exact_multiple = {
+        let const_bounds = {
             let c_start = self
                 .ir
                 .insts
@@ -3780,8 +3800,33 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     Op::ConstInt(v) => Some(v),
                     _ => None,
                 });
-            matches!((c_start, c_end), (Some(s), Some(e)) if e >= s && ((e - s) as usize) % step == 0)
+            match (c_start, c_end) {
+                (Some(s), Some(e)) if e >= s => Some((e - s) as usize),
+                _ => None,
+            }
         };
+        let exact_multiple = matches!(const_bounds, Some(len) if len % step == 0);
+        let mut unroll_factor: usize = if simd_unroll > 0 {
+            simd_unroll as usize
+        } else if cfg!(target_arch = "aarch64") {
+            if body.len <= 4 {
+                4
+            } else if body.len <= 8 {
+                2
+            } else {
+                1
+            }
+        } else if body.len <= 6 {
+            2
+        } else {
+            1
+        };
+        if let Some(len) = const_bounds {
+            while unroll_factor > 1 && len < step * unroll_factor {
+                unroll_factor /= 2;
+            }
+        }
+
         let vec_hdr = self.ir.create_block(&vhdr_tys);
         let vec_body = self.ir.create_block(&[]);
         let vec_done = self.ir.create_block(&[]);
@@ -3795,13 +3840,135 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             .ir
             .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(step as i64));
         let init_a = self.ir.push_args(&init_vargs);
-        self.ir.set_term(
-            self.cur_bb,
-            Term::Br {
-                target: vec_hdr,
-                args: init_a,
-            },
-        );
+        let mut used_stream_store = false;
+
+        if unroll_factor > 1 {
+            let unroll_step_c = self.ir.push_inst(
+                self.cur_bb,
+                IrType::I64,
+                Op::ConstInt((step * unroll_factor) as i64),
+            );
+            let mut k_offs = Vec::with_capacity(unroll_factor);
+            k_offs.push(ValueId::NONE);
+            for k in 1..unroll_factor {
+                k_offs.push(self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I64,
+                    Op::ConstInt((k * step) as i64),
+                ));
+            }
+            let unroll_hdr = self.ir.create_block(&vhdr_tys);
+            let unroll_body = self.ir.create_block(&[]);
+            self.ir.set_term(
+                self.cur_bb,
+                Term::Br {
+                    target: unroll_hdr,
+                    args: init_a,
+                },
+            );
+
+            self.ir.begin_block(unroll_hdr);
+            self.cur_bb = unroll_hdr;
+            self.terminated = false;
+            let uvi = self.ir.block_param(unroll_hdr, 0);
+            let uvi_next = self
+                .ir
+                .push_inst(self.cur_bb, IrType::I64, Op::Add(uvi, unroll_step_c));
+            let has_unroll = self.ir.push_inst(
+                self.cur_bb,
+                IrType::I8,
+                Op::ICmp(
+                    if signed_tail_cmp {
+                        ICmpCond::Sle
+                    } else {
+                        ICmpCond::Ule
+                    },
+                    uvi_next,
+                    vec_end,
+                ),
+            );
+            let mut pass_v = Vec::with_capacity(1 + reds.len());
+            pass_v.push(uvi);
+            for ri in 0..reds.len() {
+                pass_v.push(self.ir.block_param(unroll_hdr, 1 + ri));
+            }
+            let pass_args = self.ir.push_args(&pass_v);
+            self.ir.set_term(
+                self.cur_bb,
+                Term::BrIf {
+                    cond: has_unroll,
+                    then_bb: unroll_body,
+                    then_args: ArgRange::EMPTY,
+                    else_bb: vec_hdr,
+                    else_args: pass_args,
+                },
+            );
+
+            self.ir.begin_block(unroll_body);
+            self.cur_bb = unroll_body;
+            self.terminated = false;
+            let mut uvlocals: Vec<(LocalId, ValueId, TypeId)> =
+                Vec::with_capacity(reds.len() + 4);
+            for (ri, &(_, rlid, rty, _)) in reds.iter().enumerate() {
+                uvlocals.push((rlid, self.ir.block_param(unroll_hdr, 1 + ri), rty));
+            }
+            for k in 0..unroll_factor {
+                uvlocals.truncate(reds.len());
+                let vi_k = if k == 0 {
+                    uvi
+                } else {
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::Add(uvi, k_offs[k]))
+                };
+                let u_mask = filter.map(|flt| {
+                    self.lower_simd_mask(
+                        flt,
+                        step,
+                        var_lid,
+                        vi_k,
+                        slice_iter,
+                        &col_ptrs,
+                        &slice_ptrs,
+                        &uvlocals,
+                    )
+                });
+                self.lower_simd_body_stmts(
+                    body,
+                    step,
+                    var_lid,
+                    vi_k,
+                    slice_iter,
+                    &col_ptrs,
+                    &slice_ptrs,
+                    &mut uvlocals,
+                    &red_ops,
+                    u_mask,
+                    loop_stream,
+                    &mut used_stream_store,
+                );
+            }
+            let mut uback_v = Vec::with_capacity(1 + reds.len());
+            uback_v.push(uvi_next);
+            for ri in 0..reds.len() {
+                uback_v.push(uvlocals[ri].1);
+            }
+            let uback_args = self.ir.push_args(&uback_v);
+            self.ir.set_term(
+                self.cur_bb,
+                Term::Br {
+                    target: unroll_hdr,
+                    args: uback_args,
+                },
+            );
+        } else {
+            self.ir.set_term(
+                self.cur_bb,
+                Term::Br {
+                    target: vec_hdr,
+                    args: init_a,
+                },
+            );
+        }
 
         self.ir.begin_block(vec_hdr);
         self.cur_bb = vec_hdr;
@@ -3889,7 +4056,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             )),
             (None, tm) => tm,
         };
-        let mut used_stream_store = false;
         self.lower_simd_body_stmts(
             body,
             step,
@@ -3922,7 +4088,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.ir.begin_block(vec_done);
         self.cur_bb = vec_done;
         self.terminated = false;
-        if used_stream_store {
+        if used_stream_store && !stream_unfenced {
             self.ir.push_inst(self.cur_bb, IrType::Void, Op::StoreFence);
         }
         let mut reduced_scalars = Vec::with_capacity(reds.len());
@@ -4254,6 +4420,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         &mut self,
         sid: StmtId,
         loop_stream: bool,
+        stream_unfenced: bool,
+        simd_unroll: u8,
         iter: ExprId,
         filter: Option<ExprId>,
         body: IdRange,
@@ -4283,6 +4451,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             if is_table_rows { None } else { Some(end_u64) },
             false,
             loop_stream,
+            stream_unfenced,
+            simd_unroll,
             filter,
             body,
             &[],
@@ -7906,6 +8076,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let val_expr = self.ast.call_args[args.start as usize].expr;
                 self.lower_array_repeat(val_expr, arr_ty)
             }
+            ResolvedCall::SimdStreamFence => {
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::StoreFence);
+                self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0))
+            }
             ResolvedCall::SimdMoveMask(vty) => {
                 if args.len != 1 {
                     return self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
@@ -7939,6 +8113,52 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.ir.push_inst(self.cur_bb, IrType::I32, Op::And(raw, m))
                 } else {
                     raw
+                }
+            }
+            ResolvedCall::BitIntrinsic { op, arg_ty } => {
+                if args.len != 1 {
+                    return self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
+                }
+                let arg_e = self.ast.call_args[args.start as usize].expr;
+                let v = self.lower_expr(arg_e);
+                match arg_ty {
+                    TypeId::I8 | TypeId::U8 => {
+                        let z = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ZExt(v));
+                        match op {
+                            BitOp::Ctz => {
+                                let sentinel = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0x100));
+                                let ored = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Or(z, sentinel));
+                                self.ir.push_inst(self.cur_bb, IrType::I32, Op::Ctz(ored))
+                            }
+                            BitOp::Clz => {
+                                let c = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Clz(z));
+                                let bias = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(24));
+                                self.ir.push_inst(self.cur_bb, IrType::I32, Op::Sub(c, bias))
+                            }
+                            BitOp::Popcnt => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Popcnt(z)),
+                        }
+                    }
+                    TypeId::I16 | TypeId::U16 => {
+                        let z = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ZExt(v));
+                        match op {
+                            BitOp::Ctz => {
+                                let sentinel = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0x10000));
+                                let ored = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Or(z, sentinel));
+                                self.ir.push_inst(self.cur_bb, IrType::I32, Op::Ctz(ored))
+                            }
+                            BitOp::Clz => {
+                                let c = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Clz(z));
+                                let bias = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(16));
+                                self.ir.push_inst(self.cur_bb, IrType::I32, Op::Sub(c, bias))
+                            }
+                            BitOp::Popcnt => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Popcnt(z)),
+                        }
+                    }
+                    _ => match op {
+                        BitOp::Ctz => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Ctz(v)),
+                        BitOp::Clz => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Clz(v)),
+                        BitOp::Popcnt => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Popcnt(v)),
+                    },
                 }
             }
             ResolvedCall::StructInit(stid) => {
@@ -13142,13 +13362,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         .map(|(ri, &(rop, rlid, rty, _))| (rop, rlid, rty, init_reds[ri]))
                         .collect();
                     let var_ty = sub.typed.locals[var_lid.0 as usize].ty;
-                    let loop_stream = matches!(
-                        self.ast.stmt(sid).kind,
+                    let (loop_stream, stream_unfenced, simd_unroll) = match self.ast.stmt(sid).kind
+                    {
                         StmtKind::ParLoop {
-                            is_stream: true,
+                            is_stream,
+                            stream_unfenced,
+                            simd_unroll,
                             ..
-                        }
-                    );
+                        } => (is_stream, stream_unfenced, simd_unroll),
+                        _ => (false, false, 0),
+                    };
                     sub.emit_simd_loop_ir(
                         plan,
                         var_lid,
@@ -13160,6 +13383,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         None,
                         true,
                         loop_stream,
+                        stream_unfenced,
+                        simd_unroll,
                         filter,
                         body,
                         &red_specs,

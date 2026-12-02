@@ -1742,20 +1742,43 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 let (aname, aspan) = self.expect_ident("items.attr")?;
                 let attr_str = self.interner.resolve_sym(aname);
                 if attr_str == "stream" {
+                    let mut unfenced = false;
+                    if self.eat(TokKind::LParen) {
+                        if let Some((arg_sym, arg_span)) = self.expect_ident("data.simd-loop") {
+                            let arg_s = self.interner.resolve_sym(arg_sym);
+                            if arg_s == "unfenced" {
+                                unfenced = true;
+                            } else {
+                                self.diags.error(
+                                    arg_span,
+                                    "data.simd-loop",
+                                    format!("unsupported `@stream({arg_s})` argument (expected `unfenced`)"),
+                                );
+                            }
+                        }
+                        self.expect(TokKind::RParen, "data.simd-loop")?;
+                    }
                     while self.eat(TokKind::Newline) {}
                     let sid = self.parse_stmt()?;
                     match &mut self.arena.stmts[sid.0 as usize].kind {
                         StmtKind::LoopFor {
                             is_simd: true,
                             is_stream,
+                            stream_unfenced,
                             ..
                         }
                         | StmtKind::ParLoop {
                             is_simd: true,
                             is_stream,
+                            stream_unfenced,
                             ..
+                        } => {
+                            *is_stream = true;
+                            if unfenced {
+                                *stream_unfenced = true;
+                            }
                         }
-                        | StmtKind::Assign { is_stream, .. } => {
+                        StmtKind::Assign { is_stream, .. } => {
                             *is_stream = true;
                         }
                         _ => {
@@ -1763,6 +1786,57 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                                 aspan,
                                 "data.simd-loop",
                                 "`@stream` is only valid on `simd loop`, `par simd loop`, or assignment statements inside a `simd loop`",
+                            );
+                        }
+                    }
+                    return Some(sid);
+                }
+                if attr_str == "simd_unroll" {
+                    self.expect(TokKind::LParen, "data.simd-loop")?;
+                    let mut factor: u8 = 0;
+                    if self.peek() == TokKind::IntLit {
+                        let (_, tok_span) = self.bump();
+                        let s = &self.src[tok_span.start as usize..tok_span.end as usize];
+                        let n = s.parse::<u8>().unwrap_or(0);
+                        if matches!(n, 1 | 2 | 4) {
+                            factor = n;
+                        } else {
+                            self.diags.error(
+                                tok_span,
+                                "data.simd-loop",
+                                "`@simd_unroll(N)` requires N to be 1, 2, or 4",
+                            );
+                        }
+                    } else if let Some((id_sym, id_span)) = self.expect_ident("data.simd-loop") {
+                        if self.interner.resolve_sym(id_sym) != "auto" {
+                            self.diags.error(
+                                id_span,
+                                "data.simd-loop",
+                                "`@simd_unroll(...)` expects 1, 2, 4, or `auto`",
+                            );
+                        }
+                    }
+                    self.expect(TokKind::RParen, "data.simd-loop")?;
+                    while self.eat(TokKind::Newline) {}
+                    let sid = self.parse_stmt()?;
+                    match &mut self.arena.stmts[sid.0 as usize].kind {
+                        StmtKind::LoopFor {
+                            is_simd: true,
+                            simd_unroll,
+                            ..
+                        }
+                        | StmtKind::ParLoop {
+                            is_simd: true,
+                            simd_unroll,
+                            ..
+                        } => {
+                            *simd_unroll = factor;
+                        }
+                        _ => {
+                            self.diags.error(
+                                aspan,
+                                "data.simd-loop",
+                                "`@simd_unroll` is only valid on `simd loop` or `par simd loop`",
                             );
                         }
                     }
@@ -2122,6 +2196,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 StmtKind::LoopFor {
                     is_simd: false,
                     is_stream: false,
+                    stream_unfenced: false,
+                    simd_unroll: 0,
                     var,
                     iter,
                     filter,
@@ -2159,6 +2235,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             StmtKind::LoopFor {
                 is_simd: true,
                 is_stream: false,
+                stream_unfenced: false,
+                simd_unroll: 0,
                 var,
                 iter,
                 filter,
@@ -2233,6 +2311,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             StmtKind::ParLoop {
                 is_simd,
                 is_stream: false,
+                stream_unfenced: false,
+                simd_unroll: 0,
                 index_var,
                 var_mut,
                 var,

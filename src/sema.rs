@@ -3726,6 +3726,13 @@ pub enum PolyMathOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitOp {
+    Ctz,
+    Clz,
+    Popcnt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedCall {
     None,
     DirectFn(FnId),
@@ -3818,6 +3825,13 @@ pub enum ResolvedCall {
     ArraySplat(TypeId),
     /// Extract lane sign-bit mask `simd_movemask(v) -> u32`
     SimdMoveMask(TypeId),
+    /// Explicit non-temporal streaming store fence `simd_stream_fence()` (`sfence` on x86-64, no-op on AArch64)
+    SimdStreamFence,
+    /// Integer bit-scan / population count intrinsic: `ctz(x)`, `clz(x)`, `popcnt(x)` -> `u32`
+    BitIntrinsic {
+        op: BitOp,
+        arg_ty: TypeId,
+    },
     /// `slice_from_raw_parts(ptr, len)` / `slice_from_raw_parts_mut(ptr, len)` (`ffi.ptr.quarantine`)
     SliceFromRawParts {
         is_mut: bool,
@@ -9807,6 +9821,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ArraySplat(arr_ty);
                 return arr_ty;
             }
+            // Built-in `simd_stream_fence()` -> ()
+            if name == "simd_stream_fence" {
+                if !arg_list.is_empty() {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`simd_stream_fence` takes no arguments",
+                    );
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdStreamFence;
+                return TypeId::VOID;
+            }
             // Built-in `simd_movemask(v)` -> u32
             if name == "simd_movemask" {
                 if arg_list.len() != 1 {
@@ -9830,6 +9856,36 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMoveMask(vty);
+                return TypeId::U32;
+            }
+            // Built-in bit-scan / popcount intrinsics: `ctz(x)`, `clz(x)`, `popcnt(x)` -> `u32`
+            if let Some(bit_op) = match name {
+                "ctz" => Some(BitOp::Ctz),
+                "clz" => Some(BitOp::Clz),
+                "popcnt" => Some(BitOp::Popcnt),
+                _ => None,
+            } {
+                if arg_list.len() != 1 {
+                    self.diags.error(
+                        span,
+                        "expr.call",
+                        format!("`{name}` expects exactly 1 integer argument: `{name}(x)`"),
+                    );
+                    return TypeId::U32;
+                }
+                let aty = self.check_expr(arg_list[0].expr, None);
+                let base_ty = self.index.peel_distinct(aty);
+                if aty != TypeId::ERROR && !base_ty.is_int() {
+                    self.diags.error(
+                        self.ast.expr(arg_list[0].expr).span,
+                        "expr.call",
+                        format!("`{name}` requires an integer argument"),
+                    );
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::BitIntrinsic {
+                    op: bit_op,
+                    arg_ty: base_ty,
+                };
                 return TypeId::U32;
             }
             if (name == "slice_from_raw_parts" || name == "slice_from_raw_parts_mut")

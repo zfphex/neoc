@@ -683,6 +683,8 @@ pub enum StmtKind {
     LoopFor {
         is_simd: bool,
         is_stream: bool,
+        stream_unfenced: bool,
+        simd_unroll: u8,
         var: SymId,
         iter: ExprId,
         filter: Option<ExprId>,
@@ -691,6 +693,8 @@ pub enum StmtKind {
     ParLoop {
         is_simd: bool,
         is_stream: bool,
+        stream_unfenced: bool,
+        simd_unroll: u8,
         index_var: Option<SymId>,
         var_mut: bool,
         var: SymId,

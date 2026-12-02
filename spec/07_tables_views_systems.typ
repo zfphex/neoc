@@ -18,10 +18,10 @@ TableType :
 
 #rule("data.table.soa")[
   `Table[T]` is a built-in Structure-of-Arrays (SoA) container for any plain-old-data
-  `struct T`. Each scalar field of `T` is stored in a separate 64-byte-aligned contiguous
-  array. Nested structs inside `T` are recursively flattened into scalar columns (e.g.,
-  `pos: Vec2` flattens into `pos.x` and `pos.y`), unless annotated with `@packed`
-  (`data.table.packed`).
+  `struct T`. Each scalar field of `T` is stored in a separate cache-line-aligned contiguous
+  array (64-byte aligned on x86-64; 128-byte aligned on AArch64). Nested structs inside `T`
+  are recursively flattened into scalar columns (e.g., `pos: Vec2` flattens into `pos.x` and
+  `pos.y`), unless annotated with `@packed` (`data.table.packed`).
 ]
 
 #rule("data.table.col-limit")[
@@ -34,7 +34,8 @@ TableType :
   Annotating a nested POD or `@simd` struct field of `T` with `@packed` (e.g.,
   `@packed bounds: Rect`) opts that field out of SoA flattening:
   - The field occupies a single column bit (`0..63`) and is stored as a single
-    64-byte-aligned contiguous array of interleaved values (e.g., 16-byte `Rect` elements),
+    cache-line-aligned (64-byte on x86-64, 128-byte on AArch64) contiguous array of
+    interleaved values (e.g., 16-byte `Rect` elements),
     conserving column bits and avoiding multi-column gather/scatter when loading
     `t.bounds[i]` into a hardware vector register.
   - Because sub-fields of a `@packed` column are strided rather than contiguous, dotted
@@ -72,7 +73,7 @@ Table[T]:
   free_head:     u32     # Free slot-list head, or u32.MAX
   slots:         *Slot   # Lazily allocated on first spawn(): { dense_idx: u32, generation: u32 }
   dense_to_slot: *u32    # Lazily allocated on first spawn(): dense_idx -> slot_idx
-  columns:       [*void] # One 64-byte-aligned array per flattened scalar field of T
+  columns:       [*void] # One cache-line-aligned (64B x86-64 / 128B AArch64) array per flattened scalar field of T
 ```
 
 #rule("data.table.access")[
@@ -222,20 +223,33 @@ SimdLoopStmt :
     `^`, `~`), and shift (`<<`, `>>`) integer operations, as well as vector math intrinsics
     (`min`, `max`, `clamp`, `abs`, `sqrt`, `fma`), lower directly to trap-free hardware SIMD
     instructions across the target CPU's native vector width.
-  - For full `Table[T].rows` and `view.rows` columns, buffers are 64-byte-aligned and
-    SIMD-padded past `count`, so `simd loop` emits a pure vector loop with no scalar tail.
+  - For full `Table[T].rows` and `view.rows` columns, buffers are cache-line-aligned
+    (64-byte on x86-64, 128-byte on AArch64) and SIMD-padded past `count`, so `simd loop`
+    emits a pure vector loop with no scalar tail.
   - For contiguous row sub-ranges (`t.rows[start..end]`, `v.rows[start..end]`), the
     compiler emits a single pre-loop bounds check (`start <= end && end <= count`) and
     uses unaligned SIMD loads/stores followed by a masked or scalar tail loop for any
     remaining `(end - start) % lanes` elements so live rows past `end` are never
     overwritten.
-  - *Non-temporal streaming stores (`@stream`):* Annotating a `simd loop` / `par simd loop`
-    (all indexed stores in the loop) or an individual indexed assignment inside a `simd loop`
-    with `@stream` lowers unmasked full-width writes to non-temporal streaming stores
-    (`stnp` on AArch64; 16-byte alignment-guarded `movntdq` with an unaligned `movups`
-    fallback and a single trailing `sfence` on loop exit on x86-64). Masked lanes and scalar
-    tails automatically fall back to normal cached stores. Using `@stream` on an assignment
-    outside a `simd loop` or on a non-SIMD loop is a compile-time error.
+  - *Non-temporal streaming stores (`@stream`, `@stream(unfenced)`, `simd_stream_fence()`):*
+    Annotating a `simd loop` / `par simd loop` (all indexed stores in the loop) or an
+    individual indexed assignment inside a `simd loop` with `@stream` lowers unmasked
+    full-width writes to non-temporal streaming stores (`stnp` on AArch64; `movntdq` on
+    x86-64—branchless for statically 16-byte-aligned `Table[T]` columns, and 16-byte
+    alignment-guarded with a `movups` fallback for general slices—followed by a trailing
+    `sfence` on loop exit). Annotating a `simd loop` / `par simd loop` with
+    `@stream(unfenced)` omits the per-loop trailing `sfence`, allowing hot multi-row flush
+    loops to emit a single explicit `simd_stream_fence()` (`sfence` on x86-64, no-op on
+    AArch64) after all streaming writes complete. Masked lanes and scalar tails automatically
+    fall back to normal cached stores. Using `@stream` on an assignment outside a `simd loop`
+    or on a non-SIMD loop is a compile-time error.
+  - *Target-adaptive SIMD loop unrolling (`@simd_unroll`):* By default (`@simd_unroll(auto)`),
+    the compiler automatically unrolls compact `simd loop` / `par simd loop` bodies into a
+    multi-vector main loop (4× for `<= 4` statements or 2× for `<= 8` statements on AArch64;
+    2× for `<= 6` statements on x86-64, clamped to compile-time constant trip counts) that
+    falls through to the 1× vector cleanup loop and any scalar tail. Callers MAY explicitly
+    override the factor with `@simd_unroll(1)`, `@simd_unroll(2)`, `@simd_unroll(4)`, or
+    `@simd_unroll(auto)` on any `simd loop` or `par simd loop`.
   - For `[T]` and `mut [T]` slice parameters, fixed-size arrays `[T, N]`, and integer
     ranges `start..end`, non-aliasing is guaranteed by Neolang's lexical `mut` borrow
     rules; `simd loop` emits unaligned SIMD loads/stores followed by a scalar/masked tail

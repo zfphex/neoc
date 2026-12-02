@@ -188,6 +188,19 @@ From highest to lowest precedence:
     and never traps.
 ]
 
+#rule("expr.bit.intrinsics")[
+  Built-in integer bit-scan and population-count intrinsics operate on any integer scalar
+  (`i8`..`i64`, `u8`..`u64`) or distinct integer newtype and return `u32` with deterministic,
+  trap-free semantics on all inputs (including `0`):
+  - `ctz(x) -> u32`: Counts trailing zero bits; returns the operand's bit width (`8`, `16`,
+    `32`, or `64`) when `x == 0`. Lowers to `rbit`+`clz` on AArch64 and branchless
+    `bsf`+`cmovne` on x86-64.
+  - `clz(x) -> u32`: Counts leading zero bits; returns the operand's bit width when `x == 0`.
+    Lowers to `clz` on AArch64 and branchless `bsr`+`cmovne`+`xor` on x86-64.
+  - `popcnt(x) -> u32`: Counts the number of set (`1`) bits in the operand's width (zero-extending
+    sub-32-bit types). Lowers to NEON `cnt.8b`+`addv` on AArch64 and `popcnt` on x86-64.
+]
+
 === `if`, `if let`, and `match` Expressions #status("Core v1")
 
 #syntax[

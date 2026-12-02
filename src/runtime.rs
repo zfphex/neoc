@@ -877,6 +877,10 @@ pub extern "C" fn rt_table_clone_empty(src_tbl: *const u8) -> *mut u8 {
     }
 }
 
+/// Cache-line alignment for `Table[T]` SoA column buffers:
+/// 128 bytes on AArch64 (Apple M-series cache line) and 64 bytes on x86-64.
+const TABLE_COL_ALIGN: usize = if cfg!(target_arch = "aarch64") { 128 } else { 64 };
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
     if tbl.is_null() {
@@ -893,24 +897,26 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
         let cold = &*cold_ptr;
         let col_ptrs = table_col_ptrs_mut(tbl, num_cols);
         let new_cap = pad_capacity(needed.max(capacity.saturating_mul(2)));
+        let mask = TABLE_COL_ALIGN - 1;
         for c in 0..num_cols as usize {
             let esz = cold.col_elem_sizes[c] as usize;
             let Some(raw_bytes) = (new_cap as usize).checked_mul(esz) else {
                 eprintln!("neoc runtime abort: Table column byte-size overflow");
                 std::process::abort();
             };
-            let Some(padded) = raw_bytes.checked_add(63) else {
+            let Some(padded) = raw_bytes.checked_add(mask) else {
                 eprintln!("neoc runtime abort: Table column padding overflow");
                 std::process::abort();
             };
-            let new_bytes = (padded & !63).max(64);
-            let new_ptr = alloc_zeroed_checked(new_bytes, 64);
+            let new_bytes = (padded & !mask).max(TABLE_COL_ALIGN);
+            let new_ptr = alloc_zeroed_checked(new_bytes, TABLE_COL_ALIGN);
             if !col_ptrs[c].is_null() {
                 if count > 0 {
                     std::ptr::copy_nonoverlapping(col_ptrs[c], new_ptr, count as usize * esz);
                 }
-                let old_bytes = ((capacity as usize * esz) + 63) & !63;
-                let old_layout = Layout::from_size_align_unchecked(old_bytes.max(64), 64);
+                let old_bytes = ((capacity as usize * esz) + mask) & !mask;
+                let old_layout =
+                    Layout::from_size_align_unchecked(old_bytes.max(TABLE_COL_ALIGN), TABLE_COL_ALIGN);
                 dealloc(col_ptrs[c], old_layout);
             }
             col_ptrs[c] = new_ptr;
@@ -1103,8 +1109,11 @@ pub extern "C" fn rt_table_drop(tbl: *mut u8) {
             for c in 0..num_cols as usize {
                 if !col_ptrs[c].is_null() {
                     let esz = cold.col_elem_sizes[c] as usize;
-                    let bytes = ((capacity as usize * esz) + 63) & !63;
-                    let layout = Layout::from_size_align(bytes.max(64), 64).unwrap();
+                    let mask = TABLE_COL_ALIGN - 1;
+                    let bytes = ((capacity as usize * esz) + mask) & !mask;
+                    let layout =
+                        Layout::from_size_align(bytes.max(TABLE_COL_ALIGN), TABLE_COL_ALIGN)
+                            .unwrap();
                     dealloc(col_ptrs[c], layout);
                 }
             }

@@ -4698,3 +4698,160 @@ fn main():
         "data.simd-loop",
     );
 }
+
+#[test]
+fn test_bit_intrinsics_unfenced_stream_and_simd_unroll() {
+    use neoc::driver::compile_source_with_ir;
+    use neoc::ir::{Op, interp_program_with_rodata};
+
+    let src = r#"
+struct Pix:
+    val: u32 = 0
+
+fn test_bits(a64: u64, b32: u32, c16: u16, d8: u8) -> u32:
+    # ctz/clz/popcnt on non-zero values
+    mut acc: u32 = 0
+    acc += ctz(a64)          # 0x8000_0000_0000_0008 -> ctz = 3
+    acc += clz(a64)          # 0x8000_0000_0000_0008 -> clz = 0
+    acc += popcnt(a64)       # 2
+    acc += ctz(b32)          # 0x0010_0000 -> ctz = 20
+    acc += clz(b32)          # 11
+    acc += popcnt(b32)       # 1
+    acc += ctz(c16)          # 0x0040 -> ctz = 6
+    acc += clz(c16)          # 9
+    acc += popcnt(c16)       # 1
+    acc += ctz(d8)           # 0x24 -> ctz = 2
+    acc += clz(d8)           # 2
+    acc += popcnt(d8)        # 2
+    # zero edge cases (must return bit-width for ctz/clz, 0 for popcnt)
+    z64: u64 = 0
+    z32: u32 = 0
+    z16: u16 = 0
+    z8: u8 = 0
+    acc += ctz(z64) + clz(z64) + popcnt(z64)   # 64 + 64 + 0 = 128
+    acc += ctz(z32) + clz(z32) + popcnt(z32)   # 32 + 32 + 0 = 64
+    acc += ctz(z16) + clz(z16) + popcnt(z16)   # 16 + 16 + 0 = 32
+    acc += ctz(z8) + clz(z8) + popcnt(z8)      # 8 + 8 + 0 = 16
+    # bitmask iteration using ctz + x & (x - 1)
+    mut m: u64 = 0b1010100 as u64
+    mut bit_sum: u32 = 0
+    loop m != 0:
+        bit_sum += ctz(m)
+        m = m & (m - 1)
+    # set bits at positions 2, 4, 6 -> sum = 12
+    acc += bit_sum
+    return acc
+
+fn flush_unfenced(mut tbl: Table[Pix], mut out: mut [u32]):
+    # Table column streaming store (statically 16B-aligned, unfenced)
+    @stream(unfenced)
+    @simd_unroll(4)
+    simd loop r in tbl.rows:
+        tbl.val[r] = 7 as u32
+
+    # Slice streaming store across 2 rows (unfenced) + 1 explicit fence at end
+    loop row in 0..2:
+        off = row * 16
+        @stream(unfenced)
+        @simd_unroll(2)
+        simd loop x in (0 as i32)..(16 as i32):
+            out[off + x] = (row as u32) + 1
+
+    simd_stream_fence()
+
+fn test_unroll_non_multiple() -> i32:
+    mut arr: [i32, 23] = splat(0)
+    @simd_unroll(4)
+    simd loop i in (0 as i32)..(23 as i32):
+        arr[i] = i + 1
+    mut s: i32 = 0
+    loop i in 0..23:
+        s += arr[i]
+    return s
+
+fn main() -> i32:
+    b = test_bits(0x8000000000000008 as u64, 0x00100000 as u32, 0x0040 as u16, 0x24 as u8)
+    mut tbl = Table[Pix](cap: 32)
+    loop i in 0..32:
+        tbl.push(Pix(val: 0))
+    mut out: [u32, 32] = splat(0)
+    flush_unfenced(tbl, out.as_mut_slice())
+    mut fsum: u32 = 0
+    loop i in 0..32:
+        fsum += tbl.val[i] + out[i]
+    # tbl: 32 * 7 = 224; out: 16 * 1 + 16 * 2 = 48 => fsum = 272
+    u = test_unroll_non_multiple()
+    # sum(1..=23) = 276
+    return (b + fsum) as i32 + u
+"#;
+
+    let (p, ir) =
+        compile_source_with_ir("bit_stream_unroll.neo", src, CompileOptions::default()).unwrap();
+
+    // Verify flush_unfenced emits exactly ONE StoreFence (from explicit simd_stream_fence())
+    // and marks Table column VStreamStore as statically aligned.
+    let flush_fn = ir
+        .iter()
+        .find(|f| p.index.interner.resolve(p.index.fns[f.fn_id as usize].name) == "flush_unfenced")
+        .expect("flush_unfenced IR not found");
+    let fence_count = flush_fn
+        .insts
+        .iter()
+        .filter(|i| matches!(i.op, Op::StoreFence))
+        .count();
+    assert_eq!(
+        fence_count, 1,
+        "expected exactly 1 StoreFence from explicit simd_stream_fence(), got {fence_count}"
+    );
+    assert!(
+        flush_fn
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, Op::VStreamStore { aligned: true, .. })),
+        "expected Table column streaming store to be statically marked aligned: true"
+    );
+
+    // Verify IR interpreter matches expected results for pure functions (bit intrinsics & unroll)
+    let bits_fn_id = ir
+        .iter()
+        .find(|f| p.index.interner.resolve(p.index.fns[f.fn_id as usize].name) == "test_bits")
+        .unwrap()
+        .fn_id as usize;
+    let interp_bits = interp_program_with_rodata(
+        &ir,
+        &p.rodata,
+        bits_fn_id,
+        &[
+            0x8000_0000_0000_0008u64 as i64,
+            0x0010_0000u32 as i64,
+            0x0040u16 as i64,
+            0x24u8 as i64,
+        ],
+    )
+    .unwrap() as u32;
+    assert_eq!(interp_bits, 311);
+
+    let unroll_fn_id = ir
+        .iter()
+        .find(|f| {
+            p.index.interner.resolve(p.index.fns[f.fn_id as usize].name)
+                == "test_unroll_non_multiple"
+        })
+        .unwrap()
+        .fn_id as usize;
+    let interp_unroll =
+        interp_program_with_rodata(&ir, &p.rodata, unroll_fn_id, &[]).unwrap() as i32;
+    assert_eq!(interp_unroll, 276);
+
+    // Verify native JIT execution (AArch64 on Apple Silicon / x86-64 on x64)
+    let jit = neoc::link::jit::JitMemory::from_code(&p.linked.code).unwrap();
+    let jit_val = jit.call_i32(p.linked.entry_offset.unwrap());
+    // b = 311, fsum = 272, u = 276 => total = 859
+    assert_eq!(jit_val, 859);
+
+    // Also verify x86-64 codegen succeeds cleanly with the new bit-scan & aligned stream ops.
+    let mut x64_opts = CompileOptions::default();
+    x64_opts.target = neoc::config::TargetArch::X86_64;
+    let x64_res = compile_source_with_ir("bit_stream_unroll_x64.neo", src, x64_opts);
+    assert!(x64_res.is_ok(), "x86-64 codegen failed: {:?}", x64_res.err());
+}

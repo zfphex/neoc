@@ -410,6 +410,35 @@ impl<'a> X64Enc<'a> {
         self.alu_rr(is_64, 0x31, dst, src);
         asm!(self, "xor {}, {}", dst.name(is_64), src.name(is_64));
     }
+    pub fn xor_imm(&mut self, is_64: bool, dst: Gpr, imm: i32) {
+        self.alu_ri(is_64, 6, dst, imm);
+        asm!(self, "xor {}, {}", dst.name(is_64), imm);
+    }
+    pub fn bsf(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
+        self.emit_rex(is_64, dst.hi(), false, src.hi());
+        self.buf.emit_bytes(&[0x0F, 0xBC]);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "bsf {}, {}", dst.name(is_64), src.name(is_64));
+    }
+    pub fn bsr(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
+        self.emit_rex(is_64, dst.hi(), false, src.hi());
+        self.buf.emit_bytes(&[0x0F, 0xBD]);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "bsr {}, {}", dst.name(is_64), src.name(is_64));
+    }
+    pub fn cmovne(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
+        self.emit_rex(is_64, dst.hi(), false, src.hi());
+        self.buf.emit_bytes(&[0x0F, 0x45]);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "cmovne {}, {}", dst.name(is_64), src.name(is_64));
+    }
+    pub fn popcnt(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
+        self.buf.emit_u8(0xF3);
+        self.emit_rex(is_64, dst.hi(), false, src.hi());
+        self.buf.emit_bytes(&[0x0F, 0xB8]);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "popcnt {}, {}", dst.name(is_64), src.name(is_64));
+    }
     pub fn cmp(&mut self, is_64: bool, lhs: Gpr, rhs: Gpr) {
         self.alu_rr(is_64, 0x39, lhs, rhs);
         asm!(self, "cmp {}, {}", lhs.name(is_64), rhs.name(is_64));
@@ -1628,6 +1657,34 @@ fn emit_x64_inst(
             e.not(is_64, rd);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
+        Op::Ctz(a) => {
+            let src_64 = func.val_ty(a).is_64();
+            let ra = x64_load_gp(alloc.loc(a), XS0, src_64, frame, buf);
+            let rd = x64_dst_gp(dst_loc, XS0);
+            let mut e = X64Enc::new(buf);
+            e.bsf(src_64, XS1, ra);
+            e.mov_imm32(rd, if src_64 { 64 } else { 32 });
+            e.cmovne(false, rd, XS1);
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::Clz(a) => {
+            let src_64 = func.val_ty(a).is_64();
+            let ra = x64_load_gp(alloc.loc(a), XS0, src_64, frame, buf);
+            let rd = x64_dst_gp(dst_loc, XS0);
+            let mut e = X64Enc::new(buf);
+            e.bsr(src_64, XS1, ra);
+            e.mov_imm32(rd, if src_64 { 127 } else { 63 });
+            e.cmovne(false, rd, XS1);
+            e.xor_imm(false, rd, if src_64 { 63 } else { 31 });
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::Popcnt(a) => {
+            let src_64 = func.val_ty(a).is_64();
+            let ra = x64_load_gp(alloc.loc(a), XS0, src_64, frame, buf);
+            let rd = x64_dst_gp(dst_loc, XS0);
+            X64Enc::new(buf).popcnt(src_64, rd, ra);
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::FAdd(a, b) | Op::FSub(a, b) | Op::FMul(a, b) | Op::FDiv(a, b) => {
             let f64 = inst.ty == IrType::F64;
             let xa = x64_load_fp(alloc.loc(a), XFS0, f64, frame, buf);
@@ -1859,7 +1916,12 @@ fn emit_x64_inst(
             let xv = x64_load_v128(alloc.loc(val), XFS0, frame, buf);
             X64Enc::new(buf).movups_store(Mem::base_disp(rp, offset), xv);
         }
-        Op::VStreamStore { ptr, offset, val } => {
+        Op::VStreamStore {
+            ptr,
+            offset,
+            val,
+            aligned,
+        } => {
             let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
             let xv = x64_load_v128(alloc.loc(val), XFS0, frame, buf);
             let mut e = X64Enc::new(buf);
@@ -1869,24 +1931,31 @@ fn emit_x64_inst(
             } else {
                 rp
             };
-            // Guard `movntdq` with a 16-byte alignment check so unaligned addresses never GPF.
-            // test r32, 15
-            e.emit_rex(false, false, false, base.hi());
-            e.buf.emit_u8(0xF7);
-            e.emit_modrm(0b11, 0, base.low3());
-            e.buf.emit_u32(15);
-            asm!(e, "test {}, 15", base.name(false));
-            let unaligned = e.buf.new_label();
-            let done = e.buf.new_label();
-            e.jcc(Cond::Ne, unaligned);
-            // movntdq [base], xv  (66 [REX] 0F E7 /r)
-            e.buf.emit_u8(0x66);
-            e.emit_mem_op(false, &[0x0F, 0xE7], xv.low3(), xv.hi(), Mem::base_disp(base, 0));
-            asm!(e, "movntdq [{}], {}", base.name(true), xv.name());
-            e.jmp(done);
-            e.buf.bind_label(unaligned);
-            e.movups_store(Mem::base_disp(base, 0), xv);
-            e.buf.bind_label(done);
+            if aligned {
+                // Statically 16-byte aligned: emit branchless `movntdq [base], xv` (66 [REX] 0F E7 /r)
+                e.buf.emit_u8(0x66);
+                e.emit_mem_op(false, &[0x0F, 0xE7], xv.low3(), xv.hi(), Mem::base_disp(base, 0));
+                asm!(e, "movntdq [{}], {}", base.name(true), xv.name());
+            } else {
+                // Guard `movntdq` with a 16-byte alignment check so unaligned addresses never GPF.
+                // test r32, 15
+                e.emit_rex(false, false, false, base.hi());
+                e.buf.emit_u8(0xF7);
+                e.emit_modrm(0b11, 0, base.low3());
+                e.buf.emit_u32(15);
+                asm!(e, "test {}, 15", base.name(false));
+                let unaligned = e.buf.new_label();
+                let done = e.buf.new_label();
+                e.jcc(Cond::Ne, unaligned);
+                // movntdq [base], xv  (66 [REX] 0F E7 /r)
+                e.buf.emit_u8(0x66);
+                e.emit_mem_op(false, &[0x0F, 0xE7], xv.low3(), xv.hi(), Mem::base_disp(base, 0));
+                asm!(e, "movntdq [{}], {}", base.name(true), xv.name());
+                e.jmp(done);
+                e.buf.bind_label(unaligned);
+                e.movups_store(Mem::base_disp(base, 0), xv);
+                e.buf.bind_label(done);
+            }
         }
         Op::StoreFence => {
             let e = X64Enc::new(buf);

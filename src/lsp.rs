@@ -18,7 +18,7 @@ use crate::lexer::{TokKind, Tokens, lex_slice};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    ChanOp, ConstVal, FnId, FnSig, GpuBufferOp, GpuPtrOp, GpuSliceOp, LocalInfo, MapOp, PolyMathOp,
+    BitOp, ChanOp, ConstVal, FnId, FnSig, GpuBufferOp, GpuPtrOp, GpuSliceOp, LocalInfo, MapOp, PolyMathOp,
     ProgramIndex, RegionOp, ResolvedCall, ResolvedField, SemaScratch, SliceOp, TableOp, TypeId,
     TypeKind, TypedBody, VecOp, check_body_with_scratch,
 };
@@ -1241,6 +1241,21 @@ fn hover_from_resolved_call(
             "```neolang\nfn simd_movemask(v: {}) -> u32\n```\nExtracts the sign bit (MSB) of each lane of a `@simd` struct into a `u32` bitmask.",
             format_type(index, Some(typed), vty)
         )),
+        ResolvedCall::SimdStreamFence => Some(
+            "```neolang\nfn simd_stream_fence()\n```\nEmits a store fence for prior `@stream(unfenced)` non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64)."
+                .into(),
+        ),
+        ResolvedCall::BitIntrinsic { op, arg_ty } => {
+            let (name, desc) = match op {
+                BitOp::Ctz => ("ctz", "Counts trailing zero bits (returns bit-width for `0`)."),
+                BitOp::Clz => ("clz", "Counts leading zero bits (returns bit-width for `0`)."),
+                BitOp::Popcnt => ("popcnt", "Counts the number of set (`1`) bits."),
+            };
+            Some(format!(
+                "```neolang\nfn {name}(x: {}) -> u32\n```\n{desc}",
+                format_type(index, Some(typed), arg_ty)
+            ))
+        }
         ResolvedCall::SliceFromRawParts { is_mut } => Some(if is_mut {
             "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```".into()
         } else {
