@@ -837,6 +837,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             TypeKind::Option(inner) => DropAction::Option(*inner),
             TypeKind::Result(ok, err) => DropAction::Result(*ok, *err),
             TypeKind::Vec(elem_ty) => DropAction::Vec(*elem_ty),
+            TypeKind::String => DropAction::Vec(TypeId::U8),
             TypeKind::Map(..) => DropAction::Runtime(RuntimeFn::MapDrop),
             TypeKind::Region => DropAction::Runtime(RuntimeFn::RegionDrop),
             TypeKind::Table(_) => DropAction::Runtime(RuntimeFn::TableDrop),
@@ -5269,7 +5270,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         lv_raw: ValueId,
         rv_raw: ValueId,
     ) -> (ValueId, ValueId, ValueId) {
-        if lty == TypeId::STR && rty == TypeId::STR && matches!(op, BinOp::Eq | BinOp::Ne) {
+        if matches!(lty, TypeId::STR | TypeId::STRING)
+            && matches!(rty, TypeId::STR | TypeId::STRING)
+            && matches!(op, BinOp::Eq | BinOp::Ne)
+        {
             let c = self.emit_str_eq(lv_raw, rv_raw, op == BinOp::Ne);
             return (lv_raw, rv_raw, c);
         }
@@ -5468,7 +5472,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     fn emit_print_val(&mut self, expr: ExprId, spec: &str) {
         let at = self.typed.expr_types[expr.0 as usize];
         let v = self.lower_expr(expr);
-        if at == TypeId::STR {
+        if at == TypeId::STR || at == TypeId::STRING {
             let p = self
                 .ir
                 .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: v, offset: 0 });
@@ -5686,7 +5690,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             TypeId::F32 => out.push(8),
             TypeId::F64 => out.push(9),
             TypeId::BOOL => out.push(10),
-            TypeId::STR => out.push(11),
+            TypeId::STR | TypeId::STRING => out.push(11),
             _ => {
                 let meta = self.tmeta(base_ty);
                 match &meta.kind {
@@ -7434,6 +7438,359 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.emit_print_args(call_args, newline);
                 ValueId::NONE
             }
+            ResolvedCall::BuiltinFormat => {
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::FmtBegin,
+                        args: ArgRange::EMPTY,
+                    },
+                );
+                self.emit_print_args(call_args, false);
+                let slot = self.ir.new_slot(24, 8);
+                let sp = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                let r = self.ir.push_args(&[sp]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::FmtEndString,
+                        args: r,
+                    },
+                );
+                sp
+            }
+            ResolvedCall::StringStatic(op) => match op {
+                StringOp::New => {
+                    let slot = self.ir.new_slot(24, 8);
+                    let sp = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    let r = self.ir.push_args(&[sp]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::VecNew,
+                            args: r,
+                        },
+                    );
+                    sp
+                }
+                StringOp::WithCapacity => {
+                    let slot = self.ir.new_slot(24, 8);
+                    let sp = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    let r0 = self.ir.push_args(&[sp]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::VecNew,
+                            args: r0,
+                        },
+                    );
+                    let cap = self.lower_expr(call_args[0].expr);
+                    let cap64 = self.coerce_value(cap, TypeId::U64);
+                    let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                    let r1 = self.ir.push_args(&[sp, one, cap64]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::VecReserve,
+                            args: r1,
+                        },
+                    );
+                    sp
+                }
+                StringOp::FromStr => {
+                    let src_p = self.lower_expr(call_args[0].expr);
+                    let slot = self.ir.new_slot(24, 8);
+                    let sp = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    let r0 = self.ir.push_args(&[sp]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::VecNew,
+                            args: r0,
+                        },
+                    );
+                    let dptr = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: src_p, offset: 0 });
+                    let dlen = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: src_p, offset: 8 });
+                    let r1 = self.ir.push_args(&[sp, dptr, dlen]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::StringPushStr,
+                            args: r1,
+                        },
+                    );
+                    sp
+                }
+                StringOp::FromUtf8 => {
+                    let bytes_p = self.lower_expr(call_args[0].expr);
+                    let r_chk = self.ir.push_args(&[bytes_p]);
+                    let ok_flag = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I8,
+                        Op::CallRuntime {
+                            func: RuntimeFn::StringFromUtf8,
+                            args: r_chk,
+                        },
+                    );
+                    // Result[String, i32]: tag at 0 (0=Ok, 1=Err), payload at offset 8 (align 8), total 32 bytes.
+                    let slot = self.ir.new_slot(32, 8);
+                    let res_p = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    let ok_bb = self.ir.create_block(&[]);
+                    let err_bb = self.ir.create_block(&[]);
+                    let done_bb = self.ir.create_block(&[]);
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::BrIf {
+                            cond: ok_flag,
+                            then_bb: ok_bb,
+                            then_args: ArgRange::EMPTY,
+                            else_bb: err_bb,
+                            else_args: ArgRange::EMPTY,
+                        },
+                    );
+                    self.cur_bb = ok_bb;
+                    self.ir.begin_block(ok_bb);
+                    let tag_ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: res_p,
+                            offset: 0,
+                            val: tag_ok,
+                        },
+                    );
+                    let off8 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(8));
+                    let dst_p = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(res_p, off8));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy {
+                            dst: dst_p,
+                            src: bytes_p,
+                            size: 24,
+                        },
+                    );
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::Br {
+                            target: done_bb,
+                            args: ArgRange::EMPTY,
+                        },
+                    );
+                    self.cur_bb = err_bb;
+                    self.ir.begin_block(err_bb);
+                    // Drop the invalid Vec[u8] buffer before returning Err(1).
+                    let one_sz = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                    let r_drop = self.ir.push_args(&[bytes_p, one_sz]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::VecDrop,
+                            args: r_drop,
+                        },
+                    );
+                    let tag_err = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: res_p,
+                            offset: 0,
+                            val: tag_err,
+                        },
+                    );
+                    let err_code = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(1));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: res_p,
+                            offset: 8,
+                            val: err_code,
+                        },
+                    );
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::Br {
+                            target: done_bb,
+                            args: ArgRange::EMPTY,
+                        },
+                    );
+                    self.cur_bb = done_bb;
+                    self.ir.begin_block(done_bb);
+                    res_p
+                }
+                _ => ValueId::NONE,
+            },
+            ResolvedCall::StringMethod { recv, op } => {
+                let sp = self.lower_expr(recv);
+                match op {
+                    StringOp::Len => self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: sp, offset: 8 }),
+                    StringOp::Cap => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load {
+                            ptr: sp,
+                            offset: 16,
+                        },
+                    ),
+                    StringOp::IsEmpty => {
+                        let l = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: sp, offset: 8 },
+                        );
+                        let z = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, l, z))
+                    }
+                    StringOp::PushStr => {
+                        let arg_p = self.lower_expr(call_args[0].expr);
+                        let dptr = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::Load {
+                                ptr: arg_p,
+                                offset: 0,
+                            },
+                        );
+                        let dlen = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load {
+                                ptr: arg_p,
+                                offset: 8,
+                            },
+                        );
+                        let r = self.ir.push_args(&[sp, dptr, dlen]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::StringPushStr,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    StringOp::PushFmt => {
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::FmtBegin,
+                                args: ArgRange::EMPTY,
+                            },
+                        );
+                        self.emit_print_args(call_args, false);
+                        let r = self.ir.push_args(&[sp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::FmtEndPush,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    StringOp::Reserve => {
+                        let n = self.lower_expr(call_args[0].expr);
+                        let n64 = self.coerce_value(n, TypeId::U64);
+                        let cur_len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: sp, offset: 8 },
+                        );
+                        let want = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Add(cur_len, n64));
+                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                        let r = self.ir.push_args(&[sp, one, want]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecReserve,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    StringOp::Clear => {
+                        let r = self.ir.push_args(&[sp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecClear,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    StringOp::AsStr | StringOp::AsBytes => {
+                        let slot = self.ir.new_slot(16, 8);
+                        let out_p = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Memcpy {
+                                dst: out_p,
+                                src: sp,
+                                size: 16,
+                            },
+                        );
+                        out_p
+                    }
+                    StringOp::IntoBytes => {
+                        let slot = self.ir.new_slot(24, 8);
+                        let out_p = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Memcpy {
+                                dst: out_p,
+                                src: sp,
+                                size: 24,
+                            },
+                        );
+                        out_p
+                    }
+                    _ => ValueId::NONE,
+                }
+            }
             ResolvedCall::BuiltinDebug => {
                 self.emit_debug_expr(call_args[0].expr, self.ast.expr(eid).span)
             }
@@ -7953,6 +8310,31 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 args: r,
                             },
                         )
+                    }
+                    RegionOp::Format => {
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::FmtBegin,
+                                args: ArgRange::EMPTY,
+                            },
+                        );
+                        self.emit_print_args(call_args, false);
+                        let slot = self.ir.new_slot(16, 8);
+                        let out_p = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let r = self.ir.push_args(&[rp, out_p]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::FmtEndRegion,
+                                args: r,
+                            },
+                        );
+                        out_p
                     }
                 }
             }

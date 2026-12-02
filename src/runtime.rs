@@ -109,6 +109,12 @@ pub enum RuntimeFn {
     AssertFailBool,
     AssertFailCmp,
     DebugPrint,
+    StringPushStr,
+    StringFromUtf8,
+    FmtBegin,
+    FmtEndString,
+    FmtEndPush,
+    FmtEndRegion,
 
     // GPU Buffer & Shader Host Intrinsics (`std/gpu.neo` / `noapi`)
     GpuBufferAlloc,
@@ -196,6 +202,12 @@ impl RuntimeFn {
             Self::AssertFailBool => rt_assert_fail_bool as *const () as usize,
             Self::AssertFailCmp => rt_assert_fail_cmp as *const () as usize,
             Self::DebugPrint => rt_debug_print as *const () as usize,
+            Self::StringPushStr => rt_string_push_str as *const () as usize,
+            Self::StringFromUtf8 => rt_string_from_utf8 as *const () as usize,
+            Self::FmtBegin => rt_fmt_begin as *const () as usize,
+            Self::FmtEndString => rt_fmt_end_string as *const () as usize,
+            Self::FmtEndPush => rt_fmt_end_push as *const () as usize,
+            Self::FmtEndRegion => rt_fmt_end_region as *const () as usize,
             Self::GpuBufferAlloc => crate::runtime_gpu::neolang_gpu_buffer_alloc as *const () as usize,
             Self::GpuBufferAllocInit => {
                 crate::runtime_gpu::neolang_gpu_buffer_alloc_init as *const () as usize
@@ -285,6 +297,12 @@ impl RuntimeFn {
             Self::AssertFailBool => "rt_assert_fail_bool",
             Self::AssertFailCmp => "rt_assert_fail_cmp",
             Self::DebugPrint => "rt_debug_print",
+            Self::StringPushStr => "rt_string_push_str",
+            Self::StringFromUtf8 => "rt_string_from_utf8",
+            Self::FmtBegin => "rt_fmt_begin",
+            Self::FmtEndString => "rt_fmt_end_string",
+            Self::FmtEndPush => "rt_fmt_end_push",
+            Self::FmtEndRegion => "rt_fmt_end_region",
             Self::GpuBufferAlloc => "neolang_gpu_buffer_alloc",
             Self::GpuBufferAllocInit => "neolang_gpu_buffer_alloc_init",
             Self::GpuBufferWrite => "neolang_gpu_buffer_write",
@@ -368,6 +386,12 @@ impl RuntimeFn {
         Self::AssertFailBool,
         Self::AssertFailCmp,
         Self::DebugPrint,
+        Self::StringPushStr,
+        Self::StringFromUtf8,
+        Self::FmtBegin,
+        Self::FmtEndString,
+        Self::FmtEndPush,
+        Self::FmtEndRegion,
         Self::GpuBufferAlloc,
         Self::GpuBufferAllocInit,
         Self::GpuBufferWrite,
@@ -1398,11 +1422,24 @@ use std::cell::{Cell, RefCell};
 thread_local! {
     static ASSERT_MSG_CAPTURING: Cell<bool> = const { Cell::new(false) };
     static ASSERT_MSG_BUF: RefCell<String> = const { RefCell::new(String::new()) };
+    static FMT_CAPTURE_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static TEST_JMP_BUF: Cell<*mut u8> = const { Cell::new(std::ptr::null_mut()) };
     static TEST_FAILURE_MSG: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 fn emit_print_piece(s: &str) {
+    let captured = FMT_CAPTURE_STACK.with(|st| {
+        let mut st = st.borrow_mut();
+        if let Some(top) = st.last_mut() {
+            top.push_str(s);
+            true
+        } else {
+            false
+        }
+    });
+    if captured {
+        return;
+    }
     if ASSERT_MSG_CAPTURING.with(|c| c.get()) {
         ASSERT_MSG_BUF.with(|b| b.borrow_mut().push_str(s));
     } else {
@@ -1411,6 +1448,19 @@ fn emit_print_piece(s: &str) {
 }
 
 fn emit_print_fmt(args: std::fmt::Arguments<'_>) {
+    let captured = FMT_CAPTURE_STACK.with(|st| {
+        let mut st = st.borrow_mut();
+        if let Some(top) = st.last_mut() {
+            use std::fmt::Write;
+            let _ = top.write_fmt(args);
+            true
+        } else {
+            false
+        }
+    });
+    if captured {
+        return;
+    }
     if ASSERT_MSG_CAPTURING.with(|c| c.get()) {
         use std::fmt::Write;
         ASSERT_MSG_BUF.with(|b| {
@@ -1418,6 +1468,93 @@ fn emit_print_fmt(args: std::fmt::Arguments<'_>) {
         });
     } else {
         print!("{args}");
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_string_push_str(s: *mut NeoVec, ptr: *const u8, len: u64) {
+    if len == 0 {
+        return;
+    }
+    if s.is_null() || ptr.is_null() {
+        rt_trap_bounds();
+    }
+    unsafe {
+        let cur_len = (*s).len;
+        let new_len = cur_len.saturating_add(len);
+        if new_len > (*s).cap {
+            rt_vec_reserve(s, 1, new_len);
+        }
+        std::ptr::copy_nonoverlapping(ptr, (*s).ptr.add(cur_len as usize), len as usize);
+        (*s).len = new_len;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_string_from_utf8(bytes: *const NeoVec) -> u8 {
+    if bytes.is_null() {
+        return 0;
+    }
+    unsafe {
+        let b = &*bytes;
+        if b.len == 0 {
+            return 1;
+        }
+        let slice = std::slice::from_raw_parts(b.ptr, b.len as usize);
+        u8::from(std::str::from_utf8(slice).is_ok())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_fmt_begin() {
+    FMT_CAPTURE_STACK.with(|st| st.borrow_mut().push(String::new()));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_fmt_end_string(out: *mut NeoVec) {
+    let buf = FMT_CAPTURE_STACK
+        .with(|st| st.borrow_mut().pop())
+        .unwrap_or_default();
+    rt_vec_new(out);
+    if !buf.is_empty() {
+        rt_string_push_str(out, buf.as_ptr(), buf.len() as u64);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_fmt_end_push(dst: *mut NeoVec) {
+    let buf = FMT_CAPTURE_STACK
+        .with(|st| st.borrow_mut().pop())
+        .unwrap_or_default();
+    if !buf.is_empty() {
+        rt_string_push_str(dst, buf.as_ptr(), buf.len() as u64);
+    }
+}
+
+#[repr(C)]
+pub struct NeoStrSlice {
+    pub ptr: *const u8,
+    pub len: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_fmt_end_region(reg: *mut u8, out: *mut NeoStrSlice) {
+    let buf = FMT_CAPTURE_STACK
+        .with(|st| st.borrow_mut().pop())
+        .unwrap_or_default();
+    let len = buf.len() as u64;
+    let dst_ptr = if len > 0 {
+        let p = rt_region_alloc(reg, len, 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), p, buf.len());
+        }
+        p as *const u8
+    } else {
+        std::ptr::null()
+    };
+    unsafe {
+        (*out).ptr = dst_ptr;
+        (*out).len = len;
     }
 }
 

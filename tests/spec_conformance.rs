@@ -4277,3 +4277,72 @@ fn main() -> i32:
         1111 + 42
     );
 }
+
+#[test]
+fn test_batch6_string_and_formatting() {
+    let src = r#"
+struct Label:
+    text: String
+    id: i32
+
+fn str_len(s: str) -> i32:
+    return s.len() as i32
+
+fn main() -> i32:
+    mut s = String.from("hi")
+    s.push_str(" ")
+    s.push_fmt("n=%", 7)
+    mut score = 0
+    if s == "hi n=7" && s.len() == 6:
+        score += 1
+    # Implicit borrow String -> str
+    if str_len(s) == 6:
+        score += 10
+    # format(...) -> String
+    f = format("x=% hex=%x", 42, 255)
+    if f == "x=42 hex=ff":
+        score += 100
+    # arena.format(...) -> str
+    arena = Region(4096)
+    with arena.checkpoint():
+        tmp = arena.format("pt=(%,%)", 3, 4)
+        if tmp == "pt=(3,4)":
+            score += 1000
+    # into_bytes() -> Vec[u8] and String.from_utf8(...)
+    bytes = String.from("ok").into_bytes()
+    match String.from_utf8(bytes):
+        Result.Ok(rt):
+            if rt == "ok":
+                score += 10000
+        Result.Err(_):
+            _ = 0
+    # Invalid UTF-8 rejected cleanly
+    mut bad = Vec[u8]()
+    bad.push(255)
+    match String.from_utf8(bad):
+        Result.Ok(_):
+            _ = 0
+        Result.Err(_):
+            score += 100000
+    # String stored inside struct field & dropped on scope exit
+    lbl = Label(String.from("widget"), 9)
+    if lbl.text == "widget":
+        score += 1000000
+    return score
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).unwrap(),
+        1111111
+    );
+
+    // Mutating String while `as_str()` borrow is live is rejected.
+    expect_error_rule(
+        "fn main():\n    mut s = String.from(\"a\")\n    b = s.as_str()\n    s.push_str(\"b\")\n    _ = b\n",
+        "mem.borrow.aliasing",
+    );
+    // String is affine (cannot use after move).
+    expect_error_rule(
+        "fn take(own s: String):\n    return\nfn main():\n    s = String.from(\"a\")\n    take(s)\n    take(s)\n",
+        "mem.own.affine",
+    );
+}

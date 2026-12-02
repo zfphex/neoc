@@ -39,6 +39,7 @@ impl TypeId {
     pub const REGION: Self = Self(13);
     pub const ERROR: Self = Self(14);
     pub const NEVER: Self = Self(15);
+    pub const STRING: Self = Self(16);
 
     #[inline]
     pub const fn is_signed_int(self) -> bool {
@@ -107,6 +108,7 @@ pub struct TypeMeta {
 pub enum TypeKind {
     Primitive,
     Region,
+    String,
     Struct(StructMeta),
     Enum(EnumMeta),
     Flags(FlagsMeta),
@@ -326,7 +328,7 @@ impl ProgramIndex {
         let mut types = Vec::with_capacity(64);
         let mut type_by_name = FxHashMap::default();
 
-        let builtins: [(&str, u32, u32, bool, TypeKind); 16] = [
+        let builtins: [(&str, u32, u32, bool, TypeKind); 17] = [
             ("void", 0, 1, true, TypeKind::Primitive),
             ("bool", 1, 1, true, TypeKind::Primitive),
             ("i8", 1, 1, true, TypeKind::Primitive),
@@ -343,6 +345,7 @@ impl ProgramIndex {
             ("Region", 8, 8, false, TypeKind::Region),
             ("<error>", 0, 1, true, TypeKind::Error),
             ("<never>", 0, 1, true, TypeKind::Never),
+            ("String", 24, 8, false, TypeKind::String),
         ];
 
         for (i, (name, size, align, is_copy, kind)) in builtins.into_iter().enumerate() {
@@ -354,7 +357,7 @@ impl ProgramIndex {
                 is_copy,
                 kind,
             });
-            if i < 14 {
+            if i < 14 || i == 16 {
                 type_by_name.insert(sym, TypeId(i as u32));
             }
         }
@@ -3386,6 +3389,25 @@ pub enum MapOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionOp {
     Checkpoint,
+    Format,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringOp {
+    New,
+    WithCapacity,
+    FromStr,
+    FromUtf8,
+    Len,
+    Cap,
+    IsEmpty,
+    PushStr,
+    PushFmt,
+    Reserve,
+    Clear,
+    AsStr,
+    AsBytes,
+    IntoBytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3567,6 +3589,12 @@ pub enum ResolvedCall {
     /// `print` / `write` / `debug` / `assert`
     BuiltinPrint {
         newline: bool,
+    },
+    BuiltinFormat,
+    StringStatic(StringOp),
+    StringMethod {
+        recv: ExprId,
+        op: StringOp,
     },
     BuiltinDebug,
     UfcsDebug(ExprId),
@@ -4094,6 +4122,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return true;
         }
         if src.can_widen_to(dst) {
+            return true;
+        }
+        // `types.string`: `String` implicitly borrows as `str`.
+        if src == TypeId::STRING && dst == TypeId::STR {
             return true;
         }
         // Structural equivalence for body-local synthesized composites and `Table[T]` -> `view` coercion!
@@ -7501,6 +7533,49 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let mname = self.interner.resolve_sym(method_sym);
             if let ExprKind::Ident(bsym) = self.ast.expr(base).kind {
                 let bname = self.interner.resolve_sym(bsym);
+                // Built-in `String.with_capacity`, `String.from`, `String.from_utf8` (`types.string`)
+                if bname == "String" {
+                    if mname == "with_capacity" && arg_list.len() == 1 {
+                        self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        self.out.call_targets[eid.0 as usize] =
+                            ResolvedCall::StringStatic(StringOp::WithCapacity);
+                        return TypeId::STRING;
+                    }
+                    if mname == "from" && arg_list.len() == 1 {
+                        let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
+                        if !self.types_compatible(at, TypeId::STR) {
+                            self.diags.error(
+                                arg_list[0].span,
+                                "types.string",
+                                "`String.from` expects a `str` argument",
+                            );
+                        }
+                        self.out.call_targets[eid.0 as usize] =
+                            ResolvedCall::StringStatic(StringOp::FromStr);
+                        return TypeId::STRING;
+                    }
+                    if mname == "from_utf8" && arg_list.len() == 1 {
+                        let at = self.check_expr(arg_list[0].expr, None);
+                        if !matches!(self.tmeta(at).kind, TypeKind::Vec(TypeId::U8))
+                            && at != TypeId::ERROR
+                        {
+                            self.diags.error(
+                                arg_list[0].span,
+                                "types.string",
+                                "`String.from_utf8` expects an owned `Vec[u8]` argument",
+                            );
+                        }
+                        self.consume_expr(arg_list[0].expr);
+                        self.out.call_targets[eid.0 as usize] =
+                            ResolvedCall::StringStatic(StringOp::FromUtf8);
+                        return self.intern_local_type(
+                            TypeKind::Result(TypeId::STRING, TypeId::I32),
+                            32,
+                            8,
+                            false,
+                        );
+                    }
+                }
                 // Built-in `Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]` (`conc.task.ops`)
                 if bname == "Task" && mname == "join_all" && arg_list.len() == 1 {
                     let arg_ty = self.check_expr(arg_list[0].expr, None);
@@ -8046,6 +8121,125 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     _ => {}
                 },
+                TypeKind::String => {
+                    let is_mut_op = matches!(mname, "push_str" | "push_fmt" | "reserve" | "clear");
+                    if is_mut_op {
+                        if let Some((lid, field)) = self.resolve_place(base) {
+                            if !self.out.locals[lid.0 as usize].is_mut {
+                                self.diags.error(
+                                    span,
+                                    "types.string",
+                                    format!("mutating `String` via `.{mname}` requires a `mut` binding"),
+                                );
+                            }
+                            self.check_borrow_conflict(lid, field, true, span);
+                        }
+                    }
+                    match mname {
+                        "len" if arg_list.is_empty() => {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::Len,
+                            };
+                            return TypeId::U64;
+                        }
+                        "cap" if arg_list.is_empty() => {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::Cap,
+                            };
+                            return TypeId::U64;
+                        }
+                        "is_empty" if arg_list.is_empty() => {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::IsEmpty,
+                            };
+                            return TypeId::BOOL;
+                        }
+                        "push_str" if arg_list.len() == 1 => {
+                            let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
+                            if !self.types_compatible(at, TypeId::STR) {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.string",
+                                    "`String.push_str` expects a `str` argument",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::PushStr,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "push_fmt" if !arg_list.is_empty() => {
+                            for a in arg_list {
+                                self.check_expr(a.expr, None);
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::PushFmt,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "reserve" if arg_list.len() == 1 => {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::Reserve,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "clear" if arg_list.is_empty() => {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::Clear,
+                            };
+                            return TypeId::VOID;
+                        }
+                        "as_str" if arg_list.is_empty() => {
+                            if let Some((lid, field)) = self.resolve_place(base) {
+                                self.check_borrow_conflict(lid, field, false, span);
+                                self.borrows.push(ActiveBorrow {
+                                    local: lid,
+                                    field,
+                                    is_mut: false,
+                                    scope_depth: self.scope_depth,
+                                });
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::AsStr,
+                            };
+                            return TypeId::STR;
+                        }
+                        "as_bytes" if arg_list.is_empty() => {
+                            if let Some((lid, field)) = self.resolve_place(base) {
+                                self.check_borrow_conflict(lid, field, false, span);
+                                self.borrows.push(ActiveBorrow {
+                                    local: lid,
+                                    field,
+                                    is_mut: false,
+                                    scope_depth: self.scope_depth,
+                                });
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::AsBytes,
+                            };
+                            return self.intern_local_slice(TypeId::U8, false);
+                        }
+                        "into_bytes" if arg_list.is_empty() => {
+                            self.consume_expr(base);
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
+                                recv: base,
+                                op: StringOp::IntoBytes,
+                            };
+                            return self.intern_local_vec(TypeId::U8);
+                        }
+                        _ => {}
+                    }
+                }
                 TypeKind::Region => {
                     if mname == "checkpoint" && arg_list.is_empty() {
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::RegionMethod {
@@ -8053,6 +8247,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             op: RegionOp::Checkpoint,
                         };
                         return TypeId::U64;
+                    }
+                    if mname == "format" && !arg_list.is_empty() {
+                        for a in arg_list {
+                            self.check_expr(a.expr, None);
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::RegionMethod {
+                            recv: base,
+                            op: RegionOp::Format,
+                        };
+                        return TypeId::STR;
                     }
                 }
                 TypeKind::Array { elem, len } => match mname {
@@ -8305,6 +8509,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     _ => {}
                 },
+                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "len" && arg_list.is_empty() => {
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                        recv: base,
+                        elem_ty: TypeId::U8,
+                        op: SliceOp::Len,
+                    };
+                    return TypeId::U64;
+                }
                 TypeKind::Primitive if recv_ty == TypeId::STR && mname == "as_ptr" && arg_list.is_empty() => {
                     if self.index.profile != CompileProfile::Native {
                         self.diags.error(
@@ -8683,6 +8895,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     "`zip(...)` is only valid as the iterator of `simd loop` or `par simd loop`",
                 );
                 return TypeId::ERROR;
+            }
+            if name == "String" && arg_list.is_empty() {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "heap allocation (`String()`) is forbidden inside `simd loop`",
+                    );
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::StringStatic(StringOp::New);
+                return TypeId::STRING;
+            }
+            if name == "format" && !arg_list.is_empty() {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "heap allocation (`format`) is forbidden inside `simd loop`",
+                    );
+                }
+                for a in arg_list {
+                    self.check_expr(a.expr, None);
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinFormat;
+                return TypeId::STRING;
             }
             if name == "print" || name == "write" {
                 if self.simd_loop_depth > 0 {

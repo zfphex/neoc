@@ -816,6 +816,7 @@ fn format_type(index: &ProgramIndex, typed: Option<&TypedBody>, tid: TypeId) -> 
     match &meta.kind {
         TypeKind::Primitive
         | TypeKind::Region
+        | TypeKind::String
         | TypeKind::Struct(_)
         | TypeKind::Enum(_)
         | TypeKind::Flags(_)
@@ -1348,6 +1349,7 @@ fn hover_from_resolved_call(
         ResolvedCall::RegionMethod { op, .. } => {
             let sig = match op {
                 RegionOp::Checkpoint => "fn Region.checkpoint(self) -> i64",
+                RegionOp::Format => "fn Region.format(self, template: str, args...) -> str",
             };
             Some(format!("```neolang\n{sig}\n```"))
         }
@@ -1459,6 +1461,15 @@ fn hover_from_resolved_call(
                 "```neolang\nfn shader(gpu: Gpu, entry: {name}) -> GpuShader\n```\nLoads the compiler-generated MSL shader for `@gpu` entry point `{name}` (`gpu.compile.direct`)."
             ))
         }
+        ResolvedCall::BuiltinFormat => Some(
+            "```neolang\nfn format(template: str, args...) -> String\n```\nFormats into a newly allocated owned `String` (`builtins.io`).".to_string(),
+        ),
+        ResolvedCall::StringStatic(op) => Some(format!(
+            "```neolang\nString.{op:?}(...)\n```\nBuilt-in owned UTF-8 `String` constructor (`types.string`)."
+        )),
+        ResolvedCall::StringMethod { op, .. } => Some(format!(
+            "```neolang\nString.{op:?}(...)\n```\nBuilt-in owned UTF-8 `String` method (`types.string`)."
+        )),
         ResolvedCall::ComptimeStr(idx) => {
             let s = typed
                 .comptime_strs
