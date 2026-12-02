@@ -2776,6 +2776,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                             GLSL_UCLAMP
                         }
                     }
+                    PolyMathOp::Fma => 50, // GLSL.std.450 Fma
                 };
                 self.emit_glsl_ext_from_tmp(glsl_op, base, ret_ty)
             }

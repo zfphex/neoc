@@ -1,7 +1,7 @@
 # ==============================================================================
-# NeoUI: Immediate Mode UI Library for NeoLang
-# Software-rendered, single-pass layout, zero ID system, flat Quad table.
-# Highly parallel (threadpool subtrees + scanline bands) and SIMD accelerated.
+# NeoUI: Single-Threaded, L1-Tiled, SIMD-Accelerated Immediate Mode UI Library
+# Software-rendered, stack-allocated layout frames, homogeneous primitive tables,
+# 64x16 L1-resident tile rasterizer, per-tile dirty bitset & multi-rect present.
 # ==============================================================================
 
 use math
@@ -9,8 +9,20 @@ use window
 use font_data
 
 # ------------------------------------------------------------------------------
-# 1. Flow Direction, Alignment & Core Data Structures
+# 1. Tile Geometry, Flow Direction, Alignment & Core Data Structures
 # ------------------------------------------------------------------------------
+
+const TILE_W: i32 = 64
+const TILE_H: i32 = 16
+const TILE_W_SHIFT: i32 = 6
+const TILE_H_SHIFT: i32 = 4
+const TILE_PIXELS: i32 = 1024
+
+const CMD_RECT: u32 = 0
+const CMD_CIRCLE: u32 = 1
+const CMD_TRI: u32 = 2
+const CMD_GLYPH: u32 = 3
+const CMD_IDX_MASK: u32 = 0x3FFFFFFF
 
 enum FlowDirection:
     Down
@@ -50,6 +62,18 @@ struct Rect:
     w: f32 = 0.0
     h: f32 = 0.0
 
+# Packed SIMD MinMax: (x0, y0, -x1, -y1) -> scissor intersection is 1 SIMD max()
+@simd
+struct Box4:
+    x0: f32 = 0.0
+    y0: f32 = 0.0
+    nx1: f32 = 0.0
+    ny1: f32 = 0.0
+
+@inline(always)
+fn box_intersect(a: Box4, b: Box4) -> Box4:
+    return max(a, b)
+
 struct State:
     clicked: bool = false
     pressed: bool = false
@@ -76,8 +100,73 @@ struct Frame:
     is_scroll: bool = false
 
 # ------------------------------------------------------------------------------
-# 2. Quad Table Schema & View Projections
+# 2. Homogeneous Primitive Tables, Quad Schema & View Projections
 # ------------------------------------------------------------------------------
+
+struct RectCmd:
+    x0: f32 = 0.0
+    y0: f32 = 0.0
+    x1: f32 = 0.0
+    y1: f32 = 0.0
+    cx0: f32 = 0.0
+    cy0: f32 = 0.0
+    cx1: f32 = 0.0
+    cy1: f32 = 0.0
+    color: u32 = 0
+    grad_color2: u32 = 0
+    grad_angle: f32 = 0.0
+    radius: f32 = 0.0
+    border_thickness: f32 = 0.0
+    border_color: u32 = 0
+    border_sides: u8 = 0
+    is_gradient: u8 = 0
+    vx0: i32 = 0
+    vy0: i32 = 0
+    vx1: i32 = 0
+    vy1: i32 = 0
+
+struct CircleCmd:
+    cx: f32 = 0.0
+    cy: f32 = 0.0
+    r: f32 = 0.0
+    color: u32 = 0
+    vx0: i32 = 0
+    vy0: i32 = 0
+    vx1: i32 = 0
+    vy1: i32 = 0
+
+struct TriCmd:
+    e0_origin: f32 = 0.0
+    e1_origin: f32 = 0.0
+    e2_origin: f32 = 0.0
+    dx0: f32 = 0.0
+    dy0: f32 = 0.0
+    dx1: f32 = 0.0
+    dy1: f32 = 0.0
+    dx2: f32 = 0.0
+    dy2: f32 = 0.0
+    color: u32 = 0
+    vx0: i32 = 0
+    vy0: i32 = 0
+    vx1: i32 = 0
+    vy1: i32 = 0
+
+struct GlyphCmd:
+    px: i32 = 0
+    py: i32 = 0
+    scale: i32 = 1
+    color: u32 = 0xFFFFFFFF
+    bitmap: u64 = 0
+    vx0: i32 = 0
+    vy0: i32 = 0
+    vx1: i32 = 0
+    vy1: i32 = 0
+
+struct AnimState:
+    progress: f32 = 1.0
+    vel: f32 = 0.0
+    hover_dist: f32 = 9999.0
+    alpha: f32 = 1.0
 
 struct Quad:
     rect: Rect = Rect(..default)
@@ -147,13 +236,13 @@ fn check_damage(mut tracker: DamageTracker, mx: f32, my: f32, m_down: bool, m_pr
     return is_dirty
 
 # ------------------------------------------------------------------------------
-# 4. Ui Context & Protocol Scoping
+# 4. Ui Context & Protocol Scoping (Stack-Allocated [Frame, 32])
 # ------------------------------------------------------------------------------
 
 @scope_exit(pop)
 struct Ui:
     quads: Table[Quad]
-    frames: Vec[Frame]
+    frames: [Frame, 32]
     depth: i32 = 0
     mouse_x: f32 = 0.0
     mouse_y: f32 = 0.0
@@ -162,9 +251,7 @@ struct Ui:
     scroll_dy: i32 = 0
 
 fn ui_create(own quads: Table[Quad], mx: f32, my: f32, m_down: bool, m_pressed: bool, s_dy: i32) -> Ui:
-    mut frames = Vec[Frame]()
-    loop i in 0..32:
-        frames.push(Frame(..default))
+    frames: [Frame, 32] = splat(Frame(..default))
     return Ui(quads: quads, frames: frames, mouse_x: mx, mouse_y: my, mouse_down: m_down, mouse_pressed: m_pressed, scroll_dy: s_dy, ..default)
 
 fn ui_begin(mut ui: Ui, mx: f32, my: f32, m_down: bool, m_pressed: bool, s_dy: i32):
@@ -211,6 +298,17 @@ fn advance_frame(mut ui: Ui, w: f32, h: f32, extra: f32):
             f.max_child_w += step
             f.max_child_h = max(f.max_child_h, h)
 
+fn center_row_quads(mut quads: Table[Quad], start_u: u32, end_u: u32, fitted_h: f32):
+    simd loop k in quads.rows[start_u..end_u]:
+        ch_h = quads.rect.h[k]
+        dy = if ch_h > 0.0 && ch_h < fitted_h: (fitted_h - ch_h) * 0.5 else: 0.0
+        quads.rect.y[k] += dy
+        is_tri = quads.shape_type[k] == ShapeType.Triangle
+        tdy = if is_tri: dy else: 0.0
+        quads.p_ay[k] += tdy
+        quads.p_by[k] += tdy
+        quads.p_cy[k] += tdy
+
 fn pop(mut ui: Ui):
     if ui.depth <= 0:
         return
@@ -233,17 +331,12 @@ fn pop(mut ui: Ui):
 
     final_w, final_h = ui.quads.rect.w[q_idx], ui.quads.rect.h[q_idx]
 
-    # Cross-axis vertical alignment for auto-height horizontal rows
+    # Vectorized cross-axis vertical alignment for auto-height horizontal rows
     if !is_vert && f.frame_align == Align.Center:
-        loop k in (q_idx + 1)..(ui.quads.count as i32):
-            ch_h = ui.quads.rect.h[k]
-            if ch_h > 0.0 && ch_h < fitted_h:
-                dy = (fitted_h - ch_h) * 0.5
-                ui.quads.rect.y[k] += dy
-                if ui.quads.shape_type[k] == ShapeType.Triangle:
-                    ui.quads.p_ay[k] += dy
-                    ui.quads.p_by[k] += dy
-                    ui.quads.p_cy[k] += dy
+        start_u = (q_idx + 1) as u32
+        end_u = ui.quads.count
+        if start_u < end_u:
+            center_row_quads(ui.quads, start_u, end_u, fitted_h)
 
     # Scrollbar rendering if content exceeds scroll frame
     if f.is_scroll && fitted_h > final_h:
@@ -312,9 +405,14 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: LayoutProps) -> i32:
                 rx, ry = p_f.x + p_f.pad, p_f.cursor_y
 
     if is_scroll:
-        vx0, vy0 = max(rx, cx), max(ry, cy)
-        vx1, vy1 = min(rx + props.width, cx + cw), min(ry + props.height, cy + ch)
-        cx, cy, cw, ch = vx0, vy0, max(0.0, vx1 - vx0), max(0.0, vy1 - vy0)
+        inter = box_intersect(
+            Box4(rx, ry, -(rx + props.width), -(ry + props.height)),
+            Box4(cx, cy, -(cx + cw), -(cy + ch))
+        )
+        cx = inter.x0
+        cy = inter.y0
+        cw = max(0.0, (-inter.nx1) - inter.x0)
+        ch = max(0.0, (-inter.ny1) - inter.y0)
 
     idx = push_quad(ui, rx, ry, props.width, props.height, color, rad)
     ui.frames[ui.depth] = Frame(
@@ -552,7 +650,7 @@ fn gap(mut ui: Ui, size: f32):
     advance_frame(ui, 0.0, 0.0, size)
 
 # ------------------------------------------------------------------------------
-# 8. Animation, Color Blending & SIMD Pipelines
+# 8. Single-Threaded Guaranteed-SIMD Systems & Fixed-Point Blending
 # ------------------------------------------------------------------------------
 
 fn animate_f32(current: f32, target: f32, dt: f32, speed: f32, ease_type: Ease) -> f32:
@@ -569,75 +667,77 @@ fn animate_f32(current: f32, target: f32, dt: f32, speed: f32, ease_type: Ease) 
     return current + diff * factor
 
 fn sys_cursor_proximity(quads: ProximityView, mx: f32, my: f32):
-    loop i in quads.rows:
+    simd loop i in quads.rows:
         dx = quads.rect.x[i] - mx
         dy = quads.rect.y[i] - my
-        quads.hover_dist[i] = dx * dx + dy * dy
+        quads.hover_dist[i] = fma(dx, dx, dy * dy)
 
 fn sys_cull_quads(quads: CullingView, screen_w: f32):
-    loop i in quads.rows:
+    simd loop i in quads.rows:
         quads.alpha[i] = screen_w - quads.rect.x[i]
 
 fn sys_update_animations(anim: AnimationView, dt: f32):
-    loop i in anim.rows:
-        anim.anim_progress[i] += anim.anim_vel[i] * dt
+    simd loop i in anim.rows:
+        anim.anim_progress[i] = fma(anim.anim_vel[i], dt, anim.anim_progress[i])
 
 fn sys_spring_step(spring: AnimationView, dt: f32):
-    loop i in spring.rows:
+    simd loop i in spring.rows:
         disp = spring.anim_progress[i] - 1.0
         force: f32 = 0.0 - (120.0 * disp) - (12.0 * spring.anim_vel[i])
-        spring.anim_vel[i] += force * dt
-        spring.anim_progress[i] += spring.anim_vel[i] * dt
+        vel = fma(force, dt, spring.anim_vel[i])
+        spring.anim_vel[i] = vel
+        spring.anim_progress[i] = fma(vel, dt, spring.anim_progress[i])
 
-pipeline prepare_ui_frame(mut quads: Table[Quad], mx: f32, my: f32, dt: f32, screen_w: f32):
-    sys_cursor_proximity(quads, mx, my)
-    sys_update_animations(quads, dt)
-    sys_cull_quads(quads, screen_w)
+# Single-threaded fused SIMD pass: keeps all hot columns in vector registers
+fn prepare_ui_frame_fused(mut quads: Table[Quad], mx: f32, my: f32, dt: f32, screen_w: f32):
+    simd loop i in quads.rows:
+        qx = quads.rect.x[i]
+        qy = quads.rect.y[i]
+        dx = qx - mx
+        dy = qy - my
+        quads.hover_dist[i] = fma(dx, dx, dy * dy)
+        quads.alpha[i] = screen_w - qx
+        vel0 = quads.anim_vel[i]
+        prog0 = fma(vel0, dt, quads.anim_progress[i])
+        disp = prog0 - 1.0
+        force: f32 = 0.0 - (120.0 * disp) - (12.0 * vel0)
+        vel1 = fma(force, dt, vel0)
+        quads.anim_vel[i] = vel1
+        quads.anim_progress[i] = fma(vel1, dt, prog0)
 
-pipeline prepare_ui_frame_simd(mut quads: Table[Quad], mx: f32, my: f32, dt: f32, screen_w: f32):
-    sys_cursor_proximity(quads, mx, my)
-    sys_update_animations(quads, dt)
-    sys_spring_step(quads, dt)
-    sys_cull_quads(quads, screen_w)
+# Branchless SWAR fixed-point blend (a in 0..256), vector-inlined inside `simd loop`
+@inline(always)
+fn blend_u32_fast(fg: u32, bg: u32, a: u32) -> u32:
+    inv_a = (256 as u32) - a
+    rb = (((fg & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) >> 8
+    ag = ((((fg >> 8) & 0x00FF00FF) *% a) +% (((bg >> 8) & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+    return (rb & 0x00FF00FF) | ag
 
 fn blend_color(fg: u32, bg: u32, alpha: f32) -> u32:
     if alpha >= 1.0:
         return fg
     if alpha <= 0.0:
         return bg
-    r_fg, g_fg, b_fg = ((fg >> 16) & 255) as f32, ((fg >> 8) & 255) as f32, (fg & 255) as f32
-    r_bg, g_bg, b_bg = ((bg >> 16) & 255) as f32, ((bg >> 8) & 255) as f32, (bg & 255) as f32
-    r = (r_bg + (r_fg - r_bg) * alpha) as u32
-    g = (g_bg + (g_fg - g_bg) * alpha) as u32
-    b = (b_bg + (b_fg - b_bg) * alpha) as u32
-    return (r << 16) | (g << 8) | b
+    a = (alpha * 256.0) as u32
+    return blend_u32_fast(fg, bg, a)
 
 # ------------------------------------------------------------------------------
-# 9. Software Rasterizer & Scissoring Engine
+# 9. L1-Resident 64x16 Tiled SIMD Software Rasterizer
 # ------------------------------------------------------------------------------
-
-@simd
-struct Scissor:
-    x0: i32 = 0
-    y0: i32 = 0
-    x1: i32 = 0
-    y1: i32 = 0
-
-fn scissor_intersect(sc: Scissor, rx: i32, ry: i32, rw: i32, rh: i32) -> (i32, i32, i32, i32):
-    return max(rx, sc.x0), max(ry, sc.y0), min(rx + rw, sc.x1), min(ry + rh, sc.y1)
-
-fn scissor_fill_rect(win: Window, sc: Scissor, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
-    vx0, vy0, vx1, vy1 = scissor_intersect(sc, rx, ry, rw, rh)
-    if vx1 > vx0 && vy1 > vy0:
-        win.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, color)
-
-fn scissor_set_pixel(win: Window, sc: Scissor, x: i32, y: i32, color: u32):
-    if x >= sc.x0 && x < sc.x1 && y >= sc.y0 && y < sc.y1:
-        win.set_pixel(x, y, color)
 
 struct RenderCache:
     prev_hashes: Vec[i64]
     curr_hashes: Vec[i64]
+    dirty_bits: Vec[u64]
+    bucket_counts: Vec[i32]
+    bucket_offsets: Vec[i32]
+    bucket_cmds: Vec[u32]
+    draw_cmds: Vec[u32]
+    damage_rects: Vec[DamageRect]
+    rects: Table[RectCmd]
+    circles: Table[CircleCmd]
+    tris: Table[TriCmd]
+    glyphs: Table[GlyphCmd]
     cols: i32 = 0
     rows: i32 = 0
     width: i32 = 0
@@ -647,246 +747,430 @@ struct RenderCache:
 fn render_cache_create(size: i32) -> RenderCache:
     mut prev_h = Vec[i64]()
     mut curr_h = Vec[i64]()
+    mut b_cnt = Vec[i32]()
+    mut b_off = Vec[i32]()
     loop i in 0..size:
         prev_h.push(0)
         curr_h.push(0)
-    return RenderCache(prev_hashes: prev_h, curr_hashes: curr_h, ..default)
+        b_cnt.push(0)
+        b_off.push(0)
+    bit_words = (size + 63) / 64
+    mut dirty_b = Vec[u64]()
+    loop i in 0..bit_words:
+        dirty_b.push(0)
+    return RenderCache(
+        prev_hashes: prev_h,
+        curr_hashes: curr_h,
+        dirty_bits: dirty_b,
+        bucket_counts: b_cnt,
+        bucket_offsets: b_off,
+        bucket_cmds: Vec[u32](),
+        draw_cmds: Vec[u32](),
+        damage_rects: Vec[DamageRect](),
+        rects: Table[RectCmd](cap: 512),
+        circles: Table[CircleCmd](cap: 64),
+        tris: Table[TriCmd](cap: 64),
+        glyphs: Table[GlyphCmd](cap: 2048),
+        ..default
+    )
 
-fn render_quad_fb(win: Window, win_scale: i32, quads: Table[Quad], i: i32, clip: Scissor, bg_color: u32):
-    bounds = quads.rect[i]
+# Single-threaded guaranteed-SIMD rect clip & screen-space scaling pass
+fn prep_rects_simd(mut rects: Table[RectCmd], scale: f32, fb_w: i32, fb_h: i32):
+    fw = fb_w as f32
+    fh = fb_h as f32
+    simd loop i in rects.rows:
+        x0 = max(0.0, max(rects.x0[i], rects.cx0[i]) * scale)
+        y0 = max(0.0, max(rects.y0[i], rects.cy0[i]) * scale)
+        x1 = min(fw, min(rects.x1[i], rects.cx1[i]) * scale)
+        y1 = min(fh, min(rects.y1[i], rects.cy1[i]) * scale)
+        rects.vx0[i] = x0 as i32
+        rects.vy0[i] = y0 as i32
+        rects.vx1[i] = x1 as i32
+        rects.vy1[i] = y1 as i32
+
+# Decompose UI quads into homogeneous POD tables + pre-expanded glyphs in painter's order
+fn compile_quads_to_scene(quads: Table[Quad], win_scale: i32, fb_w: i32, fb_h: i32, mut cache: RenderCache):
+    cache.rects.clear()
+    cache.circles.clear()
+    cache.tris.clear()
+    cache.glyphs.clear()
+    cache.draw_cmds.clear()
+
     s = win_scale as f32
-    px0 = (bounds.x * s) as i32
-    py0 = (bounds.y * s) as i32
-    pw = (bounds.w * s) as i32
-    ph = (bounds.h * s) as i32
-    if px0 + pw <= clip.x0 || px0 >= clip.x1 || py0 + ph <= clip.y0 || py0 >= clip.y1:
+    n = quads.count as i32
+    loop i in 0..n:
+        b = quads.rect[i]
+        c_x0 = quads.clip.x[i]
+        c_y0 = quads.clip.y[i]
+        c_x1 = c_x0 + quads.clip.w[i]
+        c_y1 = c_y0 + quads.clip.h[i]
+        sc_x0 = max(0, (c_x0 * s) as i32)
+        sc_y0 = max(0, (c_y0 * s) as i32)
+        sc_x1 = min(fb_w, (c_x1 * s) as i32)
+        sc_y1 = min(fb_h, (c_y1 * s) as i32)
+        if sc_x1 <= sc_x0 || sc_y1 <= sc_y0:
+            continue
+
+        col = quads.color[i]
+        stype = quads.shape_type[i]
+
+        if stype == ShapeType.Circle:
+            rad = min(b.w, b.h) * 0.5
+            if col != 0 && rad > 0.0:
+                pr = rad * s
+                cx = (b.x + rad) * s
+                cy = (b.y + rad) * s
+                vx0 = max(sc_x0, (cx - pr - 1.0) as i32)
+                vy0 = max(sc_y0, (cy - pr - 1.0) as i32)
+                vx1 = min(sc_x1, (cx + pr + 2.0) as i32)
+                vy1 = min(sc_y1, (cy + pr + 2.0) as i32)
+                if vx1 > vx0 && vy1 > vy0:
+                    c_idx = cache.circles.push(CircleCmd(
+                        cx: cx, cy: cy, r: pr, color: col,
+                        vx0: vx0, vy0: vy0, vx1: vx1, vy1: vy1
+                    ))
+                    cache.draw_cmds.push((CMD_CIRCLE << 30) | c_idx)
+        else if stype == ShapeType.Triangle:
+            if col != 0:
+                ax = quads.p_ax[i] * s
+                ay = quads.p_ay[i] * s
+                mut bx = quads.p_bx[i] * s
+                mut by = quads.p_by[i] * s
+                mut cx = quads.p_cx[i] * s
+                mut cy = quads.p_cy[i] * s
+                if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) < 0.0:
+                    bx, by, cx, cy = cx, cy, bx, by
+                ex0, ey0 = bx - ax, by - ay
+                ex1, ey1 = cx - bx, cy - by
+                ex2, ey2 = ax - cx, ay - cy
+                len0 = sqrt(ex0 * ex0 + ey0 * ey0)
+                len1 = sqrt(ex1 * ex1 + ey1 * ey1)
+                len2 = sqrt(ex2 * ex2 + ey2 * ey2)
+                if len0 > 0.0 && len1 > 0.0 && len2 > 0.0:
+                    inv0, inv1, inv2 = 1.0 / len0, 1.0 / len1, 1.0 / len2
+                    dx0, dy0 = -ey0 * inv0, ex0 * inv0
+                    dx1, dy1 = -ey1 * inv1, ex1 * inv1
+                    dx2, dy2 = -ey2 * inv2, ex2 * inv2
+                    # Edge equations evaluated at (0.5, 0.5)
+                    e0_orig = dx0 * (0.5 - ax) + dy0 * (0.5 - ay) + 0.5
+                    e1_orig = dx1 * (0.5 - bx) + dy1 * (0.5 - by) + 0.5
+                    e2_orig = dx2 * (0.5 - cx) + dy2 * (0.5 - cy) + 0.5
+                    tvx0 = max(sc_x0, ax.min(bx).min(cx) as i32)
+                    tvy0 = max(sc_y0, ay.min(by).min(cy) as i32)
+                    tvx1 = min(sc_x1, (ax.max(bx).max(cx) + 1.0) as i32)
+                    tvy1 = min(sc_y1, (ay.max(by).max(cy) + 1.0) as i32)
+                    if tvx1 > tvx0 && tvy1 > tvy0:
+                        t_idx = cache.tris.push(TriCmd(
+                            e0_origin: e0_orig, e1_origin: e1_orig, e2_origin: e2_orig,
+                            dx0: dx0, dy0: dy0, dx1: dx1, dy1: dy1, dx2: dx2, dy2: dy2,
+                            color: col, vx0: tvx0, vy0: tvy0, vx1: tvx1, vy1: tvy1
+                        ))
+                        cache.draw_cmds.push((CMD_TRI << 30) | t_idx)
+        else:
+            b_thick = quads.border_thickness[i]
+            b_col = quads.border_color[i]
+            is_grad: u8 = if stype == ShapeType.Gradient: 1 else: 0
+            if col != 0 || is_grad != 0 || (b_thick > 0.0 && b_col != 0):
+                r_idx = cache.rects.push(RectCmd(
+                    x0: b.x, y0: b.y, x1: b.x + b.w, y1: b.y + b.h,
+                    cx0: c_x0, cy0: c_y0, cx1: c_x1, cy1: c_y1,
+                    color: col,
+                    grad_color2: quads.grad_color2[i],
+                    grad_angle: quads.grad_angle[i],
+                    radius: quads.corner_radius[i].min(b.w * 0.5).min(b.h * 0.5) * s,
+                    border_thickness: b_thick * s,
+                    border_color: b_col,
+                    border_sides: quads.border_sides[i] as u8,
+                    is_gradient: is_grad,
+                    ..default
+                ))
+                cache.draw_cmds.push((CMD_RECT << 30) | r_idx)
+
+        # Pre-expand bitmap glyphs during layout/compile so rasterizer never touches `str` or `font_glyph`
+        txt = quads.text[i]
+        tlen = txt.len as i32
+        if tlen > 0:
+            f_scale = quads.font_scale[i]
+            eff_scale = f_scale * win_scale
+            t_col = quads.text_color[i]
+            tx = if col != 0: b.x + max(0.0, (b.w - (tlen * 8 * f_scale) as f32) * 0.5) else: b.x
+            ty = if col != 0: b.y + max(0.0, (b.h - (8 * f_scale) as f32) * 0.5) else: b.y
+            base_py = (ty * s) as i32
+            char_adv = 8 * eff_scale
+            if base_py + char_adv > sc_y0 && base_py < sc_y1:
+                base_px = (tx * s) as i32
+                gvy0 = max(base_py, sc_y0)
+                gvy1 = min(base_py + char_adv, sc_y1)
+                loop ch_i in 0..tlen:
+                    cpx = base_px + ch_i * char_adv
+                    gvx0 = max(cpx, sc_x0)
+                    gvx1 = min(cpx + char_adv, sc_x1)
+                    if gvx1 > gvx0:
+                        bmp = font_glyph(txt[ch_i] as i64)
+                        if bmp != 0:
+                            g_idx = cache.glyphs.push(GlyphCmd(
+                                px: cpx, py: base_py, scale: eff_scale,
+                                color: t_col, bitmap: bmp,
+                                vx0: gvx0, vy0: gvy0, vx1: gvx1, vy1: gvy1
+                            ))
+                            cache.draw_cmds.push((CMD_GLYPH << 30) | g_idx)
+
+    # Batch-clip all rects in a single guaranteed-SIMD pass
+    prep_rects_simd(cache.rects, s, fb_w, fb_h)
+
+# ------------------------------------------------------------------------------
+# 10. L1 Tile Rasterization Kernels (Zero FFI, Zero Per-Pixel Bounds Checks)
+# ------------------------------------------------------------------------------
+
+fn tile_fill_span(mut tile: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32):
+    if x0 == 0 && x1 == TILE_W:
+        simd loop x in (0 as i32)..(64 as i32):
+            tile[row_off + x] = col
+    else if x1 > x0:
+        span_len = x1 - x0
+        base = row_off + x0
+        simd loop x in (0 as i32)..span_len:
+            tile[base + x] = col
+
+fn raster_rect_tile(mut tile: mut [u32], tx0: i32, ty0: i32, rects: Table[RectCmd], idx: i32, win_scale: f32):
+    vx0 = max(rects.vx0[idx], tx0)
+    vy0 = max(rects.vy0[idx], ty0)
+    vx1 = min(rects.vx1[idx], tx0 + TILE_W)
+    vy1 = min(rects.vy1[idx], ty0 + TILE_H)
+    if vx1 <= vx0 || vy1 <= vy0:
         return
 
-    cx0 = quads.clip.x[i]
-    cy0 = quads.clip.y[i]
-    sc_x0 = max(clip.x0, (cx0 * s) as i32)
-    sc_y0 = max(clip.y0, (cy0 * s) as i32)
-    sc_x1 = min(clip.x1, ((cx0 + quads.clip.w[i]) * s) as i32)
-    sc_y1 = min(clip.y1, ((cy0 + quads.clip.h[i]) * s) as i32)
-    if sc_x1 <= sc_x0 || sc_y1 <= sc_y0:
+    lx0 = vx0 - tx0
+    lx1 = vx1 - tx0
+    ly0 = vy0 - ty0
+    ly1 = vy1 - ty0
+    col = rects.color[idx]
+    px0 = (rects.x0[idx] * win_scale) as i32
+    py0 = (rects.y0[idx] * win_scale) as i32
+    px1 = (rects.x1[idx] * win_scale) as i32
+    py1 = (rects.y1[idx] * win_scale) as i32
+
+    if rects.is_gradient[idx] != 0:
+        col2 = rects.grad_color2[idx]
+        angle = rects.grad_angle[idx]
+        if angle >= 45.0 && angle <= 135.0:
+            bw = max(1.0, (px1 - px0) as f32)
+            loop ly in ly0..ly1:
+                row_off = ly * TILE_W
+                loop lx in lx0..lx1:
+                    t = ((((tx0 + lx) - px0) as f32) / bw).clamp(0.0, 1.0)
+                    tile[row_off + lx] = blend_u32_fast(col2, col, (t * 256.0) as u32)
+        else:
+            bh = max(1.0, (py1 - py0) as f32)
+            loop ly in ly0..ly1:
+                t = ((((ty0 + ly) - py0) as f32) / bh).clamp(0.0, 1.0)
+                c = blend_u32_fast(col2, col, (t * 256.0) as u32)
+                tile_fill_span(tile, ly * TILE_W, lx0, lx1, c)
+    else if col != 0:
+        cr_f = rects.radius[idx]
+        cr = cr_f as i32
+        if cr <= 1:
+            # Fast path: opaque axis-aligned rectangle (SIMD scanline fill)
+            loop ly in ly0..ly1:
+                tile_fill_span(tile, ly * TILE_W, lx0, lx1, col)
+        else:
+            # Scanline chord-span rounded rectangle: 1 sqrt per corner scanline, SIMD interior fill
+            r_sq = cr_f * cr_f
+            top_lim = py0 + cr
+            bot_lim = py1 - cr
+            loop ly in ly0..ly1:
+                sy = ty0 + ly
+                row_off = ly * TILE_W
+                if sy >= top_lim && sy < bot_lim:
+                    tile_fill_span(tile, row_off, lx0, lx1, col)
+                else:
+                    dy = if sy < top_lim: (top_lim as f32) - ((sy as f32) + 0.5) else: ((sy as f32) + 0.5) - (bot_lim as f32)
+                    dy2 = dy * dy
+                    if dy2 < (cr_f + 0.5) * (cr_f + 0.5):
+                        chord = if dy2 < r_sq: sqrt(r_sq - dy2) else: 0.0
+                        inner_x0 = (px0 + cr) - (chord as i32)
+                        inner_x1 = (px1 - cr) + (chord as i32)
+                        # SIMD-fill opaque interior span
+                        sx0 = max(lx0, inner_x0 - tx0)
+                        sx1 = min(lx1, inner_x1 - tx0)
+                        if sx1 > sx0:
+                            tile_fill_span(tile, row_off, sx0, sx1, col)
+                        # Blend only the 2 outer AA edge pixels
+                        left_aa = inner_x0 - 1 - tx0
+                        if left_aa >= lx0 && left_aa < lx1:
+                            dx = ((px0 + cr) as f32) - (((tx0 + left_aa) as f32) + 0.5)
+                            cov = (cr_f - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0)
+                            if cov > 0.0:
+                                tile[row_off + left_aa] = blend_u32_fast(col, tile[row_off + left_aa], (cov * 256.0) as u32)
+                        right_aa = inner_x1 - tx0
+                        if right_aa >= lx0 && right_aa < lx1:
+                            dx = (((tx0 + right_aa) as f32) + 0.5) - ((px1 - cr) as f32)
+                            cov = (cr_f - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0)
+                            if cov > 0.0:
+                                tile[row_off + right_aa] = blend_u32_fast(col, tile[row_off + right_aa], (cov * 256.0) as u32)
+
+    # Border strokes (SIMD scanline fills)
+    b_thick = rects.border_thickness[idx]
+    b_col = rects.border_color[idx]
+    if b_thick > 0.0 && b_col != 0:
+        pt = max(1, b_thick as i32)
+        sides = rects.border_sides[idx]
+        if (sides & (BorderSide.Top as u8)) != 0:
+            by1 = min(ly1, (py0 + pt) - ty0)
+            if by1 > ly0:
+                loop ly in ly0..by1:
+                    tile_fill_span(tile, ly * TILE_W, lx0, lx1, b_col)
+        if (sides & (BorderSide.Bottom as u8)) != 0:
+            by0 = max(ly0, (py1 - pt) - ty0)
+            if ly1 > by0:
+                loop ly in by0..ly1:
+                    tile_fill_span(tile, ly * TILE_W, lx0, lx1, b_col)
+        if (sides & (BorderSide.Left as u8)) != 0:
+            bx1 = min(lx1, (px0 + pt) - tx0)
+            if bx1 > lx0:
+                loop ly in ly0..ly1:
+                    tile_fill_span(tile, ly * TILE_W, lx0, bx1, b_col)
+        if (sides & (BorderSide.Right as u8)) != 0:
+            bx0 = max(lx0, (px1 - pt) - tx0)
+            if lx1 > bx0:
+                loop ly in ly0..ly1:
+                    tile_fill_span(tile, ly * TILE_W, bx0, lx1, b_col)
+
+# Scanline chord-span circle rasterizer: O(r) sqrt instead of O(r^2)
+fn raster_circle_tile(mut tile: mut [u32], tx0: i32, ty0: i32, circles: Table[CircleCmd], idx: i32):
+    vx0 = max(circles.vx0[idx], tx0)
+    vy0 = max(circles.vy0[idx], ty0)
+    vx1 = min(circles.vx1[idx], tx0 + TILE_W)
+    vy1 = min(circles.vy1[idx], ty0 + TILE_H)
+    if vx1 <= vx0 || vy1 <= vy0:
         return
 
-    vx0 = max(px0, sc_x0)
-    vy0 = max(py0, sc_y0)
-    vx1 = min(px0 + pw, sc_x1)
-    vy1 = min(py0 + ph, sc_y1)
-    col = quads.color[i]
-    stype = quads.shape_type[i]
+    cx = circles.cx[idx]
+    cy = circles.cy[idx]
+    r = circles.r[idx]
+    col = circles.color[idx]
+    r_sq = r * r
+    r_outer_sq = (r + 0.5) * (r + 0.5)
+    lx0 = vx0 - tx0
+    lx1 = vx1 - tx0
+    ly0 = vy0 - ty0
+    ly1 = vy1 - ty0
 
-    if stype == ShapeType.Circle:
-        rad = min(bounds.w, bounds.h) * 0.5
-        if col != 0 && rad > 0.0 && vx1 > vx0 && vy1 > vy0:
-            pr = rad * s
-            cx, cy = (bounds.x + rad) * s, (bounds.y + rad) * s
-            r_outer_sq = (pr + 0.5) * (pr + 0.5)
-            loop y in vy0..vy1:
-                dy = (y as f32) + 0.5 - cy
-                dy2 = dy * dy
-                if dy2 <= r_outer_sq:
-                    loop x in vx0..vx1:
-                        dx = (x as f32) + 0.5 - cx
-                        cov = pr - sqrt(dx * dx + dy2) + 0.5
-                        if cov >= 1.0:
-                            win.set_pixel(x, y, col)
-                        else if cov > 0.0:
-                            win.set_pixel(x, y, blend_color(col, bg_color, cov))
-    else if stype == ShapeType.Triangle:
-        if col != 0:
-            p_ax, p_ay = quads.p_ax[i] * s, quads.p_ay[i] * s
-            mut p_bx, mut p_by = quads.p_bx[i] * s, quads.p_by[i] * s
-            mut p_cx, mut p_cy = quads.p_cx[i] * s, quads.p_cy[i] * s
-            if (p_bx - p_ax) * (p_cy - p_ay) - (p_by - p_ay) * (p_cx - p_ax) < 0.0:
-                p_bx, p_by, p_cx, p_cy = p_cx, p_cy, p_bx, p_by
+    loop ly in ly0..ly1:
+        sy = (ty0 + ly) as f32
+        dy = sy + 0.5 - cy
+        dy2 = dy * dy
+        if dy2 <= r_outer_sq:
+            row_off = ly * TILE_W
+            chord = if dy2 < r_sq: sqrt(r_sq - dy2) else: 0.0
+            ix0 = ((cx - chord) as i32) + 1
+            ix1 = (cx + chord) as i32
+            sx0 = max(lx0, ix0 - tx0)
+            sx1 = min(lx1, ix1 - tx0)
+            if sx1 > sx0:
+                tile_fill_span(tile, row_off, sx0, sx1, col)
+            # Blend outer 2 AA pixels on left and right edges
+            loop ex in (ix0 - 2)..(ix0 + 1):
+                lx = ex - tx0
+                if lx >= lx0 && lx < lx1 && (lx < sx0 || lx >= sx1):
+                    dx = (ex as f32) + 0.5 - cx
+                    cov = (r - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0)
+                    if cov > 0.0:
+                        tile[row_off + lx] = blend_u32_fast(col, tile[row_off + lx], (cov * 256.0) as u32)
+            loop ex in ix1..(ix1 + 3):
+                lx = ex - tx0
+                if lx >= lx0 && lx < lx1 && (lx < sx0 || lx >= sx1):
+                    dx = (ex as f32) + 0.5 - cx
+                    cov = (r - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0)
+                    if cov > 0.0:
+                        tile[row_off + lx] = blend_u32_fast(col, tile[row_off + lx], (cov * 256.0) as u32)
 
-            dx0, dy0 = p_bx - p_ax, p_by - p_ay
-            dx1, dy1 = p_cx - p_bx, p_cy - p_by
-            dx2, dy2 = p_ax - p_cx, p_ay - p_cy
-            len0, len1, len2 = sqrt(dx0 * dx0 + dy0 * dy0), sqrt(dx1 * dx1 + dy1 * dy1), sqrt(dx2 * dx2 + dy2 * dy2)
-            if len0 > 0.0 && len1 > 0.0 && len2 > 0.0:
-                inv0, inv1, inv2 = 1.0 / len0, 1.0 / len1, 1.0 / len2
-                tvx0 = max(p_ax.min(p_bx).min(p_cx) as i32, sc_x0)
-                tvy0 = max(p_ay.min(p_by).min(p_cy) as i32, sc_y0)
-                tvx1 = min((p_ax.max(p_bx).max(p_cx) + 1.0) as i32, sc_x1)
-                tvy1 = min((p_ay.max(p_by).max(p_cy) + 1.0) as i32, sc_y1)
-                loop y in tvy0..tvy1:
-                    py = (y as f32) + 0.5
-                    loop x in tvx0..tvx1:
-                        px = (x as f32) + 0.5
-                        d0 = ((dx0 * (py - p_ay) - dy0 * (px - p_ax)) * inv0 + 0.5).clamp(0.0, 1.0)
-                        d1 = ((dx1 * (py - p_by) - dy1 * (px - p_bx)) * inv1 + 0.5).clamp(0.0, 1.0)
-                        d2 = ((dx2 * (py - p_cy) - dy2 * (px - p_cx)) * inv2 + 0.5).clamp(0.0, 1.0)
-                        cov = d0 * d1 * d2
-                        if cov >= 1.0:
-                            win.set_pixel(x, y, col)
-                        else if cov > 0.0:
-                            win.set_pixel(x, y, blend_color(col, bg_color, cov))
-    else if stype == ShapeType.Gradient:
-        if vx0 < vx1 && vy0 < vy1:
-            col1 = quads.grad_color2[i]
-            angle = quads.grad_angle[i]
-            if angle >= 45.0 && angle <= 135.0:
-                bw = bounds.w * s
-                loop x in vx0..vx1:
-                    t = if bw > 0.0: (((x - px0) as f32) / bw).clamp(0.0, 1.0) else: 0.0
-                    win.fill_rect(x, vy0, 1, vy1 - vy0, blend_color(col1, col, t))
-            else:
-                bh = bounds.h * s
-                loop y in vy0..vy1:
-                    t = if bh > 0.0: (((y - py0) as f32) / bh).clamp(0.0, 1.0) else: 0.0
-                    win.fill_rect(vx0, y, vx1 - vx0, 1, blend_color(col1, col, t))
-    else:
-        if col != 0 && vx1 > vx0 && vy1 > vy0:
-            cr = (quads.corner_radius[i].min(bounds.w * 0.5).min(bounds.h * 0.5) * s) as i32
-            if cr <= 1:
-                win.fill_rect(vx0, vy0, vx1 - vx0, vy1 - vy0, col)
-            else:
-                my0 = max(py0 + cr, sc_y0)
-                my1 = min(py0 + ph - cr, sc_y1)
-                if my1 > my0:
-                    win.fill_rect(vx0, my0, vx1 - vx0, my1 - my0, col)
-                mx0 = max(px0 + cr, sc_x0)
-                mx1 = min(px0 + pw - cr, sc_x1)
-                if mx1 > mx0:
-                    ty1 = min(py0 + cr, sc_y1)
-                    if ty1 > vy0:
-                        win.fill_rect(mx0, vy0, mx1 - mx0, ty1 - vy0, col)
-                    by0 = max(py0 + ph - cr, sc_y0)
-                    if vy1 > by0:
-                        win.fill_rect(mx0, by0, mx1 - mx0, vy1 - by0, col)
-                need_top = py0 < sc_y1 && py0 + cr > sc_y0
-                need_bot = py0 + ph - cr < sc_y1 && py0 + ph > sc_y0
-                if need_top || need_bot:
-                    cr_f = cr as f32
-                    loop iy in 0..cr:
-                        top_y = py0 + iy
-                        bot_y = py0 + ph - 1 - iy
-                        draw_top = top_y >= sc_y0 && top_y < sc_y1
-                        draw_bot = bot_y >= sc_y0 && bot_y < sc_y1
-                        if draw_top || draw_bot:
-                            dy = ((cr - 1 - iy) as f32) + 0.5
-                            dy2 = dy * dy
-                            loop ix in 0..cr:
-                                dx = ((cr - 1 - ix) as f32) + 0.5
-                                cov = cr_f - sqrt(dx * dx + dy2) + 0.5
-                                if cov > 0.0:
-                                    c = if cov >= 1.0: col else: blend_color(col, bg_color, cov)
-                                    lx = px0 + ix
-                                    rx = px0 + pw - 1 - ix
-                                    if draw_top:
-                                        if lx >= sc_x0 && lx < sc_x1:
-                                            win.set_pixel(lx, top_y, c)
-                                        if rx >= sc_x0 && rx < sc_x1:
-                                            win.set_pixel(rx, top_y, c)
-                                    if draw_bot:
-                                        if lx >= sc_x0 && lx < sc_x1:
-                                            win.set_pixel(lx, bot_y, c)
-                                        if rx >= sc_x0 && rx < sc_x1:
-                                            win.set_pixel(rx, bot_y, c)
-        b_thick = quads.border_thickness[i]
-        b_col = quads.border_color[i]
-        if b_thick > 0.0 && b_col != 0:
-            pt = max(1, (b_thick * s) as i32)
-            sides = quads.border_sides[i]
-            if sides.has(BorderSide.Top):
-                b_y1 = min(py0 + pt, sc_y1)
-                if vx1 > vx0 && b_y1 > vy0:
-                    win.fill_rect(vx0, vy0, vx1 - vx0, b_y1 - vy0, b_col)
-            if sides.has(BorderSide.Bottom):
-                b_y0 = max(py0 + ph - pt, sc_y0)
-                if vx1 > vx0 && vy1 > b_y0:
-                    win.fill_rect(vx0, b_y0, vx1 - vx0, vy1 - b_y0, b_col)
-            if sides.has(BorderSide.Left):
-                b_x1 = min(px0 + pt, sc_x1)
-                if b_x1 > vx0 && vy1 > vy0:
-                    win.fill_rect(vx0, vy0, b_x1 - vx0, vy1 - vy0, b_col)
-            if sides.has(BorderSide.Right):
-                b_x0 = max(px0 + pw - pt, sc_x0)
-                if vx1 > b_x0 && vy1 > vy0:
-                    win.fill_rect(b_x0, vy0, vx1 - b_x0, vy1 - vy0, b_col)
-
-    txt = quads.text[i]
-    tlen = txt.len as i32
-    if tlen > 0:
-        f_scale = quads.font_scale[i]
-        eff_scale = f_scale * win_scale
-        t_col = quads.text_color[i]
-        tx = if col != 0: bounds.x + max(0.0, (bounds.w - (tlen * 8 * f_scale) as f32) * 0.5) else: bounds.x
-        ty = if col != 0: bounds.y + max(0.0, (bounds.h - (8 * f_scale) as f32) * 0.5) else: bounds.y
-        base_py = (ty * s) as i32
-        if base_py + 8 * eff_scale <= sc_y0 || base_py >= sc_y1:
-            return
-        base_px = (tx * s) as i32
-        char_adv = 8 * eff_scale
-        loop ch_i in 0..tlen:
-            char_px0 = base_px + ch_i * char_adv
-            if char_px0 + char_adv > sc_x0 && char_px0 < sc_x1:
-                glyph = font_glyph(txt[ch_i] as i64)
-                if glyph != 0:
-                    loop r in 0..8:
-                        row_byte = (glyph >> ((r * 8) as u64)) & 255
-                        if row_byte != 0:
-                            row_sy = base_py + r * eff_scale
-                            if row_sy + eff_scale > sc_y0 && row_sy < sc_y1:
-                                if eff_scale == 1:
-                                    loop c_idx in 0..8:
-                                        if ((row_byte >> ((7 - c_idx) as u64)) & 1) != 0:
-                                            sx = char_px0 + c_idx
-                                            if sx >= sc_x0 && sx < sc_x1:
-                                                win.set_pixel(sx, row_sy, t_col)
-                                else:
-                                    ry0 = max(row_sy, sc_y0)
-                                    ry1 = min(row_sy + eff_scale, sc_y1)
-                                    loop c_idx in 0..8:
-                                        if ((row_byte >> ((7 - c_idx) as u64)) & 1) != 0:
-                                            sx = char_px0 + c_idx * eff_scale
-                                            rx0 = max(sx, sc_x0)
-                                            rx1 = min(sx + eff_scale, sc_x1)
-                                            if rx1 > rx0:
-                                                win.fill_rect(rx0, ry0, rx1 - rx0, ry1 - ry0, t_col)
-
-fn render_quad_band(win: Window, quads: Table[Quad], i: i32, band_y0: f32, band_y1: f32, bg_color: u32):
-    fb_w = win.scaled_width()
-    fb_h = win.scaled_height()
-    if fb_w <= 0 || fb_h <= 0:
+# Pineda incremental SIMD triangle rasterizer (zero sqrt/div in inner loop, zero scalar tail)
+fn raster_tri_tile(mut tile: mut [u32], tx0: i32, ty0: i32, tris: Table[TriCmd], idx: i32):
+    vx0 = max(tris.vx0[idx], tx0)
+    vy0 = max(tris.vy0[idx], ty0)
+    vx1 = min(tris.vx1[idx], tx0 + TILE_W)
+    vy1 = min(tris.vy1[idx], ty0 + TILE_H)
+    if vx1 <= vx0 || vy1 <= vy0:
         return
-    win_scale = win.scale_factor()
-    s = win_scale as f32
-    cy0 = max(0, (band_y0 * s) as i32)
-    cy1 = min(fb_h, (band_y1 * s) as i32)
-    if cy1 > cy0:
-        render_quad_fb(win, win_scale, quads, i, Scissor(0, cy0, fb_w, cy1), bg_color)
 
-fn render_frame(win: Window, quads: Table[Quad], bg_color: u32):
-    fb_w = win.scaled_width()
-    fb_h = win.scaled_height()
-    if fb_w <= 0 || fb_h <= 0:
+    dx0 = tris.dx0[idx]
+    dy0 = tris.dy0[idx]
+    dx1 = tris.dx1[idx]
+    dy1 = tris.dy1[idx]
+    dx2 = tris.dx2[idx]
+    dy2 = tris.dy2[idx]
+    col = tris.color[idx]
+    txf = tx0 as f32
+    ly0 = vy0 - ty0
+    ly1 = vy1 - ty0
+    sy0 = vy0 as f32
+
+    mut r0 = fma(txf, dx0, fma(sy0, dy0, tris.e0_origin[idx]))
+    mut r1 = fma(txf, dx1, fma(sy0, dy1, tris.e1_origin[idx]))
+    mut r2 = fma(txf, dx2, fma(sy0, dy2, tris.e2_origin[idx]))
+
+    loop ly in ly0..ly1:
+        row_off = ly * TILE_W
+        simd loop x in (0 as i32)..(64 as i32):
+            xf = x as f32
+            c0 = fma(xf, dx0, r0).clamp(0.0, 1.0)
+            c1 = fma(xf, dx1, r1).clamp(0.0, 1.0)
+            c2 = fma(xf, dx2, r2).clamp(0.0, 1.0)
+            cov = c0 * c1 * c2
+            a = (cov * 256.0) as u32
+            bg = tile[row_off + x]
+            tile[row_off + x] = blend_u32_fast(col, bg, a)
+        r0 += dy0
+        r1 += dy1
+        r2 += dy2
+
+# Pre-expanded bitmap glyph rasterizer (zero str or font_glyph lookups)
+fn raster_glyph_tile(mut tile: mut [u32], tx0: i32, ty0: i32, glyphs: Table[GlyphCmd], idx: i32):
+    vx0 = max(glyphs.vx0[idx], tx0)
+    vy0 = max(glyphs.vy0[idx], ty0)
+    vx1 = min(glyphs.vx1[idx], tx0 + TILE_W)
+    vy1 = min(glyphs.vy1[idx], ty0 + TILE_H)
+    if vx1 <= vx0 || vy1 <= vy0:
         return
-    win_scale = win.scale_factor()
-    full_clip = Scissor(0, 0, fb_w, fb_h)
-    loop i in 0..(quads.count as i32):
-        render_quad_fb(win, win_scale, quads, i, full_clip, bg_color)
 
-fn render_frame_parallel(win: Window, quads: Table[Quad], bg_color: u32, band_height: i32):
-    fb_w = win.scaled_width()
-    fb_h = win.scaled_height()
-    if fb_w <= 0 || fb_h <= 0:
-        return
-    win_scale = win.scale_factor()
-    bh = if band_height < 1: 32 else: band_height * win_scale
-    num_bands = (fb_h + bh - 1) / bh
-    par loop band in 0..num_bands:
-        by0 = band * bh
-        by1 = min(fb_h, by0 + bh)
-        band_clip = Scissor(0, by0, fb_w, by1)
-        loop i in 0..(quads.count as i32):
-            render_quad_fb(win, win_scale, quads, i, band_clip, bg_color)
+    gpx = glyphs.px[idx]
+    gpy = glyphs.py[idx]
+    sc = glyphs.scale[idx]
+    col = glyphs.color[idx]
+    bmp = glyphs.bitmap[idx]
 
-fn render_frame_cached(win: Window, quads: Table[Quad], bg_color: u32, mut cache: RenderCache) -> bool:
+    loop r in 0..8:
+        row_byte = (bmp >> ((r * 8) as u64)) & 255
+        if row_byte != 0:
+            row_sy = gpy + r * sc
+            ry0 = max(row_sy, vy0)
+            ry1 = min(row_sy + sc, vy1)
+            if ry1 > ry0:
+                if sc == 1:
+                    row_off = (ry0 - ty0) * TILE_W
+                    loop c_idx in 0..8:
+                        if ((row_byte >> ((7 - c_idx) as u64)) & 1) != 0:
+                            sx = gpx + c_idx
+                            if sx >= vx0 && sx < vx1:
+                                tile[row_off + (sx - tx0)] = col
+                else:
+                    loop c_idx in 0..8:
+                        if ((row_byte >> ((7 - c_idx) as u64)) & 1) != 0:
+                            sx = gpx + c_idx * sc
+                            rx0 = max(sx, vx0)
+                            rx1 = min(sx + sc, vx1)
+                            if rx1 > rx0:
+                                lx0 = rx0 - tx0
+                                lx1 = rx1 - tx0
+                                loop sy in ry0..ry1:
+                                    tile_fill_span(tile, (sy - ty0) * TILE_W, lx0, lx1, col)
+
+# ------------------------------------------------------------------------------
+# 11. Frame Entry Points (Dirty-Tile Bitset + Binning + L1 Tile Flush)
+# ------------------------------------------------------------------------------
+
+fn render_frame_cached(mut win: Window, quads: Table[Quad], bg_color: u32, mut cache: RenderCache) -> bool:
     fb_w = win.scaled_width()
     fb_h = win.scaled_height()
     if fb_w <= 0 || fb_h <= 0:
@@ -894,16 +1178,19 @@ fn render_frame_cached(win: Window, quads: Table[Quad], bg_color: u32, mut cache
     win_scale = win.scale_factor()
     s = win_scale as f32
 
-    cols = (fb_w + 63) / 64
-    rows = (fb_h + 63) / 64
+    cols = (fb_w + TILE_W - 1) >> TILE_W_SHIFT
+    rows = (fb_h + TILE_H - 1) >> TILE_H_SHIFT
     tile_count = cols * rows
-    if tile_count > (cache.curr_hashes.len as i32):
-        win.clear(bg_color)
-        full_clip = Scissor(0, 0, fb_w, fb_h)
-        loop i in 0..(quads.count as i32):
-            render_quad_fb(win, win_scale, quads, i, full_clip, bg_color)
-        win.present()
-        return true
+
+    # Grow per-tile cache arrays lazily on resize (amortized O(1))
+    loop (cache.curr_hashes.len as i32) < tile_count:
+        cache.prev_hashes.push(0)
+        cache.curr_hashes.push(0)
+        cache.bucket_counts.push(0)
+        cache.bucket_offsets.push(0)
+    bit_words = (tile_count + 63) / 64
+    loop (cache.dirty_bits.len as i32) < bit_words:
+        cache.dirty_bits.push(0)
 
     if cache.width != fb_w || cache.height != fb_h:
         cache.width = fb_w
@@ -912,84 +1199,195 @@ fn render_frame_cached(win: Window, quads: Table[Quad], bg_color: u32, mut cache
         cache.rows = rows
         cache.force_full = true
 
+    # Step 1: Decompose quads into homogeneous primitive tables + pre-clipped bounds
+    compile_quads_to_scene(quads, win_scale, fb_w, fb_h, cache)
+
+    # Step 2: Hash every visible primitive into overlapping 64x16 tiles
     seed: i64 = (bg_color as i64) ^ 2654435761
     loop t in 0..tile_count:
         cache.curr_hashes[t] = seed
+        cache.bucket_counts[t] = 0
 
-    loop i in 0..(quads.count as i32):
-        b = quads.rect[i]
-        px0 = (b.x * s) as i32
-        py0 = (b.y * s) as i32
-        px1 = ((b.x + b.w) * s) as i32
-        py1 = ((b.y + b.h) * s) as i32
-        cx0 = (quads.clip.x[i] * s) as i32
-        cy0 = (quads.clip.y[i] * s) as i32
-        cx1 = ((quads.clip.x[i] + quads.clip.w[i]) * s) as i32
-        cy1 = ((quads.clip.y[i] + quads.clip.h[i]) * s) as i32
-        qx0 = max(0, max(px0, cx0))
-        qy0 = max(0, max(py0, cy0))
-        qx1 = min(fb_w, min(px1, cx1))
-        qy1 = min(fb_h, min(py1, cy1))
-        if qx1 > qx0 && qy1 > qy0:
-            mut h: i64 = 2166136261
-            h = (h ^ (px0 as i64)) *% 1099511628211
-            h = (h ^ (py0 as i64)) *% 1099511628211
-            h = (h ^ (px1 as i64)) *% 1099511628211
-            h = (h ^ (py1 as i64)) *% 1099511628211
-            h = (h ^ (quads.color[i] as i64)) *% 1099511628211
-            h = (h ^ ((quads.shape_type[i] as i32) as i64)) *% 1099511628211
-            txt = quads.text[i]
-            tlen = txt.len as i32
-            if tlen > 0:
-                h = (h ^ (tlen as i64)) *% 1099511628211
-                h = (h ^ (quads.text_color[i] as i64)) *% 1099511628211
-                h = (h ^ (txt[0] as i64)) *% 1099511628211
-                h = (h ^ (txt[tlen - 1] as i64)) *% 1099511628211
+    cmd_count = cache.draw_cmds.len as i32
+    loop ci in 0..cmd_count:
+        tag = cache.draw_cmds[ci]
+        kind = tag >> 30
+        idx = (tag & CMD_IDX_MASK) as i32
+        mut vx0 = 0
+        mut vy0 = 0
+        mut vx1 = 0
+        mut vy1 = 0
+        mut h: i64 = 2166136261
+        if kind == CMD_RECT:
+            vx0 = cache.rects.vx0[idx]
+            vy0 = cache.rects.vy0[idx]
+            vx1 = cache.rects.vx1[idx]
+            vy1 = cache.rects.vy1[idx]
+            h = (h ^ (cache.rects.color[idx] as i64)) *% 1099511628211
+            h = (h ^ (cache.rects.border_color[idx] as i64)) *% 1099511628211
+            h = (h ^ ((cache.rects.radius[idx] as i32) as i64)) *% 1099511628211
+        else if kind == CMD_CIRCLE:
+            vx0 = cache.circles.vx0[idx]
+            vy0 = cache.circles.vy0[idx]
+            vx1 = cache.circles.vx1[idx]
+            vy1 = cache.circles.vy1[idx]
+            h = (h ^ (cache.circles.color[idx] as i64)) *% 1099511628211
+            h = (h ^ ((cache.circles.r[idx] as i32) as i64)) *% 1099511628211
+        else if kind == CMD_TRI:
+            vx0 = cache.tris.vx0[idx]
+            vy0 = cache.tris.vy0[idx]
+            vx1 = cache.tris.vx1[idx]
+            vy1 = cache.tris.vy1[idx]
+            h = (h ^ (cache.tris.color[idx] as i64)) *% 1099511628211
+        else:
+            vx0 = cache.glyphs.vx0[idx]
+            vy0 = cache.glyphs.vy0[idx]
+            vx1 = cache.glyphs.vx1[idx]
+            vy1 = cache.glyphs.vy1[idx]
+            h = (h ^ (cache.glyphs.color[idx] as i64)) *% 1099511628211
+            h = (h ^ (cache.glyphs.bitmap[idx] as i64)) *% 1099511628211
 
-            tx0 = qx0 / 64
-            ty0 = qy0 / 64
-            tx1 = (qx1 - 1) / 64
-            ty1 = (qy1 - 1) / 64
+        if vx1 > vx0 && vy1 > vy0:
+            h = (h ^ (vx0 as i64)) *% 1099511628211
+            h = (h ^ (vy0 as i64)) *% 1099511628211
+            h = (h ^ (vx1 as i64)) *% 1099511628211
+            h = (h ^ (vy1 as i64)) *% 1099511628211
+            tx0 = vx0 >> TILE_W_SHIFT
+            ty0 = vy0 >> TILE_H_SHIFT
+            tx1 = (vx1 - 1) >> TILE_W_SHIFT
+            ty1 = (vy1 - 1) >> TILE_H_SHIFT
             loop ty in ty0..(ty1 + 1):
                 row_off = ty * cols
                 loop tx in tx0..(tx1 + 1):
-                    idx = row_off + tx
-                    cache.curr_hashes[idx] = (cache.curr_hashes[idx] ^ h) *% 1099511628211
+                    t_idx = row_off + tx
+                    cache.curr_hashes[t_idx] = (cache.curr_hashes[t_idx] ^ h) *% 1099511628211
 
-    mut dx0 = cols
-    mut dy0 = rows
-    mut dx1 = 0
-    mut dy1 = 0
+    # Step 3: Build per-tile dirty bitset (skip clean tiles completely)
+    loop w in 0..bit_words:
+        cache.dirty_bits[w] = 0
     mut dirty_tiles = 0
-    loop ty in 0..rows:
-        row_off = ty * cols
-        loop tx in 0..cols:
-            idx = row_off + tx
-            if cache.force_full || cache.curr_hashes[idx] != cache.prev_hashes[idx]:
-                dirty_tiles += 1
-                if tx < dx0:
-                    dx0 = tx
-                if ty < dy0:
-                    dy0 = ty
-                if tx + 1 > dx1:
-                    dx1 = tx + 1
-                if ty + 1 > dy1:
-                    dy1 = ty + 1
-            cache.prev_hashes[idx] = cache.curr_hashes[idx]
+    loop t in 0..tile_count:
+        ch = cache.curr_hashes[t]
+        if cache.force_full || ch != cache.prev_hashes[t]:
+            dirty_tiles += 1
+            w = t >> 6
+            bit = (t & 63) as u64
+            cache.dirty_bits[w] = cache.dirty_bits[w] | ((1 as u64) << bit)
+        cache.prev_hashes[t] = ch
 
     cache.force_full = false
     if dirty_tiles == 0:
         return false
 
-    rx0 = dx0 * 64
-    ry0 = dy0 * 64
-    rx1 = min(fb_w, dx1 * 64)
-    ry1 = min(fb_h, dy1 * 64)
-    dirty_w = rx1 - rx0
-    dirty_h = ry1 - ry0
-    win.fill_rect(rx0, ry0, dirty_w, dirty_h, bg_color)
-    dirty_clip = Scissor(rx0, ry0, rx1, ry1)
-    loop i in 0..(quads.count as i32):
-        render_quad_fb(win, win_scale, quads, i, dirty_clip, bg_color)
-    win.present_rect(rx0, ry0, dirty_w, dirty_h)
+    # Step 4: Bin primitive indices strictly into dirty tiles (2-pass counting sort)
+    loop ci in 0..cmd_count:
+        tag = cache.draw_cmds[ci]
+        kind = tag >> 30
+        idx = (tag & CMD_IDX_MASK) as i32
+        vx0 = if kind == CMD_RECT: cache.rects.vx0[idx] else if kind == CMD_CIRCLE: cache.circles.vx0[idx] else if kind == CMD_TRI: cache.tris.vx0[idx] else: cache.glyphs.vx0[idx]
+        vy0 = if kind == CMD_RECT: cache.rects.vy0[idx] else if kind == CMD_CIRCLE: cache.circles.vy0[idx] else if kind == CMD_TRI: cache.tris.vy0[idx] else: cache.glyphs.vy0[idx]
+        vx1 = if kind == CMD_RECT: cache.rects.vx1[idx] else if kind == CMD_CIRCLE: cache.circles.vx1[idx] else if kind == CMD_TRI: cache.tris.vx1[idx] else: cache.glyphs.vx1[idx]
+        vy1 = if kind == CMD_RECT: cache.rects.vy1[idx] else if kind == CMD_CIRCLE: cache.circles.vy1[idx] else if kind == CMD_TRI: cache.tris.vy1[idx] else: cache.glyphs.vy1[idx]
+        if vx1 > vx0 && vy1 > vy0:
+            tx0 = vx0 >> TILE_W_SHIFT
+            ty0 = vy0 >> TILE_H_SHIFT
+            tx1 = (vx1 - 1) >> TILE_W_SHIFT
+            ty1 = (vy1 - 1) >> TILE_H_SHIFT
+            loop ty in ty0..(ty1 + 1):
+                row_off = ty * cols
+                loop tx in tx0..(tx1 + 1):
+                    t_idx = row_off + tx
+                    if ((cache.dirty_bits[t_idx >> 6] >> ((t_idx & 63) as u64)) & 1) != 0:
+                        cache.bucket_counts[t_idx] += 1
+
+    mut total_binned = 0
+    loop t in 0..tile_count:
+        cache.bucket_offsets[t] = total_binned
+        total_binned += cache.bucket_counts[t]
+        cache.bucket_counts[t] = 0
+
+    loop (cache.bucket_cmds.len as i32) < total_binned:
+        cache.bucket_cmds.push(0)
+
+    loop ci in 0..cmd_count:
+        tag = cache.draw_cmds[ci]
+        kind = tag >> 30
+        idx = (tag & CMD_IDX_MASK) as i32
+        vx0 = if kind == CMD_RECT: cache.rects.vx0[idx] else if kind == CMD_CIRCLE: cache.circles.vx0[idx] else if kind == CMD_TRI: cache.tris.vx0[idx] else: cache.glyphs.vx0[idx]
+        vy0 = if kind == CMD_RECT: cache.rects.vy0[idx] else if kind == CMD_CIRCLE: cache.circles.vy0[idx] else if kind == CMD_TRI: cache.tris.vy0[idx] else: cache.glyphs.vy0[idx]
+        vx1 = if kind == CMD_RECT: cache.rects.vx1[idx] else if kind == CMD_CIRCLE: cache.circles.vx1[idx] else if kind == CMD_TRI: cache.tris.vx1[idx] else: cache.glyphs.vx1[idx]
+        vy1 = if kind == CMD_RECT: cache.rects.vy1[idx] else if kind == CMD_CIRCLE: cache.circles.vy1[idx] else if kind == CMD_TRI: cache.tris.vy1[idx] else: cache.glyphs.vy1[idx]
+        if vx1 > vx0 && vy1 > vy0:
+            tx0 = vx0 >> TILE_W_SHIFT
+            ty0 = vy0 >> TILE_H_SHIFT
+            tx1 = (vx1 - 1) >> TILE_W_SHIFT
+            ty1 = (vy1 - 1) >> TILE_H_SHIFT
+            loop ty in ty0..(ty1 + 1):
+                row_off = ty * cols
+                loop tx in tx0..(tx1 + 1):
+                    t_idx = row_off + tx
+                    if ((cache.dirty_bits[t_idx >> 6] >> ((t_idx & 63) as u64)) & 1) != 0:
+                        pos = cache.bucket_offsets[t_idx] + cache.bucket_counts[t_idx]
+                        cache.bucket_cmds[pos] = tag
+                        cache.bucket_counts[t_idx] += 1
+
+    # Step 5: Rasterize each dirty tile strictly in L1 ([u32, 1024]) and blit once to framebuffer
+    @align(64)
+    mut tile: [u32, 1024] = splat(0)
+    cache.damage_rects.clear()
+
+    with win.framebuffer_slice() as fb:
+        loop ty in 0..rows:
+            tile_y0 = ty << TILE_H_SHIFT
+            copy_h = min(TILE_H, fb_h - tile_y0)
+            row_base = ty * cols
+            loop tx in 0..cols:
+                t_idx = row_base + tx
+                if ((cache.dirty_bits[t_idx >> 6] >> ((t_idx & 63) as u64)) & 1) == 0:
+                    continue
+
+                tile_x0 = tx << TILE_W_SHIFT
+                copy_w = min(TILE_W, fb_w - tile_x0)
+
+                # Clear 4 KB L1 tile buffer in a single SIMD burst
+                simd loop p in (0 as i32)..(1024 as i32):
+                    tile[p] = bg_color
+
+                # Draw all primitives binned into this tile strictly inside L1
+                b_start = cache.bucket_offsets[t_idx]
+                b_end = b_start + cache.bucket_counts[t_idx]
+                loop bi in b_start..b_end:
+                    tag = cache.bucket_cmds[bi]
+                    kind = tag >> 30
+                    p_idx = (tag & CMD_IDX_MASK) as i32
+                    if kind == CMD_RECT:
+                        raster_rect_tile(tile.as_mut_slice(), tile_x0, tile_y0, cache.rects, p_idx, s)
+                    else if kind == CMD_CIRCLE:
+                        raster_circle_tile(tile.as_mut_slice(), tile_x0, tile_y0, cache.circles, p_idx)
+                    else if kind == CMD_TRI:
+                        raster_tri_tile(tile.as_mut_slice(), tile_x0, tile_y0, cache.tris, p_idx)
+                    else:
+                        raster_glyph_tile(tile.as_mut_slice(), tile_x0, tile_y0, cache.glyphs, p_idx)
+
+                # Flush completed L1 tile once to DRAM framebuffer
+                if copy_w == TILE_W:
+                    loop ly in 0..copy_h:
+                        src_off = ly * TILE_W
+                        dst_off = (tile_y0 + ly) * fb_w + tile_x0
+                        simd loop x in (0 as i32)..(64 as i32):
+                            fb[dst_off + x] = tile[src_off + x]
+                else:
+                    loop ly in 0..copy_h:
+                        src_off = ly * TILE_W
+                        dst_off = (tile_y0 + ly) * fb_w + tile_x0
+                        simd loop x in (0 as i32)..copy_w:
+                            fb[dst_off + x] = tile[src_off + x]
+
+                cache.damage_rects.push(DamageRect(x: tile_x0, y: tile_y0, w: copy_w, h: copy_h))
+
+    win.present_rects(cache.damage_rects.as_slice())
     return true
+
+fn render_frame(mut win: Window, quads: Table[Quad], bg_color: u32):
+    mut cache = render_cache_create(2048)
+    render_frame_cached(win, quads, bg_color, cache)

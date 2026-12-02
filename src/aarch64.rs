@@ -2400,6 +2400,47 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).fneg(f64, rd, ra);
             store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
         }
+        Op::FFma(a, b, c) => {
+            let f64 = inst.ty == IrType::F64;
+            let la = loc_of(a);
+            let lb = loc_of(b);
+            let lc = loc_of(c);
+            let rd = dst_fp_reg(dst_loc, FS0);
+            let all_spilled = matches!(la, Loc::Spill(_))
+                && matches!(lb, Loc::Spill(_))
+                && matches!(lc, Loc::Spill(_));
+            if all_spilled {
+                let ra = load_fp_reg(la, FS0, f64, frame, buf);
+                let rb = load_fp_reg(lb, FS1, f64, frame, buf);
+                Arm64Enc::new(buf).fmul(f64, FS0, ra, rb);
+                let rc = load_fp_reg(lc, FS1, f64, frame, buf);
+                Arm64Enc::new(buf).fadd(f64, rd, FS0, rc);
+            } else {
+                let (ra, rb, rc) = match (la, lb, lc) {
+                    (Loc::Reg(r), _, _) => (
+                        Fpr(r.0),
+                        load_fp_reg(lb, FS0, f64, frame, buf),
+                        load_fp_reg(lc, FS1, f64, frame, buf),
+                    ),
+                    (_, Loc::Reg(r), _) => (
+                        load_fp_reg(la, FS0, f64, frame, buf),
+                        Fpr(r.0),
+                        load_fp_reg(lc, FS1, f64, frame, buf),
+                    ),
+                    (_, _, Loc::Reg(r)) => (
+                        load_fp_reg(la, FS0, f64, frame, buf),
+                        load_fp_reg(lb, FS1, f64, frame, buf),
+                        Fpr(r.0),
+                    ),
+                    _ => unreachable!(),
+                };
+                let mut e = Arm64Enc::new(buf);
+                let base = if f64 { 0x1F40_0000u32 } else { 0x1F00_0000u32 };
+                e.emit(base | (rb.enc() << 16) | (rc.enc() << 10) | (ra.enc() << 5) | rd.enc());
+                asm!(e, "fmadd {}, {}, {}, {}", rd.sd(f64), ra.sd(f64), rb.sd(f64), rc.sd(f64));
+            }
+            store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
+        }
         Op::ICmp(cc, a, b) => {
             emit_arm64_cmp_operands(func, locs, frame, cfg, a, b, const_ints, buf);
             let rd = dst_gp_reg(dst_loc, S0);
@@ -2857,6 +2898,146 @@ fn emit_arm64_inst(
             let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
             let fd = dst_fp_reg(dst_loc, FS0);
             Arm64Enc::new(buf).not_16b(fd, fa);
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VShl(a, b) | Op::VLShr(a, b) | Op::VAShr(a, b) => {
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fb = load_v128_reg(loc_of(b), FS1, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            if let IrType::V128(lane) = inst.ty {
+                let sz: u32 = match lane {
+                    V128Lane::I8x16 => 0,
+                    V128Lane::I16x8 => 1,
+                    V128Lane::I32x4 => 2,
+                    V128Lane::I64x2 => 3,
+                    _ => 2,
+                };
+                let arr = ["16b", "8h", "4s", "2d"][sz as usize];
+                match inst.op {
+                    Op::VShl(..) => {
+                        e.emit(0x6E20_4400 | (sz << 22) | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                        asm!(e, "ushl {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
+                    }
+                    Op::VLShr(..) => {
+                        e.emit(0x6E20_B800 | (sz << 22) | (fb.enc() << 5) | FS1.enc());
+                        asm!(e, "neg {}.{}, {}.{}", FS1.v(), arr, fb.v(), arr);
+                        e.emit(0x6E20_4400 | (sz << 22) | (FS1.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                        asm!(e, "ushl {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, FS1.v(), arr);
+                    }
+                    Op::VAShr(..) => {
+                        e.emit(0x6E20_B800 | (sz << 22) | (fb.enc() << 5) | FS1.enc());
+                        asm!(e, "neg {}.{}, {}.{}", FS1.v(), arr, fb.v(), arr);
+                        e.emit(0x4E20_4400 | (sz << 22) | (FS1.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                        asm!(e, "sshl {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, FS1.v(), arr);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VFma(a, b, c) => {
+            let la = loc_of(a);
+            let lb = loc_of(b);
+            let lc = loc_of(c);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let is_f64 = matches!(inst.ty, IrType::V128(V128Lane::F64x2));
+            let fmla_base = if is_f64 { 0x4E60_CC00u32 } else { 0x4E20_CC00u32 };
+            let arr = if is_f64 { "2d" } else { "4s" };
+            let can_use_fd = !matches!(dst_loc, Loc::Spill(_))
+                && la != dst_loc
+                && lb != dst_loc;
+            if can_use_fd {
+                let fc = load_v128_reg(lc, fd, frame, buf);
+                if fc != fd {
+                    Arm64Enc::new(buf).mov_v128(fd, fc);
+                }
+                let fa = load_v128_reg(la, FS0, frame, buf);
+                let fb = load_v128_reg(lb, FS1, frame, buf);
+                let mut e = Arm64Enc::new(buf);
+                e.emit(fmla_base | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                asm!(e, "fmla {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, fb.v(), arr);
+            } else if matches!(la, Loc::Reg(_)) && matches!(lb, Loc::Reg(_)) {
+                let fa = load_v128_reg(la, FS0, frame, buf);
+                let fb = load_v128_reg(lb, FS1, frame, buf);
+                let fc = load_v128_reg(lc, FS0, frame, buf);
+                let mut e = Arm64Enc::new(buf);
+                if fc != FS0 {
+                    e.mov_v128(FS0, fc);
+                }
+                e.emit(fmla_base | (fb.enc() << 16) | (fa.enc() << 5) | FS0.enc());
+                asm!(e, "fmla {}.{}, {}.{}, {}.{}", FS0.v(), arr, fa.v(), arr, fb.v(), arr);
+                if fd != FS0 {
+                    e.mov_v128(fd, FS0);
+                }
+            } else {
+                // Spill-safe fallback when operands alias dst and are spilled: fmul + fadd
+                let fa = load_v128_reg(la, FS0, frame, buf);
+                let fb = load_v128_reg(lb, FS1, frame, buf);
+                {
+                    let mut e = Arm64Enc::new(buf);
+                    if is_f64 {
+                        e.emit(0x6E60_DC00 | (fb.enc() << 16) | (fa.enc() << 5) | FS0.enc());
+                        asm!(e, "fmul {}.2d, {}.2d, {}.2d", FS0.v(), fa.v(), fb.v());
+                    } else {
+                        e.fmul_4s(FS0, fa, fb);
+                    }
+                }
+                let fc = load_v128_reg(lc, FS1, frame, buf);
+                let mut e = Arm64Enc::new(buf);
+                if is_f64 {
+                    e.emit(0x4E60_D400 | (fc.enc() << 16) | (FS0.enc() << 5) | fd.enc());
+                    asm!(e, "fadd {}.2d, {}.2d, {}.2d", fd.v(), FS0.v(), fc.v());
+                } else {
+                    e.fadd_4s(fd, FS0, fc);
+                }
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VSqrt(a) => {
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            match inst.ty {
+                IrType::V128(V128Lane::F32x4) => {
+                    e.emit(0x6EA1_F800 | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "fsqrt {}.4s, {}.4s", fd.v(), fa.v());
+                }
+                IrType::V128(V128Lane::F64x2) => {
+                    e.emit(0x6EE1_F800 | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "fsqrt {}.2d, {}.2d", fd.v(), fa.v());
+                }
+                _ => {}
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::VAbs(a) => {
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            match inst.ty {
+                IrType::V128(V128Lane::F32x4) => {
+                    e.emit(0x4EA0_F800 | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "fabs {}.4s, {}.4s", fd.v(), fa.v());
+                }
+                IrType::V128(V128Lane::F64x2) => {
+                    e.emit(0x4EE0_F800 | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "fabs {}.2d, {}.2d", fd.v(), fa.v());
+                }
+                IrType::V128(lane) => {
+                    let sz: u32 = match lane {
+                        V128Lane::I8x16 => 0,
+                        V128Lane::I16x8 => 1,
+                        V128Lane::I32x4 => 2,
+                        V128Lane::I64x2 => 3,
+                        _ => 2,
+                    };
+                    let arr = ["16b", "8h", "4s", "2d"][sz as usize];
+                    e.emit(0x4E20_B800 | (sz << 22) | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "abs {}.{}, {}.{}", fd.v(), arr, fa.v(), arr);
+                }
+                _ => {}
+            }
             store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
         Op::VMin(a, b, unsigned) | Op::VMax(a, b, unsigned) => {

@@ -201,22 +201,27 @@ SimdLoopStmt :
   A `simd loop` is a guaranteed data-parallel vector loop that MAY appear inside any
   regular `fn` or `pipeline` (with no separate function kind or function coloring). It
   iterates over `Table[T].rows`, `view.rows`, contiguous row sub-ranges
-  (`t.rows[start..end]`, `v.rows[start..end]`), scalar slices (`[T]` / `mut [T]`), or the
-  `zip(s1, s2, ...)` lockstep iterator special form (`simd loop i in zip(a.rows, b.rows):`):
+  (`t.rows[start..end]`, `v.rows[start..end]`), scalar slices (`[T]` / `mut [T]`),
+  integer coordinate ranges (`start..end`), or the `zip(s1, s2, ...)` lockstep iterator
+  special form (`simd loop i in zip(a.rows, b.rows):`):
   - Normal control flow, early returns, allocations, and structural table mutations remain
     legal in the enclosing `fn` before and after the loop.
   - Inside a `simd loop` body, the following are compile-time errors: allocations, I/O,
     structural table mutations, handle lookups (`t[h]`), raw pointers, `unsafe:` blocks,
-    non-inlinable calls, early exits (`break`, `continue`, `return`), nested loops,
-    statement-level branching (`if`/`match` blocks with side effects), and data-dependent
-    indirect indexing (gather/scatter such as `t.x[t.idx[i]]`).
+    non-inlinable calls (calls to functions not marked `@inline(always)` and not built-in
+    vector math intrinsics `min`, `max`, `clamp`, `abs`, `sqrt`, `fma`), early exits
+    (`break`, `continue`, `return`), nested loops, statement-level branching (`if`/`match`
+    blocks with side effects), and data-dependent indirect indexing (gather/scatter such as
+    `t.x[t.idx[i]]`). Loop-invariant affine slice/array indexing (`buf[base + i]`, where
+    `buf` is `[T]`, `mut [T]`, or `[T, N]` and `base` does not depend on `i`) IS permitted
+    and hoists both pointer adjustment and bounds checking outside the vector loop.
   - `simd loop i in t.rows where cond:` and pure expression-form `if cond: a else: b`
     compile to SIMD lane masks and vector selects (masked-out lanes are left untouched),
     not control-flow branches.
-  - Explicit wrapping (`+%`, `-%`, `*%`) and saturating (`+|`, `-|`, `*|`) integer
-    operations on scalars or `@simd` structs (such as `u8`, `i16`, or `@simd struct Rgba8`)
-    lower directly to trap-free hardware SIMD instructions (e.g., NEON `UQADD`/`SQADD` and
-    x86-64 `PADDUSB`/`PADDSW`/`VPADDUSB`) across the target CPU's native vector width.
+  - Explicit wrapping (`+%`, `-%`, `*%`), saturating (`+|`, `-|`, `*|`), bitwise (`&`, `|`,
+    `^`, `~`), and shift (`<<`, `>>`) integer operations, as well as vector math intrinsics
+    (`min`, `max`, `clamp`, `abs`, `sqrt`, `fma`), lower directly to trap-free hardware SIMD
+    instructions across the target CPU's native vector width.
   - For full `Table[T].rows` and `view.rows` columns, buffers are 64-byte-aligned and
     SIMD-padded past `count`, so `simd loop` emits a pure vector loop with no scalar tail.
   - For contiguous row sub-ranges (`t.rows[start..end]`, `v.rows[start..end]`), the
@@ -224,9 +229,11 @@ SimdLoopStmt :
     uses unaligned SIMD loads/stores followed by a masked or scalar tail loop for any
     remaining `(end - start) % lanes` elements so live rows past `end` are never
     overwritten.
-  - For `[T]` and `mut [T]` slice parameters, non-aliasing is guaranteed by Neolang's
-    lexical `mut` borrow rules; `simd loop` emits unaligned SIMD loads/stores followed by
-    a scalar/masked tail loop for any remaining `len % lanes` elements.
+  - For `[T]` and `mut [T]` slice parameters and integer ranges `start..end`, non-aliasing is
+    guaranteed by Neolang's lexical `mut` borrow rules; `simd loop` emits unaligned SIMD
+    loads/stores followed by a scalar/masked tail loop for any remaining `len % lanes`
+    elements. When `(end - start)` is a compile-time constant multiple of the hardware SIMD
+    lane width (e.g., `simd loop x in 0..64:`), the scalar tail loop is elided completely.
   - For `zip(s1, s2, ...)` (a loop-iterator special form taking two or more SIMD sources,
     valid only in the `in` position of `simd loop` or `par simd loop`), the compiler emits
     a single pre-loop length-equality check across all sources (trapping if lengths differ),

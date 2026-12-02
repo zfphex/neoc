@@ -1221,6 +1221,7 @@ impl<'a> BodyEmitter<'a> {
                     PolyMathOp::Max => "max",
                     PolyMathOp::Abs => "abs",
                     PolyMathOp::Clamp => "clamp",
+                    PolyMathOp::Fma => "fma",
                 };
                 let _ = write!(self.out, "{fname}(");
                 self.emit_call_args(args, receiver, false);

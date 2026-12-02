@@ -660,6 +660,7 @@ pub enum StmtKind {
         name: SymId,
         ty: Option<TypeRefId>,
         init: ExprId,
+        align: Option<u32>,
     },
     Assign {
         op: AssignOp,

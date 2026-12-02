@@ -215,6 +215,8 @@ pub enum Op {
     FMul(ValueId, ValueId),
     FDiv(ValueId, ValueId),
     FNeg(ValueId),
+    /// Scalar fused multiply-add: `a * b + c` (`F32` / `F64`).
+    FFma(ValueId, ValueId, ValueId),
 
     // Comparisons (produce I8 0/1)
     ICmp(ICmpCond, ValueId, ValueId),
@@ -299,6 +301,16 @@ pub enum Op {
     VOr(ValueId, ValueId),
     VXor(ValueId, ValueId),
     VNot(ValueId),
+    /// Lane-wise integer shifts (`I8x16`, `I16x8`, `I32x4`, `I64x2`).
+    VShl(ValueId, ValueId),
+    VLShr(ValueId, ValueId),
+    VAShr(ValueId, ValueId),
+    /// Lane-wise fused multiply-add `a * b + c` (`F32x4`, `F64x2`).
+    VFma(ValueId, ValueId, ValueId),
+    /// Lane-wise square root (`F32x4`, `F64x2`).
+    VSqrt(ValueId),
+    /// Lane-wise absolute value (`F32x4`, `F64x2`, and signed integer lanes).
+    VAbs(ValueId),
     /// Lane-wise min / max (`unsigned` applies to integer lanes).
     VMin(ValueId, ValueId, bool),
     VMax(ValueId, ValueId, bool),
@@ -550,6 +562,8 @@ impl IrFunc {
             | Op::VSplat(a)
             | Op::VNeg(a)
             | Op::VNot(a)
+            | Op::VSqrt(a)
+            | Op::VAbs(a)
             | Op::VStep(a)
             | Op::VCast { val: a, .. }
             | Op::VReduceAdd(a)
@@ -594,12 +608,20 @@ impl IrFunc {
             | Op::VAnd(a, b)
             | Op::VOr(a, b)
             | Op::VXor(a, b)
+            | Op::VShl(a, b)
+            | Op::VLShr(a, b)
+            | Op::VAShr(a, b)
             | Op::VMin(a, b, _)
             | Op::VMax(a, b, _)
             | Op::VEq(a, b)
             | Op::VCmp(_, a, b) => {
                 f(a);
                 f(b);
+            }
+            Op::FFma(a, b, c) | Op::VFma(a, b, c) => {
+                f(a);
+                f(b);
+                f(c);
             }
             Op::VSelect { mask, a, b } => {
                 f(mask);
@@ -1105,6 +1127,12 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
         Op::FAdd(a, b) | Op::FSub(a, b) | Op::FMul(a, b) | Op::FDiv(a, b) => {
             check_bin(a, b, true)?;
         }
+        Op::FFma(a, b, c) => {
+            check_bin(a, b, true)?;
+            if func.val_ty(c) != inst.ty {
+                return Err(format!("bb{bi}: ffma operand type mismatch"));
+            }
+        }
         Op::ICmp(_, a, b) => {
             if func.val_ty(a) != func.val_ty(b) || !func.val_ty(a).is_int() {
                 return Err(format!("bb{bi}: icmp operand type mismatch"));
@@ -1449,6 +1477,19 @@ fn interp_call(
                             (-f64::from_bits(vals[a.0 as usize] as u64)).to_bits() as i64
                         } else {
                             (-f32::from_bits(vals[a.0 as usize] as u32)).to_bits() as u64 as i64
+                        }
+                    }
+                    Op::FFma(a, b, c) => {
+                        if inst.ty == IrType::F64 {
+                            let fa = f64::from_bits(vals[a.0 as usize] as u64);
+                            let fb = f64::from_bits(vals[b.0 as usize] as u64);
+                            let fc = f64::from_bits(vals[c.0 as usize] as u64);
+                            fa.mul_add(fb, fc).to_bits() as i64
+                        } else {
+                            let fa = f32::from_bits(vals[a.0 as usize] as u32);
+                            let fb = f32::from_bits(vals[b.0 as usize] as u32);
+                            let fc = f32::from_bits(vals[c.0 as usize] as u32);
+                            fa.mul_add(fb, fc).to_bits() as u64 as i64
                         }
                     }
                     Op::ICmp(cond, a, b) => {
@@ -1979,6 +2020,170 @@ fn interp_call(
                     Op::VNot(a) => {
                         let la = vecs[a.0 as usize];
                         vecs[inst.dst.0 as usize] = [!la[0], !la[1], !la[2], !la[3]];
+                        0
+                    }
+                    Op::VShl(a, b) | Op::VLShr(a, b) | Op::VAShr(a, b) => {
+                        let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
+                        let mut out = [0u32; 4];
+                        match inst.ty {
+                            IrType::V128(V128Lane::I64x2) => {
+                                for k in 0..2 {
+                                    let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
+                                    let s = ((lb[k * 2] as u64) & 63) as u32;
+                                    let r = match inst.op {
+                                        Op::VShl(..) => x.wrapping_shl(s),
+                                        Op::VLShr(..) => x.wrapping_shr(s),
+                                        _ => (x as i64).wrapping_shr(s) as u64,
+                                    };
+                                    out[k * 2] = r as u32;
+                                    out[k * 2 + 1] = (r >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I32x4) => {
+                                for k in 0..4 {
+                                    let s = lb[k] & 31;
+                                    out[k] = match inst.op {
+                                        Op::VShl(..) => la[k].wrapping_shl(s),
+                                        Op::VLShr(..) => la[k].wrapping_shr(s),
+                                        _ => (la[k] as i32).wrapping_shr(s) as u32,
+                                    };
+                                }
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                for k in 0..4 {
+                                    let mut word = 0u32;
+                                    for h in 0..2 {
+                                        let x = ((la[k] >> (h * 16)) & 0xFFFF) as u16;
+                                        let s = ((lb[k] >> (h * 16)) & 15) as u32;
+                                        let r = match inst.op {
+                                            Op::VShl(..) => x.wrapping_shl(s),
+                                            Op::VLShr(..) => x.wrapping_shr(s),
+                                            _ => (x as i16).wrapping_shr(s) as u16,
+                                        };
+                                        word |= (r as u32) << (h * 16);
+                                    }
+                                    out[k] = word;
+                                }
+                            }
+                            IrType::V128(V128Lane::I8x16) => {
+                                for k in 0..4 {
+                                    let mut word = 0u32;
+                                    for c in 0..4 {
+                                        let x = ((la[k] >> (c * 8)) & 0xFF) as u8;
+                                        let s = ((lb[k] >> (c * 8)) & 7) as u32;
+                                        let r = match inst.op {
+                                            Op::VShl(..) => x.wrapping_shl(s),
+                                            Op::VLShr(..) => x.wrapping_shr(s),
+                                            _ => (x as i8).wrapping_shr(s) as u8,
+                                        };
+                                        word |= (r as u32) << (c * 8);
+                                    }
+                                    out[k] = word;
+                                }
+                            }
+                            _ => {}
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VFma(a, b, c) => {
+                        let (la, lb, lc) = (vecs[a.0 as usize], vecs[b.0 as usize], vecs[c.0 as usize]);
+                        let mut out = [0u32; 4];
+                        match inst.ty {
+                            IrType::V128(V128Lane::F32x4) => {
+                                for k in 0..4 {
+                                    out[k] = f32::from_bits(la[k])
+                                        .mul_add(f32::from_bits(lb[k]), f32::from_bits(lc[k]))
+                                        .to_bits();
+                                }
+                            }
+                            IrType::V128(V128Lane::F64x2) => {
+                                for k in 0..2 {
+                                    let fa = f64::from_bits((la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32));
+                                    let fb = f64::from_bits((lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32));
+                                    let fc = f64::from_bits((lc[k * 2] as u64) | ((lc[k * 2 + 1] as u64) << 32));
+                                    let rb = fa.mul_add(fb, fc).to_bits();
+                                    out[k * 2] = rb as u32;
+                                    out[k * 2 + 1] = (rb >> 32) as u32;
+                                }
+                            }
+                            _ => {}
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VSqrt(a) => {
+                        let la = vecs[a.0 as usize];
+                        let mut out = [0u32; 4];
+                        match inst.ty {
+                            IrType::V128(V128Lane::F32x4) => {
+                                for k in 0..4 {
+                                    out[k] = f32::from_bits(la[k]).sqrt().to_bits();
+                                }
+                            }
+                            IrType::V128(V128Lane::F64x2) => {
+                                for k in 0..2 {
+                                    let fa = f64::from_bits((la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32));
+                                    let rb = fa.sqrt().to_bits();
+                                    out[k * 2] = rb as u32;
+                                    out[k * 2 + 1] = (rb >> 32) as u32;
+                                }
+                            }
+                            _ => {}
+                        }
+                        vecs[inst.dst.0 as usize] = out;
+                        0
+                    }
+                    Op::VAbs(a) => {
+                        let la = vecs[a.0 as usize];
+                        let mut out = [0u32; 4];
+                        match inst.ty {
+                            IrType::V128(V128Lane::F32x4) => {
+                                for k in 0..4 {
+                                    out[k] = f32::from_bits(la[k]).abs().to_bits();
+                                }
+                            }
+                            IrType::V128(V128Lane::F64x2) => {
+                                for k in 0..2 {
+                                    let fa = f64::from_bits((la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32));
+                                    let rb = fa.abs().to_bits();
+                                    out[k * 2] = rb as u32;
+                                    out[k * 2 + 1] = (rb >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I64x2) => {
+                                for k in 0..2 {
+                                    let x = ((la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32)) as i64;
+                                    let r = x.wrapping_abs() as u64;
+                                    out[k * 2] = r as u32;
+                                    out[k * 2 + 1] = (r >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I32x4) => {
+                                for k in 0..4 {
+                                    out[k] = (la[k] as i32).wrapping_abs() as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                for k in 0..4 {
+                                    let lo = ((la[k] & 0xFFFF) as i16).wrapping_abs() as u16 as u32;
+                                    let hi = (((la[k] >> 16) & 0xFFFF) as i16).wrapping_abs() as u16 as u32;
+                                    out[k] = lo | (hi << 16);
+                                }
+                            }
+                            IrType::V128(V128Lane::I8x16) => {
+                                for k in 0..4 {
+                                    let mut word = 0u32;
+                                    for c in 0..4 {
+                                        let x = (((la[k] >> (c * 8)) & 0xFF) as i8).wrapping_abs() as u8;
+                                        word |= (x as u32) << (c * 8);
+                                    }
+                                    out[k] = word;
+                                }
+                            }
+                            _ => {}
+                        }
+                        vecs[inst.dst.0 as usize] = out;
                         0
                     }
                     Op::VMin(a, b, unsigned) | Op::VMax(a, b, unsigned) => {

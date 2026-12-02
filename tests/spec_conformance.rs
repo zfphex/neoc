@@ -4514,3 +4514,66 @@ fn main() -> i32:
         "refl.unroll",
     );
 }
+
+#[test]
+fn test_simd_shifts_fma_inline_align_and_affine_indexing() {
+    let src = r#"
+@simd
+struct Box4:
+    x0: f32 = 0.0
+    y0: f32 = 0.0
+    nx1: f32 = 0.0
+    ny1: f32 = 0.0
+
+@inline(always)
+fn blend_u32_fast(fg: u32, bg: u32, a: u32) -> u32:
+    inv_a = (256 as u32) - a
+    rb = (((fg & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) >> 8
+    ag = ((((fg >> 8) & 0x00FF00FF) *% a) +% (((bg >> 8) & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+    return (rb & 0x00FF00FF) | ag
+
+fn main() -> i32:
+    # 1. `@simd` struct max (Box4 scissor intersection)
+    a = Box4(10.0, 20.0, -100.0, -200.0)
+    b = Box4(15.0, 12.0, -80.0, -250.0)
+    inter = max(a, b)
+    box_sum = (inter.x0 + inter.y0 - inter.nx1 - inter.ny1) as i32
+    # 15 + 20 + 80 + 200 = 315
+
+    # 2. `@align(64)` stack array + affine indexing + tail-elided `simd loop` + `@inline(always)` + shifts + fma + clamp
+    @align(64)
+    mut tile: [u32, 128] = splat(0x000000FF)
+    row_off: i32 = 64
+    fg: u32 = 0x00FF0000
+    simd loop x in (0 as i32)..(64 as i32):
+        xf = x as f32
+        cov = fma(xf, 0.0, 0.5).clamp(0.0, 1.0)
+        alpha = (cov * 256.0) as u32
+        bg = tile[row_off + x]
+        tile[row_off + x] = blend_u32_fast(fg, bg, alpha)
+
+    # 50% blend of 0x00FF0000 and 0x000000FF -> 0x007F007F (r=127, b=127)
+    px = tile[64]
+    r = ((px >> 16) & 255) as i32
+    bl = (px & 255) as i32
+
+    # 3. Vector sqrt + abs in simd loop
+    mut vals: [f32, 8] = splat(-16.0)
+    simd loop i in (0 as i32)..(8 as i32):
+        vals[i] = sqrt(abs(vals[i]))
+    sq_sum = (vals[0] + vals[7]) as i32
+    # 4 + 4 = 8
+
+    return box_sum + r + bl + sq_sum
+"#;
+    let (p, ir) =
+        compile_source_with_ir("simd_raster_ext.neo", src, CompileOptions::default()).unwrap();
+    let interp_val =
+        interp_program_with_rodata(&ir, &p.rodata, p.index.entry_fn.unwrap().0 as usize, &[])
+            .unwrap() as i32;
+    let jit = neoc::link::jit::JitMemory::from_code(&p.linked.code).unwrap();
+    let jit_val = jit.call_i32(p.linked.entry_offset.unwrap());
+    // 315 + 127 + 127 + 8 = 577
+    assert_eq!(interp_val, 577);
+    assert_eq!(jit_val, 577);
+}

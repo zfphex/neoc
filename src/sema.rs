@@ -264,6 +264,14 @@ pub enum CompiledShader {
     Spirv(Vec<u8>),
 }
 
+/// Parsed AST snapshot for a `@inline(always)` function body, captured once in Pass 1
+/// so parallel Pass 1.5 workers can inline it inside `simd loop` without mutating `ProgramIndex`.
+#[derive(Debug)]
+pub struct InlineBody {
+    pub ast: AstArena,
+    pub body: IdRange,
+}
+
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub id: FnId,
@@ -275,6 +283,8 @@ pub struct FnSig {
     pub ret_ty: TypeId,
     pub origin_params: Vec<u32>,
     pub is_extern: bool,
+    pub is_inline_always: bool,
+    pub inline_body: Option<std::sync::Arc<InlineBody>>,
     pub profile_tag: Option<String>,
     pub test_name: Option<String>,
     pub gpu_stage: Option<GpuStage>,
@@ -1039,9 +1049,30 @@ impl ProgramIndex {
                     }
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
+                    let is_inline_always =
+                        has_attr_arg(&hdr.attrs, &self.interner, "inline", Some("always"));
 
                     // Fast Pass 1 peek for leading `set` builder declarations in the body!
                     let full_src = src_for(hdr.header_span.file);
+                    let inline_body = if is_inline_always {
+                        let mut i_arena = AstArena::new();
+                        let mut i_diags = DiagBag::new();
+                        let parsed = crate::parser::parse_body_with_scratch(
+                            full_src,
+                            hdr.body_span,
+                            &mut scratch_toks,
+                            &mut i_arena,
+                            &mut scratch_parser,
+                            &mut self.interner,
+                            &mut i_diags,
+                        );
+                        Some(std::sync::Arc::new(InlineBody {
+                            ast: i_arena,
+                            body: parsed.stmts,
+                        }))
+                    } else {
+                        None
+                    };
                     let set_fields = match hdr.leading_set {
                         crate::ast::LeadingSetHint::None => Vec::new(),
                         crate::ast::LeadingSetHint::SingleSimple { name, ty, rhs_span } => {
@@ -1097,6 +1128,8 @@ impl ProgramIndex {
                         ret_ty,
                         origin_params,
                         is_extern: false,
+                        is_inline_always,
+                        inline_body,
                         profile_tag,
                         test_name,
                         gpu_stage,
@@ -1203,6 +1236,8 @@ impl ProgramIndex {
                             ret_ty,
                             origin_params: Vec::new(),
                             is_extern: true,
+                            is_inline_always: false,
+                            inline_body: None,
                             profile_tag: None,
                             test_name: None,
                             gpu_stage: None,
@@ -3687,6 +3722,7 @@ pub enum PolyMathOp {
     Max,
     Abs,
     Clamp,
+    Fma,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4024,6 +4060,19 @@ struct ActiveBorrow {
     scope_depth: usize,
 }
 
+/// Precomputed slice or fixed-size array access inside a `simd loop`.
+#[derive(Debug, Clone)]
+pub struct SimdSliceAccess {
+    pub local: LocalId,
+    pub elem_ty: TypeId,
+    /// `Some(len)` for fixed-size arrays `[T, N]`; `None` for slices `[T]` / `mut [T]`.
+    pub array_len: Option<u64>,
+    /// The index expression `idx` in `base[idx]` for unambiguous lookup during lowering.
+    pub idx_expr: ExprId,
+    /// Optional loop-invariant affine base offset (`base[off + i]` or `base[i + off]`).
+    pub offset_expr: Option<ExprId>,
+}
+
 /// Precomputed vectorization plan for a `simd loop` or `par simd loop`, built during
 /// Pass 1.5 type-checking so `lower.rs` needs no extra AST analysis or pointer-collection walks.
 #[derive(Debug, Clone)]
@@ -4031,7 +4080,7 @@ pub struct SimdLoopPlan {
     pub stmt: StmtId,
     pub step: usize,
     pub cols: Vec<(LocalId, u16, bool, TypeId)>,
-    pub slices: Vec<(LocalId, TypeId)>,
+    pub slices: Vec<SimdSliceAccess>,
 }
 
 /// Per-expression typed metadata snapshot for one statically unrolled `fields_of` iteration.
@@ -4150,6 +4199,7 @@ impl TypedBody {
                 {
                     Some(4)
                 }
+                TypeKind::Enum(em) => self.simd_type_native_lanes(index, em.repr_ty),
                 _ => None,
             },
         }
@@ -4381,7 +4431,7 @@ struct ActiveSimdLoop {
     float_lanes: Option<usize>,
     valid: bool,
     cols: Vec<(LocalId, u16, bool, TypeId)>,
-    slices: Vec<(LocalId, TypeId)>,
+    slices: Vec<SimdSliceAccess>,
 }
 
 struct BodyChecker<'a, I: SymInterner> {
@@ -5264,18 +5314,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         var_lid: LocalId,
         iter: ExprId,
         iter_ty: TypeId,
-        is_par: bool,
+        _is_par: bool,
         red_locals: &[LocalId],
     ) -> Option<ActiveSimdLoop> {
         let valid_iter = matches!(
             self.out.field_targets[iter.0 as usize],
             ResolvedField::TableRows | ResolvedField::TableRowSlice | ResolvedField::ZipIter
         ) || matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. })
-            || matches!(
-                self.ast.expr(iter).kind,
-                ExprKind::Binary(BinOp::Range, lo, _)
-                    if is_par || matches!(self.ast.expr(lo).kind, ExprKind::Int(0))
-            );
+            || matches!(self.ast.expr(iter).kind, ExprKind::Binary(BinOp::Range, ..));
         let mut plan = ActiveSimdLoop {
             var_lid,
             min_lanes: 16,
@@ -5386,6 +5432,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.active_simd = Some(plan);
     }
 
+    fn expr_uses_local(&self, eid: ExprId, target: LocalId) -> bool {
+        if self.out.expr_locals[eid.0 as usize] == Some(target) {
+            return true;
+        }
+        match self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) | ExprKind::Unary(_, inner) | ExprKind::Cast(inner, _) => {
+                self.expr_uses_local(inner, target)
+            }
+            ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
+                self.expr_uses_local(l, target) || self.expr_uses_local(r, target)
+            }
+            ExprKind::Field(base, _) => self.expr_uses_local(base, target),
+            _ => false,
+        }
+    }
+
     fn record_simd_expr(&mut self, eid: ExprId, ty: TypeId) {
         let Some(mut plan) = self.active_simd.take() else {
             return;
@@ -5395,56 +5457,89 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
             ExprKind::Index(base, idx) => {
-                if self.out.expr_locals[idx.0 as usize] != Some(plan.var_lid) {
+                // Allow bare `var` or loop-invariant affine `off + var` / `var + off`
+                let affine_off: Option<Option<ExprId>> =
+                    if self.out.expr_locals[idx.0 as usize] == Some(plan.var_lid) {
+                        Some(None)
+                    } else if let ExprKind::Binary(BinOp::Add, l, r) = self.ast.expr(idx).kind {
+                        if self.out.expr_locals[r.0 as usize] == Some(plan.var_lid)
+                            && !self.expr_uses_local(l, plan.var_lid)
+                        {
+                            Some(Some(l))
+                        } else if self.out.expr_locals[l.0 as usize] == Some(plan.var_lid)
+                            && !self.expr_uses_local(r, plan.var_lid)
+                        {
+                            Some(Some(r))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                let Some(offset_expr) = affine_off else {
                     plan.valid = false;
-                } else {
-                    match self.out.field_targets[base.0 as usize] {
-                        ResolvedField::TableCol {
-                            col_idx, col_ty, ..
-                        } => {
-                            if let ExprKind::Field(tbl_e, _) = self.ast.expr(base).kind {
-                                if let Some(tlid) = self.out.expr_locals[tbl_e.0 as usize] {
-                                    if !plan.cols.iter().any(|c| c.0 == tlid && c.1 == col_idx) {
-                                        plan.cols.push((tlid, col_idx, true, col_ty));
-                                    }
-                                    self.simd_plan_consider_ty(&mut plan, col_ty);
-                                } else {
-                                    plan.valid = false;
-                                }
-                            } else {
-                                plan.valid = false;
-                            }
+                    self.active_simd = Some(plan);
+                    return;
+                };
+                match self.out.field_targets[base.0 as usize] {
+                    ResolvedField::TableCol {
+                        col_idx, col_ty, ..
+                    } => {
+                        let mut root = base;
+                        while let ExprKind::Field(inner, _) = self.ast.expr(root).kind {
+                            root = inner;
                         }
-                        ResolvedField::ViewCol {
-                            col_idx, col_ty, ..
-                        } => {
-                            if let ExprKind::Field(view_e, _) = self.ast.expr(base).kind {
-                                if let Some(vlid) = self.out.expr_locals[view_e.0 as usize] {
-                                    if !plan.cols.iter().any(|c| c.0 == vlid && c.1 == col_idx) {
-                                        plan.cols.push((vlid, col_idx, false, col_ty));
-                                    }
-                                    self.simd_plan_consider_ty(&mut plan, col_ty);
-                                } else {
-                                    plan.valid = false;
-                                }
-                            } else {
-                                plan.valid = false;
+                        if offset_expr.is_some() {
+                            plan.valid = false;
+                        } else if let Some(tlid) = self.out.expr_locals[root.0 as usize] {
+                            if !plan.cols.iter().any(|c| c.0 == tlid && c.1 == col_idx) {
+                                plan.cols.push((tlid, col_idx, true, col_ty));
                             }
+                            self.simd_plan_consider_ty(&mut plan, col_ty);
+                        } else {
+                            plan.valid = false;
                         }
-                        _ => {
-                            let bty = self.out.expr_types[base.0 as usize];
-                            if let TypeKind::Slice { elem, .. } = self.tmeta(bty).kind {
-                                if let Some(slid) = self.out.expr_locals[base.0 as usize] {
-                                    if !plan.slices.iter().any(|s| s.0 == slid) {
-                                        plan.slices.push((slid, elem));
-                                    }
-                                    self.simd_plan_consider_ty(&mut plan, elem);
-                                } else {
-                                    plan.valid = false;
-                                }
+                    }
+                    ResolvedField::ViewCol {
+                        col_idx, col_ty, ..
+                    } => {
+                        let mut root = base;
+                        while let ExprKind::Field(inner, _) = self.ast.expr(root).kind {
+                            root = inner;
+                        }
+                        if offset_expr.is_some() {
+                            plan.valid = false;
+                        } else if let Some(vlid) = self.out.expr_locals[root.0 as usize] {
+                            if !plan.cols.iter().any(|c| c.0 == vlid && c.1 == col_idx) {
+                                plan.cols.push((vlid, col_idx, false, col_ty));
+                            }
+                            self.simd_plan_consider_ty(&mut plan, col_ty);
+                        } else {
+                            plan.valid = false;
+                        }
+                    }
+                    _ => {
+                        let bty = self.out.expr_types[base.0 as usize];
+                        let elem_and_arr = match self.tmeta(bty).kind {
+                            TypeKind::Slice { elem, .. } => Some((elem, None)),
+                            TypeKind::Array { elem, len } => Some((elem, Some(len as u64))),
+                            _ => None,
+                        };
+                        if let Some((elem, array_len)) = elem_and_arr {
+                            if let Some(slid) = self.out.expr_locals[base.0 as usize] {
+                                plan.slices.push(SimdSliceAccess {
+                                    local: slid,
+                                    elem_ty: elem,
+                                    array_len,
+                                    idx_expr: idx,
+                                    offset_expr,
+                                });
+                                self.simd_plan_consider_ty(&mut plan, elem);
                             } else {
                                 plan.valid = false;
                             }
+                        } else {
+                            plan.valid = false;
                         }
                     }
                 }
@@ -5471,6 +5566,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         | BinOp::BitAnd
                         | BinOp::BitOr
                         | BinOp::BitXor
+                        | BinOp::Shl
+                        | BinOp::Shr
                         | BinOp::Eq
                         | BinOp::Ne
                         | BinOp::Lt
@@ -5505,6 +5602,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
             ExprKind::Field(..) => {
+                self.simd_plan_consider_ty(&mut plan, ty);
+            }
+            ExprKind::Call { .. } => {
+                let ok_call = match self.out.call_targets[eid.0 as usize] {
+                    ResolvedCall::PolyMath { .. }
+                    | ResolvedCall::Runtime(RuntimeFn::MathSqrt)
+                    | ResolvedCall::UfcsRuntime {
+                        func: RuntimeFn::MathSqrt,
+                        ..
+                    } => true,
+                    ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
+                        self.index.fns[fid.0 as usize].is_inline_always
+                    }
+                    _ => false,
+                };
+                if !ok_call {
+                    plan.valid = false;
+                }
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
             _ => {
@@ -5700,6 +5815,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 name,
                 ty,
                 init,
+                ..
             } => {
                 let annotated = ty.map(|tr| self.resolve_local_type_ref(tr));
                 let init_ty = self.check_expr(*init, annotated);
@@ -9912,7 +10028,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let total_expected = match op {
             PolyMathOp::Abs => 1,
             PolyMathOp::Min | PolyMathOp::Max => 2,
-            PolyMathOp::Clamp => 3,
+            PolyMathOp::Clamp | PolyMathOp::Fma => 3,
         };
         let extra_expected = if receiver.is_some() {
             total_expected - 1
@@ -9935,15 +10051,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return TypeId::ERROR;
         }
 
+        let first_is_untyped_flt =
+            receiver.is_none() && self.is_untyped_float_lit(arg_list[0].expr);
         let mut common_ty = if let Some((_, rty)) = receiver {
             rty
+        } else if first_is_untyped_flt {
+            let saved = self.active_simd.take();
+            let t = self.check_expr(arg_list[0].expr, None);
+            self.active_simd = saved;
+            t
         } else {
             self.check_expr(arg_list[0].expr, None)
         };
 
         let start_idx = if receiver.is_some() { 0 } else { 1 };
-        let first_is_untyped_flt =
-            receiver.is_none() && common_ty == TypeId::F64 && self.is_untyped_float_lit(arg_list[0].expr);
         let hint = if first_is_untyped_flt {
             None
         } else if common_ty.is_numeric() {
@@ -9958,6 +10079,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             if first_is_untyped_flt && common_ty == TypeId::F64 && aty == TypeId::F32 {
                 common_ty = self.check_expr(arg_list[0].expr, Some(TypeId::F32));
+            } else if common_ty == aty
+                && matches!(&self.tmeta(common_ty).kind, TypeKind::Struct(sm) if sm.is_simd)
+            {
+                // Same `@simd` struct type (component-wise min/max/abs/clamp/fma)
             } else if let Some(merged) = common_numeric(common_ty, aty) {
                 common_ty = merged;
             } else {
@@ -9973,7 +10098,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
 
-        if !common_ty.is_numeric() {
+        let is_simd_struct =
+            matches!(&self.tmeta(common_ty).kind, TypeKind::Struct(sm) if sm.is_simd);
+        if !common_ty.is_numeric() && !is_simd_struct {
             if common_ty != TypeId::ERROR {
                 self.diags.error(
                     span,
@@ -10024,7 +10151,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 );
             }
         }
-        if self.simd_loop_depth > 0 {
+        if self.simd_loop_depth > 0 && !target_sig.is_inline_always {
             self.diags.error(
                 span,
                 "data.simd-loop",
@@ -10703,6 +10830,7 @@ fn lookup_poly_math(name: &str) -> Option<PolyMathOp> {
         "max" => PolyMathOp::Max,
         "abs" => PolyMathOp::Abs,
         "clamp" => PolyMathOp::Clamp,
+        "fma" => PolyMathOp::Fma,
         _ => return None,
     })
 }

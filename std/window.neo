@@ -4,6 +4,13 @@
 struct Window:
     handle: i64
 
+@repr(c)
+struct DamageRect:
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+
 enum KeyCode: i32:
     Backspace = 0x08
     Tab = 0x09
@@ -103,6 +110,7 @@ extern:
     fn neolang_window_poll_events(handle: i64)
     fn neolang_window_present(handle: i64)
     fn neolang_window_present_rect(handle: i64, x: i32, y: i32, w: i32, h: i32)
+    fn neolang_window_present_rects(handle: i64, rects_ptr: Ptr[i32], count: i64)
     fn neolang_window_wait_for_vsync(handle: i64)
     fn neolang_window_scale_factor(handle: i64) -> i32
     fn neolang_window_width(handle: i64) -> i32
@@ -160,6 +168,12 @@ fn present(win: Window):
 fn present_rect(win: Window, x: i32, y: i32, w: i32, h: i32):
     unsafe:
         neolang_window_present_rect(win.handle, x, y, w, h)
+
+fn present_rects(win: Window, rects: [DamageRect]):
+    if rects.len == 0:
+        return
+    unsafe:
+        neolang_window_present_rects(win.handle, rects.as_ptr() as Ptr[i32], rects.len as i64)
 
 fn wait_for_vsync(win: Window):
     unsafe:

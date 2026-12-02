@@ -128,6 +128,34 @@ mod imp {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_present_rects(
+        handle: i64,
+        rects_ptr: *const i32,
+        count: i64,
+    ) {
+        if handle == 0 || rects_ptr.is_null() || count <= 0 {
+            return;
+        }
+        let win = unsafe { get_win(handle) };
+        let n = count as usize;
+        let raw = unsafe { std::slice::from_raw_parts(rects_ptr, n * 4) };
+        let mut rects = Vec::with_capacity(n);
+        for chunk in raw.chunks_exact(4) {
+            if chunk[2] > 0 && chunk[3] > 0 {
+                rects.push(Rect {
+                    x: chunk[0],
+                    y: chunk[1],
+                    width: chunk[2],
+                    height: chunk[3],
+                });
+            }
+        }
+        if !rects.is_empty() {
+            win.present_damage(&rects);
+        }
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn neolang_window_wait_for_vsync(handle: i64) {
         if handle == 0 {
             return;
@@ -416,6 +444,13 @@ mod imp {
     ) {
     }
     #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_present_rects(
+        _handle: i64,
+        _rects_ptr: *const i32,
+        _count: i64,
+    ) {
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn neolang_window_wait_for_vsync(_handle: i64) {}
     #[unsafe(no_mangle)]
     pub extern "C" fn neolang_window_scale_factor(_handle: i64) -> i32 {
@@ -523,6 +558,7 @@ pub fn resolve_window_symbol(name: &str) -> Option<usize> {
         "neolang_window_poll_events" => neolang_window_poll_events as *const () as usize,
         "neolang_window_present" => neolang_window_present as *const () as usize,
         "neolang_window_present_rect" => neolang_window_present_rect as *const () as usize,
+        "neolang_window_present_rects" => neolang_window_present_rects as *const () as usize,
         "neolang_window_wait_for_vsync" => neolang_window_wait_for_vsync as *const () as usize,
         "neolang_window_scale_factor" => neolang_window_scale_factor as *const () as usize,
         "neolang_window_width" => neolang_window_width as *const () as usize,

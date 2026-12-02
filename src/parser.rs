@@ -1736,6 +1736,59 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         .alloc_stmt(StmtKind::Profile { tag, body }, start.merge(end)),
                 )
             }
+            TokKind::At => {
+                // Local statement attribute: `@align(N) mut x: [u32, 1024] = ...`
+                self.bump();
+                let (aname, aspan) = self.expect_ident("items.attr")?;
+                let mut align_val: Option<u32> = None;
+                if self.interner.resolve_sym(aname) == "align" {
+                    self.expect(TokKind::LParen, "items.attr")?;
+                    if self.peek() == TokKind::IntLit {
+                        let (_, tok_span) = self.bump();
+                        let s = &self.src[tok_span.start as usize..tok_span.end as usize];
+                        let n = s.parse::<u32>().unwrap_or(0);
+                        if n.is_power_of_two() && n <= 4096 {
+                            align_val = Some(n);
+                        } else {
+                            self.diags.error(
+                                tok_span,
+                                "items.attr",
+                                "`@align(N)` requires a power-of-two alignment up to 4096",
+                            );
+                        }
+                    } else {
+                        self.diags.error(
+                            self.cur_span(),
+                            "items.attr",
+                            "`@align(N)` expects an integer alignment argument",
+                        );
+                    }
+                    self.expect(TokKind::RParen, "items.attr")?;
+                } else {
+                    self.diags.error(
+                        aspan,
+                        "items.attr",
+                        format!(
+                            "unsupported statement attribute `@{}` (only `@align(N)` is valid on local bindings)",
+                            self.interner.resolve_sym(aname)
+                        ),
+                    );
+                    if self.eat(TokKind::LParen) {
+                        while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                            self.bump();
+                        }
+                        self.eat(TokKind::RParen);
+                    }
+                }
+                while self.eat(TokKind::Newline) {}
+                let sid = self.parse_var_or_multi_assign()?;
+                if let Some(a) = align_val {
+                    if let StmtKind::VarDecl { align, .. } = &mut self.arena.stmts[sid.0 as usize].kind {
+                        *align = Some(a);
+                    }
+                }
+                Some(sid)
+            }
             TokKind::KwMut | TokKind::Underscore => self.parse_var_or_multi_assign(),
             TokKind::LParen if self.looks_like_paren_multi_assign() => {
                 self.parse_var_or_multi_assign()
@@ -1849,6 +1902,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         name,
                         ty,
                         init,
+                        align: None,
                     },
                     start.merge(end),
                 ));

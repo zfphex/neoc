@@ -666,7 +666,7 @@ fn main() -> i32:
     app.playing_song = queue[0]
     app.duration = songs.duration[app.playing_song]
 
-    win = window_create("mu", 1200, 780)
+    mut win = window_create("mu", 1200, 780)
     defer win.destroy()
     mut tracker = DamageTracker(..default)
     mut cache = render_cache_create(4096)

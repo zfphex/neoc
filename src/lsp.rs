@@ -1080,6 +1080,7 @@ fn builtin_hover(name: &str) -> Option<&'static str> {
             return Some("```neolang\nfn math_intrinsic(a: f64, b: f64) -> f64\n```\nBuilt-in binary math intrinsic.");
         }
         "clamp" => "```neolang\nfn clamp(x, lo, hi)\n```\nClamps `x` to the inclusive range `[lo, hi]`.",
+        "fma" => "```neolang\nfn fma(a, b, c)\n```\nFused multiply-add `a * b + c`.",
         "sincos" => "```neolang\nfn sincos(x: f64) -> (f64, f64)\n```\nComputes `(sin(x), cos(x))` simultaneously.",
         "size_of" => "```neolang\ncomptime fn size_of(T) -> i64\n```\nCompile-time size of type `T` in bytes.",
         "align_of" => "```neolang\ncomptime fn align_of(T) -> i64\n```\nCompile-time alignment of type `T` in bytes.",
@@ -1384,6 +1385,7 @@ fn hover_from_resolved_call(
                 PolyMathOp::Max => format!("fn max(a: {t}, b: {t}) -> {t}"),
                 PolyMathOp::Abs => format!("fn abs(x: {t}) -> {t}"),
                 PolyMathOp::Clamp => format!("fn clamp(x: {t}, lo: {t}, hi: {t}) -> {t}"),
+                PolyMathOp::Fma => format!("fn fma(a: {t}, b: {t}, c: {t}) -> {t}"),
             };
             Some(format!(
                 "```neolang\n{sig}\n```\nBuilt-in polymorphic math intrinsic (callable free or via UFCS)."
