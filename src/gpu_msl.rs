@@ -765,7 +765,7 @@ impl<'a> BodyEmitter<'a> {
                 self.emit_expr(*init);
                 self.out.push_str(";\n");
             }
-            StmtKind::Assign { target, op, value } => {
+            StmtKind::Assign { target, op, value, .. } => {
                 self.write_indent();
                 if matches!(op, AssignOp::Assign)
                     && self

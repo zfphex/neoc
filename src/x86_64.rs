@@ -1859,6 +1859,109 @@ fn emit_x64_inst(
             let xv = x64_load_v128(alloc.loc(val), XFS0, frame, buf);
             X64Enc::new(buf).movups_store(Mem::base_disp(rp, offset), xv);
         }
+        Op::VStreamStore { ptr, offset, val } => {
+            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
+            let xv = x64_load_v128(alloc.loc(val), XFS0, frame, buf);
+            let mut e = X64Enc::new(buf);
+            let base = if offset != 0 {
+                e.lea(XS0, Mem::base_disp(rp, offset));
+                XS0
+            } else {
+                rp
+            };
+            // Guard `movntdq` with a 16-byte alignment check so unaligned addresses never GPF.
+            // test r32, 15
+            e.emit_rex(false, false, false, base.hi());
+            e.buf.emit_u8(0xF7);
+            e.emit_modrm(0b11, 0, base.low3());
+            e.buf.emit_u32(15);
+            asm!(e, "test {}, 15", base.name(false));
+            let unaligned = e.buf.new_label();
+            let done = e.buf.new_label();
+            e.jcc(Cond::Ne, unaligned);
+            // movntdq [base], xv  (66 [REX] 0F E7 /r)
+            e.buf.emit_u8(0x66);
+            e.emit_mem_op(false, &[0x0F, 0xE7], xv.low3(), xv.hi(), Mem::base_disp(base, 0));
+            asm!(e, "movntdq [{}], {}", base.name(true), xv.name());
+            e.jmp(done);
+            e.buf.bind_label(unaligned);
+            e.movups_store(Mem::base_disp(base, 0), xv);
+            e.buf.bind_label(done);
+        }
+        Op::StoreFence => {
+            let e = X64Enc::new(buf);
+            e.buf.emit_u8(0x0F);
+            e.buf.emit_u8(0xAE);
+            e.buf.emit_u8(0xF8);
+            asm!(e, "sfence");
+        }
+        Op::VMoveMask(a) => {
+            let xa = x64_load_v128(alloc.loc(a), XFS0, frame, buf);
+            let rd = x64_dst_gp(dst_loc, XS0);
+            let mut e = X64Enc::new(buf);
+            match func.val_ty(a) {
+                IrType::V128(V128Lane::F64x2 | V128Lane::I64x2) => {
+                    // movmskpd rd, xa  (66 [REX] 0F 50 /r)
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, rd.hi(), false, xa.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0x50);
+                    e.emit_modrm(0b11, rd.low3(), xa.low3());
+                    asm!(e, "movmskpd {}, {}", rd.name(false), xa.name());
+                }
+                IrType::V128(V128Lane::I8x16) => {
+                    // pmovmskb rd, xa  (66 [REX] 0F D7 /r)
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, rd.hi(), false, xa.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0xD7);
+                    e.emit_modrm(0b11, rd.low3(), xa.low3());
+                    asm!(e, "pmovmskb {}, {}", rd.name(false), xa.name());
+                }
+                IrType::V128(V128Lane::I16x8) => {
+                    if xa != XFS0 {
+                        e.movaps(XFS0, xa);
+                    }
+                    // psraw XFS0, 15  (66 [REX] 0F 71 /4 0F)
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, false, false, XFS0.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0x71);
+                    e.emit_modrm(0b11, 4, XFS0.low3());
+                    e.buf.emit_u8(15);
+                    asm!(e, "psraw {}, 15", XFS0.name());
+                    // packsswb XFS0, XFS0  (66 [REX] 0F 63 /r)
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, XFS0.hi(), false, XFS0.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0x63);
+                    e.emit_modrm(0b11, XFS0.low3(), XFS0.low3());
+                    asm!(e, "packsswb {}, {}", XFS0.name(), XFS0.name());
+                    // pmovmskb rd, XFS0
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, rd.hi(), false, XFS0.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0xD7);
+                    e.emit_modrm(0b11, rd.low3(), XFS0.low3());
+                    asm!(e, "pmovmskb {}, {}", rd.name(false), XFS0.name());
+                    // and rd, 0xFF
+                    e.emit_rex(false, false, false, rd.hi());
+                    e.buf.emit_u8(0x81);
+                    e.emit_modrm(0b11, 4, rd.low3());
+                    e.buf.emit_u32(0xFF);
+                    asm!(e, "and {}, 0xff", rd.name(false));
+                }
+                _ => {
+                    // movmskps rd, xa  ([REX] 0F 50 /r)
+                    e.emit_rex(false, rd.hi(), false, xa.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0x50);
+                    e.emit_modrm(0b11, rd.low3(), xa.low3());
+                    asm!(e, "movmskps {}, {}", rd.name(false), xa.name());
+                }
+            }
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::VSplat(a) => {
             let xd = x64_dst_fp(dst_loc, XFS0);
             let emit_sse2_imm = |e: &mut X64Enc, mn: &str, opcode: u8, dst: Xmm, src: Xmm, imm: u8| {

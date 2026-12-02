@@ -1737,11 +1737,39 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 )
             }
             TokKind::At => {
-                // Local statement attribute: `@align(N) mut x: [u32, 1024] = ...`
+                // Local statement attributes: `@align(N)` on bindings, `@stream` on `simd loop` / assignments
                 self.bump();
                 let (aname, aspan) = self.expect_ident("items.attr")?;
+                let attr_str = self.interner.resolve_sym(aname);
+                if attr_str == "stream" {
+                    while self.eat(TokKind::Newline) {}
+                    let sid = self.parse_stmt()?;
+                    match &mut self.arena.stmts[sid.0 as usize].kind {
+                        StmtKind::LoopFor {
+                            is_simd: true,
+                            is_stream,
+                            ..
+                        }
+                        | StmtKind::ParLoop {
+                            is_simd: true,
+                            is_stream,
+                            ..
+                        }
+                        | StmtKind::Assign { is_stream, .. } => {
+                            *is_stream = true;
+                        }
+                        _ => {
+                            self.diags.error(
+                                aspan,
+                                "data.simd-loop",
+                                "`@stream` is only valid on `simd loop`, `par simd loop`, or assignment statements inside a `simd loop`",
+                            );
+                        }
+                    }
+                    return Some(sid);
+                }
                 let mut align_val: Option<u32> = None;
-                if self.interner.resolve_sym(aname) == "align" {
+                if attr_str == "align" {
                     self.expect(TokKind::LParen, "items.attr")?;
                     if self.peek() == TokKind::IntLit {
                         let (_, tok_span) = self.bump();
@@ -1769,8 +1797,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         aspan,
                         "items.attr",
                         format!(
-                            "unsupported statement attribute `@{}` (only `@align(N)` is valid on local bindings)",
-                            self.interner.resolve_sym(aname)
+                            "unsupported statement attribute `@{}` (expected `@align(N)` or `@stream`)",
+                            attr_str
                         ),
                     );
                     if self.eat(TokKind::LParen) {
@@ -1820,6 +1848,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                                 op,
                                 target: lhs,
                                 value: val,
+                                is_stream: false,
                             },
                             start.merge(end),
                         ))
@@ -1844,6 +1873,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     op,
                     target: lhs,
                     value: val,
+                    is_stream: false,
                 },
                 start.merge(end),
             ))
@@ -2091,6 +2121,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             return Some(self.arena.alloc_stmt(
                 StmtKind::LoopFor {
                     is_simd: false,
+                    is_stream: false,
                     var,
                     iter,
                     filter,
@@ -2127,6 +2158,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         Some(self.arena.alloc_stmt(
             StmtKind::LoopFor {
                 is_simd: true,
+                is_stream: false,
                 var,
                 iter,
                 filter,
@@ -2200,6 +2232,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         Some(self.arena.alloc_stmt(
             StmtKind::ParLoop {
                 is_simd,
+                is_stream: false,
                 index_var,
                 var_mut,
                 var,

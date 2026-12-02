@@ -3816,6 +3816,8 @@ pub enum ResolvedCall {
     },
     /// Fixed-size array `splat(val)` / `splat(val, N)` -> `[T, N]`
     ArraySplat(TypeId),
+    /// Extract lane sign-bit mask `simd_movemask(v) -> u32`
+    SimdMoveMask(TypeId),
     /// `slice_from_raw_parts(ptr, len)` / `slice_from_raw_parts_mut(ptr, len)` (`ffi.ptr.quarantine`)
     SliceFromRawParts {
         is_mut: bool,
@@ -5068,7 +5070,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let bsid = self.ast.stmt_ids[stmts.start as usize + i];
             let span = self.ast.stmt(bsid).span;
             match self.ast.stmt(bsid).kind {
-                StmtKind::Assign { target, op, value } => {
+                StmtKind::Assign { target, op, value, .. } => {
                     if let ExprKind::Ident(_) = self.ast.expr(target).kind {
                         if let Some(alid) = self.out.stmt_locals[bsid.0 as usize] {
                             if alid.0 < outer_local_limit {
@@ -5402,7 +5404,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let ty = self.out.expr_types[init.0 as usize];
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
-            StmtKind::Assign { op, target, value } => {
+            StmtKind::Assign { op, target, value, .. } => {
                 let ok_op = matches!(
                     op,
                     AssignOp::Assign
@@ -5882,7 +5884,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.scopes.push((*name, lid));
                 TypeId::VOID
             }
-            StmtKind::Assign { op, target, value } => {
+            StmtKind::Assign {
+                op,
+                target,
+                value,
+                is_stream,
+            } => {
+                if *is_stream && self.active_simd.is_none() {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`@stream` on an assignment is only valid inside a `simd loop` or `par simd loop`",
+                    );
+                }
                 let target_expr = self.ast.expr(*target);
                 // `stmt.var.shadowing`: plain `ident = expr` on undeclared ident creates immutable local.
                 if *op == AssignOp::Assign {
@@ -6200,6 +6214,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 iter,
                 filter,
                 body,
+                ..
             } => {
                 if self.simd_loop_depth > 0 {
                     self.diags.error(
@@ -6423,6 +6438,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 filter,
                 reductions,
                 body,
+                ..
             } => {
                 if self.simd_loop_depth > 0 {
                     self.diags.error(
@@ -9790,6 +9806,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let arr_ty = self.intern_local_array(elem_ty, resolved_len);
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ArraySplat(arr_ty);
                 return arr_ty;
+            }
+            // Built-in `simd_movemask(v)` -> u32
+            if name == "simd_movemask" {
+                if arg_list.len() != 1 {
+                    self.diags.error(
+                        span,
+                        "types.struct.simd",
+                        "`simd_movemask` expects exactly 1 argument: `simd_movemask(v)`",
+                    );
+                    return TypeId::U32;
+                }
+                let vty = self.check_expr(arg_list[0].expr, None);
+                let is_simd_struct = matches!(
+                    &self.tmeta(vty).kind,
+                    TypeKind::Struct(sm) if sm.is_simd && sm.simd_lane.is_some()
+                );
+                if vty != TypeId::ERROR && !is_simd_struct {
+                    self.diags.error(
+                        self.ast.expr(arg_list[0].expr).span,
+                        "types.struct.simd",
+                        "`simd_movemask` requires a `@simd` struct argument",
+                    );
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMoveMask(vty);
+                return TypeId::U32;
             }
             if (name == "slice_from_raw_parts" || name == "slice_from_raw_parts_mut")
                 && arg_list.len() == 2

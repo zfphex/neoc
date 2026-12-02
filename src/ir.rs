@@ -268,6 +268,17 @@ pub enum Op {
         offset: i32,
         val: ValueId,
     },
+    /// Non-temporal streaming store of 16 bytes from a `V128` register to `[ptr + offset]`
+    /// (`movntdq` on x86-64 when 16B-aligned, `stnp` on AArch64).
+    VStreamStore {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+    },
+    /// Store fence for non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64).
+    StoreFence,
+    /// Extracts the sign bit (MSB) of each lane of a `V128` register into a `u32` bitmask.
+    VMoveMask(ValueId),
     /// Broadcasts a scalar `f32`/`i32` into all 4 lanes of a `V128`.
     VSplat(ValueId),
     VAdd(ValueId, ValueId),
@@ -545,6 +556,7 @@ impl IrFunc {
             | Op::DataAddr(_)
             | Op::FnAddr(_)
             | Op::CallRet(_)
+            | Op::StoreFence
             | Op::Trap => {}
             Op::Copy(a)
             | Op::Neg(a)
@@ -567,6 +579,7 @@ impl IrFunc {
             | Op::VStep(a)
             | Op::VCast { val: a, .. }
             | Op::VReduceAdd(a)
+            | Op::VMoveMask(a)
             | Op::VReduce { val: a, .. } => f(a),
             Op::Add(a, b)
             | Op::Sub(a, b)
@@ -596,6 +609,7 @@ impl IrFunc {
             | Op::Store { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
+            | Op::VStreamStore { ptr: a, val: b, .. }
             | Op::VTruncStore { ptr: a, val: b, .. }
             | Op::VAdd(a, b)
             | Op::VSub(a, b)
@@ -1608,7 +1622,7 @@ fn interp_call(
                         vecs[inst.dst.0 as usize] = lanes;
                         0
                     }
-                    Op::VStore { ptr, offset, val } => {
+                    Op::VStore { ptr, offset, val } | Op::VStreamStore { ptr, offset, val } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let lanes = vecs[val.0 as usize];
                         for (k, &lane) in lanes.iter().enumerate() {
@@ -1616,6 +1630,50 @@ fn interp_call(
                             mem[off..off + 4].copy_from_slice(&lane.to_le_bytes());
                         }
                         0
+                    }
+                    Op::StoreFence => 0,
+                    Op::VMoveMask(a) => {
+                        let la = vecs[a.0 as usize];
+                        let mut mask: u32 = 0;
+                        match func.val_ty(a) {
+                            IrType::V128(V128Lane::I8x16) => {
+                                for k in 0..4 {
+                                    let b = la[k].to_le_bytes();
+                                    for j in 0..4 {
+                                        if (b[j] & 0x80) != 0 {
+                                            mask |= 1u32 << (k * 4 + j);
+                                        }
+                                    }
+                                }
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                for k in 0..4 {
+                                    let b = la[k].to_le_bytes();
+                                    if (b[1] & 0x80) != 0 {
+                                        mask |= 1u32 << (k * 2);
+                                    }
+                                    if (b[3] & 0x80) != 0 {
+                                        mask |= 1u32 << (k * 2 + 1);
+                                    }
+                                }
+                            }
+                            IrType::V128(V128Lane::I64x2 | V128Lane::F64x2) => {
+                                if (la[1] & 0x8000_0000) != 0 {
+                                    mask |= 1;
+                                }
+                                if (la[3] & 0x8000_0000) != 0 {
+                                    mask |= 2;
+                                }
+                            }
+                            _ => {
+                                for (k, &w) in la.iter().enumerate() {
+                                    if (w & 0x8000_0000) != 0 {
+                                        mask |= 1u32 << k;
+                                    }
+                                }
+                            }
+                        }
+                        mask as i64
                     }
                     Op::VSplat(a) => {
                         let raw = vals[a.0 as usize] as u64;

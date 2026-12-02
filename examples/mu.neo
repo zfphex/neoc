@@ -109,56 +109,43 @@ struct AppState:
     alpha_fade: f32 = 0.0
     alphabet_dragging: bool = false
 
-fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: u32):
-    min_x = ax.min(bx).min(cx)
-    max_x = ax.max(bx).max(cx)
-    min_y = ay.min(by).min(cy)
-    max_y = ay.max(by).max(cy)
-    idx = push_quad(ui, min_x, min_y, max_x - min_x, max_y - min_y, color, 0.0).shape_type(ShapeType.Triangle)
-    ui.quads.p_ax[idx] = ax
-    ui.quads.p_ay[idx] = ay
-    ui.quads.p_bx[idx] = bx
-    ui.quads.p_by[idx] = by
-    ui.quads.p_cx[idx] = cx
-    ui.quads.p_cy[idx] = cy
-
 fn draw_icon_at(mut ui: Ui, kind: i32, rx: f32, ry: f32, size: f32, fill: u32, dim: u32):
     s = size / 24.0
     if kind == (Icon.Panel as i32):
-        push_quad(ui, rx + 2.0 * s, ry + 4.0 * s, 20.0 * s, 16.0 * s, fill, 1.0)
-        push_quad(ui, rx + 4.0 * s, ry + 6.0 * s, 16.0 * s, 12.0 * s, SIDEBAR, 1.0)
-        push_quad(ui, rx + 4.0 * s, ry + 6.0 * s, 5.0 * s, 12.0 * s, fill, 1.0)
+        push_rect(ui, rx + 2.0 * s, ry + 4.0 * s, 20.0 * s, 16.0 * s, fill, 1.0)
+        push_rect(ui, rx + 4.0 * s, ry + 6.0 * s, 16.0 * s, 12.0 * s, SIDEBAR, 1.0)
+        push_rect(ui, rx + 4.0 * s, ry + 6.0 * s, 5.0 * s, 12.0 * s, fill, 1.0)
     else if kind == (Icon.Library as i32):
-        push_quad(ui, rx + 3.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
-        push_quad(ui, rx + 9.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
-        push_quad(ui, rx + 15.0 * s, ry + 6.0 * s, 4.0 * s, 15.0 * s, fill, 1.0)
-        push_quad(ui, rx + 19.0 * s, ry + 7.0 * s, 3.0 * s, 14.0 * s, dim, 1.0)
+        push_rect(ui, rx + 3.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
+        push_rect(ui, rx + 9.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
+        push_rect(ui, rx + 15.0 * s, ry + 6.0 * s, 4.0 * s, 15.0 * s, fill, 1.0)
+        push_rect(ui, rx + 19.0 * s, ry + 7.0 * s, 3.0 * s, 14.0 * s, dim, 1.0)
     else if kind == (Icon.Queue as i32):
-        push_quad(ui, rx + 3.0 * s, ry + 6.0 * s, 12.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
-        push_quad(ui, rx + 3.0 * s, ry + 11.0 * s, 12.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
-        push_quad(ui, rx + 3.0 * s, ry + 16.0 * s, 8.0 * s, max(1.0 as f32, 2.0 * s), dim, 1.0)
+        push_rect(ui, rx + 3.0 * s, ry + 6.0 * s, 12.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
+        push_rect(ui, rx + 3.0 * s, ry + 11.0 * s, 12.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
+        push_rect(ui, rx + 3.0 * s, ry + 16.0 * s, 8.0 * s, max(1.0 as f32, 2.0 * s), dim, 1.0)
         push_tri(ui, rx + 15.0 * s, ry + 11.0 * s, rx + 15.0 * s, ry + 20.0 * s, rx + 22.0 * s, ry + 15.0 * s, fill)
     else if kind == (Icon.Playlist as i32):
-        push_quad(ui, rx + 3.0 * s, ry + 6.0 * s, 15.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
-        push_quad(ui, rx + 3.0 * s, ry + 11.0 * s, 15.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
-        push_quad(ui, rx + 3.0 * s, ry + 16.0 * s, 9.0 * s, max(1.0 as f32, 2.0 * s), dim, 1.0)
-        push_quad(ui, rx + 15.0 * s, ry + 16.0 * s, 7.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
-        push_quad(ui, rx + 17.0 * s, ry + 14.0 * s, max(1.0 as f32, 2.0 * s), 7.0 * s, fill, 1.0)
+        push_rect(ui, rx + 3.0 * s, ry + 6.0 * s, 15.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
+        push_rect(ui, rx + 3.0 * s, ry + 11.0 * s, 15.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
+        push_rect(ui, rx + 3.0 * s, ry + 16.0 * s, 9.0 * s, max(1.0 as f32, 2.0 * s), dim, 1.0)
+        push_rect(ui, rx + 15.0 * s, ry + 16.0 * s, 7.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
+        push_rect(ui, rx + 17.0 * s, ry + 14.0 * s, max(1.0 as f32, 2.0 * s), 7.0 * s, fill, 1.0)
     else if kind == (Icon.Settings as i32):
-        push_quad(ui, rx + 5.0 * s, ry + 3.0 * s, max(1.0 as f32, 2.0 * s), 18.0 * s, dim, 1.0)
-        push_quad(ui, rx + 12.0 * s, ry + 3.0 * s, max(1.0 as f32, 2.0 * s), 18.0 * s, dim, 1.0)
-        push_quad(ui, rx + 19.0 * s, ry + 3.0 * s, max(1.0 as f32, 2.0 * s), 18.0 * s, dim, 1.0)
-        push_quad(ui, rx + 3.0 * s, ry + 7.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
-        push_quad(ui, rx + 10.0 * s, ry + 13.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
-        push_quad(ui, rx + 17.0 * s, ry + 6.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+        push_rect(ui, rx + 5.0 * s, ry + 3.0 * s, max(1.0 as f32, 2.0 * s), 18.0 * s, dim, 1.0)
+        push_rect(ui, rx + 12.0 * s, ry + 3.0 * s, max(1.0 as f32, 2.0 * s), 18.0 * s, dim, 1.0)
+        push_rect(ui, rx + 19.0 * s, ry + 3.0 * s, max(1.0 as f32, 2.0 * s), 18.0 * s, dim, 1.0)
+        push_rect(ui, rx + 3.0 * s, ry + 7.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+        push_rect(ui, rx + 10.0 * s, ry + 13.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+        push_rect(ui, rx + 17.0 * s, ry + 6.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
     else if kind == (Icon.Shuffle as i32):
-        push_quad(ui, rx + 4.0 * s, ry + 7.0 * s, 13.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
-        push_quad(ui, rx + 7.0 * s, ry + 15.0 * s, 13.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
+        push_rect(ui, rx + 4.0 * s, ry + 7.0 * s, 13.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
+        push_rect(ui, rx + 7.0 * s, ry + 15.0 * s, 13.0 * s, max(1.0 as f32, 2.0 * s), fill, 1.0)
         push_tri(ui, rx + 16.0 * s, ry + 4.0 * s, rx + 16.0 * s, ry + 12.0 * s, rx + 21.0 * s, ry + 8.0 * s, fill)
         push_tri(ui, rx + 8.0 * s, ry + 12.0 * s, rx + 8.0 * s, ry + 20.0 * s, rx + 3.0 * s, ry + 16.0 * s, fill)
     else if kind == (Icon.Pause as i32):
-        push_quad(ui, rx + 7.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
-        push_quad(ui, rx + 13.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
+        push_rect(ui, rx + 7.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
+        push_rect(ui, rx + 13.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
     else if kind == (Icon.Play as i32):
         push_tri(ui, rx + 6.0 * s, ry + 3.0 * s, rx + 6.0 * s, ry + 21.0 * s, rx + 21.0 * s, ry + 12.0 * s, fill)
     else if kind == (Icon.Rewind as i32):
@@ -168,38 +155,28 @@ fn draw_icon_at(mut ui: Ui, kind: i32, rx: f32, ry: f32, size: f32, fill: u32, d
         push_tri(ui, rx + 13.0 * s, ry + 3.0 * s, rx + 13.0 * s, ry + 21.0 * s, rx + 23.0 * s, ry + 12.0 * s, fill)
         push_tri(ui, rx + 2.0 * s, ry + 3.0 * s, rx + 2.0 * s, ry + 21.0 * s, rx + 12.0 * s, ry + 12.0 * s, fill)
     else if kind == (Icon.Volume as i32):
-        push_quad(ui, rx + 3.0 * s, ry + 9.0 * s, 4.0 * s, 6.0 * s, fill, 1.0)
-        push_quad(ui, rx + 14.0 * s, ry + 9.0 * s, max(1.0 as f32, 2.0 * s), 6.0 * s, dim, 1.0)
+        push_rect(ui, rx + 3.0 * s, ry + 9.0 * s, 4.0 * s, 6.0 * s, fill, 1.0)
+        push_rect(ui, rx + 14.0 * s, ry + 9.0 * s, max(1.0 as f32, 2.0 * s), 6.0 * s, dim, 1.0)
         push_tri(ui, rx + 11.0 * s, ry + 3.0 * s, rx + 11.0 * s, ry + 21.0 * s, rx + 6.0 * s, ry + 12.0 * s, fill)
     else if kind == (Icon.Repeat as i32):
-        idx = push_quad(ui, rx + 3.0 * s, ry + 4.0 * s, 18.0 * s, 16.0 * s, 0, 7.0 * s)
-        ui.quads.border_thickness[idx] = max(1.0 as f32, 2.0 * s)
-        ui.quads.border_color[idx] = fill
-        ui.quads.border_sides[idx] = BorderSide.All
+        push_rect(ui, rx + 3.0 * s, ry + 4.0 * s, 18.0 * s, 16.0 * s, 0, 7.0 * s).border_thickness(max(1.0 as f32, 2.0 * s)).border_color(fill).border_sides(BorderSide.All)
         push_tri(ui, rx + 12.0 * s, ry + 1.0 * s, rx + 12.0 * s, ry + 7.0 * s, rx + 18.0 * s, ry + 4.0 * s, fill)
 
 fn icon_btn(mut ui: Ui, kind: i32, x: f32, y: f32, wh: f32, pad: f32, rad: f32, bg: u32, hover_bg: u32, fg: u32) -> bool:
     hovered = ui.mouse_x >= x && ui.mouse_x < x + wh && ui.mouse_y >= y && ui.mouse_y < y + wh
     fill_bg = if hovered: hover_bg else: bg
-    push_quad(ui, x, y, wh, wh, fill_bg, rad)
+    push_rect(ui, x, y, wh, wh, fill_bg, rad)
     dim = blend_color(fg, SIDEBAR, 0.45)
     draw_icon_at(ui, kind, x + pad, y + pad, wh - pad * 2.0, fg, dim)
     return hovered && ui.mouse_pressed
 
 fn draw_artwork(mut ui: Ui, x: f32, y: f32, size: f32, rad: f32, bg: u32, accent: u32):
-    push_quad(ui, x, y, size, size, bg, rad)
-    inner = size * 0.42
-    off = (size - inner) * 0.5
-    push_quad(ui, x + off, y + off, inner, inner, accent, inner * 0.5).shape_type(ShapeType.Circle)
-    hole = size * 0.14
-    hoff = (size - hole) * 0.5
-    push_quad(ui, x + hoff, y + hoff, hole, hole, bg, hole * 0.5).shape_type(ShapeType.Circle)
+    push_rect(ui, x, y, size, size, bg, rad)
+    push_circle(ui, x + size * 0.5, y + size * 0.5, size * 0.21, accent)
+    push_circle(ui, x + size * 0.5, y + size * 0.5, size * 0.07, bg)
 
 fn draw_text_at(mut ui: Ui, x: f32, y: f32, txt: str, color: u32, scale: i32):
-    w = ((txt.len as i32) * 8 * scale) as f32
-    h = (8 * scale) as f32
-    idx = push_quad(ui, x, y, w, h, 0, 0.0).text(txt).text_color(color)
-    ui.quads.font_scale[idx] = scale
+    push_text(ui, x, y, txt, color, scale)
 
 fn seed_library(mut artists: Table[Artist], mut albums: Table[Album], mut songs: Table[Song]):
     artists.push(Artist(name: "Aphex Twin", letter: "A", album_start: 0, album_count: 1, song_start: 0, song_count: 4, summary: "1 ALBUM - 4 TRACKS"))
@@ -299,10 +276,7 @@ fn queue_prev(mut app: AppState, queue: [i32], songs: Table[Song]):
     app.playing = true
 
 fn draw_rail(mut ui: Ui, mut app: AppState, sb_w: f32, win_h: f32):
-    bg_idx = push_quad(ui, 0.0, 0.0, sb_w, win_h, SIDEBAR, 0.0)
-    ui.quads.border_thickness[bg_idx] = 1.0
-    ui.quads.border_color[bg_idx] = BORDER_DIM
-    ui.quads.border_sides[bg_idx] = BorderSide.Right
+    push_rect(ui, 0.0, 0.0, sb_w, win_h, SIDEBAR, 0.0).border_thickness(1.0).border_color(BORDER_DIM).border_sides(BorderSide.Right)
 
     x = (sb_w - 34.0) * 0.5
     c_panel = icon_btn(ui, Icon.Panel as i32, x, 14.0, 34.0, 7.0, 8.0, 0, ROW_HOVER, TEXT_TERTIARY)
@@ -319,13 +293,10 @@ fn draw_rail(mut ui: Ui, mut app: AppState, sb_w: f32, win_h: f32):
             app.selected_mode = m
         y += 38.0
 
-    push_quad(ui, 11.0, y + 6.0, sb_w - 22.0, 1.0, BORDER_DIM, 0.0)
+    push_rect(ui, 11.0, y + 6.0, sb_w - 22.0, 1.0, BORDER_DIM, 0.0)
 
 fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], sb_w: f32, win_h: f32):
-    bg_idx = push_quad(ui, 0.0, 0.0, sb_w, win_h, SIDEBAR, 0.0)
-    ui.quads.border_thickness[bg_idx] = 1.0
-    ui.quads.border_color[bg_idx] = BORDER_DIM
-    ui.quads.border_sides[bg_idx] = BorderSide.Right
+    push_rect(ui, 0.0, 0.0, sb_w, win_h, SIDEBAR, 0.0).border_thickness(1.0).border_color(BORDER_DIM).border_sides(BorderSide.Right)
 
     draw_text_at(ui, 18.0, 18.0, "mu", TEXT, 2)
     c_collapse = icon_btn(ui, Icon.Panel as i32, sb_w - 40.0, 10.0, 30.0, 5.0, 6.0, 0, ROW_HOVER, TEXT_TERTIARY)
@@ -340,7 +311,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], sb_w: f32
         rh: f32 = 32.0
         hov = ui.mouse_x >= rx && ui.mouse_x < rx + rw && ui.mouse_y >= nav_y && ui.mouse_y < nav_y + rh
         bg = if sel: ROW_SELECTED else if hov: ROW_HOVER else: 0
-        push_quad(ui, rx, nav_y, rw, rh, bg, 6.0)
+        push_rect(ui, rx, nav_y, rw, rh, bg, 6.0)
         label = match m:
             0: "Library"
             1: "Queue"
@@ -358,7 +329,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], sb_w: f32
         nav_y += 34.0
 
     div_y = nav_y + 6.0
-    push_quad(ui, 0.0, div_y, sb_w, 1.0, BORDER_DIM, 0.0)
+    push_rect(ui, 0.0, div_y, sb_w, 1.0, BORDER_DIM, 0.0)
 
     list_y = div_y + 1.0
     list_h = win_h - list_y
@@ -376,10 +347,11 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], sb_w: f32
                 ui.gap(2.0)
             sel = app.selected_artist == i
             row_w = artist_w - 16.0
-            row_idx = emit_quad(ui, row_w, 30.0, if sel: ROW_SELECTED else: 0, 6.0)
-            st = quad_state(ui, row_idx)
-            if !sel && st.hovered:
-                ui.quads.color[row_idx] = ROW_HOVER
+            row_b = place_rect(ui, row_w, 30.0)
+            st = rect_state(ui, row_b)
+            row_col = if sel: ROW_SELECTED else if st.hovered: ROW_HOVER else: 0
+            if row_col != 0:
+                push_rect(ui, row_b.x, row_b.y, row_b.w, row_b.h, row_col, 6.0)
             draw_text_at(ui, st.bounds.x + 12.0, st.bounds.y + 11.0, artists.name[i], if sel: TEXT else: TEXT_SECONDARY, 1)
             if st.clicked:
                 app.selected_artist = i
@@ -387,10 +359,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], sb_w: f32
                 app.library_scroll = 0.0
 
     ax = artist_w
-    ab_idx = push_quad(ui, ax, list_y, alpha_w, list_h, SIDEBAR, 0.0)
-    ui.quads.border_thickness[ab_idx] = 1.0
-    ui.quads.border_color[ab_idx] = BORDER_DIM
-    ui.quads.border_sides[ab_idx] = BorderSide.Left
+    push_rect(ui, ax, list_y, alpha_w, list_h, SIDEBAR, 0.0).border_thickness(1.0).border_color(BORDER_DIM).border_sides(BorderSide.Left)
 
     alpha_hov = ui.mouse_x >= ax && ui.mouse_x < sb_w && ui.mouse_y >= list_y && ui.mouse_y < win_h
     alpha_target: f32 = if alpha_hov: 1.0 else: 0.0
@@ -401,9 +370,9 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], sb_w: f32
     if app.alpha_fade > 0.02:
         gy = (ui.mouse_y - 55.0).clamp(list_y, win_h - 110.0)
         glow_col = blend_color(ACCENT_GLOW, SIDEBAR, app.alpha_fade)
-        push_quad(ui, ax + 1.0, gy, alpha_w - 1.0, 110.0, glow_col, 4.0)
+        push_rect(ui, ax + 1.0, gy, alpha_w - 1.0, 110.0, glow_col, 4.0)
         edge_col = blend_color(ACCENT_EDGE, BORDER_DIM, app.alpha_fade * 0.75)
-        push_quad(ui, ax, gy - 10.0, 1.0, 130.0, edge_col, 0.0)
+        push_rect(ui, ax, gy - 10.0, 1.0, 130.0, edge_col, 0.0)
 
     if alpha_hov && ui.mouse_down:
         pct = ((ui.mouse_y - list_y) / max(1.0 as f32, list_h)).clamp(0.0 as f32, 1.0 as f32)
@@ -452,12 +421,12 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], sb_w: f32
             draw_text_at(ui, ax + 11.0, ly, ltr_s, col, 1)
 
 fn draw_library(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Table[Artist], albums: Table[Album], songs: Table[Song], bx: f32, bw: f32, bh: f32):
-    push_quad(ui, bx, 0.0, bw, bh, BODY, 0.0)
+    push_rect(ui, bx, 0.0, bw, bh, BODY, 0.0)
     a_idx = app.selected_artist
     pad_x: f32 = 36.0
     draw_text_at(ui, bx + pad_x, 18.0, artists.name[a_idx], TEXT, 3)
     draw_text_at(ui, bx + pad_x, 50.0, artists.summary[a_idx], TEXT_MUTED, 1)
-    push_quad(ui, bx + pad_x, 70.0, bw - pad_x * 2.0, 1.0, BORDER_DIM, 0.0)
+    push_rect(ui, bx + pad_x, 70.0, bw - pad_x * 2.0, 1.0, BORDER_DIM, 0.0)
 
     scroll_y0: f32 = 82.0
     scroll_h = bh - scroll_y0
@@ -472,8 +441,7 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Ta
             s_cnt = albums.song_count[alb_id]
             rows_h: f32 = 36.0 + (s_cnt as f32) * 38.0
             block_h: f32 = max(148.0 as f32, rows_h)
-            blk_idx = emit_quad(ui, content_w, block_h, 0, 0.0)
-            blk = ui.quads.rect[blk_idx]
+            blk = place_rect(ui, content_w, block_h)
 
             draw_artwork(ui, blk.x, blk.y, 148.0, 8.0, albums.art_color[alb_id], albums.art_accent[alb_id])
 
@@ -490,7 +458,7 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Ta
                 is_sel = app.has_selected_song && app.selected_song == sid
                 hov = ui.mouse_x >= rx && ui.mouse_x < rx + rw && ui.mouse_y >= sy && ui.mouse_y < sy + 36.0 && ui.mouse_y >= scroll_y0 && ui.mouse_y < bh
                 rbg = if is_play || is_sel: ROW_SELECTED else if hov: ROW_HOVER else: 0
-                push_quad(ui, rx, sy, rw, 36.0, rbg, 8.0)
+                push_rect(ui, rx, sy, rw, 36.0, rbg, 8.0)
                 draw_text_at(ui, rx + 10.0, sy + 14.0, songs.track_str[sid], if is_play: ACCENT else: TEXT_MUTED, 1)
                 draw_text_at(ui, rx + 38.0, sy + 14.0, songs.title[sid], if is_play: TEXT else: TEXT_SECONDARY, 1)
                 draw_text_at(ui, rx + rw - 50.0, sy + 14.0, songs.dur_str[sid], TEXT_MUTED, 1)
@@ -504,15 +472,15 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Ta
 
             if ai + 1 < alb_cnt:
                 ui.gap(20.0)
-                emit_quad(ui, content_w, 1.0, BORDER_DIM, 0.0)
+                emit_rect(ui, content_w, 1.0, BORDER_DIM, 0.0)
                 ui.gap(20.0)
 
 fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Table[Artist], songs: Table[Song], bx: f32, bw: f32, bh: f32):
-    push_quad(ui, bx, 0.0, bw, bh, BODY, 0.0)
+    push_rect(ui, bx, 0.0, bw, bh, BODY, 0.0)
     pad_x: f32 = 36.0
     draw_text_at(ui, bx + pad_x, 18.0, "Queue", TEXT, 3)
     draw_text_at(ui, bx + pad_x, 50.0, "UP NEXT", TEXT_MUTED, 1)
-    push_quad(ui, bx + pad_x, 70.0, bw - pad_x * 2.0, 1.0, BORDER_DIM, 0.0)
+    push_rect(ui, bx + pad_x, 70.0, bw - pad_x * 2.0, 1.0, BORDER_DIM, 0.0)
 
     view_y: f32 = 82.0
     view_h = bh - view_y
@@ -550,12 +518,11 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
             sid = queue[i]
             is_play = app.queue_playing_idx == i && app.has_playing_song && app.playing_song == sid
             is_drag = app.is_dragging && app.drag_idx == i
-            r_idx = emit_quad(ui, content_w, ROW_HEIGHT, 0, 0.0)
-            rb = ui.quads.rect[r_idx]
+            rb = place_rect(ui, content_w, ROW_HEIGHT)
 
             hov = ui.mouse_x >= rb.x && ui.mouse_x < rb.x + row_w && ui.mouse_y >= rb.y && ui.mouse_y < rb.y + ROW_HEIGHT && ui.mouse_y >= view_y && ui.mouse_y < bh
             bg = if is_drag: GRAY_850 else if is_play: ROW_SELECTED else if hov && !app.is_dragging: ROW_SELECTED else: BODY
-            push_quad(ui, rb.x, rb.y, row_w, ROW_HEIGHT, bg, 8.0)
+            push_rect(ui, rb.x, rb.y, row_w, ROW_HEIGHT, bg, 8.0)
 
             draw_text_at(ui, rb.x + 12.0, rb.y + 26.0, songs.track_str[sid], if is_play: ACCENT else: TEXT_FAINT, 1)
             draw_artwork(ui, rb.x + 42.0, rb.y + 12.0, 36.0, 4.0, songs.art_color[sid], songs.art_accent[sid])
@@ -570,10 +537,10 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
             hy = rb.y + 18.0
             h_hov = ui.mouse_x >= hx && ui.mouse_x < hx + 22.0 && ui.mouse_y >= hy && ui.mouse_y < hy + 24.0
             if h_hov:
-                push_quad(ui, hx, hy, 22.0, 24.0, GRAY_800, 4.0)
+                push_rect(ui, hx, hy, 22.0, 24.0, GRAY_800, 4.0)
             loop dr in 0..3:
-                push_quad(ui, hx + 6.0, hy + 5.0 + (dr as f32) * 5.0, 3.0, 3.0, TEXT_FAINT, 1.5).shape_type(ShapeType.Circle)
-                push_quad(ui, hx + 13.0, hy + 5.0 + (dr as f32) * 5.0, 3.0, 3.0, TEXT_FAINT, 1.5).shape_type(ShapeType.Circle)
+                push_circle(ui, hx + 7.5, hy + 6.5 + (dr as f32) * 5.0, 1.5, TEXT_FAINT)
+                push_circle(ui, hx + 14.5, hy + 6.5 + (dr as f32) * 5.0, 1.5, TEXT_FAINT)
 
             if !app.is_dragging && h_hov && ui.mouse_pressed:
                 app.is_dragging = true
@@ -584,10 +551,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
                 play_song(app, queue, artists, songs, sid)
 
 fn draw_controls(mut ui: Ui, mut app: AppState, queue: [i32], songs: Table[Song], bx: f32, by: f32, bw: f32, bh: f32):
-    bg_idx = push_quad(ui, bx, by, bw, bh, SIDEBAR, 0.0)
-    ui.quads.border_thickness[bg_idx] = 1.0
-    ui.quads.border_color[bg_idx] = BORDER_DIM
-    ui.quads.border_sides[bg_idx] = BorderSide.Top
+    push_rect(ui, bx, by, bw, bh, SIDEBAR, 0.0).border_thickness(1.0).border_color(BORDER_DIM).border_sides(BorderSide.Top)
 
     info_w = bw * 0.28
     center_x = bx + info_w
@@ -625,10 +589,10 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: [i32], songs: Table[Song]
     bar_y = by + 60.0
     bar_x = center_x + 48.0
     bar_w: f32 = max(80.0 as f32, center_w - 96.0)
-    push_quad(ui, bar_x, bar_y, bar_w, 4.0, TRACK_EMPTY, 2.0)
+    push_rect(ui, bar_x, bar_y, bar_w, 4.0, TRACK_EMPTY, 2.0)
     ratio: f32 = if app.duration > 0.0: (app.elapsed / app.duration).clamp(0.0 as f32, 1.0 as f32) else: 0.0
     if ratio > 0.0:
-        push_quad(ui, bar_x, bar_y, bar_w * ratio, 4.0, ACCENT, 2.0)
+        push_rect(ui, bar_x, bar_y, bar_w * ratio, 4.0, ACCENT, 2.0)
 
     seek_hov = ui.mouse_x >= bar_x && ui.mouse_x <= bar_x + bar_w && ui.mouse_y >= bar_y - 10.0 && ui.mouse_y <= bar_y + 14.0
     if seek_hov && ui.mouse_down:
@@ -645,10 +609,10 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: [i32], songs: Table[Song]
     if c_vol:
         app.volume = if app.volume > 0: 0 else: 72
 
-    push_quad(ui, vol_x, vol_y, vol_w, 4.0, TRACK_EMPTY, 2.0)
+    push_rect(ui, vol_x, vol_y, vol_w, 4.0, TRACK_EMPTY, 2.0)
     vol_fill = vol_w * ((app.volume as f32) / 100.0)
     if vol_fill > 0.0:
-        push_quad(ui, vol_x, vol_y, vol_fill, 4.0, ACCENT, 2.0)
+        push_rect(ui, vol_x, vol_y, vol_fill, 4.0, ACCENT, 2.0)
 
     vol_hov = ui.mouse_x >= vol_x && ui.mouse_x <= vol_x + vol_w && ui.mouse_y >= vol_y - 12.0 && ui.mouse_y <= vol_y + 16.0
     if vol_hov && ui.mouse_down:
@@ -670,7 +634,7 @@ fn main() -> i32:
     defer win.destroy()
     mut tracker = DamageTracker(..default)
     mut cache = render_cache_create(4096)
-    mut ui = ui_create(Table[Quad](cap: 512), 0.0, 0.0, false, false, 0)
+    mut ui = ui_create(0.0, 0.0, false, false, 0)
     mut prev_win_w = 0
     mut prev_win_h = 0
 
@@ -785,16 +749,16 @@ fn main() -> i32:
             else if app.selected_mode == (Mode.Queue as i32):
                 draw_queue(ui, app, queue.as_mut_slice(), artists, songs, body_x, body_w, body_h)
             else if app.selected_mode == (Mode.Playlist as i32):
-                push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
+                push_rect(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
                 draw_text_at(ui, body_x + 36.0, 18.0, "Playlist", TEXT, 3)
-                push_quad(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
+                push_rect(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
             else:
-                push_quad(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
+                push_rect(ui, body_x, 0.0, body_w, body_h, BODY, 0.0)
                 draw_text_at(ui, body_x + 36.0, 18.0, "Settings", TEXT, 3)
-                push_quad(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
+                push_rect(ui, body_x + 36.0, 70.0, body_w - 72.0, 1.0, BORDER_DIM, 0.0)
 
             draw_controls(ui, app, queue.as_slice(), songs, body_x, body_h, body_w, controls_h)
-            render_frame_cached(win, ui.quads, BODY, cache)
+            render_frame_cached(win, ui, BODY, cache)
 
         win.wait_for_vsync()
 

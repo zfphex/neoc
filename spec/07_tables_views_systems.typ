@@ -229,11 +229,21 @@ SimdLoopStmt :
     uses unaligned SIMD loads/stores followed by a masked or scalar tail loop for any
     remaining `(end - start) % lanes` elements so live rows past `end` are never
     overwritten.
-  - For `[T]` and `mut [T]` slice parameters and integer ranges `start..end`, non-aliasing is
-    guaranteed by Neolang's lexical `mut` borrow rules; `simd loop` emits unaligned SIMD
-    loads/stores followed by a scalar/masked tail loop for any remaining `len % lanes`
-    elements. When `(end - start)` is a compile-time constant multiple of the hardware SIMD
-    lane width (e.g., `simd loop x in 0..64:`), the scalar tail loop is elided completely.
+  - *Non-temporal streaming stores (`@stream`):* Annotating a `simd loop` / `par simd loop`
+    (all indexed stores in the loop) or an individual indexed assignment inside a `simd loop`
+    with `@stream` lowers unmasked full-width writes to non-temporal streaming stores
+    (`stnp` on AArch64; 16-byte alignment-guarded `movntdq` with an unaligned `movups`
+    fallback and a single trailing `sfence` on loop exit on x86-64). Masked lanes and scalar
+    tails automatically fall back to normal cached stores. Using `@stream` on an assignment
+    outside a `simd loop` or on a non-SIMD loop is a compile-time error.
+  - For `[T]` and `mut [T]` slice parameters, fixed-size arrays `[T, N]`, and integer
+    ranges `start..end`, non-aliasing is guaranteed by Neolang's lexical `mut` borrow
+    rules; `simd loop` emits unaligned SIMD loads/stores followed by a scalar/masked tail
+    loop for any remaining `len % lanes` elements. When `(end - start)` is a compile-time
+    constant multiple of the hardware SIMD lane width (e.g., `simd loop x in 0..64:`), the
+    scalar tail loop is elided completely; when a fixed-size array `[T, N]` is indexed with
+    a compile-time constant end `<= N`, the hoisted pre-loop bounds check is statically
+    elided as well.
   - For `zip(s1, s2, ...)` (a loop-iterator special form taking two or more SIMD sources,
     valid only in the `in` position of `simd loop` or `par simd loop`), the compiler emits
     a single pre-loop length-equality check across all sources (trapping if lengths differ),

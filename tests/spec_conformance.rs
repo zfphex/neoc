@@ -4577,3 +4577,124 @@ fn main() -> i32:
     assert_eq!(interp_val, 577);
     assert_eq!(jit_val, 577);
 }
+
+#[test]
+fn simd_stream_store_movemask_and_const_bounds_elision() {
+    use neoc::ir::Op;
+
+    let src = r#"
+@simd
+struct Vec4f:
+    x: f32 = 0.0
+    y: f32 = 0.0
+    z: f32 = 0.0
+    w: f32 = 0.0
+
+@simd
+struct Vec4i:
+    a: i32 = 0
+    b: i32 = 0
+    c: i32 = 0
+    d: i32 = 0
+
+@simd
+struct Vec2d:
+    x: f64 = 0.0
+    y: f64 = 0.0
+
+fn fill_const_array(val: u32) -> u32:
+    @align(64)
+    mut buf: [u32, 64] = splat(0)
+    simd loop i in (0 as i32)..(64 as i32):
+        buf[i] = val
+    return buf[0] + buf[63]
+
+fn stream_copy_slice(mut dst: mut [u32], src: [u32], dst_off: i32, src_off: i32):
+    @stream
+    simd loop x in (0 as i32)..(16 as i32):
+        dst[dst_off + x] = src[src_off + x]
+
+fn stream_mixed_slice(mut scratch: mut [u32], mut dst: mut [u32], src: [u32]):
+    simd loop x in (0 as i32)..(16 as i32):
+        v = src[x] + 1
+        scratch[x] = v
+        @stream
+        dst[x] = v
+
+fn main() -> i32:
+    # 1. Fixed-array constant-range SIMD loop (bounds check folded away)
+    c_sum = fill_const_array(10)
+
+    # 2. @stream on simd loop (both aligned offset 0 and unaligned offset 1) + per-assignment @stream
+    @align(64)
+    mut src: [u32, 32] = splat(7)
+    @align(64)
+    mut dst: [u32, 32] = splat(0)
+    @align(64)
+    mut scratch: [u32, 16] = splat(0)
+    stream_copy_slice(dst.as_mut_slice(), src.as_slice(), 0, 0)
+    stream_copy_slice(dst.as_mut_slice(), src.as_slice(), 1, 0)
+    stream_mixed_slice(scratch.as_mut_slice(), dst.as_mut_slice(), src.as_slice())
+    s_sum = dst[0] + dst[16] + scratch[15]
+
+    # 3. simd_movemask on f32x4, i32x4, f64x2
+    vf = Vec4f(-1.0, 2.0, -3.0, 4.0)
+    mf = simd_movemask(vf)
+    # lanes 0 and 2 negative => 0b0101 = 5
+    vi = Vec4i(1, -2, 3, -4)
+    mi = simd_movemask(vi)
+    # lanes 1 and 3 negative => 0b1010 = 10
+    vd = Vec2d(-1.0, 1.0)
+    md = simd_movemask(vd)
+    # lane 0 negative => 0b01 = 1
+
+    return (c_sum + s_sum + mf + mi + md) as i32
+"#;
+    let (p, ir) =
+        compile_source_with_ir("simd_stream_movemask.neo", src, CompileOptions::default()).unwrap();
+
+    // Verify IR contains VStreamStore, StoreFence, VMoveMask, and fill_const_array has zero traps.
+    assert!(
+        ir.iter()
+            .any(|f| f.insts.iter().any(|i| matches!(i.op, Op::VStreamStore { .. }))),
+        "expected Op::VStreamStore in IR"
+    );
+    assert!(
+        ir.iter()
+            .any(|f| f.insts.iter().any(|i| matches!(i.op, Op::StoreFence))),
+        "expected Op::StoreFence in IR"
+    );
+    assert!(
+        ir.iter()
+            .any(|f| f.insts.iter().any(|i| matches!(i.op, Op::VMoveMask(_)))),
+        "expected Op::VMoveMask in IR"
+    );
+    let fill_fn = ir
+        .iter()
+        .find(|f| p.index.interner.resolve(p.index.fns[f.fn_id as usize].name) == "fill_const_array")
+        .expect("fill_const_array IR not found");
+    assert!(
+        !fill_fn.insts.iter().any(|i| matches!(i.op, Op::Trap)),
+        "expected fixed-array constant-range simd loop to elide OOB trap"
+    );
+
+    let interp_val =
+        interp_program_with_rodata(&ir, &p.rodata, p.index.entry_fn.unwrap().0 as usize, &[])
+            .unwrap() as i32;
+    let jit = neoc::link::jit::JitMemory::from_code(&p.linked.code).unwrap();
+    let jit_val = jit.call_i32(p.linked.entry_offset.unwrap());
+    // c_sum = 20, s_sum = 8 + 7 + 8 = 23, mf = 5, mi = 10, md = 1 => 59
+    assert_eq!(interp_val, 59);
+    assert_eq!(jit_val, 59);
+
+    // Verify `@stream` outside `simd loop` is rejected with `data.simd-loop`.
+    expect_error_rule(
+        r#"
+fn main():
+    mut buf: [u32, 4] = splat(0)
+    @stream
+    buf[0] = 1
+"#,
+        "data.simd-loop",
+    );
+}

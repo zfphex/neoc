@@ -666,6 +666,7 @@ pub enum StmtKind {
         op: AssignOp,
         target: ExprId,
         value: ExprId,
+        is_stream: bool,
     },
     MultiAssign {
         targets: IdRange, // into `multi_targets`
@@ -681,6 +682,7 @@ pub enum StmtKind {
     },
     LoopFor {
         is_simd: bool,
+        is_stream: bool,
         var: SymId,
         iter: ExprId,
         filter: Option<ExprId>,
@@ -688,6 +690,7 @@ pub enum StmtKind {
     },
     ParLoop {
         is_simd: bool,
+        is_stream: bool,
         index_var: Option<SymId>,
         var_mut: bool,
         var: SymId,

@@ -1101,6 +1101,8 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch) {
                     | Op::CallRet(_)
                     | Op::Store { .. }
                     | Op::VStore { .. }
+                    | Op::VStreamStore { .. }
+                    | Op::StoreFence
                     | Op::VTruncStore { .. }
                     | Op::Memcpy { .. }
                     | Op::Trap
@@ -1152,6 +1154,7 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
         | Op::DataAddr(_)
         | Op::FnAddr(_)
         | Op::CallRet(_)
+        | Op::StoreFence
         | Op::Trap => op,
         Op::Copy(a) => Op::Copy(r(a)),
         Op::Add(a, b) => Op::Add(r(a), r(b)),
@@ -1218,6 +1221,12 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
             offset,
             val: r(val),
         },
+        Op::VStreamStore { ptr, offset, val } => Op::VStreamStore {
+            ptr: r(ptr),
+            offset,
+            val: r(val),
+        },
+        Op::VMoveMask(a) => Op::VMoveMask(r(a)),
         Op::VSplat(a) => Op::VSplat(r(a)),
         Op::VAdd(a, b) => Op::VAdd(r(a), r(b)),
         Op::VSub(a, b) => Op::VSub(r(a), r(b)),

@@ -121,6 +121,10 @@ StructField :
     wrapping (`+%`, `-%`, `*%`), and saturating (`+|`, `-|`, `*|`) operators.
   - *Lane access:* Supports direct scalar field reads and in-place lane mutation
     (`v.x = 45.0`).
+  - *Mask extraction:* The built-in `simd_movemask(v) -> u32` extracts the sign bit (MSB)
+    of each lane of any `@simd` struct into bits `0..N` of a `u32` bitmask (with unused
+    padding lanes on 2- or 3-lane structs masked to `0`), lowering to `movmskps` /
+    `movmskpd` / `pmovmskb` on x86-64 and a register-only NEON/SWAR sequence on AArch64.
 ]
 
 #rule("types.struct.swizzle")[

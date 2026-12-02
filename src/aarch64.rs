@@ -2733,6 +2733,101 @@ fn emit_arm64_inst(
                 Arm64Enc::new(buf).stur_q(fv, rp, offset as i16);
             }
         }
+        Op::VStreamStore { ptr, offset, val } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let fv = load_v128_reg(loc_of(val), FS0, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            // Extract upper 64 bits of `fv` into `FS1`, then emit non-temporal `stnp d_lo, d_hi, [base, #off]`
+            e.ext_16b(FS1, fv, fv, 8);
+            let (base, imm7) = if offset % 8 == 0 && (-512..=504).contains(&offset) {
+                (rp, ((offset / 8) as u32) & 0x7F)
+            } else {
+                e.mov_imm64(S1, offset as i64 as u64);
+                e.add(true, S1, rp, S1);
+                (S1, 0u32)
+            };
+            e.emit(0x6C00_0000 | (imm7 << 15) | (FS1.enc() << 10) | (base.enc() << 5) | fv.enc());
+            asm!(e, "stnp d{}, d{}, [{}, #{}]", fv.0, FS1.0, base.name(true), if offset % 8 == 0 && (-512..=504).contains(&offset) { offset } else { 0 });
+        }
+        Op::StoreFence => {
+            // ARMv8 `stnp` is coherent on the same core without an explicit fence.
+        }
+        Op::VMoveMask(a) => {
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let rd = dst_gp_reg(dst_loc, S0);
+            let mut e = Arm64Enc::new(buf);
+            match func.val_ty(a) {
+                IrType::V128(V128Lane::F64x2 | V128Lane::I64x2) => {
+                    e.umov_gp(true, 8, S0, fa);
+                    e.lsr_imm(true, S0, S0, 63);
+                    e.umov_gp(true, 24, S1, fa);
+                    e.lsr_imm(true, S1, S1, 63);
+                    e.lsl_imm(true, S1, S1, 1);
+                    e.orr(false, rd, S0, S1);
+                }
+                IrType::V128(V128Lane::I8x16) => {
+                    // Extract 8 MSBs from each 64-bit half via SWAR bit-gather:
+                    // ((half & 0x8080_8080_8080_8080) * 0x0002_0408_1020_4081) >> 56
+                    e.umov_gp(true, 8, S0, fa);
+                    e.mov_imm64(S1, 0x8080_8080_8080_8080);
+                    e.and(true, S0, S0, S1);
+                    e.mov_imm64(S1, 0x0002_0408_1020_4081);
+                    e.mul(true, S0, S0, S1);
+                    e.lsr_imm(true, S0, S0, 56);
+                    // Save low byte in FS1 lane 0 while processing high 64 bits
+                    e.ins_gp(8, FS1, S0);
+                    e.umov_gp(true, 24, S0, fa);
+                    e.mov_imm64(S1, 0x8080_8080_8080_8080);
+                    e.and(true, S0, S0, S1);
+                    e.mov_imm64(S1, 0x0002_0408_1020_4081);
+                    e.mul(true, S0, S0, S1);
+                    e.lsr_imm(true, S0, S0, 56);
+                    e.lsl_imm(true, S0, S0, 8);
+                    e.umov_gp(true, 8, S1, FS1);
+                    e.orr(false, rd, S1, S0);
+                }
+                IrType::V128(V128Lane::I16x8) => {
+                    // Extract 4 MSBs from each 64-bit half:
+                    // ((half & 0x8000_8000_8000_8000) * 0x0000_2000_4000_8001) >> 60
+                    e.umov_gp(true, 8, S0, fa);
+                    e.mov_imm64(S1, 0x8000_8000_8000_8000);
+                    e.and(true, S0, S0, S1);
+                    e.mov_imm64(S1, 0x0000_2000_4000_8001);
+                    e.mul(true, S0, S0, S1);
+                    e.lsr_imm(true, S0, S0, 60);
+                    e.ins_gp(8, FS1, S0);
+                    e.umov_gp(true, 24, S0, fa);
+                    e.mov_imm64(S1, 0x8000_8000_8000_8000);
+                    e.and(true, S0, S0, S1);
+                    e.mov_imm64(S1, 0x0000_2000_4000_8001);
+                    e.mul(true, S0, S0, S1);
+                    e.lsr_imm(true, S0, S0, 60);
+                    e.lsl_imm(true, S0, S0, 4);
+                    e.umov_gp(true, 8, S1, FS1);
+                    e.orr(false, rd, S1, S0);
+                }
+                _ => {
+                    // F32x4 / I32x4: 4 lanes -> bits 0..3
+                    e.umov_gp(true, 8, S0, fa);
+                    e.lsr_imm(true, S1, S0, 63);
+                    e.lsl_imm(true, S1, S1, 1);
+                    e.lsr_imm(true, S0, S0, 31);
+                    e.and_low_mask(true, S0, S0, 1);
+                    e.orr(true, S0, S0, S1);
+                    e.ins_gp(8, FS1, S0);
+                    e.umov_gp(true, 24, S0, fa);
+                    e.lsr_imm(true, S1, S0, 63);
+                    e.lsl_imm(true, S1, S1, 3);
+                    e.lsr_imm(true, S0, S0, 31);
+                    e.and_low_mask(true, S0, S0, 1);
+                    e.lsl_imm(true, S0, S0, 2);
+                    e.orr(true, S0, S0, S1);
+                    e.umov_gp(true, 8, S1, FS1);
+                    e.orr(false, rd, S1, S0);
+                }
+            }
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::VSplat(a) => {
             let fd = dst_fp_reg(dst_loc, FS0);
             let imm5 = match inst.ty {

@@ -1237,6 +1237,10 @@ fn hover_from_resolved_call(
             "```neolang\nfn splat(val) -> {}\n```",
             format_type(index, Some(typed), arr_ty)
         )),
+        ResolvedCall::SimdMoveMask(vty) => Some(format!(
+            "```neolang\nfn simd_movemask(v: {}) -> u32\n```\nExtracts the sign bit (MSB) of each lane of a `@simd` struct into a `u32` bitmask.",
+            format_type(index, Some(typed), vty)
+        )),
         ResolvedCall::SliceFromRawParts { is_mut } => Some(if is_mut {
             "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```".into()
         } else {

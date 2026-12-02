@@ -1479,7 +1479,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 let (var_id, _) = self.alloc_local(Some(name), vty);
                 push_inst(&mut self.m.s.body, OP_STORE, &[var_id, val]);
             }
-            StmtKind::Assign { target, op, value } => {
+            StmtKind::Assign { target, op, value, .. } => {
                 let is_decl = matches!(op, AssignOp::Assign)
                     && self
                         .cf
