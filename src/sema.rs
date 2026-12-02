@@ -2665,6 +2665,94 @@ fn eval_comptime_reflection_call<I: SymInterner>(
     }
 }
 
+fn eval_comptime_reflection_str<I: SymInterner>(
+    index: &ProgramIndex,
+    interner: &I,
+    ast: &AstArena,
+    name: &str,
+    args: &[CallArg],
+) -> Option<String> {
+    if !matches!(
+        name,
+        "type_name" | "field_name" | "variant_name" | "column_name"
+    ) || args.is_empty()
+    {
+        return None;
+    }
+    let ExprKind::Ident(sym) = ast.expr(args[0].expr).kind else {
+        return None;
+    };
+    let tid = if let Some(&t) = index.type_by_name.get(&sym) {
+        t
+    } else {
+        let tname = interner.resolve_sym(sym);
+        let p1_sym = index.interner.lookup(tname)?;
+        *index.type_by_name.get(&p1_sym)?
+    };
+    let meta = index.type_meta(tid);
+    match name {
+        "type_name" if args.len() == 1 => {
+            if meta.name != SymId::INVALID {
+                Some(index.interner.resolve(meta.name).to_string())
+            } else {
+                Some(interner.resolve_sym(sym).to_string())
+            }
+        }
+        "field_name" if args.len() == 2 => {
+            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+                return None;
+            };
+            match &meta.kind {
+                TypeKind::Struct(sm) => sm
+                    .fields
+                    .iter()
+                    .find(|f| f.decl_index == idx as u32)
+                    .map(|f| index.interner.resolve(f.name).to_string()),
+                _ => None,
+            }
+        }
+        "variant_name" if args.len() == 2 => {
+            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+                return None;
+            };
+            match &meta.kind {
+                TypeKind::Enum(em) => em
+                    .variants
+                    .get(idx as usize)
+                    .map(|v| index.interner.resolve(v.name).to_string()),
+                TypeKind::Flags(fm) => fm
+                    .variants
+                    .get(idx as usize)
+                    .map(|(v, _)| index.interner.resolve(*v).to_string()),
+                _ => None,
+            }
+        }
+        "column_name" if args.len() == 2 => {
+            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+                return None;
+            };
+            let cols = match &meta.kind {
+                TypeKind::Struct(_) => {
+                    let mut prefix = Vec::new();
+                    let mut cols = Vec::new();
+                    index.flatten_table_columns(tid, 0, &mut prefix, &mut cols);
+                    cols
+                }
+                TypeKind::Table(tm) => tm.cols.clone(),
+                _ => return None,
+            };
+            cols.get(idx as usize).map(|c| {
+                c.path
+                    .iter()
+                    .map(|&s| index.interner.resolve(s))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            })
+        }
+        _ => None,
+    }
+}
+
 fn eval_const_expr_inner<I: SymInterner>(
     index: &ProgramIndex,
     interner: &I,
@@ -3483,10 +3571,37 @@ pub enum ResolvedCall {
     BuiltinDebug,
     UfcsDebug(ExprId),
     BuiltinAssert,
+    /// `t.col.as_slice()` / `t.col.as_mut_slice()` / `v.col.as_slice()` (`data.table.borrowing`)
+    TableColAsSlice {
+        col_expr: ExprId,
+        col_idx: u16,
+        col_ty: TypeId,
+        is_view: bool,
+    },
+    /// Column reductions `t.col.sum()` / `.min()` / `.max()` / `.any()` / `.all()` (`data.simd-loop.reductions`)
+    ColReduce {
+        col_expr: ExprId,
+        col_idx: u16,
+        col_ty: TypeId,
+        is_view: bool,
+        op: ColReduceOp,
+    },
     /// Comptime reflection constant result
     ComptimeInt(i64),
+    /// Comptime reflection string result (`type_name`, `field_name`, `variant_name`, `column_name`)
+    /// indexed into `TypedBody::comptime_strs`.
+    ComptimeStr(u32),
     /// Compile-time no-op (e.g. `static_assert`)
     Noop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColReduceOp {
+    Sum,
+    Min,
+    Max,
+    Any,
+    All,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3656,6 +3771,8 @@ pub struct TypedBody {
     pub pipeline_batches: Vec<(u32, u32)>,
     /// Precomputed SIMD plans for `simd loop` / `par simd loop` statements.
     pub simd_plans: Vec<SimdLoopPlan>,
+    /// Compile-time reflection strings referenced by `ResolvedCall::ComptimeStr(idx)`.
+    pub comptime_strs: Vec<String>,
 }
 
 impl TypedBody {
@@ -3675,6 +3792,7 @@ impl TypedBody {
         self.extra_types.clear();
         self.pipeline_batches.clear();
         self.simd_plans.clear();
+        self.comptime_strs.clear();
     }
 
     #[inline]
@@ -4868,6 +4986,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     cols: p.cols,
                     slices: p.slices,
                 });
+            } else if !self.diags.has_errors() {
+                self.diags.error(
+                    self.ast.stmt(sid).span,
+                    "data.simd-loop",
+                    if !float_ok {
+                        "`simd loop` cannot mix incompatible floating-point and integer vector lane widths"
+                    } else {
+                        "`simd loop` body cannot be vectorized (unsupported type, operation, or access pattern)"
+                    },
+                );
             }
         }
     }
@@ -5965,6 +6093,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         // Check slice mutability on `s[i] = v` (`types.slice`) and GPU device mutability (`gpu.types.ptrs`).
         let mut is_gpu_rw_write = false;
+        let mut is_mut_slice_write = false;
         if let ExprKind::Index(base, _) = self.ast.expr(target).kind {
             let bty = self.out.expr_types[base.0 as usize];
             match self.tmeta(bty).kind {
@@ -5974,6 +6103,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "types.slice",
                         "cannot mutate elements through an immutable slice `[T]` (requires `mut [T]`)",
                     );
+                }
+                TypeKind::Slice { is_mut: true, .. } => {
+                    is_mut_slice_write = true;
                 }
                 TypeKind::GpuPtr { is_rw: false, .. }
                 | TypeKind::GpuSlice { is_rw: false, .. } => {
@@ -5991,7 +6123,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
         if let Some((lid, field)) = self.resolve_place(target) {
-            if !is_view_col_write && !is_gpu_rw_write && !self.out.locals[lid.0 as usize].is_mut {
+            if !is_view_col_write
+                && !is_gpu_rw_write
+                && !is_mut_slice_write
+                && !self.out.locals[lid.0 as usize].is_mut
+            {
                 self.diags.error(
                     span,
                     "stmt.var.immutable",
@@ -7658,6 +7794,107 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
 
+            // Table / View column slices (`t.col.as_slice()`, `t.col.as_mut_slice()`) and
+            // deterministic column reductions (`col.sum()`, `col.min()`, `col.max()`, `col.any()`, `col.all()`).
+            if let ResolvedField::TableCol {
+                col_idx, col_ty, ..
+            }
+            | ResolvedField::ViewCol {
+                col_idx, col_ty, ..
+            } = self.out.field_targets[base.0 as usize]
+            {
+                let (is_view, view_col_mut) = match self.out.field_targets[base.0 as usize] {
+                    ResolvedField::ViewCol { is_mut, .. } => (true, is_mut),
+                    _ => (false, true),
+                };
+                if matches!(mname, "as_slice" | "as_mut_slice") && arg_list.is_empty() {
+                    let want_mut = mname == "as_mut_slice";
+                    if is_view {
+                        if want_mut && !view_col_mut {
+                            self.diags.error(
+                                span,
+                                "data.view.usage",
+                                "cannot borrow read-only `view` column as `mut [T]`",
+                            );
+                        }
+                    } else if let Some((lid, field)) = self.resolve_place(base) {
+                        if want_mut && !self.out.locals[lid.0 as usize].is_mut {
+                            self.diags.error(
+                                span,
+                                "data.table.borrowing",
+                                "cannot borrow immutable `Table` column as `mut [T]`",
+                            );
+                        }
+                        self.check_borrow_conflict(lid, field, want_mut, span);
+                        self.borrows.push(ActiveBorrow {
+                            local: lid,
+                            field,
+                            is_mut: want_mut,
+                            scope_depth: self.scope_depth,
+                        });
+                        if self.track_accesses {
+                            let bit = 1u64 << (col_idx & 63);
+                            self.accesses
+                                .push((lid, bit, if want_mut { bit } else { 0 }));
+                        }
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::TableColAsSlice {
+                        col_expr: base,
+                        col_idx,
+                        col_ty,
+                        is_view,
+                    };
+                    return self.intern_local_slice(col_ty, want_mut);
+                }
+                let red_op = match mname {
+                    "sum" => Some(ColReduceOp::Sum),
+                    "min" => Some(ColReduceOp::Min),
+                    "max" => Some(ColReduceOp::Max),
+                    "any" => Some(ColReduceOp::Any),
+                    "all" => Some(ColReduceOp::All),
+                    _ => None,
+                };
+                if let Some(op) = red_op {
+                    if arg_list.is_empty() {
+                        let ret_ty = match op {
+                            ColReduceOp::Sum | ColReduceOp::Min | ColReduceOp::Max => {
+                                if !col_ty.is_numeric() && col_ty != TypeId::ERROR {
+                                    self.diags.error(
+                                        span,
+                                        "data.simd-loop.reductions",
+                                        format!("column reduction `.{mname}()` requires a numeric column"),
+                                    );
+                                }
+                                col_ty
+                            }
+                            ColReduceOp::Any | ColReduceOp::All => {
+                                if col_ty != TypeId::BOOL && col_ty != TypeId::ERROR {
+                                    self.diags.error(
+                                        span,
+                                        "data.simd-loop.reductions",
+                                        format!("column reduction `.{mname}()` requires a `bool` column"),
+                                    );
+                                }
+                                TypeId::BOOL
+                            }
+                        };
+                        if self.track_accesses {
+                            if let Some((lid, _)) = self.resolve_place(base) {
+                                self.accesses.push((lid, 1u64 << (col_idx & 63), 0));
+                            }
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ColReduce {
+                            col_expr: base,
+                            col_idx,
+                            col_ty,
+                            is_view,
+                            op,
+                        };
+                        return ret_ty;
+                    }
+                }
+            }
+
             // Built-in container & slice methods (`Vec`, `Map`, `Region`, `Slice`, `Table`, `Channel`)
             match self.tmeta(recv_ty).kind.clone() {
                 TypeKind::Vec(elem_ty) => {
@@ -8407,6 +8644,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else {
                     TypeId::U64
                 };
+            }
+            if let Some(s) =
+                eval_comptime_reflection_str(self.index, self.interner, self.ast, name, &arg_list)
+            {
+                let idx = self.out.comptime_strs.len() as u32;
+                self.out.comptime_strs.push(s);
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeStr(idx);
+                return TypeId::STR;
             }
             // Runtime reflection `reflect_set` mutability check (`refl.runtime`)
             if name == "reflect_set" && arg_list.len() >= 1 {

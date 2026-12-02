@@ -4133,3 +4133,147 @@ fn main() -> i32:
         "data.table.push-vs-spawn",
     );
 }
+
+#[test]
+fn test_batch4_col_slices_reductions_simd_and_pipeline() {
+    // 1. `t.col.as_slice()` / `t.col.as_mut_slice()` with disjoint column borrows.
+    let col_slice_src = r#"
+struct Particle:
+    x: i32
+    y: i32
+    active: bool
+
+fn add_slices(dst: mut [i32], src: [i32]):
+    loop i in 0..dst.len():
+        dst[i] = dst[i] + src[i]
+
+fn main() -> i32:
+    mut t = Table[Particle]()
+    t.push(Particle(10, 1, true))
+    t.push(Particle(20, 2, false))
+    t.push(Particle(30, 3, true))
+    add_slices(t.x.as_mut_slice(), t.y.as_slice())
+    s = t.x.sum()
+    lo = t.x.min()
+    hi = t.x.max()
+    has_any = t.active.any()
+    has_all = t.active.all()
+    mut bonus = 0
+    if has_any && !has_all:
+        bonus = 1000
+    # s = 11+22+33 = 66, lo = 11, hi = 33, bonus = 1000 => 1110
+    return s + lo + hi + bonus
+"#;
+    assert_eq!(
+        run_jit_i32(col_slice_src, CompileOptions::default()).unwrap(),
+        1110
+    );
+
+    // Immutable table cannot borrow column as `mut [T]`.
+    expect_error_rule(
+        "struct P:\n    x: i32\nfn bad(t: Table[P]):\n    s = t.x.as_mut_slice()\n    _ = s\nfn main():\n    return\n",
+        "data.table.borrowing",
+    );
+    // Structural mutation while column slice is live is rejected.
+    expect_error_rule(
+        "struct P:\n    x: i32\nfn main():\n    mut t = Table[P]()\n    t.push(P(1))\n    s = t.x.as_slice()\n    t.push(P(2))\n    _ = s\n",
+        "mem.borrow.aliasing",
+    );
+
+    // 2. Guaranteed `simd loop` emits compile error when mixing incompatible float/lane widths.
+    expect_error_rule(
+        "struct Mixed:\n    a: f32\n    b: f64\nfn main():\n    mut t = Table[Mixed]()\n    simd loop i in t.rows:\n        t.a[i] = t.a[i] + 1.0\n        t.b[i] = t.b[i] + 1.0\n",
+        "data.simd-loop",
+    );
+
+    // 3. `pipeline` parallel batch execution (disjoint views batched concurrently, then barrier).
+    let pipeline_src = r#"
+struct Body:
+    px: i32
+    py: i32
+    sum: i32
+
+view ViewX:
+    mut px: i32
+
+view ViewY:
+    mut py: i32
+
+view ViewSum:
+    px: i32
+    py: i32
+    mut sum: i32
+
+fn step_x(v: ViewX):
+    loop i in v.rows:
+        v.px[i] = v.px[i] + 10
+
+fn step_y(v: ViewY):
+    loop i in v.rows:
+        v.py[i] = v.py[i] + 20
+
+fn combine(v: ViewSum):
+    loop i in v.rows:
+        v.sum[i] = v.px[i] + v.py[i]
+
+pipeline tick(mut t: Table[Body]):
+    step_x(t)
+    step_y(t)
+    combine(t)
+
+fn main() -> i32:
+    mut t = Table[Body]()
+    t.push(Body(1, 2, 0))
+    t.push(Body(3, 4, 0))
+    tick(t)
+    return t.sum.sum()
+"#;
+    // (1+10 + 2+20) + (3+10 + 4+20) = 33 + 37 = 70
+    assert_eq!(
+        run_jit_i32(pipeline_src, CompileOptions::default()).unwrap(),
+        70
+    );
+}
+
+#[test]
+fn test_batch5_reflection_debug_and_sincos() {
+    let src = r#"
+struct Vec2:
+    x: f32
+    y: f32
+
+struct Entity:
+    pos: Vec2
+    hp: i32
+
+enum Mode:
+    Idle = 1
+    Run = 2
+
+fn main() -> i32:
+    tn = type_name(Entity)
+    fn0 = field_name(Entity, 0)
+    fn1 = field_name(Entity, 1)
+    vn1 = variant_name(Mode, 1)
+    cn0 = column_name(Entity, 0)
+    cn1 = column_name(Entity, 1)
+    cn2 = column_name(Entity, 2)
+    mut score = 0
+    if tn == "Entity":
+        score += 1
+    if fn0 == "pos" && fn1 == "hp":
+        score += 10
+    if vn1 == "Run":
+        score += 100
+    if cn0 == "pos.x" && cn1 == "pos.y" && cn2 == "hp":
+        score += 1000
+    # debug(expr) and expr.debug() return value unchanged and print to stderr
+    d1 = debug(42)
+    d2 = (score + d1).debug()
+    return d2
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).unwrap(),
+        1111 + 42
+    );
+}

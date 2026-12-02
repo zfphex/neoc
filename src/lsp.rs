@@ -1459,6 +1459,35 @@ fn hover_from_resolved_call(
                 "```neolang\nfn shader(gpu: Gpu, entry: {name}) -> GpuShader\n```\nLoads the compiler-generated MSL shader for `@gpu` entry point `{name}` (`gpu.compile.direct`)."
             ))
         }
+        ResolvedCall::ComptimeStr(idx) => {
+            let s = typed
+                .comptime_strs
+                .get(idx as usize)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            Some(format!(
+                "```neolang\n\"{s}\": str\n```\nCompile-time reflection string constant (`refl.comptime`)."
+            ))
+        }
+        ResolvedCall::TableColAsSlice { col_ty, .. } => {
+            let ct = format_type(index, Some(typed), col_ty);
+            Some(format!(
+                "```neolang\nfn as_slice(col) -> [{ct}]\n```\nBorrows a single `Table`/`view` column as a contiguous slice (`data.table.borrowing`)."
+            ))
+        }
+        ResolvedCall::ColReduce { col_ty, op, .. } => {
+            let ct = format_type(index, Some(typed), col_ty);
+            let mname = match op {
+                crate::sema::ColReduceOp::Sum => "sum",
+                crate::sema::ColReduceOp::Min => "min",
+                crate::sema::ColReduceOp::Max => "max",
+                crate::sema::ColReduceOp::Any => "any",
+                crate::sema::ColReduceOp::All => "all",
+            };
+            Some(format!(
+                "```neolang\nfn {mname}(col) -> {ct}\n```\nDeterministic column reduction (`data.simd-loop.reductions`)."
+            ))
+        }
     }
 }
 

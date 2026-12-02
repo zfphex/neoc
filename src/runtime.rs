@@ -108,6 +108,7 @@ pub enum RuntimeFn {
     AssertMsgBegin,
     AssertFailBool,
     AssertFailCmp,
+    DebugPrint,
 
     // GPU Buffer & Shader Host Intrinsics (`std/gpu.neo` / `noapi`)
     GpuBufferAlloc,
@@ -194,6 +195,7 @@ impl RuntimeFn {
             Self::AssertMsgBegin => rt_assert_msg_begin as *const () as usize,
             Self::AssertFailBool => rt_assert_fail_bool as *const () as usize,
             Self::AssertFailCmp => rt_assert_fail_cmp as *const () as usize,
+            Self::DebugPrint => rt_debug_print as *const () as usize,
             Self::GpuBufferAlloc => crate::runtime_gpu::neolang_gpu_buffer_alloc as *const () as usize,
             Self::GpuBufferAllocInit => {
                 crate::runtime_gpu::neolang_gpu_buffer_alloc_init as *const () as usize
@@ -282,6 +284,7 @@ impl RuntimeFn {
             Self::AssertMsgBegin => "rt_assert_msg_begin",
             Self::AssertFailBool => "rt_assert_fail_bool",
             Self::AssertFailCmp => "rt_assert_fail_cmp",
+            Self::DebugPrint => "rt_debug_print",
             Self::GpuBufferAlloc => "neolang_gpu_buffer_alloc",
             Self::GpuBufferAllocInit => "neolang_gpu_buffer_alloc_init",
             Self::GpuBufferWrite => "neolang_gpu_buffer_write",
@@ -364,6 +367,7 @@ impl RuntimeFn {
         Self::AssertMsgBegin,
         Self::AssertFailBool,
         Self::AssertFailCmp,
+        Self::DebugPrint,
         Self::GpuBufferAlloc,
         Self::GpuBufferAllocInit,
         Self::GpuBufferWrite,
@@ -1786,6 +1790,17 @@ unsafe fn read_numeric_diff(desc: &AssertTypeDesc, lp: *const u8, rp: *const u8)
             _ => None,
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_debug_print(meta_ptr: *const u8, meta_len: u64, val_ptr: *const u8) {
+    let bytes = unsafe { std::slice::from_raw_parts(meta_ptr, meta_len as usize) };
+    let mut r = MetaReader::new(bytes);
+    let loc = r.read_str();
+    let expr_src = r.read_str();
+    let desc = decode_type_desc(&mut r);
+    let formatted = unsafe { format_value_desc(&desc, val_ptr) };
+    eprintln!("[{loc}] {expr_src} = {formatted}");
 }
 
 #[unsafe(no_mangle)]

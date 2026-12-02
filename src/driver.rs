@@ -119,7 +119,8 @@ pub fn compile_source(
     let has_concurrency = src.contains("spawn ")
         || src.contains("par loop")
         || src.contains("par simd")
-        || src.contains("parallel:");
+        || src.contains("parallel:")
+        || src.contains("pipeline ");
     if !opts.aot && !has_concurrency && src.len() >= 128 * 1024 {
         compile_source_parallel(name, src, opts)
     } else {

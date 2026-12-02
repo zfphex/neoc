@@ -56,6 +56,8 @@ fn main() {
                     process::exit(1);
                 }
             };
+        } else if a == "--enable-profiling" {
+            opts.enable_profiling = true;
         } else if let Some(ovf) = a.strip_prefix("--overflow-checks=") {
             opts.check_overflow = match ovf {
                 "on" | "true" | "1" => true,
