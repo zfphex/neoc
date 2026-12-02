@@ -1881,8 +1881,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         cp_val: val,
                     });
                 }
-                // Check `@scope_exit(fn_name)` hook on receiver of `with r.enter():`!
-                if let ExprKind::Call { callee, .. } = self.ast.expr(*expr).kind {
+                // Check `@scope_exit(fn_name)` hook on receiver of `with r.enter():` (walking `set` chains)!
+                let mut scope_root = *expr;
+                while let ResolvedCall::SetOverride { base_expr, .. } =
+                    self.typed.call_targets[scope_root.0 as usize]
+                {
+                    scope_root = base_expr;
+                }
+                if let ExprKind::Call { callee, .. } = self.ast.expr(scope_root).kind {
                     if let ExprKind::Field(recv, _) = self.ast.expr(callee).kind {
                         let rty = self.typed.expr_types[recv.0 as usize];
                         if let TypeKind::Struct(sm) = &self.tmeta(rty).kind {
