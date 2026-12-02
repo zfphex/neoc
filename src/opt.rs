@@ -132,6 +132,66 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
         pass_dce(func, scratch);
         debug_verify(func, "dce");
     }
+    if cfg.peephole && func.blocks.len() > 2 {
+        pass_jump_thread(func, scratch);
+        debug_verify(func, "jump_thread");
+    }
+}
+
+fn pass_jump_thread(func: &mut IrFunc, scratch: &mut OptScratch) {
+    let nblocks = func.blocks.len();
+    scratch.licm_min_pred.clear();
+    scratch.licm_min_pred.resize(nblocks, u32::MAX);
+    let mut any = false;
+    for (bi, b) in func.blocks.iter().enumerate().skip(1) {
+        if b.params_len == 0
+            && func.insts[b.insts_range()]
+                .iter()
+                .all(|inst| matches!(inst.op, Op::Nop))
+        {
+            if let Term::Br { target, args } = b.term {
+                if args.len == 0 && target.0 as usize != bi {
+                    scratch.licm_min_pred[bi] = target.0;
+                    any = true;
+                }
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    let resolve = |mut bb: BlockId, redir: &[u32]| -> BlockId {
+        for _ in 0..redir.len() {
+            let next = redir[bb.0 as usize];
+            if next == u32::MAX {
+                break;
+            }
+            bb = BlockId(next);
+        }
+        bb
+    };
+    for b in &mut func.blocks {
+        match &mut b.term {
+            Term::Br { target, args } if args.len == 0 => {
+                *target = resolve(*target, &scratch.licm_min_pred);
+            }
+            Term::BrIf {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if then_args.len == 0 {
+                    *then_bb = resolve(*then_bb, &scratch.licm_min_pred);
+                }
+                if else_args.len == 0 {
+                    *else_bb = resolve(*else_bb, &scratch.licm_min_pred);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
