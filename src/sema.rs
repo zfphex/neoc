@@ -12,7 +12,7 @@ use crate::config::CompileProfile;
 use crate::lexer::Tokens;
 use crate::parser::{ParserScratch, parse_body_with_scratch, parse_expr_span};
 use crate::runtime::RuntimeFn;
-use crate::span::{DiagBag, Interner, LocalInterner, Span, SymId, SymInterner};
+use crate::span::{DiagBag, FileId, Interner, LocalInterner, Span, SymId, SymInterner};
 use rustc_hash::FxHashMap;
 
 // ---------------------------------------------------------------------------
@@ -283,6 +283,13 @@ pub struct FnSig {
     pub body_span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct PackageId(pub u32);
+
+impl PackageId {
+    pub const GLOBAL: Self = Self(u32::MAX);
+}
+
 #[derive(Debug)]
 pub struct ProgramIndex {
     pub interner: Interner,
@@ -293,6 +300,15 @@ pub struct ProgramIndex {
     pub fns: Vec<FnSig>,
     pub fn_by_name: FxHashMap<SymId, FnId>,
     pub method_by_key: FxHashMap<(TypeId, SymId), FnId>,
+    /// Multi-package Go-style import tables (`items.use.package`, `items.use.forms`).
+    pub multi_package: bool,
+    pub file_pkgs: Vec<PackageId>,
+    pub file_import_entries: Vec<(SymId, PackageId)>,
+    pub file_import_ranges: Vec<(u32, u32)>,
+    pub type_pkgs: Vec<PackageId>,
+    pub pkg_types: FxHashMap<(PackageId, SymId), TypeId>,
+    pub pkg_fns: FxHashMap<(PackageId, SymId), FnId>,
+    pub pkg_consts: FxHashMap<(PackageId, SymId), (TypeId, ConstVal)>,
     /// Dense O(1) lookup tables indexed by `SymId.0` (`u32::MAX` = absent), built at end of Pass 1.
     type_by_sym: Vec<u32>,
     fn_by_sym: Vec<u32>,
@@ -371,6 +387,14 @@ impl ProgramIndex {
             fns: Vec::new(),
             fn_by_name: FxHashMap::default(),
             method_by_key: FxHashMap::default(),
+            multi_package: false,
+            file_pkgs: Vec::new(),
+            file_import_entries: Vec::new(),
+            file_import_ranges: Vec::new(),
+            type_pkgs: vec![PackageId::GLOBAL; 17],
+            pkg_types: FxHashMap::default(),
+            pkg_fns: FxHashMap::default(),
+            pkg_consts: FxHashMap::default(),
             type_by_sym: Vec::new(),
             fn_by_sym: Vec::new(),
             entry_fn: None,
@@ -380,6 +404,118 @@ impl ProgramIndex {
             profile,
             composite_cache: FxHashMap::default(),
         }
+    }
+
+    /// Configures multi-package Go-style import tables before calling `register_items_multi`.
+    pub fn configure_packages(
+        &mut self,
+        file_pkgs: Vec<PackageId>,
+        file_imports: &[Vec<(SymId, PackageId)>],
+    ) {
+        self.multi_package = true;
+        self.file_pkgs = file_pkgs;
+        let total: usize = file_imports.iter().map(|v| v.len()).sum();
+        self.file_import_entries.clear();
+        self.file_import_entries.reserve(total);
+        self.file_import_ranges.clear();
+        self.file_import_ranges.reserve(file_imports.len());
+        for entries in file_imports {
+            let start = self.file_import_entries.len() as u32;
+            self.file_import_entries.extend_from_slice(entries);
+            self.file_import_ranges.push((start, entries.len() as u32));
+        }
+        self.pkg_types.clear();
+        self.pkg_fns.clear();
+        self.pkg_consts.clear();
+    }
+
+    #[inline]
+    pub fn file_pkg(&self, f: FileId) -> PackageId {
+        self.file_pkgs
+            .get(f.0 as usize)
+            .copied()
+            .unwrap_or(PackageId(0))
+    }
+
+    #[inline]
+    pub fn type_pkg(&self, tid: TypeId) -> Option<PackageId> {
+        self.type_pkgs
+            .get(tid.0 as usize)
+            .copied()
+            .filter(|&p| p != PackageId::GLOBAL)
+    }
+
+    #[inline]
+    pub fn resolve_import(&self, f: FileId, alias: SymId) -> Option<PackageId> {
+        let &(start, len) = self.file_import_ranges.get(f.0 as usize)?;
+        let slice = &self.file_import_entries[start as usize..(start + len) as usize];
+        for &(a, pid) in slice {
+            if a == alias {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    pub fn resolve_type_in_file(&self, f: FileId, sym: SymId) -> Option<TypeId> {
+        if !self.multi_package {
+            return self.get_type_fast(sym);
+        }
+        let pkg = self.file_pkg(f);
+        if let Some(&tid) = self.pkg_types.get(&(pkg, sym)) {
+            return Some(tid);
+        }
+        // Built-in types (`i32`, `str`, `String`, `Region`, etc.) are always visible.
+        self.type_by_name
+            .get(&sym)
+            .copied()
+            .filter(|t| t.0 <= TypeId::STRING.0)
+    }
+
+    pub fn resolve_qualified_type(
+        &self,
+        f: FileId,
+        pkg_alias: SymId,
+        ty_sym: SymId,
+    ) -> Option<TypeId> {
+        let pkg = self.resolve_import(f, pkg_alias)?;
+        self.pkg_types.get(&(pkg, ty_sym)).copied()
+    }
+
+    pub fn resolve_fn_in_file(&self, f: FileId, sym: SymId) -> Option<FnId> {
+        if !self.multi_package {
+            return self.get_fn_fast(sym);
+        }
+        let pkg = self.file_pkg(f);
+        self.pkg_fns.get(&(pkg, sym)).copied()
+    }
+
+    pub fn resolve_qualified_fn(
+        &self,
+        f: FileId,
+        pkg_alias: SymId,
+        fn_sym: SymId,
+    ) -> Option<FnId> {
+        let pkg = self.resolve_import(f, pkg_alias)?;
+        self.pkg_fns.get(&(pkg, fn_sym)).copied()
+    }
+
+    pub fn resolve_const_in_file(&self, f: FileId, sym: SymId) -> Option<(TypeId, ConstVal)> {
+        if !self.multi_package {
+            return self.consts.get(&sym).copied();
+        }
+        let pkg = self.file_pkg(f);
+        self.pkg_consts.get(&(pkg, sym)).copied()
+    }
+
+    pub fn resolve_qualified_const(
+        &self,
+        f: FileId,
+        pkg_alias: SymId,
+        c_sym: SymId,
+    ) -> Option<(TypeId, ConstVal)> {
+        let pkg = self.resolve_import(f, pkg_alias)?;
+        self.pkg_consts.get(&(pkg, c_sym)).copied()
     }
 
     #[inline]
@@ -498,10 +634,27 @@ impl ProgramIndex {
 
     /// Pass 1 registration: populates `TypeMeta`, `consts`, and `FnSig` tables in O(N).
     pub fn register_items(&mut self, full_src: &str, items: &[TopItem], diags: &mut DiagBag) {
+        self.register_items_multi(&[full_src], items, diags);
+    }
+
+    /// Multi-file / multi-package Pass 1 registration (`items.use.package`, `items.use.forms`).
+    pub fn register_items_multi(
+        &mut self,
+        file_srcs: &[&str],
+        items: &[TopItem],
+        diags: &mut DiagBag,
+    ) {
+        let src_for = |f: FileId| -> &str {
+            file_srcs
+                .get(f.0 as usize)
+                .copied()
+                .unwrap_or_else(|| file_srcs.first().copied().unwrap_or(""))
+        };
         // Pre-reserve tables once to eliminate 15+ huge hash-table rehashes on large codebases!
         let est_types = (items.len() / 5).max(64);
         let est_fns = items.len();
         self.types.reserve(est_types);
+        self.type_pkgs.reserve(est_types);
         self.type_by_name.reserve(est_types);
         self.fns.reserve(est_fns);
         self.fn_by_name.reserve(est_fns);
@@ -511,6 +664,7 @@ impl ProgramIndex {
             match item {
                 TopItem::DistinctType(dt) => {
                     let tid = TypeId(self.types.len() as u32);
+                    let pkg = self.file_pkg(dt.span.file);
                     self.types.push(TypeMeta {
                         name: dt.name,
                         size: 0,
@@ -520,10 +674,16 @@ impl ProgramIndex {
                             underlying: TypeId::ERROR,
                         },
                     });
-                    self.type_by_name.insert(dt.name, tid);
+                    self.type_pkgs.push(pkg);
+                    if self.multi_package {
+                        self.pkg_types.insert((pkg, dt.name), tid);
+                    } else {
+                        self.type_by_name.insert(dt.name, tid);
+                    }
                 }
                 TopItem::Struct(s) => {
                     let tid = TypeId(self.types.len() as u32);
+                    let pkg = self.file_pkg(s.span.file);
                     let repr_c = has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
                     let is_simd = has_attr_arg(&s.attrs, &self.interner, "simd", None);
                     let is_swizzle = has_attr_arg(&s.attrs, &self.interner, "swizzle", None);
@@ -545,10 +705,16 @@ impl ProgramIndex {
                             ops: Vec::new(),
                         }),
                     });
-                    self.type_by_name.insert(s.name, tid);
+                    self.type_pkgs.push(pkg);
+                    if self.multi_package {
+                        self.pkg_types.insert((pkg, s.name), tid);
+                    } else {
+                        self.type_by_name.insert(s.name, tid);
+                    }
                 }
                 TopItem::Enum(e) => {
                     let tid = TypeId(self.types.len() as u32);
+                    let pkg = self.file_pkg(e.span.file);
                     self.types.push(TypeMeta {
                         name: e.name,
                         size: 4,
@@ -563,10 +729,16 @@ impl ProgramIndex {
                             variants: Vec::new(),
                         }),
                     });
-                    self.type_by_name.insert(e.name, tid);
+                    self.type_pkgs.push(pkg);
+                    if self.multi_package {
+                        self.pkg_types.insert((pkg, e.name), tid);
+                    } else {
+                        self.type_by_name.insert(e.name, tid);
+                    }
                 }
                 TopItem::Flags(f) => {
                     let tid = TypeId(self.types.len() as u32);
+                    let pkg = self.file_pkg(f.span.file);
                     self.types.push(TypeMeta {
                         name: f.name,
                         size: 4,
@@ -577,10 +749,16 @@ impl ProgramIndex {
                             variants: Vec::new(),
                         }),
                     });
-                    self.type_by_name.insert(f.name, tid);
+                    self.type_pkgs.push(pkg);
+                    if self.multi_package {
+                        self.pkg_types.insert((pkg, f.name), tid);
+                    } else {
+                        self.type_by_name.insert(f.name, tid);
+                    }
                 }
                 TopItem::View(v) => {
                     let tid = TypeId(self.types.len() as u32);
+                    let pkg = self.file_pkg(v.span.file);
                     self.types.push(TypeMeta {
                         name: v.name,
                         size: 16,
@@ -590,7 +768,12 @@ impl ProgramIndex {
                             columns: Vec::new(),
                         }),
                     });
-                    self.type_by_name.insert(v.name, tid);
+                    self.type_pkgs.push(pkg);
+                    if self.multi_package {
+                        self.pkg_types.insert((pkg, v.name), tid);
+                    } else {
+                        self.type_by_name.insert(v.name, tid);
+                    }
                 }
                 _ => {}
             }
@@ -605,7 +788,7 @@ impl ProgramIndex {
                 let ann = c.ty.as_ref().map(|tr| self.resolve_type_ref(tr, diags));
                 scratch_ast.clear();
                 if let Some(eid) = parse_expr_span(
-                    full_src,
+                    src_for(c.span.file),
                     c.expr_span,
                     &mut scratch_toks,
                     &mut scratch_ast,
@@ -615,7 +798,12 @@ impl ProgramIndex {
                     if let Some((ty, val)) =
                         eval_const_expr(self, &scratch_ast, eid, ann, &FxHashMap::default())
                     {
-                        self.consts.insert(c.name, (ann.unwrap_or(ty), val));
+                        let pkg = self.file_pkg(c.span.file);
+                        if self.multi_package {
+                            self.pkg_consts.insert((pkg, c.name), (ann.unwrap_or(ty), val));
+                        } else {
+                            self.consts.insert(c.name, (ann.unwrap_or(ty), val));
+                        }
                     } else {
                         diags.error(
                             c.span,
@@ -631,10 +819,10 @@ impl ProgramIndex {
         for item in items {
             match item {
                 TopItem::Enum(e) => {
-                    self.finish_enum(full_src, e, &mut scratch_toks, &mut scratch_ast, diags);
+                    self.finish_enum(src_for(e.span.file), e, &mut scratch_toks, &mut scratch_ast, diags);
                 }
                 TopItem::Flags(f) => {
-                    self.finish_flags(full_src, f, &mut scratch_toks, &mut scratch_ast, diags);
+                    self.finish_flags(src_for(f.span.file), f, &mut scratch_toks, &mut scratch_ast, diags);
                 }
                 _ => {}
             }
@@ -646,7 +834,7 @@ impl ProgramIndex {
         }
         for item in items {
             if let TopItem::Struct(s) = item {
-                self.finish_struct(full_src, s, &mut scratch_toks, &mut scratch_ast, diags);
+                self.finish_struct(src_for(s.span.file), s, &mut scratch_toks, &mut scratch_ast, diags);
             }
         }
         // Re-layout all composite types (structs, payload enums, distinct types, arrays,
@@ -672,7 +860,9 @@ impl ProgramIndex {
                     &mut visiting_views,
                     diags,
                 );
-                let tid = self.type_by_name[&v.name];
+                let tid = self
+                    .resolve_type_in_file(v.span.file, v.name)
+                    .unwrap_or(TypeId::ERROR);
                 let size = 8 + (cols.len() as u32) * 8;
                 let meta = &mut self.types[tid.0 as usize];
                 meta.size = size;
@@ -692,7 +882,7 @@ impl ProgramIndex {
                 let mut local_int = LocalInterner::new(&self.interner);
                 let mut sa_diags = DiagBag::new();
                 let body = parse_body_with_scratch(
-                    full_src,
+                    src_for(sa.span.file),
                     sa.expr_span,
                     &mut scratch_toks,
                     &mut scratch_ast,
@@ -713,7 +903,7 @@ impl ProgramIndex {
                             eval_static_assert(
                                 self,
                                 &local_int,
-                                full_src,
+                                src_for(sa.span.file),
                                 &scratch_ast,
                                 &call_args,
                                 sa.span,
@@ -841,6 +1031,7 @@ impl ProgramIndex {
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
 
                     // Fast Pass 1 peek for leading `set` builder declarations in the body!
+                    let full_src = src_for(hdr.header_span.file);
                     let set_fields = match hdr.leading_set {
                         crate::ast::LeadingSetHint::None => Vec::new(),
                         crate::ast::LeadingSetHint::SingleSimple { name, ty, rhs_span } => {
@@ -929,9 +1120,20 @@ impl ProgramIndex {
                         }
                         self.method_by_key.insert((ot, hdr.name), fid);
                     } else {
-                        self.fn_by_name.insert(hdr.name, fid);
-                        if main_sym == Some(hdr.name) && hdr.kind == CallableKind::Fn {
-                            self.entry_fn = Some(fid);
+                        let pkg = self.file_pkg(hdr.header_span.file);
+                        if self.multi_package {
+                            self.pkg_fns.insert((pkg, hdr.name), fid);
+                            if main_sym == Some(hdr.name)
+                                && hdr.kind == CallableKind::Fn
+                                && pkg == PackageId(0)
+                            {
+                                self.entry_fn = Some(fid);
+                            }
+                        } else {
+                            self.fn_by_name.insert(hdr.name, fid);
+                            if main_sym == Some(hdr.name) && hdr.kind == CallableKind::Fn {
+                                self.entry_fn = Some(fid);
+                            }
                         }
                     }
                 }
@@ -998,7 +1200,12 @@ impl ProgramIndex {
                             header_span: ef.span,
                             body_span: Span::DUMMY,
                         });
-                        self.fn_by_name.insert(ef.name, fid);
+                        if self.multi_package {
+                            let pkg = self.file_pkg(ef.span.file);
+                            self.pkg_fns.insert((pkg, ef.name), fid);
+                        } else {
+                            self.fn_by_name.insert(ef.name, fid);
+                        }
                     }
                 }
                 _ => {}
@@ -1008,7 +1215,9 @@ impl ProgramIndex {
         // Sub-pass 1e: Wire `@drop(fn_name)` and `@scope_exit(fn_name)` hooks on structs.
         for item in items {
             if let TopItem::Struct(s) = item {
-                let tid = self.type_by_name[&s.name];
+                let tid = self
+                    .resolve_type_in_file(s.span.file, s.name)
+                    .unwrap_or(TypeId::ERROR);
                 if let Some(drop_sym) = find_attr_ident(&s.attrs, &self.interner, "drop") {
                     if let Some(&fid) = self.fn_by_name.get(&drop_sym) {
                         let sig = &self.fns[fid.0 as usize];
@@ -1161,7 +1370,9 @@ impl ProgramIndex {
         ast: &mut AstArena,
         diags: &mut DiagBag,
     ) {
-        let tid = self.type_by_name[&e.name];
+        let tid = self
+            .resolve_type_in_file(e.span.file, e.name)
+            .unwrap_or(TypeId::ERROR);
         let repr_ty = e
             .repr_ty
             .as_ref()
@@ -1281,7 +1492,9 @@ impl ProgramIndex {
         ast: &mut AstArena,
         diags: &mut DiagBag,
     ) {
-        let tid = self.type_by_name[&f.name];
+        let tid = self
+            .resolve_type_in_file(f.span.file, f.name)
+            .unwrap_or(TypeId::ERROR);
         let repr_ty = f
             .repr_ty
             .as_ref()
@@ -1330,7 +1543,9 @@ impl ProgramIndex {
     }
 
     fn finish_distinct_type(&mut self, dt: &DistinctTypeHeader, diags: &mut DiagBag) {
-        let tid = self.type_by_name[&dt.name];
+        let tid = self
+            .resolve_type_in_file(dt.span.file, dt.name)
+            .unwrap_or(TypeId::ERROR);
         let underlying = self.resolve_type_ref(&dt.underlying, diags);
         if underlying == tid {
             diags.error(
@@ -1545,7 +1760,9 @@ impl ProgramIndex {
         ast: &mut AstArena,
         diags: &mut DiagBag,
     ) {
-        let tid = self.type_by_name[&s.name];
+        let tid = self
+            .resolve_type_in_file(s.span.file, s.name)
+            .unwrap_or(TypeId::ERROR);
         let mut fields = Vec::with_capacity(s.fields.len());
         for (i, f) in s.fields.iter().enumerate() {
             let fty = self.resolve_type_ref(&f.ty, diags);
@@ -2122,11 +2339,25 @@ impl ProgramIndex {
     pub fn resolve_type_ref(&mut self, tr: &TypeRef, diags: &mut DiagBag) -> TypeId {
         match &tr.kind {
             TypeRefKind::Named(sym) => {
-                if let Some(&tid) = self.type_by_name.get(sym) {
+                if let Some(tid) = self.resolve_type_in_file(tr.span.file, *sym) {
                     tid
                 } else {
                     let name = self.interner.resolve(*sym).to_string();
                     diags.error(tr.span, "types.resolve", format!("unknown type `{name}`"));
+                    TypeId::ERROR
+                }
+            }
+            TypeRefKind::Qualified(pkg_sym, ty_sym) => {
+                if let Some(tid) = self.resolve_qualified_type(tr.span.file, *pkg_sym, *ty_sym) {
+                    tid
+                } else {
+                    let p = self.interner.resolve(*pkg_sym);
+                    let t = self.interner.resolve(*ty_sym);
+                    diags.error(
+                        tr.span,
+                        "types.resolve",
+                        format!("unknown qualified type `{p}.{t}`"),
+                    );
                     TypeId::ERROR
                 }
             }
@@ -2409,6 +2640,7 @@ impl ProgramIndex {
             is_copy,
             kind,
         });
+        self.type_pkgs.push(PackageId::GLOBAL);
         tid
     }
 
@@ -4433,11 +4665,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     fn resolve_local_type_ref_node(&mut self, tr: &TypeRef) -> TypeId {
         match &tr.kind {
             TypeRefKind::Named(sym) => {
+                let cur_file = self.sig.header_span.file;
                 self.index
-                    .get_type_fast(*sym)
+                    .resolve_type_in_file(cur_file, *sym)
                     .unwrap_or_else(|| {
                         self.diags
                             .error(tr.span, "types.resolve", "unknown type annotation");
+                        TypeId::ERROR
+                    })
+            }
+            TypeRefKind::Qualified(pkg_sym, ty_sym) => {
+                let cur_file = self.sig.header_span.file;
+                self.index
+                    .resolve_qualified_type(cur_file, *pkg_sym, *ty_sym)
+                    .unwrap_or_else(|| {
+                        self.diags
+                            .error(tr.span, "types.resolve", "unknown qualified type annotation");
                         TypeId::ERROR
                     })
             }
@@ -6321,6 +6564,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Bool(_) => TypeId::BOOL,
             ExprKind::Str(_) => TypeId::STR,
             ExprKind::Ident(sym) => {
+                let cur_file = self.sig.header_span.file;
                 if let Some(lid) = self.lookup_local(*sym) {
                     self.check_not_moved(lid, span);
                     self.out.expr_locals[eid.0 as usize] = Some(lid);
@@ -6331,13 +6575,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.accesses.push((lid, u64::MAX, 0));
                     }
                     lty
-                } else if !self.index.consts.is_empty()
-                    && let Some(&(cty, cval)) = self.index.consts.get(sym)
-                {
+                } else if let Some((cty, cval)) = self.index.resolve_const_in_file(cur_file, *sym) {
                     self.out.expr_consts[eid.0 as usize] = Some(cval);
                     cty
-                } else if let Some(tid) = self.index.get_type_fast(*sym) {
+                } else if let Some(tid) = self.index.resolve_type_in_file(cur_file, *sym) {
                     tid
+                } else if self.index.resolve_import(cur_file, *sym).is_some() {
+                    TypeId::VOID
                 } else {
                     self.diags
                         .error(span, "sema.resolve", "undefined identifier");
@@ -7207,15 +7451,25 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     ) -> TypeId {
         let field_name = self.interner.resolve_sym(field_sym);
 
-        // Check `Option.None`
+        // Check `Option.None`, package-qualified `pkg.CONST` / `pkg.Type`, and `EnumName.Variant`
+        let cur_file = self.sig.header_span.file;
         if let ExprKind::Ident(bsym) = self.ast.expr(base).kind {
             if self.interner.resolve_sym(bsym) == "Option" && field_name == "None" {
                 let ty = expected.unwrap_or(TypeId::ERROR);
                 self.out.field_targets[eid.0 as usize] = ResolvedField::OptionNone(ty);
                 return ty;
             }
+            if let Some((cty, cval)) =
+                self.index.resolve_qualified_const(cur_file, bsym, field_sym)
+            {
+                self.out.expr_consts[eid.0 as usize] = Some(cval);
+                return cty;
+            }
+            if let Some(tid) = self.index.resolve_qualified_type(cur_file, bsym, field_sym) {
+                return tid;
+            }
             // Check `EnumName.Variant` or `FlagsName.Bit`
-            if let Some(tid) = self.index.get_type_fast(bsym) {
+            if let Some(tid) = self.index.resolve_type_in_file(cur_file, bsym) {
                 match &self.index.type_meta(tid).kind {
                     TypeKind::Enum(em) => {
                         if let Some(v) = em.variants.iter().find(|v| v.name == field_sym) {
@@ -7533,6 +7787,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let mname = self.interner.resolve_sym(method_sym);
             if let ExprKind::Ident(bsym) = self.ast.expr(base).kind {
                 let bname = self.interner.resolve_sym(bsym);
+                let cur_file = self.sig.header_span.file;
+                // Go-style package-qualified calls: `pkg.func(...)` or `pkg.Type(...)` (`items.use.forms`).
+                if let Some(target_pkg) = self.index.resolve_import(cur_file, bsym) {
+                    if let Some(&fid) = self.index.pkg_fns.get(&(target_pkg, method_sym)) {
+                        return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
+                    }
+                    if let Some(&tid) = self.index.pkg_types.get(&(target_pkg, method_sym)) {
+                        return self.check_type_ctor_call(eid, tid, &arg_list, spread, span);
+                    }
+                    self.diags.error(
+                        span,
+                        "items.use.forms",
+                        format!("unknown item `{bname}.{mname}`"),
+                    );
+                    return TypeId::ERROR;
+                }
                 // Built-in `String.with_capacity`, `String.from`, `String.from_utf8` (`types.string`)
                 if bname == "String" {
                     if mname == "with_capacity" && arg_list.len() == 1 {
@@ -8739,12 +9009,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 _ => {}
             }
-            // Check `Type.method(receiver, args...)` first (`items.fn.qualified`), then free `method(receiver, args...)` (`items.fn.ufcs`).
+            // Check `Type.method(receiver, args...)` first (`items.fn.qualified`),
+            // then free `method(receiver, args...)` in current package (`items.fn.ufcs`),
+            // then free `method(receiver, args...)` in receiver's defining package (`items.use.ufcs-pkg`).
+            let cur_file = self.sig.header_span.file;
             if let Some(fid) = self.index.get_method_fast(recv_ty, method_sym) {
                 return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
             }
-            if let Some(fid) = self.index.get_fn_fast(method_sym) {
+            if let Some(fid) = self.index.resolve_fn_in_file(cur_file, method_sym) {
                 return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
+            }
+            if let Some(def_pkg) = self.index.type_pkg(recv_ty) {
+                if let Some(&fid) = self.index.pkg_fns.get(&(def_pkg, method_sym)) {
+                    return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
+                }
             }
             if mname == "debug" && arg_list.is_empty() {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsDebug(base);
@@ -9099,7 +9377,36 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 return TypeId::U64;
             }
             // Struct or Distinct newtype constructor `T(args...)`
-            if let Some(tid) = self.index.get_type_fast(sym) {
+            let cur_file = self.sig.header_span.file;
+            if let Some(tid) = self.index.resolve_type_in_file(cur_file, sym) {
+                if matches!(
+                    self.index.type_meta(tid).kind,
+                    TypeKind::Distinct { .. } | TypeKind::Struct(_)
+                ) {
+                    return self.check_type_ctor_call(eid, tid, &arg_list, spread, span);
+                }
+            }
+            // Direct free function call
+            if let Some(fid) = self.index.resolve_fn_in_file(cur_file, sym) {
+                return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
+            }
+        }
+
+        self.diags
+            .error(span, "sema.resolve", "unknown function or constructor");
+        TypeId::ERROR
+    }
+
+    fn check_type_ctor_call(
+        &mut self,
+        eid: ExprId,
+        tid: TypeId,
+        arg_list: &[CallArg],
+        spread: Option<StructSpread>,
+        span: Span,
+    ) -> TypeId {
+        {
+            {
                 if let TypeKind::Distinct { underlying } = self.index.type_meta(tid).kind {
                     if arg_list.len() != 1 || arg_list[0].name.is_some() {
                         self.diags.error(
@@ -9273,14 +9580,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return tid;
                 }
             }
-            // Direct free function call
-            if let Some(fid) = self.index.get_fn_fast(sym) {
-                return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
-            }
         }
-
         self.diags
-            .error(span, "sema.resolve", "unknown function or constructor");
+            .error(span, "sema.resolve", "type is not constructible");
         TypeId::ERROR
     }
 

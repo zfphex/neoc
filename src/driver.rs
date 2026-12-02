@@ -1057,130 +1057,388 @@ pub fn run_jit_tests(src: &str, mut opts: CompileOptions) -> Result<TestSuiteRep
     run_compiled_tests(&compiled)
 }
 
-/// Directory-as-package compiler (`items.use.package`, `items.use.forms`):
-/// Loads all `.neo` files in `pkg_dir`, resolves `use subpkg`, `use subpkg as alias`,
-/// and `use subpkg.*` (checking for ambiguous glob imports), and compiles into a single program.
+/// Directory-as-package compiler with Go-style imports (`items.use.package`, `items.use.forms`):
+/// Loads all `.neo` files in `pkg_dir` (package 0) and any imported packages (`use a.b` or
+/// `use a.b as alias`) into separate `FileId`s and `PackageId`s with per-file import tables.
 pub fn compile_package(
     pkg_dir: &std::path::Path,
     opts: CompileOptions,
 ) -> Result<CompiledProgram, DiagBag> {
-    use rustc_hash::{FxHashMap, FxHashSet};
+    use crate::ast::UseForm;
+    use crate::sema::PackageId;
+    use rustc_hash::FxHashMap;
+    use std::path::{Path, PathBuf};
+
+    let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
-    let mut combined = String::new();
-    let mut visited_dirs: FxHashSet<std::path::PathBuf> = FxHashSet::default();
-    let mut glob_exports: FxHashMap<String, String> = FxHashMap::default();
+    let mut interner = Interner::with_capacity(512);
+    let mut pkg_map: FxHashMap<PathBuf, PackageId> = FxHashMap::default();
+    let mut file_pkgs: Vec<PackageId> = Vec::new();
+    let mut file_imports: Vec<Vec<(crate::span::SymId, PackageId)>> = Vec::new();
+    let mut file_srcs_owned: Vec<String> = Vec::new();
+    let mut all_items: Vec<TopItem> = Vec::new();
 
-    fn load_dir(
-        root: &std::path::Path,
-        dir: &std::path::Path,
-        is_glob: bool,
-        pkg_label: &str,
-        visited: &mut FxHashSet<std::path::PathBuf>,
-        glob_exports: &mut FxHashMap<String, String>,
-        combined: &mut String,
-        diags: &mut DiagBag,
-    ) {
-        let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        if !visited.insert(canon) {
-            return;
+    fn resolve_pkg_target(root: &Path, segs: &[String]) -> Option<PathBuf> {
+        let mut rel = PathBuf::new();
+        for s in segs {
+            rel.push(s);
         }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            diags.error(
-                Span::DUMMY,
-                "items.use.package",
-                format!("cannot read package directory `{}`", dir.display()),
-            );
-            return;
-        };
-        let mut files: Vec<std::path::PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("neo"))
-            .collect();
-        files.sort();
+        let candidates = [
+            root.join(&rel),
+            root.join(&rel).with_extension("neo"),
+            PathBuf::from("std").join(&rel),
+            PathBuf::from("std").join(&rel).with_extension("neo"),
+        ];
+        candidates
+            .into_iter()
+            .find(|c| c.is_dir() || c.is_file())
+    }
 
-        let mut uses_to_load: Vec<(Vec<String>, bool)> = Vec::new();
+    #[allow(clippy::too_many_arguments)]
+    fn load_pkg(
+        root: &Path,
+        target: &Path,
+        pkg_map: &mut FxHashMap<PathBuf, PackageId>,
+        sources: &mut SourceMap,
+        file_pkgs: &mut Vec<PackageId>,
+        file_imports: &mut Vec<Vec<(crate::span::SymId, PackageId)>>,
+        file_srcs_owned: &mut Vec<String>,
+        all_items: &mut Vec<TopItem>,
+        interner: &mut Interner,
+        diags: &mut DiagBag,
+    ) -> PackageId {
+        let canon = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+        if let Some(&pid) = pkg_map.get(&canon) {
+            return pid;
+        }
+        let pid = PackageId(pkg_map.len() as u32);
+        pkg_map.insert(canon, pid);
+
+        let files: Vec<PathBuf> = if target.is_file() {
+            vec![target.to_path_buf()]
+        } else {
+            let Ok(entries) = std::fs::read_dir(target) else {
+                diags.error(
+                    Span::DUMMY,
+                    "items.use.package",
+                    format!("cannot read package directory `{}`", target.display()),
+                );
+                return pid;
+            };
+            let mut fs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("neo"))
+                .collect();
+            fs.sort();
+            fs
+        };
+
+        let mut pending_uses: Vec<(FileId, Vec<String>, crate::span::SymId, Span)> = Vec::new();
         for fpath in files {
             let Ok(text) = std::fs::read_to_string(&fpath) else {
                 continue;
             };
-            // Track top-level `fn` names for glob ambiguity checking (`items.use.forms`).
-            if is_glob {
-                for line in text.lines() {
-                    if let Some(rest) = line.strip_prefix("fn ") {
-                        if let Some(name) = rest
-                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                            .next()
-                        {
-                            if !name.is_empty() {
-                                if let Some(prev_pkg) = glob_exports.get(name) {
-                                    if prev_pkg != pkg_label {
-                                        diags.error(
-                                            Span::DUMMY,
-                                            "items.use.forms",
-                                            format!("ambiguous glob import `{name}` exported by both `{prev_pkg}` and `{pkg_label}`"),
-                                        );
-                                    }
-                                } else {
-                                    glob_exports.insert(name.to_string(), pkg_label.to_string());
-                                }
-                            }
-                        }
+            let fid = sources.add_file(fpath.display().to_string(), &text);
+            file_pkgs.push(pid);
+            file_imports.push(Vec::new());
+            let items = scan_top_level(&text, 0, text.len(), fid, interner, diags);
+            for item in &items {
+                if let TopItem::Use(u) = item {
+                    if matches!(u.form, UseForm::Glob) {
+                        continue;
                     }
+                    let segs: Vec<String> = u
+                        .path
+                        .iter()
+                        .map(|&s| interner.resolve(s).to_string())
+                        .collect();
+                    let alias = match u.form {
+                        UseForm::Alias(a) => a,
+                        UseForm::Default => *u.path.last().unwrap(),
+                        UseForm::Glob => continue,
+                    };
+                    pending_uses.push((fid, segs, alias, u.span));
                 }
             }
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("use ") {
-                    let trimmed = rest.trim();
-                    let is_star = trimmed.ends_with(".*");
-                    let path_part = trimmed
-                        .strip_suffix(".*")
-                        .unwrap_or_else(|| trimmed.split(" as ").next().unwrap_or(trimmed))
-                        .trim();
-                    let segs: Vec<String> =
-                        path_part.split('.').map(|s| s.trim().to_string()).collect();
-                    if !segs.is_empty() && !segs[0].is_empty() {
-                        uses_to_load.push((segs, is_star));
-                    }
-                }
-            }
-            combined.push_str(&text);
-            combined.push('\n');
+            all_items.extend(items);
+            file_srcs_owned.push(text);
         }
-        for (segs, star) in uses_to_load {
-            let mut sub = root.to_path_buf();
-            for s in &segs {
-                sub.push(s);
-            }
-            if sub.is_dir() {
-                let label = segs.join(".");
-                load_dir(
+
+        for (fid, segs, alias, sp) in pending_uses {
+            if let Some(sub_target) = resolve_pkg_target(root, &segs) {
+                let sub_pid = load_pkg(
                     root,
-                    &sub,
-                    star,
-                    &label,
-                    visited,
-                    glob_exports,
-                    combined,
+                    &sub_target,
+                    pkg_map,
+                    sources,
+                    file_pkgs,
+                    file_imports,
+                    file_srcs_owned,
+                    all_items,
+                    interner,
                     diags,
+                );
+                let imports = &mut file_imports[fid.0 as usize];
+                if let Some(entry) = imports.iter_mut().find(|(a, _)| *a == alias) {
+                    entry.1 = sub_pid;
+                } else {
+                    imports.push((alias, sub_pid));
+                }
+            } else {
+                diags.error(
+                    sp,
+                    "items.use.package",
+                    format!("cannot find package `{}`", segs.join(".")),
                 );
             }
         }
+        pid
     }
 
-    load_dir(
+    let t_p1 = Instant::now();
+    load_pkg(
         pkg_dir,
         pkg_dir,
-        false,
-        "<root>",
-        &mut visited_dirs,
-        &mut glob_exports,
-        &mut combined,
+        &mut pkg_map,
+        &mut sources,
+        &mut file_pkgs,
+        &mut file_imports,
+        &mut file_srcs_owned,
+        &mut all_items,
+        &mut interner,
         &mut diags,
     );
+    let pass1_scan = t_p1.elapsed();
     if diags.has_errors() {
         return Err(diags);
     }
-    compile_source(&pkg_dir.display().to_string(), &combined, opts)
+
+    let file_srcs: Vec<&str> = file_srcs_owned.iter().map(|s| s.as_str()).collect();
+    let t_sema = Instant::now();
+    let mut index = ProgramIndex::new(interner, opts.profile);
+    index.configure_packages(file_pkgs, &file_imports);
+    index.register_items_multi(&file_srcs, &all_items, &mut diags);
+    let pass1_sema = t_sema.elapsed();
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    let t_cg = Instant::now();
+    let target = TargetDesc::for_arch(opts.target);
+    let mut scratch = WorkerScratch::new();
+    let mut local_interner = LocalInterner::new(&index.interner);
+    let mut fn_bufs = Vec::with_capacity(index.fns.len());
+    let mut rodata: Vec<Vec<u8>> = Vec::new();
+    let mut total_spills = 0usize;
+    let num_user_fns = index.fns.len() as u32;
+    let mut extra_funcs: Vec<IrFunc> = Vec::new();
+
+    for fi in 0..index.fns.len() {
+        let fid = FnId(fi as u32);
+        let body_span = index.fns[fi].body_span;
+        let fsrc = file_srcs
+            .get(index.fns[fi].header_span.file.0 as usize)
+            .copied()
+            .unwrap_or("");
+        if (index.fns[fi].test_name.is_some() && !opts.test_mode)
+            || index.fns[fi].gpu_stage.is_some()
+        {
+            fn_bufs.push(CodeBuf::new());
+            continue;
+        }
+        if index.fns[fi].is_extern {
+            let mut ext_buf = CodeBuf::new();
+            if !opts.aot {
+                let sym_name = index.interner.resolve(index.fns[fi].name);
+                emit_jit_extern_trampoline(opts.target, sym_name, &mut ext_buf);
+            }
+            fn_bufs.push(ext_buf);
+            continue;
+        }
+
+        scratch.clear();
+        local_interner.clear();
+        let parsed = parse_body_with_scratch(
+            fsrc,
+            body_span,
+            &mut scratch.tokens,
+            &mut scratch.ast,
+            &mut scratch.parser,
+            &mut local_interner,
+            &mut scratch.diags,
+        );
+        if scratch.diags.has_errors() {
+            diags.extend(std::mem::take(&mut scratch.diags));
+            continue;
+        }
+        check_body_with_scratch(
+            fsrc,
+            &index,
+            &local_interner,
+            fid,
+            &scratch.ast,
+            parsed,
+            &mut scratch.sema,
+            &mut scratch.typed,
+            &mut scratch.diags,
+        );
+        if scratch.diags.has_errors() {
+            diags.extend(std::mem::take(&mut scratch.diags));
+            continue;
+        }
+        lower_fn_with_outlining(
+            fsrc,
+            &index,
+            &local_interner,
+            fid,
+            &scratch.ast,
+            parsed,
+            &scratch.typed,
+            &mut scratch.lower,
+            opts.enable_profiling,
+            opts.overflow_checks_enabled(),
+            &mut rodata,
+            num_user_fns,
+            &mut extra_funcs,
+            true,
+            &mut scratch.ir,
+        );
+        run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
+        allocate_regs(
+            &scratch.ir,
+            &target,
+            &opts.opt,
+            &mut scratch.ra_scratch,
+            &mut scratch.alloc,
+        );
+        total_spills += scratch.alloc.num_spills as usize;
+        plan_frame_into(
+            &scratch.ir,
+            &target,
+            &scratch.alloc,
+            &opts.opt,
+            &mut scratch.frame,
+        );
+        let emit_res = match opts.target {
+            TargetArch::AArch64 => emit_arm64_with_mode(
+                &scratch.ir,
+                &target,
+                &scratch.alloc,
+                &scratch.frame,
+                &opts.opt,
+                opts.aot,
+                &mut scratch.arm_emit,
+                &mut scratch.code,
+            ),
+            TargetArch::X86_64 => emit_x64_with_mode(
+                &scratch.ir,
+                &target,
+                &scratch.alloc,
+                &scratch.frame,
+                &opts.opt,
+                opts.aot,
+                &mut scratch.code,
+            ),
+        };
+        if let Err(e) = emit_res {
+            diags.error(index.fns[fi].header_span, "codegen.emit", e);
+            continue;
+        }
+        fn_bufs.push(std::mem::take(&mut scratch.code));
+    }
+
+    for mut thunk_ir in extra_funcs {
+        run_ir_opts(&mut thunk_ir, &opts.opt, &mut scratch.opt);
+        allocate_regs(
+            &thunk_ir,
+            &target,
+            &opts.opt,
+            &mut scratch.ra_scratch,
+            &mut scratch.alloc,
+        );
+        total_spills += scratch.alloc.num_spills as usize;
+        plan_frame_into(
+            &thunk_ir,
+            &target,
+            &scratch.alloc,
+            &opts.opt,
+            &mut scratch.frame,
+        );
+        scratch.code.clear();
+        let emit_res = match opts.target {
+            TargetArch::AArch64 => emit_arm64_with_mode(
+                &thunk_ir,
+                &target,
+                &scratch.alloc,
+                &scratch.frame,
+                &opts.opt,
+                opts.aot,
+                &mut scratch.arm_emit,
+                &mut scratch.code,
+            ),
+            TargetArch::X86_64 => emit_x64_with_mode(
+                &thunk_ir,
+                &target,
+                &scratch.alloc,
+                &scratch.frame,
+                &opts.opt,
+                opts.aot,
+                &mut scratch.code,
+            ),
+        };
+        if let Err(e) = emit_res {
+            diags.error(Span::DUMMY, "codegen.emit", e);
+            continue;
+        }
+        fn_bufs.push(std::mem::take(&mut scratch.code));
+    }
+    let pass15_codegen = t_cg.elapsed();
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    let t_link = Instant::now();
+    let entry_idx = index.entry_fn.map(|f| f.0 as usize);
+    let extern_fn_names: Vec<Option<String>> = index
+        .fns
+        .iter()
+        .map(|f| {
+            if f.is_extern {
+                Some(index.interner.resolve(f.name).to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let linked = link_functions_full(
+        opts.target,
+        &fn_bufs,
+        &rodata,
+        entry_idx,
+        &extern_fn_names,
+        opts.aot,
+    )
+    .map_err(|e| {
+        diags.error(Span::DUMMY, "link", e);
+        diags.clone()
+    })?;
+    let link = t_link.elapsed();
+
+    Ok(CompiledProgram {
+        sources,
+        index,
+        linked,
+        rodata,
+        total_spills,
+        timings: CompileTimings {
+            pass1_scan,
+            pass1_sema,
+            pass15_codegen,
+            link,
+            p15_sub: [Duration::ZERO; 6],
+        },
+        diags,
+    })
 }
 
 /// Compiles a single `.neo` entry file while automatically resolving `use <mod>`

@@ -105,6 +105,7 @@ pub enum ArrayLen {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeRefKind {
     Named(SymId),
+    Qualified(SymId, SymId),
     Generic(SymId, Vec<TypeRef>),
     Slice(Box<TypeRef>),
     MutSlice(Box<TypeRef>),
@@ -313,6 +314,14 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
     fn remap_tr(tr: &mut TypeRef, remap: &[SymId]) {
         match &mut tr.kind {
             TypeRefKind::Named(s) => {
+                if *s != SymId::INVALID {
+                    *s = remap[s.0 as usize];
+                }
+            }
+            TypeRefKind::Qualified(p, s) => {
+                if *p != SymId::INVALID {
+                    *p = remap[p.0 as usize];
+                }
                 if *s != SymId::INVALID {
                     *s = remap[s.0 as usize];
                 }

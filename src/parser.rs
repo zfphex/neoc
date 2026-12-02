@@ -643,6 +643,13 @@ impl<'a> TokCursor<'a> {
         }
 
         let (name, mut end_sp) = self.expect_ident("types.syntax")?;
+        if self.eat(TokKind::Dot) {
+            let (ty_name, sp2) = self.expect_ident("types.syntax")?;
+            return Some(TypeRef {
+                kind: TypeRefKind::Qualified(name, ty_name),
+                span: start.merge(sp2),
+            });
+        }
         if self.eat(TokKind::LBracket) {
             let mut args = Vec::new();
             while self.peek() != TokKind::RBracket && self.peek() != TokKind::Eof {
@@ -1063,8 +1070,14 @@ impl<'a> TokCursor<'a> {
         let mut form = UseForm::Default;
         while self.eat(TokKind::Dot) {
             if self.eat(TokKind::Star) {
+                let star_sp = self.cur_span();
+                self.diags.error(
+                    start.merge(star_sp),
+                    "items.use.forms",
+                    "glob imports (`.*`) are not supported; qualify symbols as `pkg.name` or use `use pkg as alias`",
+                );
                 form = UseForm::Glob;
-                end_sp = self.cur_span();
+                end_sp = star_sp;
                 break;
             }
             let (seg, sp) = self.expect_ident("items.use.forms")?;
@@ -1456,6 +1469,13 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             });
         }
         let (name, mut end_sp) = self.expect_ident("types.syntax")?;
+        if self.eat(TokKind::Dot) {
+            let (ty_name, sp2) = self.expect_ident("types.syntax")?;
+            return Some(TypeRef {
+                kind: TypeRefKind::Qualified(name, ty_name),
+                span: start.merge(sp2),
+            });
+        }
         if self.eat(TokKind::LBracket) {
             let mut args = Vec::new();
             while self.peek() != TokKind::RBracket && self.peek() != TokKind::Eof {

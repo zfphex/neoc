@@ -10,6 +10,7 @@ flat `TypeMeta` table.
 ```
 Type :
       Identifier
+    | Identifier "." Identifier
     | Identifier "[" TypeList "]"
     | "[" Type "]"
     | "mut" "[" Type "]"

@@ -1068,26 +1068,25 @@ fn main() -> i32:
         compile_source("native.neo", native_src, native_opts).expect("native profile compile");
     assert!(nprog.index.fns.iter().any(|f| f.is_extern));
 
-    // 5. Directory-as-package `compile_package` + glob ambiguity detection (`items.use.forms`)!
+    // 5. Go-style directory-as-package `compile_package`: `use pkg`, `use pkg as alias`,
+    //    qualified types/consts/fns, cross-package UFCS, isolation, and glob rejection!
     let tmp_root = std::env::temp_dir().join("neoc_pkg_test_core_v1");
     let _ = std::fs::remove_dir_all(&tmp_root);
     std::fs::create_dir_all(tmp_root.join("math")).unwrap();
+    std::fs::create_dir_all(tmp_root.join("math2")).unwrap();
     std::fs::write(
         tmp_root.join("math/ops.neo"),
-        "fn add_ten(x: i32) -> i32:\n    return x + 10\n",
+        r#"const SCALE: i32 = 10
+struct Vec2:
+    x: i32
+    y: i32
+fn add_ten(x: i32) -> i32:
+    return x + SCALE
+fn sum_xy(v: Vec2) -> i32:
+    return v.x + v.y
+"#,
     )
     .unwrap();
-    std::fs::write(
-        tmp_root.join("main.neo"),
-        "use math.*\nfn main() -> i32:\n    return add_ten(32)\n",
-    )
-    .unwrap();
-    let pkg_prog = compile_package(&tmp_root, CompileOptions::default()).expect("package compile");
-    let jit = neoc::link::jit::JitMemory::from_code(&pkg_prog.linked.code).unwrap();
-    assert_eq!(jit.call_i32(pkg_prog.linked.entry_offset.unwrap()), 42);
-
-    // Add a second package exporting `add_ten` and glob-import both -> must trigger `items.use.forms`!
-    std::fs::create_dir_all(tmp_root.join("math2")).unwrap();
     std::fs::write(
         tmp_root.join("math2/ops.neo"),
         "fn add_ten(x: i32) -> i32:\n    return x + 20\n",
@@ -1095,13 +1094,44 @@ fn main() -> i32:
     .unwrap();
     std::fs::write(
         tmp_root.join("main.neo"),
-        "use math.*\nuse math2.*\nfn main() -> i32:\n    return add_ten(32)\n",
+        r#"use math
+use math2 as m2
+
+fn accept_vec(v: math.Vec2) -> i32:
+    return v.sum_xy()
+
+fn main() -> i32:
+    v = math.Vec2(3, 4)
+    # 42 + 25 + 7 + 10 = 84
+    return math.add_ten(32) + m2.add_ten(5) + accept_vec(v) + math.SCALE
+"#,
     )
     .unwrap();
-    let err = compile_package(&tmp_root, CompileOptions::default())
+    let pkg_prog = compile_package(&tmp_root, CompileOptions::default()).expect("package compile");
+    let jit = neoc::link::jit::JitMemory::from_code(&pkg_prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(pkg_prog.linked.entry_offset.unwrap()), 84);
+
+    // Unqualified call to imported package function MUST fail (no namespace leakage)!
+    std::fs::write(
+        tmp_root.join("main.neo"),
+        "use math\nfn main() -> i32:\n    return add_ten(32)\n",
+    )
+    .unwrap();
+    let err_unqual = compile_package(&tmp_root, CompileOptions::default())
         .err()
-        .expect("expected glob ambiguity error");
-    assert!(err.has_rule("items.use.forms"), "got {:?}", err.items());
+        .expect("expected unqualified symbol error");
+    assert!(err_unqual.has_errors(), "got {:?}", err_unqual.items());
+
+    // Glob import `use math.*` MUST fail with `items.use.forms`!
+    std::fs::write(
+        tmp_root.join("main.neo"),
+        "use math.*\nfn main() -> i32:\n    return 0\n",
+    )
+    .unwrap();
+    let err_glob = compile_package(&tmp_root, CompileOptions::default())
+        .err()
+        .expect("expected glob import rejection");
+    assert!(err_glob.has_rule("items.use.forms"), "got {:?}", err_glob.items());
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 

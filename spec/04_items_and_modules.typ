@@ -65,7 +65,7 @@ AttrArg :
 #syntax[
 ```
 UseDecl :
-    "use" PackagePath ( ".*" | "as" Identifier )? NEWLINE
+    "use" PackagePath ( "as" Identifier )? NEWLINE
 
 PackagePath :
     Identifier ( "." Identifier )*
@@ -80,12 +80,12 @@ PackagePath :
 ]
 
 #rule("items.use.forms")[
-  A `use` declaration imports another package in one of three forms:
-  - `use std.math` — binds the package under its final segment (`math.sin(x)`).
-  - `use std.math as m` — binds the package under an explicit alias (`m.sin(x)`).
-  - `use ui.*` — opens all top-level symbols of the package into the current file's
-    unqualified scope. If two open imports define the same name, using it unqualified is a
-    compile-time ambiguity error and MUST be qualified by package name.
+  A `use` declaration imports another package (Go-style, per-file scoped, with no glob
+  imports) in one of two forms:
+  - `use std.math` — binds the package under its final segment (`math.sin(x)`, `math.Vec2`).
+  - `use std.math as m` — binds the package under an explicit alias (`m.sin(x)`, `m.Vec2`).
+  Glob imports (`use pkg.*`) are intentionally disallowed so every cross-package reference
+  remains explicit and unambiguous.
 ]
 
 #rule("items.use.ufcs-pkg")[

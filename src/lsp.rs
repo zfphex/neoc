@@ -450,6 +450,7 @@ fn collect_local_syms(
     fn walk_tr(tr: &TypeRef, record: &mut impl FnMut(SymId)) {
         match &tr.kind {
             TypeRefKind::Named(s) => record(*s),
+            TypeRefKind::Qualified(_, s) => record(*s),
             TypeRefKind::Generic(s, args) => {
                 record(*s);
                 for a in args {
@@ -1183,7 +1184,7 @@ fn find_type_ref_at(tr: &TypeRef, offset: u32) -> Option<&TypeRef> {
             }
             Some(tr)
         }
-        TypeRefKind::Named(_) => Some(tr),
+        TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) => Some(tr),
     }
 }
 

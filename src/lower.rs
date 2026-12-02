@@ -4670,6 +4670,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn lower_field(&mut self, eid: ExprId, base: ExprId) -> ValueId {
+        if let Some(cv) = self.typed.expr_consts[eid.0 as usize] {
+            let ty = self.typed.expr_types[eid.0 as usize];
+            return self.emit_const_val(cv, ty);
+        }
         match self.typed.field_targets[eid.0 as usize] {
             ResolvedField::Swizzle {
                 struct_ty,
