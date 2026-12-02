@@ -13,12 +13,15 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc <run|build|check|test|lsp> [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [-o OUT]"
+            "Usage: neoc [run|build|check|test|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [-o OUT]"
         );
         process::exit(1);
     }
 
-    let cmd = args[0].as_str();
+    let (cmd, mut i) = match args[0].as_str() {
+        c @ ("run" | "build" | "check" | "test" | "lsp") => (c, 1),
+        _ => ("run", 0),
+    };
     if cmd == "lsp" {
         if let Err(e) = LspServer::new().run() {
             eprintln!("[neoc-lsp] fatal error: {e}");
@@ -37,7 +40,6 @@ fn main() {
         opts.test_mode = true;
     }
 
-    let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
         if let Some(flags) = a.strip_prefix("--opt=") {
