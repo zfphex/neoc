@@ -44,6 +44,13 @@ pub struct OptScratch {
     slot_eligible: Vec<bool>,
     cur_slot_val: Vec<ValueId>,
     pre_consts: Vec<(IrType, i64, ValueId)>,
+    licm_min_pred: Vec<u32>,
+    licm_max_pred: Vec<u32>,
+    licm_in_loop: Vec<u32>,
+    licm_gen: u32,
+    licm_hoisted: Vec<(u32, Inst)>,
+    licm_pre_has_hoist: Vec<bool>,
+    licm_new_insts: Vec<Inst>,
 }
 
 impl Default for OptScratch {
@@ -60,6 +67,13 @@ impl Default for OptScratch {
             slot_eligible: Vec::new(),
             cur_slot_val: Vec::new(),
             pre_consts: Vec::new(),
+            licm_min_pred: Vec::new(),
+            licm_max_pred: Vec::new(),
+            licm_in_loop: Vec::new(),
+            licm_gen: 1,
+            licm_hoisted: Vec::new(),
+            licm_pre_has_hoist: Vec::new(),
+            licm_new_insts: Vec::new(),
         }
     }
 }
@@ -309,7 +323,41 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
 // ---------------------------------------------------------------------------
 
 fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
+    const MAX_HOISTED_SPLATS: usize = 6;
     let nblocks = func.blocks.len();
+    let nvals = func.value_types.len();
+
+    // Precompute per-block [min_pred, max_pred] in a single O(B) pass (zero allocations).
+    scratch.licm_min_pred.clear();
+    scratch.licm_min_pred.resize(nblocks, u32::MAX);
+    scratch.licm_max_pred.clear();
+    scratch.licm_max_pred.resize(nblocks, 0);
+    for (pbi, pb) in func.blocks.iter().enumerate() {
+        let p = pbi as u32;
+        let targets: [Option<usize>; 2] = match pb.term {
+            Term::Br { target: t, .. } => [Some(t.0 as usize), None],
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => [Some(then_bb.0 as usize), Some(else_bb.0 as usize)],
+            _ => [None, None],
+        };
+        for t in targets.into_iter().flatten() {
+            if p < scratch.licm_min_pred[t] {
+                scratch.licm_min_pred[t] = p;
+            }
+            if p > scratch.licm_max_pred[t] {
+                scratch.licm_max_pred[t] = p;
+            }
+        }
+    }
+
+    scratch.licm_hoisted.clear();
+    scratch.licm_pre_has_hoist.clear();
+    scratch.licm_pre_has_hoist.resize(nblocks, false);
+    if scratch.licm_in_loop.len() < nvals {
+        scratch.licm_in_loop.resize(nvals, 0);
+    }
+
     for bi in 1..nblocks {
         let Term::Br { target, .. } = func.blocks[bi].term else {
             continue;
@@ -324,6 +372,25 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
         if !is_preheader {
             continue;
         }
+        // O(loop_size) exact dominance check via precomputed [min_pred, max_pred]:
+        // 1. Every predecessor of `hdr` outside `hdr..=bi` must be `pre` (`hdr - 1`).
+        // 2. No block outside `hdr..=bi` may jump into `(hdr + 1)..=bi` (no side entries).
+        if scratch.licm_min_pred[hdr] != pre as u32 || scratch.licm_max_pred[hdr] > bi as u32 {
+            continue;
+        }
+        let mut dom_ok = true;
+        for lb in (hdr + 1)..=bi {
+            let mn = scratch.licm_min_pred[lb];
+            if mn != u32::MAX && (mn < hdr as u32 || scratch.licm_max_pred[lb] > bi as u32) {
+                dom_ok = false;
+                break;
+            }
+        }
+        if !dom_ok {
+            continue;
+        }
+
+        // First: deduplicate loop ConstInts that already exist in `pre` (fast path).
         scratch.pre_consts.clear();
         for inst in &func.insts[func.blocks[pre].insts_range()] {
             if let Op::ConstInt(c) = inst.op {
@@ -332,44 +399,118 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                 }
             }
         }
-        if scratch.pre_consts.is_empty() {
-            continue;
+        if !scratch.pre_consts.is_empty() {
+            let mut changed = false;
+            for lb in hdr..=bi {
+                let range = func.blocks[lb].insts_range();
+                for ii in range {
+                    if changed {
+                        let nop = rewrite_op_uses(
+                            func.insts[ii].op,
+                            &scratch.replacements,
+                            &mut func.args,
+                        );
+                        func.insts[ii].op = nop;
+                    }
+                    let inst = func.insts[ii];
+                    if let Op::ConstInt(c) = inst.op {
+                        if let Some(&(_, _, pv)) = scratch
+                            .pre_consts
+                            .iter()
+                            .find(|&&(t, cv, _)| t == inst.ty && cv == c)
+                        {
+                            if !changed {
+                                scratch.replacements.clear();
+                                scratch.replacements.resize(nvals, None);
+                                changed = true;
+                            }
+                            scratch.replacements[inst.dst.0 as usize] = Some(pv);
+                            func.insts[ii].op = Op::Nop;
+                        }
+                    }
+                }
+                if changed {
+                    rewrite_term_uses(
+                        &mut func.blocks[lb].term,
+                        &scratch.replacements,
+                        &mut func.args,
+                    );
+                }
+            }
         }
-        let nvals = func.value_types.len();
-        let mut changed = false;
+
+        // Second: hoist loop-invariant `ConstInt`, `ConstFloat`, and `VSplat(inv)` into `pre`
+        // using generation-stamped `licm_in_loop` (zero memset, zero heap allocation).
+        scratch.licm_gen = scratch.licm_gen.wrapping_add(1);
+        if scratch.licm_gen == 0 {
+            scratch.licm_in_loop.fill(0);
+            scratch.licm_gen = 1;
+        }
+        let epoch = scratch.licm_gen;
+        for lb in hdr..=bi {
+            for &p in &func.block_params[func.blocks[lb].params_range()] {
+                scratch.licm_in_loop[p.0 as usize] = epoch;
+            }
+            for inst in &func.insts[func.blocks[lb].insts_range()] {
+                if inst.dst != ValueId::NONE && !matches!(inst.op, Op::Nop) {
+                    scratch.licm_in_loop[inst.dst.0 as usize] = epoch;
+                }
+            }
+        }
+        let mut hoisted_splats = 0usize;
         for lb in hdr..=bi {
             let range = func.blocks[lb].insts_range();
             for ii in range {
-                if changed {
-                    let nop =
-                        rewrite_op_uses(func.insts[ii].op, &scratch.replacements, &mut func.args);
-                    func.insts[ii].op = nop;
-                }
                 let inst = func.insts[ii];
-                if let Op::ConstInt(c) = inst.op {
-                    if let Some(&(_, _, pv)) = scratch
-                        .pre_consts
-                        .iter()
-                        .find(|&&(t, cv, _)| t == inst.ty && cv == c)
-                    {
-                        if !changed {
-                            scratch.replacements.clear();
-                            scratch.replacements.resize(nvals, None);
-                            changed = true;
-                        }
-                        scratch.replacements[inst.dst.0 as usize] = Some(pv);
-                        func.insts[ii].op = Op::Nop;
+                if inst.dst == ValueId::NONE {
+                    continue;
+                }
+                let can_hoist = match inst.op {
+                    Op::ConstInt(_) | Op::ConstFloat(_) => true,
+                    Op::VSplat(s) => {
+                        hoisted_splats < MAX_HOISTED_SPLATS
+                            && scratch.licm_in_loop[s.0 as usize] != epoch
+                    }
+                    _ => false,
+                };
+                if can_hoist {
+                    if matches!(inst.op, Op::VSplat(_)) {
+                        hoisted_splats += 1;
+                    }
+                    scratch.licm_in_loop[inst.dst.0 as usize] = 0;
+                    scratch.licm_hoisted.push((pre as u32, inst));
+                    scratch.licm_pre_has_hoist[pre] = true;
+                    func.insts[ii].dst = ValueId::NONE;
+                    func.insts[ii].op = Op::Nop;
+                }
+            }
+        }
+    }
+
+    // Single batched O(N) splice across all loops in the function (reusing `licm_new_insts`).
+    if !scratch.licm_hoisted.is_empty() {
+        scratch.licm_new_insts.clear();
+        scratch
+            .licm_new_insts
+            .reserve(func.insts.len() + scratch.licm_hoisted.len());
+        for (bidx, blk) in func.blocks.iter_mut().enumerate() {
+            let start = scratch.licm_new_insts.len() as u32;
+            let old_range = blk.insts_range();
+            scratch
+                .licm_new_insts
+                .extend_from_slice(&func.insts[old_range]);
+            if scratch.licm_pre_has_hoist[bidx] {
+                let target_pre = bidx as u32;
+                for &(p, inst) in &scratch.licm_hoisted {
+                    if p == target_pre {
+                        scratch.licm_new_insts.push(inst);
                     }
                 }
             }
-            if changed {
-                rewrite_term_uses(
-                    &mut func.blocks[lb].term,
-                    &scratch.replacements,
-                    &mut func.args,
-                );
-            }
+            blk.insts_start = start;
+            blk.insts_len = (scratch.licm_new_insts.len() as u32) - start;
         }
+        std::mem::swap(&mut func.insts, &mut scratch.licm_new_insts);
     }
 }
 
@@ -823,6 +964,8 @@ fn cse_key(inst: &Inst) -> Option<(u64, u64)> {
         Op::FAdd(a, b) => comm(11, a, b),
         Op::FSub(a, b) => ord(12, a, b),
         Op::FMul(a, b) => comm(13, a, b),
+        Op::ConstFloat(bits) => Some((14 | (ty_bits << 8), bits)),
+        Op::VSplat(a) => Some((15 | (ty_bits << 8), a.0 as u64)),
         Op::ICmp(c, a, b) => ord(20 + (c as u64), a, b),
         _ => None,
     }
