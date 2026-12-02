@@ -978,6 +978,17 @@ pub fn emit_x64_with_mode(
     }
 
     let nvals = func.value_types.len();
+    let mut const_ints = vec![None; nvals];
+    let mut vsplat_consts = vec![None; nvals];
+    for inst in &func.insts {
+        if inst.dst != ValueId::NONE {
+            match inst.op {
+                Op::ConstInt(c) => const_ints[inst.dst.0 as usize] = Some(c),
+                Op::VSplat(s) => vsplat_consts[inst.dst.0 as usize] = const_ints[s.0 as usize],
+                _ => {}
+            }
+        }
+    }
     let mut use_counts = vec![0u32; nvals];
     let mut fused_skip = vec![false; func.insts.len()];
     if cfg.addr_folding {
@@ -1206,6 +1217,8 @@ pub fn emit_x64_with_mode(
                 cfg,
                 aot,
                 func.insts[ii],
+                &const_ints,
+                &vsplat_consts,
                 &mut tmp_copies,
                 &mut resolved,
                 buf,
@@ -1400,6 +1413,8 @@ fn emit_x64_inst(
     cfg: &OptConfig,
     aot: bool,
     inst: Inst,
+    const_ints: &[Option<i64>],
+    vsplat_consts: &[Option<i64>],
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
@@ -1438,6 +1453,31 @@ fn emit_x64_inst(
         | Op::And(a, b)
         | Op::Or(a, b)
         | Op::Xor(a, b) => {
+            if let Op::Mul(ma, mb) = inst.op {
+                let max_shift = if is_64 { 63u32 } else { 31u32 };
+                let pow2 = match (const_ints[ma.0 as usize], const_ints[mb.0 as usize]) {
+                    (_, Some(c)) if c > 0 && (c as u64).is_power_of_two() => {
+                        let s = (c as u64).trailing_zeros();
+                        (s > 0 && s <= max_shift).then_some((ma, s as u8))
+                    }
+                    (Some(c), _) if c > 0 && (c as u64).is_power_of_two() => {
+                        let s = (c as u64).trailing_zeros();
+                        (s > 0 && s <= max_shift).then_some((mb, s as u8))
+                    }
+                    _ => None,
+                };
+                if let Some((src, shift)) = pow2 {
+                    let ra = x64_load_gp(alloc.loc(src), XS0, is_64, frame, buf);
+                    let rd = x64_dst_gp(dst_loc, XS0);
+                    let mut e = X64Enc::new(buf);
+                    if rd != ra {
+                        e.mov(is_64, rd, ra);
+                    }
+                    e.shl_imm(is_64, rd, shift);
+                    x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+                    return;
+                }
+            }
             let ra = x64_load_gp(alloc.loc(a), XS0, is_64, frame, buf);
             let rb = x64_load_gp(alloc.loc(b), XS1, is_64, frame, buf);
             // Compute safely in XS0 if `rd == rb && rd != ra` so we never clobber `rb`.
@@ -1617,6 +1657,25 @@ fn emit_x64_inst(
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::Shl(a, b) | Op::LShr(a, b) | Op::AShr(a, b) => {
+            if let Some(c) = const_ints[b.0 as usize] {
+                let ra = x64_load_gp(alloc.loc(a), XS0, is_64, frame, buf);
+                let rd = x64_dst_gp(dst_loc, XS0);
+                let imm = (c as u64 & if is_64 { 63 } else { 31 }) as u8;
+                let mut e = X64Enc::new(buf);
+                if rd != ra {
+                    e.mov(is_64, rd, ra);
+                }
+                if imm != 0 {
+                    match inst.op {
+                        Op::Shl(..) => e.shl_imm(is_64, rd, imm),
+                        Op::LShr(..) => e.shr_imm(is_64, rd, imm),
+                        Op::AShr(..) => e.sar_imm(is_64, rd, imm),
+                        _ => unreachable!(),
+                    }
+                }
+                x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+                return;
+            }
             let ra = x64_load_gp(alloc.loc(a), XS0, is_64, frame, buf);
             let rb = x64_load_gp(alloc.loc(b), XS1, false, frame, buf);
             let mut e = X64Enc::new(buf);
@@ -2232,6 +2291,39 @@ fn emit_x64_inst(
             x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
         }
         Op::VShl(a, b) | Op::VLShr(a, b) | Op::VAShr(a, b) => {
+            if let Some(c) = vsplat_consts[b.0 as usize] {
+                let imm_spec = match (inst.ty, inst.op) {
+                    (IrType::V128(V128Lane::I16x8), Op::VShl(..)) => Some(("psllw", 0x71u8, 6u8)),
+                    (IrType::V128(V128Lane::I16x8), Op::VLShr(..)) => Some(("psrlw", 0x71, 2)),
+                    (IrType::V128(V128Lane::I16x8), Op::VAShr(..)) => Some(("psraw", 0x71, 4)),
+                    (IrType::V128(V128Lane::I32x4), Op::VShl(..)) => Some(("pslld", 0x72, 6)),
+                    (IrType::V128(V128Lane::I32x4), Op::VLShr(..)) => Some(("psrld", 0x72, 2)),
+                    (IrType::V128(V128Lane::I32x4), Op::VAShr(..)) => Some(("psrad", 0x72, 4)),
+                    (IrType::V128(V128Lane::I64x2), Op::VShl(..)) => Some(("psllq", 0x73, 6)),
+                    (IrType::V128(V128Lane::I64x2), Op::VLShr(..) | Op::VAShr(..)) => {
+                        Some(("psrlq", 0x73, 2))
+                    }
+                    _ => None,
+                };
+                if let Some((mn, op_b, ext)) = imm_spec {
+                    let xa = x64_load_v128(alloc.loc(a), XFS0, frame, buf);
+                    let xd = x64_dst_fp(dst_loc, XFS0);
+                    let imm = (c as u64).min(255) as u8;
+                    let mut e = X64Enc::new(buf);
+                    if xd != xa {
+                        e.movaps(xd, xa);
+                    }
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, false, false, xd.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(op_b);
+                    e.emit_modrm(0b11, ext, xd.low3());
+                    e.buf.emit_u8(imm);
+                    asm!(e, "{} {}, {}", mn, xd.name(), imm);
+                    x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+                    return;
+                }
+            }
             let xa = x64_load_v128(alloc.loc(a), XFS0, frame, buf);
             let xb = x64_load_v128(alloc.loc(b), XFS1, frame, buf);
             let xd = x64_dst_fp(dst_loc, XFS0);
@@ -2902,6 +2994,25 @@ fn emit_x64_inst(
             if xd != XFS0 {
                 e.movfp(is_f64, xd, XFS0);
             }
+            x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
+        }
+        Op::FSqrt(a) => {
+            let is_f64 = inst.ty == IrType::F64;
+            let xa = x64_load_fp(alloc.loc(a), XFS1, is_f64, frame, buf);
+            let xd = x64_dst_fp(dst_loc, XFS0);
+            let mut e = X64Enc::new(buf);
+            e.buf.emit_u8(if is_f64 { 0xF2 } else { 0xF3 });
+            e.emit_rex(false, xd.hi(), false, xa.hi());
+            e.buf.emit_u8(0x0F);
+            e.buf.emit_u8(0x51);
+            e.emit_modrm(0b11, xd.low3(), xa.low3());
+            asm!(
+                e,
+                "{} {}, {}",
+                if is_f64 { "sqrtsd" } else { "sqrtss" },
+                xd.name(),
+                xa.name()
+            );
             x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
         }
         Op::FFma(a, b, c) => {

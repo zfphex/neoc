@@ -2443,6 +2443,16 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).fneg(f64, rd, ra);
             store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
         }
+        Op::FSqrt(a) => {
+            let f64 = inst.ty == IrType::F64;
+            let rd = dst_fp_reg(dst_loc, FS0);
+            let ra = load_fp_reg(loc_of(a), FS0, f64, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let base = if f64 { 0x1E61_C000u32 } else { 0x1E21_C000u32 };
+            e.emit(base | (ra.enc() << 5) | rd.enc());
+            asm!(e, "fsqrt {}, {}", rd.sd(f64), ra.sd(f64));
+            store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
+        }
         Op::FFma(a, b, c) => {
             let f64 = inst.ty == IrType::F64;
             let la = loc_of(a);

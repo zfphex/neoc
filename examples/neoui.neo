@@ -981,8 +981,17 @@ fn raster_rect_tile(mut tile: mut [u32], tx0: i32, ty0: i32, rects: Table[RectCm
         cr_f = rects.pradius[idx]
         cr = cr_f as i32
         if cr <= 1:
-            loop ly in ly0..ly1:
-                tile_fill_span(tile, ly * TILE_W, lx0, lx1, col)
+            if lx0 == 0 && lx1 == TILE_W:
+                loop ly in ly0..ly1:
+                    row_off = ly * TILE_W
+                    simd loop x in (0 as i32)..(64 as i32):
+                        tile[row_off + x] = col
+            else:
+                span_len = lx1 - lx0
+                loop ly in ly0..ly1:
+                    base = ly * TILE_W + lx0
+                    simd loop x in (0 as i32)..span_len:
+                        tile[base + x] = col
         else:
             r_sq = cr_f * cr_f
             top_lim = py0 + cr
@@ -991,7 +1000,14 @@ fn raster_rect_tile(mut tile: mut [u32], tx0: i32, ty0: i32, rects: Table[RectCm
                 sy = ty0 + ly
                 row_off = ly * TILE_W
                 if sy >= top_lim && sy < bot_lim:
-                    tile_fill_span(tile, row_off, lx0, lx1, col)
+                    if lx0 == 0 && lx1 == TILE_W:
+                        simd loop x in (0 as i32)..(64 as i32):
+                            tile[row_off + x] = col
+                    else:
+                        span_len = lx1 - lx0
+                        base = row_off + lx0
+                        simd loop x in (0 as i32)..span_len:
+                            tile[base + x] = col
                 else:
                     dy = if sy < top_lim: (top_lim as f32) - ((sy as f32) + 0.5) else: ((sy as f32) + 0.5) - (bot_lim as f32)
                     dy2 = dy * dy
@@ -1002,7 +1018,10 @@ fn raster_rect_tile(mut tile: mut [u32], tx0: i32, ty0: i32, rects: Table[RectCm
                         sx0 = max(lx0, inner_x0 - tx0)
                         sx1 = min(lx1, inner_x1 - tx0)
                         if sx1 > sx0:
-                            tile_fill_span(tile, row_off, sx0, sx1, col)
+                            span_len = sx1 - sx0
+                            base = row_off + sx0
+                            simd loop x in (0 as i32)..span_len:
+                                tile[base + x] = col
                         left_aa = inner_x0 - 1 - tx0
                         if left_aa >= lx0 && left_aa < lx1:
                             dx = ((px0 + cr) as f32) - (((tx0 + left_aa) as f32) + 0.5)
@@ -1025,23 +1044,35 @@ fn raster_rect_tile(mut tile: mut [u32], tx0: i32, ty0: i32, rects: Table[RectCm
         if (sides & (BorderSide.Top as u8)) != 0:
             by1 = min(ly1, (py0 + pt) - ty0)
             if by1 > ly0:
+                span_len = lx1 - lx0
                 loop ly in ly0..by1:
-                    tile_fill_span(tile, ly * TILE_W, lx0, lx1, b_col)
+                    base = ly * TILE_W + lx0
+                    simd loop x in (0 as i32)..span_len:
+                        tile[base + x] = b_col
         if (sides & (BorderSide.Bottom as u8)) != 0:
             by0 = max(ly0, (py1 - pt) - ty0)
             if ly1 > by0:
+                span_len = lx1 - lx0
                 loop ly in by0..ly1:
-                    tile_fill_span(tile, ly * TILE_W, lx0, lx1, b_col)
+                    base = ly * TILE_W + lx0
+                    simd loop x in (0 as i32)..span_len:
+                        tile[base + x] = b_col
         if (sides & (BorderSide.Left as u8)) != 0:
             bx1 = min(lx1, (px0 + pt) - tx0)
             if bx1 > lx0:
+                span_len = bx1 - lx0
                 loop ly in ly0..ly1:
-                    tile_fill_span(tile, ly * TILE_W, lx0, bx1, b_col)
+                    base = ly * TILE_W + lx0
+                    simd loop x in (0 as i32)..span_len:
+                        tile[base + x] = b_col
         if (sides & (BorderSide.Right as u8)) != 0:
             bx0 = max(lx0, (px1 - pt) - tx0)
             if lx1 > bx0:
+                span_len = lx1 - bx0
                 loop ly in ly0..ly1:
-                    tile_fill_span(tile, ly * TILE_W, bx0, lx1, b_col)
+                    base = ly * TILE_W + bx0
+                    simd loop x in (0 as i32)..span_len:
+                        tile[base + x] = b_col
 
 # Scanline chord-span circle rasterizer: O(r) sqrt instead of O(r^2)
 fn raster_circle_tile(mut tile: mut [u32], tx0: i32, ty0: i32, circles: Table[CircleCmd], idx: i32):
@@ -1075,7 +1106,10 @@ fn raster_circle_tile(mut tile: mut [u32], tx0: i32, ty0: i32, circles: Table[Ci
             sx0 = max(lx0, ix0 - tx0)
             sx1 = min(lx1, ix1 - tx0)
             if sx1 > sx0:
-                tile_fill_span(tile, row_off, sx0, sx1, col)
+                span_len = sx1 - sx0
+                base = row_off + sx0
+                simd loop x in (0 as i32)..span_len:
+                    tile[base + x] = col
             loop ex in (ix0 - 2)..(ix0 + 1):
                 lx = ex - tx0
                 if lx >= lx0 && lx < lx1 && (lx < sx0 || lx >= sx1):
@@ -1107,7 +1141,9 @@ fn raster_tri_tile(mut tile: mut [u32], tx0: i32, ty0: i32, tris: Table[TriCmd],
     dx2 = tris.dx2[idx]
     dy2 = tris.dy2[idx]
     col = tris.color[idx]
-    txf = tx0 as f32
+    lx0 = vx0 - tx0
+    span_len = vx1 - vx0
+    txf = vx0 as f32
     ly0 = vy0 - ty0
     ly1 = vy1 - ty0
     sy0 = vy0 as f32
@@ -1117,16 +1153,16 @@ fn raster_tri_tile(mut tile: mut [u32], tx0: i32, ty0: i32, tris: Table[TriCmd],
     mut r2 = fma(txf, dx2, fma(sy0, dy2, tris.e2_origin[idx]))
 
     loop ly in ly0..ly1:
-        row_off = ly * TILE_W
-        simd loop x in (0 as i32)..(64 as i32):
+        base = ly * TILE_W + lx0
+        simd loop x in (0 as i32)..span_len:
             xf = x as f32
             c0 = fma(xf, dx0, r0).clamp(0.0, 1.0)
             c1 = fma(xf, dx1, r1).clamp(0.0, 1.0)
             c2 = fma(xf, dx2, r2).clamp(0.0, 1.0)
             cov = c0 * c1 * c2
             a = (cov * 256.0) as u32
-            bg = tile[row_off + x]
-            tile[row_off + x] = blend_u32_fast(col, bg, a)
+            bg = tile[base + x]
+            tile[base + x] = blend_u32_fast(col, bg, a)
         r0 += dy0
         r1 += dy1
         r2 += dy2
@@ -1168,9 +1204,11 @@ fn raster_glyph_tile(mut tile: mut [u32], tx0: i32, ty0: i32, glyphs: Table[Glyp
                             rx1 = min(sx + sc, vx1)
                             if rx1 > rx0:
                                 lx0 = rx0 - tx0
-                                lx1 = rx1 - tx0
+                                span_len = rx1 - rx0
                                 loop sy in ry0..ry1:
-                                    tile_fill_span(tile, (sy - ty0) * TILE_W, lx0, lx1, col)
+                                    base = (sy - ty0) * TILE_W + lx0
+                                    simd loop x in (0 as i32)..span_len:
+                                        tile[base + x] = col
 
 # ------------------------------------------------------------------------------
 # 11. RenderCache & Frame Entry Point (u32 Hashes, 128-Bit Row Masks, Streaming Flush)
@@ -1381,8 +1419,15 @@ fn render_frame_cached(mut win: Window, mut ui: Ui, bg_color: u32, mut cache: Re
             ty0 = vy0 >> TILE_H_SHIFT
             tx1 = (vx1 - 1) >> TILE_W_SHIFT
             ty1 = (vy1 - 1) >> TILE_H_SHIFT
-            pm_lo = span_mask_u64(tx0, min(tx1, 63))
-            pm_hi = if tx1 >= 64: span_mask_u64(max(0, tx0 - 64), min(tx1 - 64, 63)) else: 0
+            lo_b = min(tx1, 63)
+            lo_w = lo_b - tx0 + 1
+            pm_lo: u64 = if lo_b < tx0: 0 else if lo_w >= 64: 0xFFFFFFFFFFFFFFFF else: (((1 as u64) << (lo_w as u64)) - 1) << (tx0 as u64)
+            mut pm_hi: u64 = 0
+            if tx1 >= 64:
+                hi_a = max(0, tx0 - 64)
+                hi_b = min(tx1 - 64, 63)
+                hi_w = hi_b - hi_a + 1
+                pm_hi = if hi_b < hi_a: 0 else if hi_w >= 64: 0xFFFFFFFFFFFFFFFF else: (((1 as u64) << (hi_w as u64)) - 1) << (hi_a as u64)
             loop ty in ty0..(ty1 + 1):
                 if cols <= 128 && (cache.dirty_row_lo[ty] & pm_lo) == 0 && (cache.dirty_row_hi[ty] & pm_hi) == 0:
                     continue
@@ -1414,8 +1459,15 @@ fn render_frame_cached(mut win: Window, mut ui: Ui, bg_color: u32, mut cache: Re
             ty0 = vy0 >> TILE_H_SHIFT
             tx1 = (vx1 - 1) >> TILE_W_SHIFT
             ty1 = (vy1 - 1) >> TILE_H_SHIFT
-            pm_lo = span_mask_u64(tx0, min(tx1, 63))
-            pm_hi = if tx1 >= 64: span_mask_u64(max(0, tx0 - 64), min(tx1 - 64, 63)) else: 0
+            lo_b = min(tx1, 63)
+            lo_w = lo_b - tx0 + 1
+            pm_lo: u64 = if lo_b < tx0: 0 else if lo_w >= 64: 0xFFFFFFFFFFFFFFFF else: (((1 as u64) << (lo_w as u64)) - 1) << (tx0 as u64)
+            mut pm_hi: u64 = 0
+            if tx1 >= 64:
+                hi_a = max(0, tx0 - 64)
+                hi_b = min(tx1 - 64, 63)
+                hi_w = hi_b - hi_a + 1
+                pm_hi = if hi_b < hi_a: 0 else if hi_w >= 64: 0xFFFFFFFFFFFFFFFF else: (((1 as u64) << (hi_w as u64)) - 1) << (hi_a as u64)
             loop ty in ty0..(ty1 + 1):
                 if cols <= 128 && (cache.dirty_row_lo[ty] & pm_lo) == 0 && (cache.dirty_row_hi[ty] & pm_hi) == 0:
                     continue
@@ -1439,6 +1491,8 @@ fn render_frame_cached(mut win: Window, mut ui: Ui, bg_color: u32, mut cache: Re
             tile_y0 = ty << TILE_H_SHIFT
             copy_h = min(TILE_H, fb_h - tile_y0)
             row_base = ty * cols
+            mut run_x0 = -1
+            mut run_x1 = 0
             loop tx in 0..cols:
                 t_idx = row_base + tx
                 if cache.dirty_flags[t_idx] == 0:
@@ -1467,12 +1521,11 @@ fn render_frame_cached(mut win: Window, mut ui: Ui, bg_color: u32, mut cache: Re
                     else:
                         raster_glyph_tile(tile.as_mut_slice(), tile_x0, tile_y0, ui.glyphs, p_idx)
 
-                # Non-temporal streaming flush from L1 tile directly to DRAM framebuffer
+                # Cached SIMD flush from L1 tile to framebuffer (stays hot in L2/L3 for GDI present)
                 if copy_w == TILE_W:
                     loop ly in 0..copy_h:
                         src_off = ly * TILE_W
                         dst_off = (tile_y0 + ly) * fb_w + tile_x0
-                        @stream
                         simd loop x in (0 as i32)..(64 as i32):
                             fb[dst_off + x] = tile[src_off + x]
                 else:
@@ -1482,7 +1535,45 @@ fn render_frame_cached(mut win: Window, mut ui: Ui, bg_color: u32, mut cache: Re
                         simd loop x in (0 as i32)..copy_w:
                             fb[dst_off + x] = tile[src_off + x]
 
-                cache.damage_rects.push(DamageRect(x: tile_x0, y: tile_y0, w: copy_w, h: copy_h))
+                # Coalesce adjacent dirty tiles on this row into horizontal strips
+                if run_x0 < 0:
+                    run_x0 = tile_x0
+                    run_x1 = tile_x0 + copy_w
+                else if tile_x0 == run_x1:
+                    run_x1 = tile_x0 + copy_w
+                else:
+                    sw = run_x1 - run_x0
+                    mut merged = false
+                    mut ri = (cache.damage_rects.len as i32) - 1
+                    loop ri >= 0:
+                        dr = cache.damage_rects[ri]
+                        if dr.y + dr.h < tile_y0:
+                            break
+                        if dr.y + dr.h == tile_y0 && dr.x == run_x0 && dr.w == sw:
+                            cache.damage_rects[ri] = DamageRect(x: dr.x, y: dr.y, w: dr.w, h: dr.h + copy_h)
+                            merged = true
+                            break
+                        ri -= 1
+                    if !merged:
+                        cache.damage_rects.push(DamageRect(x: run_x0, y: tile_y0, w: sw, h: copy_h))
+                    run_x0 = tile_x0
+                    run_x1 = tile_x0 + copy_w
+
+            if run_x0 >= 0:
+                sw = run_x1 - run_x0
+                mut merged = false
+                mut ri = (cache.damage_rects.len as i32) - 1
+                loop ri >= 0:
+                    dr = cache.damage_rects[ri]
+                    if dr.y + dr.h < tile_y0:
+                        break
+                    if dr.y + dr.h == tile_y0 && dr.x == run_x0 && dr.w == sw:
+                        cache.damage_rects[ri] = DamageRect(x: dr.x, y: dr.y, w: dr.w, h: dr.h + copy_h)
+                        merged = true
+                        break
+                    ri -= 1
+                if !merged:
+                    cache.damage_rects.push(DamageRect(x: run_x0, y: tile_y0, w: sw, h: copy_h))
 
     win.present_rects(cache.damage_rects.as_slice())
     return true

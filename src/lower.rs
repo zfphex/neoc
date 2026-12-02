@@ -7214,6 +7214,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         call_args: &[CallArg],
         ir_ty: IrType,
     ) -> ValueId {
+        if rt == RuntimeFn::MathSqrt && (ir_ty == IrType::F32 || ir_ty == IrType::F64) {
+            let arg_expr = receiver.or_else(|| call_args.first().map(|a| a.expr));
+            if let Some(ae) = arg_expr {
+                let mut av = self.lower_expr(ae);
+                if self.ir.val_ty(av) != ir_ty {
+                    av = self.ir.push_inst(self.cur_bb, ir_ty, Op::FloatCast(av));
+                }
+                return self.ir.push_inst(self.cur_bb, ir_ty, Op::FSqrt(av));
+            }
+        }
         let mut arg_vals = Vec::with_capacity(call_args.len() + usize::from(receiver.is_some()));
         if let Some(recv) = receiver {
             let rv = self.lower_expr(recv);

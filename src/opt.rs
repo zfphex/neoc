@@ -1237,6 +1237,7 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
         Op::FMul(a, b) => Op::FMul(r(a), r(b)),
         Op::FDiv(a, b) => Op::FDiv(r(a), r(b)),
         Op::FNeg(a) => Op::FNeg(r(a)),
+        Op::FSqrt(a) => Op::FSqrt(r(a)),
         Op::FFma(a, b, c) => Op::FFma(r(a), r(b), r(c)),
         Op::ICmp(c, a, b) => Op::ICmp(c, r(a), r(b)),
         Op::FCmp(c, a, b) => Op::FCmp(c, r(a), r(b)),

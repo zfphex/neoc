@@ -221,6 +221,8 @@ pub enum Op {
     FMul(ValueId, ValueId),
     FDiv(ValueId, ValueId),
     FNeg(ValueId),
+    /// Scalar square root (`F32` / `F64`).
+    FSqrt(ValueId),
     /// Scalar fused multiply-add: `a * b + c` (`F32` / `F64`).
     FFma(ValueId, ValueId, ValueId),
 
@@ -573,6 +575,7 @@ impl IrFunc {
             | Op::Clz(a)
             | Op::Popcnt(a)
             | Op::FNeg(a)
+            | Op::FSqrt(a)
             | Op::SExt(a)
             | Op::ZExt(a)
             | Op::Trunc(a)
@@ -1532,6 +1535,13 @@ fn interp_call(
                             (-f64::from_bits(vals[a.0 as usize] as u64)).to_bits() as i64
                         } else {
                             (-f32::from_bits(vals[a.0 as usize] as u32)).to_bits() as u64 as i64
+                        }
+                    }
+                    Op::FSqrt(a) => {
+                        if inst.ty == IrType::F64 {
+                            f64::from_bits(vals[a.0 as usize] as u64).sqrt().to_bits() as i64
+                        } else {
+                            f32::from_bits(vals[a.0 as usize] as u32).sqrt().to_bits() as u64 as i64
                         }
                     }
                     Op::FFma(a, b, c) => {
