@@ -6904,7 +6904,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.cur_bb,
                 IrType::Void,
                 Op::CallRuntime {
-                    func: RuntimeFn::AssertMsgBegin,
+                    func: RuntimeFn::FmtBegin,
                     args: ArgRange::EMPTY,
                 },
             );

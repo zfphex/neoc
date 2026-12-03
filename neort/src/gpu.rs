@@ -1,8 +1,4 @@
 //! Thin C-ABI host bindings to `noapi` for `std/gpu.neo` (`--profile=native`).
-//!
-//! All raw pointer dereferences are quarantined strictly inside this module.
-//! When compiled with `--features gpu` (enabled by default), these symbols drive
-//! real Metal 4 GPU execution via `noapi`. Without `gpu`, safe stubs are exported.
 
 #![allow(unsafe_code)]
 
@@ -19,23 +15,39 @@ mod imp {
     }
 
     #[inline(always)]
-    unsafe fn get_host<'a>(handle: i64) -> &'a mut GpuHost {
-        unsafe { &mut *(handle as usize as *mut GpuHost) }
+    fn with_host<T>(handle: i64, default: T, f: impl FnOnce(&mut GpuHost) -> T) -> T {
+        if handle == 0 {
+            return default;
+        }
+        f(unsafe { &mut *(handle as usize as *mut GpuHost) })
     }
 
     #[inline(always)]
-    unsafe fn get_session<'a>(handle: i64) -> &'a mut Session {
-        unsafe { &mut get_host(handle).session }
+    fn with_active<T: Copy>(handle: i64, default: T, f: impl FnOnce(&mut Session) -> T) -> T {
+        with_host(handle, default, |h| if h.frame_skipped { default } else { f(&mut h.session) })
     }
 
     #[inline(always)]
-    unsafe fn get_surface<'a>(handle: i64) -> &'a mut Surface {
-        unsafe { &mut *(handle as usize as *mut Surface) }
+    fn opt_slice<'a>(ptr: *const u8, len: u64) -> &'a [u8] {
+        if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+        }
+    }
+
+    fn log_err<T, E: std::fmt::Display>(ctx: &str, default: T, res: Result<T, E>) -> T {
+        match res {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[neolang_gpu] {ctx} failed: {e}");
+                default
+            }
+        }
     }
 
     fn decode_format(raw: i32) -> Format {
         match raw {
-            0 => Format::Rgba8Unorm,
             1 => Format::Rgba8UnormSrgb,
             2 => Format::Bgra8Unorm,
             3 => Format::Bgra8UnormSrgb,
@@ -89,564 +101,237 @@ mod imp {
         DrawState { blend, depth_compare, depth_write, cull, winding, topology }
     }
 
-        crate::export_rt! {
+    fn compile_shader(
+        handle: i64,
+        entry_ptr: *const u8,
+        entry_len: i64,
+        msl: &str,
+        spirv: &[u8],
+        stage_and_wg: u64,
+        label: &str,
+    ) -> i32 {
+        if entry_ptr.is_null() || entry_len <= 0 {
+            return -1;
+        }
+        let stage = match ((stage_and_wg >> 48) & 0xFFFF) as i32 {
+            0 => Stage::Compute,
+            1 => Stage::Vertex,
+            2 => Stage::Fragment,
+            _ => return -1,
+        };
+        let entry = std::str::from_utf8(opt_slice(entry_ptr, entry_len as u64)).unwrap_or("");
+        let wg = [
+            ((stage_and_wg & 0xFFFF) as u32).max(1),
+            (((stage_and_wg >> 16) & 0xFFFF) as u32).max(1),
+            (((stage_and_wg >> 32) & 0xFFFF) as u32).max(1),
+        ];
+        with_host(handle, -1, |h| {
+            let desc = ShaderDesc { entry, stage, msl, spirv, workgroup: wg };
+            log_err(label, -1, h.session.gpu_mut().shader(desc).map(|s| s.raw() as i32))
+        })
+    }
+
+    crate::export_rt! {
         resolve_gpu_symbol;
 
         fn neolang_gpu_f32_bits(v: f32) -> u32 {
-        v.to_bits()
-    }
-
+            v.to_bits()
+        }
         fn neolang_gpu_create() -> i64 {
-        match Session::new() {
-            Ok(session) => Box::into_raw(Box::new(GpuHost {
-                session,
-                frame_skipped: false,
-            })) as usize as i64,
-            Err(e) => {
-                eprintln!("[neolang_gpu] create failed: {e}");
-                0
-            }
+            log_err("create", 0, Session::new().map(|session| {
+                Box::into_raw(Box::new(GpuHost { session, frame_skipped: false })) as usize as i64
+            }))
         }
-    }
-
         fn neolang_gpu_destroy(handle: i64) {
-        if handle == 0 {
-            return;
+            if handle != 0 {
+                let mut host = unsafe { Box::from_raw(handle as usize as *mut GpuHost) };
+                let _ = host.session.gpu_mut().wait_idle();
+            }
         }
-        let mut host = unsafe { Box::from_raw(handle as usize as *mut GpuHost) };
-        let _ = host.session.gpu_mut().wait_idle();
-    }
-
         fn neolang_gpu_wait(handle: i64, ticket: u64) {
-        if handle == 0 || ticket == 0 {
-            return;
+            if ticket != 0 {
+                with_host(handle, (), |h| { let _ = h.session.gpu().wait(ticket); });
+            }
         }
-        let session = unsafe { get_session(handle) };
-        let _ = session.gpu().wait(ticket);
-    }
-
         fn neolang_gpu_wait_idle(handle: i64) {
-        if handle == 0 {
-            return;
+            with_host(handle, (), |h| { let _ = h.session.gpu_mut().wait_idle(); });
         }
-        let session = unsafe { get_session(handle) };
-        let _ = session.gpu_mut().wait_idle();
-    }
-
         fn neolang_gpu_shader_msl(
-        handle: i64,
-        entry_ptr: *const u8,
-        entry_len: i64,
-        msl_ptr: *const u8,
-        msl_len: i64,
-        stage_and_wg: u64,
-    ) -> i32 {
-        if handle == 0 || entry_ptr.is_null() || msl_ptr.is_null() || entry_len <= 0 || msl_len <= 0
-        {
-            return -1;
+            handle: i64, entry_ptr: *const u8, entry_len: i64,
+            msl_ptr: *const u8, msl_len: i64, stage_and_wg: u64,
+        ) -> i32 {
+            if msl_ptr.is_null() || msl_len <= 0 { return -1; }
+            let msl = std::str::from_utf8(opt_slice(msl_ptr, msl_len as u64)).unwrap_or("");
+            compile_shader(handle, entry_ptr, entry_len, msl, &[], stage_and_wg, "shader compile")
         }
-        let session = unsafe { get_session(handle) };
-        let entry = unsafe {
-            std::str::from_utf8(std::slice::from_raw_parts(entry_ptr, entry_len as usize))
-                .unwrap_or("")
-        };
-        let msl = unsafe {
-            std::str::from_utf8(std::slice::from_raw_parts(msl_ptr, msl_len as usize))
-                .unwrap_or("")
-        };
-        let stage = ((stage_and_wg >> 48) & 0xFFFF) as i32;
-        let wg_x = (stage_and_wg & 0xFFFF) as u32;
-        let wg_y = ((stage_and_wg >> 16) & 0xFFFF) as u32;
-        let wg_z = ((stage_and_wg >> 32) & 0xFFFF) as u32;
-        let st = match stage {
-            0 => Stage::Compute,
-            1 => Stage::Vertex,
-            2 => Stage::Fragment,
-            _ => return -1,
-        };
-        let desc = ShaderDesc {
-            entry,
-            stage: st,
-            msl,
-            spirv: &[],
-            workgroup: [wg_x.max(1), wg_y.max(1), wg_z.max(1)],
-        };
-        match session.gpu_mut().shader(desc) {
-            Ok(sh) => sh.raw() as i32,
-            Err(e) => {
-                eprintln!("[neolang_gpu] shader compile failed: {e}");
-                -1
-            }
-        }
-    }
-
         fn neolang_gpu_shader_spirv(
-        handle: i64,
-        entry_ptr: *const u8,
-        entry_len: i64,
-        spv_ptr: *const u8,
-        spv_len: i64,
-        stage_and_wg: u64,
-    ) -> i32 {
-        if handle == 0 || entry_ptr.is_null() || spv_ptr.is_null() || entry_len <= 0 || spv_len <= 0
-        {
-            return -1;
+            handle: i64, entry_ptr: *const u8, entry_len: i64,
+            spv_ptr: *const u8, spv_len: i64, stage_and_wg: u64,
+        ) -> i32 {
+            if spv_ptr.is_null() || spv_len <= 0 { return -1; }
+            let spirv = opt_slice(spv_ptr, spv_len as u64);
+            compile_shader(handle, entry_ptr, entry_len, "", spirv, stage_and_wg, "spirv shader compile")
         }
-        let session = unsafe { get_session(handle) };
-        let entry = unsafe {
-            std::str::from_utf8(std::slice::from_raw_parts(entry_ptr, entry_len as usize))
-                .unwrap_or("")
-        };
-        let spirv = unsafe { std::slice::from_raw_parts(spv_ptr, spv_len as usize) };
-        let stage = ((stage_and_wg >> 48) & 0xFFFF) as i32;
-        let wg_x = (stage_and_wg & 0xFFFF) as u32;
-        let wg_y = ((stage_and_wg >> 16) & 0xFFFF) as u32;
-        let wg_z = ((stage_and_wg >> 32) & 0xFFFF) as u32;
-        let st = match stage {
-            0 => Stage::Compute,
-            1 => Stage::Vertex,
-            2 => Stage::Fragment,
-            _ => return -1,
-        };
-        let desc = ShaderDesc {
-            entry,
-            stage: st,
-            msl: "",
-            spirv,
-            workgroup: [wg_x.max(1), wg_y.max(1), wg_z.max(1)],
-        };
-        match session.gpu_mut().shader(desc) {
-            Ok(sh) => sh.raw() as i32,
-            Err(e) => {
-                eprintln!("[neolang_gpu] spirv shader compile failed: {e}");
-                -1
-            }
+        fn neolang_gpu_buffer_alloc(handle: i64, byte_len: u64, align: u64, out_meta: *mut u64) -> i32 {
+            neolang_gpu_buffer_alloc_init(handle, byte_len, align, std::ptr::null(), out_meta)
         }
-    }
-
-        fn neolang_gpu_buffer_alloc(
-        handle: i64,
-        byte_len: u64,
-        align: u64,
-        out_meta: *mut u64,
-    ) -> i32 {
-        neolang_gpu_buffer_alloc_init(handle, byte_len, align, std::ptr::null(), out_meta)
-    }
-
         fn neolang_gpu_buffer_alloc_init(
-        handle: i64,
-        byte_len: u64,
-        align: u64,
-        init_ptr: *const u8,
-        out_meta: *mut u64,
-    ) -> i32 {
-        if handle == 0 || out_meta.is_null() {
-            return 0;
+            handle: i64, byte_len: u64, align: u64, init_ptr: *const u8, out_meta: *mut u64,
+        ) -> i32 {
+            if out_meta.is_null() { return 0; }
+            let init = (!init_ptr.is_null() && byte_len > 0).then(|| opt_slice(init_ptr, byte_len));
+            with_host(handle, 0, |h| {
+                log_err("buffer alloc", 0, h.session.alloc_buffer_raw(byte_len as usize, align.max(16) as usize, init).map(|raw| {
+                    unsafe {
+                        out_meta.add(0).write(raw.block as u64);
+                        out_meta.add(1).write(raw.gpu);
+                        out_meta.add(2).write(raw.cpu as usize as u64);
+                    }
+                    1
+                }))
+            })
         }
-        let session = unsafe { get_session(handle) };
-        let init = if init_ptr.is_null() || byte_len == 0 {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(init_ptr, byte_len as usize) })
-        };
-        match session.alloc_buffer_raw(byte_len as usize, align.max(16) as usize, init) {
-            Ok(raw) => {
+        fn neolang_gpu_buffer_write(cpu_addr: u64, byte_offset: u64, src_ptr: *const u8, byte_len: u64) {
+            if cpu_addr != 0 && !src_ptr.is_null() && byte_len > 0 {
                 unsafe {
-                    out_meta.add(0).write(raw.block as u64);
-                    out_meta.add(1).write(raw.gpu);
-                    out_meta.add(2).write(raw.cpu as usize as u64);
+                    let dst = (cpu_addr as usize as *mut u8).add(byte_offset as usize);
+                    std::ptr::copy_nonoverlapping(src_ptr, dst, byte_len as usize);
                 }
-                1
-            }
-            Err(e) => {
-                eprintln!("[neolang_gpu] buffer alloc failed: {e}");
-                0
             }
         }
-    }
-
-        fn neolang_gpu_buffer_write(
-        cpu_addr: u64,
-        byte_offset: u64,
-        src_ptr: *const u8,
-        byte_len: u64,
-    ) {
-        if cpu_addr == 0 || src_ptr.is_null() || byte_len == 0 {
-            return;
+        fn neolang_gpu_buffer_read(cpu_addr: u64, byte_offset: u64, dst_ptr: *mut u8, byte_len: u64) {
+            if cpu_addr != 0 && !dst_ptr.is_null() && byte_len > 0 {
+                unsafe {
+                    let src = (cpu_addr as usize as *const u8).add(byte_offset as usize);
+                    std::ptr::copy_nonoverlapping(src, dst_ptr, byte_len as usize);
+                }
+            }
         }
-        unsafe {
-            let dst = (cpu_addr as usize as *mut u8).add(byte_offset as usize);
-            std::ptr::copy_nonoverlapping(src_ptr, dst, byte_len as usize);
-        }
-    }
-
-        fn neolang_gpu_buffer_read(
-        cpu_addr: u64,
-        byte_offset: u64,
-        dst_ptr: *mut u8,
-        byte_len: u64,
-    ) {
-        if cpu_addr == 0 || dst_ptr.is_null() || byte_len == 0 {
-            return;
-        }
-        unsafe {
-            let src = (cpu_addr as usize as *const u8).add(byte_offset as usize);
-            std::ptr::copy_nonoverlapping(src, dst_ptr, byte_len as usize);
-        }
-    }
-
         fn neolang_gpu_buffer_free(handle: i64, block: u32) {
-        if handle == 0 {
-            return;
+            with_host(handle, (), |h| h.session.free_buffer_block(block));
         }
-        let session = unsafe { get_session(handle) };
-        session.free_buffer_block(block);
-    }
-
         fn neolang_gpu_texture_create(
-        handle: i64,
-        width: u32,
-        height: u32,
-        format: i32,
-        usage: u32,
-        out_bindless: *mut u32,
-    ) -> i32 {
-        neolang_gpu_texture_create_init(
-            handle,
-            width,
-            height,
-            format,
-            usage,
-            std::ptr::null(),
-            0,
-            out_bindless,
-        )
-    }
-
+            handle: i64, width: u32, height: u32, format: i32, usage: u32, out_bindless: *mut u32,
+        ) -> i32 {
+            neolang_gpu_texture_create_init(handle, width, height, format, usage, std::ptr::null(), 0, out_bindless)
+        }
         fn neolang_gpu_texture_create_init(
-        handle: i64,
-        width: u32,
-        height: u32,
-        format: i32,
-        usage: u32,
-        init_ptr: *const u8,
-        init_len: u64,
-        out_bindless: *mut u32,
-    ) -> i32 {
-        if handle == 0 {
-            return -1;
+            handle: i64, width: u32, height: u32, format: i32, usage: u32,
+            init_ptr: *const u8, init_len: u64, out_bindless: *mut u32,
+        ) -> i32 {
+            let desc = TextureDesc::new(width, height, decode_format(format), TextureUsage(usage));
+            let init = (!init_ptr.is_null() && init_len > 0).then(|| opt_slice(init_ptr, init_len));
+            with_host(handle, -1, |h| {
+                log_err("texture create", -1, h.session.create_texture_raw(desc, init).map(|(id, slot)| {
+                    if !out_bindless.is_null() { unsafe { out_bindless.write(slot); } }
+                    id as i32
+                }))
+            })
         }
-        let session = unsafe { get_session(handle) };
-        let desc = TextureDesc::new(width, height, decode_format(format), TextureUsage(usage));
-        let init = if init_ptr.is_null() || init_len == 0 {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(init_ptr, init_len as usize) })
-        };
-        match session.create_texture_raw(desc, init) {
-            Ok((id, slot)) => {
-                if !out_bindless.is_null() {
-                    unsafe { out_bindless.write(slot) };
-                }
-                id as i32
-            }
-            Err(e) => {
-                eprintln!("[neolang_gpu] texture create failed: {e}");
-                -1
-            }
+        fn neolang_gpu_texture_read(handle: i64, tex_id: u32, dst_ptr: *mut u8, dst_len: u64) -> i32 {
+            if dst_ptr.is_null() || dst_len == 0 { return 0; }
+            with_host(handle, 0, |h| {
+                log_err("texture read", 0, h.session.read_texture_id(tex_id).map(|bytes| {
+                    let n = bytes.len().min(dst_len as usize);
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, n); }
+                    1
+                }))
+            })
         }
-    }
-
-        fn neolang_gpu_texture_read(
-        handle: i64,
-        tex_id: u32,
-        dst_ptr: *mut u8,
-        dst_len: u64,
-    ) -> i32 {
-        if handle == 0 || dst_ptr.is_null() || dst_len == 0 {
-            return 0;
-        }
-        let session = unsafe { get_session(handle) };
-        match session.read_texture_id(tex_id) {
-            Ok(bytes) => {
-                let copy_len = bytes.len().min(dst_len as usize);
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, copy_len) };
-                1
-            }
-            Err(e) => {
-                eprintln!("[neolang_gpu] texture read failed: {e}");
-                0
-            }
-        }
-    }
-
         fn neolang_gpu_texture_free(handle: i64, tex_id: u32) {
-        if handle == 0 {
-            return;
+            with_host(handle, (), |h| h.session.free_texture_id(tex_id));
         }
-        let session = unsafe { get_session(handle) };
-        session.free_texture_id(tex_id);
-    }
-
         fn neolang_gpu_sampler_create(handle: i64, out_bindless: *mut u32) -> i32 {
-        if handle == 0 {
-            return -1;
+            with_host(handle, -1, |h| {
+                log_err("sampler create", -1, h.session.create_sampler_raw(SamplerDesc::default()).map(|(id, slot)| {
+                    if !out_bindless.is_null() { unsafe { out_bindless.write(slot); } }
+                    id as i32
+                }))
+            })
         }
-        let session = unsafe { get_session(handle) };
-        match session.create_sampler_raw(SamplerDesc::default()) {
-            Ok((id, slot)) => {
-                if !out_bindless.is_null() {
-                    unsafe { out_bindless.write(slot) };
-                }
-                id as i32
-            }
-            Err(e) => {
-                eprintln!("[neolang_gpu] sampler create failed: {e}");
-                -1
-            }
-        }
-    }
-
         fn neolang_gpu_sampler_free(handle: i64, samp_id: u32) {
-        if handle == 0 {
-            return;
+            with_host(handle, (), |h| h.session.free_sampler_id(samp_id));
         }
-        let session = unsafe { get_session(handle) };
-        session.free_sampler_id(samp_id);
-    }
-
-        fn neolang_gpu_surface_create(
-        handle: i64,
-        native_view: i64,
-        width: u32,
-        height: u32,
-        depth_fmt: i32,
-    ) -> i64 {
-        if handle == 0 || native_view == 0 {
-            return 0;
+        fn neolang_gpu_surface_create(handle: i64, native_view: i64, width: u32, height: u32, depth_fmt: i32) -> i64 {
+            if native_view == 0 { return 0; }
+            let cfg = if depth_fmt >= 0 {
+                SurfaceConfig::default().with_depth(decode_format(depth_fmt))
+            } else {
+                SurfaceConfig::default()
+            };
+            with_host(handle, 0, |h| {
+                log_err("surface create", 0, h.session.gpu_mut().surface(native_view as isize, width, height, cfg)
+                    .map(|surf| Box::into_raw(Box::new(surf)) as usize as i64))
+            })
         }
-        let session = unsafe { get_session(handle) };
-        let cfg = if depth_fmt >= 0 {
-            SurfaceConfig::default().with_depth(decode_format(depth_fmt))
-        } else {
-            SurfaceConfig::default()
-        };
-        match session.gpu_mut().surface(native_view as isize, width, height, cfg) {
-            Ok(surf) => Box::into_raw(Box::new(surf)) as usize as i64,
-            Err(e) => {
-                eprintln!("[neolang_gpu] surface create failed: {e}");
-                0
-            }
-        }
-    }
-
         fn neolang_gpu_surface_destroy(surface: i64) {
-        if surface == 0 {
-            return;
-        }
-        let _ = unsafe { Box::from_raw(surface as usize as *mut Surface) };
-    }
-
-        fn neolang_gpu_frame_begin(
-        handle: i64,
-        surface: i64,
-        width: u32,
-        height: u32,
-    ) -> i32 {
-        if handle == 0 || surface == 0 {
-            return 0;
-        }
-        let host = unsafe { get_host(handle) };
-        let surf = unsafe { get_surface(surface) };
-        match host.session.begin_frame(surf, (width, height)) {
-            Ok(true) => {
-                host.frame_skipped = false;
-                1
-            }
-            Ok(false) => {
-                host.frame_skipped = true;
-                0
-            }
-            Err(e) => {
-                host.frame_skipped = true;
-                eprintln!("[neolang_gpu] frame begin failed: {e}");
-                0
+            if surface != 0 {
+                drop(unsafe { Box::from_raw(surface as usize as *mut Surface) });
             }
         }
-    }
-
+        fn neolang_gpu_frame_begin(handle: i64, surface: i64, width: u32, height: u32) -> i32 {
+            if surface == 0 { return 0; }
+            with_host(handle, 0, |h| {
+                let surf = unsafe { &mut *(surface as usize as *mut Surface) };
+                match h.session.begin_frame(surf, (width, height)) {
+                    Ok(true) => { h.frame_skipped = false; 1 }
+                    Ok(false) => { h.frame_skipped = true; 0 }
+                    Err(e) => { h.frame_skipped = true; eprintln!("[neolang_gpu] frame begin failed: {e}"); 0 }
+                }
+            })
+        }
         fn neolang_gpu_submit_begin(handle: i64) -> i32 {
-        if handle == 0 {
-            return 0;
+            with_host(handle, 0, |h| match h.session.begin_submit() {
+                Ok(()) => { h.frame_skipped = false; 1 }
+                Err(e) => { h.frame_skipped = true; eprintln!("[neolang_gpu] submit begin failed: {e}"); 0 }
+            })
         }
-        let host = unsafe { get_host(handle) };
-        match host.session.begin_submit() {
-            Ok(()) => {
-                host.frame_skipped = false;
-                1
-            }
-            Err(e) => {
-                host.frame_skipped = true;
-                eprintln!("[neolang_gpu] submit begin failed: {e}");
-                0
-            }
-        }
-    }
-
         fn neolang_gpu_frame_end(handle: i64) -> u64 {
-        if handle == 0 {
-            return 0;
+            with_host(handle, 0, |h| {
+                if h.frame_skipped {
+                    h.frame_skipped = false;
+                    return 0;
+                }
+                log_err("frame end", 0, h.session.end_frame())
+            })
         }
-        let host = unsafe { get_host(handle) };
-        if host.frame_skipped {
-            host.frame_skipped = false;
-            return 0;
-        }
-        match host.session.end_frame() {
-            Ok(ticket) => ticket,
-            Err(e) => {
-                eprintln!("[neolang_gpu] frame end failed: {e}");
-                0
-            }
-        }
-    }
-
         fn neolang_gpu_dispatch(
-        handle: i64,
-        shader_id: u32,
-        root_ptr: *const u8,
-        root_len: u64,
-        tx: u32,
-        ty: u32,
-        tz: u32,
-    ) {
-        if handle == 0 {
-            return;
-        }
-        let host = unsafe { get_host(handle) };
-        if host.frame_skipped {
-            return;
-        }
-        let bytes = if root_ptr.is_null() || root_len == 0 {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(root_ptr, root_len as usize) }
-        };
-        if let Err(e) = host
-            .session
-            .dispatch_bytes(Shader::from_raw(shader_id), bytes, [tx, ty, tz])
-        {
-            eprintln!("[neolang_gpu] dispatch failed: {e}");
-        }
-    }
-
-        fn neolang_gpu_barrier(handle: i64) {
-        if handle == 0 {
-            return;
-        }
-        let host = unsafe { get_host(handle) };
-        if host.frame_skipped {
-            return;
-        }
-        let _ = host.session.barrier();
-    }
-
-        fn neolang_gpu_render_begin_surface(
-        handle: i64,
-        do_clear: i32,
-        r: f32,
-        g: f32,
-        b: f32,
-        a: f32,
-    ) -> i32 {
-        if handle == 0 {
-            return 0;
-        }
-        let host = unsafe { get_host(handle) };
-        if host.frame_skipped {
-            return 0;
-        }
-        let clear = if do_clear != 0 { Some([r, g, b, a]) } else { None };
-        match host.session.begin_render_surface(clear) {
-            Ok(()) => 2,
-            Err(e) => {
-                eprintln!("[neolang_gpu] render_begin_surface failed: {e}");
-                0
-            }
-        }
-    }
-
-        fn neolang_gpu_render_begin_texture(
-        handle: i64,
-        tex_id: u32,
-        do_clear: i32,
-        r: f32,
-        g: f32,
-        b: f32,
-        a: f32,
-    ) -> i32 {
-        if handle == 0 {
-            return 0;
-        }
-        let host = unsafe { get_host(handle) };
-        if host.frame_skipped {
-            return 0;
-        }
-        let clear = if do_clear != 0 { Some([r, g, b, a]) } else { None };
-        match host.session.begin_render_texture(tex_id, clear) {
-            Ok(()) => 2,
-            Err(e) => {
-                eprintln!("[neolang_gpu] render_begin_texture failed: {e}");
-                0
-            }
-        }
-    }
-
-        fn neolang_gpu_render_end(handle: i64) {
-        if handle == 0 {
-            return;
-        }
-        let host = unsafe { get_host(handle) };
-        if host.frame_skipped {
-            return;
-        }
-        host.session.end_render();
-    }
-
-        fn neolang_gpu_draw(
-        handle: i64,
-        vs_id: u32,
-        fs_id: u32,
-        state_bits: u64,
-        root_ptr: *const u8,
-        root_len: u64,
-        first_vertex: u32,
-        vertex_count: u32,
-    ) {
-        if handle == 0 {
-            return;
-        }
-        let host = unsafe { get_host(handle) };
-        if host.frame_skipped {
-            return;
-        }
-        let bytes = if root_ptr.is_null() || root_len == 0 {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(root_ptr, root_len as usize) }
-        };
-        if let Err(e) = host.session.draw_bytes(
-            Shader::from_raw(vs_id),
-            Shader::from_raw(fs_id),
-            decode_draw_state(state_bits),
-            bytes,
-            first_vertex,
-            vertex_count,
-            1,
+            handle: i64, shader_id: u32, root_ptr: *const u8, root_len: u64, tx: u32, ty: u32, tz: u32,
         ) {
-            eprintln!("[neolang_gpu] draw failed: {e}");
+            with_active(handle, (), |s| {
+                log_err("dispatch", (), s.dispatch_bytes(Shader::from_raw(shader_id), opt_slice(root_ptr, root_len), [tx, ty, tz]));
+            });
         }
-    }
+        fn neolang_gpu_barrier(handle: i64) {
+            with_active(handle, (), |s| { let _ = s.barrier(); });
+        }
+        fn neolang_gpu_render_begin_surface(handle: i64, do_clear: i32, r: f32, g: f32, b: f32, a: f32) -> i32 {
+            let clear = (do_clear != 0).then_some([r, g, b, a]);
+            with_active(handle, 0, |s| log_err("render_begin_surface", 0, s.begin_render_surface(clear).map(|()| 2)))
+        }
+        fn neolang_gpu_render_begin_texture(handle: i64, tex_id: u32, do_clear: i32, r: f32, g: f32, b: f32, a: f32) -> i32 {
+            let clear = (do_clear != 0).then_some([r, g, b, a]);
+            with_active(handle, 0, |s| log_err("render_begin_texture", 0, s.begin_render_texture(tex_id, clear).map(|()| 2)))
+        }
+        fn neolang_gpu_render_end(handle: i64) {
+            with_active(handle, (), |s| s.end_render());
+        }
+        fn neolang_gpu_draw(
+            handle: i64, vs_id: u32, fs_id: u32, state_bits: u64,
+            root_ptr: *const u8, root_len: u64, first_vertex: u32, vertex_count: u32,
+        ) {
+            with_active(handle, (), |s| {
+                log_err("draw", (), s.draw_bytes(
+                    Shader::from_raw(vs_id),
+                    Shader::from_raw(fs_id),
+                    decode_draw_state(state_bits),
+                    opt_slice(root_ptr, root_len),
+                    first_vertex,
+                    vertex_count,
+                    1,
+                ));
+            });
+        }
     }
 }
 

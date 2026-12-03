@@ -1368,7 +1368,6 @@ fn main() -> i32:
 #[test]
 fn phase7_minwin_host_bindings_native_and_sandbox() {
     use neoc::driver::compile_file;
-    use neoc::runtime::resolve_extern_symbol;
     use std::path::Path;
 
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1417,43 +1416,47 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
         }
     }
 
-    // All 26 `std/window.neo` symbols resolve cleanly for JIT FFI.
-    for sym in [
-        "neolang_window_create",
-        "neolang_window_is_open",
-        "neolang_window_poll_events",
-        "neolang_window_present",
-        "neolang_window_present_rect",
-        "neolang_window_wait_for_vsync",
-        "neolang_window_scale_factor",
-        "neolang_window_width",
-        "neolang_window_height",
-        "neolang_window_scaled_width",
-        "neolang_window_scaled_height",
-        "neolang_window_framebuffer",
-        "neolang_window_clear",
-        "neolang_window_set_pixel",
-        "neolang_window_fill_rect",
-        "neolang_window_key_down",
-        "neolang_window_key_pressed",
-        "neolang_window_key_released",
-        "neolang_window_mouse_down",
-        "neolang_window_mouse_pressed",
-        "neolang_window_mouse_x",
-        "neolang_window_mouse_y",
-        "neolang_window_scroll_dx",
-        "neolang_window_scroll_dy",
-        "neolang_window_close",
-        "neolang_window_destroy",
-    ] {
-        assert!(
-            resolve_extern_symbol(sym).is_some(),
-            "missing JIT host binding for `{sym}`"
-        );
-    }
+    #[cfg(feature = "window")]
+    {
+        use neoc::runtime::resolve_extern_symbol;
 
-    // Live JIT execution of `extern:` calls to `neolang_window_*` with null handle (headless-safe).
-    let null_handle_src = r#"
+        // All 26 `std/window.neo` symbols resolve cleanly for JIT FFI.
+        for sym in [
+            "neolang_window_create",
+            "neolang_window_is_open",
+            "neolang_window_poll_events",
+            "neolang_window_present",
+            "neolang_window_present_rect",
+            "neolang_window_wait_for_vsync",
+            "neolang_window_scale_factor",
+            "neolang_window_width",
+            "neolang_window_height",
+            "neolang_window_scaled_width",
+            "neolang_window_scaled_height",
+            "neolang_window_framebuffer",
+            "neolang_window_clear",
+            "neolang_window_set_pixel",
+            "neolang_window_fill_rect",
+            "neolang_window_key_down",
+            "neolang_window_key_pressed",
+            "neolang_window_key_released",
+            "neolang_window_mouse_down",
+            "neolang_window_mouse_pressed",
+            "neolang_window_mouse_x",
+            "neolang_window_mouse_y",
+            "neolang_window_scroll_dx",
+            "neolang_window_scroll_dy",
+            "neolang_window_close",
+            "neolang_window_destroy",
+        ] {
+            assert!(
+                resolve_extern_symbol(sym).is_some(),
+                "missing JIT host binding for `{sym}`"
+            );
+        }
+
+        // Live JIT execution of `extern:` calls to `neolang_window_*` with null handle (headless-safe).
+        let null_handle_src = r#"
 extern:
     fn neolang_window_is_open(handle: i64) -> i32
     fn neolang_window_width(handle: i64) -> i32
@@ -1473,15 +1476,16 @@ fn main() -> i32:
     # a=0, b=0, c=1, d=-1 => 10*c - d = 11
     return a + b + 10 * c - d
 "#;
-    let res = run_jit_i32(
-        null_handle_src,
-        CompileOptions {
-            profile: CompileProfile::Native,
-            ..CompileOptions::default()
-        },
-    )
-    .expect("JIT null-handle window extern test");
-    assert_eq!(res, 11);
+        let res = run_jit_i32(
+            null_handle_src,
+            CompileOptions {
+                profile: CompileProfile::Native,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("JIT null-handle window extern test");
+        assert_eq!(res, 11);
+    }
 }
 
 #[test]

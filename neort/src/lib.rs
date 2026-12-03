@@ -44,6 +44,18 @@ extern "C" fn rt_gpu_feature_disabled() -> ! {
     std::process::abort();
 }
 
+unsafe extern "C" {
+    fn sin(x: f64) -> f64;
+    fn cos(x: f64) -> f64;
+    fn tan(x: f64) -> f64;
+    fn asin(x: f64) -> f64;
+    fn acos(x: f64) -> f64;
+    fn atan(x: f64) -> f64;
+    fn atan2(y: f64, x: f64) -> f64;
+    fn sqrt(x: f64) -> f64;
+    fn pow(x: f64, y: f64) -> f64;
+}
+
 macro_rules! define_runtime_fns {
     ($(
         $variant:ident => $sym_name:ident : $addr_expr:expr
@@ -170,22 +182,21 @@ define_runtime_fns! {
     PrintNewline        => rt_print_newline         : rt_print_newline as *const () as usize,
     PrintSpace          => rt_print_space           : rt_print_space as *const () as usize,
 
-    // Math intrinsics
-    MathSin             => rt_sin                   : rt_sin as *const () as usize,
-    MathCos             => rt_cos                   : rt_cos as *const () as usize,
-    MathTan             => rt_tan                   : rt_tan as *const () as usize,
-    MathAsin            => rt_asin                  : rt_asin as *const () as usize,
-    MathAcos            => rt_acos                  : rt_acos as *const () as usize,
-    MathAtan            => rt_atan                  : rt_atan as *const () as usize,
-    MathAtan2           => rt_atan2                 : rt_atan2 as *const () as usize,
-    MathSqrt            => rt_sqrt                  : rt_sqrt as *const () as usize,
-    MathPow             => rt_pow                   : rt_pow as *const () as usize,
+    // Math intrinsics (bound directly to C libm / libSystem — zero wrapper code)
+    MathSin             => sin                      : sin as *const () as usize,
+    MathCos             => cos                      : cos as *const () as usize,
+    MathTan             => tan                      : tan as *const () as usize,
+    MathAsin            => asin                     : asin as *const () as usize,
+    MathAcos            => acos                     : acos as *const () as usize,
+    MathAtan            => atan                     : atan as *const () as usize,
+    MathAtan2           => atan2                    : atan2 as *const () as usize,
+    MathSqrt            => sqrt                     : sqrt as *const () as usize,
+    MathPow             => pow                      : pow as *const () as usize,
 
     // Traps & Assertions
     TrapBounds          => rt_trap_bounds           : rt_trap_bounds as *const () as usize,
     TrapDivZero         => rt_trap_div_zero         : rt_trap_div_zero as *const () as usize,
     TrapOverflow        => rt_trap_overflow         : rt_trap_overflow as *const () as usize,
-    AssertMsgBegin      => rt_assert_msg_begin      : rt_assert_msg_begin as *const () as usize,
     AssertFailBool      => rt_assert_fail_bool      : rt_assert_fail_bool as *const () as usize,
     AssertFailCmp       => rt_assert_fail_cmp       : rt_assert_fail_cmp as *const () as usize,
     DebugPrint          => rt_debug_print           : rt_debug_print as *const () as usize,

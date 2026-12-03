@@ -841,7 +841,7 @@ pub extern "C" fn rt_print_fmt_i64(spec_ptr: *const u8, spec_len: u64, v: i64) {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
     };
     let s = format_i64_spec(spec, v);
-    emit_print_piece(&s);
+    emit_print(format_args!("{s}"));
 }
 
 /// Formats a float with a Neolang `%` specifier (`%.2`, etc.).
@@ -851,7 +851,7 @@ pub extern "C" fn rt_print_fmt_f64(spec_ptr: *const u8, spec_len: u64, v: f64) {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
     };
     let s = format_f64_spec(spec, v);
-    emit_print_piece(&s);
+    emit_print(format_args!("{s}"));
 }
 
 pub fn format_i64_spec(spec: &str, v: i64) -> String {
@@ -887,67 +887,30 @@ pub fn format_f64_spec(spec: &str, v: f64) -> String {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_i64(v: i64) {
-    emit_print_fmt(format_args!("{v}"));
+    emit_print(format_args!("{v}"));
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_f64(v: f64) {
-    emit_print_fmt(format_args!("{v}"));
+    emit_print(format_args!("{v}"));
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_bool(v: u8) {
-    emit_print_piece(if v != 0 { "true" } else { "false" });
+    emit_print(format_args!("{}", if v != 0 { "true" } else { "false" }));
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
     unsafe {
         let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize));
-        emit_print_piece(s);
+        emit_print(format_args!("{s}"));
     }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_newline() {
-    emit_print_piece("\n");
+    emit_print(format_args!("\n"));
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_space() {
-    emit_print_piece(" ");
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_sin(x: f64) -> f64 {
-    x.sin()
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_cos(x: f64) -> f64 {
-    x.cos()
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_tan(x: f64) -> f64 {
-    x.tan()
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_asin(x: f64) -> f64 {
-    x.asin()
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_acos(x: f64) -> f64 {
-    x.acos()
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atan(x: f64) -> f64 {
-    x.atan()
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atan2(y: f64, x: f64) -> f64 {
-    y.atan2(x)
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_sqrt(x: f64) -> f64 {
-    x.sqrt()
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_pow(x: f64, y: f64) -> f64 {
-    x.powf(y)
+    emit_print(format_args!(" "));
 }
 
 #[unsafe(no_mangle)]
@@ -974,34 +937,12 @@ pub extern "C" fn rt_trap_overflow() -> ! {
 use std::cell::{Cell, RefCell};
 
 thread_local! {
-    static ASSERT_MSG_CAPTURING: Cell<bool> = const { Cell::new(false) };
-    static ASSERT_MSG_BUF: RefCell<String> = const { RefCell::new(String::new()) };
     static FMT_CAPTURE_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static TEST_JMP_BUF: Cell<*mut u8> = const { Cell::new(std::ptr::null_mut()) };
     static TEST_FAILURE_MSG: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-fn emit_print_piece(s: &str) {
-    let captured = FMT_CAPTURE_STACK.with(|st| {
-        let mut st = st.borrow_mut();
-        if let Some(top) = st.last_mut() {
-            top.push_str(s);
-            true
-        } else {
-            false
-        }
-    });
-    if captured {
-        return;
-    }
-    if ASSERT_MSG_CAPTURING.with(|c| c.get()) {
-        ASSERT_MSG_BUF.with(|b| b.borrow_mut().push_str(s));
-    } else {
-        print!("{s}");
-    }
-}
-
-fn emit_print_fmt(args: std::fmt::Arguments<'_>) {
+fn emit_print(args: std::fmt::Arguments<'_>) {
     let captured = FMT_CAPTURE_STACK.with(|st| {
         let mut st = st.borrow_mut();
         if let Some(top) = st.last_mut() {
@@ -1012,15 +953,7 @@ fn emit_print_fmt(args: std::fmt::Arguments<'_>) {
             false
         }
     });
-    if captured {
-        return;
-    }
-    if ASSERT_MSG_CAPTURING.with(|c| c.get()) {
-        use std::fmt::Write;
-        ASSERT_MSG_BUF.with(|b| {
-            let _ = b.borrow_mut().write_fmt(args);
-        });
-    } else {
+    if !captured {
         print!("{args}");
     }
 }
@@ -1128,7 +1061,7 @@ unsafe extern "C" {
 struct TestJmpBuf([u64; 64]);
 
 fn fail_active_test_or_panic(msg: String) -> ! {
-    ASSERT_MSG_CAPTURING.with(|c| c.set(false));
+    FMT_CAPTURE_STACK.with(|st| st.borrow_mut().clear());
     #[cfg(any(unix, windows))]
     {
         let jmp = TEST_JMP_BUF.with(|c| c.get());
@@ -1149,8 +1082,7 @@ fn fail_active_test_or_panic(msg: String) -> ! {
 /// checks the tag byte (`0 = Ok`, `1 = Err`).
 pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Result<(), String> {
     TEST_FAILURE_MSG.with(|f| *f.borrow_mut() = None);
-    ASSERT_MSG_CAPTURING.with(|c| c.set(false));
-    ASSERT_MSG_BUF.with(|b| b.borrow_mut().clear());
+    FMT_CAPTURE_STACK.with(|st| st.borrow_mut().clear());
 
     let mut jmp_buf = TestJmpBuf([0u64; 64]);
     let jmp_ptr = jmp_buf.0.as_mut_ptr() as *mut u8;
@@ -1189,7 +1121,7 @@ pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Resul
     }
 
     TEST_JMP_BUF.with(|c| c.set(prev_jmp));
-    ASSERT_MSG_CAPTURING.with(|c| c.set(false));
+    FMT_CAPTURE_STACK.with(|st| st.borrow_mut().clear());
 
     if let Some(msg) = TEST_FAILURE_MSG.with(|f| f.borrow_mut().take()) {
         return Err(msg);
@@ -1202,100 +1134,41 @@ pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Resul
     Ok(())
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_assert_msg_begin() {
-    ASSERT_MSG_BUF.with(|b| b.borrow_mut().clear());
-    ASSERT_MSG_CAPTURING.with(|c| c.set(true));
-}
-
 fn take_assert_msg() -> String {
-    ASSERT_MSG_CAPTURING.with(|c| c.set(false));
-    ASSERT_MSG_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()))
+    FMT_CAPTURE_STACK.with(|st| st.borrow_mut().pop()).unwrap_or_default()
 }
 
-struct MetaReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
+struct MetaReader<'a>(&'a [u8]);
 
 impl<'a> MetaReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.0.split_at_checked(n)?;
+        self.0 = tail;
+        Some(head)
     }
     fn read_u8(&mut self) -> u8 {
-        if self.pos < self.bytes.len() {
-            let v = self.bytes[self.pos];
-            self.pos += 1;
-            v
-        } else {
-            0
-        }
+        self.take(1).map_or(0, |b| b[0])
     }
     fn read_u32(&mut self) -> u32 {
-        if self.pos + 4 <= self.bytes.len() {
-            let v = u32::from_le_bytes(self.bytes[self.pos..self.pos + 4].try_into().unwrap());
-            self.pos += 4;
-            v
-        } else {
-            0
-        }
+        self.take(4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
     }
     fn read_i64(&mut self) -> i64 {
-        if self.pos + 8 <= self.bytes.len() {
-            let v = i64::from_le_bytes(self.bytes[self.pos..self.pos + 8].try_into().unwrap());
-            self.pos += 8;
-            v
-        } else {
-            0
-        }
+        self.take(8).map_or(0, |b| i64::from_le_bytes(b.try_into().unwrap()))
     }
     fn read_str(&mut self) -> &'a str {
         let len = self.read_u32() as usize;
-        if self.pos + len <= self.bytes.len() {
-            let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + len]).unwrap_or("");
-            self.pos += len;
-            s
-        } else {
-            ""
-        }
+        self.take(len).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("")
     }
 }
 
 #[derive(Clone, Debug)]
 enum AssertTypeDesc {
-    I8,
-    I16,
-    I32,
-    I64,
-    U8,
-    U16,
-    U32,
-    U64,
-    F32,
-    F64,
-    Bool,
-    Str,
-    Struct {
-        name: String,
-        fields: Vec<(String, u32, AssertTypeDesc)>,
-    },
-    Enum {
-        name: String,
-        tag_size: u8,
-        variants: Vec<(String, i64)>,
-    },
-    Slice {
-        elem_size: u32,
-        elem: Box<AssertTypeDesc>,
-    },
-    Array {
-        len: u32,
-        elem_size: u32,
-        elem: Box<AssertTypeDesc>,
-    },
-    Unknown {
-        size: u32,
-    },
+    I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Str,
+    Struct { name: String, fields: Vec<(String, u32, AssertTypeDesc)> },
+    Enum { name: String, tag_size: u8, variants: Vec<(String, i64)> },
+    Slice { elem_size: u32, elem: Box<AssertTypeDesc> },
+    Array { len: u32, elem_size: u32, elem: Box<AssertTypeDesc> },
+    Unknown { size: u32 },
 }
 
 fn decode_type_desc(r: &mut MetaReader<'_>) -> AssertTypeDesc {
@@ -1312,53 +1185,29 @@ fn decode_type_desc(r: &mut MetaReader<'_>) -> AssertTypeDesc {
         9 => AssertTypeDesc::F64,
         10 => AssertTypeDesc::Bool,
         11 => AssertTypeDesc::Str,
-        12 => {
-            let name = r.read_str().to_string();
-            let n = r.read_u32() as usize;
-            let mut fields = Vec::with_capacity(n);
-            for _ in 0..n {
-                let fname = r.read_str().to_string();
-                let off = r.read_u32();
-                let fdesc = decode_type_desc(r);
-                fields.push((fname, off, fdesc));
-            }
-            AssertTypeDesc::Struct { name, fields }
-        }
-        13 => {
-            let name = r.read_str().to_string();
-            let tag_size = r.read_u8();
-            let n = r.read_u32() as usize;
-            let mut variants = Vec::with_capacity(n);
-            for _ in 0..n {
-                let vname = r.read_str().to_string();
-                let tag = r.read_i64();
-                variants.push((vname, tag));
-            }
-            AssertTypeDesc::Enum {
-                name,
-                tag_size,
-                variants,
-            }
-        }
-        14 => {
-            let elem_size = r.read_u32();
-            let elem = Box::new(decode_type_desc(r));
-            AssertTypeDesc::Slice { elem_size, elem }
-        }
-        15 => {
-            let len = r.read_u32();
-            let elem_size = r.read_u32();
-            let elem = Box::new(decode_type_desc(r));
-            AssertTypeDesc::Array {
-                len,
-                elem_size,
-                elem,
-            }
-        }
-        _ => {
-            let size = r.read_u32();
-            AssertTypeDesc::Unknown { size }
-        }
+        12 => AssertTypeDesc::Struct {
+            name: r.read_str().to_string(),
+            fields: (0..r.read_u32())
+                .map(|_| (r.read_str().to_string(), r.read_u32(), decode_type_desc(r)))
+                .collect(),
+        },
+        13 => AssertTypeDesc::Enum {
+            name: r.read_str().to_string(),
+            tag_size: r.read_u8(),
+            variants: (0..r.read_u32())
+                .map(|_| (r.read_str().to_string(), r.read_i64()))
+                .collect(),
+        },
+        14 => AssertTypeDesc::Slice {
+            elem_size: r.read_u32(),
+            elem: Box::new(decode_type_desc(r)),
+        },
+        15 => AssertTypeDesc::Array {
+            len: r.read_u32(),
+            elem_size: r.read_u32(),
+            elem: Box::new(decode_type_desc(r)),
+        },
+        _ => AssertTypeDesc::Unknown { size: r.read_u32() },
     }
 }
 
@@ -1486,7 +1335,7 @@ unsafe fn read_numeric_diff(desc: &AssertTypeDesc, lp: *const u8, rp: *const u8)
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_debug_print(meta_ptr: *const u8, meta_len: u64, val_ptr: *const u8) {
     let bytes = unsafe { std::slice::from_raw_parts(meta_ptr, meta_len as usize) };
-    let mut r = MetaReader::new(bytes);
+    let mut r = MetaReader(bytes);
     let loc = r.read_str();
     let expr_src = r.read_str();
     let desc = decode_type_desc(&mut r);
@@ -1498,7 +1347,7 @@ pub extern "C" fn rt_debug_print(meta_ptr: *const u8, meta_len: u64, val_ptr: *c
 pub extern "C" fn rt_assert_fail_bool(meta_ptr: *const u8, meta_len: u64) -> ! {
     let custom_msg = take_assert_msg();
     let bytes = unsafe { std::slice::from_raw_parts(meta_ptr, meta_len as usize) };
-    let mut r = MetaReader::new(bytes);
+    let mut r = MetaReader(bytes);
     let loc = r.read_str();
     let expr_src = r.read_str();
 
@@ -1518,7 +1367,7 @@ pub extern "C" fn rt_assert_fail_cmp(
 ) -> ! {
     let custom_msg = take_assert_msg();
     let bytes = unsafe { std::slice::from_raw_parts(meta_ptr, meta_len as usize) };
-    let mut r = MetaReader::new(bytes);
+    let mut r = MetaReader(bytes);
     let loc = r.read_str();
     let expr_src = r.read_str();
     let op_str = r.read_str();

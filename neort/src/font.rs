@@ -22,8 +22,12 @@ mod imp {
     }
 
     #[inline(always)]
-    unsafe fn get_font<'a>(handle: i64) -> &'a FontData {
-        unsafe { &*(handle as usize as *const FontData) }
+    fn with_face<T>(handle: i64, default: T, f: impl FnOnce(&Face<'_>) -> T) -> T {
+        if handle == 0 {
+            return default;
+        }
+        let font = unsafe { &*(handle as usize as *const FontData) };
+        Face::parse(&font.bytes, font.face_index).map(|face| f(&face)).unwrap_or(default)
     }
 
     struct FlatQuadBuilder {
@@ -117,275 +121,126 @@ mod imp {
         }
     }
 
-        crate::export_rt! {
+    crate::export_rt! {
         resolve_font_symbol;
 
         fn neolang_font_load_file(path_ptr: *const u8, path_len: i64) -> i64 {
-        if path_ptr.is_null() || path_len <= 0 {
-            return 0;
+            if path_ptr.is_null() || path_len <= 0 { return 0; }
+            let Ok(path_str) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path_ptr, path_len as usize) }) else { return 0; };
+            let Ok(bytes) = std::fs::read(path_str).map(Vec::into_boxed_slice) else { return 0; };
+            let Ok(face) = Face::parse(&bytes, 0) else { return 0; };
+            let data = Box::new(FontData {
+                units_per_em: face.units_per_em() as i32,
+                ascender: face.ascender() as i32,
+                descender: face.descender() as i32,
+                line_gap: face.line_gap() as i32,
+                bytes,
+                face_index: 0,
+            });
+            Box::into_raw(data) as usize as i64
         }
-        let path_str = unsafe {
-            let slice = std::slice::from_raw_parts(path_ptr, path_len as usize);
-            match std::str::from_utf8(slice) {
-                Ok(s) => s,
-                Err(_) => return 0,
-            }
-        };
-        let bytes = match std::fs::read(path_str) {
-            Ok(b) => b.into_boxed_slice(),
-            Err(_) => return 0,
-        };
-        let face = match Face::parse(&bytes, 0) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        let units_per_em = face.units_per_em() as i32;
-        let ascender = face.ascender() as i32;
-        let descender = face.descender() as i32;
-        let line_gap = face.line_gap() as i32;
-        let data = Box::new(FontData {
-            bytes,
-            face_index: 0,
-            units_per_em,
-            ascender,
-            descender,
-            line_gap,
-        });
-        Box::into_raw(data) as usize as i64
-    }
-
         fn neolang_font_destroy(handle: i64) {
-        if handle == 0 {
-            return;
+            if handle != 0 {
+                drop(unsafe { Box::from_raw(handle as usize as *mut FontData) });
+            }
         }
-        unsafe {
-            drop(Box::from_raw(handle as usize as *mut FontData));
-        }
-    }
-
         fn neolang_font_metrics(handle: i64, out_metrics: *mut i32) -> i32 {
-        if handle == 0 || out_metrics.is_null() {
-            return 0;
-        }
-        let font = unsafe { get_font(handle) };
-        unsafe {
-            *out_metrics.add(0) = font.units_per_em;
-            *out_metrics.add(1) = font.ascender;
-            *out_metrics.add(2) = font.descender;
-            *out_metrics.add(3) = font.line_gap;
-        }
-        1
-    }
-
-        fn neolang_font_glyph_id(handle: i64, codepoint: u32) -> u32 {
-        if handle == 0 {
-            return 0;
-        }
-        let ch = match char::from_u32(codepoint) {
-            Some(c) => c,
-            None => return 0,
-        };
-        let font = unsafe { get_font(handle) };
-        let face = match Face::parse(&font.bytes, font.face_index) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        match face.glyph_index(ch) {
-            Some(gid) => gid.0 as u32,
-            None => 0,
-        }
-    }
-
-        fn neolang_font_glyph_metrics(
-        handle: i64,
-        gid: u32,
-        out_metrics: *mut i32,
-    ) -> i32 {
-        if handle == 0 || out_metrics.is_null() {
-            return 0;
-        }
-        let font = unsafe { get_font(handle) };
-        let face = match Face::parse(&font.bytes, font.face_index) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        let glyph = GlyphId(gid as u16);
-        let adv = face.glyph_hor_advance(glyph).unwrap_or(0) as i32;
-        let lsb = face.glyph_hor_side_bearing(glyph).unwrap_or(0) as i32;
-        let (x0, y0, x1, y1, has_outline) = match face.glyph_bounding_box(glyph) {
-            Some(bb) => (
-                bb.x_min as i32,
-                bb.y_min as i32,
-                bb.x_max as i32,
-                bb.y_max as i32,
-                1,
-            ),
-            None => (0, 0, 0, 0, 0),
-        };
-        unsafe {
-            *out_metrics.add(0) = adv;
-            *out_metrics.add(1) = lsb;
-            *out_metrics.add(2) = x0;
-            *out_metrics.add(3) = y0;
-            *out_metrics.add(4) = x1;
-            *out_metrics.add(5) = y1;
-        }
-        has_outline
-    }
-
-        fn neolang_font_kerning(handle: i64, left_gid: u32, right_gid: u32) -> i32 {
-        if handle == 0 {
-            return 0;
-        }
-        let font = unsafe { get_font(handle) };
-        let face = match Face::parse(&font.bytes, font.face_index) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        let kern = match face.tables().kern {
-            Some(k) => k,
-            None => return 0,
-        };
-        let l = GlyphId(left_gid as u16);
-        let r = GlyphId(right_gid as u16);
-        for subtable in kern.subtables {
-            if subtable.horizontal && !subtable.variable {
-                if let Some(val) = subtable.glyphs_kerning(l, r) {
-                    return val as i32;
-                }
-            }
-        }
-        0
-    }
-
-    /// Populates `out_gids[0..128]` for ASCII codepoints in a single `Face::parse`.
-    /// Returns 1 if the font has a horizontal non-variable `kern` table, else 0.
-        fn neolang_font_fill_ascii_gids(handle: i64, out_gids: *mut u32) -> i32 {
-        if handle == 0 || out_gids.is_null() {
-            return 0;
-        }
-        let font = unsafe { get_font(handle) };
-        let face = match Face::parse(&font.bytes, font.face_index) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        for cp in 0u32..128u32 {
-            let gid = char::from_u32(cp)
-                .and_then(|c| face.glyph_index(c))
-                .map(|g| g.0 as u32)
-                .unwrap_or(0);
+            if handle == 0 || out_metrics.is_null() { return 0; }
+            let font = unsafe { &*(handle as usize as *const FontData) };
             unsafe {
-                *out_gids.add(cp as usize) = gid;
+                out_metrics.add(0).write(font.units_per_em);
+                out_metrics.add(1).write(font.ascender);
+                out_metrics.add(2).write(font.descender);
+                out_metrics.add(3).write(font.line_gap);
             }
+            1
         }
-        if let Some(kern) = face.tables().kern {
-            for subtable in kern.subtables {
-                if subtable.horizontal && !subtable.variable {
-                    return 1;
-                }
-            }
+        fn neolang_font_glyph_id(handle: i64, codepoint: u32) -> u32 {
+            let Some(ch) = char::from_u32(codepoint) else { return 0; };
+            with_face(handle, 0, |face| face.glyph_index(ch).map(|g| g.0 as u32).unwrap_or(0))
         }
-        0
-    }
-
-    /// Populates a flat `128 * 128` `i32` kerning table for ASCII glyph IDs in one `Face::parse`.
-        fn neolang_font_fill_ascii_kern(
-        handle: i64,
-        ascii_gids: *const u32,
-        out_kern: *mut i32,
-    ) -> i32 {
-        if handle == 0 || ascii_gids.is_null() || out_kern.is_null() {
-            return 0;
-        }
-        let font = unsafe { get_font(handle) };
-        let face = match Face::parse(&font.bytes, font.face_index) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        let kern = match face.tables().kern {
-            Some(k) => k,
-            None => return 0,
-        };
-        let gids = unsafe { std::slice::from_raw_parts(ascii_gids, 128) };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_kern, 128 * 128) };
-        out.fill(0);
-        for subtable in kern.subtables {
-            if subtable.horizontal && !subtable.variable {
-                for l in 0..128usize {
-                    let lg = gids[l];
-                    if lg == 0 {
-                        continue;
+        fn neolang_font_glyph_metrics(handle: i64, gid: u32, out_metrics: *mut i32) -> i32 {
+            if out_metrics.is_null() { return 0; }
+            with_face(handle, 0, |face| {
+                let glyph = GlyphId(gid as u16);
+                let adv = face.glyph_hor_advance(glyph).unwrap_or(0) as i32;
+                let lsb = face.glyph_hor_side_bearing(glyph).unwrap_or(0) as i32;
+                let (x0, y0, x1, y1, has_outline) = face.glyph_bounding_box(glyph)
+                    .map(|bb| (bb.x_min as i32, bb.y_min as i32, bb.x_max as i32, bb.y_max as i32, 1))
+                    .unwrap_or((0, 0, 0, 0, 0));
+                unsafe {
+                    for (i, v) in [adv, lsb, x0, y0, x1, y1].into_iter().enumerate() {
+                        out_metrics.add(i).write(v);
                     }
+                }
+                has_outline
+            })
+        }
+        fn neolang_font_kerning(handle: i64, left_gid: u32, right_gid: u32) -> i32 {
+            with_face(handle, 0, |face| {
+                let Some(kern) = face.tables().kern else { return 0; };
+                let (l, r) = (GlyphId(left_gid as u16), GlyphId(right_gid as u16));
+                kern.subtables.into_iter()
+                    .filter(|s| s.horizontal && !s.variable)
+                    .find_map(|s| s.glyphs_kerning(l, r))
+                    .map(|v| v as i32)
+                    .unwrap_or(0)
+            })
+        }
+        /// Populates `out_gids[0..128]` for ASCII codepoints in a single `Face::parse`.
+        /// Returns 1 if the font has a horizontal non-variable `kern` table, else 0.
+        fn neolang_font_fill_ascii_gids(handle: i64, out_gids: *mut u32) -> i32 {
+            if out_gids.is_null() { return 0; }
+            with_face(handle, 0, |face| {
+                for cp in 0u32..128u32 {
+                    let gid = char::from_u32(cp).and_then(|c| face.glyph_index(c)).map(|g| g.0 as u32).unwrap_or(0);
+                    unsafe { out_gids.add(cp as usize).write(gid); }
+                }
+                i32::from(face.tables().kern.is_some_and(|k| k.subtables.into_iter().any(|s| s.horizontal && !s.variable)))
+            })
+        }
+        /// Populates a flat `128 * 128` `i32` kerning table for ASCII glyph IDs in one `Face::parse`.
+        fn neolang_font_fill_ascii_kern(handle: i64, ascii_gids: *const u32, out_kern: *mut i32) -> i32 {
+            if ascii_gids.is_null() || out_kern.is_null() { return 0; }
+            with_face(handle, 0, |face| {
+                let Some(kern) = face.tables().kern else { return 0; };
+                let Some(sub) = kern.subtables.into_iter().find(|s| s.horizontal && !s.variable) else { return 0; };
+                let gids = unsafe { std::slice::from_raw_parts(ascii_gids, 128) };
+                let out = unsafe { std::slice::from_raw_parts_mut(out_kern, 128 * 128) };
+                out.fill(0);
+                for (l, &lg) in gids.iter().enumerate() {
+                    if lg == 0 { continue; }
                     let lgid = GlyphId(lg as u16);
-                    let row = l * 128;
-                    for r in 0..128usize {
-                        let rg = gids[r];
-                        if rg == 0 {
-                            continue;
-                        }
-                        if let Some(val) = subtable.glyphs_kerning(lgid, GlyphId(rg as u16)) {
-                            out[row + r] = val as i32;
+                    for (r, &rg) in gids.iter().enumerate() {
+                        if rg != 0 {
+                            if let Some(val) = sub.glyphs_kerning(lgid, GlyphId(rg as u16)) {
+                                out[l * 128 + r] = val as i32;
+                            }
                         }
                     }
                 }
-                return 1;
-            }
+                1
+            })
         }
-        0
-    }
-
         fn neolang_font_glyph_outline(
-        handle: i64,
-        gid: u32,
-        x0: *mut f32,
-        y0: *mut f32,
-        cx: *mut f32,
-        cy: *mut f32,
-        x1: *mut f32,
-        y1: *mut f32,
-        cap: i32,
-    ) -> i32 {
-        if handle == 0 || cap < 0 {
-            return 0;
+            handle: i64, gid: u32,
+            x0: *mut f32, y0: *mut f32, cx: *mut f32, cy: *mut f32, x1: *mut f32, y1: *mut f32,
+            cap: i32,
+        ) -> i32 {
+            if cap < 0 { return 0; }
+            with_face(handle, 0, |face| {
+                let has_ptrs = !x0.is_null() && !y0.is_null() && !cx.is_null() && !cy.is_null() && !x1.is_null() && !y1.is_null();
+                let mut builder = FlatQuadBuilder {
+                    x0, y0, cx, cy, x1, y1,
+                    cap: if has_ptrs { cap as usize } else { 0 },
+                    count: 0, start_x: 0.0, start_y: 0.0, cur_x: 0.0, cur_y: 0.0, in_contour: false,
+                };
+                if face.outline_glyph(GlyphId(gid as u16), &mut builder).is_none() {
+                    return 0;
+                }
+                if builder.count > builder.cap { -(builder.count as i32) } else { builder.count as i32 }
+            })
         }
-        let font = unsafe { get_font(handle) };
-        let face = match Face::parse(&font.bytes, font.face_index) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        let has_ptrs = !x0.is_null()
-            && !y0.is_null()
-            && !cx.is_null()
-            && !cy.is_null()
-            && !x1.is_null()
-            && !y1.is_null();
-        let mut builder = FlatQuadBuilder {
-            x0,
-            y0,
-            cx,
-            cy,
-            x1,
-            y1,
-            cap: if has_ptrs { cap as usize } else { 0 },
-            count: 0,
-            start_x: 0.0,
-            start_y: 0.0,
-            cur_x: 0.0,
-            cur_y: 0.0,
-            in_contour: false,
-        };
-        if face
-            .outline_glyph(GlyphId(gid as u16), &mut builder)
-            .is_none()
-        {
-            return 0;
-        }
-        if builder.count > builder.cap {
-            -(builder.count as i32)
-        } else {
-            builder.count as i32
-        }
-    }
     }
 }
 
