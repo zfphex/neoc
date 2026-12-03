@@ -14,23 +14,28 @@ use window
 use font
 use font_renderer
 
-fn load_system_font() -> Font:
-    f0 = font_load("C:/Windows/Fonts/segoeui.ttf")
-    if font_is_valid(f0):
-        return f0
-    f1 = font_load("C:/Windows/Fonts/arial.ttf")
-    if font_is_valid(f1):
-        return f1
-    f2 = font_load("C:/Windows/Fonts/consola.ttf")
-    if font_is_valid(f2):
-        return f2
-    f3 = font_load("/System/Library/Fonts/SFNS.ttf")
-    if font_is_valid(f3):
-        return f3
-    f4 = font_load("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
-    if font_is_valid(f4):
-        return f4
-    return Font(handle: 0)
+fn load_system_font() -> Result[Font, str]:
+    paths: [str, 10] = [
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/consola.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Geneva.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf"
+    ]
+    loop path in paths:
+        f = font_load(path)
+        if font_is_valid(f):
+            gid_a = font_glyph_id(f, 65)
+            gm = font_glyph_metrics(f, gid_a)
+            if gm.has_outline:
+                return Result.Ok(f)
+            font_destroy(f)
+    return Result.Err("could not load any usable system font")
 
 # Fast SIMD horizontal fill for background panels & loupe borders
 fn fill_rect_simd(mut fb: mut [u32], fb_w: i32, fb_h: i32, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
@@ -186,10 +191,12 @@ fn render_column(
     font_push_text(r, "linear-light gamma 2.0 per-channel blending with stem boost.", x0, y, body_size, fg)
 
 fn main() -> i32:
-    f = load_system_font()
-    if !font_is_valid(f):
-        print("Error: could not load any system TTF font.")
-        return 1
+    f = match load_system_font():
+        Result.Ok(loaded):
+            loaded
+        Result.Err(err):
+            print("Error:", err)
+            return 1
 
     mut renderer = font_renderer_create(f)
     if !verify_renderer(renderer):
