@@ -1,0 +1,875 @@
+# ==============================================================================
+# SIMD-Optimised, Data-Oriented Subpixel Font Renderer (ClearType / DirectWrite)
+# Reusable module (`use font_renderer`) backed by `std/font` (`ttf-parser`).
+#
+# Pipeline:
+#   1. Zero-FFI steady-state layout via preloaded ASCII glyph-ID & kern tables
+#   2. Flat SoA quadratic outline extraction (zero per-glyph heap allocs)
+#   3. 3x horizontal subpixel transform + SIMD quadratic Bezier flattening
+#   4. Analytic signed-area scanline coverage integration
+#   5. L1-resident single-row SIMD 5-tap energy-conserving ClearType FIR filter
+#   6. 512x512 4-byte-aligned RGB subpixel shelf atlas + flat open-addressed cache
+#   7. Batched SoA text layout (`Table[GlyphDraw]`) + hoisted per-glyph SIMD blend
+# ==============================================================================
+
+use font
+
+const SUBPIXEL_RGB: i32 = 0
+const SUBPIXEL_BGR: i32 = 1
+const SUBPIXEL_GRAY: i32 = 2
+
+const ATLAS_W: i32 = 512
+const ATLAS_H: i32 = 512
+const ATLAS_PIXELS: i32 = 262144
+
+const CACHE_CAP: i32 = 4096
+const CACHE_MAX_LOAD: i32 = 2800
+const CACHE_MASK: u64 = 4095
+
+const SUBPIXEL_PHASES: i32 = 3
+const SUBPIXEL_PAD: i32 = 2
+
+# ClearType / DirectWrite style 5-tap symmetric FIR filter (sums to 1.0)
+const FIR_W0: f32 = 0.36
+const FIR_W1: f32 = 0.24
+const FIR_W2: f32 = 0.08
+
+struct AtlasGlyph:
+    atlas_x: i32 = 0
+    atlas_y: i32 = 0
+    width: i32 = 0
+    height: i32 = 0
+    bearing_x: i32 = 0
+    bearing_y: i32 = 0
+    advance: f32 = 0.0
+
+struct GlyphDraw:
+    dst_x: i32 = 0
+    dst_y: i32 = 0
+    atlas_x: i32 = 0
+    atlas_y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    color: u32 = 0xFFFFFFFF
+
+struct FontRenderer:
+    font: Font
+    metrics: FontMetrics
+    # Preloaded ASCII fast tables (eliminates per-character FFI in steady state)
+    ascii_gid: Vec[u32]
+    ascii_kern: Vec[i16]
+    has_kern: bool = false
+    # 512x512 RGB subpixel shelf atlas (1 MB, 0x00RRGGBB per texel)
+    atlas: Vec[u32]
+    atlas_x: i32 = 1
+    atlas_y: i32 = 1
+    shelf_h: i32 = 0
+    glyphs: Table[AtlasGlyph]
+    cache_keys: Vec[u64]
+    cache_vals: Vec[i32]
+    # Reusable SoA curve scratch buffers (font units -> subpixel space)
+    q_x0: Vec[f32]
+    q_y0: Vec[f32]
+    q_cx: Vec[f32]
+    q_cy: Vec[f32]
+    q_x1: Vec[f32]
+    q_y1: Vec[f32]
+    q_segs: Vec[i32]
+    # Reusable SoA flattened edge scratch buffers
+    e_ax: Vec[f32]
+    e_ay: Vec[f32]
+    e_bx: Vec[f32]
+    e_by: Vec[f32]
+    # Reusable scanline scratch buffers (deltas 2D; cov_raw & cov_fir single-row L1)
+    deltas: Vec[f32]
+    cov_raw: Vec[f32]
+    cov_fir: Vec[f32]
+    # Batched draw queue
+    draws: Table[GlyphDraw]
+    # Rendering controls
+    subpixel_mode: i32 = 0
+    gamma_correct: bool = true
+    contrast: f32 = 0.18
+
+@inline(always)
+fn floor_i32(x: f32) -> i32:
+    i = x as i32
+    return if (i as f32) > x: i - 1 else: i
+
+@inline(always)
+fn ceil_i32(x: f32) -> i32:
+    i = x as i32
+    return if (i as f32) < x: i + 1 else: i
+
+# ------------------------------------------------------------------------------
+# 1. SIMD Utility & Rasterization Kernels
+# ------------------------------------------------------------------------------
+
+fn zero_f32_simd(mut buf: mut [f32], n: i32):
+    simd loop i in (0 as i32)..n:
+        buf[i] = 0.0
+
+fn zero_u32_simd(mut buf: mut [u32], n: i32):
+    simd loop i in (0 as i32)..n:
+        buf[i] = 0
+
+fn clear_cache_simd(mut keys: mut [u64], mut vals: mut [i32], n: i32):
+    simd loop i in (0 as i32)..n:
+        keys[i] = 0
+        vals[i] = -1
+
+# Vectorized transform of all glyph quadratic curves into 3x horizontal subpixel space
+fn transform_quads_simd(
+    mut x0: mut [f32], mut y0: mut [f32],
+    mut cx: mut [f32], mut cy: mut [f32],
+    mut x1: mut [f32], mut y1: mut [f32],
+    n: i32, sx: f32, sy: f32, ox: f32, oy: f32
+):
+    simd loop i in (0 as i32)..n:
+        x0[i] = fma(x0[i], sx, ox)
+        cx[i] = fma(cx[i], sx, ox)
+        x1[i] = fma(x1[i], sx, ox)
+        y0[i] = fma(y0[i], sy, oy)
+        cy[i] = fma(cy[i], sy, oy)
+        y1[i] = fma(y1[i], sy, oy)
+
+# Vectorized evaluation of N flattened quadratic Bezier segments into SoA edge arrays
+fn flatten_quad_simd(
+    mut e_ax: mut [f32], mut e_ay: mut [f32],
+    mut e_bx: mut [f32], mut e_by: mut [f32],
+    edge_off: i32, n: i32,
+    p0x: f32, p0y: f32, cpx: f32, cpy: f32, p1x: f32, p1y: f32
+):
+    inv_n = 1.0 / (n as f32)
+    ax_c = p0x - 2.0 * cpx + p1x
+    bx_c = 2.0 * (cpx - p0x)
+    ay_c = p0y - 2.0 * cpy + p1y
+    by_c = 2.0 * (cpy - p0y)
+    simd loop k in (0 as i32)..n:
+        t0 = (k as f32) * inv_n
+        t1 = ((k + 1) as f32) * inv_n
+        e_ax[edge_off + k] = fma(t0, fma(t0, ax_c, bx_c), p0x)
+        e_ay[edge_off + k] = fma(t0, fma(t0, ay_c, by_c), p0y)
+        e_bx[edge_off + k] = fma(t1, fma(t1, ax_c, bx_c), p0x)
+        e_by[edge_off + k] = fma(t1, fma(t1, ay_c, by_c), p0y)
+
+# Vectorized abs + clamp on single-row L1 winding buffer
+fn clamp_cov_row_simd(mut row: mut [f32], off: i32, len: i32):
+    simd loop i in (0 as i32)..len:
+        row[off + i] = abs(row[off + i]).clamp(0.0, 1.0)
+
+# Branchless SIMD 5-tap energy-conserving ClearType LCD FIR filter
+fn fir5_row_simd(raw: [f32], mut out: mut [f32], raw_off: i32, out_off: i32, len: i32):
+    m2 = raw_off - 2
+    m1 = raw_off - 1
+    p1 = raw_off + 1
+    p2 = raw_off + 2
+    w0 = FIR_W0
+    w1 = FIR_W1
+    w2 = FIR_W2
+    simd loop i in (0 as i32)..len:
+        c0 = raw[raw_off + i]
+        c1 = raw[m1 + i] + raw[p1 + i]
+        c2 = raw[m2 + i] + raw[p2 + i]
+        out[out_off + i] = fma(c2, w2, fma(c1, w1, c0 * w0)).clamp(0.0, 1.0)
+
+# ------------------------------------------------------------------------------
+# 2. Hoisted Per-Glyph SIMD Subpixel Blending Kernels
+#    (Constants splatted once per glyph, zero per-scanline call overhead)
+# ------------------------------------------------------------------------------
+
+# ClearType RGB subpixel blend in linear light (gamma 2.0 via x*x and hardware VSqrt)
+fn blit_glyph_rgb_gamma_simd(
+    mut fb: mut [u32], fb_base: i32, fb_stride: i32,
+    atlas: [u32], at_base: i32, at_stride: i32,
+    span_w: i32, rows: i32,
+    fg_r_lin: f32, fg_g_lin: f32, fg_b_lin: f32,
+    contrast: f32
+):
+    inv255: f32 = 1.0 / 255.0
+    mask255: u32 = 255
+    sh16: u32 = 16
+    sh8: u32 = 8
+    alpha_ff: u32 = 0xFF000000
+    one: f32 = 1.0
+    zero: f32 = 0.0
+    s255: f32 = 255.0
+    half: f32 = 0.5
+    mut fb_off = fb_base
+    mut at_off = at_base
+    loop row in 0..rows:
+        simd loop x in (0 as i32)..span_w:
+            cov_px = atlas[at_off + x]
+            bg_px = fb[fb_off + x]
+
+            cr0 = (((cov_px >> sh16) & mask255) as f32) * inv255
+            cg0 = (((cov_px >> sh8) & mask255) as f32) * inv255
+            cb0 = ((cov_px & mask255) as f32) * inv255
+
+            cr = fma(contrast, cr0 * (one - cr0), cr0)
+            cg = fma(contrast, cg0 * (one - cg0), cg0)
+            cb = fma(contrast, cb0 * (one - cb0), cb0)
+
+            br = (((bg_px >> sh16) & mask255) as f32) * inv255
+            bg = (((bg_px >> sh8) & mask255) as f32) * inv255
+            bb = ((bg_px & mask255) as f32) * inv255
+
+            br_lin = br * br
+            bg_lin = bg * bg
+            bb_lin = bb * bb
+
+            or_lin = fma(fg_r_lin - br_lin, cr, br_lin)
+            og_lin = fma(fg_g_lin - bg_lin, cg, bg_lin)
+            ob_lin = fma(fg_b_lin - bb_lin, cb, bb_lin)
+
+            or_u = (fma(sqrt(or_lin), s255, half)).clamp(zero, s255) as u32
+            og_u = (fma(sqrt(og_lin), s255, half)).clamp(zero, s255) as u32
+            ob_u = (fma(sqrt(ob_lin), s255, half)).clamp(zero, s255) as u32
+
+            fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
+        fb_off += fb_stride
+        at_off += at_stride
+
+# ClearType BGR subpixel blend (swaps R and B subpixel coverage for BGR panels)
+fn blit_glyph_bgr_gamma_simd(
+    mut fb: mut [u32], fb_base: i32, fb_stride: i32,
+    atlas: [u32], at_base: i32, at_stride: i32,
+    span_w: i32, rows: i32,
+    fg_r_lin: f32, fg_g_lin: f32, fg_b_lin: f32,
+    contrast: f32
+):
+    inv255: f32 = 1.0 / 255.0
+    mask255: u32 = 255
+    sh16: u32 = 16
+    sh8: u32 = 8
+    alpha_ff: u32 = 0xFF000000
+    one: f32 = 1.0
+    zero: f32 = 0.0
+    s255: f32 = 255.0
+    half: f32 = 0.5
+    mut fb_off = fb_base
+    mut at_off = at_base
+    loop row in 0..rows:
+        simd loop x in (0 as i32)..span_w:
+            cov_px = atlas[at_off + x]
+            bg_px = fb[fb_off + x]
+
+            cr0 = ((cov_px & mask255) as f32) * inv255
+            cg0 = (((cov_px >> sh8) & mask255) as f32) * inv255
+            cb0 = (((cov_px >> sh16) & mask255) as f32) * inv255
+
+            cr = fma(contrast, cr0 * (one - cr0), cr0)
+            cg = fma(contrast, cg0 * (one - cg0), cg0)
+            cb = fma(contrast, cb0 * (one - cb0), cb0)
+
+            br = (((bg_px >> sh16) & mask255) as f32) * inv255
+            bg = (((bg_px >> sh8) & mask255) as f32) * inv255
+            bb = ((bg_px & mask255) as f32) * inv255
+
+            br_lin = br * br
+            bg_lin = bg * bg
+            bb_lin = bb * bb
+
+            or_lin = fma(fg_r_lin - br_lin, cr, br_lin)
+            og_lin = fma(fg_g_lin - bg_lin, cg, bg_lin)
+            ob_lin = fma(fg_b_lin - bb_lin, cb, bb_lin)
+
+            or_u = (fma(sqrt(or_lin), s255, half)).clamp(zero, s255) as u32
+            og_u = (fma(sqrt(og_lin), s255, half)).clamp(zero, s255) as u32
+            ob_u = (fma(sqrt(ob_lin), s255, half)).clamp(zero, s255) as u32
+
+            fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
+        fb_off += fb_stride
+        at_off += at_stride
+
+# Grayscale AA blend in linear light (averages the 3 subpixels)
+fn blit_glyph_gray_gamma_simd(
+    mut fb: mut [u32], fb_base: i32, fb_stride: i32,
+    atlas: [u32], at_base: i32, at_stride: i32,
+    span_w: i32, rows: i32,
+    fg_r_lin: f32, fg_g_lin: f32, fg_b_lin: f32,
+    contrast: f32
+):
+    inv765: f32 = 1.0 / 765.0
+    inv255: f32 = 1.0 / 255.0
+    mask255: u32 = 255
+    sh16: u32 = 16
+    sh8: u32 = 8
+    alpha_ff: u32 = 0xFF000000
+    one: f32 = 1.0
+    zero: f32 = 0.0
+    s255: f32 = 255.0
+    half: f32 = 0.5
+    mut fb_off = fb_base
+    mut at_off = at_base
+    loop row in 0..rows:
+        simd loop x in (0 as i32)..span_w:
+            cov_px = atlas[at_off + x]
+            bg_px = fb[fb_off + x]
+
+            c_sum = (((cov_px >> sh16) & mask255) + ((cov_px >> sh8) & mask255) + (cov_px & mask255)) as f32
+            c0 = c_sum * inv765
+            c = fma(contrast, c0 * (one - c0), c0)
+
+            br = (((bg_px >> sh16) & mask255) as f32) * inv255
+            bg = (((bg_px >> sh8) & mask255) as f32) * inv255
+            bb = ((bg_px & mask255) as f32) * inv255
+
+            br_lin = br * br
+            bg_lin = bg * bg
+            bb_lin = bb * bb
+
+            or_lin = fma(fg_r_lin - br_lin, c, br_lin)
+            og_lin = fma(fg_g_lin - bg_lin, c, bg_lin)
+            ob_lin = fma(fg_b_lin - bb_lin, c, bb_lin)
+
+            or_u = (fma(sqrt(or_lin), s255, half)).clamp(zero, s255) as u32
+            og_u = (fma(sqrt(og_lin), s255, half)).clamp(zero, s255) as u32
+            ob_u = (fma(sqrt(ob_lin), s255, half)).clamp(zero, s255) as u32
+
+            fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
+        fb_off += fb_stride
+        at_off += at_stride
+
+# Naive sRGB-space blend (for live visual A/B comparison against gamma-correct mode)
+fn blit_glyph_rgb_srgb_simd(
+    mut fb: mut [u32], fb_base: i32, fb_stride: i32,
+    atlas: [u32], at_base: i32, at_stride: i32,
+    span_w: i32, rows: i32,
+    fg_r: f32, fg_g: f32, fg_b: f32,
+    contrast: f32
+):
+    inv255: f32 = 1.0 / 255.0
+    mask255: u32 = 255
+    sh16: u32 = 16
+    sh8: u32 = 8
+    alpha_ff: u32 = 0xFF000000
+    one: f32 = 1.0
+    zero: f32 = 0.0
+    s255: f32 = 255.0
+    half: f32 = 0.5
+    mut fb_off = fb_base
+    mut at_off = at_base
+    loop row in 0..rows:
+        simd loop x in (0 as i32)..span_w:
+            cov_px = atlas[at_off + x]
+            bg_px = fb[fb_off + x]
+
+            cr0 = (((cov_px >> sh16) & mask255) as f32) * inv255
+            cg0 = (((cov_px >> sh8) & mask255) as f32) * inv255
+            cb0 = ((cov_px & mask255) as f32) * inv255
+
+            cr = fma(contrast, cr0 * (one - cr0), cr0)
+            cg = fma(contrast, cg0 * (one - cg0), cg0)
+            cb = fma(contrast, cb0 * (one - cb0), cb0)
+
+            br = ((bg_px >> sh16) & mask255) as f32
+            bg = ((bg_px >> sh8) & mask255) as f32
+            bb = (bg_px & mask255) as f32
+
+            or_u = (fma(fg_r - br, cr, br) + half).clamp(zero, s255) as u32
+            og_u = (fma(fg_g - bg, cg, bg) + half).clamp(zero, s255) as u32
+            ob_u = (fma(fg_b - bb, cb, bb) + half).clamp(zero, s255) as u32
+
+            fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
+        fb_off += fb_stride
+        at_off += at_stride
+
+# ------------------------------------------------------------------------------
+# 3. Renderer Lifecycle, Atlas Cache & Glyph Rasterizer
+# ------------------------------------------------------------------------------
+
+fn font_renderer_create(f: Font) -> FontRenderer:
+    m = font_metrics(f)
+
+    # Preload ASCII glyph IDs (1 FFI call total) and optional kerning table
+    mut ascii_gid = Vec[u32]()
+    ascii_gid.reserve(128)
+    loop i in 0..128:
+        ascii_gid.push(0)
+    has_kern = font_fill_ascii_gids(f, ascii_gid.as_mut_slice())
+
+    mut ascii_kern = Vec[i16]()
+    if has_kern:
+        ascii_kern.reserve(16384)
+        loop i in 0..16384:
+            ascii_kern.push(0)
+        font_fill_ascii_kern(f, ascii_gid.as_slice(), ascii_kern.as_mut_slice())
+
+    mut atlas = Vec[u32]()
+    atlas.reserve(ATLAS_PIXELS as u64)
+    loop i in 0..ATLAS_PIXELS:
+        atlas.push(0)
+
+    mut ckeys = Vec[u64]()
+    mut cvals = Vec[i32]()
+    ckeys.reserve(CACHE_CAP as u64)
+    cvals.reserve(CACHE_CAP as u64)
+    loop i in 0..CACHE_CAP:
+        ckeys.push(0)
+        cvals.push(-1)
+
+    mut q_x0 = Vec[f32]()
+    mut q_y0 = Vec[f32]()
+    mut q_cx = Vec[f32]()
+    mut q_cy = Vec[f32]()
+    mut q_x1 = Vec[f32]()
+    mut q_y1 = Vec[f32]()
+    mut q_segs = Vec[i32]()
+    loop i in 0..256:
+        q_x0.push(0.0)
+        q_y0.push(0.0)
+        q_cx.push(0.0)
+        q_cy.push(0.0)
+        q_x1.push(0.0)
+        q_y1.push(0.0)
+        q_segs.push(0)
+
+    return FontRenderer(
+        font: f,
+        metrics: m,
+        ascii_gid: ascii_gid,
+        ascii_kern: ascii_kern,
+        has_kern: has_kern,
+        atlas: atlas,
+        glyphs: Table[AtlasGlyph](),
+        cache_keys: ckeys,
+        cache_vals: cvals,
+        q_x0: q_x0,
+        q_y0: q_y0,
+        q_cx: q_cx,
+        q_cy: q_cy,
+        q_x1: q_x1,
+        q_y1: q_y1,
+        q_segs: q_segs,
+        e_ax: Vec[f32](),
+        e_ay: Vec[f32](),
+        e_bx: Vec[f32](),
+        e_by: Vec[f32](),
+        deltas: Vec[f32](),
+        cov_raw: Vec[f32](),
+        cov_fir: Vec[f32](),
+        draws: Table[GlyphDraw](),
+        ..default
+    )
+
+fn font_renderer_reset_atlas(mut r: FontRenderer):
+    zero_u32_simd(r.atlas.as_mut_slice(), ATLAS_PIXELS)
+    clear_cache_simd(r.cache_keys.as_mut_slice(), r.cache_vals.as_mut_slice(), CACHE_CAP)
+    r.glyphs.clear()
+    r.atlas_x = 1
+    r.atlas_y = 1
+    r.shelf_h = 0
+
+@inline(always)
+fn glyph_cache_key(gid: u32, size_q: u32, phase: i32) -> u64:
+    return 1 | ((gid as u64) << 1) | ((size_q as u64) << 20) | ((phase as u64) << 44)
+
+@inline(always)
+fn cache_lookup(r: FontRenderer, key: u64) -> i32:
+    mut slot = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 52) & CACHE_MASK
+    loop step in 0..CACHE_CAP:
+        k = r.cache_keys[slot as i32]
+        if k == key:
+            return r.cache_vals[slot as i32]
+        if k == 0:
+            return -1
+        slot = (slot + 1) & CACHE_MASK
+    return -1
+
+fn cache_insert(mut r: FontRenderer, key: u64, val: i32):
+    mut slot = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 52) & CACHE_MASK
+    loop step in 0..CACHE_CAP:
+        k = r.cache_keys[slot as i32]
+        if k == 0 || k == key:
+            r.cache_keys[slot as i32] = key
+            r.cache_vals[slot as i32] = val
+            return
+        slot = (slot + 1) & CACHE_MASK
+
+fn ensure_f32_len(mut v: Vec[f32], needed: i32):
+    loop (v.len as i32) < needed:
+        v.push(0.0)
+
+fn ensure_i32_len(mut v: Vec[i32], needed: i32):
+    loop (v.len as i32) < needed:
+        v.push(0)
+
+# Rasterize a single glyph at (px_size, subpixel phase) into the atlas and return its table index
+fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, phase: i32) -> i32:
+    key = glyph_cache_key(gid, size_q, phase)
+    existing = cache_lookup(r, key)
+    if existing >= 0:
+        return existing
+
+    # Guard hash table load factor <= ~68% for guaranteed O(1) probing
+    if (r.glyphs.count as i32) >= CACHE_MAX_LOAD:
+        font_renderer_reset_atlas(r)
+
+    gm = font_glyph_metrics(r.font, gid)
+    scale = px_size / (r.metrics.units_per_em as f32)
+    adv_px = (gm.advance as f32) * scale
+
+    if !gm.has_outline:
+        idx = r.glyphs.push(AtlasGlyph(
+            atlas_x: 0, atlas_y: 0, width: 0, height: 0,
+            bearing_x: 0, bearing_y: 0, advance: adv_px
+        )) as i32
+        cache_insert(r, key, idx)
+        return idx
+
+    phase_px = (phase as f32) / (SUBPIXEL_PHASES as f32)
+
+    # Pixel bounding box (pad 1px left/right for 5-tap FIR filter bleed)
+    fx0 = (gm.x0 as f32) * scale + phase_px
+    fx1 = (gm.x1 as f32) * scale + phase_px
+    fy0 = -(gm.y1 as f32) * scale
+    fy1 = -(gm.y0 as f32) * scale
+
+    ix0 = floor_i32(fx0) - 1
+    ix1 = ceil_i32(fx1) + 1
+    iy0 = floor_i32(fy0)
+    iy1 = ceil_i32(fy1)
+
+    gw = ix1 - ix0
+    gh = iy1 - iy0
+    if gw <= 0 || gh <= 0 || gw >= ATLAS_W - 2 || gh >= ATLAS_H - 2:
+        idx = r.glyphs.push(AtlasGlyph(
+            atlas_x: 0, atlas_y: 0, width: 0, height: 0,
+            bearing_x: ix0, bearing_y: iy0, advance: adv_px
+        )) as i32
+        cache_insert(r, key, idx)
+        return idx
+
+    # Extract flat SoA quadratic curves from ttf-parser
+    mut cap = r.q_x0.len as i32
+    mut q_count = font_glyph_outline(
+        r.font, gid,
+        r.q_x0.as_mut_slice(), r.q_y0.as_mut_slice(),
+        r.q_cx.as_mut_slice(), r.q_cy.as_mut_slice(),
+        r.q_x1.as_mut_slice(), r.q_y1.as_mut_slice(),
+        cap
+    )
+    if q_count < 0:
+        need = -q_count
+        ensure_f32_len(r.q_x0, need)
+        ensure_f32_len(r.q_y0, need)
+        ensure_f32_len(r.q_cx, need)
+        ensure_f32_len(r.q_cy, need)
+        ensure_f32_len(r.q_x1, need)
+        ensure_f32_len(r.q_y1, need)
+        ensure_i32_len(r.q_segs, need)
+        q_count = font_glyph_outline(
+            r.font, gid,
+            r.q_x0.as_mut_slice(), r.q_y0.as_mut_slice(),
+            r.q_cx.as_mut_slice(), r.q_cy.as_mut_slice(),
+            r.q_x1.as_mut_slice(), r.q_y1.as_mut_slice(),
+            need
+        )
+
+    if q_count <= 0:
+        idx = r.glyphs.push(AtlasGlyph(
+            atlas_x: 0, atlas_y: 0, width: 0, height: 0,
+            bearing_x: ix0, bearing_y: iy0, advance: adv_px
+        )) as i32
+        cache_insert(r, key, idx)
+        return idx
+
+    # 1. Vectorized transform into (3x horizontal subpixel, 1x vertical pixel) space
+    sx = scale * 3.0
+    sy = -scale
+    ox = (phase_px - (ix0 as f32)) * 3.0
+    oy = -(iy0 as f32)
+    transform_quads_simd(
+        r.q_x0.as_mut_slice(), r.q_y0.as_mut_slice(),
+        r.q_cx.as_mut_slice(), r.q_cy.as_mut_slice(),
+        r.q_x1.as_mut_slice(), r.q_y1.as_mut_slice(),
+        q_count, sx, sy, ox, oy
+    )
+
+    # 2. Single-pass Wang subdivision count saved in q_segs, then SIMD flatten
+    ensure_i32_len(r.q_segs, q_count)
+    mut total_edges: i32 = 0
+    loop q in 0..q_count:
+        ddx = abs(r.q_x0[q] - 2.0 * r.q_cx[q] + r.q_x1[q])
+        ddy = abs(r.q_y0[q] - 2.0 * r.q_cy[q] + r.q_y1[q])
+        dev = max(ddx, ddy)
+        mut segs: i32 = 1
+        if dev > 0.25:
+            segs = ceil_i32(sqrt(dev * 2.0))
+            if segs < 1:
+                segs = 1
+            if segs > 16:
+                segs = 16
+        r.q_segs[q] = segs
+        total_edges += segs
+
+    ensure_f32_len(r.e_ax, total_edges + 4)
+    ensure_f32_len(r.e_ay, total_edges + 4)
+    ensure_f32_len(r.e_bx, total_edges + 4)
+    ensure_f32_len(r.e_by, total_edges + 4)
+
+    mut edge_off: i32 = 0
+    loop q in 0..q_count:
+        segs = r.q_segs[q]
+        p0x = r.q_x0[q]
+        p0y = r.q_y0[q]
+        p1x = r.q_x1[q]
+        p1y = r.q_y1[q]
+        if segs == 1:
+            r.e_ax[edge_off] = p0x
+            r.e_ay[edge_off] = p0y
+            r.e_bx[edge_off] = p1x
+            r.e_by[edge_off] = p1y
+        else:
+            flatten_quad_simd(
+                r.e_ax.as_mut_slice(), r.e_ay.as_mut_slice(),
+                r.e_bx.as_mut_slice(), r.e_by.as_mut_slice(),
+                edge_off, segs, p0x, p0y, r.q_cx[q], r.q_cy[q], p1x, p1y
+            )
+        edge_off += segs
+
+    # 3. Prepare 2D deltas buffer and L1-resident single-row cov_raw / cov_fir buffers
+    sub_w = gw * 3
+    row_stride = ((sub_w + SUBPIXEL_PAD * 2 + 4) + 3) & (~3)
+    buf_len = gh * row_stride
+    ensure_f32_len(r.deltas, buf_len)
+    ensure_f32_len(r.cov_raw, row_stride)
+    ensure_f32_len(r.cov_fir, row_stride)
+    zero_f32_simd(r.deltas.as_mut_slice(), buf_len)
+
+    # 4. Analytic signed-area edge accumulation
+    loop e in 0..total_edges:
+        mut x0 = r.e_ax[e]
+        mut y0 = r.e_ay[e]
+        mut x1 = r.e_bx[e]
+        mut y1 = r.e_by[e]
+        if y0 == y1:
+            continue
+        mut dir: f32 = 1.0
+        if y1 < y0:
+            dir = -1.0
+            tx = x0
+            ty = y0
+            x0 = x1
+            y0 = y1
+            x1 = tx
+            y1 = ty
+
+        mut row0 = floor_i32(y0)
+        mut row1 = floor_i32(y1)
+        if row1 < 0 || row0 >= gh:
+            continue
+        if row0 < 0:
+            row0 = 0
+        if row1 >= gh:
+            row1 = gh - 1
+
+        dx_dy = (x1 - x0) / (y1 - y0)
+        loop row in row0..(row1 + 1):
+            rf = row as f32
+            sy0 = if y0 > rf: y0 else: rf
+            sy1 = if y1 < rf + 1.0: y1 else: rf + 1.0
+            dy = sy1 - sy0
+            if dy <= 0.0:
+                continue
+            sdy = dy * dir
+            ex0 = x0 + (sy0 - y0) * dx_dy
+            ex1 = x0 + (sy1 - y0) * dx_dy
+            lx = if ex0 < ex1: ex0 else: ex1
+            rx = if ex0 > ex1: ex0 else: ex1
+            c0 = floor_i32(lx)
+            c1 = floor_i32(rx)
+            r_base = row * row_stride + SUBPIXEL_PAD
+
+            if c0 == c1:
+                xm = 0.5 * (lx + rx)
+                if c0 < 0:
+                    r.deltas[r_base] = r.deltas[r_base] + sdy
+                else if c0 < sub_w:
+                    area = (1.0 - (xm - (c0 as f32))) * sdy
+                    r.deltas[r_base + c0] = r.deltas[r_base + c0] + area
+                    r.deltas[r_base + c0 + 1] = r.deltas[r_base + c0 + 1] + (sdy - area)
+            else:
+                inv_span = 1.0 / (rx - lx)
+                loop c in c0..(c1 + 1):
+                    cf = c as f32
+                    cx0 = if lx > cf: lx else: cf
+                    cx1 = if rx < cf + 1.0: rx else: cf + 1.0
+                    sub_sdy = sdy * ((cx1 - cx0) * inv_span)
+                    if c < 0:
+                        r.deltas[r_base] = r.deltas[r_base] + sub_sdy
+                    else if c < sub_w:
+                        xm = 0.5 * (cx0 + cx1)
+                        area = (1.0 - (xm - cf)) * sub_sdy
+                        r.deltas[r_base + c] = r.deltas[r_base + c] + area
+                        r.deltas[r_base + c + 1] = r.deltas[r_base + c + 1] + (sub_sdy - area)
+
+    # 5. Allocate shelf space in atlas (reset if full)
+    if r.atlas_x + gw + 1 >= ATLAS_W:
+        r.atlas_x = 1
+        r.atlas_y += r.shelf_h + 1
+        r.shelf_h = 0
+    if r.atlas_y + gh + 1 >= ATLAS_H:
+        font_renderer_reset_atlas(r)
+
+    ax = r.atlas_x
+    ay = r.atlas_y
+    r.atlas_x += gw + 1
+    if gh > r.shelf_h:
+        r.shelf_h = gh
+
+    # 6. Single-row L1 pipeline: prefix sum -> SIMD abs+clamp -> SIMD 5-tap FIR -> pack to atlas
+    r.cov_raw[0] = 0.0
+    r.cov_raw[1] = 0.0
+    r.cov_raw[SUBPIXEL_PAD + sub_w] = 0.0
+    r.cov_raw[SUBPIXEL_PAD + sub_w + 1] = 0.0
+    loop row in 0..gh:
+        d_base = row * row_stride + SUBPIXEL_PAD
+        mut acc: f32 = 0.0
+        loop sx_i in 0..sub_w:
+            acc += r.deltas[d_base + sx_i]
+            r.cov_raw[SUBPIXEL_PAD + sx_i] = acc
+        clamp_cov_row_simd(r.cov_raw.as_mut_slice(), SUBPIXEL_PAD, sub_w)
+        fir5_row_simd(r.cov_raw.as_slice(), r.cov_fir.as_mut_slice(), SUBPIXEL_PAD, SUBPIXEL_PAD, sub_w)
+        dst_base = (ay + row) * ATLAS_W + ax
+        loop px in 0..gw:
+            s_i = SUBPIXEL_PAD + px * 3
+            cr_u = (r.cov_fir[s_i] * 255.0 + 0.5) as u32
+            cg_u = (r.cov_fir[s_i + 1] * 255.0 + 0.5) as u32
+            cb_u = (r.cov_fir[s_i + 2] * 255.0 + 0.5) as u32
+            r.atlas[dst_base + px] = (cr_u << 16) | (cg_u << 8) | cb_u
+
+    idx = r.glyphs.push(AtlasGlyph(
+        atlas_x: ax, atlas_y: ay,
+        width: gw, height: gh,
+        bearing_x: ix0, bearing_y: iy0,
+        advance: adv_px
+    )) as i32
+    cache_insert(r, key, idx)
+    return idx
+
+# ------------------------------------------------------------------------------
+# 4. Zero-FFI Batched Text Layout & Hoisted SIMD Framebuffer Flush
+# ------------------------------------------------------------------------------
+
+fn font_begin_frame(mut r: FontRenderer):
+    r.draws.clear()
+
+fn font_line_height(r: FontRenderer, px_size: f32) -> f32:
+    scale = px_size / (r.metrics.units_per_em as f32)
+    return ((r.metrics.ascender - r.metrics.descender + r.metrics.line_gap) as f32) * scale
+
+fn font_ascender(r: FontRenderer, px_size: f32) -> f32:
+    scale = px_size / (r.metrics.units_per_em as f32)
+    return (r.metrics.ascender as f32) * scale
+
+# Lay out text into the SoA draw batch (0 FFI calls in steady state for ASCII)
+fn font_push_text(mut r: FontRenderer, text: str, x: f32, baseline_y: f32, px_size: f32, color: u32) -> f32:
+    scale = px_size / (r.metrics.units_per_em as f32)
+    size_q = ((px_size * 4.0) + 0.5) as u32
+    has_kern = r.has_kern
+    mut pen_x = x
+    base_y = floor_i32(baseline_y + 0.5)
+    mut prev_ch: i32 = -1
+    mut prev_gid: u32 = 0
+    tlen = text.len as i32
+    loop i in 0..tlen:
+        ch = text[i] as i32
+        gid = if ch < 128: r.ascii_gid[ch] else: font_glyph_id(r.font, ch as u32)
+        if has_kern && prev_gid != 0 && gid != 0:
+            kern = if prev_ch >= 0 && prev_ch < 128 && ch < 128:
+                r.ascii_kern[(prev_ch << 7) | ch] as i32
+            else:
+                font_kerning(r.font, prev_gid, gid)
+            if kern != 0:
+                pen_x += (kern as f32) * scale
+
+        px_floor = floor_i32(pen_x)
+        frac = pen_x - (px_floor as f32)
+        mut phase = floor_i32(frac * (SUBPIXEL_PHASES as f32))
+        if phase < 0:
+            phase = 0
+        if phase >= SUBPIXEL_PHASES:
+            phase = SUBPIXEL_PHASES - 1
+
+        # Fast inline cache hit before touching rasterize_glyph
+        key = glyph_cache_key(gid, size_q, phase)
+        mut g_idx = cache_lookup(r, key)
+        if g_idx < 0:
+            g_idx = rasterize_glyph(r, gid, px_size, size_q, phase)
+
+        gw = r.glyphs.width[g_idx]
+        gh = r.glyphs.height[g_idx]
+        if gw > 0 && gh > 0:
+            r.draws.push(GlyphDraw(
+                dst_x: px_floor + r.glyphs.bearing_x[g_idx],
+                dst_y: base_y + r.glyphs.bearing_y[g_idx],
+                atlas_x: r.glyphs.atlas_x[g_idx],
+                atlas_y: r.glyphs.atlas_y[g_idx],
+                w: gw,
+                h: gh,
+                color: color
+            ))
+        pen_x += r.glyphs.advance[g_idx]
+        prev_ch = ch
+        prev_gid = gid
+    return pen_x
+
+# Flush all queued glyphs directly into a 0xAARRGGBB framebuffer using hoisted SIMD blending
+fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
+    count = r.draws.count as i32
+    if count <= 0:
+        return
+    mode = r.subpixel_mode
+    use_gamma = r.gamma_correct
+    contrast = r.contrast
+    inv255: f32 = 1.0 / 255.0
+
+    mut last_col: u32 = r.draws.color[0] ^ 1
+    mut fg_r: f32 = 0.0
+    mut fg_g: f32 = 0.0
+    mut fg_b: f32 = 0.0
+    mut fr_lin: f32 = 0.0
+    mut fg_lin: f32 = 0.0
+    mut fb_lin: f32 = 0.0
+
+    loop i in 0..count:
+        dx = r.draws.dst_x[i]
+        dy = r.draws.dst_y[i]
+        gw = r.draws.w[i]
+        gh = r.draws.h[i]
+
+        x0 = max(dx, 0)
+        y0 = max(dy, 0)
+        x1 = min(dx + gw, fb_w)
+        y1 = min(dy + gh, fb_h)
+        span_w = x1 - x0
+        rows = y1 - y0
+        if span_w <= 0 || rows <= 0:
+            continue
+
+        col = r.draws.color[i]
+        if col != last_col:
+            last_col = col
+            fg_r = ((col >> 16) & 255) as f32
+            fg_g = ((col >> 8) & 255) as f32
+            fg_b = (col & 255) as f32
+            fr_n = fg_r * inv255
+            fg_n = fg_g * inv255
+            fb_n = fg_b * inv255
+            fr_lin = fr_n * fr_n
+            fg_lin = fg_n * fg_n
+            fb_lin = fb_n * fb_n
+
+        fb_base = y0 * fb_w + x0
+        at_base = (r.draws.atlas_y[i] + (y0 - dy)) * ATLAS_W + (r.draws.atlas_x[i] + (x0 - dx))
+
+        if !use_gamma:
+            blit_glyph_rgb_srgb_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, contrast)
+        else if mode == SUBPIXEL_RGB:
+            blit_glyph_rgb_gamma_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, contrast)
+        else if mode == SUBPIXEL_BGR:
+            blit_glyph_bgr_gamma_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, contrast)
+        else:
+            blit_glyph_gray_gamma_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, contrast)

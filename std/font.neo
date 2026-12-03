@@ -1,0 +1,112 @@
+# Standard TrueType/OpenType Font Bindings (`--profile=native`, backed by `ttf-parser` C-ABI FFI)
+
+@repr(c)
+struct Font:
+    handle: i64
+
+@repr(c)
+struct FontMetrics:
+    units_per_em: i32 = 1000
+    ascender: i32 = 800
+    descender: i32 = -200
+    line_gap: i32 = 0
+
+@repr(c)
+struct GlyphMetrics:
+    advance: i32 = 0
+    lsb: i32 = 0
+    x0: i32 = 0
+    y0: i32 = 0
+    x1: i32 = 0
+    y1: i32 = 0
+    has_outline: bool = false
+
+extern:
+    fn neolang_font_load_file(path_ptr: Ptr[u8], path_len: i64) -> i64
+    fn neolang_font_destroy(handle: i64)
+    fn neolang_font_metrics(handle: i64, out_metrics: Ptr[i32]) -> i32
+    fn neolang_font_glyph_id(handle: i64, codepoint: u32) -> u32
+    fn neolang_font_glyph_metrics(handle: i64, gid: u32, out_metrics: Ptr[i32]) -> i32
+    fn neolang_font_kerning(handle: i64, left_gid: u32, right_gid: u32) -> i32
+    fn neolang_font_fill_ascii_gids(handle: i64, out_gids: Ptr[u32]) -> i32
+    fn neolang_font_fill_ascii_kern(handle: i64, ascii_gids: Ptr[u32], out_kern: Ptr[i16]) -> i32
+    fn neolang_font_glyph_outline(handle: i64, gid: u32, x0: Ptr[f32], y0: Ptr[f32], cx: Ptr[f32], cy: Ptr[f32], x1: Ptr[f32], y1: Ptr[f32], cap: i32) -> i32
+
+fn font_load(path: str) -> Font:
+    mut h: i64 = 0
+    unsafe:
+        h = neolang_font_load_file(path.as_ptr(), path.len as i64)
+    return Font(handle: h)
+
+fn font_is_valid(f: Font) -> bool:
+    return f.handle != 0
+
+fn font_destroy(f: Font):
+    unsafe:
+        neolang_font_destroy(f.handle)
+
+fn font_metrics(f: Font) -> FontMetrics:
+    mut m: [i32, 4] = [1000, 800, -200, 0]
+    unsafe:
+        neolang_font_metrics(f.handle, m.as_slice().as_ptr())
+    return FontMetrics(
+        units_per_em: m[0],
+        ascender: m[1],
+        descender: m[2],
+        line_gap: m[3],
+    )
+
+fn font_glyph_id(f: Font, codepoint: u32) -> u32:
+    mut gid: u32 = 0
+    unsafe:
+        gid = neolang_font_glyph_id(f.handle, codepoint)
+    return gid
+
+fn font_glyph_metrics(f: Font, gid: u32) -> GlyphMetrics:
+    mut m: [i32, 6] = [0, 0, 0, 0, 0, 0]
+    mut has: i32 = 0
+    unsafe:
+        has = neolang_font_glyph_metrics(f.handle, gid, m.as_slice().as_ptr())
+    return GlyphMetrics(
+        advance: m[0],
+        lsb: m[1],
+        x0: m[2],
+        y0: m[3],
+        x1: m[4],
+        y1: m[5],
+        has_outline: has != 0,
+    )
+
+fn font_kerning(f: Font, left_gid: u32, right_gid: u32) -> i32:
+    mut k: i32 = 0
+    unsafe:
+        k = neolang_font_kerning(f.handle, left_gid, right_gid)
+    return k
+
+fn font_fill_ascii_gids(f: Font, mut out_gids: mut [u32]) -> bool:
+    mut has_kern: i32 = 0
+    unsafe:
+        has_kern = neolang_font_fill_ascii_gids(f.handle, out_gids.as_ptr())
+    return has_kern != 0
+
+fn font_fill_ascii_kern(f: Font, ascii_gids: [u32], mut out_kern: mut [i16]) -> bool:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_font_fill_ascii_kern(f.handle, ascii_gids.as_ptr(), out_kern.as_ptr())
+    return ok != 0
+
+fn font_glyph_outline(f: Font, gid: u32, mut x0: mut [f32], mut y0: mut [f32], mut cx: mut [f32], mut cy: mut [f32], mut x1: mut [f32], mut y1: mut [f32], cap: i32) -> i32:
+    mut count: i32 = 0
+    unsafe:
+        count = neolang_font_glyph_outline(
+            f.handle,
+            gid,
+            x0.as_ptr(),
+            y0.as_ptr(),
+            cx.as_ptr(),
+            cy.as_ptr(),
+            x1.as_ptr(),
+            y1.as_ptr(),
+            cap,
+        )
+    return count

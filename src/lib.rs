@@ -21,6 +21,7 @@ pub mod opt;
 pub mod parser;
 pub mod regalloc;
 pub mod runtime;
+pub mod runtime_font;
 pub mod runtime_gpu;
 pub mod runtime_window;
 pub mod sema;

@@ -1,0 +1,315 @@
+# ==============================================================================
+# SIMD ClearType-Style Subpixel Font Renderer Demo
+#
+# Controls:
+#   1 / 2 / 3       - RGB Subpixel / BGR Subpixel / Grayscale AA
+#   G               - Toggle Gamma-Correct Linear Blend vs Naive sRGB
+#   C               - Toggle ClearType Stem Contrast Boost
+#   Z               - Toggle 8x Pixel Loupe around Mouse Cursor
+#   Up / Down / Wheel - Adjust Body Text Size
+#   ESC             - Exit
+# ==============================================================================
+
+use window
+use font
+use font_renderer
+
+fn load_system_font() -> Font:
+    f0 = font_load("C:/Windows/Fonts/segoeui.ttf")
+    if font_is_valid(f0):
+        return f0
+    f1 = font_load("C:/Windows/Fonts/arial.ttf")
+    if font_is_valid(f1):
+        return f1
+    f2 = font_load("C:/Windows/Fonts/consola.ttf")
+    if font_is_valid(f2):
+        return f2
+    f3 = font_load("/System/Library/Fonts/SFNS.ttf")
+    if font_is_valid(f3):
+        return f3
+    f4 = font_load("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    if font_is_valid(f4):
+        return f4
+    return Font(handle: 0)
+
+# Fast SIMD horizontal fill for background panels & loupe borders
+fn fill_rect_simd(mut fb: mut [u32], fb_w: i32, fb_h: i32, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
+    x0 = max(rx, 0)
+    y0 = max(ry, 0)
+    x1 = min(rx + rw, fb_w)
+    y1 = min(ry + rh, fb_h)
+    span_w = x1 - x0
+    if span_w <= 0 || y1 <= y0:
+        return
+    loop y in y0..y1:
+        base = y * fb_w + x0
+        simd loop x in (0 as i32)..span_w:
+            fb[base + x] = color
+
+# 8x pixel magnifier loupe around cursor (reuses caller snapshot buffer, zero alloc)
+fn draw_loupe(mut fb: mut [u32], fb_w: i32, fb_h: i32, mx: i32, my: i32, mut snap: Vec[u32]):
+    sample_r = 14
+    sample_d = sample_r * 2 + 1
+    zoom = 8
+    box_size = sample_d * zoom
+
+    mut lx = mx + 24
+    mut ly = my + 24
+    if lx + box_size + 4 >= fb_w:
+        lx = mx - box_size - 24
+    if ly + box_size + 4 >= fb_h:
+        ly = my - box_size - 24
+    if lx < 4:
+        lx = 4
+    if ly < 4:
+        ly = 4
+
+    snap.clear()
+    loop sy in 0..sample_d:
+        py = my - sample_r + sy
+        loop sx in 0..sample_d:
+            px = mx - sample_r + sx
+            if px >= 0 && px < fb_w && py >= 0 && py < fb_h:
+                snap.push(fb[py * fb_w + px])
+            else:
+                snap.push(0xFF000000)
+
+    # Border frame
+    fill_rect_simd(fb, fb_w, fb_h, lx - 2, ly - 2, box_size + 4, box_size + 4, 0xFF3B82F6)
+
+    # Draw magnified pixels
+    loop sy in 0..sample_d:
+        loop sx in 0..sample_d:
+            c = snap[sy * sample_d + sx]
+            fill_rect_simd(fb, fb_w, fb_h, lx + sx * zoom, ly + sy * zoom, zoom, zoom, c)
+
+    # Center crosshair on inspected pixel
+    cx = lx + sample_r * zoom
+    cy = ly + sample_r * zoom
+    fill_rect_simd(fb, fb_w, fb_h, cx, cy, zoom, 1, 0xFFEF4444)
+    fill_rect_simd(fb, fb_w, fb_h, cx, cy + zoom - 1, zoom, 1, 0xFFEF4444)
+    fill_rect_simd(fb, fb_w, fb_h, cx, cy, 1, zoom, 0xFFEF4444)
+    fill_rect_simd(fb, fb_w, fb_h, cx + zoom - 1, cy, 1, zoom, 0xFFEF4444)
+
+# Headless verification of FIR energy conservation, glyph rasterization, and SIMD blend
+fn verify_renderer(mut r: FontRenderer) -> bool:
+    # 1. Verify 5-tap FIR filter energy conservation on a step pulse
+    mut raw: [f32, 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mut out: [f32, 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    fir5_row_simd(raw.as_slice(), out.as_slice(), 2, 2, 12)
+    mut sum_raw: f32 = 0.0
+    mut sum_out: f32 = 0.0
+    loop i in 2..14:
+        sum_raw += raw[i]
+        sum_out += out[i]
+    if abs(sum_raw - sum_out) > 0.001:
+        print("FAIL: FIR energy conservation mismatch:", sum_raw, "vs", sum_out)
+        return false
+
+    # 2. Verify glyph rasterization produces non-zero subpixel coverage for 'A'
+    gid_a = font_glyph_id(r.font, 65)
+    g_idx = rasterize_glyph(r, gid_a, 16.0, 64, 0)
+    gw = r.glyphs.width[g_idx]
+    gh = r.glyphs.height[g_idx]
+    if gw <= 0 || gh <= 0:
+        print("FAIL: rasterize_glyph('A') produced empty bitmap")
+        return false
+    ax = r.glyphs.atlas_x[g_idx]
+    ay = r.glyphs.atlas_y[g_idx]
+    mut non_zero: i32 = 0
+    loop row in 0..gh:
+        loop col in 0..gw:
+            if r.atlas[(ay + row) * ATLAS_W + (ax + col)] != 0:
+                non_zero += 1
+    if non_zero < 10:
+        print("FAIL: rasterize_glyph('A') had too few lit pixels:", non_zero)
+        return false
+
+    # 3. Verify SIMD gamma-correct blend (black text on white bg with full R, half G, zero B)
+    mut fb_test: [u32, 4] = [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF]
+    mut cov_test: [u32, 4] = [0x00FF8000, 0x00FF8000, 0x00FF8000, 0x00FF8000]
+    blit_glyph_rgb_gamma_simd(fb_test.as_mut_slice(), 0, 4, cov_test.as_slice(), 0, 4, 4, 1, 0.0, 0.0, 0.0, 0.0)
+    px0 = fb_test[0]
+    r_ch = (px0 >> 16) & 255
+    g_ch = (px0 >> 8) & 255
+    b_ch = px0 & 255
+    # R: cov=1.0 -> 0; G: cov~0.5 -> sqrt(0.5)*255 ~ 180; B: cov=0.0 -> 255
+    if r_ch > 2 || g_ch < 175 || g_ch > 186 || b_ch < 253:
+        print("FAIL: SIMD gamma blend mismatch R/G/B:", r_ch, g_ch, b_ch)
+        return false
+
+    return true
+
+fn render_column(
+    mut r: FontRenderer,
+    x0: f32,
+    y_start: f32,
+    body_size: f32,
+    fg: u32,
+    muted: u32,
+    accent: u32,
+    header: str
+):
+    mut y = y_start
+    font_push_text(r, header, x0, y, 22.0, accent)
+    y += 30.0
+
+    # Size waterfall (small sizes highlight ClearType subpixel clarity)
+    sizes: [f32, 9] = [10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 20.0, 28.0, 38.0]
+    labels: [str, 9] = [
+        "10px  The quick brown fox jumps over the lazy dog 0123456789",
+        "11px  The quick brown fox jumps over the lazy dog 0123456789",
+        "12px  The quick brown fox jumps over the lazy dog 0123456789",
+        "13px  The quick brown fox jumps over the lazy dog 0123456789",
+        "14px  The quick brown fox jumps over the lazy dog 0123456789",
+        "16px  Sphinx of black quartz, judge my vow! []{}()",
+        "20px  Pack my box with five dozen liquor jugs.",
+        "28px  ClearType Subpixel SIMD",
+        "38px  Crisp Vector Text"
+    ]
+    loop i in 0..9:
+        sz = sizes[i]
+        y += font_line_height(r, sz)
+        font_push_text(r, labels[i], x0, y, sz, fg)
+
+    # Interactive scalable paragraph
+    y += 26.0
+    font_push_text(r, "Interactive body sample (Up/Down or Wheel to scale):", x0, y, 13.0, muted)
+    lh = font_line_height(r, body_size)
+    y += lh + 4.0
+    font_push_text(r, "Neolang compiles flat SoA loops directly to 128-bit SIMD.", x0, y, body_size, fg)
+    y += lh
+    font_push_text(r, "Each glyph uses 3x horizontal oversampling, analytic area", x0, y, body_size, fg)
+    y += lh
+    font_push_text(r, "integration, a 5-tap energy-conserving FIR filter, and", x0, y, body_size, fg)
+    y += lh
+    font_push_text(r, "linear-light gamma 2.0 per-channel blending with stem boost.", x0, y, body_size, fg)
+
+fn main() -> i32:
+    f = load_system_font()
+    if !font_is_valid(f):
+        print("Error: could not load any system TTF font.")
+        return 1
+
+    mut renderer = font_renderer_create(f)
+    if !verify_renderer(renderer):
+        font_destroy(f)
+        return 2
+    print("Self-test passed: FIR energy conservation, outline rasterizer, SIMD gamma blend OK.")
+
+    mut win = window_create("Neolang SIMD Subpixel Font Renderer (1/2/3 Mode, G Gamma, C Contrast, Z Loupe)", 1180, 740)
+    mut body_size: f32 = 15.0
+    mut show_loupe = false
+    mut last_us: i64 = 0
+    mut dirty = true
+    mut prev_w: i32 = 0
+    mut prev_h: i32 = 0
+    mut prev_mx: i32 = -1
+    mut prev_my: i32 = -1
+    mut loupe_snap = Vec[u32]()
+    loupe_snap.reserve(841)
+
+    loop win.is_open():
+        win.poll_events()
+
+        if win.is_escape_pressed():
+            win.close()
+            break
+
+        if win.is_key_pressed(KeyCode.Num1):
+            renderer.subpixel_mode = SUBPIXEL_RGB
+            dirty = true
+        if win.is_key_pressed(KeyCode.Num2):
+            renderer.subpixel_mode = SUBPIXEL_BGR
+            dirty = true
+        if win.is_key_pressed(KeyCode.Num3):
+            renderer.subpixel_mode = SUBPIXEL_GRAY
+            dirty = true
+        if win.is_key_pressed(KeyCode.G):
+            renderer.gamma_correct = !renderer.gamma_correct
+            dirty = true
+        if win.is_key_pressed(KeyCode.C):
+            renderer.contrast = if renderer.contrast > 0.05: 0.0 else: 0.18
+            dirty = true
+        if win.is_key_pressed(KeyCode.Z):
+            show_loupe = !show_loupe
+            dirty = true
+        if win.is_key_pressed(KeyCode.Up):
+            body_size = min(body_size + 1.0, 32.0)
+            dirty = true
+        if win.is_key_pressed(KeyCode.Down):
+            body_size = max(body_size - 1.0, 9.0)
+            dirty = true
+
+        wheel = win.scroll_dy()
+        if wheel != 0:
+            body_size = (body_size + (wheel as f32) * 0.5).clamp(9.0, 32.0)
+            dirty = true
+
+        fb_w = win.scaled_width()
+        fb_h = win.scaled_height()
+        if fb_w != prev_w || fb_h != prev_h:
+            prev_w = fb_w
+            prev_h = fb_h
+            dirty = true
+
+        sc = win.scale_factor()
+        mx = win.mouse_x() * sc
+        my = win.mouse_y() * sc
+        if show_loupe && (mx != prev_mx || my != prev_my):
+            prev_mx = mx
+            prev_my = my
+            dirty = true
+
+        if dirty:
+            dirty = false
+            t0 = clock_seconds()
+            half_w = fb_w / 2
+            bar_h = 44
+
+            mut fb = win.framebuffer_slice()
+
+            # Top status bar + split light/dark canvas
+            fill_rect_simd(fb, fb_w, fb_h, 0, 0, fb_w, bar_h, 0xFF1E2230)
+            fill_rect_simd(fb, fb_w, fb_h, 0, bar_h, half_w, fb_h - bar_h, 0xFFF7F8FA)
+            fill_rect_simd(fb, fb_w, fb_h, half_w, bar_h, fb_w - half_w, fb_h - bar_h, 0xFF14161F)
+            fill_rect_simd(fb, fb_w, fb_h, half_w - 1, bar_h, 2, fb_h - bar_h, 0xFF334155)
+
+            font_begin_frame(renderer)
+
+            # Status bar text
+            mode_lbl = if renderer.subpixel_mode == SUBPIXEL_RGB:
+                "Mode: [1] RGB ClearType"
+            else if renderer.subpixel_mode == SUBPIXEL_BGR:
+                "Mode: [2] BGR ClearType"
+            else:
+                "Mode: [3] Grayscale AA"
+            gamma_lbl = if renderer.gamma_correct: " | [G] Gamma: Linear" else: " | [G] Gamma: Naive sRGB"
+            contrast_lbl = if renderer.contrast > 0.05: " | [C] Contrast: On" else: " | [C] Contrast: Off"
+            loupe_lbl = if show_loupe: " | [Z] Loupe: On" else: " | [Z] Loupe: Off"
+
+            mut bar_x = font_push_text(renderer, mode_lbl, 18.0, 28.0, 14.0, 0xFF93C5FD)
+            bar_x = font_push_text(renderer, gamma_lbl, bar_x, 28.0, 14.0, 0xFFE2E8F0)
+            bar_x = font_push_text(renderer, contrast_lbl, bar_x, 28.0, 14.0, 0xFFE2E8F0)
+            bar_x = font_push_text(renderer, loupe_lbl, bar_x, 28.0, 14.0, 0xFFFCA5A5)
+
+            # Light canvas (left) and dark canvas (right)
+            render_column(renderer, 24.0, (bar_h + 36) as f32, body_size, 0xFF111318, 0xFF526075, 0xFF1D4ED8, "Light Canvas (Dark Ink)")
+            render_column(renderer, (half_w + 24) as f32, (bar_h + 36) as f32, body_size, 0xFFE8ECF4, 0xFF94A3B8, 0xFF60A5FA, "Dark Canvas (Light Ink)")
+
+            font_flush(renderer, fb, fb_w, fb_h)
+
+            if show_loupe && mx >= 0 && my >= 0:
+                draw_loupe(fb, fb_w, fb_h, mx, my, loupe_snap)
+
+            t1 = clock_seconds()
+            last_us = ((t1 - t0) * 1000000.0) as i64
+
+            win.present()
+
+        win.wait_for_vsync()
+
+    print("Last frame render time (us):", last_us, "Cached glyphs:", renderer.glyphs.count)
+    win.destroy()
+    font_destroy(f)
+    return 0
