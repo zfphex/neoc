@@ -9,7 +9,54 @@ use crate::lexer::{
     TokKind, Tokens, find_newline, lex_slice, parse_float_literal, parse_int_literal,
     skip_indented_body, unescape_string_literal,
 };
-use crate::span::{DiagBag, FileId, Interner, Span, SymId, SymInterner};
+use crate::span::{DiagBag, Diagnostic, FileId, Interner, Span, SymId, SymInterner};
+
+fn describe_found(kind: TokKind, text: &str) -> String {
+    match kind {
+        TokKind::Ident | TokKind::IntLit | TokKind::FloatLit | TokKind::StrLit
+            if !text.is_empty() && text.len() <= 24 =>
+        {
+            format!("{} `{text}`", kind.describe())
+        }
+        _ => kind.describe().to_string(),
+    }
+}
+
+fn emit_expected_tok(
+    diags: &mut DiagBag,
+    sp: Span,
+    rule: &'static str,
+    expected: TokKind,
+    found_kind: TokKind,
+    found_text: &str,
+) {
+    let found = describe_found(found_kind, found_text);
+    let mut diag = Diagnostic::error(sp, format!("expected {}, found {found}", expected.describe()))
+        .with_rule(rule)
+        .with_primary_label(format!("expected {} here", expected.describe()));
+    if expected == TokKind::Colon
+        && matches!(found_kind, TokKind::Newline | TokKind::Indent | TokKind::LBrace)
+    {
+        diag = diag.with_help("blocks in NeoLang start with `:`");
+    }
+    diags.emit(diag);
+}
+
+fn emit_expected_desc(
+    diags: &mut DiagBag,
+    sp: Span,
+    rule: &'static str,
+    expected_desc: &'static str,
+    found_kind: TokKind,
+    found_text: &str,
+) {
+    let found = describe_found(found_kind, found_text);
+    diags.emit(
+        Diagnostic::error(sp, format!("expected {expected_desc}, found {found}"))
+            .with_rule(rule)
+            .with_primary_label(format!("expected {expected_desc} here")),
+    );
+}
 
 // ---------------------------------------------------------------------------
 // Pass 1: Byte-Range Top-Level Scanner (Skips Indented Bodies)
@@ -475,28 +522,28 @@ impl<'a> TokCursor<'a> {
         if self.peek() == expected {
             Some(self.bump().1)
         } else {
-            let sp = self.cur_span();
-            self.diags.error(
-                sp,
-                rule,
-                format!("expected `{expected:?}`, found `{:?}`", self.peek()),
-            );
+            let (sp, found_kind, found_text) = (self.cur_span(), self.peek(), self.cur_text());
+            emit_expected_tok(self.diags, sp, rule, expected, found_kind, found_text);
             None
         }
     }
 
     fn expect_ident(&mut self, rule: &'static str) -> Option<(SymId, Span)> {
+        self.expect_ident_as("identifier", rule)
+    }
+
+    fn expect_ident_as(
+        &mut self,
+        expected_desc: &'static str,
+        rule: &'static str,
+    ) -> Option<(SymId, Span)> {
         if self.peek() == TokKind::Ident {
             let text = self.cur_text();
             let sp = self.bump().1;
             Some((self.interner.intern(text), sp))
         } else {
-            let sp = self.cur_span();
-            self.diags.error(
-                sp,
-                rule,
-                format!("expected identifier, found `{:?}`", self.peek()),
-            );
+            let (sp, found_kind, found_text) = (self.cur_span(), self.peek(), self.cur_text());
+            emit_expected_desc(self.diags, sp, rule, expected_desc, found_kind, found_text);
             None
         }
     }
@@ -642,9 +689,9 @@ impl<'a> TokCursor<'a> {
             });
         }
 
-        let (name, mut end_sp) = self.expect_ident("types.syntax")?;
+        let (name, mut end_sp) = self.expect_ident_as("type", "types.syntax")?;
         if self.eat(TokKind::Dot) {
-            let (ty_name, sp2) = self.expect_ident("types.syntax")?;
+            let (ty_name, sp2) = self.expect_ident_as("type name", "types.syntax")?;
             return Some(TypeRef {
                 kind: TypeRefKind::Qualified(name, ty_name),
                 span: start.merge(sp2),
@@ -1386,28 +1433,28 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         if self.peek() == expected {
             Some(self.bump().1)
         } else {
-            let sp = self.cur_span();
-            self.diags.error(
-                sp,
-                rule,
-                format!("expected `{expected:?}`, found `{:?}`", self.peek()),
-            );
+            let (sp, found_kind, found_text) = (self.cur_span(), self.peek(), self.cur_text());
+            emit_expected_tok(self.diags, sp, rule, expected, found_kind, found_text);
             None
         }
     }
 
     fn expect_ident(&mut self, rule: &'static str) -> Option<(SymId, Span)> {
+        self.expect_ident_as("identifier", rule)
+    }
+
+    fn expect_ident_as(
+        &mut self,
+        expected_desc: &'static str,
+        rule: &'static str,
+    ) -> Option<(SymId, Span)> {
         if self.peek() == TokKind::Ident {
             let txt = self.cur_text();
             let sp = self.bump().1;
             Some((self.interner.intern_sym(txt), sp))
         } else {
-            let sp = self.cur_span();
-            self.diags.error(
-                sp,
-                rule,
-                format!("expected identifier, found `{:?}`", self.peek()),
-            );
+            let (sp, found_kind, found_text) = (self.cur_span(), self.peek(), self.cur_text());
+            emit_expected_desc(self.diags, sp, rule, expected_desc, found_kind, found_text);
             None
         }
     }
@@ -1468,9 +1515,9 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 span: start.merge(end),
             });
         }
-        let (name, mut end_sp) = self.expect_ident("types.syntax")?;
+        let (name, mut end_sp) = self.expect_ident_as("type", "types.syntax")?;
         if self.eat(TokKind::Dot) {
-            let (ty_name, sp2) = self.expect_ident("types.syntax")?;
+            let (ty_name, sp2) = self.expect_ident_as("type name", "types.syntax")?;
             return Some(TypeRef {
                 kind: TypeRefKind::Qualified(name, ty_name),
                 span: start.merge(sp2),
@@ -2753,10 +2800,11 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 }
             }
             _ => {
-                self.diags.error(
-                    start,
-                    "expr.syntax",
-                    format!("unexpected token `{:?}` in expression", self.peek()),
+                let found = describe_found(self.peek(), self.cur_text());
+                self.diags.emit(
+                    Diagnostic::error(start, format!("unexpected {found} in expression"))
+                        .with_rule("expr.syntax")
+                        .with_primary_label("expected expression"),
                 );
                 None
             }
@@ -3097,10 +3145,11 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 }
             }
             _ => {
-                self.diags.error(
-                    start,
-                    "pat.exhaustiveness",
-                    format!("unexpected token `{:?}` in pattern", self.peek()),
+                let found = describe_found(self.peek(), self.cur_text());
+                self.diags.emit(
+                    Diagnostic::error(start, format!("unexpected {found} in pattern"))
+                        .with_rule("pat.exhaustiveness")
+                        .with_primary_label("expected pattern"),
                 );
                 None
             }

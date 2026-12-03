@@ -1,6 +1,7 @@
 //! CLI entry point for `neoc` (`run`, `build`, `check`, `test`, `asm`, `lsp`, `--opt=...`, `--profile=...`, `--target=...`).
 
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
+use neoc::diag::{format_cli_error, render_diagnostics};
 use neoc::driver::{compile_file, run_compiled_tests};
 use neoc::link::{emit_macho_64, emit_macho_object, emit_pe_64, jit::JitMemory, link_macho_static};
 use neoc::lsp::LspServer;
@@ -97,16 +98,19 @@ fn main() {
     }
 
     let path = file_path.unwrap_or_else(|| {
-        eprintln!("error: missing input `.neo` file");
+        eprintln!("{}", format_cli_error("missing input `.neo` file"));
         process::exit(1);
     });
 
     let prog = match compile_file(Path::new(&path), opts) {
-        Ok(p) => p,
-        Err(diags) => {
-            for d in diags.items() {
-                eprintln!("{:?}", d);
+        Ok(p) => {
+            if !p.diags.items().is_empty() {
+                eprint!("{}", render_diagnostics(&p.diags, &p.sources));
             }
+            p
+        }
+        Err(err) => {
+            eprint!("{}", err.render());
             process::exit(1);
         }
     };

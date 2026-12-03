@@ -24,7 +24,7 @@ fn main() -> i32:
     print(btn2)
 
     # 3. Chained calls with UFCS syntax and nested builders
-    mut ui = 3
+    ui = 3
     btn3 = ui.button(300).width(calc_width(100).padding(20)).icon(7)
     print(btn3)
 

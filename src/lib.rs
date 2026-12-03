@@ -9,6 +9,7 @@
 pub mod aarch64;
 pub mod ast;
 pub mod config;
+pub mod diag;
 pub mod driver;
 pub mod gpu_msl;
 pub mod gpu_spirv;

@@ -130,6 +130,109 @@ pub enum TokKind {
     At,
 }
 
+impl TokKind {
+    /// Human-readable description of a token kind for compiler diagnostics.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            TokKind::Newline => "end of line",
+            TokKind::Indent => "indentation",
+            TokKind::Dedent => "dedent",
+            TokKind::Eof => "end of file",
+            TokKind::Ident => "identifier",
+            TokKind::Underscore => "`_`",
+            TokKind::IntLit => "integer literal",
+            TokKind::FloatLit => "float literal",
+            TokKind::StrLit => "string literal",
+            TokKind::KwUse => "keyword `use`",
+            TokKind::KwFn => "keyword `fn`",
+            TokKind::KwConst => "keyword `const`",
+            TokKind::KwType => "keyword `type`",
+            TokKind::KwStruct => "keyword `struct`",
+            TokKind::KwEnum => "keyword `enum`",
+            TokKind::KwFlags => "keyword `flags`",
+            TokKind::KwView => "keyword `view`",
+            TokKind::KwPipeline => "keyword `pipeline`",
+            TokKind::KwExtern => "keyword `extern`",
+            TokKind::KwIf => "keyword `if`",
+            TokKind::KwElse => "keyword `else`",
+            TokKind::KwMatch => "keyword `match`",
+            TokKind::KwLoop => "keyword `loop`",
+            TokKind::KwIn => "keyword `in`",
+            TokKind::KwBreak => "keyword `break`",
+            TokKind::KwContinue => "keyword `continue`",
+            TokKind::KwReturn => "keyword `return`",
+            TokKind::KwDefer => "keyword `defer`",
+            TokKind::KwWith => "keyword `with`",
+            TokKind::KwUnsafe => "keyword `unsafe`",
+            TokKind::KwOrReturn => "keyword `or_return`",
+            TokKind::KwOrElse => "keyword `or_else`",
+            TokKind::KwMut => "keyword `mut`",
+            TokKind::KwOwn => "keyword `own`",
+            TokKind::KwFrom => "keyword `from`",
+            TokKind::KwAs => "keyword `as`",
+            TokKind::KwSet => "keyword `set`",
+            TokKind::KwWhere => "keyword `where`",
+            TokKind::KwSimd => "keyword `simd`",
+            TokKind::KwSpawn => "keyword `spawn`",
+            TokKind::KwParallel => "keyword `parallel`",
+            TokKind::KwPar => "keyword `par`",
+            TokKind::KwProfile => "keyword `profile`",
+            TokKind::KwTrue => "`true`",
+            TokKind::KwFalse => "`false`",
+            TokKind::Plus => "`+`",
+            TokKind::Minus => "`-`",
+            TokKind::Star => "`*`",
+            TokKind::Slash => "`/`",
+            TokKind::Percent => "`%`",
+            TokKind::PlusPercent => "`+%`",
+            TokKind::MinusPercent => "`-%`",
+            TokKind::StarPercent => "`*%`",
+            TokKind::PlusPipe => "`+|`",
+            TokKind::MinusPipe => "`-|`",
+            TokKind::StarPipe => "`*|`",
+            TokKind::Amp => "`&`",
+            TokKind::Pipe => "`|`",
+            TokKind::Caret => "`^`",
+            TokKind::Tilde => "`~`",
+            TokKind::Shl => "`<<`",
+            TokKind::Shr => "`>>`",
+            TokKind::AndAnd => "`&&`",
+            TokKind::OrOr => "`||`",
+            TokKind::Bang => "`!`",
+            TokKind::EqEq => "`==`",
+            TokKind::BangEq => "`!=`",
+            TokKind::Lt => "`<`",
+            TokKind::LtEq => "`<=`",
+            TokKind::Gt => "`>`",
+            TokKind::GtEq => "`>=`",
+            TokKind::Eq => "`=`",
+            TokKind::PlusEq => "`+=`",
+            TokKind::MinusEq => "`-=`",
+            TokKind::StarEq => "`*=`",
+            TokKind::SlashEq => "`/=`",
+            TokKind::PlusEqPercent => "`+=%`",
+            TokKind::MinusEqPercent => "`-=%`",
+            TokKind::StarEqPercent => "`*=%`",
+            TokKind::PlusEqPipe => "`+=|`",
+            TokKind::MinusEqPipe => "`-=|`",
+            TokKind::StarEqPipe => "`*=|`",
+            TokKind::LParen => "`(`",
+            TokKind::RParen => "`)`",
+            TokKind::LBracket => "`[`",
+            TokKind::RBracket => "`]`",
+            TokKind::LBrace => "`{`",
+            TokKind::RBrace => "`}`",
+            TokKind::Colon => "`:`",
+            TokKind::Comma => "`,`",
+            TokKind::Dot => "`.`",
+            TokKind::DotDot => "`..`",
+            TokKind::Arrow => "`->`",
+            TokKind::Question => "`?`",
+            TokKind::At => "`@`",
+        }
+    }
+}
+
 /// Compact 12-byte token record in a single contiguous vector (1 push, 1 cache line).
 #[derive(Clone, Copy, Debug)]
 pub struct Tok {
@@ -693,12 +796,22 @@ pub fn lex_slice(
                 }
             }
             _ => {
-                diags.error(
-                    Span::new(file, i as u32, (i + 1) as u32),
-                    "lex.encoding",
-                    format!("unexpected character `{}`", b as char),
-                );
-                i += 1;
+                if let Some(ch) = full_src[i..end].chars().next() {
+                    let ch_len = ch.len_utf8();
+                    diags.error(
+                        Span::new(file, i as u32, (i + ch_len) as u32),
+                        "lex.encoding",
+                        format!("unexpected character `{ch}`"),
+                    );
+                    i += ch_len;
+                } else {
+                    diags.error(
+                        Span::new(file, i as u32, (i + 1) as u32),
+                        "lex.encoding",
+                        format!("unexpected byte `0x{b:02X}`"),
+                    );
+                    i += 1;
+                }
             }
         }
     }

@@ -177,7 +177,24 @@ function activate(context) {
           d.range.end.line, d.range.end.character
         );
         const severity = d.severity === 1 ? vscode.DiagnosticSeverity.Error : vscode.DiagnosticSeverity.Warning;
-        return new vscode.Diagnostic(range, d.message, severity);
+        const diag = new vscode.Diagnostic(range, d.message, severity);
+        diag.source = d.source || 'neoc';
+        if (d.code !== undefined && d.code !== null) {
+          diag.code = d.code;
+        }
+        if (Array.isArray(d.relatedInformation) && d.relatedInformation.length > 0) {
+          diag.relatedInformation = d.relatedInformation.map(ri => new vscode.DiagnosticRelatedInformation(
+            new vscode.Location(
+              vscode.Uri.parse(ri.location.uri),
+              new vscode.Range(
+                ri.location.range.start.line, ri.location.range.start.character,
+                ri.location.range.end.line, ri.location.range.end.character
+              )
+            ),
+            ri.message
+          ));
+        }
+        return diag;
       });
       diagnosticCollection.set(targetUri, diags);
     });

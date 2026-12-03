@@ -18,9 +18,8 @@ use crate::lexer::{TokKind, Tokens, lex_slice};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    BitOp, ChanOp, ConstVal, FnId, FnSig, GpuBufferOp, GpuPtrOp, GpuSliceOp, LocalInfo, MapOp, PolyMathOp,
-    ProgramIndex, RegionOp, ResolvedCall, ResolvedField, SemaScratch, SliceOp, TableOp, TypeId,
-    TypeKind, TypedBody, VecOp, check_body_with_scratch,
+    BitOp, ConstVal, FnId, FnSig, LocalInfo, PolyMathOp, ProgramIndex, ResolvedCall, ResolvedField,
+    SemaScratch, TypeId, TypeKind, TypedBody, check_body_with_scratch,
 };
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, Severity, Span, SymId};
 use jzon::{JsonValue, array, object};
@@ -804,77 +803,7 @@ fn analyze_document(
 // ---------------------------------------------------------------------------
 
 fn format_type(index: &ProgramIndex, typed: Option<&TypedBody>, tid: TypeId) -> String {
-    let meta = match typed {
-        Some(tb) => tb.type_meta(index, tid),
-        None => {
-            if (tid.0 as usize) < index.types.len() {
-                index.type_meta(tid)
-            } else {
-                return "<unknown>".to_string();
-            }
-        }
-    };
-    match &meta.kind {
-        TypeKind::Primitive
-        | TypeKind::Region
-        | TypeKind::String
-        | TypeKind::Struct(_)
-        | TypeKind::Enum(_)
-        | TypeKind::Flags(_)
-        | TypeKind::Distinct { .. }
-        | TypeKind::View(_) => index.interner.resolve(meta.name).to_string(),
-        TypeKind::Array { elem, len } => {
-            format!("[{}, {}]", format_type(index, typed, *elem), len)
-        }
-        TypeKind::Slice { elem, is_mut } => {
-            if *is_mut {
-                format!("mut [{}]", format_type(index, typed, *elem))
-            } else {
-                format!("[{}]", format_type(index, typed, *elem))
-            }
-        }
-        TypeKind::Vec(e) => format!("Vec[{}]", format_type(index, typed, *e)),
-        TypeKind::Table(tm) => format!("Table[{}]", format_type(index, typed, tm.row_ty)),
-        TypeKind::Map(k, v) => format!(
-            "Map[{}, {}]",
-            format_type(index, typed, *k),
-            format_type(index, typed, *v)
-        ),
-        TypeKind::Option(e) => format!("Option[{}]", format_type(index, typed, *e)),
-        TypeKind::Result(ok, err) => format!(
-            "Result[{}, {}]",
-            format_type(index, typed, *ok),
-            format_type(index, typed, *err)
-        ),
-        TypeKind::Handle(e) => format!("Handle[{}]", format_type(index, typed, *e)),
-        TypeKind::Task(e) => format!("Task[{}]", format_type(index, typed, *e)),
-        TypeKind::Channel(e) => format!("Channel[{}]", format_type(index, typed, *e)),
-        TypeKind::Ptr(e) => format!("Ptr[{}]", format_type(index, typed, *e)),
-        TypeKind::GpuPtr { elem, is_rw } => {
-            if *is_rw {
-                format!("GpuRw[{}]", format_type(index, typed, *elem))
-            } else {
-                format!("Gpu[{}]", format_type(index, typed, *elem))
-            }
-        }
-        TypeKind::GpuSlice { elem, is_rw } => {
-            if *is_rw {
-                format!("GpuSliceRw[{}]", format_type(index, typed, *elem))
-            } else {
-                format!("GpuSlice[{}]", format_type(index, typed, *elem))
-            }
-        }
-        TypeKind::GpuBuffer(e) => format!("GpuBuffer[{}]", format_type(index, typed, *e)),
-        TypeKind::Tuple(elems) => {
-            let parts: Vec<String> = elems
-                .iter()
-                .map(|&e| format_type(index, typed, e))
-                .collect();
-            format!("({})", parts.join(", "))
-        }
-        TypeKind::Error => "<error>".to_string(),
-        TypeKind::Never => "!".to_string(),
-    }
+    index.format_type(typed, tid)
 }
 
 fn format_const_val(v: ConstVal) -> String {
@@ -1294,84 +1223,22 @@ fn hover_from_resolved_call(
             "```neolang\n{}\n```",
             format_type(index, Some(typed), tid)
         )),
-        ResolvedCall::VecMethod { elem_ty, op, .. } => {
-            let t = format_type(index, Some(typed), elem_ty);
-            let sig = match op {
-                VecOp::Push => format!("fn Vec[{t}].push(mut self, val: {t})"),
-                VecOp::Pop => format!("fn Vec[{t}].pop(mut self) -> Option[{t}]"),
-                VecOp::Len => format!("fn Vec[{t}].len(self) -> i64"),
-                VecOp::Clear => format!("fn Vec[{t}].clear(mut self)"),
-                VecOp::Reserve => format!("fn Vec[{t}].reserve(mut self, cap: i64)"),
-                VecOp::AsSlice => format!("fn Vec[{t}].as_slice(self) -> [{t}]"),
-            };
-            Some(format!("```neolang\n{sig}\n```"))
-        }
-        ResolvedCall::MapMethod {
-            key_ty, val_ty, op, ..
-        } => {
-            let k = format_type(index, Some(typed), key_ty);
-            let v = format_type(index, Some(typed), val_ty);
-            let sig = match op {
-                MapOp::Insert => format!("fn Map[{k}, {v}].insert(mut self, key: {k}, val: {v})"),
-                MapOp::Get => format!("fn Map[{k}, {v}].get(self, key: {k}) -> Option[{v}]"),
-                MapOp::Contains => format!("fn Map[{k}, {v}].contains(self, key: {k}) -> bool"),
-                MapOp::Remove => format!("fn Map[{k}, {v}].remove(mut self, key: {k}) -> bool"),
-                MapOp::Len => format!("fn Map[{k}, {v}].len(self) -> i64"),
-            };
-            Some(format!("```neolang\n{sig}\n```"))
-        }
-        ResolvedCall::SliceMethod { elem_ty, op, .. } => {
-            let t = format_type(index, Some(typed), elem_ty);
-            let sig = match op {
-                SliceOp::Len => format!("fn [{t}].len(self) -> i64"),
-                SliceOp::AsPtr => format!("fn [{t}].as_ptr(self) -> Ptr[{t}]"),
-                SliceOp::SplitAt => format!("fn [{t}].split_at(self, mid: i64) -> ([{t}], [{t}])"),
-                SliceOp::Fill => format!("fn mut [{t}].fill(mut self, val: {t})"),
-                SliceOp::CopyFrom => format!("fn mut [{t}].copy_from(mut self, src: [{t}])"),
-                SliceOp::AsBytes => format!("fn [{t}].as_bytes(self) -> [u8]"),
-            };
-            Some(format!("```neolang\n{sig}\n```"))
-        }
-        ResolvedCall::TableMethod { tbl_ty, op, .. } => {
-            let row = match &typed.type_meta(index, tbl_ty).kind {
-                TypeKind::Table(tm) => format_type(index, Some(typed), tm.row_ty),
-                _ => "T".to_string(),
-            };
-            let sig = match op {
-                TableOp::Push => format!("fn Table[{row}].push(mut self, row: {row})"),
-                TableOp::Spawn => {
-                    format!("fn Table[{row}].spawn(mut self, row: {row}) -> Handle[{row}]")
-                }
-                TableOp::Destroy => {
-                    format!("fn Table[{row}].destroy(mut self, handle: Handle[{row}])")
-                }
-                TableOp::Clear => format!("fn Table[{row}].clear(mut self)"),
-                TableOp::Reserve => format!("fn Table[{row}].reserve(mut self, cap: i64)"),
-                TableOp::Append => format!("fn Table[{row}].append(mut self, other: Table[{row}])"),
-                TableOp::Get => {
-                    format!("fn Table[{row}].get(self, handle: Handle[{row}]) -> Option[{row}]")
-                }
-                TableOp::Set => {
-                    format!("fn Table[{row}].set(mut self, handle: Handle[{row}], row: {row})")
-                }
-                TableOp::Count => format!("fn Table[{row}].count(self) -> i64"),
-            };
-            Some(format!("```neolang\n{sig}\n```"))
-        }
-        ResolvedCall::ChannelMethod { elem_ty, op, .. } => {
-            let t = format_type(index, Some(typed), elem_ty);
-            let sig = match op {
-                ChanOp::Send => format!("fn Channel[{t}].send(self, val: {t})"),
-                ChanOp::Recv => format!("fn Channel[{t}].recv(self) -> {t}"),
-                ChanOp::TryRecv => format!("fn Channel[{t}].try_recv(self) -> Option[{t}]"),
-            };
-            Some(format!("```neolang\n{sig}\n```"))
-        }
-        ResolvedCall::RegionMethod { op, .. } => {
-            let sig = match op {
-                RegionOp::Checkpoint => "fn Region.checkpoint(self) -> i64",
-                RegionOp::Format => "fn Region.format(self, template: str, args...) -> str",
-            };
+        ResolvedCall::VecMethod { .. }
+        | ResolvedCall::MapMethod { .. }
+        | ResolvedCall::StringMethod { .. }
+        | ResolvedCall::RegionMethod { .. }
+        | ResolvedCall::SliceMethod { .. }
+        | ResolvedCall::GpuPtrMethod { .. }
+        | ResolvedCall::GpuSliceMethod { .. }
+        | ResolvedCall::GpuBufferMethod { .. }
+        | ResolvedCall::TableMethod { .. }
+        | ResolvedCall::ChannelMethod { .. }
+        | ResolvedCall::TaskJoin(_)
+        | ResolvedCall::TaskTryTake(_)
+        | ResolvedCall::TaskCancel(_)
+        | ResolvedCall::FlagsBits(_)
+        | ResolvedCall::FlagsHas(_) => {
+            let sig = index.format_resolved_call_sig(typed, call)?;
             Some(format!("```neolang\n{sig}\n```"))
         }
         ResolvedCall::OptionSome(ty) => Some(format!(
@@ -1386,11 +1253,6 @@ fn hover_from_resolved_call(
             "```neolang\nResult.Err(err) -> {}\n```",
             format_type(index, Some(typed), ty)
         )),
-        ResolvedCall::FlagsBits(_) => Some("```neolang\nfn flags.bits(self) -> u64\n```".into()),
-        ResolvedCall::FlagsHas(_) => {
-            Some("```neolang\nfn flags.has(self, mask) -> bool\n```".into())
-        }
-        ResolvedCall::TaskJoin(_) => Some("```neolang\nfn Task[T].join(own self) -> T\n```".into()),
         ResolvedCall::Runtime(rf) | ResolvedCall::UfcsRuntime { func: rf, .. } => {
             Some(format_runtime_fn(rf))
         }
@@ -1417,14 +1279,6 @@ fn hover_from_resolved_call(
             builtin_hover("debug").map(String::from)
         }
         ResolvedCall::ComptimeInt(v) => Some(format!("```neolang\ncomptime -> {v}\n```")),
-        ResolvedCall::TaskTryTake(_) => Some(
-            "```neolang\nfn Task.try_take(mut self) -> Option[T]\n```\nNon-blocking poll of a background `Task[T]` (`conc.task.ops`)."
-                .to_string(),
-        ),
-        ResolvedCall::TaskCancel(_) => Some(
-            "```neolang\nfn Task.cancel(mut self)\n```\nRequests cancellation of an in-flight background `Task[T]` (`conc.task.ops`)."
-                .to_string(),
-        ),
         ResolvedCall::TaskJoinAll { .. } => Some(
             "```neolang\nfn Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]\n```\nBlocks until every task completes and returns their results in original order (`conc.task.ops`)."
                 .to_string(),
@@ -1441,36 +1295,6 @@ fn hover_from_resolved_call(
             "```neolang\nfn as_bytes(val: T) -> [u8]\n```\nZero-copy read-only byte view of a POD value (`builtins.as_bytes`)."
                 .to_string(),
         ),
-        ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
-            let et = format_type(index, Some(typed), elem_ty);
-            let sig = match op {
-                GpuPtrOp::Addr => "fn addr(self) -> u64".to_string(),
-                GpuPtrOp::Add => format!("fn add(self, count: u64) -> Gpu[{et}]"),
-                GpuPtrOp::AsRw => format!("fn as_rw(self) -> GpuRw[{et}]"),
-                GpuPtrOp::AsRo => format!("fn as_ro(self) -> Gpu[{et}]"),
-            };
-            Some(format!("```neolang\n{sig}\n```\nGPU 64-bit device pointer operation (`gpu.types.ptrs`)."))
-        }
-        ResolvedCall::GpuSliceMethod { elem_ty, op, .. } => {
-            let et = format_type(index, Some(typed), elem_ty);
-            let sig = match op {
-                GpuSliceOp::AsRo => format!("fn as_ro(self) -> GpuSlice[{et}]"),
-            };
-            Some(format!("```neolang\n{sig}\n```\nGPU device slice operation (`gpu.types.ptrs`)."))
-        }
-        ResolvedCall::GpuBufferMethod { elem_ty, op, .. } => {
-            let et = format_type(index, Some(typed), elem_ty);
-            let sig = match op {
-                GpuBufferOp::Ptr => format!("fn ptr(self) -> Gpu[{et}]"),
-                GpuBufferOp::PtrRw => format!("fn ptr_rw(self) -> GpuRw[{et}]"),
-                GpuBufferOp::Slice => format!("fn slice(self) -> GpuSlice[{et}]"),
-                GpuBufferOp::SliceRw => format!("fn slice_rw(self) -> GpuSliceRw[{et}]"),
-                GpuBufferOp::Write => format!("fn write(self, offset: u64, data: [{et}])"),
-                GpuBufferOp::Read => format!("fn read(self) -> Vec[{et}]"),
-                GpuBufferOp::Free => "fn free(self, gpu: Gpu)".to_string(),
-            };
-            Some(format!("```neolang\n{sig}\n```\nPersistent GPU buffer operation (`gpu.types.ptrs`)."))
-        }
         ResolvedCall::GpuIntrinsic(op) => Some(format!(
             "```neolang\ngpu.{op:?}()\n```\nBuilt-in GPU shader intrinsic (`gpu.intrinsics`)."
         )),
@@ -1488,9 +1312,6 @@ fn hover_from_resolved_call(
         ),
         ResolvedCall::StringStatic(op) => Some(format!(
             "```neolang\nString.{op:?}(...)\n```\nBuilt-in owned UTF-8 `String` constructor (`types.string`)."
-        )),
-        ResolvedCall::StringMethod { op, .. } => Some(format!(
-            "```neolang\nString.{op:?}(...)\n```\nBuilt-in owned UTF-8 `String` method (`types.string`)."
         )),
         ResolvedCall::ComptimeStr(idx) => {
             let s = typed
@@ -3206,10 +3027,10 @@ fn get_diagnostics(doc: &DocAnalysis) -> JsonValue {
             Severity::Error => diagnostic_severity::ERROR,
             Severity::Warning => diagnostic_severity::WARNING,
         };
-        let message = match d.rule {
-            Some(rule) => format!("[{rule}] {}", d.message),
-            None => d.message.clone(),
-        };
+        let mut message = d.message.clone();
+        for h in &d.helps {
+            message.push_str(&format!("\nhelp: {h}"));
+        }
         let range = if d.span == Span::DUMMY {
             object! {
                 start: { line: 0, character: 0 },
@@ -3218,12 +3039,38 @@ fn get_diagnostics(doc: &DocAnalysis) -> JsonValue {
         } else {
             f.span_to_lsp_range(&doc.combined_src, d.span)
         };
-        let _ = out.push(object! {
+        let mut diag_obj = object! {
             range: range,
             severity: sev,
             source: "neoc",
             message: message,
-        });
+        };
+        if let Some(rule) = d.rule {
+            diag_obj["code"] = rule.into();
+        }
+        if !d.labels.is_empty() {
+            let mut related = array![];
+            for lbl in &d.labels {
+                if lbl.span == Span::DUMMY {
+                    continue;
+                }
+                if let Some(lf) = doc.files.get(lbl.span.file.0 as usize) {
+                    let lrange = lf.span_to_lsp_range(&doc.combined_src, lbl.span);
+                    let lmsg = lbl.message.as_deref().unwrap_or("related location");
+                    let _ = related.push(object! {
+                        location: {
+                            uri: lf.uri.clone(),
+                            range: lrange,
+                        },
+                        message: lmsg,
+                    });
+                }
+            }
+            if !related.is_empty() {
+                diag_obj["relatedInformation"] = related;
+            }
+        }
+        let _ = out.push(diag_obj);
     }
     out
 }

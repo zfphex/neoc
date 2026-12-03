@@ -86,6 +86,31 @@ impl SourceFile {
         }
     }
 
+    /// Byte range `[start, end)` for a 1-based line number, excluding trailing `\r`/`\n`.
+    pub fn line_range(&self, line_1based: u32) -> (u32, u32) {
+        if self.line_starts.is_empty() {
+            return (0, 0);
+        }
+        let idx = (line_1based.saturating_sub(1) as usize).min(self.line_starts.len() - 1);
+        let start = self.line_starts[idx];
+        let mut end = if idx + 1 < self.line_starts.len() {
+            self.line_starts[idx + 1]
+        } else {
+            self.text.len() as u32
+        };
+        let bytes = self.text.as_bytes();
+        while end > start && matches!(bytes[(end - 1) as usize], b'\n' | b'\r') {
+            end -= 1;
+        }
+        (start, end)
+    }
+
+    /// Source slice for a 1-based line number, excluding trailing `\r`/`\n`.
+    pub fn line_str(&self, line_1based: u32) -> &str {
+        let (s, e) = self.line_range(line_1based);
+        &self.text[s as usize..e as usize]
+    }
+
     /// Converts a byte offset into 1-based `(line, col)` in O(log lines).
     pub fn line_col(&self, offset: u32) -> LineCol {
         let clamped = offset.min(self.text.len() as u32);
@@ -93,9 +118,15 @@ impl SourceFile {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         };
+        let line_start = self.line_starts[idx] as usize;
+        let mut byte_end = clamped as usize;
+        while byte_end > line_start && !self.text.is_char_boundary(byte_end) {
+            byte_end -= 1;
+        }
+        let col = self.text[line_start..byte_end].chars().count() as u32 + 1;
         LineCol {
             line: (idx + 1) as u32,
-            col: (clamped - self.line_starts[idx]) + 1,
+            col,
         }
     }
 
@@ -124,6 +155,16 @@ impl SourceMap {
     #[inline]
     pub fn get(&self, id: FileId) -> &SourceFile {
         &self.files[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn get_opt(&self, id: FileId) -> Option<&SourceFile> {
+        self.files.get(id.0 as usize)
+    }
+
+    #[inline]
+    pub fn files(&self) -> &[SourceFile] {
+        &self.files
     }
 
     pub fn line_col(&self, span: Span) -> Option<(&str, LineCol)> {
@@ -512,10 +553,23 @@ fn fx_hash_bytes(bytes: &[u8]) -> u64 {
 // Diagnostics
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     Error,
     Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelStyle {
+    Primary,
+    Secondary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    pub span: Span,
+    pub style: LabelStyle,
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -525,7 +579,10 @@ pub struct Diagnostic {
     pub rule: Option<&'static str>,
     pub span: Span,
     pub message: String,
+    pub primary_label: Option<String>,
+    pub labels: Vec<Label>,
     pub notes: Vec<String>,
+    pub helps: Vec<String>,
 }
 
 impl Diagnostic {
@@ -535,7 +592,10 @@ impl Diagnostic {
             rule: None,
             span,
             message: message.into(),
+            primary_label: None,
+            labels: Vec::new(),
             notes: Vec::new(),
+            helps: Vec::new(),
         }
     }
 
@@ -545,7 +605,10 @@ impl Diagnostic {
             rule: None,
             span,
             message: message.into(),
+            primary_label: None,
+            labels: Vec::new(),
             notes: Vec::new(),
+            helps: Vec::new(),
         }
     }
 
@@ -554,30 +617,34 @@ impl Diagnostic {
         self
     }
 
+    pub fn with_primary_label(mut self, label: impl Into<String>) -> Self {
+        self.primary_label = Some(label.into());
+        self
+    }
+
+    pub fn with_label(mut self, span: Span, msg: impl Into<String>) -> Self {
+        if span != Span::DUMMY {
+            self.labels.push(Label {
+                span,
+                style: LabelStyle::Secondary,
+                message: Some(msg.into()),
+            });
+        }
+        self
+    }
+
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
         self
     }
 
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.helps.push(help.into());
+        self
+    }
+
     pub fn render(&self, sources: &SourceMap) -> String {
-        let kind = match self.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-        };
-        let mut out = String::new();
-        if let Some((file, lc)) = sources.line_col(self.span) {
-            out.push_str(&format!("{file}:{}:{}: ", lc.line, lc.col));
-        }
-        out.push_str(kind);
-        if let Some(rule) = self.rule {
-            out.push_str(&format!("[{rule}]"));
-        }
-        out.push_str(": ");
-        out.push_str(&self.message);
-        for note in &self.notes {
-            out.push_str(&format!("\n  note: {note}"));
-        }
-        out
+        crate::diag::render_diagnostic(self, sources)
     }
 }
 
@@ -591,7 +658,7 @@ impl DiagBag {
         Self::default()
     }
 
-    pub fn push(&mut self, diag: Diagnostic) {
+    pub fn emit(&mut self, diag: Diagnostic) {
         self.items.push(diag);
     }
 
@@ -609,6 +676,20 @@ impl DiagBag {
         self.items.iter().any(|d| d.severity == Severity::Error)
     }
 
+    pub fn error_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count()
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .count()
+    }
+
     pub fn items(&self) -> &[Diagnostic] {
         &self.items
     }
@@ -623,6 +704,26 @@ impl DiagBag {
 
     pub fn clear(&mut self) {
         self.items.clear();
+    }
+
+    pub fn sort_and_dedup(&mut self) {
+        self.items.sort_by(|a, b| {
+            (
+                a.span.file.0,
+                a.span.start,
+                a.span.end,
+                a.severity,
+                a.rule.unwrap_or(""),
+            )
+                .cmp(&(
+                    b.span.file.0,
+                    b.span.start,
+                    b.span.end,
+                    b.severity,
+                    b.rule.unwrap_or(""),
+                ))
+        });
+        self.items.dedup();
     }
 }
 

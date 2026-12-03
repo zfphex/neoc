@@ -9,10 +9,13 @@
 
 use crate::ast::*;
 use crate::config::CompileProfile;
+use crate::diag::find_best_match;
 use crate::lexer::Tokens;
 use crate::parser::{ParserScratch, parse_body_with_scratch, parse_expr_span};
 use crate::runtime::RuntimeFn;
-use crate::span::{DiagBag, FileId, Interner, LocalInterner, Span, SymId, SymInterner};
+use crate::span::{
+    DiagBag, Diagnostic, FileId, Interner, LocalInterner, Span, SymId, SymInterner,
+};
 use rustc_hash::FxHashMap;
 
 // ---------------------------------------------------------------------------
@@ -589,6 +592,260 @@ impl ProgramIndex {
     #[inline]
     pub fn type_meta(&self, id: TypeId) -> &TypeMeta {
         &self.types[id.0 as usize]
+    }
+
+    /// Formats a `TypeId` as a human-readable NeoLang type name (e.g. `i32`, `mut [f32]`, `Option[Player]`).
+    pub fn format_type(&self, typed: Option<&TypedBody>, tid: TypeId) -> String {
+        let meta = match typed {
+            Some(tb) => tb.type_meta(self, tid),
+            None => {
+                if (tid.0 as usize) < self.types.len() {
+                    self.type_meta(tid)
+                } else {
+                    return "<unknown>".to_string();
+                }
+            }
+        };
+        match &meta.kind {
+            TypeKind::Primitive
+            | TypeKind::Region
+            | TypeKind::String
+            | TypeKind::Struct(_)
+            | TypeKind::Enum(_)
+            | TypeKind::Flags(_)
+            | TypeKind::Distinct { .. }
+            | TypeKind::View(_) => self.interner.resolve(meta.name).to_string(),
+            TypeKind::Array { elem, len } => {
+                format!("[{}, {}]", self.format_type(typed, *elem), len)
+            }
+            TypeKind::Slice { elem, is_mut } => {
+                if *is_mut {
+                    format!("mut [{}]", self.format_type(typed, *elem))
+                } else {
+                    format!("[{}]", self.format_type(typed, *elem))
+                }
+            }
+            TypeKind::Vec(e) => format!("Vec[{}]", self.format_type(typed, *e)),
+            TypeKind::Table(tm) => format!("Table[{}]", self.format_type(typed, tm.row_ty)),
+            TypeKind::Map(k, v) => format!(
+                "Map[{}, {}]",
+                self.format_type(typed, *k),
+                self.format_type(typed, *v)
+            ),
+            TypeKind::Option(e) => format!("Option[{}]", self.format_type(typed, *e)),
+            TypeKind::Result(ok, err) => format!(
+                "Result[{}, {}]",
+                self.format_type(typed, *ok),
+                self.format_type(typed, *err)
+            ),
+            TypeKind::Handle(e) => format!("Handle[{}]", self.format_type(typed, *e)),
+            TypeKind::Task(e) => format!("Task[{}]", self.format_type(typed, *e)),
+            TypeKind::Channel(e) => format!("Channel[{}]", self.format_type(typed, *e)),
+            TypeKind::Ptr(e) => format!("Ptr[{}]", self.format_type(typed, *e)),
+            TypeKind::GpuPtr { elem, is_rw } => {
+                if *is_rw {
+                    format!("GpuRw[{}]", self.format_type(typed, *elem))
+                } else {
+                    format!("Gpu[{}]", self.format_type(typed, *elem))
+                }
+            }
+            TypeKind::GpuSlice { elem, is_rw } => {
+                if *is_rw {
+                    format!("GpuSliceRw[{}]", self.format_type(typed, *elem))
+                } else {
+                    format!("GpuSlice[{}]", self.format_type(typed, *elem))
+                }
+            }
+            TypeKind::GpuBuffer(e) => format!("GpuBuffer[{}]", self.format_type(typed, *e)),
+            TypeKind::Tuple(elems) => {
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|&e| self.format_type(typed, e))
+                    .collect();
+                format!("({})", parts.join(", "))
+            }
+            TypeKind::Error => "<error>".to_string(),
+            TypeKind::Never => "!".to_string(),
+        }
+    }
+
+    /// Dynamically formats the signature of a built-in container/method `ResolvedCall`
+    /// from its resolved `TypeId`s. Shared as the single source of truth by both
+    /// compiler diagnostics and LSP hover.
+    pub fn format_resolved_call_sig(
+        &self,
+        typed: &TypedBody,
+        call: ResolvedCall,
+    ) -> Option<String> {
+        let fmt = |tid: TypeId| self.format_type(Some(typed), tid);
+        match call {
+            ResolvedCall::VecMethod { elem_ty, op, .. } => {
+                let t = fmt(elem_ty);
+                Some(match op {
+                    VecOp::Push => format!("fn Vec[{t}].push(mut self, val: {t})"),
+                    VecOp::Pop => format!("fn Vec[{t}].pop(mut self) -> Option[{t}]"),
+                    VecOp::Len => format!("fn Vec[{t}].len(self) -> u64"),
+                    VecOp::Clear => format!("fn Vec[{t}].clear(mut self)"),
+                    VecOp::Reserve => format!("fn Vec[{t}].reserve(mut self, cap: u64)"),
+                    VecOp::AsSlice => format!("fn Vec[{t}].as_slice(self) -> [{t}]"),
+                })
+            }
+            ResolvedCall::MapMethod {
+                key_ty, val_ty, op, ..
+            } => {
+                let k = fmt(key_ty);
+                let v = fmt(val_ty);
+                Some(match op {
+                    MapOp::Insert => format!("fn Map[{k}, {v}].insert(mut self, key: {k}, val: {v})"),
+                    MapOp::Get => format!("fn Map[{k}, {v}].get(self, key: {k}) -> Option[{v}]"),
+                    MapOp::Contains => format!("fn Map[{k}, {v}].contains(self, key: {k}) -> bool"),
+                    MapOp::Remove => format!("fn Map[{k}, {v}].remove(mut self, key: {k}) -> bool"),
+                    MapOp::Len => format!("fn Map[{k}, {v}].len(self) -> u64"),
+                })
+            }
+            ResolvedCall::StringMethod { op, .. } => Some(match op {
+                StringOp::New => "fn String.new() -> String".to_string(),
+                StringOp::WithCapacity => "fn String.with_capacity(cap: u64) -> String".to_string(),
+                StringOp::FromStr => "fn String.from_str(s: str) -> String".to_string(),
+                StringOp::FromUtf8 => "fn String.from_utf8(bytes: [u8]) -> Result[String, Utf8Error]".to_string(),
+                StringOp::Len => "fn String.len(self) -> u64".to_string(),
+                StringOp::Cap => "fn String.cap(self) -> u64".to_string(),
+                StringOp::IsEmpty => "fn String.is_empty(self) -> bool".to_string(),
+                StringOp::PushStr => "fn String.push_str(mut self, s: str)".to_string(),
+                StringOp::PushFmt => {
+                    "fn String.push_fmt(mut self, template: str, args...)".to_string()
+                }
+                StringOp::Reserve => "fn String.reserve(mut self, cap: u64)".to_string(),
+                StringOp::Clear => "fn String.clear(mut self)".to_string(),
+                StringOp::AsStr => "fn String.as_str(self) -> str".to_string(),
+                StringOp::AsBytes => "fn String.as_bytes(self) -> [u8]".to_string(),
+                StringOp::IntoBytes => "fn String.into_bytes(own self) -> Vec[u8]".to_string(),
+            }),
+            ResolvedCall::RegionMethod { op, .. } => Some(match op {
+                RegionOp::Checkpoint => "fn Region.checkpoint(self) -> u64".to_string(),
+                RegionOp::Format => {
+                    "fn Region.format(self, template: str, args...) -> str".to_string()
+                }
+            }),
+            ResolvedCall::ArrayLen(n) => Some(format!("fn [T, {n}].len(self) -> u64")),
+            ResolvedCall::ArrayAsSlice {
+                elem_ty,
+                len,
+                is_mut,
+                ..
+            } => {
+                let t = fmt(elem_ty);
+                if is_mut {
+                    Some(format!("fn [{t}, {len}].as_mut_slice(mut self) -> mut [{t}]"))
+                } else {
+                    Some(format!("fn [{t}, {len}].as_slice(self) -> [{t}]"))
+                }
+            }
+            ResolvedCall::SliceMethod { elem_ty, op, .. } => {
+                let t = fmt(elem_ty);
+                Some(match op {
+                    SliceOp::Len => format!("fn [{t}].len(self) -> u64"),
+                    SliceOp::AsPtr => format!("fn [{t}].as_ptr(self) -> Ptr[{t}]"),
+                    SliceOp::SplitAt => format!("fn [{t}].split_at(self, mid: u64) -> ([{t}], [{t}])"),
+                    SliceOp::Fill => format!("fn mut [{t}].fill(mut self, val: {t})"),
+                    SliceOp::CopyFrom => format!("fn mut [{t}].copy_from(mut self, src: [{t}])"),
+                    SliceOp::AsBytes => format!("fn [{t}].as_bytes(self) -> [u8]"),
+                })
+            }
+            ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
+                let t = fmt(elem_ty);
+                Some(match op {
+                    GpuPtrOp::Addr => format!("fn Gpu[{t}].addr(self) -> u64"),
+                    GpuPtrOp::Add => format!("fn Gpu[{t}].add(self, offset: u64) -> Gpu[{t}]"),
+                    GpuPtrOp::AsRw => format!("fn Gpu[{t}].as_rw(self) -> GpuRw[{t}]"),
+                    GpuPtrOp::AsRo => format!("fn GpuRw[{t}].as_ro(self) -> Gpu[{t}]"),
+                })
+            }
+            ResolvedCall::GpuSliceMethod { elem_ty, op, .. } => {
+                let t = fmt(elem_ty);
+                Some(match op {
+                    GpuSliceOp::AsRo => format!("fn GpuSliceRw[{t}].as_ro(self) -> GpuSlice[{t}]"),
+                })
+            }
+            ResolvedCall::GpuBufferMethod { elem_ty, op, .. } => {
+                let t = fmt(elem_ty);
+                Some(match op {
+                    GpuBufferOp::Ptr => format!("fn GpuBuffer[{t}].ptr(self) -> Gpu[{t}]"),
+                    GpuBufferOp::PtrRw => format!("fn GpuBuffer[{t}].ptr_rw(self) -> GpuRw[{t}]"),
+                    GpuBufferOp::Slice => format!("fn GpuBuffer[{t}].slice(self) -> GpuSlice[{t}]"),
+                    GpuBufferOp::SliceRw => {
+                        format!("fn GpuBuffer[{t}].slice_rw(self) -> GpuSliceRw[{t}]")
+                    }
+                    GpuBufferOp::Write => {
+                        format!("fn GpuBuffer[{t}].write(self, offset: u64, data: [{t}])")
+                    }
+                    GpuBufferOp::Read => format!("fn GpuBuffer[{t}].read(self) -> Vec[{t}]"),
+                    GpuBufferOp::Free => format!("fn GpuBuffer[{t}].free(self, ctx: GpuContext)"),
+                })
+            }
+            ResolvedCall::TableMethod { tbl_ty, op, .. } => {
+                let row = match &typed.type_meta(self, tbl_ty).kind {
+                    TypeKind::Table(tm) => fmt(tm.row_ty),
+                    _ => "T".to_string(),
+                };
+                Some(match op {
+                    TableOp::Push => format!("fn Table[{row}].push(mut self, row: {row}) -> u32"),
+                    TableOp::Spawn => {
+                        format!("fn Table[{row}].spawn(mut self, row: {row}) -> Handle[{row}]")
+                    }
+                    TableOp::Destroy => {
+                        format!("fn Table[{row}].destroy(mut self, handle: Handle[{row}]) -> bool")
+                    }
+                    TableOp::Clear => format!("fn Table[{row}].clear(mut self)"),
+                    TableOp::Reserve => format!("fn Table[{row}].reserve(mut self, cap: u32)"),
+                    TableOp::Append => {
+                        format!("fn Table[{row}].append(mut self, other: Table[{row}])")
+                    }
+                    TableOp::Get => format!("fn Table[{row}].get(self, idx: u32) -> {row}"),
+                    TableOp::Set => format!("fn Table[{row}].set(mut self, idx: u32, row: {row})"),
+                    TableOp::Count => format!("fn Table[{row}].count(self) -> u32"),
+                })
+            }
+            ResolvedCall::ChannelMethod { elem_ty, op, .. } => {
+                let t = fmt(elem_ty);
+                Some(match op {
+                    ChanOp::Send => format!("fn Channel[{t}].send(self, val: {t})"),
+                    ChanOp::Recv => format!("fn Channel[{t}].recv(self) -> {t}"),
+                    ChanOp::TryRecv => format!("fn Channel[{t}].try_recv(self) -> Option[{t}]"),
+                })
+            }
+            ResolvedCall::TaskJoin(recv)
+            | ResolvedCall::TaskTryTake(recv)
+            | ResolvedCall::TaskCancel(recv) => {
+                let rty = typed.expr_types.get(recv.0 as usize).copied().unwrap_or(TypeId::ERROR);
+                let inner = match typed.type_meta(self, rty).kind {
+                    TypeKind::Task(t) => fmt(t),
+                    _ => "T".to_string(),
+                };
+                Some(match call {
+                    ResolvedCall::TaskJoin(_) => format!("fn Task[{inner}].join(own self) -> {inner}"),
+                    ResolvedCall::TaskTryTake(_) => {
+                        format!("fn Task[{inner}].try_take(self) -> Option[{inner}]")
+                    }
+                    _ => format!("fn Task[{inner}].cancel(self)"),
+                })
+            }
+            ResolvedCall::FlagsBits(recv) => {
+                let rty = typed.expr_types.get(recv.0 as usize).copied().unwrap_or(TypeId::ERROR);
+                let fs = fmt(rty);
+                let repr = match &typed.type_meta(self, rty).kind {
+                    TypeKind::Flags(fm) => fmt(fm.repr_ty),
+                    _ => "u32".to_string(),
+                };
+                Some(format!("fn {fs}.bits(self) -> {repr}"))
+            }
+            ResolvedCall::FlagsHas(recv) => {
+                let rty = typed.expr_types.get(recv.0 as usize).copied().unwrap_or(TypeId::ERROR);
+                let fs = fmt(rty);
+                Some(format!("fn {fs}.has(self, flag: {fs}) -> bool"))
+            }
+            _ => None,
+        }
     }
 
     /// Unwraps nested `TypeKind::Distinct` to its underlying representation `TypeId`.
@@ -2058,8 +2315,9 @@ impl ProgramIndex {
                                     span,
                                     "items.fn.set.errors",
                                     format!(
-                                        "`set` default value type mismatch: got {:?}, expected {:?}",
-                                        got_ty, fty
+                                        "`set` default value type mismatch: expected `{}`, found `{}`",
+                                        self.format_type(None, fty),
+                                        self.format_type(None, got_ty)
                                     ),
                                 );
                                 ConstVal::Int(0)
@@ -2142,8 +2400,9 @@ impl ProgramIndex {
                                                 ov.span,
                                                 "items.fn.set.errors",
                                                 format!(
-                                                    "`set` spread override type mismatch: got {:?}, expected {:?}",
-                                                    got_ty, sf.ty
+                                                    "`set` spread override type mismatch: expected `{}`, found `{}`",
+                                                    self.format_type(None, sf.ty),
+                                                    self.format_type(None, got_ty)
                                                 ),
                                             );
                                         }
@@ -4074,6 +4333,7 @@ struct ActiveBorrow {
     field: FieldPath,
     is_mut: bool,
     scope_depth: usize,
+    span: Span,
 }
 
 /// Precomputed slice or fixed-size array access inside a `simd loop`.
@@ -4258,6 +4518,7 @@ impl TypedBody {
 pub struct SemaScratch {
     scopes: Vec<(SymId, LocalId)>,
     move_states: Vec<MoveState>,
+    move_spans: Vec<Span>,
     borrows: Vec<ActiveBorrow>,
     saved_moves: Vec<MoveState>,
     accesses: Vec<(LocalId, u64, u64)>,
@@ -4271,6 +4532,7 @@ impl SemaScratch {
     pub fn clear(&mut self) {
         self.scopes.clear();
         self.move_states.clear();
+        self.move_spans.clear();
         self.borrows.clear();
         self.saved_moves.clear();
         self.accesses.clear();
@@ -4398,6 +4660,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         out,
         scopes: &mut scratch.scopes,
         move_states: &mut scratch.move_states,
+        move_spans: &mut scratch.move_spans,
         borrows: &mut scratch.borrows,
         accesses: &mut scratch.accesses,
         track_accesses: false,
@@ -4423,14 +4686,27 @@ pub fn check_body_with_scratch<I: SymInterner>(
         && tail_ty != TypeId::ERROR
         && !checker.types_compatible(tail_ty, sig.ret_ty)
     {
-        checker.diags.error(
-            sig.header_span,
-            "items.fn.tail-return",
-            format!(
-                "function body yields {:?}, expected {:?}",
-                tail_ty, sig.ret_ty
-            ),
-        );
+        let expected_s = checker.fmt_ty(sig.ret_ty);
+        let found_s = checker.fmt_ty(tail_ty);
+        let tail_span = if body.stmts.len > 0 {
+            let last_sid = ast.stmt_ids[(body.stmts.start + body.stmts.len - 1) as usize];
+            ast.stmt(last_sid).span
+        } else {
+            sig.header_span
+        };
+        let mut diag = Diagnostic::error(
+            tail_span,
+            format!("mismatched return type: expected `{expected_s}`, found `{found_s}`"),
+        )
+        .with_rule("items.fn.tail-return")
+        .with_primary_label(format!("expected `{expected_s}`, found `{found_s}`"));
+        if tail_span != sig.header_span {
+            diag = diag.with_label(
+                sig.header_span,
+                format!("expected `{expected_s}` because of return type"),
+            );
+        }
+        checker.diags.emit(diag);
     }
     if sig.ret_ty != TypeId::VOID && tail_ty != TypeId::NEVER && body.stmts.len > 0 {
         let last_sid = ast.stmt_ids[(body.stmts.start + body.stmts.len - 1) as usize];
@@ -4462,6 +4738,7 @@ struct BodyChecker<'a, I: SymInterner> {
     out: &'a mut TypedBody,
     scopes: &'a mut Vec<(SymId, LocalId)>,
     move_states: &'a mut Vec<MoveState>,
+    move_spans: &'a mut Vec<Span>,
     borrows: &'a mut Vec<ActiveBorrow>,
     accesses: &'a mut Vec<(LocalId, u64, u64)>,
     track_accesses: bool,
@@ -4556,20 +4833,38 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn check_not_moved(&mut self, lid: LocalId, span: Span) {
-        if matches!(
-            self.move_states[lid.0 as usize],
-            MoveState::Moved | MoveState::MaybeMoved
-        ) {
-            self.diags.error(
-                span,
-                "mem.own.affine",
-                "use of moved value (re-assign before using again)",
-            );
+        let state = self.move_states[lid.0 as usize];
+        if matches!(state, MoveState::Moved | MoveState::MaybeMoved) {
+            let loc = self.out.locals[lid.0 as usize];
+            let lname = self.interner.resolve_sym(loc.name).to_string();
+            let ty_s = self.fmt_ty(loc.ty);
+            let title = if state == MoveState::MaybeMoved {
+                format!("use of possibly moved value `{lname}`")
+            } else {
+                format!("use of moved value `{lname}`")
+            };
+            let mut diag = Diagnostic::error(span, title)
+                .with_rule("mem.own.affine")
+                .with_primary_label("value used here after move")
+                .with_label(
+                    loc.span,
+                    format!("move occurs because `{lname}` has type `{ty_s}`, which is not `Copy`"),
+                )
+                .with_help(format!(
+                    "re-assign `{lname}` before using it again, or pass it by borrow"
+                ));
+            if let Some(&mv_sp) = self.move_spans.get(lid.0 as usize) {
+                if mv_sp != Span::DUMMY {
+                    diag = diag.with_label(mv_sp, "value moved here");
+                }
+            }
+            self.diags.emit(diag);
         }
     }
 
     fn record_move(&mut self, lid: LocalId, span: Span) {
-        let ty = self.out.locals[lid.0 as usize].ty;
+        let loc = self.out.locals[lid.0 as usize];
+        let ty = loc.ty;
         if self.tmeta(ty).is_copy {
             return;
         }
@@ -4577,20 +4872,36 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         if (lid.0 as usize) < self.sig.params.len()
             && self.sig.params[lid.0 as usize].mode != ParamMode::Own
         {
-            self.diags.error(
-                span,
-                "mem.own.affine",
-                "cannot move out of borrowed parameter (declare parameter as `own`)",
+            let lname = self.interner.resolve_sym(loc.name).to_string();
+            self.diags.emit(
+                Diagnostic::error(
+                    span,
+                    format!("cannot move out of borrowed parameter `{lname}`"),
+                )
+                .with_rule("mem.own.affine")
+                .with_primary_label("move occurs here")
+                .with_label(loc.span, format!("parameter `{lname}` is borrowed here"))
+                .with_help(format!("declare parameter `{lname}` as `own` to take ownership")),
             );
         }
-        if !self.borrows.is_empty() && self.borrows.iter().any(|b| b.local == lid) {
-            self.diags.error(
-                span,
-                "mem.borrow.aliasing",
-                "cannot move value while it is lexically borrowed",
+        if let Some(active) = self.borrows.iter().find(|b| b.local == lid) {
+            let lname = self.interner.resolve_sym(loc.name).to_string();
+            let b_span = active.span;
+            self.diags.emit(
+                Diagnostic::error(
+                    span,
+                    format!("cannot move `{lname}` while it is lexically borrowed"),
+                )
+                .with_rule("mem.borrow.aliasing")
+                .with_primary_label(format!("move out of `{lname}` occurs here"))
+                .with_label(b_span, format!("borrow of `{lname}` occurs here")),
             );
         }
         self.move_states[lid.0 as usize] = MoveState::Moved;
+        if self.move_spans.len() <= lid.0 as usize {
+            self.move_spans.resize(lid.0 as usize + 1, Span::DUMMY);
+        }
+        self.move_spans[lid.0 as usize] = span;
         if lid.0 < self.loop_local_mark {
             self.out.locals[lid.0 as usize].needs_drop_flag = true;
         }
@@ -4631,14 +4942,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             // Disjoint struct fields may be borrowed simultaneously (`mem.borrow.aliasing`).
             let disjoint = b.field.is_disjoint(field);
             if !disjoint && (b.is_mut || is_mut) {
-                self.diags.error(
-                    span,
-                    "mem.borrow.aliasing",
-                    if is_mut {
-                        "cannot take exclusive `mut` borrow while value is already borrowed"
-                    } else {
-                        "cannot borrow value while an exclusive `mut` borrow is active"
-                    },
+                let loc = self.out.locals[lid.0 as usize];
+                let lname = self.interner.resolve_sym(loc.name).to_string();
+                let prev_span = b.span;
+                let prev_is_mut = b.is_mut;
+                let (title, primary_lbl) = if is_mut {
+                    (
+                        format!("cannot borrow `{lname}` as mutable because it is already borrowed"),
+                        "mutable borrow occurs here",
+                    )
+                } else {
+                    (
+                        format!("cannot borrow `{lname}` as immutable because it is also borrowed as mutable"),
+                        "immutable borrow occurs here",
+                    )
+                };
+                let prev_lbl = if prev_is_mut {
+                    "previous mutable borrow occurs here"
+                } else {
+                    "previous borrow occurs here"
+                };
+                self.diags.emit(
+                    Diagnostic::error(span, title)
+                        .with_rule("mem.borrow.aliasing")
+                        .with_primary_label(primary_lbl)
+                        .with_label(prev_span, prev_lbl),
                 );
                 return;
             }
@@ -4660,6 +4988,65 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     #[inline]
     fn tmeta(&self, tid: TypeId) -> &TypeMeta {
         self.out.type_meta(self.index, tid)
+    }
+
+    fn fmt_ty(&self, tid: TypeId) -> String {
+        self.index.format_type(Some(self.out), tid)
+    }
+
+    /// Validates argument count for a built-in container/primitive method.
+    /// Emits a clear arity error with the dynamically formatted signature from `ResolvedCall`.
+    fn check_builtin_arity_impl(
+        &mut self,
+        span: Span,
+        recv_ty: TypeId,
+        method: &str,
+        expected: usize,
+        found: usize,
+        at_least: bool,
+        call: ResolvedCall,
+    ) -> bool {
+        if if at_least { found >= expected } else { found == expected } {
+            return true;
+        }
+        let rty = self.fmt_ty(recv_ty);
+        let noun = if expected == 1 { "argument" } else { "arguments" };
+        let qual = if at_least { "at least " } else { "" };
+        let mut diag = Diagnostic::error(
+            span,
+            format!("`{rty}.{method}` takes {qual}{expected} {noun}, found {found}"),
+        )
+        .with_rule("items.fn")
+        .with_primary_label(format!("expected {qual}{expected} {noun}, found {found}"));
+        if let Some(sig) = self.index.format_resolved_call_sig(self.out, call) {
+            diag = diag.with_help(format!("expected `{sig}`"));
+        }
+        self.diags.emit(diag);
+        false
+    }
+
+    fn check_builtin_arity(
+        &mut self,
+        span: Span,
+        recv_ty: TypeId,
+        method: &str,
+        expected: usize,
+        found: usize,
+        call: ResolvedCall,
+    ) -> bool {
+        self.check_builtin_arity_impl(span, recv_ty, method, expected, found, false, call)
+    }
+
+    fn check_builtin_min_arity(
+        &mut self,
+        span: Span,
+        recv_ty: TypeId,
+        method: &str,
+        min_expected: usize,
+        found: usize,
+        call: ResolvedCall,
+    ) -> bool {
+        self.check_builtin_arity_impl(span, recv_ty, method, min_expected, found, true, call)
     }
 
     fn is_pod_bytes_type(&self, tid: TypeId) -> bool {
@@ -5842,13 +6229,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let final_ty = match annotated {
                     Some(t) => {
                         if !self.types_compatible(init_ty, t) {
-                            self.diags.error(
-                                span,
-                                "types.prim.widening",
-                                format!(
-                                    "cannot initialize variable of type {:?} with {:?}",
-                                    t, init_ty
-                                ),
+                            let exp_s = self.fmt_ty(t);
+                            let got_s = self.fmt_ty(init_ty);
+                            self.diags.emit(
+                                Diagnostic::error(
+                                    span,
+                                    format!("cannot initialize variable of type `{exp_s}` with `{got_s}`"),
+                                )
+                                .with_rule("types.prim.widening")
+                                .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`")),
                             );
                         }
                         t
@@ -5879,6 +6268,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 field: FieldPath::EMPTY,
                                 is_mut: view_mut,
                                 scope_depth: self.scope_depth,
+                                span,
                             });
                         }
                     }
@@ -5959,10 +6349,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     false
                 };
                 if !has_op_compound && !self.types_compatible(rhs_ty, lhs_ty) {
-                    self.diags.error(
-                        span,
-                        "types.prim.widening",
-                        format!("cannot assign {:?} to {:?}", rhs_ty, lhs_ty),
+                    let lhs_s = self.fmt_ty(lhs_ty);
+                    let rhs_s = self.fmt_ty(rhs_ty);
+                    self.diags.emit(
+                        Diagnostic::error(
+                            span,
+                            format!("cannot assign `{rhs_s}` to `{lhs_s}`"),
+                        )
+                        .with_rule("types.prim.widening")
+                        .with_primary_label(format!("expected `{lhs_s}`, found `{rhs_s}`")),
                     );
                 } else if !has_op_compound
                     && matches!(
@@ -6064,10 +6459,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if let Some(lid) = self.lookup_local(t.name) {
                             let info = self.out.locals[lid.0 as usize];
                             if !info.is_mut {
-                                self.diags.error(
-                                    t.span,
-                                    "stmt.var.immutable",
-                                    "cannot assign to immutable binding (declare with `mut`)",
+                                let lname = self.interner.resolve_sym(info.name).to_string();
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        t.span,
+                                        format!("cannot assign to immutable binding `{lname}`"),
+                                    )
+                                    .with_rule("stmt.var.immutable")
+                                    .with_primary_label("cannot assign")
+                                    .with_label(info.span, format!("`{lname}` declared immutable here"))
+                                    .with_help(format!(
+                                        "consider making this binding mutable: `mut {lname}`"
+                                    )),
                                 );
                             }
                             self.check_borrow_conflict(lid, FieldPath::EMPTY, true, t.span);
@@ -6075,10 +6478,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 self.accesses.push((lid, 0, u64::MAX));
                             }
                             if !self.types_compatible(inferred, info.ty) {
-                                self.diags.error(
-                                    t.span,
-                                    "types.prim.widening",
-                                    format!("cannot assign {:?} to {:?}", inferred, info.ty),
+                                let exp_s = self.fmt_ty(info.ty);
+                                let got_s = self.fmt_ty(inferred);
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        t.span,
+                                        format!("cannot assign `{got_s}` to `{exp_s}`"),
+                                    )
+                                    .with_rule("types.prim.widening")
+                                    .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                                    .with_label(info.span, format!("variable has type `{exp_s}` here")),
                                 );
                             }
                             let prev_state = self.move_states[lid.0 as usize];
@@ -6138,12 +6547,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let t = self.check_expr(v0, Some(self.sig.ret_ty));
                     self.consume_expr(v0);
                     if !self.types_compatible(t, self.sig.ret_ty) {
-                        self.diags.error(
-                            span,
-                            "items.fn.tail-return",
-                            format!(
-                                "return type mismatch: got {:?}, expected {:?}",
-                                t, self.sig.ret_ty
+                        let exp_s = self.fmt_ty(self.sig.ret_ty);
+                        let got_s = self.fmt_ty(t);
+                        self.diags.emit(
+                            Diagnostic::error(
+                                span,
+                                format!("mismatched return type: expected `{exp_s}`, found `{got_s}`"),
+                            )
+                            .with_rule("items.fn.tail-return")
+                            .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                            .with_label(
+                                self.sig.header_span,
+                                format!("expected `{exp_s}` because of return type"),
                             ),
                         );
                     }
@@ -6171,10 +6586,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.consume_expr(vid);
                         if let Some(et) = exp {
                             if !self.types_compatible(t, et) {
-                                self.diags.error(
-                                    span,
-                                    "items.fn.multi-return",
-                                    format!("multi-return element {i} mismatch: got {:?}, expected {:?}", t, et),
+                                let exp_s = self.fmt_ty(et);
+                                let got_s = self.fmt_ty(t);
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        span,
+                                        format!(
+                                            "multi-return element {i} mismatch: expected `{exp_s}`, found `{got_s}`"
+                                        ),
+                                    )
+                                    .with_rule("items.fn.multi-return")
+                                    .with_label(
+                                        self.sig.header_span,
+                                        "return types declared here",
+                                    ),
                                 );
                             }
                         }
@@ -6337,6 +6762,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             field,
                             is_mut: *is_mut,
                             scope_depth: self.scope_depth,
+                            span: self.ast.expr(*expr).span,
                         });
                         let alid = LocalId(self.out.locals.len() as u32);
                         self.out.locals.push(LocalInfo {
@@ -6711,10 +7137,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.expr_types[target.0 as usize] = info.ty;
                     self.out.expr_locals[target.0 as usize] = Some(lid);
                     if !info.is_mut {
-                        self.diags.error(
-                            span,
-                            "stmt.var.immutable",
-                            "cannot assign to immutable binding (declare with `mut`)",
+                        let lname = self.interner.resolve_sym(info.name).to_string();
+                        self.diags.emit(
+                            Diagnostic::error(
+                                span,
+                                format!("cannot assign to immutable binding `{lname}`"),
+                            )
+                            .with_rule("stmt.var.immutable")
+                            .with_primary_label("cannot assign")
+                            .with_label(info.span, format!("`{lname}` declared immutable here"))
+                            .with_help(format!(
+                                "consider making this binding mutable: `mut {lname}`"
+                            )),
                         );
                     }
                     self.check_borrow_conflict(lid, FieldPath::EMPTY, true, span);
@@ -6726,6 +7160,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
         let lhs_ty = self.check_expr(target, None);
+        // Reject non-place assignment targets such as `enemies.get(0) = ...` or `1 + 2 = 3`.
+        let mut unwrap_target = target;
+        while let ExprKind::Paren(inner) = self.ast.expr(unwrap_target).kind {
+            unwrap_target = inner;
+        }
+        let is_assignable_kind = match self.ast.expr(unwrap_target).kind {
+            ExprKind::Ident(_) | ExprKind::Field(_, _) | ExprKind::Index(_, _) => true,
+            _ => false,
+        };
+        if !is_assignable_kind && lhs_ty != TypeId::ERROR {
+            let tspan = self.ast.expr(target).span;
+            let mut diag = Diagnostic::error(tspan, "cannot assign to this expression")
+                .with_rule("stmt.assign.lvalue")
+                .with_primary_label("cannot assign to a temporary value");
+            if matches!(self.ast.expr(unwrap_target).kind, ExprKind::Call { .. }) {
+                diag = diag.with_help(
+                    "function and method calls return values by copy; assign to a variable, struct field, or indexed column/element instead",
+                );
+            }
+            self.diags.emit(diag);
+            return TypeId::ERROR;
+        }
         if let ExprKind::Field(_, _) = self.ast.expr(target).kind {
             if let ResolvedField::Swizzle { lanes, perm, .. } =
                 self.out.field_targets[target.0 as usize]
@@ -6853,10 +7309,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 && !is_mut_slice_write
                 && !self.out.locals[lid.0 as usize].is_mut
             {
-                self.diags.error(
-                    span,
-                    "stmt.var.immutable",
-                    "cannot assign to immutable binding (declare with `mut`)",
+                let loc = self.out.locals[lid.0 as usize];
+                let lname = self.interner.resolve_sym(loc.name).to_string();
+                self.diags.emit(
+                    Diagnostic::error(
+                        span,
+                        format!("cannot assign to immutable binding `{lname}`"),
+                    )
+                    .with_rule("stmt.var.immutable")
+                    .with_primary_label("cannot assign")
+                    .with_label(loc.span, format!("`{lname}` declared immutable here"))
+                    .with_help(format!(
+                        "consider making this binding mutable: `mut {lname}`"
+                    )),
                 );
             }
             if !is_plain_assign {
@@ -7051,8 +7516,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else if self.index.resolve_import(cur_file, *sym).is_some() {
                     TypeId::VOID
                 } else {
-                    self.diags
-                        .error(span, "sema.resolve", "undefined identifier");
+                    let ident_name = self.interner.resolve_sym(*sym).to_string();
+                    let mut diag = Diagnostic::error(
+                        span,
+                        format!("cannot find value `{ident_name}` in this scope"),
+                    )
+                    .with_rule("sema.resolve")
+                    .with_primary_label("not found in this scope");
+                    let candidates = self
+                        .scopes
+                        .iter()
+                        .map(|&(s, _)| self.interner.resolve_sym(s))
+                        .chain(
+                            self.index
+                                .consts
+                                .keys()
+                                .map(|&s| self.index.interner.resolve(s)),
+                        );
+                    if let Some(best) = find_best_match(&ident_name, candidates) {
+                        diag = diag.with_help(format!(
+                            "a local or constant with a similar name exists: `{best}`"
+                        ));
+                    }
+                    self.diags.emit(diag);
                     TypeId::ERROR
                 }
             }
@@ -7315,6 +7801,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     }
                                 }
                                 TypeKind::Primitive if bty == TypeId::STR => TypeId::U8,
+                                TypeKind::Error => TypeId::ERROR,
                                 _ => TypeId::I32,
                             }
                         }
@@ -7498,10 +7985,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.consume_expr(first_eid);
                     let elem_ty = exp_elem.unwrap_or(first_ty);
                     if !self.types_compatible(first_ty, elem_ty) {
+                        let exp_s = self.fmt_ty(elem_ty);
+                        let got_s = self.fmt_ty(first_ty);
                         self.diags.error(
                             self.ast.expr(first_eid).span,
                             "types.array.ops",
-                            format!("array element type mismatch: got {:?}, expected {:?}", first_ty, elem_ty),
+                            format!("array element type mismatch: expected `{exp_s}`, found `{got_s}`"),
                         );
                     }
                     for i in 1..(n as usize) {
@@ -7509,10 +7998,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let ety = self.check_expr(eeid, Some(elem_ty));
                         self.consume_expr(eeid);
                         if !self.types_compatible(ety, elem_ty) {
+                            let exp_s = self.fmt_ty(elem_ty);
+                            let got_s = self.fmt_ty(ety);
                             self.diags.error(
                                 self.ast.expr(eeid).span,
                                 "types.array.ops",
-                                format!("array element type mismatch: got {:?}, expected {:?}", ety, elem_ty),
+                                format!("array element type mismatch: expected `{exp_s}`, found `{got_s}`"),
                             );
                         }
                     }
@@ -7896,10 +8387,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             TypeId::ERROR
                         }
                         None => {
-                            self.diags.error(
-                                span,
-                                "types.prim.widening",
-                                format!("incompatible binary operand types {:?} and {:?}", lt, rt),
+                            let lt_s = self.fmt_ty(lt);
+                            let rt_s = self.fmt_ty(rt);
+                            self.diags.emit(
+                                Diagnostic::error(
+                                    span,
+                                    format!("incompatible binary operand types `{lt_s}` and `{rt_s}`"),
+                                )
+                                .with_rule("types.prim.widening")
+                                .with_primary_label(format!("no matching operator for `{lt_s}` and `{rt_s}`")),
                             );
                             TypeId::ERROR
                         }
@@ -8264,11 +8760,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return rty;
         }
         match &self.tmeta(bty).kind {
-            TypeKind::Struct(_) => self.diags.error(
-                span,
-                "types.struct.layout",
-                format!("unknown field `{field_name}`"),
-            ),
+            TypeKind::Struct(sm) => {
+                let struct_name = self.fmt_ty(bty);
+                let mut diag = Diagnostic::error(
+                    span,
+                    format!("no field `{field_name}` on type `{struct_name}`"),
+                )
+                .with_rule("types.struct.layout")
+                .with_primary_label("unknown field");
+                let cands = sm
+                    .fields
+                    .iter()
+                    .map(|f| self.index.interner.resolve(f.name));
+                if let Some(best) = find_best_match(field_name, cands) {
+                    diag = diag.with_help(format!("a field with a similar name exists: `{best}`"));
+                }
+                self.diags.emit(diag);
+            }
             TypeKind::Table(_) => self.diags.error(
                 span,
                 "data.table.access",
@@ -8279,11 +8787,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 "data.view.usage",
                 format!("column `{field_name}` is not declared in `view`"),
             ),
-            _ => self.diags.error(
-                span,
-                "sema.field",
-                format!("type {:?} has no field `{field_name}`", bty),
-            ),
+            _ => {
+                let bty_s = self.fmt_ty(bty);
+                self.diags.error(
+                    span,
+                    "sema.field",
+                    format!("type `{bty_s}` has no field `{field_name}`"),
+                );
+            }
         }
         TypeId::ERROR
     }
@@ -8648,12 +9159,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         } else {
                             let at = self.check_expr(arg_list[0].expr, Some(sf.ty));
                             if !self.types_compatible(at, sf.ty) {
+                                let exp_s = self.fmt_ty(sf.ty);
+                                let got_s = self.fmt_ty(at);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "items.fn.set.errors",
                                     format!(
-                                        "`set` override type mismatch: got {:?}, expected {:?}",
-                                        at, sf.ty
+                                        "`set` override type mismatch: expected `{exp_s}`, found `{got_s}`"
                                     ),
                                 );
                             }
@@ -8705,6 +9217,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             field,
                             is_mut: want_mut,
                             scope_depth: self.scope_depth,
+                            span,
                         });
                         if self.track_accesses {
                             let bit = 1u64 << (col_idx & 63);
@@ -8786,57 +9299,78 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                     match mname {
-                        "push" if arg_list.len() == 1 => {
-                            let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
-                            self.consume_expr(arg_list[0].expr);
-                            if !self.types_compatible(at, elem_ty) {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "types.vec",
-                                    "Vec.push element type mismatch",
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                        "push" => {
+                            let call = ResolvedCall::VecMethod {
                                 recv: base,
                                 elem_ty,
                                 op: VecOp::Push,
                             };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "push", 1, arg_list.len(), call) {
+                                let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                                self.consume_expr(arg_list[0].expr);
+                                if !self.types_compatible(at, elem_ty) {
+                                    let elem_s = self.fmt_ty(elem_ty);
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.vec",
+                                        format!("`Vec.push` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
+                                    );
+                                }
+                            }
                             return TypeId::VOID;
                         }
-                        "pop" if arg_list.is_empty() => {
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                        "pop" => {
+                            let call = ResolvedCall::VecMethod {
                                 recv: base,
                                 elem_ty,
                                 op: VecOp::Pop,
                             };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "pop", 0, arg_list.len(), call);
                             return self.intern_local_option(elem_ty);
                         }
-                        "len" if arg_list.is_empty() => {
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                        "len" => {
+                            let call = ResolvedCall::VecMethod {
                                 recv: base,
                                 elem_ty,
                                 op: VecOp::Len,
                             };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
                             return TypeId::U64;
                         }
-                        "clear" if arg_list.is_empty() => {
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                        "clear" => {
+                            let call = ResolvedCall::VecMethod {
                                 recv: base,
                                 elem_ty,
                                 op: VecOp::Clear,
                             };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
                             return TypeId::VOID;
                         }
-                        "reserve" if arg_list.len() == 1 => {
-                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                        "reserve" => {
+                            let call = ResolvedCall::VecMethod {
                                 recv: base,
                                 elem_ty,
                                 op: VecOp::Reserve,
                             };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "reserve", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            }
                             return TypeId::VOID;
                         }
-                        "as_slice" | "as_mut_slice" if arg_list.is_empty() => {
+                        "as_slice" | "as_mut_slice" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::AsSlice,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                             let is_mut_req = mname == "as_mut_slice";
                             // Live slice locks `Vec` against structural mutation (`types.vec`)!
                             if let Some((lid, field)) = self.resolve_place(base) {
@@ -8853,69 +9387,79 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     field,
                                     is_mut: is_mut_req,
                                     scope_depth: self.scope_depth,
+                                    span,
                                 });
                             }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::AsSlice,
-                            };
                             return self.intern_local_slice(elem_ty, is_mut_req);
                         }
                         _ => {}
                     }
                 }
                 TypeKind::Map(key_ty, val_ty) => match mname {
-                    "insert" if arg_list.len() == 2 => {
-                        self.check_expr(arg_list[0].expr, Some(key_ty));
-                        self.consume_expr(arg_list[0].expr);
-                        self.check_expr(arg_list[1].expr, Some(val_ty));
-                        self.consume_expr(arg_list[1].expr);
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                    "insert" => {
+                        let call = ResolvedCall::MapMethod {
                             recv: base,
                             key_ty,
                             val_ty,
                             op: MapOp::Insert,
                         };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "insert", 2, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(key_ty));
+                            self.consume_expr(arg_list[0].expr);
+                            self.check_expr(arg_list[1].expr, Some(val_ty));
+                            self.consume_expr(arg_list[1].expr);
+                        }
                         return TypeId::VOID;
                     }
-                    "get" if arg_list.len() == 1 => {
-                        self.check_expr(arg_list[0].expr, Some(key_ty));
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                    "get" => {
+                        let call = ResolvedCall::MapMethod {
                             recv: base,
                             key_ty,
                             val_ty,
                             op: MapOp::Get,
                         };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "get", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(key_ty));
+                        }
                         return self.intern_local_option(val_ty);
                     }
-                    "contains" if arg_list.len() == 1 => {
-                        self.check_expr(arg_list[0].expr, Some(key_ty));
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                    "contains" => {
+                        let call = ResolvedCall::MapMethod {
                             recv: base,
                             key_ty,
                             val_ty,
                             op: MapOp::Contains,
                         };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "contains", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(key_ty));
+                        }
                         return TypeId::BOOL;
                     }
-                    "remove" if arg_list.len() == 1 => {
-                        self.check_expr(arg_list[0].expr, Some(key_ty));
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                    "remove" => {
+                        let call = ResolvedCall::MapMethod {
                             recv: base,
                             key_ty,
                             val_ty,
                             op: MapOp::Remove,
                         };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "remove", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(key_ty));
+                        }
                         return TypeId::BOOL;
                     }
-                    "len" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MapMethod {
+                    "len" => {
+                        let call = ResolvedCall::MapMethod {
                             recv: base,
                             key_ty,
                             val_ty,
                             op: MapOp::Len,
                         };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
                         return TypeId::U64;
                     }
                     _ => {}
@@ -8935,68 +9479,68 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                     match mname {
-                        "len" if arg_list.is_empty() => {
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::Len,
-                            };
+                        "len" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Len };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
                             return TypeId::U64;
                         }
-                        "cap" if arg_list.is_empty() => {
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::Cap,
-                            };
+                        "cap" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Cap };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "cap", 0, arg_list.len(), call);
                             return TypeId::U64;
                         }
-                        "is_empty" if arg_list.is_empty() => {
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::IsEmpty,
-                            };
+                        "is_empty" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::IsEmpty };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "is_empty", 0, arg_list.len(), call);
                             return TypeId::BOOL;
                         }
-                        "push_str" if arg_list.len() == 1 => {
-                            let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
-                            if !self.types_compatible(at, TypeId::STR) {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "types.string",
-                                    "`String.push_str` expects a `str` argument",
-                                );
+                        "push_str" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushStr };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "push_str", 1, arg_list.len(), call) {
+                                let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
+                                if !self.types_compatible(at, TypeId::STR) {
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.string",
+                                        format!("`String.push_str` expects `str`, found `{got_s}`"),
+                                    );
+                                }
                             }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::PushStr,
-                            };
                             return TypeId::VOID;
                         }
-                        "push_fmt" if !arg_list.is_empty() => {
-                            for a in arg_list {
-                                self.check_expr(a.expr, None);
+                        "push_fmt" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushFmt };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_min_arity(span, recv_ty, "push_fmt", 1, arg_list.len(), call) {
+                                for a in arg_list {
+                                    self.check_expr(a.expr, None);
+                                }
                             }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::PushFmt,
-                            };
                             return TypeId::VOID;
                         }
-                        "reserve" if arg_list.len() == 1 => {
-                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::Reserve,
-                            };
+                        "reserve" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Reserve };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "reserve", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            }
                             return TypeId::VOID;
                         }
-                        "clear" if arg_list.is_empty() => {
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::Clear,
-                            };
+                        "clear" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Clear };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
                             return TypeId::VOID;
                         }
-                        "as_str" if arg_list.is_empty() => {
+                        "as_str" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::AsStr };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "as_str", 0, arg_list.len(), call);
                             if let Some((lid, field)) = self.resolve_place(base) {
                                 self.check_borrow_conflict(lid, field, false, span);
                                 self.borrows.push(ActiveBorrow {
@@ -9004,15 +9548,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     field,
                                     is_mut: false,
                                     scope_depth: self.scope_depth,
+                                    span,
                                 });
                             }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::AsStr,
-                            };
                             return TypeId::STR;
                         }
-                        "as_bytes" if arg_list.is_empty() => {
+                        "as_bytes" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::AsBytes };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "as_bytes", 0, arg_list.len(), call);
                             if let Some((lid, field)) = self.resolve_place(base) {
                                 self.check_borrow_conflict(lid, field, false, span);
                                 self.borrows.push(ActiveBorrow {
@@ -9020,55 +9564,60 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     field,
                                     is_mut: false,
                                     scope_depth: self.scope_depth,
+                                    span,
                                 });
                             }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::AsBytes,
-                            };
                             return self.intern_local_slice(TypeId::U8, false);
                         }
-                        "into_bytes" if arg_list.is_empty() => {
+                        "into_bytes" => {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::IntoBytes };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "into_bytes", 0, arg_list.len(), call);
                             self.consume_expr(base);
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::StringMethod {
-                                recv: base,
-                                op: StringOp::IntoBytes,
-                            };
                             return self.intern_local_vec(TypeId::U8);
                         }
                         _ => {}
                     }
                 }
                 TypeKind::Region => {
-                    if mname == "checkpoint" && arg_list.is_empty() {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::RegionMethod {
-                            recv: base,
-                            op: RegionOp::Checkpoint,
-                        };
+                    if mname == "checkpoint" {
+                        let call = ResolvedCall::RegionMethod { recv: base, op: RegionOp::Checkpoint };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "checkpoint", 0, arg_list.len(), call);
                         return TypeId::U64;
                     }
-                    if mname == "format" && !arg_list.is_empty() {
-                        for a in arg_list {
-                            self.check_expr(a.expr, None);
+                    if mname == "format" {
+                        let call = ResolvedCall::RegionMethod { recv: base, op: RegionOp::Format };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_min_arity(span, recv_ty, "format", 1, arg_list.len(), call) {
+                            for a in arg_list {
+                                self.check_expr(a.expr, None);
+                            }
                         }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::RegionMethod {
-                            recv: base,
-                            op: RegionOp::Format,
-                        };
                         return TypeId::STR;
                     }
                 }
                 TypeKind::Array { elem, len } => match mname {
-                    "len" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ArrayLen(len as u64);
+                    "len" => {
+                        let call = ResolvedCall::ArrayLen(len as u64);
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
                         return TypeId::U64;
                     }
-                    "as_slice" | "as_mut_slice" if arg_list.is_empty() => {
+                    "as_slice" | "as_mut_slice" => {
                         let want_mut = mname == "as_mut_slice"
                             || matches!(
                                 expected.map(|t| &self.tmeta(t).kind),
                                 Some(TypeKind::Slice { is_mut: true, .. })
                             );
+                        let call = ResolvedCall::ArrayAsSlice {
+                            recv: base,
+                            elem_ty: elem,
+                            len,
+                            is_mut: want_mut,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                         if let Some((lid, field)) = self.resolve_place(base) {
                             if want_mut && !self.out.locals[lid.0 as usize].is_mut {
                                 self.diags.error(
@@ -9083,70 +9632,55 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 field,
                                 is_mut: want_mut,
                                 scope_depth: self.scope_depth,
+                                span,
                             });
                         }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ArrayAsSlice {
-                            recv: base,
-                            elem_ty: elem,
-                            len,
-                            is_mut: want_mut,
-                        };
                         return self.intern_local_slice(elem, want_mut);
                     }
                     _ => {}
                 },
                 TypeKind::Slice { elem, is_mut } => match mname {
-                    "len" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: SliceOp::Len,
-                        };
+                    "len" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::Len };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
                         return TypeId::U64;
                     }
-                    "fill" if arg_list.len() == 1 => {
+                    "fill" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::Fill };
+                        self.out.call_targets[eid.0 as usize] = call;
                         if !is_mut {
-                            self.diags.error(
-                                span,
-                                "types.slice",
-                                "`slice.fill` requires `mut [T]`",
-                            );
+                            self.diags.error(span, "types.slice", "`slice.fill` requires `mut [T]`");
                         }
-                        self.check_expr(arg_list[0].expr, Some(elem));
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: SliceOp::Fill,
-                        };
+                        if self.check_builtin_arity(span, recv_ty, "fill", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(elem));
+                        }
                         return TypeId::VOID;
                     }
-                    "copy_from" if arg_list.len() == 1 => {
+                    "copy_from" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::CopyFrom };
+                        self.out.call_targets[eid.0 as usize] = call;
                         if !is_mut {
-                            self.diags.error(
-                                span,
-                                "types.slice",
-                                "`slice.copy_from` requires `mut [T]`",
-                            );
+                            self.diags.error(span, "types.slice", "`slice.copy_from` requires `mut [T]`");
                         }
-                        self.check_expr(arg_list[0].expr, None);
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: SliceOp::CopyFrom,
-                        };
+                        if self.check_builtin_arity(span, recv_ty, "copy_from", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, None);
+                        }
                         return TypeId::VOID;
                     }
-                    "split_at" if arg_list.len() == 1 => {
-                        self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: SliceOp::SplitAt,
-                        };
+                    "split_at" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::SplitAt };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "split_at", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        }
                         let s = self.intern_local_slice(elem, is_mut);
                         return self.intern_local_type(TypeKind::Tuple(vec![s, s]), 32, 8, !is_mut);
                     }
-                    "as_ptr" if arg_list.is_empty() => {
+                    "as_ptr" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsPtr };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
                         if self.index.profile != CompileProfile::Native {
                             self.diags.error(
                                 span,
@@ -9160,14 +9694,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 "`slice.as_ptr()` requires an `unsafe:` block",
                             );
                         }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: SliceOp::AsPtr,
-                        };
                         return self.intern_local_type(TypeKind::Ptr(elem), 8, 8, true);
                     }
-                    "as_bytes" if arg_list.is_empty() => {
+                    "as_bytes" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsBytes };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "as_bytes", 0, arg_list.len(), call);
                         if !self.is_pod_bytes_type(elem) {
                             self.diags.error(
                                 span,
@@ -9176,147 +9708,122 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             );
                             return TypeId::ERROR;
                         }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: SliceOp::AsBytes,
-                        };
                         return self.intern_local_slice(TypeId::U8, false);
                     }
                     _ => {}
                 },
                 TypeKind::GpuPtr { elem, is_rw } => match mname {
-                    "addr" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuPtrMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuPtrOp::Addr,
-                        };
+                    "addr" => {
+                        let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op: GpuPtrOp::Addr };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "addr", 0, arg_list.len(), call);
                         return TypeId::U64;
                     }
-                    "add" if arg_list.len() == 1 => {
-                        self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuPtrMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuPtrOp::Add,
-                        };
+                    "add" => {
+                        let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op: GpuPtrOp::Add };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "add", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        }
                         return recv_ty;
                     }
-                    "as_rw" if !is_rw && arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuPtrMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuPtrOp::AsRw,
-                        };
+                    "as_rw" if !is_rw => {
+                        let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op: GpuPtrOp::AsRw };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "as_rw", 0, arg_list.len(), call);
                         return self.intern_local_gpu_ptr(elem, true);
                     }
-                    "as_ro" if is_rw && arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuPtrMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuPtrOp::AsRo,
-                        };
+                    "as_ro" if is_rw => {
+                        let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op: GpuPtrOp::AsRo };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "as_ro", 0, arg_list.len(), call);
                         return self.intern_local_gpu_ptr(elem, false);
                     }
                     _ => {}
                 },
                 TypeKind::GpuSlice { elem, is_rw } => match mname {
-                    "as_ro" if is_rw && arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuSliceMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuSliceOp::AsRo,
-                        };
+                    "as_ro" if is_rw => {
+                        let call = ResolvedCall::GpuSliceMethod { recv: base, elem_ty: elem, op: GpuSliceOp::AsRo };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "as_ro", 0, arg_list.len(), call);
                         return self.intern_local_gpu_slice(elem, false);
                     }
                     _ => {}
                 },
                 TypeKind::GpuBuffer(elem) => match mname {
-                    "ptr" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuBufferOp::Ptr,
-                        };
+                    "ptr" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Ptr };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "ptr", 0, arg_list.len(), call);
                         return self.intern_local_gpu_ptr(elem, false);
                     }
-                    "ptr_rw" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuBufferOp::PtrRw,
-                        };
+                    "ptr_rw" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::PtrRw };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "ptr_rw", 0, arg_list.len(), call);
                         return self.intern_local_gpu_ptr(elem, true);
                     }
-                    "slice" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuBufferOp::Slice,
-                        };
+                    "slice" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Slice };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "slice", 0, arg_list.len(), call);
                         return self.intern_local_gpu_slice(elem, false);
                     }
-                    "slice_rw" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuBufferOp::SliceRw,
-                        };
+                    "slice_rw" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::SliceRw };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "slice_rw", 0, arg_list.len(), call);
                         return self.intern_local_gpu_slice(elem, true);
                     }
-                    "write" if arg_list.len() == 2 => {
-                        self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                        let dty = self.check_expr(arg_list[1].expr, None);
-                        let ok = dty == TypeId::ERROR
-                            || match self.tmeta(dty).kind {
-                                TypeKind::Slice { elem: e, .. }
-                                | TypeKind::Array { elem: e, .. }
-                                | TypeKind::Vec(e) => self.types_compatible(e, elem),
-                                _ => false,
-                            };
-                        if !ok {
-                            self.diags.error(
-                                span,
-                                "gpu.types.ptrs",
-                                "`GpuBuffer[T].write(offset, data)` requires `[T]`, `[T, N]`, or `Vec[T]`",
-                            );
+                    "write" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Write };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "write", 2, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            let dty = self.check_expr(arg_list[1].expr, None);
+                            let ok = dty == TypeId::ERROR
+                                || match self.tmeta(dty).kind {
+                                    TypeKind::Slice { elem: e, .. }
+                                    | TypeKind::Array { elem: e, .. }
+                                    | TypeKind::Vec(e) => self.types_compatible(e, elem),
+                                    _ => false,
+                                };
+                            if !ok {
+                                self.diags.error(
+                                    span,
+                                    "gpu.types.ptrs",
+                                    "`GpuBuffer[T].write(offset, data)` requires `[T]`, `[T, N]`, or `Vec[T]`",
+                                );
+                            }
                         }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuBufferOp::Write,
-                        };
                         return TypeId::VOID;
                     }
-                    "read" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuBufferOp::Read,
-                        };
+                    "read" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Read };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "read", 0, arg_list.len(), call);
                         return self.intern_local_vec(elem);
                     }
-                    "free" if arg_list.len() == 1 => {
-                        self.check_expr(arg_list[0].expr, None);
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuBufferMethod {
-                            recv: base,
-                            elem_ty: elem,
-                            op: GpuBufferOp::Free,
-                        };
+                    "free" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Free };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "free", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, None);
+                        }
                         return TypeId::VOID;
                     }
                     _ => {}
                 },
-                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "len" && arg_list.is_empty() => {
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                        recv: base,
-                        elem_ty: TypeId::U8,
-                        op: SliceOp::Len,
-                    };
+                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "len" => {
+                    let call = ResolvedCall::SliceMethod { recv: base, elem_ty: TypeId::U8, op: SliceOp::Len };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
                     return TypeId::U64;
                 }
-                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "as_ptr" && arg_list.is_empty() => {
+                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "as_ptr" => {
+                    let call = ResolvedCall::SliceMethod { recv: base, elem_ty: TypeId::U8, op: SliceOp::AsPtr };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
                     if self.index.profile != CompileProfile::Native {
                         self.diags.error(
                             span,
@@ -9330,11 +9837,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             "`str.as_ptr()` requires an `unsafe:` block",
                         );
                     }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                        recv: base,
-                        elem_ty: TypeId::U8,
-                        op: SliceOp::AsPtr,
-                    };
                     return self.intern_local_type(TypeKind::Ptr(TypeId::U8), 8, 8, true);
                 }
                 TypeKind::Table(tm) => {
@@ -9372,95 +9874,85 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                     match mname {
-                        "push" if arg_list.len() == 1 => {
-                            self.check_expr(arg_list[0].expr, Some(tm.row_ty));
-                            self.consume_expr(arg_list[0].expr);
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
-                                recv: base,
-                                tbl_ty: recv_ty,
-                                op: TableOp::Push,
-                            };
+                        "push" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Push };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "push", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(tm.row_ty));
+                                self.consume_expr(arg_list[0].expr);
+                            }
                             return TypeId::U32;
                         }
-                        "spawn" if arg_list.len() == 1 => {
-                            self.check_expr(arg_list[0].expr, Some(tm.row_ty));
-                            self.consume_expr(arg_list[0].expr);
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
-                                recv: base,
-                                tbl_ty: recv_ty,
-                                op: TableOp::Spawn,
-                            };
+                        "spawn" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Spawn };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "spawn", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(tm.row_ty));
+                                self.consume_expr(arg_list[0].expr);
+                            }
                             return self.intern_local_handle(tm.row_ty);
                         }
-                        "destroy" if arg_list.len() == 1 => {
-                            let hty = self.check_expr(arg_list[0].expr, None);
-                            let valid_handle = hty == TypeId::ERROR
-                                || matches!(self.tmeta(hty).kind, TypeKind::Handle(r) if r == tm.row_ty);
-                            if !valid_handle {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "data.table.push-vs-spawn",
-                                    "`Table[T].destroy(h)` requires a `Handle[T]` matching the table row type",
-                                );
+                        "destroy" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Destroy };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "destroy", 1, arg_list.len(), call) {
+                                let hty = self.check_expr(arg_list[0].expr, None);
+                                let valid_handle = hty == TypeId::ERROR
+                                    || matches!(self.tmeta(hty).kind, TypeKind::Handle(r) if r == tm.row_ty);
+                                if !valid_handle {
+                                    let row_s = self.fmt_ty(tm.row_ty);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "data.table.push-vs-spawn",
+                                        format!("`Table[{row_s}].destroy(h)` requires a `Handle[{row_s}]`"),
+                                    );
+                                }
                             }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
-                                recv: base,
-                                tbl_ty: recv_ty,
-                                op: TableOp::Destroy,
-                            };
                             return TypeId::BOOL;
                         }
-                        "clear" if arg_list.is_empty() => {
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
-                                recv: base,
-                                tbl_ty: recv_ty,
-                                op: TableOp::Clear,
-                            };
+                        "clear" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Clear };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
                             return TypeId::VOID;
                         }
-                        "reserve" if arg_list.len() == 1 => {
-                            self.check_expr(arg_list[0].expr, Some(TypeId::U32));
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
-                                recv: base,
-                                tbl_ty: recv_ty,
-                                op: TableOp::Reserve,
-                            };
+                        "reserve" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Reserve };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "reserve", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            }
                             return TypeId::VOID;
                         }
-                        "append" if arg_list.len() == 1 => {
-                            self.check_expr(arg_list[0].expr, Some(recv_ty));
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
-                                recv: base,
-                                tbl_ty: recv_ty,
-                                op: TableOp::Append,
-                            };
+                        "append" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Append };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "append", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(recv_ty));
+                            }
                             return TypeId::VOID;
                         }
-                        "get" if arg_list.len() == 1 => {
-                            self.check_expr(arg_list[0].expr, Some(TypeId::U32));
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
-                                recv: base,
-                                tbl_ty: recv_ty,
-                                op: TableOp::Get,
-                            };
+                        "get" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Get };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "get", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            }
                             return tm.row_ty;
                         }
-                        "set" if arg_list.len() == 2 => {
-                            self.check_expr(arg_list[0].expr, Some(TypeId::U32));
-                            self.check_expr(arg_list[1].expr, Some(tm.row_ty));
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
-                                recv: base,
-                                tbl_ty: recv_ty,
-                                op: TableOp::Set,
-                            };
+                        "set" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Set };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "set", 2, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                                self.check_expr(arg_list[1].expr, Some(tm.row_ty));
+                            }
                             return TypeId::VOID;
                         }
-                        "count" if arg_list.is_empty() => {
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TableMethod {
-                                recv: base,
-                                tbl_ty: recv_ty,
-                                op: TableOp::Count,
-                            };
+                        "count" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Count };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "count", 0, arg_list.len(), call);
                             return TypeId::U32;
                         }
                         _ => {}
@@ -9482,57 +9974,63 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 TypeKind::Channel(elem_ty) => match mname {
-                    "send" if arg_list.len() == 1 => {
-                        self.check_expr(arg_list[0].expr, Some(elem_ty));
-                        self.consume_expr(arg_list[0].expr);
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ChannelMethod {
-                            recv: base,
-                            elem_ty,
-                            op: ChanOp::Send,
-                        };
+                    "send" => {
+                        let call = ResolvedCall::ChannelMethod { recv: base, elem_ty, op: ChanOp::Send };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "send", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(elem_ty));
+                            self.consume_expr(arg_list[0].expr);
+                        }
                         return TypeId::VOID;
                     }
-                    "recv" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ChannelMethod {
-                            recv: base,
-                            elem_ty,
-                            op: ChanOp::Recv,
-                        };
+                    "recv" => {
+                        let call = ResolvedCall::ChannelMethod { recv: base, elem_ty, op: ChanOp::Recv };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "recv", 0, arg_list.len(), call);
                         return elem_ty;
                     }
-                    "try_recv" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ChannelMethod {
-                            recv: base,
-                            elem_ty,
-                            op: ChanOp::TryRecv,
-                        };
+                    "try_recv" => {
+                        let call = ResolvedCall::ChannelMethod { recv: base, elem_ty, op: ChanOp::TryRecv };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "try_recv", 0, arg_list.len(), call);
                         return self.intern_local_option(elem_ty);
                     }
                     _ => {}
                 },
                 TypeKind::Task(inner) => {
-                    if matches!(mname, "join" | "await") && arg_list.is_empty() {
+                    if matches!(mname, "join" | "await") {
+                        let call = ResolvedCall::TaskJoin(base);
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                         self.consume_expr(base);
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskJoin(base);
                         return inner;
                     }
-                    if mname == "try_take" && arg_list.is_empty() {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskTryTake(base);
+                    if mname == "try_take" {
+                        let call = ResolvedCall::TaskTryTake(base);
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "try_take", 0, arg_list.len(), call);
                         return self.intern_local_option(inner);
                     }
-                    if mname == "cancel" && arg_list.is_empty() {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskCancel(base);
+                    if mname == "cancel" {
+                        let call = ResolvedCall::TaskCancel(base);
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "cancel", 0, arg_list.len(), call);
                         return TypeId::VOID;
                     }
                 }
                 TypeKind::Flags(fm) => {
-                    if mname == "bits" && arg_list.is_empty() {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::FlagsBits(base);
+                    if mname == "bits" {
+                        let call = ResolvedCall::FlagsBits(base);
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "bits", 0, arg_list.len(), call);
                         return fm.repr_ty;
                     }
-                    if mname == "has" && arg_list.len() == 1 {
-                        self.check_expr(arg_list[0].expr, Some(recv_ty));
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::FlagsHas(base);
+                    if mname == "has" {
+                        let call = ResolvedCall::FlagsHas(base);
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "has", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(recv_ty));
+                        }
                         return TypeId::BOOL;
                     }
                 }
@@ -9629,10 +10127,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let cond_ty = self.check_expr(arg_list[0].expr, Some(TypeId::BOOL));
                 if cond_ty != TypeId::BOOL && cond_ty != TypeId::ERROR {
+                    let got_s = self.fmt_ty(cond_ty);
                     self.diags.error(
                         arg_list[0].span,
                         "test.assert",
-                        format!("`assert` condition must be `bool`, got {:?}", cond_ty),
+                        format!("`assert` condition must be `bool`, found `{got_s}`"),
                     );
                 }
                 for a in &arg_list[1..] {
@@ -9804,10 +10303,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let vty = self.check_expr(val_expr, exp_elem);
                 let elem_ty = exp_elem.unwrap_or(vty);
                 if !self.types_compatible(vty, elem_ty) {
+                    let exp_s = self.fmt_ty(elem_ty);
+                    let got_s = self.fmt_ty(vty);
                     self.diags.error(
                         self.ast.expr(val_expr).span,
                         "types.array.ops",
-                        format!("splat value type mismatch: got {:?}, expected {:?}", vty, elem_ty),
+                        format!("splat value type mismatch: expected `{exp_s}`, found `{got_s}`"),
                     );
                 }
                 if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
@@ -9974,8 +10475,42 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
 
-        self.diags
-            .error(span, "sema.resolve", "unknown function or constructor");
+        let mut diag = if let ExprKind::Ident(sym) = self.ast.expr(callee).kind {
+            let cname = self.interner.resolve_sym(sym).to_string();
+            let mut d = Diagnostic::error(
+                self.ast.expr(callee).span,
+                format!("cannot find function or constructor `{cname}` in this scope"),
+            )
+            .with_rule("sema.resolve")
+            .with_primary_label("not found in this scope");
+            let cands = self
+                .index
+                .fns
+                .iter()
+                .filter(|f| f.owner_type.is_none())
+                .map(|f| self.index.interner.resolve(f.name))
+                .chain(
+                    self.index
+                        .types
+                        .iter()
+                        .filter(|t| {
+                            matches!(t.kind, TypeKind::Struct(_) | TypeKind::Distinct { .. })
+                        })
+                        .map(|t| self.index.interner.resolve(t.name)),
+                );
+            if let Some(best) = find_best_match(&cname, cands) {
+                d = d.with_help(format!(
+                    "a function or type with a similar name exists: `{best}`"
+                ));
+            }
+            d
+        } else {
+            Diagnostic::error(span, "unknown function or constructor").with_rule("sema.resolve")
+        };
+        if diag.span == Span::DUMMY {
+            diag.span = span;
+        }
+        self.diags.emit(diag);
         TypeId::ERROR
     }
 
@@ -10001,12 +10536,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let at = self.check_expr(arg_list[0].expr, Some(underlying));
                     self.consume_expr(arg_list[0].expr);
                     if !self.types_compatible(at, underlying) {
+                        let exp_s = self.fmt_ty(underlying);
+                        let got_s = self.fmt_ty(at);
                         self.diags.error(
                             arg_list[0].span,
                             "types.distinct.typing",
                             format!(
-                                "distinct constructor argument type mismatch: got {:?}, expected {:?}",
-                                at, underlying
+                                "distinct constructor argument type mismatch: expected `{exp_s}`, found `{got_s}`"
                             ),
                         );
                     }
@@ -10034,10 +10570,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if arg_list.len() == 1 {
                             let at = self.check_expr(arg_list[0].expr, Some(lane_ty));
                             if !self.types_compatible(at, lane_ty) {
+                                let exp_s = self.fmt_ty(lane_ty);
+                                let got_s = self.fmt_ty(at);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "types.struct.simd",
-                                    format!("@simd splat argument mismatch: got {:?}, expected {:?}", at, lane_ty),
+                                    format!("@simd splat argument mismatch: expected `{exp_s}`, found `{got_s}`"),
                                 );
                             }
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::StructInit(tid);
@@ -10109,13 +10647,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.consume_expr(a.expr);
                         if let Some(ft) = fty {
                             if !self.types_compatible(at, ft) {
-                                self.diags.error(
-                                    a.span,
-                                    "types.struct.construct",
-                                    format!(
-                                        "struct field type mismatch: got {:?}, expected {:?}",
-                                        at, ft
-                                    ),
+                                let exp_s = self.fmt_ty(ft);
+                                let got_s = self.fmt_ty(at);
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        a.span,
+                                        format!("struct field type mismatch: expected `{exp_s}`, found `{got_s}`"),
+                                    )
+                                    .with_rule("types.struct.construct")
+                                    .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`")),
                                 );
                             }
                         }
@@ -10131,12 +10671,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let base_span = self.ast.expr(base_expr).span;
                         let base_ty = self.check_expr(base_expr, Some(tid));
                         if base_ty != tid && base_ty != TypeId::ERROR {
+                            let exp_s = self.fmt_ty(tid);
+                            let got_s = self.fmt_ty(base_ty);
                             self.diags.error(
                                 base_span,
                                 "types.struct.construct",
                                 format!(
-                                    "struct update base type mismatch: got {:?}, expected {:?}",
-                                    base_ty, tid
+                                    "struct update base type mismatch: expected `{exp_s}`, found `{got_s}`"
                                 ),
                             );
                         }
@@ -10150,10 +10691,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 (f.decl_index as usize) < arg_list.len()
                             };
                             if !provided && f.default_val.is_none() {
-                                self.diags.error(
-                                    span,
-                                    "types.struct.construct",
-                                    "missing required struct field (no default value and no `..default`)",
+                                let fname = self.index.interner.resolve(f.name);
+                                let sname = self.fmt_ty(tid);
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        span,
+                                        format!("missing field `{fname}` in initializer of `{sname}`"),
+                                    )
+                                    .with_rule("types.struct.construct")
+                                    .with_primary_label(format!("missing `{fname}`"))
+                                    .with_help(format!(
+                                        "provide `{fname}: ...` or add `..default` if a default value is defined"
+                                    )),
                                 );
                             }
                         }
@@ -10237,13 +10786,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             } else if let Some(merged) = common_numeric(common_ty, aty) {
                 common_ty = merged;
             } else {
+                let c_s = self.fmt_ty(common_ty);
+                let a_s = self.fmt_ty(aty);
                 self.diags.error(
                     a.span,
                     "items.generics.builtins",
-                    format!(
-                        "incompatible numeric argument types {:?} and {:?}",
-                        common_ty, aty
-                    ),
+                    format!("incompatible numeric argument types `{c_s}` and `{a_s}`"),
                 );
                 return TypeId::ERROR;
             }
@@ -10323,14 +10871,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
         let total_args = args.len() + usize::from(ufcs_recv.is_some());
         if total_args != target_sig.params.len() {
-            self.diags.error(
-                span,
-                "items.fn",
-                format!(
-                    "expected {} arguments, found {}",
-                    target_sig.params.len(),
-                    total_args
-                ),
+            let fn_name = self.index.interner.resolve(target_sig.name);
+            let exp = target_sig.params.len();
+            let noun = if exp == 1 { "argument" } else { "arguments" };
+            self.diags.emit(
+                Diagnostic::error(
+                    span,
+                    format!("this function takes {exp} {noun} but {total_args} were supplied"),
+                )
+                .with_rule("items.fn")
+                .with_primary_label(format!("expected {exp} {noun}, found {total_args}"))
+                .with_label(target_sig.header_span, format!("`{fn_name}` defined here")),
             );
         }
 
@@ -10359,10 +10910,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             };
             if let Some(p) = param {
                 if !self.types_compatible(at, p.ty) {
-                    self.diags.error(
-                        aspan,
-                        "types.prim.widening",
-                        format!("argument type {:?} cannot widen to {:?}", at, p.ty),
+                    let exp_s = self.fmt_ty(p.ty);
+                    let got_s = self.fmt_ty(at);
+                    let fn_name = self.index.interner.resolve(target_sig.name);
+                    let p_name = self.index.interner.resolve(p.name);
+                    self.diags.emit(
+                        Diagnostic::error(
+                            aspan,
+                            format!("mismatched argument type: expected `{exp_s}`, found `{got_s}`"),
+                        )
+                        .with_rule("types.prim.widening")
+                        .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                        .with_label(
+                            target_sig.header_span,
+                            format!("parameter `{p_name}: {exp_s}` of `{fn_name}` defined here"),
+                        ),
                     );
                 }
                 if let Some((lid, field)) = self.resolve_place(aexpr) {
@@ -10370,11 +10932,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ParamMode::Own => self.consume_expr(aexpr),
                         ParamMode::Mut => {
                             if !self.out.locals[lid.0 as usize].is_mut {
-                                self.diags.error(
+                                let loc = self.out.locals[lid.0 as usize];
+                                let lname = self.interner.resolve_sym(loc.name).to_string();
+                                let mut diag = Diagnostic::error(
                                     aspan,
-                                    "mem.borrow.call-scoped",
-                                    "cannot pass immutable binding to `mut` parameter",
+                                    format!("cannot pass immutable binding `{lname}` to `mut` parameter"),
+                                )
+                                .with_rule("mem.borrow.call-scoped")
+                                .with_primary_label("cannot borrow as mutable")
+                                .with_label(
+                                    loc.span,
+                                    format!("`{lname}` declared immutable here"),
                                 );
+                                if !loc.is_param {
+                                    diag = diag.with_help(format!(
+                                        "consider making this binding mutable: `mut {lname}`"
+                                    ));
+                                } else {
+                                    diag = diag.with_help(format!(
+                                        "consider marking parameter `{lname}` as `mut`"
+                                    ));
+                                }
+                                self.diags.emit(diag);
                             }
                             self.check_borrow_conflict(lid, field, true, aspan);
                             for &(bl, bf, _, _) in &call_borrows[..cb_len] {
@@ -10496,12 +11075,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Result(_, ret_err) => {
                             let ov_ty = self.check_expr(ov, Some(ret_err));
                             if !self.types_compatible(ov_ty, ret_err) {
+                                let exp_s = self.fmt_ty(ret_err);
+                                let got_s = self.fmt_ty(ov_ty);
                                 self.diags.error(
                                     self.ast.expr(ov).span,
                                     "expr.error.propagate",
                                     format!(
-                                        "`or_return` override error type mismatch: got {:?}, expected {:?}",
-                                        ov_ty, ret_err
+                                        "`or_return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
                                     ),
                                 );
                             }
@@ -10532,12 +11112,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Result(_, ret_err) => {
                             let ov_ty = self.check_expr(ov, Some(ret_err));
                             if !self.types_compatible(ov_ty, ret_err) {
+                                let exp_s = self.fmt_ty(ret_err);
+                                let got_s = self.fmt_ty(ov_ty);
                                 self.diags.error(
                                     self.ast.expr(ov).span,
                                     "expr.error.propagate",
                                     format!(
-                                        "`or_return` override error type mismatch: got {:?}, expected {:?}",
-                                        ov_ty, ret_err
+                                        "`or_return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
                                     ),
                                 );
                             }
@@ -10555,13 +11136,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     match ret_kind {
                         TypeKind::Result(_, ret_err) => {
                             if !self.types_compatible(err_ty, ret_err) {
-                                self.diags.error(
-                                    span,
-                                    "expr.error.propagate",
-                                    format!(
-                                        "propagated error type mismatch: got {:?}, expected {:?} (use `or_return override_err` to convert)",
-                                        err_ty, ret_err
-                                    ),
+                                let exp_s = self.fmt_ty(ret_err);
+                                let got_s = self.fmt_ty(err_ty);
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        span,
+                                        format!(
+                                            "propagated error type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                        ),
+                                    )
+                                    .with_rule("expr.error.propagate")
+                                    .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                                    .with_help("use `or_return override_err` to convert the error type"),
                                 );
                             }
                         }

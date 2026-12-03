@@ -4,6 +4,7 @@
 use crate::aarch64::{Arm64EmitScratch, Arm64Enc, Gpr as ArmGpr, emit_arm64_with_mode};
 use crate::ast::{AstArena, TopItem, remap_top_item};
 use crate::config::{CompileOptions, TargetArch};
+use crate::diag::render_diagnostics;
 use crate::ir::IrFunc;
 #[cfg(any(debug_assertions, test))]
 use crate::ir::verify_ir;
@@ -161,13 +162,65 @@ fn collect_asm_funcs(index: &ProgramIndex, fn_bufs: &[CodeBuf]) -> Vec<(String, 
     out
 }
 
+/// Compilation failure bundling diagnostics together with the `SourceMap`
+/// needed to render exact file/line/column snippets and underlines.
+#[derive(Debug)]
+pub struct CompileError {
+    pub sources: SourceMap,
+    pub diags: DiagBag,
+}
+
+impl CompileError {
+    pub fn new(sources: SourceMap, diags: DiagBag) -> Self {
+        Self { sources, diags }
+    }
+
+    pub fn from_source(name: &str, src: &str, diags: DiagBag) -> Self {
+        let mut sources = SourceMap::new();
+        sources.add_file(name, src);
+        Self { sources, diags }
+    }
+
+    pub fn items(&self) -> &[crate::span::Diagnostic] {
+        self.diags.items()
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.diags.has_errors()
+    }
+
+    pub fn has_rule(&self, rule: &str) -> bool {
+        self.diags.has_rule(rule)
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.diags.error_count()
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.diags.warning_count()
+    }
+
+    pub fn render(&self) -> String {
+        render_diagnostics(&self.diags, &self.sources)
+    }
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
+impl std::error::Error for CompileError {}
+
 /// Compiles a Neolang source string. Automatically engages parallel Pass 1 &
 /// Pass 1.5 when the input is large enough to benefit from multi-threading.
 pub fn compile_source(
     name: &str,
     src: &str,
     opts: CompileOptions,
-) -> Result<CompiledProgram, DiagBag> {
+) -> Result<CompiledProgram, CompileError> {
     if !opts.aot && !opts.emit_asm && src.len() >= 128 * 1024 {
         compile_source_parallel(name, src, opts)
     } else {
@@ -182,7 +235,7 @@ pub fn compile_source_with_ir(
     name: &str,
     src: &str,
     opts: CompileOptions,
-) -> Result<(CompiledProgram, Vec<IrFunc>), DiagBag> {
+) -> Result<(CompiledProgram, Vec<IrFunc>), CompileError> {
     compile_source_single(name, src, opts, true)
 }
 
@@ -202,16 +255,17 @@ pub struct CompiledJitProgram {
 pub fn compile_source_parallel_jit(
     src: &str,
     opts: CompileOptions,
-) -> Result<CompiledJitProgram, DiagBag> {
+) -> Result<CompiledJitProgram, CompileError> {
     let (index, chunks, total_spills, pass1_scan, pass1_sema, pass15_codegen, p15_sub, mut diags) =
-        compile_parallel_chunks(src, opts)?;
+        compile_parallel_chunks(src, opts)
+            .map_err(|d| CompileError::from_source("<input>", src, d))?;
     let t_link = Instant::now();
     let num_fns = index.fns.len();
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
     let (jit, entry_offset) =
         JitMemory::link_worker_chunks(opts.target, &chunks, num_fns, entry_idx).map_err(|e| {
             diags.error(Span::DUMMY, "link", e);
-            diags.clone()
+            CompileError::from_source("<input>", src, diags.clone())
         })?;
     drop(chunks);
     let link = t_link.elapsed();
@@ -237,9 +291,9 @@ pub fn compile_source_parallel(
     name: &str,
     src: &str,
     opts: CompileOptions,
-) -> Result<CompiledProgram, DiagBag> {
+) -> Result<CompiledProgram, CompileError> {
     let (index, chunks, total_spills, pass1_scan, pass1_sema, pass15_codegen, p15_sub, mut diags) =
-        compile_parallel_chunks(src, opts)?;
+        compile_parallel_chunks(src, opts).map_err(|d| CompileError::from_source(name, src, d))?;
 
     // --- Linear Link ---
     let t_link = Instant::now();
@@ -247,12 +301,16 @@ pub fn compile_source_parallel(
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
     let linked = link_worker_chunks(opts.target, &chunks, num_fns, entry_idx).map_err(|e| {
         diags.error(Span::DUMMY, "link", e);
-        diags.clone()
+        CompileError::from_source(name, src, diags.clone())
     })?;
     let link = t_link.elapsed();
 
     let mut sources = SourceMap::new();
-    sources.add_file(name, String::new()); // Don't duplicate 50 MB source string in SourceMap!
+    if diags.items().is_empty() {
+        sources.add_file(name, String::new()); // Don't duplicate 50 MB source string on clean builds!
+    } else {
+        sources.add_file(name, src);
+    }
 
     Ok(CompiledProgram {
         sources,
@@ -696,7 +754,7 @@ fn compile_source_single(
     src: &str,
     opts: CompileOptions,
     keep_ir: bool,
-) -> Result<(CompiledProgram, Vec<IrFunc>), DiagBag> {
+) -> Result<(CompiledProgram, Vec<IrFunc>), CompileError> {
     let mut sources = SourceMap::new();
     let file_id = sources.add_file(name, src);
     let mut diags = DiagBag::new();
@@ -706,7 +764,7 @@ fn compile_source_single(
     let items = scan_top_level(src, 0, src.len(), file_id, &mut interner, &mut diags);
     let pass1_scan = t_p1.elapsed();
     if diags.has_errors() {
-        return Err(diags);
+        return Err(CompileError::new(sources, diags));
     }
 
     let t_sema = Instant::now();
@@ -717,7 +775,7 @@ fn compile_source_single(
     }
     let pass1_sema = t_sema.elapsed();
     if diags.has_errors() {
-        return Err(diags);
+        return Err(CompileError::new(sources, diags));
     }
 
     let t_cg = Instant::now();
@@ -938,7 +996,7 @@ fn compile_source_single(
     let pass15_codegen = t_cg.elapsed();
 
     if diags.has_errors() {
-        return Err(diags);
+        return Err(CompileError::new(sources, diags));
     }
 
     let t_link = Instant::now();
@@ -954,18 +1012,20 @@ fn compile_source_single(
             }
         })
         .collect();
-    let mut linked = link_functions_full(
+    let mut linked = match link_functions_full(
         opts.target,
         &fn_bufs,
         &rodata,
         entry_idx,
         &extern_fn_names,
         opts.aot,
-    )
-    .map_err(|e| {
-        diags.error(Span::DUMMY, "link", e);
-        diags.clone()
-    })?;
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            diags.error(Span::DUMMY, "link", e);
+            return Err(CompileError::new(sources, diags));
+        }
+    };
     linked.source_files.push(name.to_string());
     for (fi, sig) in index.fns.iter().enumerate() {
         if sig.is_extern {
@@ -1014,7 +1074,7 @@ fn compile_source_single(
 
 /// Compiles and executes `fn main() -> i32` via JIT on the host architecture.
 pub fn run_jit_i32(src: &str, opts: CompileOptions) -> Result<i32, String> {
-    let compiled = compile_source("<jit>", src, opts).map_err(|d| format!("{:?}", d.items()))?;
+    let compiled = compile_source("<jit>", src, opts).map_err(|e| e.to_string())?;
     let entry = compiled
         .linked
         .entry_offset
@@ -1025,7 +1085,7 @@ pub fn run_jit_i32(src: &str, opts: CompileOptions) -> Result<i32, String> {
 
 /// Compiles and executes `fn main() -> i64` via JIT on the host architecture.
 pub fn run_jit_i64(src: &str, opts: CompileOptions) -> Result<i64, String> {
-    let compiled = compile_source("<jit>", src, opts).map_err(|d| format!("{:?}", d.items()))?;
+    let compiled = compile_source("<jit>", src, opts).map_err(|e| e.to_string())?;
     let entry = compiled
         .linked
         .entry_offset
@@ -1117,7 +1177,7 @@ pub fn run_compiled_tests(prog: &CompiledProgram) -> Result<TestSuiteReport, Str
 /// Compiles `src` in `test_mode` and executes all `@test` functions in-process via JIT.
 pub fn run_jit_tests(src: &str, mut opts: CompileOptions) -> Result<TestSuiteReport, String> {
     opts.test_mode = true;
-    let compiled = compile_source("<test>", src, opts).map_err(|d| format!("{:?}", d.items()))?;
+    let compiled = compile_source("<test>", src, opts).map_err(|e| e.to_string())?;
     run_compiled_tests(&compiled)
 }
 
@@ -1127,7 +1187,7 @@ pub fn run_jit_tests(src: &str, mut opts: CompileOptions) -> Result<TestSuiteRep
 pub fn compile_package(
     pkg_dir: &std::path::Path,
     opts: CompileOptions,
-) -> Result<CompiledProgram, DiagBag> {
+) -> Result<CompiledProgram, CompileError> {
     use crate::ast::UseForm;
     use crate::sema::PackageId;
     use rustc_hash::FxHashMap;
@@ -1274,20 +1334,92 @@ pub fn compile_package(
     );
     let pass1_scan = t_p1.elapsed();
     if diags.has_errors() {
-        return Err(diags);
+        return Err(CompileError::new(sources, diags));
     }
 
-    let file_srcs: Vec<&str> = file_srcs_owned.iter().map(|s| s.as_str()).collect();
-    let t_sema = Instant::now();
     let mut index = ProgramIndex::new(interner, opts.profile);
     index.configure_packages(file_pkgs, &file_imports);
-    index.register_items_multi(&file_srcs, &all_items, &mut diags);
+    compile_multi_files(
+        sources,
+        index,
+        &file_srcs_owned,
+        &all_items,
+        opts,
+        pass1_scan,
+        diags,
+    )
+}
+
+/// Optimizes, allocates registers for, and emits machine code for `scratch.ir`.
+fn emit_scratch_ir(
+    target: &TargetDesc,
+    opts: &CompileOptions,
+    scratch: &mut WorkerScratch,
+) -> Result<(CodeBuf, usize), String> {
+    run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
+    allocate_regs(
+        &scratch.ir,
+        target,
+        &opts.opt,
+        &mut scratch.ra_scratch,
+        &mut scratch.alloc,
+    );
+    let spills = scratch.alloc.num_spills as usize;
+    plan_frame_into(
+        &scratch.ir,
+        target,
+        &scratch.alloc,
+        &opts.opt,
+        &mut scratch.frame,
+    );
+    scratch.code.clear();
+    if opts.emit_asm {
+        scratch.code.enable_asm();
+    }
+    let emit_res = match opts.target {
+        TargetArch::AArch64 => emit_arm64_with_mode(
+            &scratch.ir,
+            target,
+            &scratch.alloc,
+            &scratch.frame,
+            &opts.opt,
+            opts.aot,
+            &mut scratch.arm_emit,
+            &mut scratch.code,
+        ),
+        TargetArch::X86_64 => emit_x64_with_mode(
+            &scratch.ir,
+            target,
+            &scratch.alloc,
+            &scratch.frame,
+            &opts.opt,
+            opts.aot,
+            &mut scratch.code,
+        ),
+    };
+    emit_res.map(|()| (std::mem::take(&mut scratch.code), spills))
+}
+
+/// Shared Pass 1.5 + codegen + link pipeline for multi-file compilations
+/// (`compile_package` and `compile_file`).
+fn compile_multi_files(
+    sources: SourceMap,
+    mut index: ProgramIndex,
+    file_srcs_owned: &[String],
+    all_items: &[TopItem],
+    opts: CompileOptions,
+    pass1_scan: Duration,
+    mut diags: DiagBag,
+) -> Result<CompiledProgram, CompileError> {
+    let file_srcs: Vec<&str> = file_srcs_owned.iter().map(|s| s.as_str()).collect();
+    let t_sema = Instant::now();
+    index.register_items_multi(&file_srcs, all_items, &mut diags);
     if !diags.has_errors() && index.has_gpu_fns {
         crate::gpu_msl::compile_all_gpu_shaders_multi(&mut index, &file_srcs, &mut diags);
     }
     let pass1_sema = t_sema.elapsed();
     if diags.has_errors() {
-        return Err(diags);
+        return Err(CompileError::new(sources, diags));
     }
 
     let t_cg = Instant::now();
@@ -1334,10 +1466,14 @@ pub fn compile_package(
             &mut local_interner,
             &mut scratch.diags,
         );
-        if scratch.diags.has_errors() {
+        let parse_err = scratch.diags.has_errors();
+        if !scratch.diags.items().is_empty() {
             diags.extend(std::mem::take(&mut scratch.diags));
+        }
+        if parse_err {
             continue;
         }
+
         check_body_with_scratch(
             fsrc,
             &index,
@@ -1349,10 +1485,14 @@ pub fn compile_package(
             &mut scratch.typed,
             &mut scratch.diags,
         );
-        if scratch.diags.has_errors() {
+        let sema_err = scratch.diags.has_errors();
+        if !scratch.diags.items().is_empty() {
             diags.extend(std::mem::take(&mut scratch.diags));
+        }
+        if sema_err {
             continue;
         }
+
         lower_fn_with_outlining(
             fsrc,
             &index,
@@ -1370,104 +1510,28 @@ pub fn compile_package(
             true,
             &mut scratch.ir,
         );
-        run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
-        allocate_regs(
-            &scratch.ir,
-            &target,
-            &opts.opt,
-            &mut scratch.ra_scratch,
-            &mut scratch.alloc,
-        );
-        total_spills += scratch.alloc.num_spills as usize;
-        plan_frame_into(
-            &scratch.ir,
-            &target,
-            &scratch.alloc,
-            &opts.opt,
-            &mut scratch.frame,
-        );
-        if opts.emit_asm {
-            scratch.code.enable_asm();
+        match emit_scratch_ir(&target, &opts, &mut scratch) {
+            Ok((buf, spills)) => {
+                total_spills += spills;
+                fn_bufs.push(buf);
+            }
+            Err(e) => diags.error(index.fns[fi].header_span, "codegen.emit", e),
         }
-        let emit_res = match opts.target {
-            TargetArch::AArch64 => emit_arm64_with_mode(
-                &scratch.ir,
-                &target,
-                &scratch.alloc,
-                &scratch.frame,
-                &opts.opt,
-                opts.aot,
-                &mut scratch.arm_emit,
-                &mut scratch.code,
-            ),
-            TargetArch::X86_64 => emit_x64_with_mode(
-                &scratch.ir,
-                &target,
-                &scratch.alloc,
-                &scratch.frame,
-                &opts.opt,
-                opts.aot,
-                &mut scratch.code,
-            ),
-        };
-        if let Err(e) = emit_res {
-            diags.error(index.fns[fi].header_span, "codegen.emit", e);
-            continue;
-        }
-        fn_bufs.push(std::mem::take(&mut scratch.code));
     }
 
     for mut thunk_ir in extra_funcs {
-        run_ir_opts(&mut thunk_ir, &opts.opt, &mut scratch.opt);
-        allocate_regs(
-            &thunk_ir,
-            &target,
-            &opts.opt,
-            &mut scratch.ra_scratch,
-            &mut scratch.alloc,
-        );
-        total_spills += scratch.alloc.num_spills as usize;
-        plan_frame_into(
-            &thunk_ir,
-            &target,
-            &scratch.alloc,
-            &opts.opt,
-            &mut scratch.frame,
-        );
-        scratch.code.clear();
-        if opts.emit_asm {
-            scratch.code.enable_asm();
+        std::mem::swap(&mut scratch.ir, &mut thunk_ir);
+        match emit_scratch_ir(&target, &opts, &mut scratch) {
+            Ok((buf, spills)) => {
+                total_spills += spills;
+                fn_bufs.push(buf);
+            }
+            Err(e) => diags.error(Span::DUMMY, "codegen.emit", e),
         }
-        let emit_res = match opts.target {
-            TargetArch::AArch64 => emit_arm64_with_mode(
-                &thunk_ir,
-                &target,
-                &scratch.alloc,
-                &scratch.frame,
-                &opts.opt,
-                opts.aot,
-                &mut scratch.arm_emit,
-                &mut scratch.code,
-            ),
-            TargetArch::X86_64 => emit_x64_with_mode(
-                &thunk_ir,
-                &target,
-                &scratch.alloc,
-                &scratch.frame,
-                &opts.opt,
-                opts.aot,
-                &mut scratch.code,
-            ),
-        };
-        if let Err(e) = emit_res {
-            diags.error(Span::DUMMY, "codegen.emit", e);
-            continue;
-        }
-        fn_bufs.push(std::mem::take(&mut scratch.code));
     }
     let pass15_codegen = t_cg.elapsed();
     if diags.has_errors() {
-        return Err(diags);
+        return Err(CompileError::new(sources, diags));
     }
 
     let t_link = Instant::now();
@@ -1483,18 +1547,40 @@ pub fn compile_package(
             }
         })
         .collect();
-    let linked = link_functions_full(
+    let mut linked = match link_functions_full(
         opts.target,
         &fn_bufs,
         &rodata,
         entry_idx,
         &extern_fn_names,
         opts.aot,
-    )
-    .map_err(|e| {
-        diags.error(Span::DUMMY, "link", e);
-        diags.clone()
-    })?;
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            diags.error(Span::DUMMY, "link", e);
+            return Err(CompileError::new(sources, diags));
+        }
+    };
+    for sf in sources.files() {
+        linked.source_files.push(sf.name.clone());
+    }
+    for (fi, sig) in index.fns.iter().enumerate() {
+        if sig.is_extern {
+            continue;
+        }
+        if let Some(&pc_off) = linked.fn_offsets.get(fi) {
+            let fname = index.interner.resolve(sig.name).to_string();
+            linked.fn_symbols.push((fname, pc_off));
+            if let Some((_, lc)) = sources.line_col(sig.header_span) {
+                linked.line_entries.push(LineEntry {
+                    pc_offset: pc_off,
+                    line: lc.line,
+                    col: lc.col,
+                    file_idx: sig.header_span.file.0,
+                });
+            }
+        }
+    }
     let asm_funcs = if opts.emit_asm {
         collect_asm_funcs(&index, &fn_bufs)
     } else {
@@ -1522,14 +1608,16 @@ pub fn compile_package(
 
 /// Compiles a single `.neo` entry file while automatically resolving `use <mod>`
 /// imports against the file's parent directory, `./std/`, and `../std/`.
+/// Each loaded file receives its own `FileId` in `SourceMap` so all diagnostics
+/// report exact filenames and 1-based line numbers.
 pub fn compile_file(
     entry_path: &std::path::Path,
     opts: CompileOptions,
-) -> Result<CompiledProgram, DiagBag> {
+) -> Result<CompiledProgram, CompileError> {
     use rustc_hash::FxHashSet;
     let mut diags = DiagBag::new();
     let mut visited: FxHashSet<std::path::PathBuf> = FxHashSet::default();
-    let mut modules: Vec<String> = Vec::new();
+    let mut modules: Vec<(String, String)> = Vec::new();
     let base_dir = entry_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
@@ -1539,7 +1627,7 @@ pub fn compile_file(
         fpath: &std::path::Path,
         base_dir: &std::path::Path,
         visited: &mut FxHashSet<std::path::PathBuf>,
-        modules: &mut Vec<String>,
+        modules: &mut Vec<(String, String)>,
         diags: &mut DiagBag,
     ) {
         let canon = fpath.canonicalize().unwrap_or_else(|_| fpath.to_path_buf());
@@ -1606,7 +1694,7 @@ pub fn compile_file(
                 }
             }
         }
-        modules.push(text);
+        modules.push((fpath.display().to_string(), text));
     }
 
     load_file_rec(
@@ -1617,10 +1705,41 @@ pub fn compile_file(
         &mut diags,
     );
     if diags.has_errors() {
-        return Err(diags);
+        return Err(CompileError::new(SourceMap::new(), diags));
     }
-    let combined = modules.join("\n");
-    compile_source(&entry_path.display().to_string(), &combined, opts)
+    if modules.len() == 1 {
+        let (name, text) = modules.into_iter().next().unwrap();
+        return compile_source(&name, &text, opts);
+    }
+
+    // Multi-file flat compilation with exact per-file SourceMap spans.
+    let mut sources = SourceMap::new();
+    let mut interner = Interner::with_capacity(512);
+    let mut all_items: Vec<TopItem> = Vec::new();
+    let mut file_srcs_owned: Vec<String> = Vec::with_capacity(modules.len());
+
+    let t_p1 = Instant::now();
+    for (name, text) in modules {
+        let fid = sources.add_file(name, &text);
+        let items = scan_top_level(&text, 0, text.len(), fid, &mut interner, &mut diags);
+        all_items.extend(items);
+        file_srcs_owned.push(text);
+    }
+    let pass1_scan = t_p1.elapsed();
+    if diags.has_errors() {
+        return Err(CompileError::new(sources, diags));
+    }
+
+    let index = ProgramIndex::new(interner, opts.profile);
+    compile_multi_files(
+        sources,
+        index,
+        &file_srcs_owned,
+        &all_items,
+        opts,
+        pass1_scan,
+        diags,
+    )
 }
 
 #[cfg(test)]
