@@ -2,6 +2,7 @@
 
 use neoc::config::{CompileOptions, CompileProfile};
 use neoc::driver::compile_file;
+#[cfg(feature = "gpu")]
 use neoc::link::jit::JitMemory;
 use std::path::Path;
 
@@ -12,6 +13,7 @@ fn native_opts() -> CompileOptions {
     }
 }
 
+#[cfg(feature = "gpu")]
 fn run_gpu_neo_jit(name: &str, src: &str) -> Result<i32, String> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -26,7 +28,7 @@ fn run_gpu_neo_jit(name: &str, src: &str) -> Result<i32, String> {
     Ok(jit.call_i32(entry))
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", feature = "gpu"))]
 #[test]
 fn neolang_gpu_compute_and_barrier_jit() {
     let src = r##"
@@ -82,7 +84,7 @@ fn main() -> i32:
     assert_eq!(res, 72);
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", feature = "gpu"))]
 #[test]
 fn neolang_gpu_offscreen_raster_jit() {
     let src = r##"
@@ -198,7 +200,7 @@ fn main() -> i32:
     );
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", feature = "gpu"))]
 #[test]
 fn neolang_gpu_typed_buffer_slice_compute_jit() {
     let src = r##"
@@ -330,6 +332,7 @@ fn check_size(x: GpuLayoutCheck) -> u64:
     assert_eq!(meta.align, 8);
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn neolang_native_gpu_compute_shader_jit() {
     let src = r#"
@@ -379,6 +382,7 @@ fn main() -> i32:
     assert_eq!(res, 64);
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn neolang_native_gpu_raster_dual_math_and_bindless_jit() {
     let src = r#"
@@ -547,6 +551,7 @@ fn main() -> i32:
     );
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn neolang_native_gpu_bindless_textures_and_control_flow_jit() {
     let src = r#"
