@@ -7,7 +7,8 @@
 
 use math
 use window
-use font_data
+use font
+use font_renderer
 
 # ------------------------------------------------------------------------------
 # 1. Constants, Color Helpers, Geometry & Style PODs
@@ -54,6 +55,17 @@ enum Ease:
     OutCubic
     InOutSine
     OutBack
+
+enum SubpixelLayout: i32:
+    RGB = 0
+    BGR = 1
+    Grayscale = 2
+
+struct FontConfig:
+    subpixel_layout: SubpixelLayout = SubpixelLayout.RGB
+    gamma_correct: bool = true
+    contrast: f32 = 0.18
+    base_size: f32 = 13.0
 
 flags BorderSide: u8:
     Top
@@ -334,13 +346,17 @@ struct GlyphCmd:
     cy0: f32 = 0.0
     cx1: f32 = 10000.0
     cy1: f32 = 10000.0
-    font_scale: i32 = 1
+    line_h: f32 = 13.0
+    px_size: f32 = 13.0
+    gid: u32 = 0
     color: u32 = 0xFFFFFFFF
-    bitmap: u64 = 0
-    # Prepared screen-space fields (written by `prep_glyphs_simd`)
+    # Prepared screen-space fields (written by `prep_glyphs`)
     px: i32 = 0
     py: i32 = 0
-    scale: i32 = 1
+    atlas_x: i32 = 0
+    atlas_y: i32 = 0
+    atlas_w: i32 = 0
+    atlas_h: i32 = 0
     vx0: i32 = 0
     vy0: i32 = 0
     vx1: i32 = 0
@@ -409,13 +425,22 @@ struct Ui:
     scroll_slot_count: i32 = 0
     anims: [AnimSlot, 256]
     animating: bool = false
+    font_renderer: FontRenderer
+    has_font: bool = false
+    owns_font: bool = false
+    font_config: FontConfig = FontConfig(..default)
+
+fn apply_font_config(mut ui: Ui):
+    ui.font_renderer.subpixel_mode = ui.font_config.subpixel_layout as i32
+    ui.font_renderer.gamma_correct = ui.font_config.gamma_correct
+    ui.font_renderer.contrast = ui.font_config.contrast
 
 fn ui_create(win_w: f32, win_h: f32) -> Ui:
     frames: [Frame, 32] = splat(Frame(..default))
     scroll_max: [f32, 32] = splat(0.0)
     scroll_content_h: [f32, 32] = splat(0.0)
     anims: [AnimSlot, 256] = splat(AnimSlot(..default))
-    return Ui(
+    mut ui = Ui(
         rects: Table[RectCmd](cap: 512),
         circles: Table[CircleCmd](cap: 64),
         tris: Table[TriCmd](cap: 64),
@@ -428,8 +453,93 @@ fn ui_create(win_w: f32, win_h: f32) -> Ui:
         scroll_max: scroll_max,
         scroll_content_h: scroll_content_h,
         anims: anims,
+        font_renderer: font_renderer_empty(),
         ..default
     )
+    ui_load_system_font(ui)
+    return ui
+
+fn ui_destroy(mut ui: Ui):
+    if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
+        font_destroy(ui.font_renderer.font)
+    ui.has_font = false
+    ui.owns_font = false
+    ui.font_renderer = font_renderer_empty()
+
+fn ui_set_font(mut ui: Ui, f: Font):
+    if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
+        font_destroy(ui.font_renderer.font)
+    if font_is_valid(f):
+        ui.font_renderer = font_renderer_create(f)
+        ui.has_font = true
+        ui.owns_font = false
+        apply_font_config(ui)
+    else:
+        ui.font_renderer = font_renderer_empty()
+        ui.has_font = false
+        ui.owns_font = false
+
+fn ui_load_font(mut ui: Ui, path: str) -> bool:
+    f = font_load(path)
+    if !font_is_valid(f):
+        return false
+    if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
+        font_destroy(ui.font_renderer.font)
+    ui.font_renderer = font_renderer_create(f)
+    ui.has_font = true
+    ui.owns_font = true
+    apply_font_config(ui)
+    return true
+
+fn ui_load_system_font(mut ui: Ui) -> bool:
+    f = font_load_default_system()
+    if !font_is_valid(f):
+        return false
+    if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
+        font_destroy(ui.font_renderer.font)
+    ui.font_renderer = font_renderer_create(f)
+    ui.has_font = true
+    ui.owns_font = true
+    apply_font_config(ui)
+    return true
+
+fn ui_set_font_config(mut ui: Ui, cfg: FontConfig):
+    ui.font_config = cfg
+    if ui.has_font:
+        apply_font_config(ui)
+
+fn ui_set_subpixel_layout(mut ui: Ui, layout: SubpixelLayout):
+    ui.font_config.subpixel_layout = layout
+    if ui.has_font:
+        ui.font_renderer.subpixel_mode = layout as i32
+
+fn ui_set_gamma_correct(mut ui: Ui, enabled: bool):
+    ui.font_config.gamma_correct = enabled
+    if ui.has_font:
+        ui.font_renderer.gamma_correct = enabled
+
+fn ui_set_font_contrast(mut ui: Ui, contrast: f32):
+    ui.font_config.contrast = contrast.clamp(0.0, 1.0)
+    if ui.has_font:
+        ui.font_renderer.contrast = ui.font_config.contrast
+
+fn ui_set_base_font_size(mut ui: Ui, size: f32):
+    ui.font_config.base_size = max(6.0, size)
+
+@inline(always)
+fn font_scale_to_px(ui: Ui, font_scale: i32) -> f32:
+    s = max(1, font_scale)
+    return ui.font_config.base_size + ((s - 1) as f32) * 7.0
+
+fn measure_text_width(ui: Ui, txt: str, px_size: f32) -> f32:
+    if !ui.has_font:
+        return 0.0
+    return font_measure_width(ui.font_renderer, txt, px_size)
+
+fn measure_text_height(ui: Ui, px_size: f32) -> f32:
+    if !ui.has_font:
+        return 0.0
+    return font_line_height(ui.font_renderer, px_size)
 
 fn ui_begin(mut ui: Ui, win_w: f32, win_h: f32, mx: f32, my: f32, m_down: bool, m_pressed: bool, s_dy: i32, dt: f32, now: f64):
     ui.rects.clear()
@@ -549,30 +659,54 @@ fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, co
     emit_draw_cmd(ui, (CMD_TRI << 30) | t_idx, z)
     return t_idx as i32
 
-fn push_text(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, font_scale: i32):
+fn push_text_px(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, px_size: f32):
     tlen = txt.len as i32
-    if tlen <= 0 || color_alpha(color) == 0:
+    if !ui.has_font || tlen <= 0 || color_alpha(color) == 0 || px_size <= 0.0:
         return
     z = current_depth(ui)
     c = current_clip(ui)
     cx0, cy0, cx1, cy1 = c.x0, c.y0, -c.nx1, -c.ny1
-    adv = (8 * font_scale) as f32
-    if ty + adv <= cy0 || ty >= cy1:
+    lh = font_line_height(ui.font_renderer, px_size)
+    if ty + lh <= cy0 || ty >= cy1:
         return
+    baseline_y = ty + font_ascender(ui.font_renderer, px_size)
+    scale = px_size / (ui.font_renderer.metrics.units_per_em as f32)
+    has_kern = ui.font_renderer.has_kern
+    mut pen_x = tx
+    mut prev_ch: i32 = -1
+    mut prev_gid: u32 = 0
     loop ch_i in 0..tlen:
-        gx = tx + (ch_i as f32) * adv
-        if gx + adv > cx0 && gx < cx1:
-            bmp = font_glyph(txt[ch_i] as i64)
-            if bmp != 0:
-                g_idx = ui.glyphs.push(GlyphCmd(
-                    x: gx, y: ty,
-                    cx0: cx0, cy0: cy0, cx1: cx1, cy1: cy1,
-                    font_scale: font_scale,
-                    color: color,
-                    bitmap: bmp,
-                    ..default
-                ))
-                emit_draw_cmd(ui, (CMD_GLYPH << 30) | g_idx, z)
+        ch = txt[ch_i] as i32
+        gid = if ch >= 0 && ch < 128: ui.font_renderer.ascii_gid[ch] else: font_glyph_id(ui.font_renderer.font, ch as u32)
+        if has_kern && prev_gid != 0 && gid != 0:
+            kern = if prev_ch >= 0 && prev_ch < 128 && ch >= 0 && ch < 128:
+                ui.font_renderer.ascii_kern[(prev_ch << 7) | ch]
+            else:
+                font_kerning(ui.font_renderer.font, prev_gid, gid)
+            if kern != 0:
+                pen_x += (kern as f32) * scale
+        adv_units = if ch >= 0 && ch < 128:
+            ui.font_renderer.ascii_adv[ch]
+        else:
+            font_glyph_metrics(ui.font_renderer.font, gid).advance
+        adv_px = (adv_units as f32) * scale
+        if ch != 32 && pen_x + adv_px + px_size > cx0 && pen_x - px_size < cx1:
+            g_idx = ui.glyphs.push(GlyphCmd(
+                x: pen_x, y: baseline_y,
+                cx0: cx0, cy0: cy0, cx1: cx1, cy1: cy1,
+                line_h: lh,
+                px_size: px_size,
+                gid: gid,
+                color: color,
+                ..default
+            ))
+            emit_draw_cmd(ui, (CMD_GLYPH << 30) | g_idx, z)
+        pen_x += adv_px
+        prev_ch = ch
+        prev_gid = gid
+
+fn push_text(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, font_scale: i32):
+    push_text_px(ui, tx, ty, txt, color, font_scale_to_px(ui, font_scale))
 
 fn paint_rect(mut ui: Ui, r: Rect):
     set:
@@ -822,7 +956,7 @@ fn center_row_primitives(mut ui: Ui, r_start: u32, c_start: u32, t_start: u32, g
     g_end = ui.glyphs.count
     if g_start < g_end:
         simd loop k in ui.glyphs.rows[g_start..g_end]:
-            ch_h = (ui.glyphs.font_scale[k] * 8) as f32
+            ch_h = ui.glyphs.line_h[k]
             dy = if ch_h > 0.0 && ch_h < fitted_h: (fitted_h - ch_h) * 0.5 else: 0.0
             ui.glyphs.y[k] += dy
 
@@ -1126,13 +1260,15 @@ fn text(mut ui: Ui, txt: str) -> State:
     set:
         ..BoxProps(fg: 0xFFEDE9E5) as p
         font_scale: i32 = 1
+        font_size: f32 = 0.0
     pl = resolve_edges(p.pad, p.padlr, p.padl)
     pr = resolve_edges(p.pad, p.padlr, p.padr)
     pt = resolve_edges(p.pad, p.padtb, p.padt)
     pb = resolve_edges(p.pad, p.padtb, p.padb)
 
-    tw = ((txt.len as i32) * 8 * font_scale) as f32
-    th = (8 * font_scale) as f32
+    eff_px = if font_size > 0.0: font_size else: font_scale_to_px(ui, font_scale)
+    tw = measure_text_width(ui, txt, eff_px)
+    th = measure_text_height(ui, eff_px)
 
     has_bounds = p.bounds.w > 0.0 || p.bounds.h > 0.0
     req_w = if has_bounds: p.bounds.w else if p.wh != 0.0: p.wh else: p.w
@@ -1159,9 +1295,9 @@ fn text(mut ui: Ui, txt: str) -> State:
 
     if p.clip:
         with ui.clipped(inner_b):
-            push_text(ui, inner_b.x + tx_off, inner_b.y + ty_off, txt, p.fg, font_scale)
+            push_text_px(ui, inner_b.x + tx_off, inner_b.y + ty_off, txt, p.fg, eff_px)
     else:
-        push_text(ui, inner_b.x + tx_off, inner_b.y + ty_off, txt, p.fg, font_scale)
+        push_text_px(ui, inner_b.x + tx_off, inner_b.y + ty_off, txt, p.fg, eff_px)
     return st
 
 fn circle(mut ui: Ui) -> State:
@@ -1404,26 +1540,66 @@ fn prep_tris_simd(mut tris: Table[TriCmd], scale: f32, fb_w: i32, fb_h: i32):
         tris.vx1[i] = if ok: min(sc_x1, max_x) as i32 else: z
         tris.vy1[i] = if ok: min(sc_y1, max_y) as i32 else: z
 
-fn prep_glyphs_simd(mut glyphs: Table[GlyphCmd], win_scale: i32, fb_w: i32, fb_h: i32):
+fn prep_glyphs(mut glyphs: Table[GlyphCmd], mut r: FontRenderer, win_scale: i32, fb_w: i32, fb_h: i32):
+    count = glyphs.count as i32
+    if count <= 0:
+        return
     s = win_scale as f32
     fw = fb_w as f32
     fh = fb_h as f32
-    simd loop i in glyphs.rows:
-        eff_s = glyphs.font_scale[i] * win_scale
-        adv = eff_s * 8
-        px = (glyphs.x[i] * s) as i32
-        py = (glyphs.y[i] * s) as i32
-        sc_x0 = max(0.0, glyphs.cx0[i] * s) as i32
-        sc_y0 = max(0.0, glyphs.cy0[i] * s) as i32
-        sc_x1 = min(fw, glyphs.cx1[i] * s) as i32
-        sc_y1 = min(fh, glyphs.cy1[i] * s) as i32
-        glyphs.px[i] = px
-        glyphs.py[i] = py
-        glyphs.scale[i] = eff_s
-        glyphs.vx0[i] = max(px, sc_x0)
-        glyphs.vy0[i] = max(py, sc_y0)
-        glyphs.vx1[i] = min(px + adv, sc_x1)
-        glyphs.vy1[i] = min(py + adv, sc_y1)
+    mut attempt = 0
+    loop attempt < 2:
+        start_gen = r.atlas_gen
+        loop i in 0..count:
+            phys_x = glyphs.x[i] * s
+            phys_y = glyphs.y[i] * s
+            phys_size = glyphs.px_size[i] * s
+            size_q = ((phys_size * 4.0) + 0.5) as u32
+            px_floor = floor_i32(phys_x)
+            frac = phys_x - (px_floor as f32)
+            mut phase = floor_i32(frac * (SUBPIXEL_PHASES as f32))
+            if phase < 0:
+                phase = 0
+            if phase >= SUBPIXEL_PHASES:
+                phase = SUBPIXEL_PHASES - 1
+
+            gid = glyphs.gid[i]
+            key = glyph_cache_key(gid, size_q, phase)
+            mut g_idx = cache_lookup(r, key)
+            if g_idx < 0:
+                g_idx = rasterize_glyph(r, gid, phys_size, size_q, phase)
+
+            gw = r.glyphs.width[g_idx]
+            gh = r.glyphs.height[g_idx]
+            if gw <= 0 || gh <= 0:
+                glyphs.atlas_w[i] = 0
+                glyphs.atlas_h[i] = 0
+                glyphs.vx0[i] = 0
+                glyphs.vy0[i] = 0
+                glyphs.vx1[i] = 0
+                glyphs.vy1[i] = 0
+                continue
+
+            gx = px_floor + r.glyphs.bearing_x[g_idx]
+            gy = floor_i32(phys_y + 0.5) + r.glyphs.bearing_y[g_idx]
+            sc_x0 = max(0.0, glyphs.cx0[i] * s) as i32
+            sc_y0 = max(0.0, glyphs.cy0[i] * s) as i32
+            sc_x1 = min(fw, glyphs.cx1[i] * s) as i32
+            sc_y1 = min(fh, glyphs.cy1[i] * s) as i32
+
+            glyphs.px[i] = gx
+            glyphs.py[i] = gy
+            glyphs.atlas_x[i] = r.glyphs.atlas_x[g_idx]
+            glyphs.atlas_y[i] = r.glyphs.atlas_y[g_idx]
+            glyphs.atlas_w[i] = gw
+            glyphs.atlas_h[i] = gh
+            glyphs.vx0[i] = max(gx, sc_x0)
+            glyphs.vy0[i] = max(gy, sc_y0)
+            glyphs.vx1[i] = min(gx + gw, sc_x1)
+            glyphs.vy1[i] = min(gy + gh, sc_y1)
+        if r.atlas_gen == start_gen:
+            break
+        attempt += 1
 
 # ------------------------------------------------------------------------------
 # 11. L1 Tile Rasterization Kernels (Alpha-Aware SIMD)
@@ -1690,7 +1866,7 @@ fn raster_tri_tile(mut tile: mut [u32], tx0: i32, ty0: i32, tris: Table[TriCmd],
         r1 += dy1
         r2 += dy2
 
-fn raster_glyph_tile(mut tile: mut [u32], tx0: i32, ty0: i32, glyphs: Table[GlyphCmd], idx: i32):
+fn raster_glyph_tile(mut tile: mut [u32], tx0: i32, ty0: i32, glyphs: Table[GlyphCmd], r: FontRenderer, idx: i32):
     vx0 = max(glyphs.vx0[idx], tx0)
     vy0 = max(glyphs.vy0[idx], ty0)
     vx1 = min(glyphs.vx1[idx], tx0 + TILE_W)
@@ -1698,42 +1874,15 @@ fn raster_glyph_tile(mut tile: mut [u32], tx0: i32, ty0: i32, glyphs: Table[Glyp
     if vx1 <= vx0 || vy1 <= vy0:
         return
 
-    gpx = glyphs.px[idx]
-    gpy = glyphs.py[idx]
-    sc = glyphs.scale[idx]
     col = glyphs.color[idx]
-    col_a = color_alpha(col)
-    if col_a == 0:
+    if color_alpha(col) == 0:
         return
-    a256 = alpha_to_256(col_a)
-    bmp = glyphs.bitmap[idx]
 
-    loop r in 0..8:
-        row_byte = (bmp >> ((r * 8) as u64)) & 255
-        if row_byte != 0:
-            row_sy = gpy + r * sc
-            ry0 = max(row_sy, vy0)
-            ry1 = min(row_sy + sc, vy1)
-            if ry1 > ry0:
-                if sc == 1:
-                    row_off = (ry0 - ty0) * TILE_W
-                    loop c_idx in 0..8:
-                        if ((row_byte >> ((7 - c_idx) as u64)) & 1) != 0:
-                            sx = gpx + c_idx
-                            if sx >= vx0 && sx < vx1:
-                                p_off = row_off + (sx - tx0)
-                                tile[p_off] = if col_a == 255: col else: blend_u32_fast(col, tile[p_off], a256)
-                else:
-                    loop c_idx in 0..8:
-                        if ((row_byte >> ((7 - c_idx) as u64)) & 1) != 0:
-                            sx = gpx + c_idx * sc
-                            rx0 = max(sx, vx0)
-                            rx1 = min(sx + sc, vx1)
-                            if rx1 > rx0:
-                                lx0 = rx0 - tx0
-                                lx1 = rx1 - tx0
-                                loop sy in ry0..ry1:
-                                    tile_fill_span(tile, (sy - ty0) * TILE_W, lx0, lx1, col)
+    span_w = vx1 - vx0
+    rows = vy1 - vy0
+    tile_base = (vy0 - ty0) * TILE_W + (vx0 - tx0)
+    at_base = (glyphs.atlas_y[idx] + (vy0 - glyphs.py[idx])) * ATLAS_W + (glyphs.atlas_x[idx] + (vx0 - glyphs.px[idx]))
+    font_blit_glyph(r, tile, tile_base, TILE_W, at_base, span_w, rows, col)
 
 # ------------------------------------------------------------------------------
 # 12. RenderCache & Frame Entry Point (Depth Sorting + Tile Hashes + Streaming)
@@ -1846,7 +1995,8 @@ fn render_frame_cached(mut win: Window, mut ui: Ui, bg_color: u32, mut cache: Re
     prep_rects_simd(ui.rects, s, fb_w, fb_h)
     prep_circles_simd(ui.circles, s, fb_w, fb_h)
     prep_tris_simd(ui.tris, s, fb_w, fb_h)
-    prep_glyphs_simd(ui.glyphs, win_scale, fb_w, fb_h)
+    if ui.has_font:
+        prep_glyphs(ui.glyphs, ui.font_renderer, win_scale, fb_w, fb_h)
 
     # Optional O(N) stable depth sort only when depth > 0 is used
     use_sorted = ui.max_depth > 0
@@ -1856,6 +2006,11 @@ fn render_frame_cached(mut win: Window, mut ui: Ui, bg_color: u32, mut cache: Re
     # Step 2: 32-bit multiply-xorshift tile hashing
     seed: u32 = (bg_color ^ HASH_PRIME) *% HASH_PRIME
     init_tile_hashes_simd(cache.curr_hashes.as_mut_slice(), cache.bucket_counts.as_mut_slice(), tile_count, seed)
+
+    mut font_cfg_hash: u32 = ui.font_renderer.subpixel_mode as u32
+    if ui.font_renderer.gamma_correct:
+        font_cfg_hash = font_cfg_hash | 8
+    font_cfg_hash = (font_cfg_hash ^ ((ui.font_renderer.contrast * 1000.0) as u32) ^ (ui.font_renderer.atlas_gen as u32)) *% HASH_PRIME
 
     cmd_count = ui.draw_cmds.len as i32
     loop ci in 0..cmd_count:
@@ -1895,10 +2050,12 @@ fn render_frame_cached(mut win: Window, mut ui: Ui, bg_color: u32, mut cache: Re
             vy0 = ui.glyphs.vy0[idx]
             vx1 = ui.glyphs.vx1[idx]
             vy1 = ui.glyphs.vy1[idx]
-            bmp = ui.glyphs.bitmap[idx]
             h = (h ^ ui.glyphs.color[idx]) *% HASH_PRIME
-            h = (h ^ (bmp as u32)) *% HASH_PRIME
-            h = (h ^ ((bmp >> 32) as u32)) *% HASH_PRIME
+            h = (h ^ (ui.glyphs.atlas_x[idx] as u32)) *% HASH_PRIME
+            h = (h ^ (ui.glyphs.atlas_y[idx] as u32)) *% HASH_PRIME
+            h = (h ^ (ui.glyphs.atlas_w[idx] as u32)) *% HASH_PRIME
+            h = (h ^ (ui.glyphs.atlas_h[idx] as u32)) *% HASH_PRIME
+            h = (h ^ font_cfg_hash) *% HASH_PRIME
 
         if vx1 > vx0 && vy1 > vy0:
             h = (h ^ (vx0 as u32)) *% HASH_PRIME
@@ -2059,7 +2216,7 @@ fn render_frame_cached(mut win: Window, mut ui: Ui, bg_color: u32, mut cache: Re
                     else if kind == CMD_TRI:
                         raster_tri_tile(tile.as_mut_slice(), tile_x0, tile_y0, ui.tris, p_idx)
                     else:
-                        raster_glyph_tile(tile.as_mut_slice(), tile_x0, tile_y0, ui.glyphs, p_idx)
+                        raster_glyph_tile(tile.as_mut_slice(), tile_x0, tile_y0, ui.glyphs, ui.font_renderer, p_idx)
 
                 if copy_w == TILE_W:
                     loop ly in 0..copy_h:

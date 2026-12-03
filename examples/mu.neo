@@ -631,6 +631,63 @@ fn draw_placeholder_page(mut ui: Ui, title: str, bounds: Rect):
         ui.gap(12.0)
         ui.rect().w(FILL).h(1.0).bg(BORDER_DIM)
 
+fn draw_settings_page(mut ui: Ui, mut tracker: DamageTracker, bounds: Rect):
+    with ui.flow_down().bounds(bounds).padlr(36.0).padtb(12.0).gap(14.0):
+        ui.text("Settings").fg(TEXT).font_scale(3)
+        ui.rect().w(FILL).h(1.0).bg(BORDER_DIM)
+
+        ui.text("FONT RENDERING").fg(TEXT_MUTED).font_size(11.0)
+
+        ui.text("Subpixel Layout").fg(TEXT_SECONDARY)
+        cur_layout = ui.font_config.subpixel_layout
+        with ui.flow_right().gap(8.0):
+            rgb_sel = cur_layout == SubpixelLayout.RGB
+            if ui.text("RGB Subpixel").padlr(14.0).padtb(8.0).rad(6.0).bg(GRAY_900).hover(ROW_HOVER).selected(ROW_SELECTED).is_selected(rgb_sel).border(if rgb_sel: ACCENT else: BORDER_DIM).fg(if rgb_sel: TEXT else: TEXT_SECONDARY).clicked:
+                ui.ui_set_subpixel_layout(SubpixelLayout.RGB)
+                tracker.force_redraw = true
+            bgr_sel = cur_layout == SubpixelLayout.BGR
+            if ui.text("BGR Subpixel").padlr(14.0).padtb(8.0).rad(6.0).bg(GRAY_900).hover(ROW_HOVER).selected(ROW_SELECTED).is_selected(bgr_sel).border(if bgr_sel: ACCENT else: BORDER_DIM).fg(if bgr_sel: TEXT else: TEXT_SECONDARY).clicked:
+                ui.ui_set_subpixel_layout(SubpixelLayout.BGR)
+                tracker.force_redraw = true
+            gray_sel = cur_layout == SubpixelLayout.Grayscale
+            if ui.text("Grayscale AA").padlr(14.0).padtb(8.0).rad(6.0).bg(GRAY_900).hover(ROW_HOVER).selected(ROW_SELECTED).is_selected(gray_sel).border(if gray_sel: ACCENT else: BORDER_DIM).fg(if gray_sel: TEXT else: TEXT_SECONDARY).clicked:
+                ui.ui_set_subpixel_layout(SubpixelLayout.Grayscale)
+                tracker.force_redraw = true
+
+        ui.text("Blending & Contrast").fg(TEXT_SECONDARY)
+        with ui.flow_right().gap(8.0):
+            g_on = ui.font_config.gamma_correct
+            if ui.text(if g_on: "Gamma: Linear 2.0" else: "Gamma: Naive sRGB").padlr(14.0).padtb(8.0).rad(6.0).bg(GRAY_900).hover(ROW_HOVER).selected(ROW_SELECTED).is_selected(g_on).border(if g_on: ACCENT else: BORDER_DIM).fg(if g_on: TEXT else: TEXT_SECONDARY).clicked:
+                ui.ui_set_gamma_correct(!g_on)
+                tracker.force_redraw = true
+            c_on = ui.font_config.contrast > 0.05
+            if ui.text(if c_on: "Stem Contrast: On" else: "Stem Contrast: Off").padlr(14.0).padtb(8.0).rad(6.0).bg(GRAY_900).hover(ROW_HOVER).selected(ROW_SELECTED).is_selected(c_on).border(if c_on: ACCENT else: BORDER_DIM).fg(if c_on: TEXT else: TEXT_SECONDARY).clicked:
+                ui.ui_set_font_contrast(if c_on: 0.0 else: 0.18)
+                tracker.force_redraw = true
+
+        ui.gap(8.0)
+        ui.rect().w(FILL).h(1.0).bg(BORDER_DIM)
+        ui.text("PREVIEW").fg(TEXT_MUTED).font_size(11.0)
+        ui.text("The quick brown fox jumps over the lazy dog 0123456789").fg(TEXT).font_size(12.0)
+        ui.text("The quick brown fox jumps over the lazy dog 0123456789").fg(TEXT).font_size(14.0)
+        ui.text("Sphinx of black quartz, judge my vow! []{}()").fg(TEXT_SECONDARY).font_size(18.0)
+
+fn load_mu_font(mut ui: Ui):
+    # Prefer Aptos directly if installed, otherwise closest neo-grotesque / UI sans (SF Pro, Inter, Helvetica Neue, Segoe UI)
+    paths: [str, 8] = [
+        "/Users/bay/Library/Fonts/Aptos.ttf",
+        "/Library/Fonts/Aptos.ttf",
+        "C:/Windows/Fonts/aptos.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
+    ]
+    loop path in paths:
+        if ui.ui_load_font(path):
+            return
+
 fn main() -> i32:
     mut artists = Table[Artist](cap: 32)
     mut albums = Table[Album](cap: 64)
@@ -648,6 +705,8 @@ fn main() -> i32:
     mut tracker = DamageTracker(..default)
     mut cache = render_cache_create(4096)
     mut ui = ui_create(1200.0, 780.0)
+    defer ui_destroy(ui)
+    load_mu_font(ui)
     mut prev_win_w = 0
     mut prev_win_h = 0
     mut last_t = clock_seconds()
@@ -783,7 +842,7 @@ fn main() -> i32:
             else if app.selected_mode == (Mode.Playlist as i32):
                 draw_placeholder_page(ui, "Playlist", body_r)
             else:
-                draw_placeholder_page(ui, "Settings", body_r)
+                draw_settings_page(ui, tracker, body_r)
 
             draw_controls(ui, app, queue.as_slice(), songs, con_r)
             render_frame_cached(win, ui, BODY, cache)
