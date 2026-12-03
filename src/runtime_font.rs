@@ -292,12 +292,12 @@ mod imp {
         0
     }
 
-    /// Populates a flat `128 * 128` `i16` kerning table for ASCII glyph IDs in one `Face::parse`.
+    /// Populates a flat `128 * 128` `i32` kerning table for ASCII glyph IDs in one `Face::parse`.
     #[unsafe(no_mangle)]
     pub extern "C" fn neolang_font_fill_ascii_kern(
         handle: i64,
         ascii_gids: *const u32,
-        out_kern: *mut i16,
+        out_kern: *mut i32,
     ) -> i32 {
         if handle == 0 || ascii_gids.is_null() || out_kern.is_null() {
             return 0;
@@ -329,7 +329,7 @@ mod imp {
                             continue;
                         }
                         if let Some(val) = subtable.glyphs_kerning(lgid, GlyphId(rg as u16)) {
-                            out[row + r] = val;
+                            out[row + r] = val as i32;
                         }
                     }
                 }
@@ -430,7 +430,7 @@ mod imp {
     pub extern "C" fn neolang_font_fill_ascii_kern(
         _handle: i64,
         _ascii_gids: *const u32,
-        _out_kern: *mut i16,
+        _out_kern: *mut i32,
     ) -> i32 {
         0
     }

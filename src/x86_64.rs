@@ -565,6 +565,29 @@ impl<'a> X64Enc<'a> {
         asm!(self, "movzx {}, {}", dst.r32(), src.r8());
     }
 
+    pub fn movzx_r16(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(false, dst.hi(), false, src.hi());
+        self.buf.emit_bytes(&[0x0F, 0xB7]);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "movzx {}, {}", dst.r32(), src.r16());
+    }
+
+    pub fn movsx_r8(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
+        if is_64 || dst.hi() || src.0 >= 4 {
+            self.emit_rex_always(is_64, dst.hi(), false, src.hi());
+        }
+        self.buf.emit_bytes(&[0x0F, 0xBE]);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "movsx {}, {}", dst.name(is_64), src.r8());
+    }
+
+    pub fn movsx_r16(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
+        self.emit_rex(is_64, dst.hi(), false, src.hi());
+        self.buf.emit_bytes(&[0x0F, 0xBF]);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "movsx {}, {}", dst.name(is_64), src.r16());
+    }
+
     // --- Control Flow ---
 
     pub fn jmp(&mut self, label: Label) {
@@ -1981,12 +2004,14 @@ fn emit_x64_inst(
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::SExt(a) => {
-            let ra = x64_load_gp(alloc.loc(a), XS0, false, frame, buf);
+            let src_ty = func.val_ty(a);
+            let ra = x64_load_gp(alloc.loc(a), XS0, src_ty.is_64(), frame, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
-            if is_64 && func.val_ty(a) == IrType::I32 {
-                X64Enc::new(buf).movsxd(rd, ra);
-            } else {
-                X64Enc::new(buf).mov(is_64, rd, ra);
+            match src_ty {
+                IrType::I8 => X64Enc::new(buf).movsx_r8(is_64, rd, ra),
+                IrType::I16 => X64Enc::new(buf).movsx_r16(is_64, rd, ra),
+                IrType::I32 if is_64 => X64Enc::new(buf).movsxd(rd, ra),
+                _ => X64Enc::new(buf).mov(is_64, rd, ra),
             }
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
@@ -1996,6 +2021,7 @@ fn emit_x64_inst(
             let rd = x64_dst_gp(dst_loc, XS0);
             match src_ty {
                 IrType::I8 => X64Enc::new(buf).movzx_r8(rd, ra),
+                IrType::I16 => X64Enc::new(buf).movzx_r16(rd, ra),
                 IrType::I32 => X64Enc::new(buf).mov(false, rd, ra),
                 _ => X64Enc::new(buf).mov(is_64, rd, ra),
             }
@@ -2007,10 +2033,31 @@ fn emit_x64_inst(
             X64Enc::new(buf).mov(is_64, rd, ra);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::IntToFloat { src, .. } => {
-            let ra = x64_load_gp(alloc.loc(src), XS0, func.val_ty(src).is_64(), frame, buf);
+        Op::IntToFloat { src, signed } => {
+            let src_ty = func.val_ty(src);
+            let ra = x64_load_gp(alloc.loc(src), XS0, src_ty.is_64(), frame, buf);
             let xd = x64_dst_fp(dst_loc, XFS0);
-            X64Enc::new(buf).cvtsi2fp(func.val_ty(src).is_64(), inst.ty == IrType::F64, xd, ra);
+            let mut e = X64Enc::new(buf);
+            let (use_64, cvt_reg) = match src_ty {
+                IrType::I8 => {
+                    if signed {
+                        e.movsx_r8(false, XS0, ra);
+                    } else {
+                        e.movzx_r8(XS0, ra);
+                    }
+                    (false, XS0)
+                }
+                IrType::I16 => {
+                    if signed {
+                        e.movsx_r16(false, XS0, ra);
+                    } else {
+                        e.movzx_r16(XS0, ra);
+                    }
+                    (false, XS0)
+                }
+                _ => (src_ty.is_64(), ra),
+            };
+            e.cvtsi2fp(use_64, inst.ty == IrType::F64, xd, cvt_reg);
             x64_store_if_spilled_fp(dst_loc, xd, inst.ty == IrType::F64, frame, buf);
         }
         Op::FloatToInt { src, .. } => {

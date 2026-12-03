@@ -57,7 +57,7 @@ struct FontRenderer:
     metrics: FontMetrics
     # Preloaded ASCII fast tables (eliminates per-character FFI in steady state)
     ascii_gid: Vec[u32]
-    ascii_kern: Vec[i16]
+    ascii_kern: Vec[i32]
     has_kern: bool = false
     # 512x512 RGB subpixel shelf atlas (1 MB, 0x00RRGGBB per texel)
     atlas: Vec[u32]
@@ -389,7 +389,7 @@ fn font_renderer_create(f: Font) -> FontRenderer:
         ascii_gid.push(0)
     has_kern = font_fill_ascii_gids(f, ascii_gid.as_mut_slice())
 
-    mut ascii_kern = Vec[i16]()
+    mut ascii_kern = Vec[i32]()
     if has_kern:
         ascii_kern.reserve(16384)
         loop i in 0..16384:
@@ -779,7 +779,7 @@ fn font_push_text(mut r: FontRenderer, text: str, x: f32, baseline_y: f32, px_si
         gid = if ch < 128: r.ascii_gid[ch] else: font_glyph_id(r.font, ch as u32)
         if has_kern && prev_gid != 0 && gid != 0:
             kern = if prev_ch >= 0 && prev_ch < 128 && ch < 128:
-                r.ascii_kern[(prev_ch << 7) | ch] as i32
+                r.ascii_kern[(prev_ch << 7) | ch]
             else:
                 font_kerning(r.font, prev_gid, gid)
             if kern != 0:
