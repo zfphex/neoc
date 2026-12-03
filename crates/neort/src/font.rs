@@ -117,8 +117,10 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_load_file(path_ptr: *const u8, path_len: i64) -> i64 {
+        crate::export_rt! {
+        resolve_font_symbol;
+
+        fn neolang_font_load_file(path_ptr: *const u8, path_len: i64) -> i64 {
         if path_ptr.is_null() || path_len <= 0 {
             return 0;
         }
@@ -152,8 +154,7 @@ mod imp {
         Box::into_raw(data) as usize as i64
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_destroy(handle: i64) {
+        fn neolang_font_destroy(handle: i64) {
         if handle == 0 {
             return;
         }
@@ -162,8 +163,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_metrics(handle: i64, out_metrics: *mut i32) -> i32 {
+        fn neolang_font_metrics(handle: i64, out_metrics: *mut i32) -> i32 {
         if handle == 0 || out_metrics.is_null() {
             return 0;
         }
@@ -177,8 +177,7 @@ mod imp {
         1
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_glyph_id(handle: i64, codepoint: u32) -> u32 {
+        fn neolang_font_glyph_id(handle: i64, codepoint: u32) -> u32 {
         if handle == 0 {
             return 0;
         }
@@ -197,8 +196,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_glyph_metrics(
+        fn neolang_font_glyph_metrics(
         handle: i64,
         gid: u32,
         out_metrics: *mut i32,
@@ -235,8 +233,7 @@ mod imp {
         has_outline
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_kerning(handle: i64, left_gid: u32, right_gid: u32) -> i32 {
+        fn neolang_font_kerning(handle: i64, left_gid: u32, right_gid: u32) -> i32 {
         if handle == 0 {
             return 0;
         }
@@ -263,8 +260,7 @@ mod imp {
 
     /// Populates `out_gids[0..128]` for ASCII codepoints in a single `Face::parse`.
     /// Returns 1 if the font has a horizontal non-variable `kern` table, else 0.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_fill_ascii_gids(handle: i64, out_gids: *mut u32) -> i32 {
+        fn neolang_font_fill_ascii_gids(handle: i64, out_gids: *mut u32) -> i32 {
         if handle == 0 || out_gids.is_null() {
             return 0;
         }
@@ -293,8 +289,7 @@ mod imp {
     }
 
     /// Populates a flat `128 * 128` `i32` kerning table for ASCII glyph IDs in one `Face::parse`.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_fill_ascii_kern(
+        fn neolang_font_fill_ascii_kern(
         handle: i64,
         ascii_gids: *const u32,
         out_kern: *mut i32,
@@ -339,8 +334,7 @@ mod imp {
         0
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_glyph_outline(
+        fn neolang_font_glyph_outline(
         handle: i64,
         gid: u32,
         x0: *mut f32,
@@ -392,79 +386,13 @@ mod imp {
             builder.count as i32
         }
     }
-}
-
-#[cfg(not(feature = "font"))]
-mod imp {
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_load_file(_path_ptr: *const u8, _path_len: i64) -> i64 {
-        0
-    }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_destroy(_handle: i64) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_metrics(_handle: i64, _out_metrics: *mut i32) -> i32 {
-        0
-    }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_glyph_id(_handle: i64, _codepoint: u32) -> u32 {
-        0
-    }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_glyph_metrics(
-        _handle: i64,
-        _gid: u32,
-        _out_metrics: *mut i32,
-    ) -> i32 {
-        0
-    }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_kerning(_handle: i64, _left_gid: u32, _right_gid: u32) -> i32 {
-        0
-    }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_fill_ascii_gids(_handle: i64, _out_gids: *mut u32) -> i32 {
-        0
-    }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_fill_ascii_kern(
-        _handle: i64,
-        _ascii_gids: *const u32,
-        _out_kern: *mut i32,
-    ) -> i32 {
-        0
-    }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_font_glyph_outline(
-        _handle: i64,
-        _gid: u32,
-        _x0: *mut f32,
-        _y0: *mut f32,
-        _cx: *mut f32,
-        _cy: *mut f32,
-        _x1: *mut f32,
-        _y1: *mut f32,
-        _cap: i32,
-    ) -> i32 {
-        0
     }
 }
 
+#[cfg(feature = "font")]
 pub use imp::*;
 
-/// Resolves any `neolang_font_*` C-ABI symbol address for JIT host FFI binding.
-pub fn resolve_font_symbol(name: &str) -> Option<usize> {
-    let addr = match name {
-        "neolang_font_load_file" => neolang_font_load_file as *const () as usize,
-        "neolang_font_destroy" => neolang_font_destroy as *const () as usize,
-        "neolang_font_metrics" => neolang_font_metrics as *const () as usize,
-        "neolang_font_glyph_id" => neolang_font_glyph_id as *const () as usize,
-        "neolang_font_glyph_metrics" => neolang_font_glyph_metrics as *const () as usize,
-        "neolang_font_kerning" => neolang_font_kerning as *const () as usize,
-        "neolang_font_fill_ascii_gids" => neolang_font_fill_ascii_gids as *const () as usize,
-        "neolang_font_fill_ascii_kern" => neolang_font_fill_ascii_kern as *const () as usize,
-        "neolang_font_glyph_outline" => neolang_font_glyph_outline as *const () as usize,
-        _ => return None,
-    };
-    Some(addr)
+#[cfg(not(feature = "font"))]
+pub fn resolve_font_symbol(_name: &str) -> Option<usize> {
+    None
 }

@@ -2737,7 +2737,17 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).bl_reloc(target_fn);
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
-                    Some(RegClass::Gp) => Loc::Reg(PReg(target.gp_ret)),
+                    Some(RegClass::Gp) => {
+                        // AAPCS64 narrow integer returns leave upper bits of W0 undefined;
+                        // sanitize to 32-bit zero-extended before use.
+                        let r = Gpr(target.gp_ret);
+                        match inst.ty {
+                            IrType::I8 => Arm64Enc::new(buf).and_low_mask(false, r, r, 8),
+                            IrType::I16 => Arm64Enc::new(buf).and_low_mask(false, r, r, 16),
+                            _ => {}
+                        }
+                        Loc::Reg(PReg(target.gp_ret))
+                    }
                     Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
                     None => Loc::None,
                 };
@@ -2757,7 +2767,15 @@ fn emit_arm64_inst(
             }
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
-                    Some(RegClass::Gp) => Loc::Reg(PReg(target.gp_ret)),
+                    Some(RegClass::Gp) => {
+                        let r = Gpr(target.gp_ret);
+                        match inst.ty {
+                            IrType::I8 => Arm64Enc::new(buf).and_low_mask(false, r, r, 8),
+                            IrType::I16 => Arm64Enc::new(buf).and_low_mask(false, r, r, 16),
+                            _ => {}
+                        }
+                        Loc::Reg(PReg(target.gp_ret))
+                    }
                     Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
                     None => Loc::None,
                 };

@@ -2172,7 +2172,17 @@ fn emit_x64_inst(
             X64Enc::new(buf).call_reloc(target_fn);
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
-                    Some(RegClass::Gp) => Loc::Reg(PReg(target.gp_ret)),
+                    Some(RegClass::Gp) => {
+                        // C-ABI narrow integer returns (u8/i8/u16/i16/bool) leave upper bits
+                        // of RAX undefined; sanitize to 32-bit zero-extended before use.
+                        let r = Gpr(target.gp_ret);
+                        match inst.ty {
+                            IrType::I8 => X64Enc::new(buf).movzx_r8(r, r),
+                            IrType::I16 => X64Enc::new(buf).movzx_r16(r, r),
+                            _ => {}
+                        }
+                        Loc::Reg(PReg(target.gp_ret))
+                    }
                     Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
                     None => Loc::None,
                 };
@@ -2192,7 +2202,15 @@ fn emit_x64_inst(
             }
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
-                    Some(RegClass::Gp) => Loc::Reg(PReg(target.gp_ret)),
+                    Some(RegClass::Gp) => {
+                        let r = Gpr(target.gp_ret);
+                        match inst.ty {
+                            IrType::I8 => X64Enc::new(buf).movzx_r8(r, r),
+                            IrType::I16 => X64Enc::new(buf).movzx_r16(r, r),
+                            _ => {}
+                        }
+                        Loc::Reg(PReg(target.gp_ret))
+                    }
                     Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
                     None => Loc::None,
                 };

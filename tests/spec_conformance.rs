@@ -1191,12 +1191,12 @@ fn expect_error_rule_with_profile(src: &str, rule: &str, profile: CompileProfile
 }
 
 #[cfg(target_os = "macos")]
-fn find_neoc_runtime_dylib() -> Option<String> {
+fn find_neort_staticlib() -> Option<std::path::PathBuf> {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for sub in ["target/debug/libneoc.dylib", "target/release/libneoc.dylib"] {
+    for sub in ["target/debug/libneort.a", "target/release/libneort.a"] {
         let p = manifest.join(sub);
         if p.is_file() {
-            return Some(p.to_string_lossy().into_owned());
+            return Some(p);
         }
     }
     None
@@ -1254,8 +1254,9 @@ fn main() -> i32:
         let _ = std::fs::remove_file(&tmp_pure);
         assert_eq!(status.code(), Some(89), "fib(11) must return 89");
 
-        // 2. Runtime-linked + OS `extern:` (`labs` in libSystem.B.dylib) Mach-O executable
-        if let Some(rt_dylib) = find_neoc_runtime_dylib() {
+        // 2. Statically linked runtime + OS `extern:` (`labs` in libSystem.B.dylib) Mach-O executable
+        if let Some(rt_staticlib) = find_neort_staticlib() {
+            use neoc::link::link_macho_static;
             let rt_src = r#"
 extern:
     fn labs(x: i64) -> i64
@@ -1286,9 +1287,18 @@ fn main() -> i32:
             assert!(rt_prog.linked.imports.iter().any(|i| i.name == "rt_vec_push"));
 
             let tmp_rt = std::env::temp_dir().join("neoc_test_rt_extern_arm64");
-            let bin = emit_macho_64_with_runtime(&rt_prog.linked, Some(&rt_dylib));
-            std::fs::write(&tmp_rt, &bin).unwrap();
-            std::fs::set_permissions(&tmp_rt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            link_macho_static(&rt_prog.linked, &rt_staticlib, &tmp_rt)
+                .expect("static link runtime+extern Mach-O");
+            let otool = Command::new("otool")
+                .args(["-L"])
+                .arg(&tmp_rt)
+                .output()
+                .expect("otool -L");
+            let otool_str = String::from_utf8_lossy(&otool.stdout);
+            assert!(
+                !otool_str.contains("libneoc"),
+                "statically linked binary must not depend on libneoc: {otool_str}"
+            );
             let out = Command::new(&tmp_rt)
                 .output()
                 .expect("run runtime+extern Mach-O");
@@ -1938,9 +1948,8 @@ fn main() -> i32:
     assert_eq!(jit_res, 77);
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let Some(rt_dylib) = find_neoc_runtime_dylib() {
-        use neoc::link::emit_macho_64_with_runtime;
-        use std::os::unix::fs::PermissionsExt;
+    if let Some(rt_staticlib) = find_neort_staticlib() {
+        use neoc::link::link_macho_static;
         use std::process::Command;
 
         let prog = compile_source(
@@ -1956,9 +1965,8 @@ fn main() -> i32:
         .expect("AOT compile as_ptr");
         assert!(prog.linked.imports.iter().any(|i| i.name == "memcmp"));
         let tmp = std::env::temp_dir().join("neoc_test_as_ptr_arm64");
-        let bin = emit_macho_64_with_runtime(&prog.linked, Some(&rt_dylib));
-        std::fs::write(&tmp, &bin).unwrap();
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        link_macho_static(&prog.linked, &rt_staticlib, &tmp)
+            .expect("static link as_ptr Mach-O");
         let status = Command::new(&tmp).status().expect("run as_ptr Mach-O");
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(status.code(), Some(77));

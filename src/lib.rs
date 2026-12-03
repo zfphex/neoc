@@ -2,7 +2,7 @@
 //!
 //! Flat module structure: one file per compiler stage, no nested module folders.
 //! Safety invariant: the compiler core is 100% safe Rust (`#![deny(unsafe_code)]`),
-//! with `unsafe` quarantined strictly to JIT executable mapping, mmap, and runtime.
+//! with `unsafe` quarantined strictly to JIT executable mapping, mmap, and `neort`.
 
 #![deny(unsafe_code)]
 
@@ -20,10 +20,11 @@ pub mod lsp;
 pub mod opt;
 pub mod parser;
 pub mod regalloc;
-pub mod runtime;
-pub mod runtime_font;
-pub mod runtime_gpu;
-pub mod runtime_window;
 pub mod sema;
 pub mod span;
 pub mod x86_64;
+
+pub use neort as runtime;
+pub use neort::font as runtime_font;
+pub use neort::gpu as runtime_gpu;
+pub use neort::window as runtime_window;

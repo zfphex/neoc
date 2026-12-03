@@ -2,7 +2,7 @@
 
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
 use neoc::driver::{compile_file, run_compiled_tests};
-use neoc::link::{emit_macho_64_with_runtime, emit_pe_64, jit::JitMemory};
+use neoc::link::{emit_macho_64, emit_macho_object, emit_pe_64, jit::JitMemory, link_macho_static};
 use neoc::lsp::LspServer;
 use std::env;
 use std::fs;
@@ -14,7 +14,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc [run|build|check|test|asm|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|pe] [--runtime-lib=PATH] [--fn=NAME] [-o OUT]"
+            "Usage: neoc [run|build|check|test|asm|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|obj|pe] [--runtime-lib=PATH] [--fn=NAME] [-o OUT]"
         );
         process::exit(1);
     }
@@ -171,56 +171,119 @@ fn main() {
             }
         }
         "build" => {
-            let use_macho = match format_override.as_deref() {
-                Some("macho") => true,
-                Some("pe") => false,
+            enum BuildFmt {
+                MachO,
+                Obj,
+                Pe,
+            }
+            let fmt = match format_override.as_deref() {
+                Some("macho") => BuildFmt::MachO,
+                Some("obj") => BuildFmt::Obj,
+                Some("pe") => BuildFmt::Pe,
                 Some(other) => {
-                    eprintln!("error: unknown format `{other}` (expected `macho` or `pe`)");
+                    eprintln!("error: unknown format `{other}` (expected `macho`, `obj`, or `pe`)");
                     process::exit(1);
                 }
-                None => matches!(opts.target, TargetArch::AArch64),
+                None => match opts.target {
+                    TargetArch::AArch64 => BuildFmt::MachO,
+                    TargetArch::X86_64 => BuildFmt::Pe,
+                },
             };
             let out_file = out_path.unwrap_or_else(|| {
                 let stem = Path::new(&path)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("out");
-                if use_macho {
-                    stem.to_string()
-                } else {
-                    format!("{stem}.exe")
+                match fmt {
+                    BuildFmt::MachO => stem.to_string(),
+                    BuildFmt::Obj => format!("{stem}.o"),
+                    BuildFmt::Pe => format!("{stem}.exe"),
                 }
             });
-            let rt_dylib = runtime_lib_override.or_else(|| {
-                env::current_exe().ok().and_then(|exe| {
-                    let cand = exe.parent()?.join("libneoc.dylib");
-                    if cand.is_file() {
-                        Some(cand.to_string_lossy().into_owned())
+            match fmt {
+                BuildFmt::Obj => {
+                    let obj = emit_macho_object(&prog.linked);
+                    fs::write(&out_file, &obj).unwrap_or_else(|e| {
+                        eprintln!("error writing `{out_file}`: {e}");
+                        process::exit(1);
+                    });
+                    println!(
+                        "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes)",
+                        prog.linked.code.len(),
+                        prog.linked.imports.len(),
+                        obj.len()
+                    );
+                }
+                BuildFmt::MachO => {
+                    if prog.linked.imports.is_empty() && runtime_lib_override.is_none() {
+                        // Zero-linker fast path for pure-Neo binaries with no runtime imports.
+                        let bin = emit_macho_64(&prog.linked);
+                        fs::write(&out_file, &bin).unwrap_or_else(|e| {
+                            eprintln!("error writing `{out_file}`: {e}");
+                            process::exit(1);
+                        });
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o755));
+                        }
+                        println!(
+                            "wrote `{out_file}` ({} code bytes, 0 imports, {} total bytes, direct)",
+                            prog.linked.code.len(),
+                            bin.len()
+                        );
                     } else {
-                        None
+                        let rt_staticlib = runtime_lib_override
+                            .map(std::path::PathBuf::from)
+                            .or_else(|| {
+                                env::current_exe().ok().and_then(|exe| {
+                                    let dir = exe.parent()?;
+                                    let cand = dir.join("libneort.a");
+                                    if cand.is_file() {
+                                        return Some(cand);
+                                    }
+                                    let parent_cand = dir.parent()?.join("libneort.a");
+                                    if parent_cand.is_file() {
+                                        return Some(parent_cand);
+                                    }
+                                    None
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                eprintln!(
+                                    "error: could not locate `libneort.a` next to `neoc` (build with `cargo build` or pass `--runtime-lib=PATH`)"
+                                );
+                                process::exit(1);
+                            });
+                        if let Err(e) =
+                            link_macho_static(&prog.linked, &rt_staticlib, Path::new(&out_file))
+                        {
+                            eprintln!("error: {e}");
+                            process::exit(1);
+                        }
+                        let total_bytes = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
+                        println!(
+                            "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes, static)",
+                            prog.linked.code.len(),
+                            prog.linked.imports.len(),
+                            total_bytes
+                        );
                     }
-                })
-            });
-            let bin = if use_macho {
-                emit_macho_64_with_runtime(&prog.linked, rt_dylib.as_deref())
-            } else {
-                emit_pe_64(&prog.linked)
-            };
-            fs::write(&out_file, &bin).unwrap_or_else(|e| {
-                eprintln!("error writing `{out_file}`: {e}");
-                process::exit(1);
-            });
-            #[cfg(unix)]
-            if use_macho {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o755));
+                }
+                BuildFmt::Pe => {
+                    let bin = emit_pe_64(&prog.linked);
+                    fs::write(&out_file, &bin).unwrap_or_else(|e| {
+                        eprintln!("error writing `{out_file}`: {e}");
+                        process::exit(1);
+                    });
+                    println!(
+                        "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes)",
+                        prog.linked.code.len(),
+                        prog.linked.imports.len(),
+                        bin.len()
+                    );
+                }
             }
-            println!(
-                "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes)",
-                prog.linked.code.len(),
-                prog.linked.imports.len(),
-                bin.len()
-            );
         }
         "asm" => {
             let write_all = |w: &mut dyn Write| -> io::Result<()> {

@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/neort"]
+default-members = [".", "crates/neort"]
+
 [package]
 name = "neoc"
 version = "0.1.0"
@@ -6,20 +10,18 @@ autobenches = false
 default-run = "neoc"
 
 [lib]
-crate-type = ["lib", "cdylib"]
+crate-type = ["lib"]
 
 [dependencies]
 rustc-hash = "2.1.3"
 jzon = "0.12"
-minwin = { path = "../minwin", optional = true }
-noapi = { path = "../noapi", optional = true }
-ttf-parser = { version = "0.25", optional = true }
+neort = { path = "crates/neort", default-features = false }
 
 [features]
 default = ["window", "gpu", "font"]
-window = ["dep:minwin"]
-gpu = ["dep:noapi"]
-font = ["dep:ttf-parser"]
+window = ["neort/window"]
+gpu = ["neort/gpu"]
+font = ["neort/font"]
 
 [[bin]]
 name = "ab_bench"

@@ -2153,6 +2153,252 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     out
 }
 
+/// Emits a relocatable 64-bit Mach-O object file (`MH_OBJECT`, `.o`) for macOS
+/// ARM64 or x86-64 so the system linker (`cc`/`ld`) can statically link the
+/// compiled Neo program against `libneort.a` with `-Wl,-dead_strip`.
+pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
+    let (cputype, cpusubtype): (u32, u32) = match prog.arch {
+        TargetArch::AArch64 => (0x0100_000C, 0), // CPU_TYPE_ARM64
+        TargetArch::X86_64 => (0x0100_0007, 3),  // CPU_TYPE_X86_64
+    };
+
+    let mut text_code = prog.code.clone();
+    let text_size = text_code.len() as u64;
+
+    // Build `LC_SYMTAB` symbol table:
+    // 1. Local defined symbols (non-`main` functions for stack traces / debugger)
+    // 2. External defined `_main` at `entry_offset`
+    // 3. Undefined external symbols `_<imp.name>` for every import
+    let mut nlist_bytes = Vec::new();
+    let mut strtab_bytes: Vec<u8> = vec![0]; // offset 0 = empty string
+    let mut sym_count = 0u32;
+
+    let mut push_sym = |name: &str, n_type: u8, n_sect: u8, n_value: u64| -> u32 {
+        let idx = sym_count;
+        let strx = strtab_bytes.len() as u32;
+        strtab_bytes.push(b'_');
+        strtab_bytes.extend_from_slice(name.as_bytes());
+        strtab_bytes.push(0);
+        nlist_bytes.extend_from_slice(&strx.to_le_bytes()); // n_strx
+        nlist_bytes.push(n_type);
+        nlist_bytes.push(n_sect);
+        nlist_bytes.extend_from_slice(&0u16.to_le_bytes()); // n_desc
+        nlist_bytes.extend_from_slice(&n_value.to_le_bytes());
+        sym_count += 1;
+        idx
+    };
+
+    // 1. Local defined function symbols
+    for (name, off) in &prog.fn_symbols {
+        if name == "main" {
+            continue;
+        }
+        push_sym(name, 0x0E, 1, *off as u64); // N_SECT (local)
+    }
+
+    // 2. External defined `_main`
+    if let Some(entry_off) = prog.entry_offset {
+        push_sym("main", 0x0F, 1, entry_off as u64); // N_SECT | N_EXT
+    }
+
+    // 3. Undefined external symbols + branch stubs + relocations
+    let mut reloc_bytes = Vec::with_capacity(prog.imports.len() * 8);
+    for imp in &prog.imports {
+        let sym_idx = push_sym(&imp.name, 0x01, 0, 0); // N_UNDF | N_EXT
+        let stub_off = imp.stub_offset;
+        match prog.arch {
+            TargetArch::AArch64 => {
+                // Replace 12-byte GOT stub with `b _sym; nop; nop`
+                text_code[stub_off..stub_off + 4].copy_from_slice(&0x1400_0000u32.to_le_bytes());
+                text_code[stub_off + 4..stub_off + 8]
+                    .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                text_code[stub_off + 8..stub_off + 12]
+                    .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                // ARM64_RELOC_BRANCH26 (r_type = 2), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
+                let r_info: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28);
+                reloc_bytes.extend_from_slice(&(stub_off as i32).to_le_bytes());
+                reloc_bytes.extend_from_slice(&r_info.to_le_bytes());
+            }
+            TargetArch::X86_64 => {
+                // Replace 6-byte GOT stub with `jmp rel32; nop`
+                text_code[stub_off..stub_off + 6].copy_from_slice(&[0xE9, 0, 0, 0, 0, 0x90]);
+                // X86_64_RELOC_BRANCH (r_type = 2), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
+                let r_info: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28);
+                reloc_bytes.extend_from_slice(&((stub_off + 1) as i32).to_le_bytes());
+                reloc_bytes.extend_from_slice(&r_info.to_le_bytes());
+            }
+        }
+    }
+
+    while strtab_bytes.len() & 7 != 0 {
+        strtab_bytes.push(0);
+    }
+
+    // Layout:
+    //   [0..32)             mach_header_64
+    //   [32..232)           load commands (LC_SEGMENT_64=152, LC_BUILD_VERSION=24, LC_SYMTAB=24)
+    //   [text_fileoff..)    __TEXT,__text
+    //   [reloc_fileoff..)   relocation_info array
+    //   [sym_fileoff..)     nlist_64 array
+    //   [str_fileoff..)     string table
+    const HEADER_SIZE: u32 = 32;
+    const CMDS_SIZE: u32 = 152 + 24 + 24;
+    let text_fileoff = align_up_usize((HEADER_SIZE + CMDS_SIZE) as usize, 16) as u32;
+    let reloc_fileoff = align_up_usize(text_fileoff as usize + text_code.len(), 8) as u32;
+    let sym_fileoff = align_up_usize(reloc_fileoff as usize + reloc_bytes.len(), 8) as u32;
+    let str_fileoff = sym_fileoff + nlist_bytes.len() as u32;
+
+    let mut out = Vec::with_capacity(str_fileoff as usize + strtab_bytes.len());
+
+    // mach_header_64 (flags = 0: keep `__text` intact as one unit so internal offsets stay fixed)
+    out.extend_from_slice(&0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
+    out.extend_from_slice(&cputype.to_le_bytes());
+    out.extend_from_slice(&cpusubtype.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // MH_OBJECT
+    out.extend_from_slice(&3u32.to_le_bytes()); // ncmds
+    out.extend_from_slice(&CMDS_SIZE.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+
+    // LC_SEGMENT_64 (unnamed segment containing `__TEXT,__text`)
+    out.extend_from_slice(&0x19u32.to_le_bytes());
+    out.extend_from_slice(&152u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]); // segname = ""
+    out.extend_from_slice(&0u64.to_le_bytes()); // vmaddr
+    out.extend_from_slice(&text_size.to_le_bytes()); // vmsize
+    out.extend_from_slice(&(text_fileoff as u64).to_le_bytes()); // fileoff
+    out.extend_from_slice(&text_size.to_le_bytes()); // filesize
+    out.extend_from_slice(&7u32.to_le_bytes()); // maxprot
+    out.extend_from_slice(&7u32.to_le_bytes()); // initprot
+    out.extend_from_slice(&1u32.to_le_bytes()); // nsects
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+
+    // section_64: `__TEXT,__text`
+    let mut sect_name = [0u8; 16];
+    sect_name[..6].copy_from_slice(b"__text");
+    let mut seg_name = [0u8; 16];
+    seg_name[..6].copy_from_slice(b"__TEXT");
+    out.extend_from_slice(&sect_name);
+    out.extend_from_slice(&seg_name);
+    out.extend_from_slice(&0u64.to_le_bytes()); // addr
+    out.extend_from_slice(&text_size.to_le_bytes()); // size
+    out.extend_from_slice(&text_fileoff.to_le_bytes()); // offset
+    out.extend_from_slice(&4u32.to_le_bytes()); // align = 2^4 = 16
+    out.extend_from_slice(&if prog.imports.is_empty() { 0u32 } else { reloc_fileoff }.to_le_bytes());
+    out.extend_from_slice(&(prog.imports.len() as u32).to_le_bytes()); // nreloc
+    out.extend_from_slice(&0x8000_0400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved1
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved3
+
+    // LC_BUILD_VERSION (macOS 14.0)
+    out.extend_from_slice(&0x32u32.to_le_bytes());
+    out.extend_from_slice(&24u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // PLATFORM_MACOS
+    out.extend_from_slice(&0x000E_0000u32.to_le_bytes()); // minos 14.0.0
+    out.extend_from_slice(&0x000E_0000u32.to_le_bytes()); // sdk 14.0.0
+    out.extend_from_slice(&0u32.to_le_bytes()); // ntools
+
+    // LC_SYMTAB
+    out.extend_from_slice(&0x02u32.to_le_bytes());
+    out.extend_from_slice(&24u32.to_le_bytes());
+    out.extend_from_slice(&sym_fileoff.to_le_bytes());
+    out.extend_from_slice(&sym_count.to_le_bytes());
+    out.extend_from_slice(&str_fileoff.to_le_bytes());
+    out.extend_from_slice(&(strtab_bytes.len() as u32).to_le_bytes());
+
+    // Payloads
+    out.resize(text_fileoff as usize, 0);
+    out.extend_from_slice(&text_code);
+    out.resize(reloc_fileoff as usize, 0);
+    out.extend_from_slice(&reloc_bytes);
+    out.resize(sym_fileoff as usize, 0);
+    out.extend_from_slice(&nlist_bytes);
+    out.extend_from_slice(&strtab_bytes);
+    out
+}
+
+/// Statically links a compiled `LinkedProgram` against `libneort.a` into a
+/// standalone macOS Mach-O executable via the system linker (`cc -Wl,-dead_strip`).
+pub fn link_macho_static(
+    prog: &LinkedProgram,
+    rt_staticlib: &std::path::Path,
+    out_path: &std::path::Path,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let obj_bytes = emit_macho_object(prog);
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_obj = std::env::temp_dir().join(format!(
+        "neoc_obj_{}_{}.o",
+        std::process::id(),
+        unique
+    ));
+    std::fs::write(&tmp_obj, &obj_bytes)
+        .map_err(|e| format!("failed to write temporary object `{}`: {e}", tmp_obj.display()))?;
+
+    let needs_window = prog
+        .imports
+        .iter()
+        .any(|i| i.name.starts_with("neolang_window_"));
+    let needs_gpu = prog
+        .imports
+        .iter()
+        .any(|i| i.name.starts_with("neolang_gpu_"));
+
+    let cc_bin = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let run_cc = |extra_sysroot: Option<&str>| -> Result<std::process::Output, String> {
+        let mut cmd = std::process::Command::new(&cc_bin);
+        if let Some(sdk) = extra_sysroot {
+            cmd.args(["-isysroot", sdk]);
+        }
+        cmd.arg(&tmp_obj)
+            .arg(rt_staticlib)
+            .arg("-Wl,-dead_strip");
+
+        if needs_window || needs_gpu {
+            cmd.arg("-lobjc")
+                .args(["-framework", "Foundation"])
+                .args(["-framework", "QuartzCore"]);
+        }
+        if needs_window {
+            cmd.args(["-framework", "AppKit"])
+                .args(["-framework", "CoreGraphics"])
+                .args(["-framework", "CoreVideo"])
+                .args(["-framework", "CoreFoundation"]);
+        }
+        if needs_gpu {
+            cmd.args(["-framework", "Metal"]);
+        }
+
+        cmd.arg("-o").arg(out_path);
+        cmd.output()
+            .map_err(|e| format!("failed to invoke system linker `{cc_bin}`: {e}"))
+    };
+
+    let mut output = run_cc(None);
+    if let Ok(ref out) = output {
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            const XCODE_SDK: &str =
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+            if stderr.contains("tapi error") && std::path::Path::new(XCODE_SDK).is_dir() {
+                output = run_cc(Some(XCODE_SDK));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_obj);
+
+    let output = output?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("static link failed:\n{stderr}"));
+    }
+    Ok(())
+}
+
 /// Emits a self-contained 64-bit Windows PE32+ executable image (`.exe`) with
 /// `.text` (including `_start` -> `main` -> `ExitProcess` + IAT jump stubs) and
 /// `.rdata` (Import Directory Table + ILT + IAT for `KERNEL32.dll` and `neoc.dll`).

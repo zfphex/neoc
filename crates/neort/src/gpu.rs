@@ -89,13 +89,14 @@ mod imp {
         DrawState { blend, depth_compare, depth_write, cull, winding, topology }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_f32_bits(v: f32) -> u32 {
+        crate::export_rt! {
+        resolve_gpu_symbol;
+
+        fn neolang_gpu_f32_bits(v: f32) -> u32 {
         v.to_bits()
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_create() -> i64 {
+        fn neolang_gpu_create() -> i64 {
         match Session::new() {
             Ok(session) => Box::into_raw(Box::new(GpuHost {
                 session,
@@ -108,8 +109,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_destroy(handle: i64) {
+        fn neolang_gpu_destroy(handle: i64) {
         if handle == 0 {
             return;
         }
@@ -117,8 +117,7 @@ mod imp {
         let _ = host.session.gpu_mut().wait_idle();
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_wait(handle: i64, ticket: u64) {
+        fn neolang_gpu_wait(handle: i64, ticket: u64) {
         if handle == 0 || ticket == 0 {
             return;
         }
@@ -126,8 +125,7 @@ mod imp {
         let _ = session.gpu().wait(ticket);
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_wait_idle(handle: i64) {
+        fn neolang_gpu_wait_idle(handle: i64) {
         if handle == 0 {
             return;
         }
@@ -135,8 +133,7 @@ mod imp {
         let _ = session.gpu_mut().wait_idle();
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_shader_msl(
+        fn neolang_gpu_shader_msl(
         handle: i64,
         entry_ptr: *const u8,
         entry_len: i64,
@@ -183,8 +180,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_shader_spirv(
+        fn neolang_gpu_shader_spirv(
         handle: i64,
         entry_ptr: *const u8,
         entry_len: i64,
@@ -228,8 +224,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_alloc(
+        fn neolang_gpu_buffer_alloc(
         handle: i64,
         byte_len: u64,
         align: u64,
@@ -238,8 +233,7 @@ mod imp {
         neolang_gpu_buffer_alloc_init(handle, byte_len, align, std::ptr::null(), out_meta)
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_alloc_init(
+        fn neolang_gpu_buffer_alloc_init(
         handle: i64,
         byte_len: u64,
         align: u64,
@@ -271,8 +265,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_write(
+        fn neolang_gpu_buffer_write(
         cpu_addr: u64,
         byte_offset: u64,
         src_ptr: *const u8,
@@ -287,8 +280,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_read(
+        fn neolang_gpu_buffer_read(
         cpu_addr: u64,
         byte_offset: u64,
         dst_ptr: *mut u8,
@@ -303,8 +295,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_free(handle: i64, block: u32) {
+        fn neolang_gpu_buffer_free(handle: i64, block: u32) {
         if handle == 0 {
             return;
         }
@@ -312,8 +303,7 @@ mod imp {
         session.free_buffer_block(block);
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_texture_create(
+        fn neolang_gpu_texture_create(
         handle: i64,
         width: u32,
         height: u32,
@@ -333,8 +323,7 @@ mod imp {
         )
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_texture_create_init(
+        fn neolang_gpu_texture_create_init(
         handle: i64,
         width: u32,
         height: u32,
@@ -368,8 +357,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_texture_read(
+        fn neolang_gpu_texture_read(
         handle: i64,
         tex_id: u32,
         dst_ptr: *mut u8,
@@ -392,8 +380,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_texture_free(handle: i64, tex_id: u32) {
+        fn neolang_gpu_texture_free(handle: i64, tex_id: u32) {
         if handle == 0 {
             return;
         }
@@ -401,8 +388,7 @@ mod imp {
         session.free_texture_id(tex_id);
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_sampler_create(handle: i64, out_bindless: *mut u32) -> i32 {
+        fn neolang_gpu_sampler_create(handle: i64, out_bindless: *mut u32) -> i32 {
         if handle == 0 {
             return -1;
         }
@@ -421,8 +407,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_sampler_free(handle: i64, samp_id: u32) {
+        fn neolang_gpu_sampler_free(handle: i64, samp_id: u32) {
         if handle == 0 {
             return;
         }
@@ -430,8 +415,7 @@ mod imp {
         session.free_sampler_id(samp_id);
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_surface_create(
+        fn neolang_gpu_surface_create(
         handle: i64,
         native_view: i64,
         width: u32,
@@ -456,16 +440,14 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_surface_destroy(surface: i64) {
+        fn neolang_gpu_surface_destroy(surface: i64) {
         if surface == 0 {
             return;
         }
         let _ = unsafe { Box::from_raw(surface as usize as *mut Surface) };
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_frame_begin(
+        fn neolang_gpu_frame_begin(
         handle: i64,
         surface: i64,
         width: u32,
@@ -493,8 +475,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_submit_begin(handle: i64) -> i32 {
+        fn neolang_gpu_submit_begin(handle: i64) -> i32 {
         if handle == 0 {
             return 0;
         }
@@ -512,8 +493,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_frame_end(handle: i64) -> u64 {
+        fn neolang_gpu_frame_end(handle: i64) -> u64 {
         if handle == 0 {
             return 0;
         }
@@ -531,8 +511,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_dispatch(
+        fn neolang_gpu_dispatch(
         handle: i64,
         shader_id: u32,
         root_ptr: *const u8,
@@ -561,8 +540,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_barrier(handle: i64) {
+        fn neolang_gpu_barrier(handle: i64) {
         if handle == 0 {
             return;
         }
@@ -573,8 +551,7 @@ mod imp {
         let _ = host.session.barrier();
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_render_begin_surface(
+        fn neolang_gpu_render_begin_surface(
         handle: i64,
         do_clear: i32,
         r: f32,
@@ -599,8 +576,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_render_begin_texture(
+        fn neolang_gpu_render_begin_texture(
         handle: i64,
         tex_id: u32,
         do_clear: i32,
@@ -626,8 +602,7 @@ mod imp {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_render_end(handle: i64) {
+        fn neolang_gpu_render_end(handle: i64) {
         if handle == 0 {
             return;
         }
@@ -638,8 +613,7 @@ mod imp {
         host.session.end_render();
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_draw(
+        fn neolang_gpu_draw(
         handle: i64,
         vs_id: u32,
         fs_id: u32,
@@ -673,125 +647,13 @@ mod imp {
             eprintln!("[neolang_gpu] draw failed: {e}");
         }
     }
+    }
 }
 
-#[cfg(not(feature = "gpu"))]
-mod imp {
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_f32_bits(v: f32) -> u32 { v.to_bits() }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_create() -> i64 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_destroy(_handle: i64) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_wait(_handle: i64, _ticket: u64) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_wait_idle(_handle: i64) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_shader_msl(
-        _handle: i64, _ep: *const u8, _el: i64, _mp: *const u8, _ml: i64, _swg: u64,
-    ) -> i32 { -1 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_shader_spirv(
-        _handle: i64, _ep: *const u8, _el: i64, _sp: *const u8, _sl: i64, _swg: u64,
-    ) -> i32 { -1 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_alloc(
-        _handle: i64, _len: u64, _align: u64, _out: *mut u64,
-    ) -> i32 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_alloc_init(
-        _handle: i64, _len: u64, _align: u64, _init: *const u8, _out: *mut u64,
-    ) -> i32 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_write(_cpu: u64, _off: u64, _src: *const u8, _len: u64) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_read(_cpu: u64, _off: u64, _dst: *mut u8, _len: u64) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_buffer_free(_handle: i64, _block: u32) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_texture_create(
-        _handle: i64, _w: u32, _h: u32, _fmt: i32, _usage: u32, _ob: *mut u32,
-    ) -> i32 { -1 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_texture_create_init(
-        _handle: i64, _w: u32, _h: u32, _fmt: i32, _usage: u32, _ip: *const u8, _il: u64, _ob: *mut u32,
-    ) -> i32 { -1 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_texture_read(_handle: i64, _tid: u32, _dst: *mut u8, _len: u64) -> i32 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_texture_free(_handle: i64, _tid: u32) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_sampler_create(_handle: i64, _ob: *mut u32) -> i32 { -1 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_sampler_free(_handle: i64, _sid: u32) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_surface_create(_h: i64, _v: i64, _w: u32, _h2: u32, _d: i32) -> i64 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_surface_destroy(_s: i64) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_frame_begin(_h: i64, _s: i64, _w: u32, _h2: u32) -> i32 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_submit_begin(_h: i64) -> i32 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_frame_end(_h: i64) -> u64 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_dispatch(
-        _h: i64, _sid: u32, _rp: *const u8, _rl: u64, _tx: u32, _ty: u32, _tz: u32,
-    ) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_barrier(_h: i64) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_render_begin_surface(
-        _h: i64, _c: i32, _r: f32, _g: f32, _b: f32, _a: f32,
-    ) -> i32 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_render_begin_texture(
-        _h: i64, _tid: u32, _c: i32, _r: f32, _g: f32, _b: f32, _a: f32,
-    ) -> i32 { 0 }
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_render_end(_h: i64) {}
-    #[unsafe(no_mangle)]
-    pub extern "C" fn neolang_gpu_draw(
-        _h: i64, _vs: u32, _fs: u32, _st: u64, _rp: *const u8, _rl: u64, _fv: u32, _vc: u32,
-    ) {}
-}
-
+#[cfg(feature = "gpu")]
 pub use imp::*;
 
-/// Resolves any `neolang_gpu_*` C-ABI symbol address for JIT host FFI binding.
-pub fn resolve_gpu_symbol(name: &str) -> Option<usize> {
-    let addr = match name {
-        "neolang_gpu_f32_bits" => neolang_gpu_f32_bits as *const () as usize,
-        "neolang_gpu_create" => neolang_gpu_create as *const () as usize,
-        "neolang_gpu_destroy" => neolang_gpu_destroy as *const () as usize,
-        "neolang_gpu_wait" => neolang_gpu_wait as *const () as usize,
-        "neolang_gpu_wait_idle" => neolang_gpu_wait_idle as *const () as usize,
-        "neolang_gpu_shader_msl" => neolang_gpu_shader_msl as *const () as usize,
-        "neolang_gpu_shader_spirv" => neolang_gpu_shader_spirv as *const () as usize,
-        "neolang_gpu_buffer_alloc" => neolang_gpu_buffer_alloc as *const () as usize,
-        "neolang_gpu_buffer_alloc_init" => neolang_gpu_buffer_alloc_init as *const () as usize,
-        "neolang_gpu_buffer_write" => neolang_gpu_buffer_write as *const () as usize,
-        "neolang_gpu_buffer_read" => neolang_gpu_buffer_read as *const () as usize,
-        "neolang_gpu_buffer_free" => neolang_gpu_buffer_free as *const () as usize,
-        "neolang_gpu_texture_create" => neolang_gpu_texture_create as *const () as usize,
-        "neolang_gpu_texture_create_init" => neolang_gpu_texture_create_init as *const () as usize,
-        "neolang_gpu_texture_read" => neolang_gpu_texture_read as *const () as usize,
-        "neolang_gpu_texture_free" => neolang_gpu_texture_free as *const () as usize,
-        "neolang_gpu_sampler_create" => neolang_gpu_sampler_create as *const () as usize,
-        "neolang_gpu_sampler_free" => neolang_gpu_sampler_free as *const () as usize,
-        "neolang_gpu_surface_create" => neolang_gpu_surface_create as *const () as usize,
-        "neolang_gpu_surface_destroy" => neolang_gpu_surface_destroy as *const () as usize,
-        "neolang_gpu_frame_begin" => neolang_gpu_frame_begin as *const () as usize,
-        "neolang_gpu_submit_begin" => neolang_gpu_submit_begin as *const () as usize,
-        "neolang_gpu_frame_end" => neolang_gpu_frame_end as *const () as usize,
-        "neolang_gpu_dispatch" => neolang_gpu_dispatch as *const () as usize,
-        "neolang_gpu_barrier" => neolang_gpu_barrier as *const () as usize,
-        "neolang_gpu_render_begin_surface" => neolang_gpu_render_begin_surface as *const () as usize,
-        "neolang_gpu_render_begin_texture" => neolang_gpu_render_begin_texture as *const () as usize,
-        "neolang_gpu_render_end" => neolang_gpu_render_end as *const () as usize,
-        "neolang_gpu_draw" => neolang_gpu_draw as *const () as usize,
-        _ => return None,
-    };
-    Some(addr)
+#[cfg(not(feature = "gpu"))]
+pub fn resolve_gpu_symbol(_name: &str) -> Option<usize> {
+    None
 }

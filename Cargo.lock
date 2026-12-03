@@ -47,6 +47,14 @@ name = "neoc"
 version = "0.1.0"
 dependencies = [
  "jzon",
+ "neort",
+ "rustc-hash",
+]
+
+[[package]]
+name = "neort"
+version = "0.1.0"
+dependencies = [
  "minwin",
  "noapi",
  "rustc-hash",
