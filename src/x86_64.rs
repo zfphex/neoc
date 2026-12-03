@@ -357,6 +357,18 @@ impl<'a> X64Enc<'a> {
         asm!(self, "pop {}", r.r64());
     }
 
+    pub fn rep_movsb(&mut self) {
+        self.buf.emit_u8(0xF3);
+        self.buf.emit_u8(0xA4);
+        asm!(self, "rep movsb");
+    }
+
+    pub fn rep_stosb(&mut self) {
+        self.buf.emit_u8(0xF3);
+        self.buf.emit_u8(0xAA);
+        asm!(self, "rep stosb");
+    }
+
     // --- Integer ALU ---
 
     fn alu_rr(&mut self, is_64: bool, op: u8, dst: Gpr, src: Gpr) {
@@ -2131,29 +2143,80 @@ fn emit_x64_inst(
             if rs != XS1 {
                 e.mov(true, XS1, rs);
             }
-            e.push(Gpr::RAX);
-            let mut off = 0i32;
-            let sz = size as i32;
-            while off + 8 <= sz {
-                e.load(true, Gpr::RAX, Mem::base_disp(XS1, off));
-                e.store(true, Mem::base_disp(XS0, off), Gpr::RAX);
-                off += 8;
+            if size > 128 {
+                e.push(Gpr::RDI);
+                e.push(Gpr::RSI);
+                e.push(Gpr::RCX);
+                e.mov(true, Gpr::RDI, XS0);
+                e.mov(true, Gpr::RSI, XS1);
+                e.mov_imm32(Gpr::RCX, size);
+                e.rep_movsb();
+                e.pop(Gpr::RCX);
+                e.pop(Gpr::RSI);
+                e.pop(Gpr::RDI);
+            } else {
+                e.push(Gpr::RAX);
+                let mut off = 0i32;
+                let sz = size as i32;
+                while off + 8 <= sz {
+                    e.load(true, Gpr::RAX, Mem::base_disp(XS1, off));
+                    e.store(true, Mem::base_disp(XS0, off), Gpr::RAX);
+                    off += 8;
+                }
+                if off + 4 <= sz {
+                    e.load(false, Gpr::RAX, Mem::base_disp(XS1, off));
+                    e.store(false, Mem::base_disp(XS0, off), Gpr::RAX);
+                    off += 4;
+                }
+                if off + 2 <= sz {
+                    e.load_u16(Gpr::RAX, Mem::base_disp(XS1, off));
+                    e.store_u16(Mem::base_disp(XS0, off), Gpr::RAX);
+                    off += 2;
+                }
+                if off < sz {
+                    e.load_u8(Gpr::RAX, Mem::base_disp(XS1, off));
+                    e.store_u8(Mem::base_disp(XS0, off), Gpr::RAX);
+                }
+                e.pop(Gpr::RAX);
             }
-            if off + 4 <= sz {
-                e.load(false, Gpr::RAX, Mem::base_disp(XS1, off));
-                e.store(false, Mem::base_disp(XS0, off), Gpr::RAX);
-                off += 4;
+        }
+        Op::MemZero { dst, size } => {
+            let rd = x64_load_gp(alloc.loc(dst), XS0, true, frame, buf);
+            let mut e = X64Enc::new(buf);
+            if rd != XS0 {
+                e.mov(true, XS0, rd);
             }
-            if off + 2 <= sz {
-                e.load_u16(Gpr::RAX, Mem::base_disp(XS1, off));
-                e.store_u16(Mem::base_disp(XS0, off), Gpr::RAX);
-                off += 2;
+            if size > 128 {
+                e.push(Gpr::RDI);
+                e.push(Gpr::RCX);
+                e.push(Gpr::RAX);
+                e.mov(true, Gpr::RDI, XS0);
+                e.xor(false, Gpr::RAX, Gpr::RAX);
+                e.mov_imm32(Gpr::RCX, size);
+                e.rep_stosb();
+                e.pop(Gpr::RAX);
+                e.pop(Gpr::RCX);
+                e.pop(Gpr::RDI);
+            } else {
+                e.xor(false, XS1, XS1);
+                let mut off = 0i32;
+                let sz = size as i32;
+                while off + 8 <= sz {
+                    e.store(true, Mem::base_disp(XS0, off), XS1);
+                    off += 8;
+                }
+                if off + 4 <= sz {
+                    e.store(false, Mem::base_disp(XS0, off), XS1);
+                    off += 4;
+                }
+                if off + 2 <= sz {
+                    e.store_u16(Mem::base_disp(XS0, off), XS1);
+                    off += 2;
+                }
+                if off < sz {
+                    e.store_u8(Mem::base_disp(XS0, off), XS1);
+                }
             }
-            if off < sz {
-                e.load_u8(Gpr::RAX, Mem::base_disp(XS1, off));
-                e.store_u8(Mem::base_disp(XS0, off), Gpr::RAX);
-            }
-            e.pop(Gpr::RAX);
         }
         Op::CallRet(idx) => {
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {

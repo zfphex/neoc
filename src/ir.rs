@@ -263,6 +263,10 @@ pub enum Op {
         src: ValueId,
         size: u32,
     },
+    MemZero {
+        dst: ValueId,
+        size: u32,
+    },
 
     // 128-bit SIMD Vector Ops (`@simd` & `sys` kernels)
     /// Loads 16 bytes from `[ptr + offset]` into a `V128` register.
@@ -583,6 +587,7 @@ impl IrFunc {
             | Op::FloatToInt { src: a, .. }
             | Op::FloatCast(a)
             | Op::Load { ptr: a, .. }
+            | Op::MemZero { dst: a, .. }
             | Op::VLoad { ptr: a, .. }
             | Op::VLoadExtend { ptr: a, .. }
             | Op::VSplat(a)
@@ -1205,6 +1210,11 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: memcpy operands must have type Ptr"));
             }
         }
+        Op::MemZero { dst, .. } => {
+            if func.val_ty(dst) != IrType::Ptr {
+                return Err(format!("bb{bi}: memzero dst must have type Ptr"));
+            }
+        }
         Op::DataAddr(_) | Op::FnAddr(_) => {
             if inst.ty != IrType::Ptr {
                 return Err(format!("bb{bi}: data_addr/fn_addr must produce Ptr"));
@@ -1661,6 +1671,12 @@ fn interp_call(
                         let n = size as usize;
                         let tmp = mem[s..s + n].to_vec();
                         mem[d..d + n].copy_from_slice(&tmp);
+                        0
+                    }
+                    Op::MemZero { dst, size } => {
+                        let d = vals[dst.0 as usize] as usize;
+                        let n = size as usize;
+                        mem[d..d + n].fill(0);
                         0
                     }
                     Op::VLoad { ptr, offset } => {

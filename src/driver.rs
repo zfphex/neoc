@@ -10,8 +10,8 @@ use crate::ir::IrFunc;
 use crate::ir::verify_ir;
 use crate::lexer::{Tokens, split_top_level_chunks};
 use crate::link::{
-    CodeBuf, LineEntry, LinkedProgram, WORKER_THUNK_TAG, WorkerCodeChunk, jit::JitMemory,
-    link_functions_full, link_worker_chunks,
+    CodeBuf, LineEntry, LinkedProgram, RelocKind, WORKER_THUNK_TAG, WorkerCodeChunk,
+    jit::JitMemory, link_functions_full, link_worker_chunks,
 };
 use crate::lower::lower_fn_with_outlining;
 use crate::lower::LowerScratch;
@@ -138,6 +138,56 @@ fn resolve_asm_fn_refs(raw: &str, index: &ProgramIndex) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn strip_unreachable_fns(index: &ProgramIndex, fn_bufs: &mut [CodeBuf], test_mode: bool) {
+    let mut roots: Vec<usize> = Vec::new();
+    if let Some(entry) = index.entry_fn {
+        roots.push(entry.0 as usize);
+    }
+    if test_mode {
+        for &(fid, _) in &index.test_fns {
+            roots.push(fid.0 as usize);
+        }
+    }
+    if roots.is_empty() {
+        return;
+    }
+    let n = fn_bufs.len();
+    let mut live = vec![false; n];
+    let mut q: Vec<usize> = Vec::with_capacity(n);
+    for r in roots {
+        if r < n && !live[r] {
+            live[r] = true;
+            q.push(r);
+        }
+    }
+    let mut qi = 0usize;
+    while qi < q.len() {
+        let u = q[qi];
+        qi += 1;
+        for reloc in fn_bufs[u].relocs() {
+            if matches!(
+                reloc.kind,
+                RelocKind::X86Rel32
+                    | RelocKind::Arm64Branch26
+                    | RelocKind::Arm64FnAdr
+                    | RelocKind::X86FnRipRel32
+                    | RelocKind::Abs64
+            ) {
+                let v = reloc.target_fn as usize;
+                if v < n && !live[v] {
+                    live[v] = true;
+                    q.push(v);
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        if !live[i] {
+            fn_bufs[i] = CodeBuf::new();
+        }
+    }
 }
 
 fn collect_asm_funcs(index: &ProgramIndex, fn_bufs: &[CodeBuf]) -> Vec<(String, String)> {
@@ -1000,6 +1050,7 @@ fn compile_source_single(
     }
 
     let t_link = Instant::now();
+    strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode);
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
     let extern_fn_names: Vec<Option<String>> = index
         .fns
@@ -1535,6 +1586,7 @@ fn compile_multi_files(
     }
 
     let t_link = Instant::now();
+    strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode);
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
     let extern_fn_names: Vec<Option<String>> = index
         .fns

@@ -654,6 +654,13 @@ impl<'a> Arm64Enc<'a> {
         asm!(self, "stp {}, {}, [{}, #{}]!", rt.x(), rt2.x(), rn.sp(), imm_bytes);
     }
 
+    /// `stp rt, rt2, [rn], #imm_bytes` (64-bit post-indexed).
+    pub fn stp_post(&mut self, rt: Gpr, rt2: Gpr, rn: Gpr, imm_bytes: i16) {
+        let imm7 = encode_pair_imm7(imm_bytes);
+        self.emit(0xA880_0000 | (imm7 << 15) | (rt2.enc() << 10) | (rn.enc() << 5) | rt.enc());
+        asm!(self, "stp {}, {}, [{}], #{}", rt.x(), rt2.x(), rn.sp(), imm_bytes);
+    }
+
     /// `ldp rt, rt2, [rn], #imm_bytes` (64-bit post-indexed).
     pub fn ldp_post(&mut self, rt: Gpr, rt2: Gpr, rn: Gpr, imm_bytes: i16) {
         let imm7 = encode_pair_imm7(imm_bytes);
@@ -2607,38 +2614,140 @@ fn emit_arm64_inst(
         Op::Memcpy { dst, src, size } => {
             let rd = load_gp_reg(loc_of(dst), S0, true, frame, buf);
             let rs = load_gp_reg(loc_of(src), S1, true, frame, buf);
-            let mut off = 0u32;
             let mut e = Arm64Enc::new(buf);
-            let need_stash = rd == S0 || rd == S1 || rs == S0 || rs == S1;
-            let (p_dst, p_src, tmp) = if !need_stash {
-                (rd, rs, S0)
+            if size > 64 {
+                e.stp_pre(Gpr::X0, Gpr::X1, Gpr::SP, -16);
+                e.stp_pre(Gpr::X2, Gpr::X3, Gpr::SP, -16);
+                if rd == Gpr::X1 && rs == Gpr::X0 {
+                    e.mov(true, S0, rd);
+                    e.mov(true, Gpr::X1, rs);
+                    e.mov(true, Gpr::X0, S0);
+                } else if rs == Gpr::X0 {
+                    e.mov(true, Gpr::X1, rs);
+                    e.mov(true, Gpr::X0, rd);
+                } else {
+                    e.mov(true, Gpr::X0, rd);
+                    e.mov(true, Gpr::X1, rs);
+                }
+                let chunks = size / 16;
+                let rem = size % 16;
+                e.mov_imm64(Gpr::X2, chunks as u64);
+                let lp = e.buf.new_label();
+                e.buf.bind_label(lp);
+                e.ldp_post(Gpr::X3, S0, Gpr::X1, 16);
+                e.stp_post(Gpr::X3, S0, Gpr::X0, 16);
+                e.subs_imm(true, Gpr::X2, Gpr::X2, 1, false);
+                e.b_cond(Cond::Ne, lp);
+                let mut off = 0u32;
+                if off + 8 <= rem {
+                    e.ldr_uoff(3, Gpr::X3, Gpr::X1, off);
+                    e.str_uoff(3, Gpr::X3, Gpr::X0, off);
+                    off += 8;
+                }
+                if off + 4 <= rem {
+                    e.ldr_uoff(2, Gpr::X3, Gpr::X1, off);
+                    e.str_uoff(2, Gpr::X3, Gpr::X0, off);
+                    off += 4;
+                }
+                if off + 2 <= rem {
+                    e.ldr_uoff(1, Gpr::X3, Gpr::X1, off);
+                    e.str_uoff(1, Gpr::X3, Gpr::X0, off);
+                    off += 2;
+                }
+                if off < rem {
+                    e.ldr_uoff(0, Gpr::X3, Gpr::X1, off);
+                    e.str_uoff(0, Gpr::X3, Gpr::X0, off);
+                }
+                e.ldp_post(Gpr::X2, Gpr::X3, Gpr::SP, 16);
+                e.ldp_post(Gpr::X0, Gpr::X1, Gpr::SP, 16);
             } else {
+                let mut off = 0u32;
+                let need_stash = rd == S0 || rd == S1 || rs == S0 || rs == S1;
+                let (p_dst, p_src, tmp) = if !need_stash {
+                    (rd, rs, S0)
+                } else {
+                    e.stp_pre(Gpr::X0, Gpr::X1, Gpr::SP, -16);
+                    if rs == Gpr::X0 {
+                        e.mov(true, Gpr::X1, rs);
+                        e.mov(true, Gpr::X0, rd);
+                    } else {
+                        e.mov(true, Gpr::X0, rd);
+                        e.mov(true, Gpr::X1, rs);
+                    }
+                    (Gpr::X0, Gpr::X1, S0)
+                };
+                while off + 8 <= size {
+                    e.ldr_uoff(3, tmp, p_src, off);
+                    e.str_uoff(3, tmp, p_dst, off);
+                    off += 8;
+                }
+                if off + 4 <= size {
+                    e.ldr_uoff(2, tmp, p_src, off);
+                    e.str_uoff(2, tmp, p_dst, off);
+                    off += 4;
+                }
+                if off + 2 <= size {
+                    e.ldr_uoff(1, tmp, p_src, off);
+                    e.str_uoff(1, tmp, p_dst, off);
+                    off += 2;
+                }
+                if off < size {
+                    e.ldr_uoff(0, tmp, p_src, off);
+                    e.str_uoff(0, tmp, p_dst, off);
+                }
+                if need_stash {
+                    e.ldp_post(Gpr::X0, Gpr::X1, Gpr::SP, 16);
+                }
+            }
+        }
+        Op::MemZero { dst, size } => {
+            let rd = load_gp_reg(loc_of(dst), S0, true, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            if size > 64 {
                 e.stp_pre(Gpr::X0, Gpr::X1, Gpr::SP, -16);
                 e.mov(true, Gpr::X0, rd);
-                e.mov(true, Gpr::X1, rs);
-                (Gpr::X0, Gpr::X1, S0)
-            };
-            while off + 8 <= size {
-                e.ldr_uoff(3, tmp, p_src, off);
-                e.str_uoff(3, tmp, p_dst, off);
-                off += 8;
-            }
-            if off + 4 <= size {
-                e.ldr_uoff(2, tmp, p_src, off);
-                e.str_uoff(2, tmp, p_dst, off);
-                off += 4;
-            }
-            if off + 2 <= size {
-                e.ldr_uoff(1, tmp, p_src, off);
-                e.str_uoff(1, tmp, p_dst, off);
-                off += 2;
-            }
-            if off < size {
-                e.ldr_uoff(0, tmp, p_src, off);
-                e.str_uoff(0, tmp, p_dst, off);
-            }
-            if need_stash {
+                let chunks = size / 16;
+                let rem = size % 16;
+                e.mov_imm64(Gpr::X1, chunks as u64);
+                let lp = e.buf.new_label();
+                e.buf.bind_label(lp);
+                e.stp_post(Gpr::XZR, Gpr::XZR, Gpr::X0, 16);
+                e.subs_imm(true, Gpr::X1, Gpr::X1, 1, false);
+                e.b_cond(Cond::Ne, lp);
+                let mut off = 0u32;
+                if off + 8 <= rem {
+                    e.str_uoff(3, Gpr::XZR, Gpr::X0, off);
+                    off += 8;
+                }
+                if off + 4 <= rem {
+                    e.str_uoff(2, Gpr::XZR, Gpr::X0, off);
+                    off += 4;
+                }
+                if off + 2 <= rem {
+                    e.str_uoff(1, Gpr::XZR, Gpr::X0, off);
+                    off += 2;
+                }
+                if off < rem {
+                    e.str_uoff(0, Gpr::XZR, Gpr::X0, off);
+                }
                 e.ldp_post(Gpr::X0, Gpr::X1, Gpr::SP, 16);
+            } else {
+                let mut off = 0u32;
+                while off + 8 <= size {
+                    e.str_uoff(3, Gpr::XZR, rd, off);
+                    off += 8;
+                }
+                if off + 4 <= size {
+                    e.str_uoff(2, Gpr::XZR, rd, off);
+                    off += 4;
+                }
+                if off + 2 <= size {
+                    e.str_uoff(1, Gpr::XZR, rd, off);
+                    off += 2;
+                }
+                if off < size {
+                    e.str_uoff(0, Gpr::XZR, rd, off);
+                }
             }
         }
         Op::CallRet(idx) => {

@@ -1216,6 +1216,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch) {
                     | Op::StoreFence
                     | Op::VTruncStore { .. }
                     | Op::Memcpy { .. }
+                    | Op::MemZero { .. }
                     | Op::Trap
                     | Op::SAddTrap(..)
                     | Op::UAddTrap(..)
@@ -1327,6 +1328,7 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
             src: r(src),
             size,
         },
+        Op::MemZero { dst, size } => Op::MemZero { dst: r(dst), size },
         Op::VLoad { ptr, offset } => Op::VLoad {
             ptr: r(ptr),
             offset,
