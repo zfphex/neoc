@@ -57,8 +57,10 @@ unsafe extern "C" {
 }
 
 macro_rules! define_runtime_fns {
+    (@addr $sym:ident) => { $sym as *const () as usize };
+    (@addr $sym:ident : $addr_expr:expr) => { $addr_expr };
     ($(
-        $variant:ident => $sym_name:ident : $addr_expr:expr
+        $variant:ident => $sym_name:ident $(: $addr_expr:expr)?
     ),* $(,)?) => {
         /// Compiler-known runtime entry points invoked via `Op::CallRuntime`.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,7 +75,7 @@ macro_rules! define_runtime_fns {
             /// Returns the raw C-ABI function pointer address for JIT emission.
             pub fn addr(self) -> usize {
                 match self {
-                    $( Self::$variant => $addr_expr, )*
+                    $( Self::$variant => define_runtime_fns!(@addr $sym_name $(: $addr_expr)?), )*
                 }
             }
 
@@ -111,101 +113,101 @@ macro_rules! gpu_addr {
 
 define_runtime_fns! {
     // Vec[T]
-    VecNew              => rt_vec_new               : rt_vec_new as *const () as usize,
-    VecPush             => rt_vec_push              : rt_vec_push as *const () as usize,
-    VecPop              => rt_vec_pop               : rt_vec_pop as *const () as usize,
-    VecReserve          => rt_vec_reserve           : rt_vec_reserve as *const () as usize,
-    VecClear            => rt_vec_clear             : rt_vec_clear as *const () as usize,
-    VecAppend           => rt_vec_append            : rt_vec_append as *const () as usize,
-    VecDrop             => rt_vec_drop              : rt_vec_drop as *const () as usize,
+    VecNew              => rt_vec_new,
+    VecPush             => rt_vec_push,
+    VecPop              => rt_vec_pop,
+    VecReserve          => rt_vec_reserve,
+    VecClear            => rt_vec_clear,
+    VecAppend           => rt_vec_append,
+    VecDrop             => rt_vec_drop,
 
     // Map[K, V]
-    MapNew              => rt_map_new               : rt_map_new as *const () as usize,
-    MapInsert           => rt_map_insert            : rt_map_insert as *const () as usize,
-    MapGet              => rt_map_get               : rt_map_get as *const () as usize,
-    MapContains         => rt_map_contains          : rt_map_contains as *const () as usize,
-    MapRemove           => rt_map_remove            : rt_map_remove as *const () as usize,
-    MapLen              => rt_map_len               : rt_map_len as *const () as usize,
-    MapDrop             => rt_map_drop              : rt_map_drop as *const () as usize,
+    MapNew              => rt_map_new,
+    MapInsert           => rt_map_insert,
+    MapGet              => rt_map_get,
+    MapContains         => rt_map_contains,
+    MapRemove           => rt_map_remove,
+    MapLen              => rt_map_len,
+    MapDrop             => rt_map_drop,
 
     // Region (linear bump arena)
-    RegionNew           => rt_region_new            : rt_region_new as *const () as usize,
-    RegionAlloc         => rt_region_alloc          : rt_region_alloc as *const () as usize,
-    RegionCheckpoint    => rt_region_checkpoint     : rt_region_checkpoint as *const () as usize,
-    RegionRestore       => rt_region_restore        : rt_region_restore as *const () as usize,
-    RegionDrop          => rt_region_drop           : rt_region_drop as *const () as usize,
+    RegionNew           => rt_region_new,
+    RegionAlloc         => rt_region_alloc,
+    RegionCheckpoint    => rt_region_checkpoint,
+    RegionRestore       => rt_region_restore,
+    RegionDrop          => rt_region_drop,
 
     // Table[T] (SoA, 64B-aligned, SIMD-padded, lazy slot map)
-    TableNew            => rt_table_new             : rt_table_new as *const () as usize,
-    TableCloneEmpty     => rt_table_clone_empty     : rt_table_clone_empty as *const () as usize,
-    TableReserve        => rt_table_reserve         : rt_table_reserve as *const () as usize,
-    TableClear          => rt_table_clear           : rt_table_clear as *const () as usize,
-    TablePushRow        => rt_table_push_row        : rt_table_push_row as *const () as usize,
-    TableSpawnRow       => rt_table_spawn_row       : rt_table_spawn_row as *const () as usize,
-    TableDestroyHandle  => rt_table_destroy_handle  : rt_table_destroy_handle as *const () as usize,
-    TableResolveHandle  => rt_table_resolve_handle  : rt_table_resolve_handle as *const () as usize,
-    TableAppend         => rt_table_append          : rt_table_append as *const () as usize,
-    TableDrop           => rt_table_drop            : rt_table_drop as *const () as usize,
+    TableNew            => rt_table_new,
+    TableCloneEmpty     => rt_table_clone_empty,
+    TableReserve        => rt_table_reserve,
+    TableClear          => rt_table_clear,
+    TablePushRow        => rt_table_push_row,
+    TableSpawnRow       => rt_table_spawn_row,
+    TableDestroyHandle  => rt_table_destroy_handle,
+    TableResolveHandle  => rt_table_resolve_handle,
+    TableAppend         => rt_table_append,
+    TableDrop           => rt_table_drop,
 
     // Channel[T]
-    ChannelNew          => rt_channel_new           : rt_channel_new as *const () as usize,
-    ChannelSend         => rt_channel_send          : rt_channel_send as *const () as usize,
-    ChannelRecv         => rt_channel_recv          : rt_channel_recv as *const () as usize,
-    ChannelTryRecv      => rt_channel_try_recv      : rt_channel_try_recv as *const () as usize,
-    ChannelDrop         => rt_channel_drop          : rt_channel_drop as *const () as usize,
+    ChannelNew          => rt_channel_new,
+    ChannelSend         => rt_channel_send,
+    ChannelRecv         => rt_channel_recv,
+    ChannelTryRecv      => rt_channel_try_recv,
+    ChannelDrop         => rt_channel_drop,
 
     // Concurrency & Work-Stealing ThreadPool (`spec/08`)
-    ParFor              => rt_par_for               : rt_par_for as *const () as usize,
-    ParallelRun         => rt_parallel_run          : rt_parallel_run as *const () as usize,
-    TaskSpawn           => rt_task_spawn            : rt_task_spawn as *const () as usize,
-    TaskJoin            => rt_task_join             : rt_task_join as *const () as usize,
-    TaskJoinAll         => rt_task_join_all         : rt_task_join_all as *const () as usize,
-    TaskTryTake         => rt_task_try_take         : rt_task_try_take as *const () as usize,
-    TaskCancel          => rt_task_cancel           : rt_task_cancel as *const () as usize,
-    TaskDrop            => rt_task_drop             : rt_task_drop as *const () as usize,
+    ParFor              => rt_par_for,
+    ParallelRun         => rt_parallel_run,
+    TaskSpawn           => rt_task_spawn,
+    TaskJoin            => rt_task_join,
+    TaskJoinAll         => rt_task_join_all,
+    TaskTryTake         => rt_task_try_take,
+    TaskCancel          => rt_task_cancel,
+    TaskDrop            => rt_task_drop,
 
     // Profiling & Clock
-    ClockCycles         => rt_clock_cycles          : rt_clock_cycles as *const () as usize,
-    ClockNanos          => rt_clock_nanos           : rt_clock_nanos as *const () as usize,
-    ClockFrequency      => rt_clock_frequency       : rt_clock_frequency as *const () as usize,
-    TimerOverhead       => rt_timer_overhead        : rt_timer_overhead as *const () as usize,
-    ProfileEnter        => rt_profile_enter         : rt_profile_enter as *const () as usize,
-    ProfileExit         => rt_profile_exit          : rt_profile_exit as *const () as usize,
+    ClockCycles         => rt_clock_cycles,
+    ClockNanos          => rt_clock_nanos,
+    ClockFrequency      => rt_clock_frequency,
+    TimerOverhead       => rt_timer_overhead,
+    ProfileEnter        => rt_profile_enter,
+    ProfileExit         => rt_profile_exit,
 
     // I/O & Debug
-    PrintI64            => rt_print_i64             : rt_print_i64 as *const () as usize,
-    PrintF64            => rt_print_f64             : rt_print_f64 as *const () as usize,
-    PrintBool           => rt_print_bool            : rt_print_bool as *const () as usize,
-    PrintStr            => rt_print_str             : rt_print_str as *const () as usize,
-    PrintFormattedI64   => rt_print_fmt_i64         : rt_print_fmt_i64 as *const () as usize,
-    PrintFormattedF64   => rt_print_fmt_f64         : rt_print_fmt_f64 as *const () as usize,
-    PrintNewline        => rt_print_newline         : rt_print_newline as *const () as usize,
-    PrintSpace          => rt_print_space           : rt_print_space as *const () as usize,
+    PrintI64            => rt_print_i64,
+    PrintF64            => rt_print_f64,
+    PrintBool           => rt_print_bool,
+    PrintStr            => rt_print_str,
+    PrintFormattedI64   => rt_print_fmt_i64,
+    PrintFormattedF64   => rt_print_fmt_f64,
+    PrintNewline        => rt_print_newline,
+    PrintSpace          => rt_print_space,
 
     // Math intrinsics (bound directly to C libm / libSystem — zero wrapper code)
-    MathSin             => sin                      : sin as *const () as usize,
-    MathCos             => cos                      : cos as *const () as usize,
-    MathTan             => tan                      : tan as *const () as usize,
-    MathAsin            => asin                     : asin as *const () as usize,
-    MathAcos            => acos                     : acos as *const () as usize,
-    MathAtan            => atan                     : atan as *const () as usize,
-    MathAtan2           => atan2                    : atan2 as *const () as usize,
-    MathSqrt            => sqrt                     : sqrt as *const () as usize,
-    MathPow             => pow                      : pow as *const () as usize,
+    MathSin             => sin,
+    MathCos             => cos,
+    MathTan             => tan,
+    MathAsin            => asin,
+    MathAcos            => acos,
+    MathAtan            => atan,
+    MathAtan2           => atan2,
+    MathSqrt            => sqrt,
+    MathPow             => pow,
 
     // Traps & Assertions
-    TrapBounds          => rt_trap_bounds           : rt_trap_bounds as *const () as usize,
-    TrapDivZero         => rt_trap_div_zero         : rt_trap_div_zero as *const () as usize,
-    TrapOverflow        => rt_trap_overflow         : rt_trap_overflow as *const () as usize,
-    AssertFailBool      => rt_assert_fail_bool      : rt_assert_fail_bool as *const () as usize,
-    AssertFailCmp       => rt_assert_fail_cmp       : rt_assert_fail_cmp as *const () as usize,
-    DebugPrint          => rt_debug_print           : rt_debug_print as *const () as usize,
-    StringPushStr       => rt_string_push_str       : rt_string_push_str as *const () as usize,
-    StringFromUtf8      => rt_string_from_utf8      : rt_string_from_utf8 as *const () as usize,
-    FmtBegin            => rt_fmt_begin             : rt_fmt_begin as *const () as usize,
-    FmtEndString        => rt_fmt_end_string        : rt_fmt_end_string as *const () as usize,
-    FmtEndPush          => rt_fmt_end_push          : rt_fmt_end_push as *const () as usize,
-    FmtEndRegion        => rt_fmt_end_region        : rt_fmt_end_region as *const () as usize,
+    TrapBounds          => rt_trap_bounds,
+    TrapDivZero         => rt_trap_div_zero,
+    TrapOverflow        => rt_trap_overflow,
+    AssertFailBool      => rt_assert_fail_bool,
+    AssertFailCmp       => rt_assert_fail_cmp,
+    DebugPrint          => rt_debug_print,
+    StringPushStr       => rt_string_push_str,
+    StringFromUtf8      => rt_string_from_utf8,
+    FmtBegin            => rt_fmt_begin,
+    FmtEndString        => rt_fmt_end_string,
+    FmtEndPush          => rt_fmt_end_push,
+    FmtEndRegion        => rt_fmt_end_region,
 
     // GPU Buffer & Shader Host Intrinsics (`std/gpu.neo` / `noapi`)
     GpuBufferAlloc      => neolang_gpu_buffer_alloc      : gpu_addr!(neolang_gpu_buffer_alloc),
