@@ -112,6 +112,9 @@ extern:
     fn neolang_window_present_rect(handle: i64, x: i32, y: i32, w: i32, h: i32)
     fn neolang_window_present_rects(handle: i64, rects_ptr: Ptr[i32], count: i64)
     fn neolang_window_wait_for_vsync(handle: i64)
+    fn neolang_window_wait_for_event(handle: i64)
+    fn neolang_window_wait_for_event_timeout(handle: i64, timeout_ms: i32)
+    fn neolang_window_clock_us() -> i64
     fn neolang_window_scale_factor(handle: i64) -> i32
     fn neolang_window_width(handle: i64) -> i32
     fn neolang_window_height(handle: i64) -> i32
@@ -178,6 +181,20 @@ fn present_rects(win: Window, rects: [DamageRect]):
 fn wait_for_vsync(win: Window):
     unsafe:
         neolang_window_wait_for_vsync(win.handle)
+
+fn wait_for_event(win: Window):
+    unsafe:
+        neolang_window_wait_for_event(win.handle)
+
+fn wait_for_event_timeout(win: Window, timeout_ms: i32):
+    unsafe:
+        neolang_window_wait_for_event_timeout(win.handle, timeout_ms)
+
+fn clock_seconds() -> f64:
+    mut us: i64 = 0
+    unsafe:
+        us = neolang_window_clock_us()
+    return (us as f64) * 0.000001
 
 fn scale_factor(win: Window) -> i32:
     mut v: i32 = 1

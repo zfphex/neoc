@@ -165,6 +165,31 @@ mod imp {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_wait_for_event(handle: i64) {
+        if handle == 0 {
+            return;
+        }
+        let win = unsafe { get_win(handle) };
+        win.wait_for_event();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_wait_for_event_timeout(handle: i64, timeout_ms: i32) {
+        if handle == 0 {
+            return;
+        }
+        let win = unsafe { get_win(handle) };
+        win.wait_for_event_timeout(timeout_ms.max(0) as u32);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_clock_us() -> i64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let t0 = START.get_or_init(std::time::Instant::now);
+        t0.elapsed().as_micros() as i64
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn neolang_window_scale_factor(handle: i64) -> i32 {
         if handle == 0 {
             return 1;
@@ -453,6 +478,16 @@ mod imp {
     #[unsafe(no_mangle)]
     pub extern "C" fn neolang_window_wait_for_vsync(_handle: i64) {}
     #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_wait_for_event(_handle: i64) {}
+    #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_wait_for_event_timeout(_handle: i64, _timeout_ms: i32) {}
+    #[unsafe(no_mangle)]
+    pub extern "C" fn neolang_window_clock_us() -> i64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let t0 = START.get_or_init(std::time::Instant::now);
+        t0.elapsed().as_micros() as i64
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn neolang_window_scale_factor(_handle: i64) -> i32 {
         1
     }
@@ -560,6 +595,9 @@ pub fn resolve_window_symbol(name: &str) -> Option<usize> {
         "neolang_window_present_rect" => neolang_window_present_rect as *const () as usize,
         "neolang_window_present_rects" => neolang_window_present_rects as *const () as usize,
         "neolang_window_wait_for_vsync" => neolang_window_wait_for_vsync as *const () as usize,
+        "neolang_window_wait_for_event" => neolang_window_wait_for_event as *const () as usize,
+        "neolang_window_wait_for_event_timeout" => neolang_window_wait_for_event_timeout as *const () as usize,
+        "neolang_window_clock_us" => neolang_window_clock_us as *const () as usize,
         "neolang_window_scale_factor" => neolang_window_scale_factor as *const () as usize,
         "neolang_window_width" => neolang_window_width as *const () as usize,
         "neolang_window_height" => neolang_window_height as *const () as usize,
