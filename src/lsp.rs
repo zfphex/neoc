@@ -1147,6 +1147,20 @@ fn hover_from_resolved_call(
                 index.interner.resolve(sig.name)
             ))
         }
+        ResolvedCall::SetSpreadOverride {
+            root_fn,
+            spread_alias,
+            spread_struct,
+            ..
+        } => {
+            let sig = &index.fns[root_fn.0 as usize];
+            Some(format!(
+                "```neolang\n(set spread) {}: {}\n```\nSpread builder parameter on `{}`",
+                index.interner.resolve(spread_alias),
+                format_type(index, Some(typed), spread_struct),
+                index.interner.resolve(sig.name)
+            ))
+        }
         ResolvedCall::StructInit(tid) | ResolvedCall::DistinctInit(tid) => {
             Some(format_type_hover(index, tid))
         }
@@ -1754,7 +1768,8 @@ fn get_definition(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
                         match rc {
                             ResolvedCall::DirectFn(fid)
                             | ResolvedCall::UfcsFn { fid, .. }
-                            | ResolvedCall::SetOverride { root_fn: fid, .. } => {
+                            | ResolvedCall::SetOverride { root_fn: fid, .. }
+                            | ResolvedCall::SetSpreadOverride { root_fn: fid, .. } => {
                                 let sp = doc.index.fns[fid.0 as usize].header_span;
                                 if let Some(loc) = doc.span_to_location(sp) {
                                     return loc;

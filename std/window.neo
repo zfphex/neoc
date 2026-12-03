@@ -1,6 +1,7 @@
 # Standard Window Host Bindings (`--profile=native`, backed by `minwin` C-ABI FFI)
 
 @repr(c)
+@drop(destroy)
 struct Window:
     handle: i64
 
@@ -190,6 +191,17 @@ fn wait_for_event_timeout(win: Window, timeout_ms: i32):
     unsafe:
         neolang_window_wait_for_event_timeout(win.handle, timeout_ms)
 
+fn wait(win: Window):
+    set:
+        vsync: bool = false
+        timeout_ms: i32 = -1
+    if vsync:
+        win.wait_for_vsync()
+    else if timeout_ms >= 0:
+        win.wait_for_event_timeout(timeout_ms)
+    else:
+        win.wait_for_event()
+
 fn clock_seconds() -> f64:
     mut us: i64 = 0
     unsafe:
@@ -319,9 +331,11 @@ fn close(win: Window):
     unsafe:
         neolang_window_close(win.handle)
 
-fn destroy(win: Window):
-    unsafe:
-        neolang_window_destroy(win.handle)
+fn destroy(mut win: Window):
+    if win.handle != 0:
+        unsafe:
+            neolang_window_destroy(win.handle)
+        win.handle = 0
 
 fn mouse_left() -> i32:
     return MouseButton.Left as i32

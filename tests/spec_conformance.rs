@@ -3575,20 +3575,148 @@ struct BoxProps:
 
 fn make_box(id: i32) -> i32:
     set:
-        ..BoxProps(w: 30, pad: 6) as p
+        ..BoxProps(w: 30, pad: 6, ..default) as p
         extra: i32 = 1
     return id + p.w + p.h + p.pad + extra
+
+struct Pair:
+    a: i32
+    b: i32
+
+fn make_pair() -> i32:
+    set ..Pair(a: 3, b: 4) as p
+    return p.a + p.b
 
 fn main() -> i32:
     a = make_box(1)
     b = make_box(2).h(50).extra(5)
-    return a + b
+    c = make_pair().b(10)
+    return a + b + c
 "#;
     // a = 1 + 30 + 20 + 6 + 1 = 58
     // b = 2 + 30 + 50 + 6 + 5 = 93
-    // total = 151
+    // c = 3 + 10 = 13
+    // total = 164
     let res = run_jit_i32(src, CompileOptions::default()).expect("set blocks & spreads JIT");
-    assert_eq!(res, 151);
+    assert_eq!(res, 164);
+
+    // Omitting fields in `set ..Struct(...)` without trailing `..default` must fail.
+    expect_error_rule(
+        r#"
+struct BoxProps:
+    w: i32 = 10
+    h: i32 = 20
+
+fn bad() -> i32:
+    set ..BoxProps(w: 30) as p
+    return p.w + p.h
+
+fn main() -> i32:
+    return bad()
+"#,
+        "items.fn.set.errors",
+    );
+
+    // `..default` must appear last in `set ..Struct(...)`.
+    expect_error_rule(
+        r#"
+struct BoxProps:
+    w: i32 = 10
+    h: i32 = 20
+
+fn bad() -> i32:
+    set ..BoxProps(..default, w: 30) as p
+    return p.w + p.h
+
+fn main() -> i32:
+    return bad()
+"#,
+        "items.fn.set.errors",
+    );
+
+    // Omitting a field with no declared default in `set ..Struct` or `set ..Struct(..., ..default)` must fail (no silent zero-init fallback).
+    expect_error_rule(
+        r#"
+struct NoDef:
+    a: i32 = 1
+    b: i32
+
+fn bad() -> i32:
+    set ..NoDef as p
+    return p.a + p.b
+
+fn main() -> i32:
+    return bad()
+"#,
+        "items.fn.set.errors",
+    );
+
+    expect_error_rule(
+        r#"
+struct NoDef:
+    a: i32 = 1
+    b: i32
+
+fn bad() -> i32:
+    set ..NoDef(a: 2, ..default) as p
+    return p.a + p.b
+
+fn main() -> i32:
+    return bad()
+"#,
+        "items.fn.set.errors",
+    );
+
+    // Whole-struct spread override `.style(val)` + left-to-right overrides (including zero/false reset).
+    let spread_ov_src = r#"
+struct BoxStyle:
+    w: i32 = 10
+    h: i32 = 20
+    rad: i32 = 4
+    active: bool = false
+
+fn box_style() -> BoxStyle:
+    set ..BoxStyle as style
+    return style
+
+fn render(base: i32) -> i32:
+    set:
+        ..BoxStyle as style
+        extra: i32 = 1
+    mut sum = base + style.w + style.h + style.rad + extra
+    if style.active:
+        sum += 100
+    return sum
+
+fn main() -> i32:
+    pill = box_style().w(50).h(30).rad(8).active(true)
+    # Full style: 1 + 50 + 30 + 8 + 1 + 100 = 190
+    a = render(1).style(pill)
+    # Reset rad to 0 and active to false AFTER .style(pill): 2 + 50 + 30 + 0 + 5 + 0 = 87
+    b = render(2).style(pill).rad(0).active(false).extra(5)
+    # Override BEFORE .style(pill) gets overwritten by .style(pill): 3 + 50 + 30 + 8 + 1 + 100 = 192
+    c = render(3).rad(99).style(pill)
+    return a + b + c
+"#;
+    let res = run_jit_i32(spread_ov_src, CompileOptions::default()).expect("set spread override JIT");
+    assert_eq!(res, 190 + 87 + 192);
+
+    // Duplicate spread override `.style(...).style(...)` must fail.
+    expect_error_rule(
+        r#"
+struct BoxStyle:
+    w: i32 = 10
+
+fn render() -> i32:
+    set ..BoxStyle as style
+    return style.w
+
+fn main() -> i32:
+    s = BoxStyle(w: 20)
+    return render().style(s).style(s)
+"#,
+        "items.fn.set.errors",
+    );
 }
 
 #[test]
@@ -3710,7 +3838,7 @@ fn widget() -> i32:
         title: str = "world"
         pos: Vec2 = Vec2(10.0)
         weights: [i32, 3] = [1, 2, 3]
-        ..Style(pad: 6) as st
+        ..Style(pad: 6, ..default) as st
     return (title.len as i32) + (st.label.len as i32) + st.pad + (st.offset.x as i32) + (st.offset.y as i32) + (pos.x as i32) + (pos.y as i32) + weights[0] + weights[1] + weights[2]
 
 fn main() -> i32:

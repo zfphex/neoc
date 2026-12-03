@@ -641,6 +641,8 @@ pub enum SetParam {
     },
     Spread {
         struct_name: SymId,
+        has_parens: bool,
+        has_default: bool,
         overrides: IdRange, // into `call_args`
         alias: Option<SymId>,
         span: Span,

@@ -83,5 +83,4 @@ fn main() -> i32:
     g.wait_idle()
     destroy_surface(surf)
     g.gpu_destroy()
-    win.destroy()
     return 0

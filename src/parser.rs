@@ -1616,9 +1616,52 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         if self.eat(TokKind::DotDot) {
             let (struct_name, mut end_sp) = self.expect_ident("items.fn.set.lowering")?;
             let mut overrides = Vec::new();
+            let mut has_parens = false;
+            let mut has_default = false;
             if self.eat(TokKind::LParen) {
+                has_parens = true;
                 while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
                     let arg_start = self.cur_span();
+                    if self.eat(TokKind::DotDot) {
+                        if self.peek() == TokKind::Ident && self.cur_text() == "default" {
+                            self.bump();
+                            if has_default {
+                                self.diags.error(
+                                    arg_start,
+                                    "items.fn.set.errors",
+                                    "cannot specify `..default` more than once in `set` spread",
+                                );
+                            } else {
+                                has_default = true;
+                            }
+                            self.eat(TokKind::Comma);
+                            if self.peek() != TokKind::RParen {
+                                self.diags.error(
+                                    arg_start,
+                                    "items.fn.set.errors",
+                                    "`..default` must appear last in `set` spread",
+                                );
+                                continue;
+                            }
+                            break;
+                        } else {
+                            self.diags.error(
+                                arg_start,
+                                "items.fn.set.errors",
+                                "expected `..default` in `set` spread",
+                            );
+                            if self.peek() != TokKind::Comma
+                                && self.peek() != TokKind::RParen
+                                && self.peek() != TokKind::Eof
+                            {
+                                let _ = self.parse_expr(0);
+                            }
+                            if !self.eat(TokKind::Comma) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     let name = if self.peek() == TokKind::Ident && self.peek_at(1) == TokKind::Colon
                     {
                         let (n, _) = self.expect_ident("items.fn.set.lowering")?;
@@ -1651,6 +1694,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             let ov = self.arena.push_call_args(&overrides);
             return Some(SetParam::Spread {
                 struct_name,
+                has_parens,
+                has_default,
                 overrides: ov,
                 alias,
                 span: start.merge(end_sp),

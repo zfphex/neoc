@@ -1883,7 +1883,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 // Check `@scope_exit(fn_name)` hook on receiver of `with r.enter():` (walking `set` chains)!
                 let mut scope_root = *expr;
-                while let ResolvedCall::SetOverride { base_expr, .. } =
+                while let ResolvedCall::SetOverride { base_expr, .. }
+                | ResolvedCall::SetSpreadOverride { base_expr, .. } =
                     self.typed.call_targets[scope_root.0 as usize]
                 {
                     scope_root = base_expr;
@@ -10390,13 +10391,23 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 )
             }
             ResolvedCall::SetOverride { .. }
+            | ResolvedCall::SetSpreadOverride { .. }
             | ResolvedCall::DirectFn(_)
             | ResolvedCall::UfcsFn { .. } => {
                 // Walk any `set` builder override chain back to the root `DirectFn` / `UfcsFn` call!
                 // Fast-path: 99.9% of calls have 0 overrides (zero heap alloc!).
-                let mut ov_arr = [(0u16, ExprId(0)); 8];
+                #[derive(Clone, Copy)]
+                enum SetOv {
+                    Field(u16, ExprId),
+                    Spread {
+                        alias: SymId,
+                        struct_ty: TypeId,
+                        expr: ExprId,
+                    },
+                }
+                let mut ov_arr = [SetOv::Field(0, ExprId(0)); 8];
                 let mut ov_len = 0usize;
-                let mut ov_extra: Vec<(u16, ExprId)> = Vec::new();
+                let mut ov_extra: Vec<SetOv> = Vec::new();
                 let mut cur_eid = eid;
                 let (target_fid, ufcs_recv, root_args_range) = loop {
                     match self.typed.call_targets[cur_eid.0 as usize] {
@@ -10407,8 +10418,33 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         } => {
                             if let ExprKind::Call { args: a_r, .. } = self.ast.expr(cur_eid).kind {
                                 if a_r.len > 0 {
-                                    let entry =
-                                        (field_idx, self.ast.call_args[a_r.start as usize].expr);
+                                    let entry = SetOv::Field(
+                                        field_idx,
+                                        self.ast.call_args[a_r.start as usize].expr,
+                                    );
+                                    if ov_len < 8 {
+                                        ov_arr[ov_len] = entry;
+                                        ov_len += 1;
+                                    } else {
+                                        ov_extra.push(entry);
+                                    }
+                                }
+                            }
+                            cur_eid = base_expr;
+                        }
+                        ResolvedCall::SetSpreadOverride {
+                            spread_alias,
+                            spread_struct,
+                            base_expr,
+                            ..
+                        } => {
+                            if let ExprKind::Call { args: a_r, .. } = self.ast.expr(cur_eid).kind {
+                                if a_r.len > 0 {
+                                    let entry = SetOv::Spread {
+                                        alias: spread_alias,
+                                        struct_ty: spread_struct,
+                                        expr: self.ast.call_args[a_r.start as usize].expr,
+                                    };
                                     if ov_len < 8 {
                                         ov_arr[ov_len] = entry;
                                         ov_len += 1;
@@ -10598,10 +10634,38 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         &mut set_vals_arr[..n_set]
                     };
                     // `ov_extra` holds earliest overrides (reversed) and `ov_arr[..ov_len]` holds latest (reversed).
-                    for &(fidx, ov_expr) in ov_extra.iter().chain(ov_arr[..ov_len].iter()) {
-                        let sf = &target_sig.set_fields[fidx as usize];
-                        let v = self.lower_expr(ov_expr);
-                        set_vals[fidx as usize] = self.coerce_value(v, sf.ty);
+                    for &ov in ov_extra.iter().chain(ov_arr[..ov_len].iter()) {
+                        match ov {
+                            SetOv::Field(fidx, ov_expr) => {
+                                let sf = &target_sig.set_fields[fidx as usize];
+                                let v = self.lower_expr(ov_expr);
+                                set_vals[fidx as usize] = self.coerce_value(v, sf.ty);
+                            }
+                            SetOv::Spread {
+                                alias,
+                                struct_ty,
+                                expr: sp_expr,
+                            } => {
+                                let sptr = self.lower_expr(sp_expr);
+                                if let TypeKind::Struct(sm) = &self.tmeta(struct_ty).kind {
+                                    let fields = sm.fields.clone();
+                                    for (fi, sf) in target_sig.set_fields.iter().enumerate() {
+                                        if sf.spread_alias == Some(alias) {
+                                            if let Some(fmeta) =
+                                                fields.iter().find(|f| f.name == sf.name)
+                                            {
+                                                let fv = self.load_or_gep(
+                                                    sptr,
+                                                    fmeta.offset,
+                                                    fmeta.ty,
+                                                );
+                                                set_vals[fi] = self.coerce_value(fv, sf.ty);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     for (fi, sf) in target_sig.set_fields.iter().enumerate() {
                         let sv = if set_vals[fi] != ValueId::NONE {

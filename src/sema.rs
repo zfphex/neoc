@@ -2352,6 +2352,8 @@ impl ProgramIndex {
                     }
                     SetParam::Spread {
                         struct_name,
+                        has_parens,
+                        has_default,
                         overrides,
                         alias,
                         span,
@@ -2363,6 +2365,44 @@ impl ProgramIndex {
                             continue;
                         };
                         let ov_args = &ast.call_args[overrides.as_usize()];
+                        let sname = self.interner.resolve(struct_name).to_string();
+                        let mut seen_ov: Vec<SymId> = Vec::new();
+                        for ov in ov_args {
+                            match ov.name {
+                                None => {
+                                    diags.error(
+                                        ov.span,
+                                        "items.fn.set.errors",
+                                        "`set` spread overrides must be named",
+                                    );
+                                }
+                                Some(name) => {
+                                    if seen_ov.contains(&name) {
+                                        let fname = self.interner.resolve(name);
+                                        diags.error(
+                                            ov.span,
+                                            "items.fn.set.errors",
+                                            format!(
+                                                "duplicate override for field `{fname}` in `set` spread of `{sname}`"
+                                            ),
+                                        );
+                                    } else {
+                                        seen_ov.push(name);
+                                        if !sm.fields.iter().any(|sf| sf.name == name) {
+                                            let fname = self.interner.resolve(name);
+                                            diags.error(
+                                                ov.span,
+                                                "items.fn.set.errors",
+                                                format!(
+                                                    "unknown field `{fname}` in `set` spread of `{sname}`"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut reported_missing_default = false;
                         for sf in &sm.fields {
                             if seen.contains(&sf.name) {
                                 diags.error(
@@ -2372,16 +2412,9 @@ impl ProgramIndex {
                                 );
                             } else {
                                 seen.push(sf.name);
-                                let mut default_val = if let Some(dv) = sf.default_val {
-                                    dv
-                                } else {
-                                    let mut aggs = std::mem::take(&mut self.const_aggregates);
-                                    let zv = default_zero_const(self, sf.ty, &mut aggs)
-                                        .unwrap_or(ConstVal::Int(0));
-                                    self.const_aggregates = aggs;
-                                    zv
-                                };
-                                if let Some(ov) = ov_args.iter().find(|a| a.name == Some(sf.name)) {
+                                let default_val = if let Some(ov) =
+                                    ov_args.iter().find(|a| a.name == Some(sf.name))
+                                {
                                     match eval_const_expr(
                                         self,
                                         ast,
@@ -2393,7 +2426,7 @@ impl ProgramIndex {
                                             if sf.ty == TypeId::ERROR
                                                 || const_type_compatible(self, got_ty, sf.ty) =>
                                         {
-                                            default_val = cv;
+                                            cv
                                         }
                                         Some((got_ty, _)) => {
                                             diags.error(
@@ -2405,6 +2438,7 @@ impl ProgramIndex {
                                                     self.format_type(None, got_ty)
                                                 ),
                                             );
+                                            sf.default_val.unwrap_or(ConstVal::Int(0))
                                         }
                                         None => {
                                             diags.error(
@@ -2412,9 +2446,33 @@ impl ProgramIndex {
                                                 "items.fn.set.errors",
                                                 "`set` spread override default must be a compile-time constant",
                                             );
+                                            sf.default_val.unwrap_or(ConstVal::Int(0))
                                         }
                                     }
-                                }
+                                } else if let Some(dv) = sf.default_val {
+                                    if has_parens && !has_default && !reported_missing_default {
+                                        reported_missing_default = true;
+                                        let fname = self.interner.resolve(sf.name);
+                                        diags.error(
+                                            span,
+                                            "items.fn.set.errors",
+                                            format!(
+                                                "omitted field `{fname}` in `set ..{sname}(...)` requires trailing `..default`"
+                                            ),
+                                        );
+                                    }
+                                    dv
+                                } else {
+                                    let fname = self.interner.resolve(sf.name);
+                                    diags.error(
+                                        span,
+                                        "items.fn.set.errors",
+                                        format!(
+                                            "field `{fname}` of `{sname}` has no declared default value and cannot be omitted in `set ..{sname}`"
+                                        ),
+                                    );
+                                    ConstVal::Int(0)
+                                };
                                 out.push(SetFieldSig {
                                     name: sf.name,
                                     ty: sf.ty,
@@ -4004,6 +4062,13 @@ pub enum ResolvedCall {
     SetOverride {
         root_fn: FnId,
         field_idx: u16,
+        base_expr: ExprId,
+    },
+    /// `set ..Struct as alias` whole-struct override: `base.alias(struct_val)`.
+    SetSpreadOverride {
+        root_fn: FnId,
+        spread_alias: SymId,
+        spread_struct: TypeId,
         base_expr: ExprId,
     },
     /// Built-in container constructor (`Vec[T]()`, `Map[K, V]()`, `Table[T]()`, `Channel[T]()`, `Region(cap)`).
@@ -9102,7 +9167,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             None
                         }
                     }
-                    ResolvedCall::SetOverride { root_fn, .. } => Some(root_fn),
+                    ResolvedCall::SetOverride { root_fn, .. }
+                    | ResolvedCall::SetSpreadOverride { root_fn, .. } => Some(root_fn),
                     _ => None,
                 };
                 if let Some(root_fid) = chain_root {
@@ -9115,23 +9181,30 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     {
                         // Check duplicate override in chain (`items.fn.set.errors`)
                         let mut cur = base;
-                        while let ResolvedCall::SetOverride {
-                            field_idx,
-                            base_expr,
-                            ..
-                        } = self.out.call_targets[cur.0 as usize]
-                        {
-                            if field_idx == fi as u16 {
-                                self.diags.error(
-                                    span,
-                                    "items.fn.set.errors",
-                                    format!(
-                                        "duplicate `set` override `.{mname}(...)` in call chain"
-                                    ),
-                                );
-                                break;
+                        loop {
+                            match self.out.call_targets[cur.0 as usize] {
+                                ResolvedCall::SetOverride {
+                                    field_idx,
+                                    base_expr,
+                                    ..
+                                } => {
+                                    if field_idx == fi as u16 {
+                                        self.diags.error(
+                                            span,
+                                            "items.fn.set.errors",
+                                            format!(
+                                                "duplicate `set` override `.{mname}(...)` in call chain"
+                                            ),
+                                        );
+                                        break;
+                                    }
+                                    cur = base_expr;
+                                }
+                                ResolvedCall::SetSpreadOverride { base_expr, .. } => {
+                                    cur = base_expr;
+                                }
+                                _ => break,
                             }
-                            cur = base_expr;
                         }
                         // Warn on `set_collision` if return type also has a method with this name.
                         if !root_sig.allow_set_collision
@@ -9173,6 +9246,84 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::SetOverride {
                             root_fn: root_fid,
                             field_idx: fi as u16,
+                            base_expr: base,
+                        };
+                        return root_sig.ret_ty;
+                    }
+                    // Check `set ..Struct as alias` whole-struct override: `call().alias(struct_val)`.
+                    if let Some(spread_struct) = root_sig.set_fields.iter().find_map(|sf| {
+                        if sf.spread_alias == Some(method_sym) {
+                            sf.spread_struct
+                        } else {
+                            None
+                        }
+                    }) {
+                        let mut cur = base;
+                        loop {
+                            match self.out.call_targets[cur.0 as usize] {
+                                ResolvedCall::SetSpreadOverride {
+                                    spread_alias,
+                                    base_expr,
+                                    ..
+                                } => {
+                                    if spread_alias == method_sym {
+                                        self.diags.error(
+                                            span,
+                                            "items.fn.set.errors",
+                                            format!(
+                                                "duplicate `set` spread override `.{mname}(...)` in call chain"
+                                            ),
+                                        );
+                                        break;
+                                    }
+                                    cur = base_expr;
+                                }
+                                ResolvedCall::SetOverride { base_expr, .. } => {
+                                    cur = base_expr;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if !root_sig.allow_set_collision
+                            && self
+                                .index
+                                .method_by_key
+                                .contains_key(&(root_sig.ret_ty, method_sym))
+                        {
+                            self.diags.warning(
+                                span,
+                                "items.fn.set.finalize",
+                                format!(
+                                    "`.{mname}(...)` collides with a method on the return type; wrap call in parentheses to invoke the method"
+                                ),
+                            );
+                        }
+                        if arg_list.len() != 1 {
+                            self.diags.error(
+                                span,
+                                "items.fn.set.errors",
+                                format!(
+                                    "`set` spread override `.{mname}(...)` expects exactly 1 argument"
+                                ),
+                            );
+                        } else {
+                            let at = self.check_expr(arg_list[0].expr, Some(spread_struct));
+                            if !self.types_compatible(at, spread_struct) {
+                                let exp_s = self.fmt_ty(spread_struct);
+                                let got_s = self.fmt_ty(at);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "items.fn.set.errors",
+                                    format!(
+                                        "`set` spread override type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                    ),
+                                );
+                            }
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SetSpreadOverride {
+                            root_fn: root_fid,
+                            spread_alias: method_sym,
+                            spread_struct,
                             base_expr: base,
                         };
                         return root_sig.ret_ty;

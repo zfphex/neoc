@@ -34,5 +34,4 @@ fn main() -> i32:
         win.present()
         win.wait_for_vsync()
 
-    win.destroy()
     return 0

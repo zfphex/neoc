@@ -138,7 +138,11 @@ SetParam :
 
 SetEntry :
       Identifier ":" Type "=" Expr
-    | ".." Identifier ( "(" NamedArgList? ")" )? ( "as" Identifier )?
+    | ".." Identifier ( "(" SetSpreadArgs ")" )? ( "as" Identifier )?
+
+SetSpreadArgs :
+      "..default" ","?
+    | NamedArg ( "," NamedArg )* ( "," "..default" )? ","?
 ```
 ]
 
@@ -206,7 +210,15 @@ SetEntry :
   individual `set` lines or grouped inside an indented `set:` block—defining named
   optional configuration properties with compile-time constant default values (including
   `str` literals and POD aggregate defaults), or struct spreads
-  `..StructName(overrides...) as alias`:
+  `..StructName` / `..StructName(overrides..., ..default) as alias`:
+  - `..StructName` (without parentheses) exposes all fields of `StructName` using their
+    declared struct defaults; every field of `StructName` MUST declare an explicit default
+    value.
+  - `..StructName(...)` overrides the defaults of the named fields for that function. If
+    any field of `StructName` is omitted from the override list, `..default` MUST appear
+    last in `(...)` (e.g., `..BoxProps(wh: 32.0, ..default) as p`), and every omitted
+    field MUST declare an explicit default value on `StructName` (there is no silent
+    zero-initialization fallback).
   - When a call `f(req_args...)` targets a function with `set` parameters, the call
     remains pending while chained `.prop(expr)` overrides are parsed. On finalization,
     all `set` fields (overridden values or their compile-time defaults) are passed as
@@ -239,6 +251,11 @@ SetEntry :
   - A `set` default value or `..StructName(...)` spread override that is not a
     compile-time constant (or whose type does not match the declared field type) is a
     compile-time error.
+  - In `set ..StructName(...)`, omitting any field of `StructName` without a trailing
+    `..default`, placing `..default` anywhere other than last, repeating `..default` or a
+    field override, passing a positional or unknown field override, or relying on a struct
+    field that has no explicit `= default` value (in either `..StructName` or
+    `..StructName(..., ..default)`) is a compile-time error.
 ]
 
 == Built-In Parameterized Types & Polymorphism #status("Core v1")

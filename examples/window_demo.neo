@@ -19,5 +19,4 @@ fn main() -> i32:
     win.present()
 
     win.close()
-    win.destroy()
     return 0
