@@ -9260,7 +9260,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 ),
                             );
                         }
-                        if arg_list.len() != 1 {
+                        if arg_list.is_empty() && sf.ty == TypeId::BOOL {
+                            // 0-arg bool `set` flag shorthand: `.clip()` == `.clip(true)`
+                        } else if arg_list.len() != 1 {
                             self.diags.error(
                                 span,
                                 "items.fn.set.errors",

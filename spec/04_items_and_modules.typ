@@ -226,7 +226,8 @@ SetSpreadArgs :
     beyond target register capacity).
   - Evaluation is strictly left-to-right: required arguments are evaluated first, then
     each chained `.prop(expr)` evaluates `expr` in call-chain order (allowing nested
-    `set` calls) before `f` is invoked.
+    `set` calls) before `f` is invoked. For `bool`-typed `set` fields, `.flag()` with
+    zero arguments is shorthand for `.flag(true)`.
 ]
 
 #rule("items.fn.set.finalize")[

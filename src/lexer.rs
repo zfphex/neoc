@@ -420,7 +420,21 @@ pub fn lex_slice(
 
             if paren_depth == 0 {
                 let top_col = *indent_stack.last().unwrap();
-                if col > top_col {
+                // Leading `.` (not `..`) continues a chained member/method expression from the
+                // previous logical line without emitting `NEWLINE`, `INDENT`, or `DEDENT`
+                // (`lex.indent.continuation`).
+                let is_dot_continuation = bytes[i] == b'.'
+                    && !(i + 1 < end && bytes[i + 1] == b'.')
+                    && col >= top_col
+                    && out.last_kind() == Some(TokKind::Newline)
+                    && out.items.len() >= 2
+                    && !matches!(
+                        out.items[out.items.len() - 2].kind,
+                        TokKind::Colon | TokKind::Indent | TokKind::Dedent | TokKind::Newline
+                    );
+                if is_dot_continuation {
+                    out.items.pop();
+                } else if col > top_col {
                     indent_stack.push(col);
                     out.push(TokKind::Indent, line_start as u32, i as u32);
                 } else if col < top_col {

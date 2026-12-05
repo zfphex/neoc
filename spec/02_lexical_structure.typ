@@ -41,6 +41,21 @@ Block :
   `NEWLINE`, `INDENT`, or `DEDENT` tokens.
 ]
 
+#rule("lex.indent.continuation")[
+  When a non-empty logical line at delimiter depth zero begins with a single `.` (not
+  `..`) at an indentation column greater than or equal to the current block level, and
+  the previous logical line did not end with `:`, the preceding `NEWLINE` is suppressed
+  and indentation changes are ignored for that line. This allows multi-line method and
+  builder chains (including inside `with` and `if` headers) without enclosing
+  parentheses:
+  ```
+  with ui.flow_right()
+      .w(FILL)
+      .h(32.0):
+      ui.text("hello")
+  ```
+]
+
 #rule("lex.indent.eof")[
   At end-of-file (`EOF`), one `DEDENT` token is emitted for every remaining non-zero
   indentation level on the stack.

@@ -5118,3 +5118,74 @@ fn main() -> i32:
 "#;
     verify_differential_i32(src, 130);
 }
+
+#[test]
+fn test_multiline_dot_chaining() {
+    let src = r#"
+@scope_exit(end_box)
+struct Box:
+    acc: i32 = 0
+
+fn make_box() -> Box:
+    return Box(acc: 0)
+
+fn add(mut b: Box, n: i32) -> i32:
+    set:
+        scale: i32 = 1
+        bias: i32 = 0
+    b.acc += n * scale + bias
+    return b.acc
+
+fn open(mut b: Box):
+    set:
+        pad: i32 = 0
+        gap: i32 = 0
+    b.acc += pad + gap
+
+fn end_box(mut b: Box):
+    b.acc += 1
+
+fn main() -> i32:
+    mut b = make_box()
+    v = b
+        .add(5)
+        .scale(3)
+        # comment inside chain
+        .bias(2)
+
+    with b
+        .open()
+        .pad(10)
+        .gap(4):
+        b.acc += 100
+
+    if b
+        .add(1)
+        .scale(2) > 0:
+        b.acc += 10
+
+    # 17 + (10 + 4) + 100 + 1 (scope_exit) + 2 + 10 = 144, plus v (17) = 161
+    return b.acc + v
+"#;
+    verify_differential_i32(src, 161);
+}
+
+#[test]
+fn test_set_bool_flag_shorthand() {
+    let src = r#"
+fn calc(x: i32) -> i32:
+    set:
+        double: bool = false
+        add_ten: bool = false
+    mut v = if double: x * 2 else: x
+    if add_ten:
+        v += 10
+    return v
+
+fn main() -> i32:
+    a = calc(5).double().add_ten()
+    b = calc(5).double(false).add_ten()
+    return a + b
+"#;
+    verify_differential_i32(src, 35);
+}

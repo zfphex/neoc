@@ -11223,10 +11223,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 // Fast-path: 99.9% of calls have 0 overrides (zero heap alloc!).
                 #[derive(Clone, Copy)]
                 enum SetOv {
-                    Field(u16, ExprId),
+                    Field(u16, Option<ExprId>),
                     Spread { alias: SymId, expr: ExprId },
                 }
-                let mut ov_arr = [SetOv::Field(0, ExprId(0)); 8];
+                let mut ov_arr = [SetOv::Field(0, None); 8];
                 let mut ov_len = 0usize;
                 let mut ov_extra: Vec<SetOv> = Vec::new();
                 let mut cur_eid = eid;
@@ -11238,17 +11238,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             ..
                         } => {
                             if let ExprKind::Call { args: a_r, .. } = self.ast.expr(cur_eid).kind {
-                                if a_r.len > 0 {
-                                    let entry = SetOv::Field(
-                                        field_idx,
-                                        self.ast.call_args[a_r.start as usize].expr,
-                                    );
-                                    if ov_len < 8 {
-                                        ov_arr[ov_len] = entry;
-                                        ov_len += 1;
-                                    } else {
-                                        ov_extra.push(entry);
-                                    }
+                                let arg_expr = if a_r.len > 0 {
+                                    Some(self.ast.call_args[a_r.start as usize].expr)
+                                } else {
+                                    None
+                                };
+                                let entry = SetOv::Field(field_idx, arg_expr);
+                                if ov_len < 8 {
+                                    ov_arr[ov_len] = entry;
+                                    ov_len += 1;
+                                } else {
+                                    ov_extra.push(entry);
                                 }
                             }
                             cur_eid = base_expr;
@@ -11469,8 +11469,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let eov = match ov {
                             SetOv::Field(fidx, ov_expr) => {
                                 let sf = &target_sig.set_fields[fidx as usize];
-                                let v = self.lower_expr(ov_expr);
-                                EvalOv::Field(fidx, self.coerce_value(v, sf.ty))
+                                let v = match ov_expr {
+                                    Some(e) => {
+                                        let raw = self.lower_expr(e);
+                                        self.coerce_value(raw, sf.ty)
+                                    }
+                                    None => self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1)),
+                                };
+                                EvalOv::Field(fidx, v)
                             }
                             SetOv::Spread {
                                 alias,
