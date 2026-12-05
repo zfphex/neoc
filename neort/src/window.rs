@@ -7,12 +7,22 @@ mod imp {
     use minwin::{Key, Mouse, PlatformWindow, Rect, Window, WindowStyle, create_window};
     use std::pin::Pin;
 
+    struct WinState {
+        win: Pin<Box<Window>>,
+        pressed_vk: Vec<i32>,
+    }
+
     #[inline(always)]
-    fn with_win<T>(handle: i64, default: T, f: impl FnOnce(&mut Pin<Box<Window>>) -> T) -> T {
+    fn with_state<T>(handle: i64, default: T, f: impl FnOnce(&mut WinState) -> T) -> T {
         if handle == 0 {
             return default;
         }
-        f(unsafe { &mut *(handle as usize as *mut Pin<Box<Window>>) })
+        f(unsafe { &mut *(handle as usize as *mut WinState) })
+    }
+
+    #[inline(always)]
+    fn with_win<T>(handle: i64, default: T, f: impl FnOnce(&mut Pin<Box<Window>>) -> T) -> T {
+        with_state(handle, default, |s| f(&mut s.win))
     }
 
     fn create_win(
@@ -32,7 +42,7 @@ mod imp {
             }
         };
         let win = create_window(title, None, width.max(1), height.max(1), gpu, WindowStyle::Standard);
-        Box::into_raw(Box::new(win)) as usize as i64
+        Box::into_raw(Box::new(WinState { win, pressed_vk: Vec::new() })) as usize as i64
     }
 
     fn vk_to_key(vk: i32) -> Key {
@@ -61,6 +71,42 @@ mod imp {
             0x5B => Key::Logo,
             0x70..=0x87 => Key::Function((vk - 0x6F) as u8),
             _ => Key::Unknown(vk as u16),
+        }
+    }
+
+    fn key_to_vk(key: Key) -> Option<i32> {
+        match key {
+            Key::Backspace => Some(0x08),
+            Key::Tab => Some(0x09),
+            Key::Enter => Some(0x0D),
+            Key::Shift => Some(0x10),
+            Key::Control => Some(0x11),
+            Key::Alt => Some(0x12),
+            Key::PauseBreak => Some(0x13),
+            Key::CapsLock => Some(0x14),
+            Key::Escape => Some(0x1B),
+            Key::Space => Some(0x20),
+            Key::PageUp => Some(0x21),
+            Key::PageDown => Some(0x22),
+            Key::End => Some(0x23),
+            Key::Home => Some(0x24),
+            Key::ArrowLeft => Some(0x25),
+            Key::ArrowUp => Some(0x26),
+            Key::ArrowRight => Some(0x27),
+            Key::ArrowDown => Some(0x28),
+            Key::Insert => Some(0x2D),
+            Key::Delete => Some(0x2E),
+            Key::Char(c) => {
+                let u = c.to_ascii_uppercase();
+                if matches!(u, '0'..='9' | 'A'..='Z') {
+                    Some(u as u8 as i32)
+                } else {
+                    None
+                }
+            }
+            Key::Logo => Some(0x5B),
+            Key::Function(n) if (1..=24).contains(&n) => Some(0x6F + n as i32),
+            _ => None,
         }
     }
 
@@ -194,6 +240,20 @@ mod imp {
         fn neolang_window_key_released(handle: i64, vk: i32) -> i32 {
             with_win(handle, 0, |w| i32::from(w.released(vk_to_key(vk))))
         }
+        fn neolang_window_pressed_keys_ptr(handle: i64) -> *const i32 {
+            with_state(handle, std::ptr::null(), |s| {
+                s.pressed_vk.clear();
+                for &k in s.win.pressed_keys() {
+                    if let Some(vk) = key_to_vk(k) {
+                        s.pressed_vk.push(vk);
+                    }
+                }
+                s.pressed_vk.as_ptr()
+            })
+        }
+        fn neolang_window_pressed_keys_len(handle: i64) -> i64 {
+            with_state(handle, 0, |s| s.pressed_vk.len() as i64)
+        }
         fn neolang_window_mouse_down(handle: i64, button: i32) -> i32 {
             with_win(handle, 0, |w| i32::from(w.mouse_down(index_to_mouse(button))))
         }
@@ -220,7 +280,7 @@ mod imp {
         }
         fn neolang_window_destroy(handle: i64) {
             if handle != 0 {
-                drop(unsafe { Box::from_raw(handle as usize as *mut Pin<Box<Window>>) });
+                drop(unsafe { Box::from_raw(handle as usize as *mut WinState) });
             }
         }
     }

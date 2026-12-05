@@ -549,6 +549,9 @@ pub enum ExprKind {
     OrReturn(ExprId, Option<ExprId>),
     OrElse(ExprId, ExprId),
     OrElseBlock(ExprId, IdRange),
+    Unsafe {
+        body: IdRange,
+    },
     Spawn(ExprId),
     Tuple(IdRange), // into `expr_ids`
     /// Fixed-size array literal `[e1, e2, ...]`.

@@ -128,6 +128,8 @@ extern:
     fn neolang_window_key_down(handle: i64, key: i32) -> i32
     fn neolang_window_key_pressed(handle: i64, key: i32) -> i32
     fn neolang_window_key_released(handle: i64, key: i32) -> i32
+    fn neolang_window_pressed_keys_ptr(handle: i64) -> Ptr[KeyCode]
+    fn neolang_window_pressed_keys_len(handle: i64) -> i64
     fn neolang_window_mouse_down(handle: i64, button: i32) -> i32
     fn neolang_window_mouse_pressed(handle: i64, button: i32) -> i32
     fn neolang_window_mouse_x(handle: i64) -> i32
@@ -279,6 +281,13 @@ fn is_key_released(win: Window, key: KeyCode) -> bool:
         v = neolang_window_key_released(win.handle, key as i32)
     return v != 0
 
+fn pressed_keys(win: Window) -> [KeyCode] from win:
+    unsafe:
+        ptr = neolang_window_pressed_keys_ptr(win.handle)
+        len = neolang_window_pressed_keys_len(win.handle)
+        count: u64 = if len > 0: len as u64 else: 0
+        return slice_from_raw_parts(ptr, count)
+
 fn is_escape_pressed(win: Window) -> bool:
     mut v: i32 = 0
     unsafe:
@@ -336,12 +345,3 @@ fn destroy(mut win: Window):
         unsafe:
             neolang_window_destroy(win.handle)
         win.handle = 0
-
-fn mouse_left() -> i32:
-    return MouseButton.Left as i32
-
-fn mouse_right() -> i32:
-    return MouseButton.Right as i32
-
-fn mouse_middle() -> i32:
-    return MouseButton.Middle as i32

@@ -4147,6 +4147,8 @@ pub enum ResolvedCall {
     },
     /// Fixed-size array `splat(val)` / `splat(val, N)` -> `[T, N]`
     ArraySplat(TypeId),
+    /// Unsafe uninitialized `Copy` value `uninit()` -> `T`
+    Uninit(TypeId),
     /// Extract lane sign-bit mask `simd_movemask(v) -> u32`
     SimdMoveMask(TypeId),
     /// Explicit non-temporal streaming store fence `simd_stream_fence()` (`sfence` on x86-64, no-op on AArch64)
@@ -4866,6 +4868,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (TypeKind::Channel(a), TypeKind::Channel(b)) => a == b,
             (TypeKind::Task(a), TypeKind::Task(b)) => a == b,
             (TypeKind::Ptr(a), TypeKind::Ptr(b)) => a == b || *b == TypeId::VOID,
+            (TypeKind::Tuple(a), TypeKind::Tuple(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(&x, &y)| self.types_compatible(x, y))
+            }
             (
                 TypeKind::GpuPtr { elem: a, is_rw: ra },
                 TypeKind::GpuPtr { elem: b, is_rw: rb },
@@ -5694,6 +5702,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::OrElseBlock(a, b) => {
                 self.check_collect_uses_expr(a, collects);
                 self.check_collect_uses_stmts(b, collects);
+            }
+            ExprKind::Unsafe { body } => {
+                self.check_collect_uses_stmts(body, collects);
             }
             ExprKind::If {
                 cond,
@@ -7456,6 +7467,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let m2 = self.infer_block_slice_origin(stmts)?;
                 Some(m1 | m2)
             }
+            ExprKind::Unsafe { body } => self.infer_block_slice_origin(body),
             ExprKind::If {
                 then_stmts,
                 else_stmts,
@@ -7980,6 +7992,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 ok_ty
+            }
+            ExprKind::Unsafe { body } => {
+                if self.sig.gpu_stage.is_some() {
+                    self.diags.error(
+                        span,
+                        "gpu.restrictions",
+                        "`unsafe:` expressions are forbidden inside `@gpu` functions",
+                    );
+                }
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`unsafe:` expressions are forbidden inside `simd loop`",
+                    );
+                }
+                if self.index.profile == CompileProfile::Sandbox {
+                    self.diags.error(
+                        span,
+                        "ffi.profiles",
+                        "`unsafe:` expressions are forbidden in the `sandbox` profile",
+                    );
+                }
+                self.unsafe_depth += 1;
+                let block_ty = self.check_block(*body, expected);
+                self.unsafe_depth -= 1;
+                block_ty
             }
             ExprKind::Spawn(inner) => {
                 let inner_ty = self.check_expr(*inner, None);
@@ -10473,6 +10512,42 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ArraySplat(arr_ty);
                 return arr_ty;
             }
+            // Built-in `uninit()` -> `T` (`ffi.ptr.quarantine`, `types.array.ops`)
+            if name == "uninit" {
+                if !arg_list.is_empty() {
+                    self.diags.error(
+                        span,
+                        "ffi.ptr.quarantine",
+                        "`uninit` takes no arguments: `uninit()`",
+                    );
+                }
+                if self.unsafe_depth == 0 {
+                    self.diags.error(
+                        span,
+                        "ffi.ptr.quarantine",
+                        "`uninit()` requires an `unsafe:` block or expression",
+                    );
+                }
+                let Some(target_ty) = expected.filter(|&t| t != TypeId::ERROR && t != TypeId::VOID) else {
+                    self.diags.error(
+                        span,
+                        "ffi.ptr.quarantine",
+                        "`uninit()` requires a known target type",
+                    );
+                    return TypeId::ERROR;
+                };
+                if !self.tmeta(target_ty).is_copy {
+                    let ts = self.fmt_ty(target_ty);
+                    self.diags.error(
+                        span,
+                        "ffi.ptr.quarantine",
+                        format!("`uninit()` requires a `Copy` type; `{ts}` is affine or has `@drop`"),
+                    );
+                    return TypeId::ERROR;
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::Uninit(target_ty);
+                return target_ty;
+            }
             // Built-in `simd_stream_fence()` -> ()
             if name == "simd_stream_fence" {
                 if !arg_list.is_empty() {
@@ -11127,6 +11202,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         ParamMode::Borrow => {
                             let view_has_mut = matches!(&self.tmeta(p.ty).kind, TypeKind::View(vm) if vm.has_mut());
+                            let slice_is_mut = matches!(
+                                self.tmeta(p.ty).kind,
+                                TypeKind::Slice { is_mut: true, .. }
+                            );
+                            let borrow_is_mut = view_has_mut || slice_is_mut;
+                            let by_val_copy =
+                                self.tmeta(p.ty).is_copy && self.out.is_scalar_ir(self.index, p.ty);
                             let view_mask = if matches!(self.tmeta(at).kind, TypeKind::Table(_))
                                 && matches!(self.tmeta(p.ty).kind, TypeKind::View(_))
                             {
@@ -11135,7 +11217,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 None
                             };
                             if matches!(self.tmeta(at).kind, TypeKind::Array { .. })
-                                && matches!(self.tmeta(p.ty).kind, TypeKind::Slice { is_mut: true, .. })
+                                && slice_is_mut
                                 && !self.out.locals[lid.0 as usize].is_mut
                             {
                                 self.diags.error(
@@ -11154,25 +11236,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     "cannot pass immutable table to `view` with `mut` columns",
                                 );
                             }
-                            self.check_borrow_conflict(lid, field, view_has_mut, aspan);
-                            for &(bl, bf, bmut, bmask) in &call_borrows[..cb_len] {
-                                let disjoint = match (bmask, view_mask) {
-                                    (Some((pr, pw)), Some((rm, wm))) => {
-                                        ((wm & (pr | pw)) | (pw & rm)) == 0
+                            self.check_borrow_conflict(lid, field, borrow_is_mut, aspan);
+                            if !by_val_copy {
+                                for &(bl, bf, bmut, bmask) in &call_borrows[..cb_len] {
+                                    let disjoint = match (bmask, view_mask) {
+                                        (Some((pr, pw)), Some((rm, wm))) => {
+                                            ((wm & (pr | pw)) | (pw & rm)) == 0
+                                        }
+                                        _ => bf.is_disjoint(field),
+                                    };
+                                    if bl == lid && !disjoint && (bmut || borrow_is_mut) {
+                                        self.diags.error(
+                                            aspan,
+                                            "mem.borrow.aliasing",
+                                            "cannot pass conflicting borrows of same place in call expression",
+                                        );
                                     }
-                                    _ => bf.is_disjoint(field),
-                                };
-                                if bl == lid && !disjoint && (bmut || view_has_mut) {
-                                    self.diags.error(
-                                        aspan,
-                                        "mem.borrow.aliasing",
-                                        "cannot pass conflicting borrows of same place in call expression",
-                                    );
                                 }
-                            }
-                            if cb_len < 16 {
-                                call_borrows[cb_len] = (lid, field, view_has_mut, view_mask);
-                                cb_len += 1;
+                                if cb_len < 16 {
+                                    call_borrows[cb_len] = (lid, field, borrow_is_mut, view_mask);
+                                    cb_len += 1;
+                                }
                             }
                             if self.track_accesses {
                                 let (rm, wm) = match view_mask {
@@ -11190,6 +11274,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                             }
                                             (r, w)
                                         }
+                                        _ if slice_is_mut => (u64::MAX, u64::MAX),
                                         _ => (u64::MAX, 0),
                                     },
                                 };

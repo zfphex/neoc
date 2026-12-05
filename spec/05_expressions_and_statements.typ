@@ -218,16 +218,21 @@ MatchExpr :
     INDENT MatchArm+ DEDENT
 
 MatchArm :
-    Pattern ( "if" Expr )? ":" ( Expr NEWLINE | Block )
+    Pattern ( "if" Expr )? ":" ( Stmt NEWLINE | Block )
+
+UnsafeExpr :
+    "unsafe" ":" ( Expr | Block )
 ```
 ]
 
 #rule("expr.control.value")[
-  `if`, `if let`, and `match` MAY be used in expression position with either indented
-  blocks or concise single-line arms (e.g., `if a < b: a else: b`, or
-  `Status.Pending: 100`). When used as an expression, every branch MUST evaluate to a
-  compatible type (or diverge via `return`, `break`, `continue`), and the final
-  expression of each branch is its yielded value.
+  `if`, `if let`, `match`, and `unsafe:` MAY be used in expression position with either
+  indented blocks or concise single-line forms (e.g., `if a < b: a else: b`,
+  `Status.Pending: 100`, `_: continue`, or `unsafe: uninit()`). Single-line `match`
+  arms accept any single-line statement (expression, assignment, `return`, `break`, or
+  `continue`). When used as an expression, every branch MUST evaluate to a compatible
+  type (or diverge via `return`, `break`, `continue`), and the final expression of each
+  branch is its yielded value.
 ]
 
 #rule("expr.if-let.handles")[

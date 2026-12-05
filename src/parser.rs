@@ -1741,10 +1741,25 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     fn parse_inline_or_block(&mut self) -> Option<IdRange> {
         if self.peek() == TokKind::Newline {
             self.parse_block()
+        } else if matches!(
+            self.peek(),
+            TokKind::KwBreak | TokKind::KwContinue | TokKind::KwReturn
+        ) {
+            let st = self.parse_stmt()?;
+            Some(self.arena.push_stmt_ids(&[st]))
         } else {
             let expr = self.parse_expr(0)?;
             let sp = self.arena.expr(expr).span;
             let st = self.arena.alloc_stmt(StmtKind::Expr(expr), sp);
+            Some(self.arena.push_stmt_ids(&[st]))
+        }
+    }
+
+    fn parse_match_arm_body(&mut self) -> Option<IdRange> {
+        if self.peek() == TokKind::Newline {
+            self.parse_block()
+        } else {
+            let st = self.parse_stmt()?;
             Some(self.arena.push_stmt_ids(&[st]))
         }
     }
@@ -1758,7 +1773,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 let mut end_sp = start;
                 if !matches!(
                     self.peek(),
-                    TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                    TokKind::Newline | TokKind::Dedent | TokKind::Eof | TokKind::KwElse
                 ) {
                     loop {
                         let Some(e) = self.parse_expr(0) else {
@@ -1810,7 +1825,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             TokKind::KwUnsafe => {
                 self.bump();
                 self.expect(TokKind::Colon, "ffi.ptr.quarantine")?;
-                let body = self.parse_block()?;
+                let body = self.parse_match_arm_body()?;
                 let end = self.cur_span();
                 Some(
                     self.arena
@@ -2794,6 +2809,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             }
             TokKind::KwIf => self.parse_if_expr(),
             TokKind::KwMatch => self.parse_match_expr(),
+            TokKind::KwUnsafe => self.parse_unsafe_expr(),
             TokKind::LBracket => {
                 self.bump();
                 if self.eat(TokKind::RBracket) {
@@ -3030,6 +3046,17 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         false
     }
 
+    fn parse_unsafe_expr(&mut self) -> Option<ExprId> {
+        let start = self.expect(TokKind::KwUnsafe, "ffi.ptr.quarantine")?;
+        self.expect(TokKind::Colon, "ffi.ptr.quarantine")?;
+        let body = self.parse_inline_or_block()?;
+        let end = self.cur_span();
+        Some(
+            self.arena
+                .alloc_expr(ExprKind::Unsafe { body }, start.merge(end)),
+        )
+    }
+
     fn parse_match_expr(&mut self) -> Option<ExprId> {
         let start = self.expect(TokKind::KwMatch, "pat.exhaustiveness")?;
         let scrutinee = self.parse_expr(0)?;
@@ -3060,7 +3087,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 self.scratch.arm_buf.truncate(mark);
                 return None;
             }
-            let Some(body) = self.parse_inline_or_block() else {
+            let Some(body) = self.parse_match_arm_body() else {
                 self.scratch.arm_buf.truncate(mark);
                 return None;
             };

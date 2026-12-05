@@ -4995,3 +4995,126 @@ fn main() -> i32:
     let x64_res = compile_source_with_ir("bit_stream_unroll_x64.neo", src, x64_opts);
     assert!(x64_res.is_ok(), "x86-64 codegen failed: {:?}", x64_res.err());
 }
+
+#[test]
+fn test_call_borrow_copy_scalar_and_mut_slice_aliasing() {
+    // Passing a Copy scalar field by value alongside a `mut` borrow of its parent struct is safe.
+    let ok_src = r#"
+struct App:
+    selected: i32 = 2
+    total: i32 = 0
+
+fn apply(mut app: App, idx: i32):
+    app.selected = 99
+    app.total = idx * 10
+
+fn main() -> i32:
+    mut app = App()
+    apply(app, app.selected)
+    return app.total + app.selected
+"#;
+    verify_differential_i32(ok_src, 119);
+
+    // Passing the same array twice to `mut [T]` parameters MUST be rejected as conflicting borrows.
+    expect_error_rule(
+        "fn alias(a: mut [i32], b: mut [i32]):\n    a[0] = b[0]\nfn main() -> i32:\n    mut q: [i32, 4] = splat(1)\n    alias(q, q)\n    return 0\n",
+        "mem.borrow.aliasing",
+    );
+}
+
+#[test]
+fn test_single_line_match_arm_statements() {
+    let src = r#"
+fn main() -> i32:
+    mut acc = 0
+    loop i in 0..6:
+        match i:
+            0: acc += 1
+            1: acc += 10
+            2: continue
+            4: break
+            _: acc += 100
+        acc += 2
+    # i=0: +1 +2 = 3
+    # i=1: +10 +2 = 15
+    # i=2: continue (skips +2)
+    # i=3: +100 +2 = 117
+    # i=4: break
+    v = match acc:
+        117: 42
+        _: return -1
+    return acc + v
+"#;
+    verify_differential_i32(src, 159);
+}
+
+#[test]
+fn test_unsafe_expr_and_uninit() {
+    let mut native_opts = CompileOptions::default();
+    native_opts.profile = CompileProfile::Native;
+
+    // 1. `unsafe: uninit()` for fixed-size array and Copy struct (zero-cost stack slot).
+    let src = r#"
+struct Pair:
+    a: i32
+    b: i32
+
+fn main() -> i32:
+    mut buf: [i32, 8] = unsafe: uninit()
+    loop i in 0..8:
+        buf[i] = i * 3
+    mut p: Pair = unsafe: uninit()
+    p.a = buf[4]
+    p.b = buf[7]
+    # Also test multi-line `unsafe:` block expression
+    x = unsafe:
+        y = p.a + p.b
+        y + 1
+    return x
+"#;
+    let res = run_jit_i32(src, native_opts.clone()).expect("JIT unsafe: uninit()");
+    assert_eq!(res, 34); // 12 + 21 + 1
+
+    // 2. `uninit()` outside `unsafe:` is rejected.
+    expect_error_rule_with_profile(
+        "fn main() -> i32:\n    mut buf: [i32, 4] = uninit()\n    return 0\n",
+        "ffi.ptr.quarantine",
+        CompileProfile::Native,
+    );
+
+    // 3. `uninit()` on non-Copy / affine type is rejected.
+    expect_error_rule_with_profile(
+        "fn main() -> i32:\n    mut v: Vec[i32] = unsafe: uninit()\n    return 0\n",
+        "ffi.ptr.quarantine",
+        CompileProfile::Native,
+    );
+
+    // 4. `unsafe:` expression is forbidden in `sandbox` profile.
+    expect_error_rule_with_profile(
+        "fn main() -> i32:\n    mut buf: [i32, 4] = unsafe: uninit()\n    return 0\n",
+        "ffi.profiles",
+        CompileProfile::Sandbox,
+    );
+}
+
+#[test]
+fn test_tuple_return_forwarding() {
+    let src = r#"
+struct Rect:
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+
+fn split_inner(r: Rect, at: i32) -> (Rect, Rect):
+    return Rect(r.x, r.y, at, r.h), Rect(r.x + at, r.y, r.w - at, r.h)
+
+fn split_outer(r: Rect, at: i32) -> (Rect, Rect):
+    return split_inner(r, at)
+
+fn main() -> i32:
+    a, b = split_outer(Rect(0, 0, 100, 50), 30)
+    return a.w + b.x + b.w
+"#;
+    verify_differential_i32(src, 130);
+}

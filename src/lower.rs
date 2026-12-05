@@ -5785,6 +5785,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ExprKind::OrReturn(inner, ov) => self.lower_error_prop(*inner, *ov, ty),
             ExprKind::OrElse(inner, fallback) => self.lower_or_else(*inner, *fallback, ty),
             ExprKind::OrElseBlock(inner, stmts) => self.lower_or_else_block(*inner, *stmts, ty),
+            ExprKind::Unsafe { body } => {
+                let body = *body;
+                if body.len == 1 {
+                    let sid = self.ast.stmt_ids[body.start as usize];
+                    if let StmtKind::Expr(e) = self.ast.stmt(sid).kind {
+                        self.pending_dest = dest;
+                        return self.lower_expr(e);
+                    }
+                }
+                self.lower_block(body, false).unwrap_or(ValueId::NONE)
+            }
             ExprKind::If {
                 cond,
                 then_stmts,
@@ -8720,6 +8731,27 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 let val_expr = self.ast.call_args[args.start as usize].expr;
                 self.lower_array_repeat(val_expr, arr_ty, dest)
+            }
+            ResolvedCall::Uninit(uninit_ty) => {
+                if self.typed.is_scalar_ir(self.index, uninit_ty) {
+                    match lower_scalar_type(self.index, uninit_ty) {
+                        IrType::F32 => self.ir.push_inst(self.cur_bb, IrType::F32, Op::ConstFloat(0)),
+                        IrType::F64 => self.ir.push_inst(self.cur_bb, IrType::F64, Op::ConstFloat(0)),
+                        scalar_ty => self.ir.push_inst(self.cur_bb, scalar_ty, Op::ConstInt(0)),
+                    }
+                } else if let Some((dp, dt)) = dest {
+                    if dt == uninit_ty {
+                        dp
+                    } else {
+                        let m = self.tmeta(uninit_ty);
+                        let slot = self.ir.new_slot(m.size.max(1), m.align);
+                        self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+                    }
+                } else {
+                    let m = self.tmeta(uninit_ty);
+                    let slot = self.ir.new_slot(m.size.max(1), m.align);
+                    self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+                }
             }
             ResolvedCall::SimdStreamFence => {
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::StoreFence);
@@ -13385,6 +13417,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ExprKind::OrElseBlock(a, stmts) => {
                 self.collect_expr_locals(*a, out);
                 self.collect_stmts_locals(*stmts, out);
+            }
+            ExprKind::Unsafe { body } => {
+                self.collect_stmts_locals(*body, out);
             }
             ExprKind::OrReturn(a, ov) => {
                 self.collect_expr_locals(*a, out);

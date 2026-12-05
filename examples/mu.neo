@@ -88,7 +88,7 @@ struct Song:
 
 struct AppState:
     sidebar_active: bool = true
-    selected_mode: i32 = Mode.Queue as i32
+    selected_mode: Mode = Mode.Queue
     selected_artist: i32 = 2
     artist_scroll: Scroll = Scroll(..default)
     library_scroll: Scroll = Scroll(..default)
@@ -292,6 +292,15 @@ fn queue_prev(mut app: AppState, queue: [i32], songs: Table[Song]):
     app.duration = songs.duration[sid]
     app.playing = true
 
+fn tick_playback(mut app: AppState, queue: [i32], songs: Table[Song], dt: f32):
+    if !app.playing: return
+    app.elapsed += dt
+    if app.elapsed < app.duration: return
+    if app.repeat:
+        app.elapsed = 0.0
+    else:
+        queue_next(app, queue, songs)
+
 # ------------------------------------------------------------------------------
 # Views (Declarative flow_* / scroll / rect / text / circle)
 # ------------------------------------------------------------------------------
@@ -304,8 +313,9 @@ fn draw_rail(mut ui: Ui, mut app: AppState, bounds: Rect):
 
         ui.gap(6.0)
 
-        loop m in 0..4:
-            if icon(ui, (Icon.Library as i32) + m).style(rail_btn).is_selected(app.selected_mode == m).clicked:
+        modes: [Mode, 4] = [Mode.Library, Mode.Queue, Mode.Playlist, Mode.Settings]
+        loop m in modes:
+            if icon(ui, (Icon.Library as i32) + (m as i32)).style(rail_btn).is_selected(app.selected_mode == m).clicked:
                 app.selected_mode = m
 
         ui.gap(10.0)
@@ -323,18 +333,19 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                 app.sidebar_active = false
 
         with ui.flow_down().gap(2.0).padlr(8.0).w(FILL):
-            loop m in 0..4:
+            modes: [Mode, 4] = [Mode.Library, Mode.Queue, Mode.Playlist, Mode.Settings]
+            loop m in modes:
                 sel = app.selected_mode == m
                 label = match m:
-                    0: "Library"
-                    1: "Queue"
-                    2: "Playlist"
-                    _: "Settings"
+                    Mode.Library: "Library"
+                    Mode.Queue: "Queue"
+                    Mode.Playlist: "Playlist"
+                    Mode.Settings: "Settings"
                 num = match m:
-                    0: "1"
-                    1: "2"
-                    2: "3"
-                    _: "4"
+                    Mode.Library: "1"
+                    Mode.Queue: "2"
+                    Mode.Playlist: "3"
+                    Mode.Settings: "4"
                 with ui.flow_right().style(nav_row).is_selected(sel):
                     ui.text(label).fg(if sel: TEXT else: TEXT_TERTIARY)
                     ui.text(num).fg(if sel: TEXT_MUTED else: TEXT_FAINT).w(FILL).content_align(Align.End)
@@ -344,9 +355,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
 
         ui.rect().h(1.0).w(FILL).bg(BORDER_DIM)
 
-        cols = ui.split_h(-30.0)
-        artist_r = cols.a
-        alpha_r = cols.b
+        artist_r, alpha_r = ui.split_h(-30.0)
 
         with ui.scroll(app.artist_scroll).bounds(artist_r).padlr(8.0):
             mut last_letter = ""
@@ -357,7 +366,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                     ui.text(ltr).h(28.0).padlr(12.0).fg(TEXT_MUTED)
                 if ui.text(artists.name[i]).style(artist_row).is_selected(app.selected_artist == i).clicked:
                     app.selected_artist = i
-                    app.selected_mode = Mode.Library as i32
+                    app.selected_mode = Mode.Library
                     scroll_jump(app.library_scroll, 0.0)
 
         max_artist_scroll = ui.last_scroll.max_scroll
@@ -550,9 +559,9 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
                     with ui.flow_right().rad(8.0).gap(12.0).w(-36.0).h(ROW_HEIGHT).padlr(12.0).bg(row_bg).hover(row_hov).children_align(Align.Center):
                         ui.text(songs.track_str[sid]).w(20.0).fg(if is_play: ACCENT else: TEXT_FAINT)
                         artwork(ui, 36.0, 4.0, songs.art_color[sid], songs.art_accent[sid])
-                        cols = split_hs3(ui.current_frame_bounds(), 0.48, 0.38, 0.14)
-                        ui.text(songs.title[sid]).w(cols.a.w).fg(TEXT).clip(true)
-                        ui.text(songs.artist_album[sid]).w(cols.b.w).fg(TEXT_TERTIARY).clip(true)
+                        title_r, meta_r, _ = split_hs3(ui.current_frame_bounds(), 0.48, 0.38, 0.14)
+                        ui.text(songs.title[sid]).w(title_r.w).fg(TEXT).clip(true)
+                        ui.text(songs.artist_album[sid]).w(meta_r.w).fg(TEXT_TERTIARY).clip(true)
                         ui.text(songs.dur_str[sid]).w(FILL).fg(TEXT_MUTED).content_align(Align.End)
                     row_st = ui.last
 
@@ -575,10 +584,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
 
 fn draw_controls(mut ui: Ui, mut app: AppState, queue: [i32], songs: Table[Song], bounds: Rect):
     paint_rect(ui, bounds).bg(SIDEBAR).border(BORDER_DIM).border_sides(BorderSide.Top)
-    parts = split_hs3(bounds, 0.28, 0.44, 0.28)
-    info_r = parts.a
-    center_r = parts.b
-    extras_r = parts.c
+    info_r, center_r, extras_r = split_hs3(bounds, 0.28, 0.44, 0.28)
 
     if app.playing_song >= 0 && app.playing_song < (songs.count as i32):
         sid = app.playing_song
@@ -683,15 +689,15 @@ fn load_mu_font(mut ui: Ui):
         if ui.load_font(path):
             return
 
-fn main() -> i32:
+fn main():
     mut artists = Table[Artist](cap: 32)
     mut albums = Table[Album](cap: 64)
     mut songs = Table[Song](cap: 256)
     seed_library(artists, albums, songs)
 
-    mut queue: [i32, 64] = splat(0)
-    mut app = AppState(..default)
-    load_artist_queue(app, queue.as_mut_slice(), artists, 2)
+    mut queue: [i32, 64] = unsafe: uninit()
+    mut app = AppState()
+    load_artist_queue(app, queue, artists, app.selected_artist)
     app.playing_song = queue[0]
     app.duration = songs.duration[app.playing_song]
 
@@ -699,75 +705,52 @@ fn main() -> i32:
     load_mu_font(ui)
 
     loop ui.window.is_open():
-        if app.playing:
-            app.elapsed += ui.dt
-            if app.elapsed >= app.duration:
-                if app.repeat:
-                    app.elapsed = 0.0
-                else:
-                    queue_next(app, queue.as_slice(), songs)
+        tick_playback(app, queue, songs, ui.dt)
 
-        if ui.window.is_key_pressed(KeyCode.Escape):
-            ui.window.close()
+        loop key in ui.window.pressed_keys():
+            match key:
+                KeyCode.Escape: ui.window.close()
+                KeyCode.Tab: app.sidebar_active = !app.sidebar_active
+                KeyCode.Num1: app.selected_mode = Mode.Library
+                KeyCode.Num2: app.selected_mode = Mode.Queue
+                KeyCode.Num3: app.selected_mode = Mode.Playlist
+                KeyCode.Num4: app.selected_mode = Mode.Settings
+                KeyCode.Space: app.playing = !app.playing
+                KeyCode.W: app.volume = (app.volume + 5).min(100)
+                KeyCode.S: app.volume = (app.volume - 5).max(0)
+                KeyCode.A: queue_prev(app, queue, songs)
+                KeyCode.D: queue_next(app, queue, songs)
+                KeyCode.Q: app.elapsed = (app.elapsed - 10.0).max(0.0)
+                KeyCode.E: app.elapsed = (app.elapsed + 10.0).min(app.duration)
+                _: continue
+
+        if !ui.window.is_open():
             break
 
-        if ui.window.is_key_pressed(KeyCode.Tab):
-            app.sidebar_active = !app.sidebar_active
-        if ui.window.is_key_pressed(KeyCode.Num1):
-            app.selected_mode = Mode.Library as i32
-        if ui.window.is_key_pressed(KeyCode.Num2):
-            app.selected_mode = Mode.Queue as i32
-        if ui.window.is_key_pressed(KeyCode.Num3):
-            app.selected_mode = Mode.Playlist as i32
-        if ui.window.is_key_pressed(KeyCode.Num4):
-            app.selected_mode = Mode.Settings as i32
-        if ui.window.is_key_pressed(KeyCode.Space):
-            app.playing = !app.playing
-        if ui.window.is_key_pressed(KeyCode.W):
-            app.volume = (app.volume + 5).min(100)
-        if ui.window.is_key_pressed(KeyCode.S):
-            app.volume = (app.volume - 5).max(0)
-        if ui.window.is_key_pressed(KeyCode.A):
-            queue_prev(app, queue.as_slice(), songs)
-        if ui.window.is_key_pressed(KeyCode.D):
-            queue_next(app, queue.as_slice(), songs)
-        if ui.window.is_key_pressed(KeyCode.Q):
-            app.elapsed = (app.elapsed - 10.0).max(0.0)
-        if ui.window.is_key_pressed(KeyCode.E):
-            app.elapsed = (app.elapsed + 10.0).min(app.duration)
-
         with ui.flow_down().bg(BODY):
-            sb_target: f32 = if app.sidebar_active: 280.0 else: 56.0
-            sb_w = ui.animate_f32(ANIM_SIDEBAR, sb_target, 0.15, Ease.OutCubic)
-            main_split = ui.split_h(sb_w)
-            sb_r = main_split.a
-            right_r = main_split.b
+            sb_w = ui.animate_f32(ANIM_SIDEBAR, if app.sidebar_active: 280.0 else: 56.0, 0.15, Ease.OutCubic)
+            sb_r, right_r = ui.split_h(sb_w)
 
             if sb_w > 168.0:
                 draw_sidebar(ui, app, artists, sb_r)
             else:
                 draw_rail(ui, app, sb_r)
 
-            right_split = split_rect_v(right_r, -84.0)
-            body_r = right_split.a
-            con_r = right_split.b
+            body_r, con_r = right_r.split_rect_v(-84.0)
 
-            if app.selected_mode == (Mode.Library as i32):
-                draw_library(ui, app, queue.as_mut_slice(), artists, albums, songs, body_r)
-            else if app.selected_mode == (Mode.Queue as i32):
-                draw_queue(ui, app, queue.as_mut_slice(), artists, songs, body_r)
-            else if app.selected_mode == (Mode.Playlist as i32):
-                draw_placeholder_page(ui, "Playlist", body_r)
-            else:
-                draw_settings_page(ui, body_r)
+            match app.selected_mode:
+                Mode.Library: draw_library(ui, app, queue, artists, albums, songs, body_r)
+                Mode.Queue: draw_queue(ui, app, queue, artists, songs, body_r)
+                Mode.Playlist: draw_placeholder_page(ui, "Playlist", body_r)
+                Mode.Settings: draw_settings_page(ui, body_r)
 
-            draw_controls(ui, app, queue.as_slice(), songs, con_r)
+            draw_controls(ui, app, queue, songs, con_r)
 
         ui.draw()
 
         if app.playing:
-            bar_w_w = ((ui.window.width() as f32) * 0.44 - 120.0).max(80.0)
-            bar_px = (bar_w_w * (ui.window.scale_factor() as f32)).max(1.0)
+            bar_w = ((ui.window.width() as f32) * 0.44 - 120.0).max(80.0)
+            bar_px = (bar_w * (ui.window.scale_factor() as f32)).max(1.0)
             dur = app.duration.max(0.001)
             cur_px = ((app.elapsed / dur) * bar_px) as i32
             next_px_dt = (((cur_px + 1) as f32) * (dur / bar_px)) - app.elapsed
@@ -776,5 +759,3 @@ fn main() -> i32:
             ui.wait().timeout_ms(wait_ms)
         else:
             ui.wait()
-
-    return 0
