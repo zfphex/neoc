@@ -92,6 +92,7 @@ struct FontRenderer:
     subpixel_mode: i32 = 0
     gamma_correct: bool = true
     contrast: f32 = 0.18
+    atlas_contrast: f32 = 0.18
 
 @inline(always)
 fn floor_i32(x: f32) -> i32:
@@ -171,14 +172,13 @@ fn fir5_row_simd(raw: [f32], mut out: mut [f32], raw_off: i32, out_off: i32, len
 # ------------------------------------------------------------------------------
 
 # ClearType RGB subpixel blend in linear light (gamma 2.0 via x*x and hardware VSqrt)
-fn blit_glyph_rgb_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r_lin: f32, fg_g_lin: f32, fg_b_lin: f32, fg_a: f32, contrast: f32):
+fn blit_glyph_rgb_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r_lin: f32, fg_g_lin: f32, fg_b_lin: f32, fg_a: f32):
     inv255: f32 = 1.0 / 255.0
+    cov_scale: f32 = fg_a * inv255
     mask255: u32 = 255
     sh16: u32 = 16
     sh8: u32 = 8
     alpha_ff: u32 = 0xFF000000
-    one: f32 = 1.0
-    zero: f32 = 0.0
     s255: f32 = 255.0
     half: f32 = 0.5
     mut fb_off = fb_base
@@ -188,13 +188,9 @@ fn blit_glyph_rgb_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, at
             cov_px = atlas[at_off + x]
             bg_px = fb[fb_off + x]
 
-            cr0 = (((cov_px >> sh16) & mask255) as f32) * inv255
-            cg0 = (((cov_px >> sh8) & mask255) as f32) * inv255
-            cb0 = ((cov_px & mask255) as f32) * inv255
-
-            cr = fma(contrast, cr0 * (one - cr0), cr0) * fg_a
-            cg = fma(contrast, cg0 * (one - cg0), cg0) * fg_a
-            cb = fma(contrast, cb0 * (one - cb0), cb0) * fg_a
+            cr = (((cov_px >> sh16) & mask255) as f32) * cov_scale
+            cg = (((cov_px >> sh8) & mask255) as f32) * cov_scale
+            cb = ((cov_px & mask255) as f32) * cov_scale
 
             br = (((bg_px >> sh16) & mask255) as f32) * inv255
             bg = (((bg_px >> sh8) & mask255) as f32) * inv255
@@ -208,23 +204,22 @@ fn blit_glyph_rgb_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, at
             og_lin = fma(fg_g_lin - bg_lin, cg, bg_lin)
             ob_lin = fma(fg_b_lin - bb_lin, cb, bb_lin)
 
-            or_u = (fma(sqrt(or_lin), s255, half)).clamp(zero, s255) as u32
-            og_u = (fma(sqrt(og_lin), s255, half)).clamp(zero, s255) as u32
-            ob_u = (fma(sqrt(ob_lin), s255, half)).clamp(zero, s255) as u32
+            or_u = fma(sqrt(or_lin), s255, half) as u32
+            og_u = fma(sqrt(og_lin), s255, half) as u32
+            ob_u = fma(sqrt(ob_lin), s255, half) as u32
 
             fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
         fb_off += fb_stride
         at_off += at_stride
 
 # ClearType BGR subpixel blend (swaps R and B subpixel coverage for BGR panels)
-fn blit_glyph_bgr_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r_lin: f32, fg_g_lin: f32, fg_b_lin: f32, fg_a: f32, contrast: f32):
+fn blit_glyph_bgr_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r_lin: f32, fg_g_lin: f32, fg_b_lin: f32, fg_a: f32):
     inv255: f32 = 1.0 / 255.0
+    cov_scale: f32 = fg_a * inv255
     mask255: u32 = 255
     sh16: u32 = 16
     sh8: u32 = 8
     alpha_ff: u32 = 0xFF000000
-    one: f32 = 1.0
-    zero: f32 = 0.0
     s255: f32 = 255.0
     half: f32 = 0.5
     mut fb_off = fb_base
@@ -234,13 +229,9 @@ fn blit_glyph_bgr_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, at
             cov_px = atlas[at_off + x]
             bg_px = fb[fb_off + x]
 
-            cr0 = ((cov_px & mask255) as f32) * inv255
-            cg0 = (((cov_px >> sh8) & mask255) as f32) * inv255
-            cb0 = (((cov_px >> sh16) & mask255) as f32) * inv255
-
-            cr = fma(contrast, cr0 * (one - cr0), cr0) * fg_a
-            cg = fma(contrast, cg0 * (one - cg0), cg0) * fg_a
-            cb = fma(contrast, cb0 * (one - cb0), cb0) * fg_a
+            cr = ((cov_px & mask255) as f32) * cov_scale
+            cg = (((cov_px >> sh8) & mask255) as f32) * cov_scale
+            cb = (((cov_px >> sh16) & mask255) as f32) * cov_scale
 
             br = (((bg_px >> sh16) & mask255) as f32) * inv255
             bg = (((bg_px >> sh8) & mask255) as f32) * inv255
@@ -254,24 +245,23 @@ fn blit_glyph_bgr_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, at
             og_lin = fma(fg_g_lin - bg_lin, cg, bg_lin)
             ob_lin = fma(fg_b_lin - bb_lin, cb, bb_lin)
 
-            or_u = (fma(sqrt(or_lin), s255, half)).clamp(zero, s255) as u32
-            og_u = (fma(sqrt(og_lin), s255, half)).clamp(zero, s255) as u32
-            ob_u = (fma(sqrt(ob_lin), s255, half)).clamp(zero, s255) as u32
+            or_u = fma(sqrt(or_lin), s255, half) as u32
+            og_u = fma(sqrt(og_lin), s255, half) as u32
+            ob_u = fma(sqrt(ob_lin), s255, half) as u32
 
             fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
         fb_off += fb_stride
         at_off += at_stride
 
 # Grayscale AA blend in linear light (averages the 3 subpixels)
-fn blit_glyph_gray_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r_lin: f32, fg_g_lin: f32, fg_b_lin: f32, fg_a: f32, contrast: f32):
+fn blit_glyph_gray_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r_lin: f32, fg_g_lin: f32, fg_b_lin: f32, fg_a: f32):
     inv765: f32 = 1.0 / 765.0
+    cov_scale: f32 = fg_a * inv765
     inv255: f32 = 1.0 / 255.0
     mask255: u32 = 255
     sh16: u32 = 16
     sh8: u32 = 8
     alpha_ff: u32 = 0xFF000000
-    one: f32 = 1.0
-    zero: f32 = 0.0
     s255: f32 = 255.0
     half: f32 = 0.5
     mut fb_off = fb_base
@@ -282,8 +272,7 @@ fn blit_glyph_gray_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, a
             bg_px = fb[fb_off + x]
 
             c_sum = (((cov_px >> sh16) & mask255) + ((cov_px >> sh8) & mask255) + (cov_px & mask255)) as f32
-            c0 = c_sum * inv765
-            c = fma(contrast, c0 * (one - c0), c0) * fg_a
+            c = c_sum * cov_scale
 
             br = (((bg_px >> sh16) & mask255) as f32) * inv255
             bg = (((bg_px >> sh8) & mask255) as f32) * inv255
@@ -297,24 +286,21 @@ fn blit_glyph_gray_gamma_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, a
             og_lin = fma(fg_g_lin - bg_lin, c, bg_lin)
             ob_lin = fma(fg_b_lin - bb_lin, c, bb_lin)
 
-            or_u = (fma(sqrt(or_lin), s255, half)).clamp(zero, s255) as u32
-            og_u = (fma(sqrt(og_lin), s255, half)).clamp(zero, s255) as u32
-            ob_u = (fma(sqrt(ob_lin), s255, half)).clamp(zero, s255) as u32
+            or_u = fma(sqrt(or_lin), s255, half) as u32
+            og_u = fma(sqrt(og_lin), s255, half) as u32
+            ob_u = fma(sqrt(ob_lin), s255, half) as u32
 
             fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
         fb_off += fb_stride
         at_off += at_stride
 
 # Naive sRGB-space RGB subpixel blend
-fn blit_glyph_rgb_srgb_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r: f32, fg_g: f32, fg_b: f32, fg_a: f32, contrast: f32):
-    inv255: f32 = 1.0 / 255.0
+fn blit_glyph_rgb_srgb_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r: f32, fg_g: f32, fg_b: f32, fg_a: f32):
+    cov_scale: f32 = fg_a * (1.0 / 255.0)
     mask255: u32 = 255
     sh16: u32 = 16
     sh8: u32 = 8
     alpha_ff: u32 = 0xFF000000
-    one: f32 = 1.0
-    zero: f32 = 0.0
-    s255: f32 = 255.0
     half: f32 = 0.5
     mut fb_off = fb_base
     mut at_off = at_base
@@ -323,36 +309,29 @@ fn blit_glyph_rgb_srgb_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atl
             cov_px = atlas[at_off + x]
             bg_px = fb[fb_off + x]
 
-            cr0 = (((cov_px >> sh16) & mask255) as f32) * inv255
-            cg0 = (((cov_px >> sh8) & mask255) as f32) * inv255
-            cb0 = ((cov_px & mask255) as f32) * inv255
-
-            cr = fma(contrast, cr0 * (one - cr0), cr0) * fg_a
-            cg = fma(contrast, cg0 * (one - cg0), cg0) * fg_a
-            cb = fma(contrast, cb0 * (one - cb0), cb0) * fg_a
+            cr = (((cov_px >> sh16) & mask255) as f32) * cov_scale
+            cg = (((cov_px >> sh8) & mask255) as f32) * cov_scale
+            cb = ((cov_px & mask255) as f32) * cov_scale
 
             br = ((bg_px >> sh16) & mask255) as f32
             bg = ((bg_px >> sh8) & mask255) as f32
             bb = (bg_px & mask255) as f32
 
-            or_u = (fma(fg_r - br, cr, br) + half).clamp(zero, s255) as u32
-            og_u = (fma(fg_g - bg, cg, bg) + half).clamp(zero, s255) as u32
-            ob_u = (fma(fg_b - bb, cb, bb) + half).clamp(zero, s255) as u32
+            or_u = (fma(fg_r - br, cr, br) + half) as u32
+            og_u = (fma(fg_g - bg, cg, bg) + half) as u32
+            ob_u = (fma(fg_b - bb, cb, bb) + half) as u32
 
             fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
         fb_off += fb_stride
         at_off += at_stride
 
 # Naive sRGB-space BGR subpixel blend
-fn blit_glyph_bgr_srgb_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r: f32, fg_g: f32, fg_b: f32, fg_a: f32, contrast: f32):
-    inv255: f32 = 1.0 / 255.0
+fn blit_glyph_bgr_srgb_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r: f32, fg_g: f32, fg_b: f32, fg_a: f32):
+    cov_scale: f32 = fg_a * (1.0 / 255.0)
     mask255: u32 = 255
     sh16: u32 = 16
     sh8: u32 = 8
     alpha_ff: u32 = 0xFF000000
-    one: f32 = 1.0
-    zero: f32 = 0.0
-    s255: f32 = 255.0
     half: f32 = 0.5
     mut fb_off = fb_base
     mut at_off = at_base
@@ -361,36 +340,29 @@ fn blit_glyph_bgr_srgb_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atl
             cov_px = atlas[at_off + x]
             bg_px = fb[fb_off + x]
 
-            cr0 = ((cov_px & mask255) as f32) * inv255
-            cg0 = (((cov_px >> sh8) & mask255) as f32) * inv255
-            cb0 = (((cov_px >> sh16) & mask255) as f32) * inv255
-
-            cr = fma(contrast, cr0 * (one - cr0), cr0) * fg_a
-            cg = fma(contrast, cg0 * (one - cg0), cg0) * fg_a
-            cb = fma(contrast, cb0 * (one - cb0), cb0) * fg_a
+            cr = ((cov_px & mask255) as f32) * cov_scale
+            cg = (((cov_px >> sh8) & mask255) as f32) * cov_scale
+            cb = (((cov_px >> sh16) & mask255) as f32) * cov_scale
 
             br = ((bg_px >> sh16) & mask255) as f32
             bg = ((bg_px >> sh8) & mask255) as f32
             bb = (bg_px & mask255) as f32
 
-            or_u = (fma(fg_r - br, cr, br) + half).clamp(zero, s255) as u32
-            og_u = (fma(fg_g - bg, cg, bg) + half).clamp(zero, s255) as u32
-            ob_u = (fma(fg_b - bb, cb, bb) + half).clamp(zero, s255) as u32
+            or_u = (fma(fg_r - br, cr, br) + half) as u32
+            og_u = (fma(fg_g - bg, cg, bg) + half) as u32
+            ob_u = (fma(fg_b - bb, cb, bb) + half) as u32
 
             fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
         fb_off += fb_stride
         at_off += at_stride
 
 # Naive sRGB-space grayscale AA blend
-fn blit_glyph_gray_srgb_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r: f32, fg_g: f32, fg_b: f32, fg_a: f32, contrast: f32):
-    inv765: f32 = 1.0 / 765.0
+fn blit_glyph_gray_srgb_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, atlas: [u32], at_base: i32, at_stride: i32, span_w: i32, rows: i32, fg_r: f32, fg_g: f32, fg_b: f32, fg_a: f32):
+    cov_scale: f32 = fg_a * (1.0 / 765.0)
     mask255: u32 = 255
     sh16: u32 = 16
     sh8: u32 = 8
     alpha_ff: u32 = 0xFF000000
-    one: f32 = 1.0
-    zero: f32 = 0.0
-    s255: f32 = 255.0
     half: f32 = 0.5
     mut fb_off = fb_base
     mut at_off = at_base
@@ -400,16 +372,15 @@ fn blit_glyph_gray_srgb_simd(mut fb: mut [u32], fb_base: i32, fb_stride: i32, at
             bg_px = fb[fb_off + x]
 
             c_sum = (((cov_px >> sh16) & mask255) + ((cov_px >> sh8) & mask255) + (cov_px & mask255)) as f32
-            c0 = c_sum * inv765
-            c = fma(contrast, c0 * (one - c0), c0) * fg_a
+            c = c_sum * cov_scale
 
             br = ((bg_px >> sh16) & mask255) as f32
             bg = ((bg_px >> sh8) & mask255) as f32
             bb = (bg_px & mask255) as f32
 
-            or_u = (fma(fg_r - br, c, br) + half).clamp(zero, s255) as u32
-            og_u = (fma(fg_g - bg, c, bg) + half).clamp(zero, s255) as u32
-            ob_u = (fma(fg_b - bb, c, bb) + half).clamp(zero, s255) as u32
+            or_u = (fma(fg_r - br, c, br) + half) as u32
+            og_u = (fma(fg_g - bg, c, bg) + half) as u32
+            ob_u = (fma(fg_b - bb, c, bb) + half) as u32
 
             fb[fb_off + x] = alpha_ff | (or_u << sh16) | (og_u << sh8) | ob_u
         fb_off += fb_stride
@@ -428,14 +399,13 @@ fn font_blit_glyph(r: FontRenderer, mut dst: mut [u32], dst_base: i32, dst_strid
     fg_g = ((color >> 8) & 255) as f32
     fg_b = (color & 255) as f32
     mode = r.subpixel_mode
-    contrast = r.contrast
     if !r.gamma_correct:
         if mode == SUBPIXEL_RGB:
-            blit_glyph_rgb_srgb_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a, contrast)
+            blit_glyph_rgb_srgb_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a)
         else if mode == SUBPIXEL_BGR:
-            blit_glyph_bgr_srgb_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a, contrast)
+            blit_glyph_bgr_srgb_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a)
         else:
-            blit_glyph_gray_srgb_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a, contrast)
+            blit_glyph_gray_srgb_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a)
     else:
         fr_n = fg_r * inv255
         fg_n = fg_g * inv255
@@ -444,11 +414,11 @@ fn font_blit_glyph(r: FontRenderer, mut dst: mut [u32], dst_base: i32, dst_strid
         fg_lin = fg_n * fg_n
         fb_lin = fb_n * fb_n
         if mode == SUBPIXEL_RGB:
-            blit_glyph_rgb_gamma_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a, contrast)
+            blit_glyph_rgb_gamma_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a)
         else if mode == SUBPIXEL_BGR:
-            blit_glyph_bgr_gamma_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a, contrast)
+            blit_glyph_bgr_gamma_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a)
         else:
-            blit_glyph_gray_gamma_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a, contrast)
+            blit_glyph_gray_gamma_simd(dst, dst_base, dst_stride, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a)
 
 # ------------------------------------------------------------------------------
 # 3. Renderer Lifecycle, Atlas Cache & Glyph Rasterizer
@@ -633,6 +603,9 @@ fn ensure_i32_len(mut v: Vec[i32], needed: i32):
 
 # Rasterize a single glyph at (px_size, subpixel phase) into the atlas and return its table index
 fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, phase: i32) -> i32:
+    if r.atlas_contrast != r.contrast:
+        font_renderer_reset_atlas(r)
+        r.atlas_contrast = r.contrast
     key = glyph_cache_key(gid, size_q, phase)
     existing = cache_lookup(r, key)
     if existing >= 0:
@@ -869,11 +842,15 @@ fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, pha
         clamp_cov_row_simd(r.cov_raw.as_mut_slice(), SUBPIXEL_PAD, sub_w)
         fir5_row_simd(r.cov_raw.as_slice(), r.cov_fir.as_mut_slice(), SUBPIXEL_PAD, SUBPIXEL_PAD, sub_w)
         dst_base = (ay + row) * ATLAS_W + ax
+        c_boost = r.contrast
         loop px in 0..gw:
             s_i = SUBPIXEL_PAD + px * 3
-            cr_u = (r.cov_fir[s_i] * 255.0 + 0.5) as u32
-            cg_u = (r.cov_fir[s_i + 1] * 255.0 + 0.5) as u32
-            cb_u = (r.cov_fir[s_i + 2] * 255.0 + 0.5) as u32
+            r0 = r.cov_fir[s_i]
+            g0 = r.cov_fir[s_i + 1]
+            b0 = r.cov_fir[s_i + 2]
+            cr_u = (fma(c_boost, r0 * (1.0 - r0), r0).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+            cg_u = (fma(c_boost, g0 * (1.0 - g0), g0).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+            cb_u = (fma(c_boost, b0 * (1.0 - b0), b0).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
             r.atlas[dst_base + px] = (cr_u << 16) | (cg_u << 8) | cb_u
 
     idx = r.glyphs.push(AtlasGlyph(
@@ -988,7 +965,6 @@ fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
         return
     mode = r.subpixel_mode
     use_gamma = r.gamma_correct
-    contrast = r.contrast
     inv255: f32 = 1.0 / 255.0
 
     mut last_col: u32 = r.draws.color[0] ^ 1
@@ -1034,14 +1010,14 @@ fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
 
         if !use_gamma:
             if mode == SUBPIXEL_RGB:
-                blit_glyph_rgb_srgb_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a, contrast)
+                blit_glyph_rgb_srgb_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a)
             else if mode == SUBPIXEL_BGR:
-                blit_glyph_bgr_srgb_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a, contrast)
+                blit_glyph_bgr_srgb_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a)
             else:
-                blit_glyph_gray_srgb_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a, contrast)
+                blit_glyph_gray_srgb_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fg_r, fg_g, fg_b, fg_a)
         else if mode == SUBPIXEL_RGB:
-            blit_glyph_rgb_gamma_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a, contrast)
+            blit_glyph_rgb_gamma_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a)
         else if mode == SUBPIXEL_BGR:
-            blit_glyph_bgr_gamma_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a, contrast)
+            blit_glyph_bgr_gamma_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a)
         else:
-            blit_glyph_gray_gamma_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a, contrast)
+            blit_glyph_gray_gamma_simd(fb, fb_base, fb_w, r.atlas.as_slice(), at_base, ATLAS_W, span_w, rows, fr_lin, fg_lin, fb_lin, fg_a)

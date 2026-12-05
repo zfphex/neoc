@@ -28,10 +28,15 @@ impl Default for CseSlot {
     }
 }
 
+const CK_NONE: u8 = 0;
+const CK_INT: u8 = 1;
+const CK_FLOAT: u8 = 2;
+
 #[derive(Debug)]
 pub struct OptScratch {
-    const_ints: Vec<Option<i64>>,
-    replacements: Vec<Option<ValueId>>,
+    const_kind: Vec<u8>,
+    const_vals: Vec<u64>,
+    replacements: Vec<ValueId>,
     use_counts: Vec<u32>,
     /// Generation-stamped L1-hot fixed open-addressed CSE table (12 KB).
     /// Clearing between basic blocks is a single `cse_gen += 1` (zero memset!).
@@ -56,7 +61,8 @@ pub struct OptScratch {
 impl Default for OptScratch {
     fn default() -> Self {
         Self {
-            const_ints: Vec::new(),
+            const_kind: Vec::new(),
+            const_vals: Vec::new(),
             replacements: Vec::new(),
             use_counts: Vec::new(),
             cse_table: vec![CseSlot::default(); CSE_TABLE_SIZE],
@@ -84,7 +90,8 @@ impl OptScratch {
     }
 
     pub fn clear(&mut self) {
-        self.const_ints.clear();
+        self.const_kind.clear();
+        self.const_vals.clear();
         self.replacements.clear();
         self.use_counts.clear();
     }
@@ -108,11 +115,11 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
     }
     if cfg.const_fold && cfg.cse {
         // Single fused forward pass doing both constant folding + algebraic simplification + local CSE!
-        pass_const_fold_and_cse(func, scratch);
+        pass_const_fold_impl::<true>(func, scratch);
         debug_verify(func, "const_fold+cse");
     } else {
         if cfg.const_fold {
-            pass_const_fold(func, scratch);
+            pass_const_fold_impl::<false>(func, scratch);
             debug_verify(func, "const_fold");
         }
         if cfg.cse {
@@ -326,7 +333,7 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
     }
 
     scratch.replacements.clear();
-    scratch.replacements.resize(nvals, None);
+    scratch.replacements.resize(nvals, ValueId::NONE);
     scratch.cur_slot_val.clear();
     scratch.cur_slot_val.resize(nslots, ValueId::NONE);
     let mut any_changed = false;
@@ -360,7 +367,7 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
                         && scratch.cur_slot_val[s as usize] != ValueId::NONE
                     {
                         scratch.replacements[inst.dst.0 as usize] =
-                            Some(scratch.cur_slot_val[s as usize]);
+                            scratch.cur_slot_val[s as usize];
                         func.insts[ii].op = Op::Nop;
                         any_changed = true;
                     }
@@ -481,10 +488,10 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                         {
                             if !changed {
                                 scratch.replacements.clear();
-                                scratch.replacements.resize(nvals, None);
+                                scratch.replacements.resize(nvals, ValueId::NONE);
                                 changed = true;
                             }
-                            scratch.replacements[inst.dst.0 as usize] = Some(pv);
+                            scratch.replacements[inst.dst.0 as usize] = pv;
                             func.insts[ii].op = Op::Nop;
                         }
                     }
@@ -574,18 +581,21 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
     }
 }
 
-/// Fused single-sweep Constant Folding + Algebraic Simplification + Local CSE.
-fn pass_const_fold_and_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
+/// Fused single-sweep Constant Folding + Algebraic Simplification + optional Local CSE.
+fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut OptScratch) {
     let nvals = func.value_types.len();
-    scratch.const_ints.clear();
-    scratch.const_ints.resize(nvals, None);
+    scratch.const_kind.clear();
+    scratch.const_kind.resize(nvals, CK_NONE);
+    if scratch.const_vals.len() < nvals {
+        scratch.const_vals.resize(nvals, 0);
+    }
     scratch.replacements.clear();
-    scratch.replacements.resize(nvals, None);
+    scratch.replacements.resize(nvals, ValueId::NONE);
     let mut any_replaced = false;
 
     for bi in 0..func.blocks.len() {
         let range = func.blocks[bi].insts_range();
-        let epoch = scratch.next_cse_gen();
+        let epoch = if DO_CSE { scratch.next_cse_gen() } else { 0 };
         for ii in range {
             let mut op = func.insts[ii].op;
             if any_replaced {
@@ -596,256 +606,744 @@ fn pass_const_fold_and_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
             if dst == ValueId::NONE {
                 continue;
             }
+            let ty = func.insts[ii].ty;
+            let d = dst.0 as usize;
             let folded = match op {
                 Op::ConstInt(c) => {
-                    scratch.const_ints[dst.0 as usize] = Some(c);
+                    scratch.const_kind[d] = CK_INT;
+                    scratch.const_vals[d] = c as u64;
+                    None
+                }
+                Op::ConstFloat(bits) => {
+                    scratch.const_kind[d] = CK_FLOAT;
+                    scratch.const_vals[d] = bits;
                     None
                 }
                 Op::Copy(a) => {
-                    scratch.replacements[dst.0 as usize] = Some(a);
-                    scratch.const_ints[dst.0 as usize] = scratch.const_ints[a.0 as usize];
+                    let ai = a.0 as usize;
+                    scratch.replacements[d] = a;
+                    scratch.const_kind[d] = scratch.const_kind[ai];
+                    scratch.const_vals[d] = scratch.const_vals[ai];
                     any_replaced = true;
                     Some(Op::Nop)
                 }
-                Op::Add(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_add(y))),
-                    (_, Some(0)) => {
-                        scratch.replacements[dst.0 as usize] = Some(a);
+                Op::Add(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        Some(Op::ConstInt(av.wrapping_add(bv)))
+                    } else if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
                         any_replaced = true;
                         Some(Op::Nop)
-                    }
-                    (Some(0), _) => {
-                        scratch.replacements[dst.0 as usize] = Some(b);
+                    } else if ak == CK_INT && av == 0 {
+                        scratch.replacements[d] = b;
                         any_replaced = true;
                         Some(Op::Nop)
+                    } else {
+                        None
                     }
-                    _ => None,
-                },
-                Op::Sub(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_sub(y))),
-                    (_, Some(0)) => {
-                        scratch.replacements[dst.0 as usize] = Some(a);
-                        any_replaced = true;
-                        Some(Op::Nop)
-                    }
-                    _ if a == b => Some(Op::ConstInt(0)),
-                    _ => None,
-                },
-                Op::Mul(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_mul(y))),
-                    (_, Some(0)) | (Some(0), _) => Some(Op::ConstInt(0)),
-                    (_, Some(1)) => {
-                        scratch.replacements[dst.0 as usize] = Some(a);
-                        any_replaced = true;
-                        Some(Op::Nop)
-                    }
-                    (Some(1), _) => {
-                        scratch.replacements[dst.0 as usize] = Some(b);
-                        any_replaced = true;
-                        Some(Op::Nop)
-                    }
-                    _ => None,
-                },
-                Op::SAddTrap(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => {
-                        let r = match func.insts[ii].ty {
-                            IrType::I8 => (x as i8).checked_add(y as i8).map(|v| v as i64),
-                            IrType::I16 => (x as i16).checked_add(y as i16).map(|v| v as i64),
-                            IrType::I32 => (x as i32).checked_add(y as i32).map(|v| v as i64),
-                            _ => x.checked_add(y),
-                        };
-                        r.map(Op::ConstInt)
-                    }
-                    _ => None,
-                },
-                Op::UAddTrap(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => {
-                        let r = match func.insts[ii].ty {
-                            IrType::I8 => (x as u8).checked_add(y as u8).map(|v| v as i64),
-                            IrType::I16 => (x as u16).checked_add(y as u16).map(|v| v as i64),
-                            IrType::I32 => (x as u32).checked_add(y as u32).map(|v| v as i64),
-                            _ => (x as u64).checked_add(y as u64).map(|v| v as i64),
-                        };
-                        r.map(Op::ConstInt)
-                    }
-                    _ => None,
-                },
-                Op::SSubTrap(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => {
-                        let r = match func.insts[ii].ty {
-                            IrType::I8 => (x as i8).checked_sub(y as i8).map(|v| v as i64),
-                            IrType::I16 => (x as i16).checked_sub(y as i16).map(|v| v as i64),
-                            IrType::I32 => (x as i32).checked_sub(y as i32).map(|v| v as i64),
-                            _ => x.checked_sub(y),
-                        };
-                        r.map(Op::ConstInt)
-                    }
-                    _ => None,
-                },
-                Op::USubTrap(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => {
-                        let r = match func.insts[ii].ty {
-                            IrType::I8 => (x as u8).checked_sub(y as u8).map(|v| v as i64),
-                            IrType::I16 => (x as u16).checked_sub(y as u16).map(|v| v as i64),
-                            IrType::I32 => (x as u32).checked_sub(y as u32).map(|v| v as i64),
-                            _ => (x as u64).checked_sub(y as u64).map(|v| v as i64),
-                        };
-                        r.map(Op::ConstInt)
-                    }
-                    _ => None,
-                },
-                Op::SMulTrap(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => {
-                        let r = match func.insts[ii].ty {
-                            IrType::I8 => (x as i8).checked_mul(y as i8).map(|v| v as i64),
-                            IrType::I16 => (x as i16).checked_mul(y as i16).map(|v| v as i64),
-                            IrType::I32 => (x as i32).checked_mul(y as i32).map(|v| v as i64),
-                            _ => x.checked_mul(y),
-                        };
-                        r.map(Op::ConstInt)
-                    }
-                    _ => None,
-                },
-                Op::UMulTrap(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => {
-                        let r = match func.insts[ii].ty {
-                            IrType::I8 => (x as u8).checked_mul(y as u8).map(|v| v as i64),
-                            IrType::I16 => (x as u16).checked_mul(y as u16).map(|v| v as i64),
-                            IrType::I32 => (x as u32).checked_mul(y as u32).map(|v| v as i64),
-                            _ => (x as u64).checked_mul(y as u64).map(|v| v as i64),
-                        };
-                        r.map(Op::ConstInt)
-                    }
-                    _ => None,
-                },
-                Op::And(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x & y)),
-                    (_, Some(0)) | (Some(0), _) => Some(Op::ConstInt(0)),
-                    _ if a == b => {
-                        scratch.replacements[dst.0 as usize] = Some(a);
-                        any_replaced = true;
-                        Some(Op::Nop)
-                    }
-                    _ => None,
-                },
-                Op::Or(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x | y)),
-                    (_, Some(0)) => {
-                        scratch.replacements[dst.0 as usize] = Some(a);
-                        any_replaced = true;
-                        Some(Op::Nop)
-                    }
-                    (Some(0), _) => {
-                        scratch.replacements[dst.0 as usize] = Some(b);
-                        any_replaced = true;
-                        Some(Op::Nop)
-                    }
-                    _ => None,
-                },
-                Op::Xor(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x ^ y)),
-                    _ if a == b => Some(Op::ConstInt(0)),
-                    _ => None,
-                },
-                Op::Neg(a) => {
-                    scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(x.wrapping_neg()))
                 }
-                Op::Not(a) => scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(!x)),
-                Op::Ctz(a) => scratch.const_ints[a.0 as usize].map(|x| {
-                    let r = if func.val_ty(a).is_64() {
-                        (x as u64).trailing_zeros()
+                Op::Sub(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        Some(Op::ConstInt(av.wrapping_sub(bv)))
+                    } else if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if a == b {
+                        Some(Op::ConstInt(0))
                     } else {
-                        (x as u32).trailing_zeros()
-                    };
-                    Op::ConstInt(r as i64)
-                }),
-                Op::Clz(a) => scratch.const_ints[a.0 as usize].map(|x| {
-                    let r = if func.val_ty(a).is_64() {
-                        (x as u64).leading_zeros()
+                        None
+                    }
+                }
+                Op::Mul(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        Some(Op::ConstInt(av.wrapping_mul(bv)))
+                    } else if (bk == CK_INT && bv == 0) || (ak == CK_INT && av == 0) {
+                        Some(Op::ConstInt(0))
+                    } else if bk == CK_INT && bv == 1 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && av == 1 {
+                        scratch.replacements[d] = b;
+                        any_replaced = true;
+                        Some(Op::Nop)
                     } else {
-                        (x as u32).leading_zeros()
-                    };
-                    Op::ConstInt(r as i64)
-                }),
-                Op::Popcnt(a) => scratch.const_ints[a.0 as usize].map(|x| {
-                    let r = if func.val_ty(a).is_64() {
-                        (x as u64).count_ones()
+                        None
+                    }
+                }
+                Op::SAddTrap(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as i8).checked_add(bv as i8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as i16).checked_add(bv as i16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as i32).checked_add(bv as i32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_add(bv).map(Op::ConstInt),
+                        }
+                    } else if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && av == 0 {
+                        scratch.replacements[d] = b;
+                        any_replaced = true;
+                        Some(Op::Nop)
                     } else {
-                        (x as u32).count_ones()
-                    };
-                    Op::ConstInt(r as i64)
-                }),
+                        None
+                    }
+                }
+                Op::UAddTrap(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as u8).checked_add(bv as u8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as u16).checked_add(bv as u16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as u32).checked_add(bv as u32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_add(bv).map(|v| Op::ConstInt(v as i64)),
+                        }
+                    } else if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && av == 0 {
+                        scratch.replacements[d] = b;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::SSubTrap(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as i8).checked_sub(bv as i8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as i16).checked_sub(bv as i16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as i32).checked_sub(bv as i32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_sub(bv).map(Op::ConstInt),
+                        }
+                    } else if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if a == b {
+                        Some(Op::ConstInt(0))
+                    } else {
+                        None
+                    }
+                }
+                Op::USubTrap(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as u8).checked_sub(bv as u8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as u16).checked_sub(bv as u16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as u32).checked_sub(bv as u32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_sub(bv).map(|v| Op::ConstInt(v as i64)),
+                        }
+                    } else if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if a == b {
+                        Some(Op::ConstInt(0))
+                    } else {
+                        None
+                    }
+                }
+                Op::SMulTrap(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as i8).checked_mul(bv as i8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as i16).checked_mul(bv as i16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as i32).checked_mul(bv as i32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_mul(bv).map(Op::ConstInt),
+                        }
+                    } else if (bk == CK_INT && bv == 0) || (ak == CK_INT && av == 0) {
+                        Some(Op::ConstInt(0))
+                    } else if bk == CK_INT && bv == 1 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && av == 1 {
+                        scratch.replacements[d] = b;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::UMulTrap(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as u8).checked_mul(bv as u8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as u16).checked_mul(bv as u16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as u32).checked_mul(bv as u32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_mul(bv).map(|v| Op::ConstInt(v as i64)),
+                        }
+                    } else if (bk == CK_INT && bv == 0) || (ak == CK_INT && av == 0) {
+                        Some(Op::ConstInt(0))
+                    } else if bk == CK_INT && bv == 1 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && av == 1 {
+                        scratch.replacements[d] = b;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::SDiv(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as i8).checked_div(bv as i8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as i16).checked_div(bv as i16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as i32).checked_div(bv as i32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_div(bv).map(Op::ConstInt),
+                        }
+                    } else if bk == CK_INT && bv == 1 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::UDiv(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as u8).checked_div(bv as u8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as u16).checked_div(bv as u16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as u32).checked_div(bv as u32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_div(bv).map(|v| Op::ConstInt(v as i64)),
+                        }
+                    } else if bk == CK_INT && bv == 1 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::SRem(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as i8).checked_rem(bv as i8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as i16).checked_rem(bv as i16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as i32).checked_rem(bv as i32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_rem(bv).map(Op::ConstInt),
+                        }
+                    } else if bk == CK_INT && bv == 1 {
+                        Some(Op::ConstInt(0))
+                    } else {
+                        None
+                    }
+                }
+                Op::URem(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                    if ak == CK_INT && bk == CK_INT {
+                        match ty {
+                            IrType::I8 => (av as u8).checked_rem(bv as u8).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I16 => (av as u16).checked_rem(bv as u16).map(|v| Op::ConstInt(v as i64)),
+                            IrType::I32 => (av as u32).checked_rem(bv as u32).map(|v| Op::ConstInt(v as i64)),
+                            _ => av.checked_rem(bv).map(|v| Op::ConstInt(v as i64)),
+                        }
+                    } else if bk == CK_INT && bv == 1 {
+                        Some(Op::ConstInt(0))
+                    } else {
+                        None
+                    }
+                }
+                Op::And(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        Some(Op::ConstInt(av & bv))
+                    } else if (bk == CK_INT && bv == 0) || (ak == CK_INT && av == 0) {
+                        Some(Op::ConstInt(0))
+                    } else if a == b {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::Or(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        Some(Op::ConstInt(av | bv))
+                    } else if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && av == 0 {
+                        scratch.replacements[d] = b;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if a == b {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::Xor(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize] as i64);
+                    if ak == CK_INT && bk == CK_INT {
+                        Some(Op::ConstInt(av ^ bv))
+                    } else if a == b {
+                        Some(Op::ConstInt(0))
+                    } else if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && av == 0 {
+                        scratch.replacements[d] = b;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::Shl(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                    let w = match ty { IrType::I8 => 8u64, IrType::I16 => 16, IrType::I32 => 32, _ => 64 };
+                    if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && bk == CK_INT && bv < w {
+                        let s = bv as u32;
+                        let r = match ty {
+                            IrType::I8 => ((av as u8) << s) as i64,
+                            IrType::I16 => ((av as u16) << s) as i64,
+                            IrType::I32 => ((av as u32) << s) as i64,
+                            _ => (av << s) as i64,
+                        };
+                        Some(Op::ConstInt(r))
+                    } else {
+                        None
+                    }
+                }
+                Op::LShr(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                    let w = match ty { IrType::I8 => 8u64, IrType::I16 => 16, IrType::I32 => 32, _ => 64 };
+                    if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && bk == CK_INT && bv < w {
+                        let s = bv as u32;
+                        let r = match ty {
+                            IrType::I8 => ((av as u8) >> s) as i64,
+                            IrType::I16 => ((av as u16) >> s) as i64,
+                            IrType::I32 => ((av as u32) >> s) as i64,
+                            _ => (av >> s) as i64,
+                        };
+                        Some(Op::ConstInt(r))
+                    } else {
+                        None
+                    }
+                }
+                Op::AShr(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize] as i64, scratch.const_vals[b.0 as usize]);
+                    let w = match ty { IrType::I8 => 8u64, IrType::I16 => 16, IrType::I32 => 32, _ => 64 };
+                    if bk == CK_INT && bv == 0 {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_INT && bk == CK_INT && bv < w {
+                        let s = bv as u32;
+                        let r = match ty {
+                            IrType::I8 => ((av as i8) >> s) as i64,
+                            IrType::I16 => ((av as i16) >> s) as i64,
+                            IrType::I32 => ((av as i32) >> s) as i64,
+                            _ => av >> s,
+                        };
+                        Some(Op::ConstInt(r))
+                    } else {
+                        None
+                    }
+                }
+                Op::Neg(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_INT {
+                        Some(Op::ConstInt((scratch.const_vals[a.0 as usize] as i64).wrapping_neg()))
+                    } else {
+                        None
+                    }
+                }
+                Op::Not(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_INT {
+                        Some(Op::ConstInt(!(scratch.const_vals[a.0 as usize] as i64)))
+                    } else {
+                        None
+                    }
+                }
+                Op::Ctz(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_INT {
+                        let x = scratch.const_vals[a.0 as usize];
+                        let r = if func.val_ty(a).is_64() { x.trailing_zeros() } else { (x as u32).trailing_zeros() };
+                        Some(Op::ConstInt(r as i64))
+                    } else {
+                        None
+                    }
+                }
+                Op::Clz(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_INT {
+                        let x = scratch.const_vals[a.0 as usize];
+                        let r = if func.val_ty(a).is_64() { x.leading_zeros() } else { (x as u32).leading_zeros() };
+                        Some(Op::ConstInt(r as i64))
+                    } else {
+                        None
+                    }
+                }
+                Op::Popcnt(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_INT {
+                        let x = scratch.const_vals[a.0 as usize];
+                        let r = if func.val_ty(a).is_64() { x.count_ones() } else { (x as u32).count_ones() };
+                        Some(Op::ConstInt(r as i64))
+                    } else {
+                        None
+                    }
+                }
+                Op::SExt(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_INT {
+                        let x = scratch.const_vals[a.0 as usize] as i64;
+                        let r = match func.val_ty(a) {
+                            IrType::I8 => (x as i8) as i64,
+                            IrType::I16 => (x as i16) as i64,
+                            IrType::I32 => (x as i32) as i64,
+                            _ => x,
+                        };
+                        Some(Op::ConstInt(r))
+                    } else {
+                        None
+                    }
+                }
+                Op::ZExt(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_INT {
+                        let x = scratch.const_vals[a.0 as usize];
+                        let r = match func.val_ty(a) {
+                            IrType::I8 => (x as u8) as i64,
+                            IrType::I16 => (x as u16) as i64,
+                            IrType::I32 => (x as u32) as i64,
+                            _ => x as i64,
+                        };
+                        Some(Op::ConstInt(r))
+                    } else {
+                        None
+                    }
+                }
+                Op::Trunc(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_INT {
+                        let x = scratch.const_vals[a.0 as usize];
+                        let r = match ty {
+                            IrType::I8 => (x as u8) as i64,
+                            IrType::I16 => (x as u16) as i64,
+                            IrType::I32 => (x as u32) as i64,
+                            _ => x as i64,
+                        };
+                        Some(Op::ConstInt(r))
+                    } else {
+                        None
+                    }
+                }
+                Op::ICmp(cond, a, b) => {
+                    if a == b {
+                        let r = matches!(cond, ICmpCond::Eq | ICmpCond::Sle | ICmpCond::Sge | ICmpCond::Ule | ICmpCond::Uge);
+                        Some(Op::ConstInt(r as i64))
+                    } else if scratch.const_kind[a.0 as usize] == CK_INT && scratch.const_kind[b.0 as usize] == CK_INT {
+                        let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                        let (sx, sy, ux, uy) = match func.val_ty(a) {
+                            IrType::I8 => (av as i8 as i64, bv as i8 as i64, av as u8 as u64, bv as u8 as u64),
+                            IrType::I16 => (av as i16 as i64, bv as i16 as i64, av as u16 as u64, bv as u16 as u64),
+                            IrType::I32 => (av as i32 as i64, bv as i32 as i64, av as u32 as u64, bv as u32 as u64),
+                            _ => (av as i64, bv as i64, av, bv),
+                        };
+                        let r = match cond {
+                            ICmpCond::Eq => ux == uy,
+                            ICmpCond::Ne => ux != uy,
+                            ICmpCond::Slt => sx < sy,
+                            ICmpCond::Sle => sx <= sy,
+                            ICmpCond::Sgt => sx > sy,
+                            ICmpCond::Sge => sx >= sy,
+                            ICmpCond::Ult => ux < uy,
+                            ICmpCond::Ule => ux <= uy,
+                            ICmpCond::Ugt => ux > uy,
+                            ICmpCond::Uge => ux >= uy,
+                        };
+                        Some(Op::ConstInt(r as i64))
+                    } else {
+                        None
+                    }
+                }
+                Op::FAdd(a, b) => {
+                    if scratch.const_kind[a.0 as usize] == CK_FLOAT && scratch.const_kind[b.0 as usize] == CK_FLOAT {
+                        let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                        let bits = if ty == IrType::F32 {
+                            (f32::from_bits(av as u32) + f32::from_bits(bv as u32)).to_bits() as u64
+                        } else {
+                            (f64::from_bits(av) + f64::from_bits(bv)).to_bits()
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else {
+                        None
+                    }
+                }
+                Op::FSub(a, b) => {
+                    if scratch.const_kind[a.0 as usize] == CK_FLOAT && scratch.const_kind[b.0 as usize] == CK_FLOAT {
+                        let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                        let bits = if ty == IrType::F32 {
+                            (f32::from_bits(av as u32) - f32::from_bits(bv as u32)).to_bits() as u64
+                        } else {
+                            (f64::from_bits(av) - f64::from_bits(bv)).to_bits()
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else {
+                        None
+                    }
+                }
+                Op::FMul(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                    let one_bits = if ty == IrType::F32 { 1.0f32.to_bits() as u64 } else { 1.0f64.to_bits() };
+                    if ak == CK_FLOAT && bk == CK_FLOAT {
+                        let bits = if ty == IrType::F32 {
+                            (f32::from_bits(av as u32) * f32::from_bits(bv as u32)).to_bits() as u64
+                        } else {
+                            (f64::from_bits(av) * f64::from_bits(bv)).to_bits()
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else if bk == CK_FLOAT && bv == one_bits {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ak == CK_FLOAT && av == one_bits {
+                        scratch.replacements[d] = b;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::FDiv(a, b) => {
+                    let (ak, bk) = (scratch.const_kind[a.0 as usize], scratch.const_kind[b.0 as usize]);
+                    let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                    let one_bits = if ty == IrType::F32 { 1.0f32.to_bits() as u64 } else { 1.0f64.to_bits() };
+                    if ak == CK_FLOAT && bk == CK_FLOAT {
+                        let bits = if ty == IrType::F32 {
+                            (f32::from_bits(av as u32) / f32::from_bits(bv as u32)).to_bits() as u64
+                        } else {
+                            (f64::from_bits(av) / f64::from_bits(bv)).to_bits()
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else if bk == CK_FLOAT && bv == one_bits {
+                        scratch.replacements[d] = a;
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else {
+                        None
+                    }
+                }
+                Op::FNeg(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_FLOAT {
+                        let av = scratch.const_vals[a.0 as usize];
+                        let bits = if ty == IrType::F32 {
+                            (-f32::from_bits(av as u32)).to_bits() as u64
+                        } else {
+                            (-f64::from_bits(av)).to_bits()
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else {
+                        None
+                    }
+                }
+                Op::FSqrt(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_FLOAT {
+                        let av = scratch.const_vals[a.0 as usize];
+                        let bits = if ty == IrType::F32 {
+                            f32::from_bits(av as u32).sqrt().to_bits() as u64
+                        } else {
+                            f64::from_bits(av).sqrt().to_bits()
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else {
+                        None
+                    }
+                }
+                Op::FFma(a, b, c) => {
+                    if scratch.const_kind[a.0 as usize] == CK_FLOAT
+                        && scratch.const_kind[b.0 as usize] == CK_FLOAT
+                        && scratch.const_kind[c.0 as usize] == CK_FLOAT
+                    {
+                        let (av, bv, cv) = (
+                            scratch.const_vals[a.0 as usize],
+                            scratch.const_vals[b.0 as usize],
+                            scratch.const_vals[c.0 as usize],
+                        );
+                        let bits = if ty == IrType::F32 {
+                            f32::from_bits(av as u32)
+                                .mul_add(f32::from_bits(bv as u32), f32::from_bits(cv as u32))
+                                .to_bits() as u64
+                        } else {
+                            f64::from_bits(av)
+                                .mul_add(f64::from_bits(bv), f64::from_bits(cv))
+                                .to_bits()
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else {
+                        None
+                    }
+                }
+                Op::FCmp(cond, a, b) => {
+                    if scratch.const_kind[a.0 as usize] == CK_FLOAT && scratch.const_kind[b.0 as usize] == CK_FLOAT {
+                        let (av, bv) = (scratch.const_vals[a.0 as usize], scratch.const_vals[b.0 as usize]);
+                        let r = if func.val_ty(a) == IrType::F32 {
+                            let (x, y) = (f32::from_bits(av as u32), f32::from_bits(bv as u32));
+                            match cond {
+                                FCmpCond::Eq => x == y,
+                                FCmpCond::Ne => x != y,
+                                FCmpCond::Lt => x < y,
+                                FCmpCond::Le => x <= y,
+                                FCmpCond::Gt => x > y,
+                                FCmpCond::Ge => x >= y,
+                            }
+                        } else {
+                            let (x, y) = (f64::from_bits(av), f64::from_bits(bv));
+                            match cond {
+                                FCmpCond::Eq => x == y,
+                                FCmpCond::Ne => x != y,
+                                FCmpCond::Lt => x < y,
+                                FCmpCond::Le => x <= y,
+                                FCmpCond::Gt => x > y,
+                                FCmpCond::Ge => x >= y,
+                            }
+                        };
+                        Some(Op::ConstInt(r as i64))
+                    } else {
+                        None
+                    }
+                }
+                Op::IntToFloat { src, signed } => {
+                    if scratch.const_kind[src.0 as usize] == CK_INT {
+                        let av = scratch.const_vals[src.0 as usize];
+                        let src_ty = func.val_ty(src);
+                        let bits = if signed {
+                            let s = match src_ty {
+                                IrType::I8 => (av as i8) as i64,
+                                IrType::I16 => (av as i16) as i64,
+                                IrType::I32 => (av as i32) as i64,
+                                _ => av as i64,
+                            };
+                            if ty == IrType::F32 { (s as f32).to_bits() as u64 } else { (s as f64).to_bits() }
+                        } else {
+                            let u = match src_ty {
+                                IrType::I8 => (av as u8) as u64,
+                                IrType::I16 => (av as u16) as u64,
+                                IrType::I32 => (av as u32) as u64,
+                                _ => av,
+                            };
+                            if ty == IrType::F32 { (u as f32).to_bits() as u64 } else { (u as f64).to_bits() }
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else {
+                        None
+                    }
+                }
+                Op::FloatToInt { src, signed } => {
+                    if scratch.const_kind[src.0 as usize] == CK_FLOAT {
+                        let av = scratch.const_vals[src.0 as usize];
+                        let f = if func.val_ty(src) == IrType::F32 {
+                            f32::from_bits(av as u32) as f64
+                        } else {
+                            f64::from_bits(av)
+                        };
+                        if f.is_finite() {
+                            let r = if signed { f as i64 } else { (f as u64) as i64 };
+                            Some(Op::ConstInt(r))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
             if let Some(fop) = folded {
-                if let Op::ConstInt(c) = fop {
-                    scratch.const_ints[dst.0 as usize] = Some(c);
+                match fop {
+                    Op::ConstInt(c) => {
+                        scratch.const_kind[d] = CK_INT;
+                        scratch.const_vals[d] = c as u64;
+                    }
+                    Op::ConstFloat(bits) => {
+                        scratch.const_kind[d] = CK_FLOAT;
+                        scratch.const_vals[d] = bits;
+                    }
+                    _ => {}
                 }
                 func.insts[ii].op = fop;
                 if matches!(fop, Op::Nop) {
                     continue;
                 }
             }
-            let inst = func.insts[ii];
-            if let Some((k0, k1)) = cse_key(&inst) {
-                let h = k0
-                    .wrapping_mul(0x517cc1b727220a95)
-                    .wrapping_add(k1.wrapping_mul(0x9e3779b97f4a7c15));
-                let mut slot = ((h >> 32) as usize) & CSE_TABLE_MASK;
-                for _ in 0..8 {
-                    let entry = &mut scratch.cse_table[slot];
-                    if entry.generation != epoch {
-                        *entry = CseSlot {
-                            generation: epoch,
-                            val: dst,
-                            k0,
-                            k1,
-                        };
-                        break;
+            if DO_CSE {
+                let inst = func.insts[ii];
+                if let Some((k0, k1)) = cse_key(&inst) {
+                    let h = k0
+                        .wrapping_mul(0x517cc1b727220a95)
+                        .wrapping_add(k1.wrapping_mul(0x9e3779b97f4a7c15));
+                    let mut slot = ((h >> 32) as usize) & CSE_TABLE_MASK;
+                    for _ in 0..8 {
+                        let entry = &mut scratch.cse_table[slot];
+                        if entry.generation != epoch {
+                            *entry = CseSlot {
+                                generation: epoch,
+                                val: dst,
+                                k0,
+                                k1,
+                            };
+                            break;
+                        }
+                        if entry.k0 == k0 && entry.k1 == k1 {
+                            scratch.replacements[d] = entry.val;
+                            func.insts[ii].op = Op::Nop;
+                            any_replaced = true;
+                            break;
+                        }
+                        slot = (slot + 1) & CSE_TABLE_MASK;
                     }
-                    if entry.k0 == k0 && entry.k1 == k1 {
-                        scratch.replacements[dst.0 as usize] = Some(entry.val);
-                        func.insts[ii].op = Op::Nop;
-                        any_replaced = true;
-                        break;
-                    }
-                    slot = (slot + 1) & CSE_TABLE_MASK;
                 }
             }
         }
@@ -855,6 +1353,23 @@ fn pass_const_fold_and_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
                 &scratch.replacements,
                 &mut func.args,
             );
+        }
+        if let Term::BrIf {
+            cond,
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+        } = func.blocks[bi].term
+        {
+            if scratch.const_kind[cond.0 as usize] == CK_INT {
+                let (target, args) = if scratch.const_vals[cond.0 as usize] != 0 {
+                    (then_bb, then_args)
+                } else {
+                    (else_bb, else_args)
+                };
+                func.blocks[bi].term = Term::Br { target, args };
+            }
         }
     }
 }
@@ -870,159 +1385,6 @@ fn debug_verify(func: &IrFunc, pass_name: &str) {
     }
     #[cfg(not(any(debug_assertions, test)))]
     let _ = (func, pass_name);
-}
-
-// ---------------------------------------------------------------------------
-// Pass 1: Constant Folding & Algebraic Simplification (O(N))
-// ---------------------------------------------------------------------------
-
-fn pass_const_fold(func: &mut IrFunc, scratch: &mut OptScratch) {
-    let nvals = func.value_types.len();
-    scratch.const_ints.clear();
-    scratch.const_ints.resize(nvals, None);
-    scratch.replacements.clear();
-    scratch.replacements.resize(nvals, None);
-
-    for bi in 0..func.blocks.len() {
-        let range = func.blocks[bi].insts_range();
-        for ii in range {
-            let inst = func.insts[ii];
-            let new_op = rewrite_op_uses(inst.op, &scratch.replacements, &mut func.args);
-            func.insts[ii].op = new_op;
-            if inst.dst == ValueId::NONE {
-                continue;
-            }
-            let folded = match new_op {
-                Op::ConstInt(c) => {
-                    scratch.const_ints[inst.dst.0 as usize] = Some(c);
-                    None
-                }
-                Op::Copy(a) => {
-                    scratch.replacements[inst.dst.0 as usize] = Some(a);
-                    scratch.const_ints[inst.dst.0 as usize] = scratch.const_ints[a.0 as usize];
-                    Some(Op::Nop)
-                }
-                Op::Add(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_add(y))),
-                    (_, Some(0)) => {
-                        scratch.replacements[inst.dst.0 as usize] = Some(a);
-                        Some(Op::Nop)
-                    }
-                    (Some(0), _) => {
-                        scratch.replacements[inst.dst.0 as usize] = Some(b);
-                        Some(Op::Nop)
-                    }
-                    _ => None,
-                },
-                Op::Sub(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_sub(y))),
-                    (_, Some(0)) => {
-                        scratch.replacements[inst.dst.0 as usize] = Some(a);
-                        Some(Op::Nop)
-                    }
-                    _ if a == b => Some(Op::ConstInt(0)),
-                    _ => None,
-                },
-                Op::Mul(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x.wrapping_mul(y))),
-                    (_, Some(0)) | (Some(0), _) => Some(Op::ConstInt(0)),
-                    (_, Some(1)) => {
-                        scratch.replacements[inst.dst.0 as usize] = Some(a);
-                        Some(Op::Nop)
-                    }
-                    (Some(1), _) => {
-                        scratch.replacements[inst.dst.0 as usize] = Some(b);
-                        Some(Op::Nop)
-                    }
-                    _ => None,
-                },
-                Op::And(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x & y)),
-                    (_, Some(0)) | (Some(0), _) => Some(Op::ConstInt(0)),
-                    _ if a == b => {
-                        scratch.replacements[inst.dst.0 as usize] = Some(a);
-                        Some(Op::Nop)
-                    }
-                    _ => None,
-                },
-                Op::Or(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x | y)),
-                    (_, Some(0)) => {
-                        scratch.replacements[inst.dst.0 as usize] = Some(a);
-                        Some(Op::Nop)
-                    }
-                    (Some(0), _) => {
-                        scratch.replacements[inst.dst.0 as usize] = Some(b);
-                        Some(Op::Nop)
-                    }
-                    _ => None,
-                },
-                Op::Xor(a, b) => match (
-                    scratch.const_ints[a.0 as usize],
-                    scratch.const_ints[b.0 as usize],
-                ) {
-                    (Some(x), Some(y)) => Some(Op::ConstInt(x ^ y)),
-                    _ if a == b => Some(Op::ConstInt(0)),
-                    _ => None,
-                },
-                Op::Neg(a) => {
-                    scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(x.wrapping_neg()))
-                }
-                Op::Not(a) => scratch.const_ints[a.0 as usize].map(|x| Op::ConstInt(!x)),
-                Op::Ctz(a) => scratch.const_ints[a.0 as usize].map(|x| {
-                    let r = if func.val_ty(a).is_64() {
-                        (x as u64).trailing_zeros()
-                    } else {
-                        (x as u32).trailing_zeros()
-                    };
-                    Op::ConstInt(r as i64)
-                }),
-                Op::Clz(a) => scratch.const_ints[a.0 as usize].map(|x| {
-                    let r = if func.val_ty(a).is_64() {
-                        (x as u64).leading_zeros()
-                    } else {
-                        (x as u32).leading_zeros()
-                    };
-                    Op::ConstInt(r as i64)
-                }),
-                Op::Popcnt(a) => scratch.const_ints[a.0 as usize].map(|x| {
-                    let r = if func.val_ty(a).is_64() {
-                        (x as u64).count_ones()
-                    } else {
-                        (x as u32).count_ones()
-                    };
-                    Op::ConstInt(r as i64)
-                }),
-                _ => None,
-            };
-            if let Some(op) = folded {
-                if let Op::ConstInt(c) = op {
-                    scratch.const_ints[inst.dst.0 as usize] = Some(c);
-                }
-                func.insts[ii].op = op;
-            }
-        }
-        rewrite_term_uses(
-            &mut func.blocks[bi].term,
-            &scratch.replacements,
-            &mut func.args,
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,7 +1447,7 @@ fn cse_key(inst: &Inst) -> Option<(u64, u64)> {
 fn pass_local_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
     let nvals = func.value_types.len();
     scratch.replacements.clear();
-    scratch.replacements.resize(nvals, None);
+    scratch.replacements.resize(nvals, ValueId::NONE);
     let mut any_replaced = false;
 
     for bi in 0..func.blocks.len() {
@@ -1122,7 +1484,7 @@ fn pass_local_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
                         break;
                     }
                     if entry.k0 == k0 && entry.k1 == k1 {
-                        scratch.replacements[inst.dst.0 as usize] = Some(entry.val);
+                        scratch.replacements[inst.dst.0 as usize] = entry.val;
                         func.insts[ii].op = Op::Nop;
                         any_replaced = true;
                         break;
@@ -1246,17 +1608,21 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch) {
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-fn resolve_val(mut v: ValueId, repl: &[Option<ValueId>]) -> ValueId {
-    if let Some(next) = repl[v.0 as usize] {
+fn resolve_val(mut v: ValueId, repl: &[ValueId]) -> ValueId {
+    if v == ValueId::NONE {
+        return v;
+    }
+    let next = repl[v.0 as usize];
+    if next != ValueId::NONE {
         v = next;
-        while let Some(n2) = repl[v.0 as usize] {
-            v = n2;
+        while repl[v.0 as usize] != ValueId::NONE {
+            v = repl[v.0 as usize];
         }
     }
     v
 }
 
-fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) -> Op {
+fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
     let r = |v: ValueId| resolve_val(v, repl);
     match op {
         Op::Nop
@@ -1427,7 +1793,7 @@ fn rewrite_op_uses(op: Op, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) 
     }
 }
 
-fn rewrite_term_uses(term: &mut Term, repl: &[Option<ValueId>], args_pool: &mut [ValueId]) {
+fn rewrite_term_uses(term: &mut Term, repl: &[ValueId], args_pool: &mut [ValueId]) {
     let r = |v: ValueId| resolve_val(v, repl);
     match term {
         Term::None | Term::Unreachable => {}

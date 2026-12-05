@@ -571,6 +571,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
                 high = (list_bot - row_h_f).max(list_y)
                 y = (ui.mouse_y - app.drag_grab).clamp(low, high)
                 if ui.mouse_y >= list_y && ui.mouse_y <= list_bot:
+                    prev_off = app.queue_scroll.offset
                     if ui.mouse_y < list_y + EDGE:
                         over = (list_y + EDGE - ui.mouse_y) / EDGE
                         app.queue_scroll.offset -= over * over * EDGE_SPEED * ui.dt
@@ -579,6 +580,8 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
                         app.queue_scroll.offset += over * over * EDGE_SPEED * ui.dt
                     max_s = ((app.queue_len as f32) * row_step_f - (list_r.h as f32)).max(0.0)
                     app.queue_scroll.offset = app.queue_scroll.offset.clamp(0.0, max_s)
+                    if app.queue_scroll.offset != prev_off:
+                        ui.animating = true
 
                     centre = y + row_h_f * 0.5 - list_y + app.queue_scroll.offset
                     target = ((centre / row_step_f) as i32).clamp(0, (app.queue_len - 1).max(0))
@@ -601,7 +604,6 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
                             app.queue_playing_idx += 1
                         app.drag_idx = target
                 carried = (y - list_y + app.queue_scroll.offset) / row_step_f
-                ui.animating = true
 
         scroll_off = app.queue_scroll.offset + app.queue_scroll.stretch
         with ui.flow_scroll(app.queue_scroll).gap(ROW_GAP):
@@ -651,12 +653,13 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: mut [i32], artists: Tabl
 
                     ui.gap(12)
 
-                    with ui.flow_down().h(12).gap(3).hover(GRAY_800).rad(4).mar(6):
-                        loop dr in 0..3:
-                            with ui.flow_right().gap(3):
-                                ui.circle().wh(2).bg(TEXT_FAINT)
-                                ui.circle().wh(2).bg(TEXT_FAINT)
-                    handle_st = ui.last
+                    handle_st = ui.rect().w(7).h(12).hover(GRAY_800).rad(4).mar(6)
+                    hx = handle_st.bounds.x as f32
+                    hy = handle_st.bounds.y as f32
+                    loop dr in 0..3:
+                        dy = hy + ((dr * 5) as f32)
+                        push_rect(ui, hx, dy, 2.0, 2.0, TEXT_FAINT, 0.0)
+                        push_rect(ui, hx + 5.0, dy, 2.0, 2.0, TEXT_FAINT, 0.0)
 
                     if !app.is_dragging && ui.dragged(handle_st.bounds):
                         app.is_dragging = true

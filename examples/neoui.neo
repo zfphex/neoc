@@ -1342,13 +1342,14 @@ fn text(mut ui: Ui, txt: str) -> State:
     pb = resolve_edges(style.pad, style.padtb, style.padb)
 
     eff_px = if style.font_size > 0.0: style.font_size else: font_scale_to_px(ui, style.font_scale)
-    tw = measure_text_width(ui, txt, eff_px)
-    th = measure_text_height(ui, eff_px)
 
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
     raw_w = if style.fillw: FILL else: style.w
     req_w = if has_bounds: style.bounds.w else if style.wh != 0: style.wh else: raw_w
     req_h = if has_bounds: style.bounds.h else if style.wh != 0: style.wh else: style.h
+    c_align = if style.content_right: Align.End else: style.content_align
+    tw = if req_w == 0 || c_align != Align.Start: measure_text_width(ui, txt, eff_px) else: 0.0
+    th = measure_text_height(ui, eff_px)
     b = if has_bounds: style.bounds else: place_item(ui, req_w, req_h, ceil_i32(tw) + pl + pr, ceil_i32(th) + pt + pb, style.x, style.y, style.has_align, style.align, true)
     inner_b = rect_inset(b, pl, pt, pr, pb)
     st = rect_state_inner(ui, b, inner_b)
@@ -1375,7 +1376,6 @@ fn text(mut ui: Ui, txt: str) -> State:
     else if st.hovered && color_alpha(style.hover_fg) > 0:
         fcol = style.hover_fg
 
-    c_align = if style.content_right: Align.End else: style.content_align
     tx_off: f32 = match c_align:
         Align.Center: max(0.0, ((inner_b.w as f32) - tw) * 0.5)
         Align.End: max(0.0, (inner_b.w as f32) - tw)
@@ -1997,7 +1997,6 @@ struct RenderCache:
     bucket_offsets: Vec[i32]
     bucket_cmds: Vec[u32]
     sorted_cmds: Vec[u32]
-    damage_rects: Vec[DamageRect]
     cols: i32 = 0
     rows: i32 = 0
     width: i32 = 0
@@ -2026,7 +2025,6 @@ fn render_cache_create(size: i32) -> RenderCache:
         bucket_offsets: b_off,
         bucket_cmds: Vec[u32](),
         sorted_cmds: Vec[u32](),
-        damage_rects: Vec[DamageRect](),
         ..default
     )
 
@@ -2077,7 +2075,10 @@ fn blit_dirty_tiles(
 ):
     @align(64)
     mut tile: [u32, 1024] = splat(0)
-    cache.damage_rects.clear()
+    mut dmg_x0 = fb_w
+    mut dmg_y0 = fb_h
+    mut dmg_x1 = 0
+    mut dmg_y1 = 0
 
     with win.framebuffer_slice() as fb:
         loop ty in 0..rows:
@@ -2086,8 +2087,6 @@ fn blit_dirty_tiles(
             tile_y0 = ty << TILE_H_SHIFT
             copy_h = min(TILE_H, fb_h - tile_y0)
             row_base = ty * cols
-            mut run_x0 = -1
-            mut run_x1 = 0
             loop tx in 0..cols:
                 t_idx = row_base + tx
                 if cache.dirty_flags[t_idx] == 0:
@@ -2127,46 +2126,13 @@ fn blit_dirty_tiles(
                         simd loop x in (0 as i32)..copy_w:
                             fb[dst_off + x] = tile[src_off + x]
 
-                if run_x0 < 0:
-                    run_x0 = tile_x0
-                    run_x1 = tile_x0 + copy_w
-                else if tile_x0 == run_x1:
-                    run_x1 = tile_x0 + copy_w
-                else:
-                    sw = run_x1 - run_x0
-                    mut merged = false
-                    mut ri = (cache.damage_rects.len as i32) - 1
-                    loop ri >= 0:
-                        dr = cache.damage_rects[ri]
-                        if dr.y + dr.h < tile_y0:
-                            break
-                        if dr.y + dr.h == tile_y0 && dr.x == run_x0 && dr.w == sw:
-                            cache.damage_rects[ri] = DamageRect(x: dr.x, y: dr.y, w: dr.w, h: dr.h + copy_h)
-                            merged = true
-                            break
-                        ri -= 1
-                    if !merged:
-                        cache.damage_rects.push(DamageRect(x: run_x0, y: tile_y0, w: sw, h: copy_h))
-                    run_x0 = tile_x0
-                    run_x1 = tile_x0 + copy_w
+                dmg_x0 = min(dmg_x0, tile_x0)
+                dmg_y0 = min(dmg_y0, tile_y0)
+                dmg_x1 = max(dmg_x1, tile_x0 + copy_w)
+                dmg_y1 = max(dmg_y1, tile_y0 + copy_h)
 
-            if run_x0 >= 0:
-                sw = run_x1 - run_x0
-                mut merged = false
-                mut ri = (cache.damage_rects.len as i32) - 1
-                loop ri >= 0:
-                    dr = cache.damage_rects[ri]
-                    if dr.y + dr.h < tile_y0:
-                        break
-                    if dr.y + dr.h == tile_y0 && dr.x == run_x0 && dr.w == sw:
-                        cache.damage_rects[ri] = DamageRect(x: dr.x, y: dr.y, w: dr.w, h: dr.h + copy_h)
-                        merged = true
-                        break
-                    ri -= 1
-                if !merged:
-                    cache.damage_rects.push(DamageRect(x: run_x0, y: tile_y0, w: sw, h: copy_h))
-
-    win.present_rects(cache.damage_rects.as_slice())
+    if dmg_x1 > dmg_x0 && dmg_y1 > dmg_y0:
+        win.present_rect(dmg_x0, dmg_y0, dmg_x1 - dmg_x0, dmg_y1 - dmg_y0)
 
 fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
     fb_w = ui.window.scaled_width()

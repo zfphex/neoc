@@ -133,7 +133,7 @@ fn verify_renderer(mut r: FontRenderer) -> bool:
     # 3. Verify SIMD gamma-correct blend (black text on white bg with full R, half G, zero B)
     mut fb_test: [u32, 4] = [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF]
     mut cov_test: [u32, 4] = [0x00FF8000, 0x00FF8000, 0x00FF8000, 0x00FF8000]
-    blit_glyph_rgb_gamma_simd(fb_test.as_mut_slice(), 0, 4, cov_test.as_slice(), 0, 4, 4, 1, 0.0, 0.0, 0.0, 1.0, 0.0)
+    blit_glyph_rgb_gamma_simd(fb_test.as_mut_slice(), 0, 4, cov_test.as_slice(), 0, 4, 4, 1, 0.0, 0.0, 0.0, 1.0)
     px0 = fb_test[0]
     r_ch = (px0 >> 16) & 255
     g_ch = (px0 >> 8) & 255
