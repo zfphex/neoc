@@ -1,0 +1,14 @@
+# Built-In I/O and Debug Intrinsics (spec/09)
+
+struct Point:
+    x: i32
+    y: i32
+
+fn main() -> i32:
+    p = Point(3, 4)
+    write("Point: ")
+    print("(%, %)", p.x, p.y)
+
+    # `debug` prints structured field output for any value
+    debug(p)
+    return 0

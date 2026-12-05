@@ -1,0 +1,10 @@
+# Parallel Loops with Deterministic Reductions (spec/08)
+
+fn main() -> i32:
+    mut total: i32 = 0
+
+    par loop i in 0..10000 with sum(total):
+        total += 1
+
+    assert(total == 10000)
+    return 0

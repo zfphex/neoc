@@ -1,0 +1,19 @@
+# Wrapping (+%) and Saturating (+|, -|) Arithmetic (spec/03)
+
+fn main() -> i32:
+    a: u8 = 250
+    b: u8 = 20
+
+    # Wrapping arithmetic wraps modulo 2^N
+    assert((a +% b) == 14)
+    assert(((5 as u8) -% (10 as u8)) == 251)
+
+    # Saturating arithmetic clamps to type bounds
+    assert((a +| b) == 255)
+    assert(((10 as u8) -| (25 as u8)) == 0)
+
+    # Compound saturating assignment
+    mut level: i16 = 30000
+    level +=| 10000
+    assert(level == 32767)
+    return 0

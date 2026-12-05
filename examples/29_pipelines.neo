@@ -1,0 +1,43 @@
+# Pipelines and Automatic Hazard Batching (spec/07)
+
+struct Particle:
+    pos_x: f32 = 0.0
+    vel_x: f32 = 2.0
+    health: f32 = 100.0
+
+view Physics:
+    mut pos_x: f32
+    vel_x: f32
+
+view Health:
+    mut health: f32
+
+view Combine:
+    mut pos_x: f32
+    health: f32
+
+fn move_x(p: Physics, dt: f32):
+    loop i in p.rows:
+        p.pos_x[i] += p.vel_x[i] * dt
+
+fn tick_health(p: Health, delta: f32):
+    loop i in p.rows:
+        p.health[i] += delta
+
+fn apply_health(p: Combine):
+    loop i in p.rows:
+        p.pos_x[i] += p.health[i]
+
+# Disjoint stages (move_x, tick_health) batch in parallel; apply_health syncs after
+pipeline step_frame(mut p: Table[Particle], dt: f32):
+    move_x(p, dt)
+    tick_health(p, -10.0)
+    apply_health(p)
+
+fn main() -> i32:
+    mut p = Table[Particle]()
+    p.push(Particle(..default))
+    step_frame(p, 0.5)
+    assert(p.health[0] == 90.0)
+    assert(p.pos_x[0] == 91.0)
+    return 0

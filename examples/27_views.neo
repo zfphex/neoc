@@ -1,0 +1,25 @@
+# Structural Table Views (spec/07)
+
+struct Asteroid:
+    id: i32 = 0
+    pos_x: f32 = 0.0
+    vel_x: f32 = 4.0
+
+view Movable:
+    mut pos_x: f32
+    vel_x: f32
+
+fn step(m: Movable, dt: f32):
+    loop i in m.rows:
+        m.pos_x[i] += m.vel_x[i] * dt
+
+fn main() -> i32:
+    mut belt = Table[Asteroid]()
+    belt.push(Asteroid(id: 1, pos_x: 10.0, vel_x: 4.0))
+    belt.push(Asteroid(id: 2, pos_x: 20.0, vel_x: 6.0))
+
+    # Zero-copy structural projection from Table[Asteroid] -> Movable
+    step(belt, 0.5)
+    assert(belt.pos_x[0] == 12.0)
+    assert(belt.pos_x[1] == 23.0)
+    return 0

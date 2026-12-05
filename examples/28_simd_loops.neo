@@ -1,0 +1,26 @@
+# Guaranteed-SIMD Loops and Reductions (spec/07)
+
+fn main() -> i32:
+    mut a: [i32, 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    b: [i32, 8] = [10, 10, 10, 10, 10, 10, 10, 10]
+
+    # Guaranteed vectorized element-wise loop
+    simd loop i in 0..a.len:
+        a[i] = a[i] + b[i]
+    assert(a[0] == 11 && a[7] == 18)
+
+    # Vectorizable sum / min / max reductions
+    mut total = 0
+    mut lo = 999
+    mut hi = -999
+    loop i in 0..a.len:
+        v = a[i]
+        total += v
+        if v < lo:
+            lo = v
+        if v > hi:
+            hi = v
+
+    assert(total == 116)
+    assert(lo == 11 && hi == 18)
+    return 0

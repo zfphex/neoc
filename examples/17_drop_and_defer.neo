@@ -1,0 +1,27 @@
+# Deterministic @drop and defer Cleanup (spec/04, spec/05)
+
+@drop(close_res)
+struct Resource:
+    id: i32
+
+fn close_res(mut r: Resource):
+    r.id = 0
+
+fn append_step(mut log: Vec[i32], step: i32):
+    log.push(step)
+
+fn run_scope(mut log: Vec[i32]):
+    mut r = Resource(id: 1)
+    assert(r.id == 1)
+
+    # `defer` runs in LIFO order when the scope exits
+    defer append_step(log, 1)
+    defer append_step(log, 2)
+    append_step(log, 0)
+
+fn main() -> i32:
+    mut log = Vec[i32]()
+    run_scope(log)
+    assert(log.len == 3)
+    assert(log[0] == 0 && log[1] == 2 && log[2] == 1)
+    return 0

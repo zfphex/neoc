@@ -1,0 +1,28 @@
+# Pattern Matching with match (spec/05)
+
+enum Shape:
+    Point
+    Circle(i32)
+
+fn classify(n: i32) -> i32:
+    match n:
+        0: 0
+        1 | 2 | 3: 1
+        4..10: 2
+        x if x > 100: 3
+        _: 4
+
+fn main() -> i32:
+    assert(classify(0) == 0)
+    assert(classify(2) == 1)
+    assert(classify(7) == 2)
+    assert(classify(200) == 3)
+    assert(classify(50) == 4)
+
+    # Expression `match` with payload destructuring
+    s = Shape.Circle(5)
+    area = match s:
+        Shape.Point: 0
+        Shape.Circle(r): r * r * 3
+    assert(area == 75)
+    return 0

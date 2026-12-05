@@ -1,0 +1,24 @@
+# Affine Ownership and Parameter Modes (spec/06)
+
+struct Buffer:
+    size: i32
+
+fn inspect(b: Buffer) -> i32:       # shared borrow (read-only)
+    return b.size
+
+fn grow(mut b: Buffer, delta: i32): # mutable borrow
+    b.size += delta
+
+fn consume(own b: Buffer) -> i32:   # moves ownership (affine)
+    return b.size * 2
+
+fn main() -> i32:
+    mut buf = Buffer(size: 64)
+    assert(inspect(buf) == 64)
+
+    grow(buf, 36)
+    assert(inspect(buf) == 100)
+
+    # After `consume(buf)`, `buf` cannot be used again
+    assert(consume(buf) == 200)
+    return 0

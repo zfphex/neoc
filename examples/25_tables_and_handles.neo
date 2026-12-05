@@ -1,0 +1,23 @@
+# SoA Tables and Generational Handles (spec/07)
+
+struct Enemy:
+    health: f32 = 100.0
+    armor: f32 = 50.0
+
+fn lookup_hp(enemies: Table[Enemy], h: Handle[Enemy]) -> i32:
+    mut hp = 0
+    if e in enemies[h]:
+        hp = e.health as i32
+    return hp
+
+fn main() -> i32:
+    mut enemies = Table[Enemy]()
+    h = enemies.spawn(Enemy(health: 80.0, ..default))
+
+    # Valid handle resolves to the live row
+    assert(lookup_hp(enemies, h) == 80)
+
+    # Destroying the row invalidates the handle safely
+    enemies.destroy(h)
+    assert(lookup_hp(enemies, h) == 0)
+    return 0

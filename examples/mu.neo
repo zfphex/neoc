@@ -736,7 +736,7 @@ fn main():
             else:
                 draw_rail(ui, app, sb_r)
 
-            body_r, con_r = right_r.split_rect_v(-84.0)
+            body_r, con_r = right_r.split_v(-84.0)
 
             match app.selected_mode:
                 Mode.Library: draw_library(ui, app, queue, artists, albums, songs, body_r)

@@ -1,3 +1,5 @@
+# Interactive Window Loop and Mouse Input (std/window)
+
 use window
 
 fn main() -> i32:

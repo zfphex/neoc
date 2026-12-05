@@ -1,0 +1,15 @@
+# Built-In Profiling Zones (spec/09)
+
+@profile
+fn compute_work(n: i32) -> i32:
+    mut acc = 0
+    loop i in 0..n:
+        acc += i
+    return acc
+
+fn main() -> i32:
+    mut total = 0
+    profile "frame":
+        total = compute_work(100)
+    assert(total == 4950)
+    return 0

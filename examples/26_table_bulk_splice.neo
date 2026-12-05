@@ -1,0 +1,19 @@
+# Table Bulk Append / Splice (spec/07)
+
+struct Quad:
+    id: i32 = 0
+
+fn main() -> i32:
+    mut dst = Table[Quad]()
+    dst.push(Quad(id: 1))
+    dst.push(Quad(id: 2))
+
+    mut src = Table[Quad]()
+    src.push(Quad(id: 3))
+    src.push(Quad(id: 4))
+
+    # Bulk columnar copy from `src` into `dst`
+    dst.append(src)
+    assert(dst.count == 4)
+    assert(dst.id[2] == 3 && dst.id[3] == 4)
+    return 0

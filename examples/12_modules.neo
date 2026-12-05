@@ -1,0 +1,10 @@
+# Packages and Imports with use (spec/04)
+
+use math
+
+fn main() -> i32:
+    # Imported functions from std/math.neo
+    rad = to_radians(180.0)
+    deg = to_degrees(rad)
+    assert(deg > 179.9 && deg < 180.1)
+    return 0

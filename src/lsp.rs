@@ -18,8 +18,8 @@ use crate::lexer::{TokKind, Tokens, lex_slice};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    BitOp, ConstVal, FnId, FnSig, LocalInfo, PolyMathOp, ProgramIndex, ResolvedCall, ResolvedField,
-    SemaScratch, TypeId, TypeKind, TypedBody, check_body_with_scratch,
+    BitOp, ConstVal, FnId, FnSig, LocalId, LocalInfo, PolyMathOp, ProgramIndex, ResolvedCall,
+    ResolvedField, SemaScratch, TypeId, TypeKind, TypedBody, check_body_with_scratch,
 };
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, Severity, Span, SymId};
 use jzon::{JsonValue, array, object};
@@ -3098,6 +3098,1564 @@ fn get_diagnostics(doc: &DocAnalysis) -> JsonValue {
 // LSP Server
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Rename (`textDocument/prepareRename` & `textDocument/rename`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RenameTarget {
+    Local {
+        fid: FnId,
+        lid: LocalId,
+        name: String,
+    },
+    Function {
+        def_uri: String,
+        owner_type: Option<String>,
+        name: String,
+    },
+    Type {
+        def_uri: String,
+        name: String,
+    },
+    StructField {
+        struct_uri: String,
+        struct_name: String,
+        field_name: String,
+    },
+    EnumVariant {
+        enum_uri: String,
+        enum_name: String,
+        variant_name: String,
+    },
+    FlagVariant {
+        flag_uri: String,
+        flag_name: String,
+        variant_name: String,
+    },
+    Const {
+        def_uri: String,
+        name: String,
+    },
+    SetField {
+        def_uri: String,
+        owner_type: Option<String>,
+        fn_name: String,
+        field_name: String,
+    },
+}
+
+/// Target resolved once against a specific `DocAnalysis` so inner AST loops only
+/// compare `Copy` IDs instead of repeating interner/HashMap/URI lookups.
+#[derive(Clone, Copy)]
+enum DocTarget<'a> {
+    Local {
+        fid: FnId,
+        lid: LocalId,
+        name: &'a str,
+    },
+    Function {
+        fid: FnId,
+        has_owner: bool,
+        name: &'a str,
+    },
+    Type {
+        tid: TypeId,
+        name: &'a str,
+    },
+    StructField {
+        tid: TypeId,
+        field_name: &'a str,
+    },
+    EnumVariant {
+        tid: TypeId,
+        variant_name: &'a str,
+    },
+    FlagVariant {
+        tid: TypeId,
+        variant_name: &'a str,
+    },
+    Const {
+        sym: SymId,
+        name: &'a str,
+    },
+    SetField {
+        fid: FnId,
+        field_name: &'a str,
+    },
+}
+
+impl RenameTarget {
+    fn name(&self) -> &str {
+        match self {
+            RenameTarget::Local { name, .. }
+            | RenameTarget::Function { name, .. }
+            | RenameTarget::Type { name, .. }
+            | RenameTarget::Const { name, .. } => name,
+            RenameTarget::StructField { field_name, .. }
+            | RenameTarget::SetField { field_name, .. } => field_name,
+            RenameTarget::EnumVariant { variant_name, .. }
+            | RenameTarget::FlagVariant { variant_name, .. } => variant_name,
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self, RenameTarget::Local { .. })
+    }
+
+    fn from_fn(doc: &DocAnalysis, fid: FnId) -> Option<Self> {
+        let sig = doc.index.fns.get(fid.0 as usize)?;
+        let def_uri = doc.file_for(sig.header_span.file)?.uri.clone();
+        let owner_type = sig
+            .owner_type
+            .map(|ot| doc.index.interner.resolve(doc.index.type_meta(ot).name).to_string());
+        let name = doc.index.interner.resolve(sig.name).to_string();
+        Some(RenameTarget::Function {
+            def_uri,
+            owner_type,
+            name,
+        })
+    }
+
+    fn type_uri_and_name(doc: &DocAnalysis, tid: TypeId) -> Option<(String, String)> {
+        let sp = *doc.type_spans.get(&tid)?;
+        let uri = doc.file_for(sp.file)?.uri.clone();
+        let name = doc.index.interner.resolve(doc.index.type_meta(tid).name).to_string();
+        Some((uri, name))
+    }
+
+    fn from_type(doc: &DocAnalysis, tid: TypeId) -> Option<Self> {
+        let (def_uri, name) = Self::type_uri_and_name(doc, tid)?;
+        Some(RenameTarget::Type { def_uri, name })
+    }
+
+    fn from_type_name(doc: &DocAnalysis, name: &str) -> Option<Self> {
+        let sym = doc.index.interner.lookup(name)?;
+        let &tid = doc.index.type_by_name.get(&sym)?;
+        Self::from_type(doc, tid)
+    }
+
+    fn struct_field(doc: &DocAnalysis, tid: TypeId, field_name: &str) -> Option<Self> {
+        let (struct_uri, struct_name) = Self::type_uri_and_name(doc, tid)?;
+        Some(RenameTarget::StructField {
+            struct_uri,
+            struct_name,
+            field_name: field_name.to_string(),
+        })
+    }
+
+    fn enum_variant(doc: &DocAnalysis, tid: TypeId, variant_name: &str) -> Option<Self> {
+        let (enum_uri, enum_name) = Self::type_uri_and_name(doc, tid)?;
+        Some(RenameTarget::EnumVariant {
+            enum_uri,
+            enum_name,
+            variant_name: variant_name.to_string(),
+        })
+    }
+
+    fn flag_variant(doc: &DocAnalysis, tid: TypeId, variant_name: &str) -> Option<Self> {
+        let (flag_uri, flag_name) = Self::type_uri_and_name(doc, tid)?;
+        Some(RenameTarget::FlagVariant {
+            flag_uri,
+            flag_name,
+            variant_name: variant_name.to_string(),
+        })
+    }
+
+    fn set_field(doc: &DocAnalysis, fid: FnId, field_name: &str) -> Option<Self> {
+        let sig = doc.index.fns.get(fid.0 as usize)?;
+        let def_uri = doc.file_for(sig.header_span.file)?.uri.clone();
+        let owner_type = sig
+            .owner_type
+            .map(|ot| doc.index.interner.resolve(doc.index.type_meta(ot).name).to_string());
+        let fn_name = doc.index.interner.resolve(sig.name).to_string();
+        Some(RenameTarget::SetField {
+            def_uri,
+            owner_type,
+            fn_name,
+            field_name: field_name.to_string(),
+        })
+    }
+
+    fn resolve_in_doc<'a>(&'a self, doc: &DocAnalysis) -> Option<DocTarget<'a>> {
+        let find_fn = |def_uri: &str, owner_type: Option<&str>, name: &str| -> Option<FnId> {
+            doc.index.fns.iter().enumerate().find_map(|(i, sig)| {
+                if doc.index.interner.resolve(sig.name) != name {
+                    return None;
+                }
+                let sig_owner = sig
+                    .owner_type
+                    .map(|ot| doc.index.interner.resolve(doc.index.type_meta(ot).name));
+                if sig_owner != owner_type {
+                    return None;
+                }
+                doc.file_for(sig.header_span.file)
+                    .is_some_and(|f| f.uri == def_uri)
+                    .then_some(FnId(i as u32))
+            })
+        };
+        let find_type = |def_uri: &str, name: &str| -> Option<TypeId> {
+            let sym = doc.index.interner.lookup(name)?;
+            let &tid = doc.index.type_by_name.get(&sym)?;
+            let sp = doc.type_spans.get(&tid)?;
+            doc.file_for(sp.file)
+                .is_some_and(|f| f.uri == def_uri)
+                .then_some(tid)
+        };
+
+        match self {
+            RenameTarget::Local { fid, lid, name } => Some(DocTarget::Local {
+                fid: *fid,
+                lid: *lid,
+                name,
+            }),
+            RenameTarget::Function {
+                def_uri,
+                owner_type,
+                name,
+            } => Some(DocTarget::Function {
+                fid: find_fn(def_uri, owner_type.as_deref(), name)?,
+                has_owner: owner_type.is_some(),
+                name,
+            }),
+            RenameTarget::Type { def_uri, name } => Some(DocTarget::Type {
+                tid: find_type(def_uri, name)?,
+                name,
+            }),
+            RenameTarget::StructField {
+                struct_uri,
+                struct_name,
+                field_name,
+            } => Some(DocTarget::StructField {
+                tid: find_type(struct_uri, struct_name)?,
+                field_name,
+            }),
+            RenameTarget::EnumVariant {
+                enum_uri,
+                enum_name,
+                variant_name,
+            } => Some(DocTarget::EnumVariant {
+                tid: find_type(enum_uri, enum_name)?,
+                variant_name,
+            }),
+            RenameTarget::FlagVariant {
+                flag_uri,
+                flag_name,
+                variant_name,
+            } => Some(DocTarget::FlagVariant {
+                tid: find_type(flag_uri, flag_name)?,
+                variant_name,
+            }),
+            RenameTarget::Const { def_uri, name } => {
+                let sym = doc.index.interner.lookup(name)?;
+                let sp = doc.const_spans.get(&sym)?;
+                doc.file_for(sp.file)
+                    .is_some_and(|f| f.uri == *def_uri)
+                    .then_some(DocTarget::Const { sym, name })
+            }
+            RenameTarget::SetField {
+                def_uri,
+                owner_type,
+                fn_name,
+                field_name,
+            } => Some(DocTarget::SetField {
+                fid: find_fn(def_uri, owner_type.as_deref(), fn_name)?,
+                field_name,
+            }),
+        }
+    }
+}
+
+fn is_valid_rename_ident(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut toks = Tokens::new();
+    let mut diags = DiagBag::new();
+    lex_slice(s, 0, s.len() as u32, FileId(0), 0, &mut toks, &mut diags);
+    !diags.has_errors()
+        && toks
+            .items
+            .first()
+            .is_some_and(|t| t.kind == TokKind::Ident && t.start == 0 && t.end as usize == s.len())
+}
+
+/// Parses a `Type.method` qualified rename target (e.g., renaming free `split_rect_h`
+/// into `Rect.split_h`).
+fn parse_qualified_fn_rename(s: &str) -> Option<(&str, &str)> {
+    let (owner, method) = s.split_once('.')?;
+    (is_valid_rename_ident(owner) && is_valid_rename_ident(method)).then_some((owner, method))
+}
+
+/// Fast word-boundary pre-filter to avoid analyzing files/bodies that cannot
+/// possibly reference `name`.
+fn src_contains_ident(src: &str, name: &str) -> bool {
+    if name.is_empty() || src.len() < name.len() {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let nlen = name.len();
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find(name) {
+        let idx = pos + rel;
+        let before_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let after_ok = idx + nlen >= bytes.len() || !is_ident_byte(bytes[idx + nlen]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+/// Lexes `span` and returns the first (or last) `TokKind::Ident` matching `name`,
+/// ignoring comments and string literals.
+fn find_ident_span(src: &str, span: Span, name: &str, last: bool) -> Option<Span> {
+    let start = (span.start as usize).min(src.len());
+    let end = (span.end as usize).min(src.len());
+    if start >= end || name.is_empty() {
+        return None;
+    }
+    let mut toks = Tokens::new();
+    let mut diags = DiagBag::new();
+    lex_slice(src, start as u32, end as u32, span.file, 0, &mut toks, &mut diags);
+    let mut found = None;
+    for tok in &toks.items {
+        if tok.kind == TokKind::Ident
+            && tok.end > tok.start
+            && &src[tok.start as usize..tok.end as usize] == name
+        {
+            let sp = Span::new(span.file, tok.start, tok.end);
+            if !last {
+                return Some(sp);
+            }
+            found = Some(sp);
+        }
+    }
+    found
+}
+
+/// Restricts search to the first header line of a top-level declaration (`struct Foo:`,
+/// `enum Foo:`, `const FOO = ...`) so comments or body tokens cannot match.
+fn decl_header_ident_span(src: &str, item_span: Span, name: &str) -> Option<Span> {
+    let start = (item_span.start as usize).min(src.len());
+    let end = (item_span.end as usize).min(src.len());
+    if start >= end {
+        return None;
+    }
+    let line_end = src[start..end]
+        .find('\n')
+        .map(|nl| start + nl)
+        .unwrap_or(end);
+    find_ident_span(src, Span::new(item_span.file, start as u32, line_end as u32), name, false)
+}
+
+fn fn_header_ident_span(
+    src: &str,
+    hdr_span: Span,
+    name: &str,
+    want_owner: bool,
+    has_owner: bool,
+) -> Option<Span> {
+    let start = (hdr_span.start as usize).min(src.len());
+    let end = (hdr_span.end as usize).min(src.len());
+    if start >= end {
+        return None;
+    }
+    let mut toks = Tokens::new();
+    let mut diags = DiagBag::new();
+    lex_slice(src, start as u32, end as u32, hdr_span.file, 0, &mut toks, &mut diags);
+
+    let prefix_end = toks
+        .items
+        .iter()
+        .position(|t| matches!(t.kind, TokKind::LParen | TokKind::Colon))
+        .unwrap_or(toks.items.len());
+    let prefix = &toks.items[..prefix_end];
+
+    let search = if want_owner || has_owner {
+        let dot = prefix.iter().position(|t| t.kind == TokKind::Dot)?;
+        if want_owner {
+            &prefix[..dot]
+        } else {
+            &prefix[dot + 1..]
+        }
+    } else {
+        prefix
+    };
+
+    let mut found = None;
+    for tok in search {
+        if tok.kind == TokKind::Ident
+            && tok.end > tok.start
+            && &src[tok.start as usize..tok.end as usize] == name
+        {
+            let sp = Span::new(hdr_span.file, tok.start, tok.end);
+            if !want_owner && has_owner {
+                return Some(sp);
+            }
+            found = Some(sp);
+        }
+    }
+    found
+}
+
+fn field_member_span(src: &str, expr_span: Span, recv_span: Span, member_name: &str) -> Option<Span> {
+    let search = Span::new(expr_span.file, recv_span.end.min(expr_span.end), expr_span.end);
+    find_ident_span(src, search, member_name, true)
+}
+
+fn walk_type_ref(tr: &TypeRef, f: &mut impl FnMut(&TypeRef)) {
+    f(tr);
+    match &tr.kind {
+        TypeRefKind::Generic(_, args) => {
+            for a in args {
+                walk_type_ref(a, f);
+            }
+        }
+        TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) | TypeRefKind::Array(inner, _) => {
+            walk_type_ref(inner, f);
+        }
+        TypeRefKind::Tuple(elems) => {
+            for e in elems {
+                walk_type_ref(e, f);
+            }
+        }
+        TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) => {}
+    }
+}
+
+fn resolve_type_ref_target_at(
+    doc: &DocAnalysis,
+    fa: Option<&FnAnalysis>,
+    tr: &TypeRef,
+    offset: u32,
+    word: &str,
+) -> Option<RenameTarget> {
+    let inner = find_type_ref_at(tr, offset)?;
+    let (TypeRefKind::Named(sym)
+    | TypeRefKind::Generic(sym, _)
+    | TypeRefKind::Qualified(_, sym)) = inner.kind
+    else {
+        return None;
+    };
+    let tname = match fa {
+        Some(f) => f.resolve_sym(&doc.index, sym),
+        None => doc.index.interner.resolve(sym),
+    };
+    (tname == word)
+        .then(|| RenameTarget::from_type_name(doc, tname))
+        .flatten()
+}
+
+fn collect_local_uses(src: &str, fa: &FnAnalysis, lid: LocalId, name: &str, out: &mut Vec<Span>) {
+    if let Some(local) = fa.typed.locals.get(lid.0 as usize) {
+        if let Some(sp) = find_ident_span(src, local.span, name, false) {
+            out.push(sp);
+        }
+    }
+    for (ei, expr) in fa.ast.exprs.iter().enumerate() {
+        if matches!(expr.kind, ExprKind::Ident(_)) && fa.typed.expr_locals.get(ei) == Some(&Some(lid)) {
+            if let Some(sp) = find_ident_span(src, expr.span, name, false) {
+                out.push(sp);
+            }
+        }
+    }
+}
+
+fn resolve_rename_target(doc: &DocAnalysis, offset: u32) -> Option<(RenameTarget, Span)> {
+    let (word, wstart, wend) = word_at_offset(doc.active_src(), offset)?;
+    if !is_valid_rename_ident(word) {
+        return None;
+    }
+    let word_span = Span::new(FileId(0), wstart, wend);
+    let src = &doc.combined_src;
+
+    // 1. Top-level declarations in FileId(0).
+    for item in &doc.items {
+        match item {
+            TopItem::Callable(hdr) if hdr.header_span.file == FileId(0) && span_contains(hdr.header_span, offset) => {
+                let fn_name = doc.index.interner.resolve(hdr.name);
+                let owner_name = hdr.owner_type.map(|o| doc.index.interner.resolve(o));
+                let fid = doc
+                    .index
+                    .fns
+                    .iter()
+                    .position(|s| s.header_span == hdr.header_span)
+                    .map(|i| FnId(i as u32));
+
+                if let Some(oname) = owner_name {
+                    if let Some(osp) = fn_header_ident_span(src, hdr.header_span, oname, true, true) {
+                        if span_contains(osp, offset) {
+                            return RenameTarget::from_type_name(doc, oname).map(|t| (t, osp));
+                        }
+                    }
+                }
+                if let Some(nsp) = fn_header_ident_span(src, hdr.header_span, fn_name, false, owner_name.is_some()) {
+                    if span_contains(nsp, offset) {
+                        return fid.and_then(|f| RenameTarget::from_fn(doc, f)).map(|t| (t, nsp));
+                    }
+                }
+                for (pi, p) in hdr.params.iter().enumerate() {
+                    if !span_contains(p.span, offset) {
+                        continue;
+                    }
+                    if let Some(t) = resolve_type_ref_target_at(doc, None, &p.ty, offset, word) {
+                        return Some((t, word_span));
+                    }
+                    let pname = doc.index.interner.resolve(p.name);
+                    if word == pname {
+                        if let Some(fid) = fid {
+                            if doc
+                                .fn_analyses
+                                .iter()
+                                .find(|f| f.fid == fid)
+                                .is_some_and(|fa| pi < fa.typed.locals.len())
+                            {
+                                return Some((
+                                    RenameTarget::Local {
+                                        fid,
+                                        lid: LocalId(pi as u32),
+                                        name: pname.to_string(),
+                                    },
+                                    word_span,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(rt) = &hdr.ret_ty {
+                    if let Some(t) = resolve_type_ref_target_at(doc, None, rt, offset, word) {
+                        return Some((t, word_span));
+                    }
+                }
+            }
+            TopItem::ExternBlock(fns, sp) if sp.file == FileId(0) && span_contains(*sp, offset) => {
+                for ef in fns {
+                    if !span_contains(ef.span, offset) {
+                        continue;
+                    }
+                    let ename = doc.index.interner.resolve(ef.name);
+                    if let Some(nsp) = fn_header_ident_span(src, ef.span, ename, false, false) {
+                        if span_contains(nsp, offset) {
+                            return doc
+                                .index
+                                .fns
+                                .iter()
+                                .position(|s| s.header_span == ef.span)
+                                .and_then(|fi| RenameTarget::from_fn(doc, FnId(fi as u32)))
+                                .map(|t| (t, nsp));
+                        }
+                    }
+                    for p in &ef.params {
+                        if let Some(t) = resolve_type_ref_target_at(doc, None, &p.ty, offset, word) {
+                            return Some((t, word_span));
+                        }
+                    }
+                    if let Some(rt) = &ef.ret_ty {
+                        if let Some(t) = resolve_type_ref_target_at(doc, None, rt, offset, word) {
+                            return Some((t, word_span));
+                        }
+                    }
+                }
+            }
+            TopItem::Struct(s) if s.span.file == FileId(0) && span_contains(s.span, offset) => {
+                for attr in &s.attrs {
+                    if span_contains(attr.span, offset) {
+                        for arg in &attr.args {
+                            if let AttrArg::Ident(arg_sym) = *arg {
+                                if word == doc.index.interner.resolve(arg_sym) {
+                                    if let Some(&fid) = doc.index.fn_by_name.get(&arg_sym) {
+                                        return RenameTarget::from_fn(doc, fid).map(|t| (t, word_span));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for f in &s.fields {
+                    if !span_contains(f.span, offset) {
+                        continue;
+                    }
+                    if let Some(t) = resolve_type_ref_target_at(doc, None, &f.ty, offset, word) {
+                        return Some((t, word_span));
+                    }
+                    let fname = doc.index.interner.resolve(f.name);
+                    if let Some(fsp) = decl_header_ident_span(src, f.span, fname) {
+                        if span_contains(fsp, offset) {
+                            if let Some(&tid) = doc.index.type_by_name.get(&s.name) {
+                                return RenameTarget::struct_field(doc, tid, fname).map(|t| (t, fsp));
+                            }
+                        }
+                    }
+                }
+                let sname = doc.index.interner.resolve(s.name);
+                if let Some(hsp) = decl_header_ident_span(src, s.span, sname) {
+                    if span_contains(hsp, offset) {
+                        if let Some(&tid) = doc.index.type_by_name.get(&s.name) {
+                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
+                        }
+                    }
+                }
+            }
+            TopItem::Enum(e) if e.span.file == FileId(0) && span_contains(e.span, offset) => {
+                for v in &e.variants {
+                    if !span_contains(v.span, offset) {
+                        continue;
+                    }
+                    for pt in &v.payload {
+                        if let Some(t) = resolve_type_ref_target_at(doc, None, pt, offset, word) {
+                            return Some((t, word_span));
+                        }
+                    }
+                    let vname = doc.index.interner.resolve(v.name);
+                    if let Some(vsp) = decl_header_ident_span(src, v.span, vname) {
+                        if span_contains(vsp, offset) {
+                            if let Some(&tid) = doc.index.type_by_name.get(&e.name) {
+                                return RenameTarget::enum_variant(doc, tid, vname).map(|t| (t, vsp));
+                            }
+                        }
+                    }
+                }
+                let ename = doc.index.interner.resolve(e.name);
+                if let Some(hsp) = decl_header_ident_span(src, e.span, ename) {
+                    if span_contains(hsp, offset) {
+                        if let Some(&tid) = doc.index.type_by_name.get(&e.name) {
+                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
+                        }
+                    }
+                }
+            }
+            TopItem::Flags(f) if f.span.file == FileId(0) && span_contains(f.span, offset) => {
+                for v in &f.variants {
+                    if !span_contains(v.span, offset) {
+                        continue;
+                    }
+                    let vname = doc.index.interner.resolve(v.name);
+                    if let Some(vsp) = decl_header_ident_span(src, v.span, vname) {
+                        if span_contains(vsp, offset) {
+                            if let Some(&tid) = doc.index.type_by_name.get(&f.name) {
+                                return RenameTarget::flag_variant(doc, tid, vname).map(|t| (t, vsp));
+                            }
+                        }
+                    }
+                }
+                let fname = doc.index.interner.resolve(f.name);
+                if let Some(hsp) = decl_header_ident_span(src, f.span, fname) {
+                    if span_contains(hsp, offset) {
+                        if let Some(&tid) = doc.index.type_by_name.get(&f.name) {
+                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
+                        }
+                    }
+                }
+            }
+            TopItem::View(v) if v.span.file == FileId(0) && span_contains(v.span, offset) => {
+                let vname = doc.index.interner.resolve(v.name);
+                if let Some(hsp) = decl_header_ident_span(src, v.span, vname) {
+                    if span_contains(hsp, offset) {
+                        if let Some(&tid) = doc.index.type_by_name.get(&v.name) {
+                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
+                        }
+                    }
+                }
+            }
+            TopItem::DistinctType(d) if d.span.file == FileId(0) && span_contains(d.span, offset) => {
+                if let Some(t) = resolve_type_ref_target_at(doc, None, &d.underlying, offset, word) {
+                    return Some((t, word_span));
+                }
+                let dname = doc.index.interner.resolve(d.name);
+                if let Some(hsp) = decl_header_ident_span(src, d.span, dname) {
+                    if span_contains(hsp, offset) {
+                        if let Some(&tid) = doc.index.type_by_name.get(&d.name) {
+                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
+                        }
+                    }
+                }
+            }
+            TopItem::Const(c) if c.span.file == FileId(0) && span_contains(c.span, offset) => {
+                if let Some(ty) = &c.ty {
+                    if let Some(t) = resolve_type_ref_target_at(doc, None, ty, offset, word) {
+                        return Some((t, word_span));
+                    }
+                }
+                let cname = doc.index.interner.resolve(c.name);
+                if let Some(hsp) = decl_header_ident_span(src, c.span, cname) {
+                    if span_contains(hsp, offset) {
+                        return Some((
+                            RenameTarget::Const {
+                                def_uri: doc.active_file().uri.clone(),
+                                name: cname.to_string(),
+                            },
+                            hsp,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Inside a function body.
+    let fa = doc.enclosing_fn(offset)?;
+    let sig = &doc.index.fns[fa.fid.0 as usize];
+
+    for tr in &fa.ast.type_refs {
+        if let Some(t) = resolve_type_ref_target_at(doc, Some(fa), tr, offset, word) {
+            return Some((t, word_span));
+        }
+    }
+
+    for pat in &fa.ast.pats {
+        if !span_contains(pat.span, offset) {
+            continue;
+        }
+        match &pat.kind {
+            PatKind::Qualified(ty_sym, var_sym) | PatKind::Call(ty_sym, Some(var_sym), _) => {
+                let tname = fa.resolve_sym(&doc.index, *ty_sym);
+                let vname = fa.resolve_sym(&doc.index, *var_sym);
+                if word == tname {
+                    return RenameTarget::from_type_name(doc, tname).map(|t| (t, word_span));
+                } else if word == vname {
+                    let tsym = doc.index.interner.lookup(tname)?;
+                    let &tid = doc.index.type_by_name.get(&tsym)?;
+                    return RenameTarget::enum_variant(doc, tid, vname).map(|t| (t, word_span));
+                }
+            }
+            PatKind::Ident(sym) => {
+                let bname = fa.resolve_sym(&doc.index, *sym);
+                if word == bname {
+                    if let Some((li, _)) = fa.typed.locals.iter().enumerate().find(|(_, l)| {
+                        fa.resolve_sym(&doc.index, l.name) == bname
+                            && span_contains(pat.span, l.span.start)
+                    }) {
+                        return Some((
+                            RenameTarget::Local {
+                                fid: fa.fid,
+                                lid: LocalId(li as u32),
+                                name: bname.to_string(),
+                            },
+                            word_span,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Enclosing call: named StructInit args or callee (`fn`, `Type.fn`, `x.ufcs`, `.set_field`, `Type(...)`, `Enum.Var(...)`).
+    if let Some(call_eid) = find_enclosing_call(&fa.ast, offset) {
+        if let Some(&rc) = fa.typed.call_targets.get(call_eid.0 as usize) {
+            if let ExprKind::Call { callee, args, .. } = fa.ast.exprs[call_eid.0 as usize].kind {
+                if let ResolvedCall::StructInit(tid) = rc {
+                    for arg in &fa.ast.call_args[args.as_usize()] {
+                        if let Some(nsym) = arg.name {
+                            let aname = fa.resolve_sym(&doc.index, nsym);
+                            if span_contains(arg.span, offset)
+                                && offset < fa.ast.exprs[arg.expr.0 as usize].span.start
+                                && word == aname
+                            {
+                                return RenameTarget::struct_field(doc, tid, aname).map(|t| (t, word_span));
+                            }
+                        }
+                    }
+                }
+                let callee_expr = &fa.ast.exprs[callee.0 as usize];
+                if span_contains(callee_expr.span, offset) {
+                    let on_member = match callee_expr.kind {
+                        ExprKind::Field(recv, _) => offset >= fa.ast.exprs[recv.0 as usize].span.end,
+                        _ => true,
+                    };
+                    if on_member {
+                        let target = match rc {
+                            ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
+                                RenameTarget::from_fn(doc, fid)
+                            }
+                            ResolvedCall::SetOverride { root_fn, field_idx, .. } => doc.index.fns
+                                [root_fn.0 as usize]
+                                .set_fields
+                                .get(field_idx as usize)
+                                .and_then(|sf| {
+                                    RenameTarget::set_field(
+                                        doc,
+                                        root_fn,
+                                        doc.index.interner.resolve(sf.name),
+                                    )
+                                }),
+                            ResolvedCall::StructInit(tid) | ResolvedCall::DistinctInit(tid) => {
+                                RenameTarget::from_type(doc, tid)
+                            }
+                            ResolvedCall::EnumInit { enum_ty, variant_idx } => {
+                                match &doc.index.type_meta(enum_ty).kind {
+                                    TypeKind::Enum(em) => em.variants.get(variant_idx as usize).and_then(|v| {
+                                        RenameTarget::enum_variant(
+                                            doc,
+                                            enum_ty,
+                                            doc.index.interner.resolve(v.name),
+                                        )
+                                    }),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(t) = target {
+                            return Some((t, word_span));
+                        }
+                    } else if let ExprKind::Field(recv, _) = callee_expr.kind {
+                        if let ExprKind::Ident(sym) = fa.ast.exprs[recv.0 as usize].kind {
+                            let rname = fa.resolve_sym(&doc.index, sym);
+                            if word == rname {
+                                if let Some(t) = RenameTarget::from_type_name(doc, rname) {
+                                    return Some((t, word_span));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Innermost expression (field access, enum/flag variant, local, const, type, fn).
+    if let Some(eid) = find_innermost_expr(&fa.ast, offset) {
+        let expr = &fa.ast.exprs[eid.0 as usize];
+        match &expr.kind {
+            ExprKind::Field(recv, field_sym) if offset >= fa.ast.exprs[recv.0 as usize].span.end => {
+                let fname = fa.resolve_sym(&doc.index, *field_sym);
+                if let Some(&rf) = fa.typed.field_targets.get(eid.0 as usize) {
+                    let target = match rf {
+                        ResolvedField::StructField { .. } => fa
+                            .typed
+                            .expr_types
+                            .get(recv.0 as usize)
+                            .and_then(|&recv_ty| RenameTarget::struct_field(doc, recv_ty, fname)),
+                        ResolvedField::TableCol { tbl_ty, .. } => {
+                            match &fa.typed.type_meta(&doc.index, tbl_ty).kind {
+                                TypeKind::Table(tm) => RenameTarget::struct_field(doc, tm.row_ty, fname),
+                                _ => None,
+                            }
+                        }
+                        ResolvedField::EnumUnitVariant { enum_ty, .. } => {
+                            RenameTarget::enum_variant(doc, enum_ty, fname)
+                        }
+                        ResolvedField::FlagVariant { flag_ty, .. } => {
+                            RenameTarget::flag_variant(doc, flag_ty, fname)
+                        }
+                        _ => None,
+                    };
+                    if let Some(t) = target {
+                        return Some((t, word_span));
+                    }
+                }
+            }
+            ExprKind::Ident(sym) => {
+                if let Some(Some(lid)) = fa.typed.expr_locals.get(eid.0 as usize) {
+                    if let Some(local) = fa.typed.locals.get(lid.0 as usize) {
+                        let lname = fa.resolve_sym(&doc.index, local.name);
+                        if sig.set_fields.iter().any(|sf| doc.index.interner.resolve(sf.name) == lname) {
+                            if let Some(t) = RenameTarget::set_field(doc, fa.fid, lname) {
+                                return Some((t, word_span));
+                            }
+                        }
+                        return Some((
+                            RenameTarget::Local {
+                                fid: fa.fid,
+                                lid: *lid,
+                                name: lname.to_string(),
+                            },
+                            word_span,
+                        ));
+                    }
+                }
+                let name = fa.resolve_sym(&doc.index, *sym);
+                if let Some(csym) = doc.index.interner.lookup(name) {
+                    if let Some(&csp) = doc.const_spans.get(&csym) {
+                        if let Some(f) = doc.file_for(csp.file) {
+                            return Some((
+                                RenameTarget::Const {
+                                    def_uri: f.uri.clone(),
+                                    name: name.to_string(),
+                                },
+                                word_span,
+                            ));
+                        }
+                    }
+                    if let Some(t) = RenameTarget::from_type_name(doc, name) {
+                        return Some((t, word_span));
+                    }
+                    if let Some(&fid) = doc.index.fn_by_name.get(&csym) {
+                        if let Some(t) = RenameTarget::from_fn(doc, fid) {
+                            return Some((t, word_span));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Local declaration site (`x = ...`, `loop i in ...`, `with ... as a:`, `set x: T = ...`).
+    for (li, local) in fa.typed.locals.iter().enumerate() {
+        if span_contains(local.span, offset) {
+            let lname = fa.resolve_sym(&doc.index, local.name);
+            if word == lname {
+                if sig.set_fields.iter().any(|sf| doc.index.interner.resolve(sf.name) == lname) {
+                    if let Some(t) = RenameTarget::set_field(doc, fa.fid, lname) {
+                        return Some((t, word_span));
+                    }
+                }
+                return Some((
+                    RenameTarget::Local {
+                        fid: fa.fid,
+                        lid: LocalId(li as u32),
+                        name: lname.to_string(),
+                    },
+                    word_span,
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn analyze_file_bodies(doc: &DocAnalysis, file_id: FileId, filter_name: &str) -> Vec<FnAnalysis> {
+    let mut out = Vec::new();
+    let mut toks = Tokens::new();
+    let mut p_scratch = ParserScratch::default();
+    let mut s_scratch = SemaScratch::default();
+    let base_len = doc.index.interner.len() as u32;
+
+    for (fi, sig) in doc.index.fns.iter().enumerate() {
+        if sig.is_extern || sig.header_span.file != file_id {
+            continue;
+        }
+        let bstart = (sig.body_span.start as usize).min(doc.combined_src.len());
+        let bend = (sig.body_span.end as usize).min(doc.combined_src.len());
+        if bstart >= bend || !src_contains_ident(&doc.combined_src[bstart..bend], filter_name) {
+            continue;
+        }
+        let fid = FnId(fi as u32);
+        let mut ast = AstArena::new();
+        let mut typed = TypedBody::new();
+        let mut local_interner = LocalInterner::new(&doc.index.interner);
+        let mut fn_diags = DiagBag::new();
+        let parsed = parse_body_with_scratch(
+            &doc.combined_src,
+            sig.body_span,
+            &mut toks,
+            &mut ast,
+            &mut p_scratch,
+            &mut local_interner,
+            &mut fn_diags,
+        );
+        let mut sema_diags = DiagBag::new();
+        check_body_with_scratch(
+            &doc.combined_src,
+            &doc.index,
+            &local_interner,
+            fid,
+            &ast,
+            parsed,
+            &mut s_scratch,
+            &mut typed,
+            &mut sema_diags,
+        );
+        let local_syms = collect_local_syms(&ast, &typed, base_len, &local_interner);
+        out.push(FnAnalysis {
+            fid,
+            ast,
+            typed,
+            local_syms,
+        });
+    }
+    out
+}
+
+fn collect_spans_in_type_ref(
+    doc: &DocAnalysis,
+    fa: Option<&FnAnalysis>,
+    tr: &TypeRef,
+    dt: DocTarget<'_>,
+    out: &mut Vec<Span>,
+) {
+    let resolve = |sym: SymId| -> &str {
+        match fa {
+            Some(f) => f.resolve_sym(&doc.index, sym),
+            None => doc.index.interner.resolve(sym),
+        }
+    };
+    walk_type_ref(tr, &mut |node| match dt {
+        DocTarget::Type { name, .. } => match &node.kind {
+            TypeRefKind::Named(sym) | TypeRefKind::Generic(sym, _) if resolve(*sym) == name => {
+                if let Some(sp) = find_ident_span(&doc.combined_src, node.span, name, false) {
+                    out.push(sp);
+                }
+            }
+            TypeRefKind::Qualified(_, sym) if resolve(*sym) == name => {
+                if let Some(sp) = find_ident_span(&doc.combined_src, node.span, name, true) {
+                    out.push(sp);
+                }
+            }
+            _ => {}
+        },
+        DocTarget::Const { name, .. } => {
+            if let TypeRefKind::Array(_, ArrayLen::Const(sym)) = &node.kind {
+                if resolve(*sym) == name {
+                    if let Some(sp) = find_ident_span(&doc.combined_src, node.span, name, true) {
+                        out.push(sp);
+                    }
+                }
+            }
+        }
+        _ => {}
+    });
+}
+
+struct RenameSpans {
+    /// Spans replaced with the full `new_name` (e.g. `Rect.split_h`).
+    full: Vec<Span>,
+    /// UFCS call-site member spans (`r.foo(...)`), replaced with just the method
+    /// name (`split_h`) when renaming a free function to `Type.method`.
+    ufcs: Vec<Span>,
+}
+
+fn collect_rename_spans_in_file(
+    doc: &DocAnalysis,
+    target: &RenameTarget,
+    file_id: FileId,
+    fn_analyses: &[FnAnalysis],
+) -> RenameSpans {
+    let mut out = Vec::new();
+    let mut ufcs_out = Vec::new();
+    let Some(dt) = target.resolve_in_doc(doc) else {
+        return RenameSpans { full: out, ufcs: ufcs_out };
+    };
+    let src = &doc.combined_src;
+
+    if let DocTarget::Local { fid, lid, name } = dt {
+        if file_id == FileId(0) {
+            if let Some(fa) = fn_analyses.iter().find(|f| f.fid == fid) {
+                collect_local_uses(src, fa, lid, name, &mut out);
+            }
+        }
+        return RenameSpans { full: out, ufcs: ufcs_out };
+    }
+
+    let type_decl_matches = |sym: SymId, target_tid: TypeId| -> bool {
+        doc.index.type_by_name.get(&sym) == Some(&target_tid)
+    };
+
+    // 1. Top-level items in `file_id`.
+    for item in &doc.items {
+        match item {
+            TopItem::Callable(hdr) if hdr.header_span.file == file_id => match dt {
+                DocTarget::Function { fid, has_owner, name } => {
+                    if doc.index.fns[fid.0 as usize].header_span == hdr.header_span {
+                        if let Some(sp) = fn_header_ident_span(src, hdr.header_span, name, false, has_owner) {
+                            out.push(sp);
+                        }
+                    }
+                }
+                DocTarget::Type { tid, name } => {
+                    if let Some(osym) = hdr.owner_type {
+                        if type_decl_matches(osym, tid) {
+                            if let Some(sp) = fn_header_ident_span(src, hdr.header_span, name, true, true) {
+                                out.push(sp);
+                            }
+                        }
+                    }
+                    for p in &hdr.params {
+                        collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut out);
+                    }
+                    if let Some(rt) = &hdr.ret_ty {
+                        collect_spans_in_type_ref(doc, None, rt, dt, &mut out);
+                    }
+                }
+                DocTarget::Const { .. } => {
+                    for p in &hdr.params {
+                        collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut out);
+                    }
+                    if let Some(rt) = &hdr.ret_ty {
+                        collect_spans_in_type_ref(doc, None, rt, dt, &mut out);
+                    }
+                }
+                _ => {}
+            },
+            TopItem::ExternBlock(fns, sp) if sp.file == file_id => {
+                for ef in fns {
+                    match dt {
+                        DocTarget::Function { fid, has_owner: false, name }
+                            if doc.index.fns[fid.0 as usize].header_span == ef.span =>
+                        {
+                            if let Some(nsp) = fn_header_ident_span(src, ef.span, name, false, false) {
+                                out.push(nsp);
+                            }
+                        }
+                        DocTarget::Type { .. } | DocTarget::Const { .. } => {
+                            for p in &ef.params {
+                                collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut out);
+                            }
+                            if let Some(rt) = &ef.ret_ty {
+                                collect_spans_in_type_ref(doc, None, rt, dt, &mut out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TopItem::Struct(s) if s.span.file == file_id => match dt {
+                DocTarget::Type { tid, name } => {
+                    if type_decl_matches(s.name, tid) {
+                        if let Some(sp) = decl_header_ident_span(src, s.span, name) {
+                            out.push(sp);
+                        }
+                    }
+                    for f in &s.fields {
+                        collect_spans_in_type_ref(doc, None, &f.ty, dt, &mut out);
+                    }
+                }
+                DocTarget::StructField { tid, field_name } if type_decl_matches(s.name, tid) => {
+                    for f in &s.fields {
+                        if doc.index.interner.resolve(f.name) == field_name {
+                            if let Some(sp) = decl_header_ident_span(src, f.span, field_name) {
+                                out.push(sp);
+                            }
+                        }
+                    }
+                }
+                DocTarget::Function { fid, has_owner: false, name } => {
+                    for attr in &s.attrs {
+                        for arg in &attr.args {
+                            if let AttrArg::Ident(arg_sym) = *arg {
+                                if doc.index.fn_by_name.get(&arg_sym) == Some(&fid) {
+                                    if let Some(sp) = find_ident_span(src, attr.span, name, true) {
+                                        out.push(sp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DocTarget::Const { .. } => {
+                    for f in &s.fields {
+                        collect_spans_in_type_ref(doc, None, &f.ty, dt, &mut out);
+                    }
+                }
+                _ => {}
+            },
+            TopItem::Enum(e) if e.span.file == file_id => match dt {
+                DocTarget::Type { tid, name } => {
+                    if type_decl_matches(e.name, tid) {
+                        if let Some(sp) = decl_header_ident_span(src, e.span, name) {
+                            out.push(sp);
+                        }
+                    }
+                    for v in &e.variants {
+                        for pt in &v.payload {
+                            collect_spans_in_type_ref(doc, None, pt, dt, &mut out);
+                        }
+                    }
+                }
+                DocTarget::EnumVariant { tid, variant_name } if type_decl_matches(e.name, tid) => {
+                    for v in &e.variants {
+                        if doc.index.interner.resolve(v.name) == variant_name {
+                            if let Some(sp) = decl_header_ident_span(src, v.span, variant_name) {
+                                out.push(sp);
+                            }
+                        }
+                    }
+                }
+                DocTarget::Const { .. } => {
+                    for v in &e.variants {
+                        for pt in &v.payload {
+                            collect_spans_in_type_ref(doc, None, pt, dt, &mut out);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            TopItem::Flags(f) if f.span.file == file_id => match dt {
+                DocTarget::Type { tid, name } if type_decl_matches(f.name, tid) => {
+                    if let Some(sp) = decl_header_ident_span(src, f.span, name) {
+                        out.push(sp);
+                    }
+                }
+                DocTarget::FlagVariant { tid, variant_name } if type_decl_matches(f.name, tid) => {
+                    for v in &f.variants {
+                        if doc.index.interner.resolve(v.name) == variant_name {
+                            if let Some(sp) = decl_header_ident_span(src, v.span, variant_name) {
+                                out.push(sp);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            TopItem::View(v) if v.span.file == file_id => {
+                if let DocTarget::Type { tid, name } = dt {
+                    if type_decl_matches(v.name, tid) {
+                        if let Some(sp) = decl_header_ident_span(src, v.span, name) {
+                            out.push(sp);
+                        }
+                    }
+                }
+            }
+            TopItem::DistinctType(d) if d.span.file == file_id => match dt {
+                DocTarget::Type { tid, name } => {
+                    if type_decl_matches(d.name, tid) {
+                        if let Some(sp) = decl_header_ident_span(src, d.span, name) {
+                            out.push(sp);
+                        }
+                    }
+                    collect_spans_in_type_ref(doc, None, &d.underlying, dt, &mut out);
+                }
+                DocTarget::Const { .. } => {
+                    collect_spans_in_type_ref(doc, None, &d.underlying, dt, &mut out);
+                }
+                _ => {}
+            },
+            TopItem::Const(c) if c.span.file == file_id => match dt {
+                DocTarget::Const { sym, name } if c.name == sym => {
+                    if let Some(sp) = decl_header_ident_span(src, c.span, name) {
+                        out.push(sp);
+                    }
+                }
+                DocTarget::Type { .. } => {
+                    if let Some(ty) = &c.ty {
+                        collect_spans_in_type_ref(doc, None, ty, dt, &mut out);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    // 2. Function bodies in `file_id`.
+    for fa in fn_analyses {
+        if doc.index.fns[fa.fid.0 as usize].header_span.file != file_id {
+            continue;
+        }
+
+        match dt {
+            DocTarget::Type { .. } | DocTarget::Const { .. } => {
+                for tr in &fa.ast.type_refs {
+                    collect_spans_in_type_ref(doc, Some(fa), tr, dt, &mut out);
+                }
+            }
+            DocTarget::SetField { fid, field_name } if fa.fid == fid => {
+                if let Some((li, _)) = fa
+                    .typed
+                    .locals
+                    .iter()
+                    .enumerate()
+                    .find(|(_, l)| fa.resolve_sym(&doc.index, l.name) == field_name)
+                {
+                    collect_local_uses(src, fa, LocalId(li as u32), field_name, &mut out);
+                }
+            }
+            _ => {}
+        }
+
+        // Patterns
+        if matches!(dt, DocTarget::Type { .. } | DocTarget::EnumVariant { .. }) {
+            for pat in &fa.ast.pats {
+                let (PatKind::Qualified(ty_sym, var_sym) | PatKind::Call(ty_sym, Some(var_sym), _)) =
+                    &pat.kind
+                else {
+                    continue;
+                };
+                let tname = fa.resolve_sym(&doc.index, *ty_sym);
+                let pat_tid = doc
+                    .index
+                    .interner
+                    .lookup(tname)
+                    .and_then(|s| doc.index.type_by_name.get(&s).copied());
+                match dt {
+                    DocTarget::Type { tid, name } if pat_tid == Some(tid) => {
+                        if let Some(sp) = find_ident_span(src, pat.span, name, false) {
+                            out.push(sp);
+                        }
+                    }
+                    DocTarget::EnumVariant { tid, variant_name }
+                        if pat_tid == Some(tid)
+                            && fa.resolve_sym(&doc.index, *var_sym) == variant_name =>
+                    {
+                        let after_ty = (pat.span.start + tname.len() as u32).min(pat.span.end);
+                        let search = Span::new(pat.span.file, after_ty, pat.span.end);
+                        if let Some(sp) = find_ident_span(src, search, variant_name, false) {
+                            out.push(sp);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Expressions
+        for (ei, expr) in fa.ast.exprs.iter().enumerate() {
+            match &expr.kind {
+                ExprKind::Call { callee, args, .. } => {
+                    let Some(&rc) = fa.typed.call_targets.get(ei) else {
+                        continue;
+                    };
+                    let callee_expr = &fa.ast.exprs[callee.0 as usize];
+                    match (dt, rc) {
+                        (
+                            DocTarget::Function { fid, name, .. },
+                            ResolvedCall::DirectFn(f),
+                        ) if f == fid => {
+                            let sp = match callee_expr.kind {
+                                ExprKind::Field(recv, _) => field_member_span(
+                                    src,
+                                    callee_expr.span,
+                                    fa.ast.exprs[recv.0 as usize].span,
+                                    name,
+                                ),
+                                _ => find_ident_span(src, callee_expr.span, name, false),
+                            };
+                            if let Some(sp) = sp {
+                                out.push(sp);
+                            }
+                        }
+                        (
+                            DocTarget::Function { fid, name, .. },
+                            ResolvedCall::UfcsFn { fid: f, .. },
+                        ) if f == fid => {
+                            let sp = match callee_expr.kind {
+                                ExprKind::Field(recv, _) => field_member_span(
+                                    src,
+                                    callee_expr.span,
+                                    fa.ast.exprs[recv.0 as usize].span,
+                                    name,
+                                ),
+                                _ => find_ident_span(src, callee_expr.span, name, false),
+                            };
+                            if let Some(sp) = sp {
+                                ufcs_out.push(sp);
+                            }
+                        }
+                        (
+                            DocTarget::SetField { fid, field_name },
+                            ResolvedCall::SetOverride { root_fn, field_idx, .. },
+                        ) if root_fn == fid => {
+                            let matches_sf = doc.index.fns[root_fn.0 as usize]
+                                .set_fields
+                                .get(field_idx as usize)
+                                .is_some_and(|sf| doc.index.interner.resolve(sf.name) == field_name);
+                            if matches_sf {
+                                if let ExprKind::Field(recv, _) = callee_expr.kind {
+                                    if let Some(sp) = field_member_span(
+                                        src,
+                                        callee_expr.span,
+                                        fa.ast.exprs[recv.0 as usize].span,
+                                        field_name,
+                                    ) {
+                                        out.push(sp);
+                                    }
+                                }
+                            }
+                        }
+                        (
+                            DocTarget::Type { tid, name },
+                            ResolvedCall::StructInit(t) | ResolvedCall::DistinctInit(t),
+                        ) if t == tid => {
+                            let sp = match callee_expr.kind {
+                                ExprKind::Field(recv, _) => field_member_span(
+                                    src,
+                                    callee_expr.span,
+                                    fa.ast.exprs[recv.0 as usize].span,
+                                    name,
+                                ),
+                                _ => find_ident_span(src, callee_expr.span, name, false),
+                            };
+                            if let Some(sp) = sp {
+                                out.push(sp);
+                            }
+                        }
+                        (DocTarget::Type { tid, name }, ResolvedCall::EnumInit { enum_ty, .. })
+                            if enum_ty == tid =>
+                        {
+                            if let ExprKind::Field(recv, _) = callee_expr.kind {
+                                if let Some(sp) =
+                                    find_ident_span(src, fa.ast.exprs[recv.0 as usize].span, name, true)
+                                {
+                                    out.push(sp);
+                                }
+                            }
+                        }
+                        (DocTarget::Type { tid, name }, ResolvedCall::DirectFn(f))
+                            if doc.index.fns[f.0 as usize].owner_type == Some(tid) =>
+                        {
+                            if let ExprKind::Field(recv, _) = callee_expr.kind {
+                                if let Some(sp) =
+                                    find_ident_span(src, fa.ast.exprs[recv.0 as usize].span, name, true)
+                                {
+                                    out.push(sp);
+                                }
+                            }
+                        }
+                        (DocTarget::StructField { tid, field_name }, ResolvedCall::StructInit(t))
+                            if t == tid =>
+                        {
+                            for arg in &fa.ast.call_args[args.as_usize()] {
+                                if arg.name.is_some_and(|ns| fa.resolve_sym(&doc.index, ns) == field_name) {
+                                    let aend = fa.ast.exprs[arg.expr.0 as usize].span.start;
+                                    let search = Span::new(arg.span.file, arg.span.start, aend.max(arg.span.start));
+                                    if let Some(sp) = find_ident_span(src, search, field_name, false) {
+                                        out.push(sp);
+                                    }
+                                }
+                            }
+                        }
+                        (
+                            DocTarget::EnumVariant { tid, variant_name },
+                            ResolvedCall::EnumInit { enum_ty, variant_idx },
+                        ) if enum_ty == tid => {
+                            let matches_v = match &doc.index.type_meta(enum_ty).kind {
+                                TypeKind::Enum(em) => em
+                                    .variants
+                                    .get(variant_idx as usize)
+                                    .is_some_and(|v| doc.index.interner.resolve(v.name) == variant_name),
+                                _ => false,
+                            };
+                            if matches_v {
+                                if let ExprKind::Field(recv, _) = callee_expr.kind {
+                                    if let Some(sp) = field_member_span(
+                                        src,
+                                        callee_expr.span,
+                                        fa.ast.exprs[recv.0 as usize].span,
+                                        variant_name,
+                                    ) {
+                                        out.push(sp);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ExprKind::Field(recv, field_sym) => {
+                    let Some(&rf) = fa.typed.field_targets.get(ei) else {
+                        continue;
+                    };
+                    let fname = fa.resolve_sym(&doc.index, *field_sym);
+                    let recv_span = fa.ast.exprs[recv.0 as usize].span;
+                    match (dt, rf) {
+                        (DocTarget::StructField { tid, field_name }, ResolvedField::StructField { .. })
+                            if fname == field_name
+                                && fa.typed.expr_types.get(recv.0 as usize) == Some(&tid) =>
+                        {
+                            if let Some(sp) = field_member_span(src, expr.span, recv_span, field_name) {
+                                out.push(sp);
+                            }
+                        }
+                        (DocTarget::StructField { tid, field_name }, ResolvedField::TableCol { tbl_ty, .. })
+                            if fname == field_name =>
+                        {
+                            if let TypeKind::Table(tm) = &fa.typed.type_meta(&doc.index, tbl_ty).kind {
+                                if tm.row_ty == tid {
+                                    if let Some(sp) = field_member_span(src, expr.span, recv_span, field_name) {
+                                        out.push(sp);
+                                    }
+                                }
+                            }
+                        }
+                        (
+                            DocTarget::EnumVariant { tid, variant_name },
+                            ResolvedField::EnumUnitVariant { enum_ty, .. },
+                        ) if enum_ty == tid && fname == variant_name => {
+                            if let Some(sp) = field_member_span(src, expr.span, recv_span, variant_name) {
+                                out.push(sp);
+                            }
+                        }
+                        (
+                            DocTarget::FlagVariant { tid, variant_name },
+                            ResolvedField::FlagVariant { flag_ty, .. },
+                        ) if flag_ty == tid && fname == variant_name => {
+                            if let Some(sp) = field_member_span(src, expr.span, recv_span, variant_name) {
+                                out.push(sp);
+                            }
+                        }
+                        (
+                            DocTarget::Type { tid, name },
+                            ResolvedField::EnumUnitVariant { enum_ty: t, .. }
+                            | ResolvedField::FlagVariant { flag_ty: t, .. },
+                        ) if t == tid => {
+                            if let Some(sp) = find_ident_span(src, recv_span, name, true) {
+                                out.push(sp);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ExprKind::Ident(sym) => {
+                    if let DocTarget::Const { name, .. } = dt {
+                        if fa.resolve_sym(&doc.index, *sym) == name
+                            && fa.typed.expr_locals.get(ei).copied().flatten().is_none()
+                            && fa.typed.expr_consts.get(ei).copied().flatten().is_some()
+                        {
+                            if let Some(sp) = find_ident_span(src, expr.span, name, false) {
+                                out.push(sp);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    RenameSpans { full: out, ufcs: ufcs_out }
+}
+
+fn get_prepare_rename(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
+    let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, character);
+    let Some((target, span)) = resolve_rename_target(doc, offset) else {
+        return JsonValue::Null;
+    };
+    let range = doc.active_file().span_to_lsp_range(&doc.combined_src, span);
+    object! {
+        range: range,
+        placeholder: target.name(),
+    }
+}
+
+const MAX_WORKSPACE_RENAME_FILES: usize = 512;
+
+fn collect_workspace_neo_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if out.len() >= MAX_WORKSPACE_RENAME_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_WORKSPACE_RENAME_FILES {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if matches!(name, ".git" | "target" | "node_modules") {
+                    continue;
+                }
+            }
+            collect_workspace_neo_files(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("neo") {
+            out.push(path);
+        }
+    }
+}
+
 pub struct LspServer<R = io::BufReader<io::Stdin>, W = io::Stdout> {
     transport: Transport<R, W>,
     documents: FxHashMap<String, String>,
@@ -3190,6 +4748,9 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                                 textDocumentSync: 1,
                                 definitionProvider: true,
                                 hoverProvider: true,
+                                renameProvider: {
+                                    prepareProvider: true,
+                                },
                                 completionProvider: {
                                     triggerCharacters: [".", ":", " "],
                                 },
@@ -3303,6 +4864,37 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                         .unwrap_or_else(|| object! { data: [] });
                     self.send_response(id, result)?;
                 }
+                "textDocument/prepareRename" => {
+                    let result = match msg["params"]["textDocument"]["uri"].as_str() {
+                        Some(uri) => {
+                            let line = msg["params"]["position"]["line"].as_u32().unwrap_or(0);
+                            let ch = msg["params"]["position"]["character"]
+                                .as_u32()
+                                .unwrap_or(0);
+                            self.ensure_analysis(uri)
+                                .map(|doc| get_prepare_rename(doc, line, ch))
+                                .unwrap_or(JsonValue::Null)
+                        }
+                        None => JsonValue::Null,
+                    };
+                    self.send_response(id, result)?;
+                }
+                "textDocument/rename" => {
+                    let result = match (
+                        msg["params"]["textDocument"]["uri"].as_str(),
+                        msg["params"]["newName"].as_str(),
+                    ) {
+                        (Some(uri), Some(new_name)) => {
+                            let line = msg["params"]["position"]["line"].as_u32().unwrap_or(0);
+                            let ch = msg["params"]["position"]["character"]
+                                .as_u32()
+                                .unwrap_or(0);
+                            self.handle_rename(uri, line, ch, new_name)
+                        }
+                        _ => JsonValue::Null,
+                    };
+                    self.send_response(id, result)?;
+                }
                 "shutdown" => {
                     self.send_response(id, JsonValue::Null)?;
                 }
@@ -3315,6 +4907,154 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             }
         }
         Ok(())
+    }
+
+    fn handle_rename(&mut self, uri: &str, line: u32, ch: u32, new_name: &str) -> JsonValue {
+        let Some(doc) = self.ensure_analysis(uri) else {
+            return JsonValue::Null;
+        };
+        let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, ch);
+        let Some((target, _)) = resolve_rename_target(doc, offset) else {
+            return JsonValue::Null;
+        };
+        let ufcs_name = if is_valid_rename_ident(new_name) {
+            new_name
+        } else if matches!(target, RenameTarget::Function { owner_type: None, .. }) {
+            let Some((_, method)) = parse_qualified_fn_rename(new_name) else {
+                return JsonValue::Null;
+            };
+            method
+        } else {
+            return JsonValue::Null;
+        };
+        let target_name = target.name().to_string();
+
+        // Collect (start_byte_in_file, end_byte_in_file, range_json, is_ufcs) per URI.
+        let mut edits_by_uri: FxHashMap<String, Vec<(u32, u32, JsonValue, bool)>> = FxHashMap::default();
+        let mut visited_uris: FxHashSet<String> = FxHashSet::default();
+
+        let push_spans = |doc: &DocAnalysis,
+                          file_id: FileId,
+                          spans: RenameSpans,
+                          edits_by_uri: &mut FxHashMap<String, Vec<(u32, u32, JsonValue, bool)>>| {
+            let Some(f) = doc.file_for(file_id) else {
+                return;
+            };
+            let entry = edits_by_uri.entry(f.uri.clone()).or_default();
+            for (sp, is_ufcs) in spans
+                .full
+                .into_iter()
+                .map(|s| (s, false))
+                .chain(spans.ufcs.into_iter().map(|s| (s, true)))
+            {
+                if sp.file != file_id {
+                    continue;
+                }
+                let range = f.span_to_lsp_range(&doc.combined_src, sp);
+                entry.push((sp.start, sp.end, range, is_ufcs));
+            }
+        };
+
+        // 1. Active file (`FileId(0)`).
+        let active_spans = collect_rename_spans_in_file(doc, &target, FileId(0), &doc.fn_analyses);
+        push_spans(doc, FileId(0), active_spans, &mut edits_by_uri);
+        visited_uris.insert(doc.active_file().uri.clone());
+
+        // 2. Cross-file rename across imported files in `doc.files[1..]`, open docs (reusing cache),
+        //    and unopened workspace `.neo` files.
+        if !target.is_local() {
+            for fi in 1..doc.files.len() {
+                let fid = FileId(fi as u32);
+                let f = &doc.files[fi];
+                let fsrc = &doc.combined_src[f.base_offset as usize..f.end_offset as usize];
+                visited_uris.insert(f.uri.clone());
+                if !src_contains_ident(fsrc, &target_name) {
+                    continue;
+                }
+                let extra_fns = analyze_file_bodies(doc, fid, &target_name);
+                let spans = collect_rename_spans_in_file(doc, &target, fid, &extra_fns);
+                push_spans(doc, fid, spans, &mut edits_by_uri);
+            }
+
+            // Open documents: reuse/populate `self.cache` instead of re-analyzing from scratch.
+            let open_candidates: Vec<String> = self
+                .documents
+                .iter()
+                .filter(|(open_uri, open_text)| {
+                    !visited_uris.contains(*open_uri) && src_contains_ident(open_text, &target_name)
+                })
+                .map(|(open_uri, _)| open_uri.clone())
+                .collect();
+            for open_uri in open_candidates {
+                visited_uris.insert(open_uri.clone());
+                if let Some(open_doc) = self.ensure_analysis(&open_uri) {
+                    let spans = collect_rename_spans_in_file(
+                        open_doc,
+                        &target,
+                        FileId(0),
+                        &open_doc.fn_analyses,
+                    );
+                    push_spans(open_doc, FileId(0), spans, &mut edits_by_uri);
+                }
+            }
+
+            // Unopened workspace/sibling `.neo` files on disk.
+            let search_root = self.workspace_root.clone().or_else(|| {
+                uri_to_path(uri).and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            });
+            if let Some(root) = search_root {
+                let mut disk_files = Vec::new();
+                collect_workspace_neo_files(&root, &mut disk_files);
+                for path in disk_files {
+                    let file_uri = path_to_uri(&path);
+                    if visited_uris.contains(&file_uri) {
+                        continue;
+                    }
+                    let Ok(content) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    if !src_contains_ident(&content, &target_name) {
+                        continue;
+                    }
+                    visited_uris.insert(file_uri.clone());
+                    let cand_doc = analyze_document(
+                        &file_uri,
+                        &content,
+                        &self.documents,
+                        self.workspace_root.as_deref(),
+                    );
+                    let spans = collect_rename_spans_in_file(
+                        &cand_doc,
+                        &target,
+                        FileId(0),
+                        &cand_doc.fn_analyses,
+                    );
+                    push_spans(&cand_doc, FileId(0), spans, &mut edits_by_uri);
+                }
+            }
+        }
+
+        // Deduplicate & sort edits per URI, then format WorkspaceEdit.
+        let mut changes = jzon::object::Object::new();
+        for (edit_uri, mut list) in edits_by_uri {
+            if list.is_empty() {
+                continue;
+            }
+            list.sort_by_key(|(s, e, _, _)| (*s, *e));
+            list.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+            let mut arr = array![];
+            for (_, _, range, is_ufcs) in list {
+                let _ = arr.push(object! {
+                    range: range,
+                    newText: if is_ufcs { ufcs_name } else { new_name },
+                });
+            }
+            changes.insert(&edit_uri, arr);
+        }
+
+        object! {
+            changes: JsonValue::Object(changes),
+        }
     }
 
     fn send_response(&mut self, id: &JsonValue, result: JsonValue) -> io::Result<()> {
@@ -3926,5 +5666,287 @@ fn main() -> i32:
                 "missing `{expected}` in {labels:?}"
             );
         }
+    }
+
+    fn apply_text_edits(src: &str, edits: &JsonValue) -> String {
+        let idx = IndexedFile::new("file:///tmp/apply.neo".into(), 0, src);
+        let mut ranges: Vec<(usize, usize, &str)> = edits
+            .members()
+            .map(|e| {
+                let s = idx.lsp_to_offset(
+                    src,
+                    e["range"]["start"]["line"].as_u32().unwrap(),
+                    e["range"]["start"]["character"].as_u32().unwrap(),
+                ) as usize;
+                let en = idx.lsp_to_offset(
+                    src,
+                    e["range"]["end"]["line"].as_u32().unwrap(),
+                    e["range"]["end"]["character"].as_u32().unwrap(),
+                ) as usize;
+                (s, en, e["newText"].as_str().unwrap())
+            })
+            .collect();
+        ranges.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut out = src.to_string();
+        for (s, en, rep) in ranges {
+            out.replace_range(s..en, rep);
+        }
+        out
+    }
+
+    #[test]
+    fn lsp_rename_namespaced_functions_types_fields_locals_and_cross_file() {
+        let src = "\
+struct Vec2:
+    x: i32
+    y: i32
+
+struct Vec3:
+    x: i32
+    y: i32
+    z: i32
+
+fn Vec2.dot(a: Vec2, b: Vec2) -> i32:
+    return a.x * b.x + a.y * b.y
+
+fn Vec3.dot(a: Vec3, b: Vec3) -> i32:
+    return a.x * b.x + a.y * b.y + a.z * b.z
+
+fn main() -> i32:
+    v1 = Vec2(x: 1, y: 2)
+    v2 = Vec2(x: 3, y: 4)
+    v3 = Vec3(x: 1, y: 2, z: 3)
+    r1 = Vec2.dot(v1, v2)
+    r2 = v1.dot(v2)
+    r3 = Vec3.dot(v3, v3)
+    return r1 + r2 + r3
+";
+        let uri = "file:///tmp/rename_ns_test.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src } },
+            },
+            // 1. prepareRename on `Vec2.dot` (line 9, col 9 = `dot`)
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "textDocument/prepareRename",
+                params: { textDocument: { uri: uri }, position: { line: 9, character: 9 } },
+            },
+            // 2. rename `Vec2.dot` -> `inner` from UFCS call site `v1.dot(v2)` (line 20, col 13)
+            object! {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "textDocument/rename",
+                params: { textDocument: { uri: uri }, position: { line: 20, character: 13 }, newName: "inner" },
+            },
+            // 3. rename `Vec2` -> `Point2` from `fn Vec2.dot` owner prefix (line 9, col 4)
+            object! {
+                jsonrpc: "2.0",
+                id: 4,
+                method: "textDocument/rename",
+                params: { textDocument: { uri: uri }, position: { line: 9, character: 4 }, newName: "Point2" },
+            },
+            // 4. rename `Vec2.x` -> `px` from `a.x` inside `Vec2.dot` (line 10, col 13)
+            object! {
+                jsonrpc: "2.0",
+                id: 5,
+                method: "textDocument/rename",
+                params: { textDocument: { uri: uri }, position: { line: 10, character: 13 }, newName: "px" },
+            },
+            // 5. rename local `v1` -> `first` (line 16, col 5)
+            object! {
+                jsonrpc: "2.0",
+                id: 6,
+                method: "textDocument/rename",
+                params: { textDocument: { uri: uri }, position: { line: 16, character: 5 }, newName: "first" },
+            },
+            // 6. prepareRename on keyword `fn` (line 9, col 0) -> null
+            object! {
+                jsonrpc: "2.0",
+                id: 7,
+                method: "textDocument/prepareRename",
+                params: { textDocument: { uri: uri }, position: { line: 9, character: 0 } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        assert_eq!(responses[0]["result"]["capabilities"]["renameProvider"]["prepareProvider"], true);
+        // responses[1] is publishDiagnostics
+        assert_eq!(responses[2]["result"]["placeholder"], "dot");
+
+        // Rename `Vec2.dot` -> `inner` renames declaration + `Vec2.dot` + `v1.dot`, leaving `Vec3.dot` untouched!
+        let renamed_dot = apply_text_edits(src, &responses[3]["result"]["changes"][uri]);
+        assert!(renamed_dot.contains("fn Vec2.inner(a: Vec2, b: Vec2)"));
+        assert!(renamed_dot.contains("r1 = Vec2.inner(v1, v2)"));
+        assert!(renamed_dot.contains("r2 = v1.inner(v2)"));
+        assert!(renamed_dot.contains("fn Vec3.dot(a: Vec3, b: Vec3)"));
+        assert!(renamed_dot.contains("r3 = Vec3.dot(v3, v3)"));
+
+        // Rename `Vec2` -> `Point2` renames struct, owner prefix, params, ctors, qualified call!
+        let renamed_ty = apply_text_edits(src, &responses[4]["result"]["changes"][uri]);
+        assert!(renamed_ty.contains("struct Point2:"));
+        assert!(renamed_ty.contains("fn Point2.dot(a: Point2, b: Point2) -> i32:"));
+        assert!(renamed_ty.contains("v1 = Point2(x: 1, y: 2)"));
+        assert!(renamed_ty.contains("r1 = Point2.dot(v1, v2)"));
+        assert!(renamed_ty.contains("struct Vec3:"));
+
+        // Rename `Vec2.x` -> `px` renames field decl, field accesses, and named ctor args, NOT `Vec3.x`!
+        let renamed_field = apply_text_edits(src, &responses[5]["result"]["changes"][uri]);
+        assert!(renamed_field.contains("px: i32"));
+        assert!(renamed_field.contains("return a.px * b.px + a.y * b.y"));
+        assert!(renamed_field.contains("v1 = Vec2(px: 1, y: 2)"));
+        assert!(renamed_field.contains("v3 = Vec3(x: 1, y: 2, z: 3)"));
+
+        // Rename local `v1` -> `first`
+        let renamed_local = apply_text_edits(src, &responses[6]["result"]["changes"][uri]);
+        assert!(renamed_local.contains("first = Vec2(x: 1, y: 2)"));
+        assert!(renamed_local.contains("r1 = Vec2.dot(first, v2)"));
+        assert!(renamed_local.contains("r2 = first.dot(v2)"));
+
+        // Keyword `fn` cannot be renamed
+        assert!(responses[7]["result"].is_null());
+
+        // 7. Cross-file rename (both directions: rename in caller updates callee, rename in callee updates caller!)
+        let tmp_dir = std::env::temp_dir().join("neoc_lsp_rename_cross_file");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let lib_path = tmp_dir.join("geom.neo");
+        let app_path = tmp_dir.join("app.neo");
+        let lib_src = "\
+struct Box2:
+    w: i32
+
+fn Box2.area(b: Box2) -> i32:
+    return b.w * b.w
+";
+        let app_src = "\
+use geom
+
+fn main() -> i32:
+    b = Box2(w: 4)
+    return Box2.area(b) + b.area()
+";
+        std::fs::write(&lib_path, lib_src).unwrap();
+        std::fs::write(&app_path, app_src).unwrap();
+        let lib_uri = path_to_uri(&lib_path);
+        let app_uri = path_to_uri(&app_path);
+        let root_uri = path_to_uri(&tmp_dir);
+
+        let cf_res = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: { rootUri: root_uri.as_str() } },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: lib_uri.as_str(), languageId: "neolang", version: 1, text: lib_src } },
+            },
+            // Rename `Box2.area` -> `size` from `geom.neo` (line 3, col 9) -> should update BOTH geom.neo AND app.neo!
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "textDocument/rename",
+                params: { textDocument: { uri: lib_uri.as_str() }, position: { line: 3, character: 9 }, newName: "size" },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+        let changes = &cf_res[2]["result"]["changes"];
+        let new_lib = apply_text_edits(lib_src, &changes[lib_uri.as_str()]);
+        let new_app = apply_text_edits(app_src, &changes[app_uri.as_str()]);
+        assert!(new_lib.contains("fn Box2.size(b: Box2) -> i32:"), "lib:\n{new_lib}");
+        assert!(new_app.contains("return Box2.size(b) + b.size()"), "app:\n{new_app}");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lsp_rename_lexer_ident_and_comment_safety() {
+        assert!(is_valid_rename_ident("foo"));
+        assert!(is_valid_rename_ident("_bar_1"));
+        assert!(is_valid_rename_ident("default"));
+        assert!(is_valid_rename_ident("splat"));
+        assert!(!is_valid_rename_ident(""));
+        assert!(!is_valid_rename_ident("fn"));
+        assert!(!is_valid_rename_ident("type"));
+        assert!(!is_valid_rename_ident("123abc"));
+        assert!(!is_valid_rename_ident("a b"));
+
+        // Comments mentioning the struct name must not be treated as rename targets or edited.
+        let src = "\
+struct Item:
+    # Item comment should stay untouched
+    val: i32
+
+fn main() -> i32:
+    x = Item(val: 1)
+    return x.val
+";
+        let uri = "file:///tmp/rename_comment_test.neo";
+        let res = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src } },
+            },
+            // Cursor on `Item` inside comment (line 1, col 7) -> must be null
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "textDocument/prepareRename",
+                params: { textDocument: { uri: uri }, position: { line: 1, character: 7 } },
+            },
+            // Rename `Item` -> `Entry` from struct header (line 0, col 8)
+            object! {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "textDocument/rename",
+                params: { textDocument: { uri: uri }, position: { line: 0, character: 8 }, newName: "Entry" },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+        assert!(res[2]["result"].is_null(), "comment should not be renameable");
+        let renamed = apply_text_edits(src, &res[3]["result"]["changes"][uri]);
+        assert!(renamed.contains("struct Entry:"), "renamed:\n{renamed}");
+        assert!(renamed.contains("# Item comment should stay untouched"), "renamed:\n{renamed}");
+        assert!(renamed.contains("x = Entry(val: 1)"), "renamed:\n{renamed}");
+
+        // Renaming a free function `split_rect_h` -> `Rect.split_h` updates decl + direct calls to `Rect.split_h`
+        // and UFCS calls `r.split_rect_h()` to `r.split_h()`.
+        let fn_src = "\
+struct Rect:
+    w: i32
+    h: i32
+
+fn split_rect_h(r: Rect) -> i32:
+    return r.h / 2
+
+fn main() -> i32:
+    r = Rect(w: 10, h: 20)
+    a = split_rect_h(r)
+    b = r.split_rect_h()
+    return a + b
+";
+        let fn_uri = "file:///tmp/rename_free_to_ns.neo";
+        let fn_res = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: fn_uri, languageId: "neolang", version: 1, text: fn_src } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "textDocument/rename",
+                params: { textDocument: { uri: fn_uri }, position: { line: 4, character: 5 }, newName: "Rect.split_h" },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+        let renamed_fn = apply_text_edits(fn_src, &fn_res[2]["result"]["changes"][fn_uri]);
+        assert!(renamed_fn.contains("fn Rect.split_h(r: Rect) -> i32:"), "renamed_fn:\n{renamed_fn}");
+        assert!(renamed_fn.contains("a = Rect.split_h(r)"), "renamed_fn:\n{renamed_fn}");
+        assert!(renamed_fn.contains("b = r.split_h()"), "renamed_fn:\n{renamed_fn}");
     }
 }

@@ -1,8 +1,0 @@
-use math_ops
-
-fn main() -> i32:
-    s = add(15, 25)
-    p = multiply(6, 7)
-    print(s)
-    print(p)
-    s + p

@@ -1,0 +1,14 @@
+# Origin Tracking with from (spec/04)
+
+fn pick_label(primary: str, fallback: str) -> str from (primary, fallback):
+    if primary.len > 0:
+        return primary
+    return fallback
+
+fn main() -> i32:
+    a = pick_label("", "default")
+    b = pick_label("custom", "default")
+
+    assert(a == "default")
+    assert(b == "custom")
+    return 0

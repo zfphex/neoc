@@ -1,0 +1,17 @@
+# Structs, Defaults, and Update Syntax (spec/03)
+
+struct Config:
+    width: i32 = 800
+    height: i32 = 600
+    vsync: bool = true
+
+fn main() -> i32:
+    # Default, update/spread, and positional initialization
+    base = Config(..default)
+    custom = Config(..base, width: 1280)
+    pos = Config(640, 480, false)
+
+    assert(base.width == 800 && base.height == 600 && base.vsync)
+    assert(custom.width == 1280 && custom.height == 600)
+    assert(pos.width == 640 && !pos.vsync)
+    return 0

@@ -1,0 +1,20 @@
+# Typed Bitmasks with flags (spec/03)
+
+flags Perms: u8:
+    Read
+    Write
+    Exec
+    ReadWrite = Read | Write
+
+fn main() -> i32:
+    mut p = Perms.ReadWrite
+    assert(p.has(Perms.Read))
+    assert(p.has(Perms.Write))
+    assert(!p.has(Perms.Exec))
+
+    p = p | Perms.Exec
+    assert(p.bits() == 7)
+
+    only_read = p & Perms.Read
+    assert(only_read == Perms.Read)
+    return 0

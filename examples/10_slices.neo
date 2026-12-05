@@ -1,0 +1,21 @@
+# Slices and Sub-Slicing (spec/03)
+
+fn scale(mut xs: mut [i32], factor: i32):
+    loop i in 0..xs.len:
+        xs[i] *= factor
+
+fn sum(xs: [i32]) -> i32:
+    mut total = 0
+    loop i in 0..xs.len:
+        total += xs[i]
+    return total
+
+fn main() -> i32:
+    mut data: [i32, 5] = [1, 2, 3, 4, 5]
+    scale(data.as_mut_slice(), 2)
+    assert(sum(data) == 30)
+
+    mid = data[1..4]                # zero-copy sub-slice [4, 6, 8]
+    assert(mid.len == 3)
+    assert(sum(mid) == 18)
+    return 0

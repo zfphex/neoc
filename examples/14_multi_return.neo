@@ -1,0 +1,18 @@
+# Multiple Return Values (spec/04)
+
+fn divmod(a: i32, b: i32) -> (i32, i32):
+    return a / b, a % b
+
+fn main() -> i32:
+    q, r = divmod(23, 5)
+    assert(q == 4 && r == 3)
+
+    # Discard unwanted values with `_`
+    _, rem = divmod(17, 4)
+    assert(rem == 1)
+
+    # Mutable destructuring
+    mut quotient, _ = divmod(50, 8)
+    quotient += 1
+    assert(quotient == 7)
+    return 0

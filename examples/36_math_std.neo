@@ -1,0 +1,21 @@
+# Standard Math Library (spec/09)
+
+use math
+
+fn main() -> i32:
+    assert(abs(-5.0) == 5.0)
+    assert(sqrt(16.0) == 4.0)
+
+    # sin^2(x) + cos^2(x) == 1
+    rad = to_radians(60.0)
+    s = sin(rad)
+    c = cos(rad)
+    identity = s * s + c * c
+    assert(identity > 0.999 && identity < 1.001)
+
+    # Vector dot and cross products
+    a = f32x3(1.0, 0.0, 0.0)
+    b = f32x3(0.0, 1.0, 0.0)
+    assert(dot3(a, b) == 0.0)
+    assert(cross3(a, b).z == 1.0)
+    return 0

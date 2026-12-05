@@ -1,0 +1,28 @@
+# Indentation-Scoped Containers with @scope_exit (spec/04, spec/05)
+
+@scope_exit(pop)
+struct LayoutStack:
+    depth: i32
+    max_depth: i32
+
+fn push(mut s: LayoutStack) -> i32:
+    s.depth += 1
+    if s.depth > s.max_depth:
+        s.max_depth = s.depth
+    return s.depth
+
+fn pop(mut s: LayoutStack):
+    s.depth -= 1
+
+fn main() -> i32:
+    mut ui = LayoutStack(depth: 0, max_depth: 0)
+
+    with ui.push():
+        assert(ui.depth == 1)
+        with ui.push():
+            assert(ui.depth == 2)
+        assert(ui.depth == 1)
+
+    assert(ui.depth == 0)
+    assert(ui.max_depth == 2)
+    return 0

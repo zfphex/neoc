@@ -1,0 +1,22 @@
+# Owned Strings and Vec[T] Containers (spec/03)
+
+fn str_len(s: str) -> i32:
+    return s.len() as i32
+
+fn main() -> i32:
+    mut s = String.from("neo")
+    s.push_str("-")
+    s.push_fmt("v%", 2)
+    assert(s == "neo-v2")
+    assert(str_len(s) == 6)         # implicit String -> str borrow
+
+    formatted = format("x=% hex=%x", 10, 255)
+    assert(formatted == "x=10 hex=ff")
+
+    mut nums = Vec[i32]()
+    nums.push(10)
+    nums.push(20)
+    nums.push(30)
+    assert(nums.len == 3)
+    assert(nums[1] == 20)
+    return 0

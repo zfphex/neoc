@@ -1,0 +1,21 @@
+# Primitives, Widening, and Explicit Casts (spec/03)
+
+fn main() -> i32:
+    # Signed/unsigned integers, floats, and bool
+    small: i16 = 42
+    wide: i64 = small           # lossless widening is implicit
+    assert(wide == 42)
+
+    pi: f32 = 3.14
+    precise: f64 = pi           # f32 -> f64 widening is implicit
+    assert(precise > 3.13)
+
+    # Narrowing and float<->int conversions require explicit `as`
+    truncated: i32 = pi as i32
+    byte: u8 = (255 as i32) as u8
+    flag: bool = truncated == 3
+
+    assert(truncated == 3)
+    assert(byte == 255)
+    assert(flag)
+    return 0

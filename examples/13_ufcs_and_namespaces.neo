@@ -1,0 +1,20 @@
+# UFCS and Type-Qualified Namespaces (spec/04)
+
+struct Vec2:
+    x: f32
+    y: f32
+
+fn Vec2.unit_x() -> Vec2:
+    return Vec2(1.0, 0.0)
+
+fn Vec2.dot(a: Vec2, b: Vec2) -> f32:
+    return a.x * b.x + a.y * b.y
+
+fn main() -> i32:
+    a = Vec2.unit_x()
+    b = Vec2(3.0, 4.0)
+
+    # UFCS: a.dot(b) resolves to Vec2.dot(a, b)
+    assert(a.dot(b) == 3.0)
+    assert(Vec2.dot(b, b) == 25.0)
+    return 0

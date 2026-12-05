@@ -328,6 +328,55 @@ function activate(context) {
     })
   );
 
+  // Rename Provider (F2)
+  context.subscriptions.push(
+    vscode.languages.registerRenameProvider('neolang', {
+      async prepareRename(doc, pos) {
+        if (!rpc) throw new Error('NeoLang LSP is not running.');
+        syncDocument(doc);
+        const res = await rpc.request('textDocument/prepareRename', {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: pos.line, character: pos.character }
+        });
+        if (!res?.range) {
+          throw new Error('You cannot rename this element.');
+        }
+        return {
+          range: new vscode.Range(
+            res.range.start.line, res.range.start.character,
+            res.range.end.line, res.range.end.character
+          ),
+          placeholder: res.placeholder || ''
+        };
+      },
+      async provideRenameEdits(doc, pos, newName) {
+        if (!rpc) return null;
+        syncDocument(doc);
+        const res = await rpc.request('textDocument/rename', {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: pos.line, character: pos.character },
+          newName
+        });
+        if (!res?.changes) return null;
+        const wsEdit = new vscode.WorkspaceEdit();
+        for (const [uriStr, edits] of Object.entries(res.changes)) {
+          const targetUri = vscode.Uri.parse(uriStr);
+          for (const e of edits) {
+            wsEdit.replace(
+              targetUri,
+              new vscode.Range(
+                e.range.start.line, e.range.start.character,
+                e.range.end.line, e.range.end.character
+              ),
+              e.newText
+            );
+          }
+        }
+        return wsEdit;
+      }
+    })
+  );
+
   // Semantic Tokens Provider
   const legend = new vscode.SemanticTokensLegend([
     'keyword', 'type', 'function', 'struct', 'parameter', 'variable', 'property', 'string', 'number', 'operator'

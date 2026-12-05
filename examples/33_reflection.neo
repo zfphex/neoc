@@ -1,0 +1,25 @@
+# Compile-Time Reflection and fields_of (spec/09)
+
+struct Vec3:
+    x: i32
+    y: i32
+    z: i32
+
+fn main() -> i32:
+    assert(size_of(Vec3) == 12)
+    assert(align_of(Vec3) == 4)
+    assert(type_name(Vec3) == "Vec3")
+
+    # Static field unrolling over a value
+    v = Vec3(10, 20, 30)
+    mut sum = 0
+    loop f in fields_of(v):
+        sum += f.value
+    assert(sum == 60)
+
+    # Static field metadata over a type
+    mut offset_sum: u64 = 0
+    loop f in fields_of(Vec3):
+        offset_sum += f.offset
+    assert(offset_sum == 12)
+    return 0

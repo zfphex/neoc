@@ -1,0 +1,26 @@
+# Fixed-Size Arrays [T, N] (spec/03)
+
+const LEN: i32 = 4
+
+fn sum(xs: [i32]) -> i32:
+    mut total = 0
+    loop i in 0..xs.len:
+        total += xs[i]
+    return total
+
+fn main() -> i32:
+    mut a: [i32, LEN] = [1, 2, 3, 4]
+    zeros: [i32, 4] = splat(0)
+
+    a[0] = 10
+    assert(a.len == 4)
+    assert(a != zeros)
+    assert(sum(a) == 19)            # implicit [T, N] -> [T] slice borrow
+    assert(sum(a[1..4]) == 9)       # sub-slicing
+
+    # Uninitialized stack array (native profile, zero-cost before fill)
+    mut buf: [i32, 4] = unsafe: uninit()
+    loop i in 0..buf.len:
+        buf[i] = (i + 1) as i32
+    assert(sum(buf) == 10)
+    return 0

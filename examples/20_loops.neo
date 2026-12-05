@@ -1,0 +1,25 @@
+# Loops: Infinite, Conditional, and Range (spec/05)
+
+fn main() -> i32:
+    # Infinite loop with `break`
+    mut n = 0
+    loop:
+        n += 1
+        if n == 3:
+            break
+    assert(n == 3)
+
+    # Conditional loop
+    mut w = 0
+    loop w < 4:
+        w += 1
+    assert(w == 4)
+
+    # Range loop with `continue`
+    mut odd_sum = 0
+    loop i in 0..10:
+        if i % 2 == 0:
+            continue
+        odd_sum += i
+    assert(odd_sum == 25)
+    return 0

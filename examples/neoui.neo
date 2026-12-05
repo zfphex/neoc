@@ -899,19 +899,19 @@ fn current_frame_bounds(ui: Ui) -> Rect:
         rem_h = max(0.0, f.cursor_y - inner_y)
         return Rect(inner_x, inner_y, inner_w, rem_h)
 
-fn split_rect_h(r: Rect, size: f32) -> (Rect, Rect):
+fn Rect.split_h(r: Rect, size: f32) -> (Rect, Rect):
     w = if size < 0.0: max(0.0, r.w + size) else: min(r.w, size)
     return Rect(r.x, r.y, w, r.h), Rect(r.x + w, r.y, max(0.0, r.w - w), r.h)
 
-fn split_rect_v(r: Rect, size: f32) -> (Rect, Rect):
+fn Rect.split_v(r: Rect, size: f32) -> (Rect, Rect):
     h = if size < 0.0: max(0.0, r.h + size) else: min(r.h, size)
     return Rect(r.x, r.y, r.w, h), Rect(r.x, r.y + h, r.w, max(0.0, r.h - h))
 
-fn split_h(ui: Ui, size: f32) -> (Rect, Rect):
-    return split_rect_h(current_frame_bounds(ui), size)
+fn Ui.split_h(ui: Ui, size: f32) -> (Rect, Rect):
+    return Rect.split_h(current_frame_bounds(ui), size)
 
-fn split_v(ui: Ui, size: f32) -> (Rect, Rect):
-    return split_rect_v(current_frame_bounds(ui), size)
+fn Ui.split_v(ui: Ui, size: f32) -> (Rect, Rect):
+    return Rect.split_v(current_frame_bounds(ui), size)
 
 fn split_hs3(r: Rect, w0: f32, w1: f32, w2: f32) -> (Rect, Rect, Rect):
     a_w = r.w * w0

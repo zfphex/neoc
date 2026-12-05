@@ -1,0 +1,17 @@
+# Distinct Newtypes (spec/03)
+
+type Px = i32
+type WidgetId = u32
+
+fn Px.double(p: Px) -> Px:
+    return p + p
+
+fn main() -> i32:
+    mut width = Px(120)
+    width += Px(40)
+    assert(width.double() == Px(320))
+
+    id = WidgetId(7)
+    assert((id as u32) == 7)
+    assert(size_of(Px) == size_of(i32))
+    return 0

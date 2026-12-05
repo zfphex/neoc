@@ -1,0 +1,20 @@
+# Structured Fork-Join with parallel: (spec/08)
+
+fn sum_range(start: i32, end: i32) -> i32:
+    mut s = 0
+    loop i in start..end:
+        s += i
+    return s
+
+fn main() -> i32:
+    mut a = 0
+    mut b = 0
+
+    parallel:
+        a = sum_range(1, 51)
+        b = sum_range(51, 101)
+
+    assert(a == 1275)
+    assert(b == 3775)
+    assert(a + b == 5050)
+    return 0

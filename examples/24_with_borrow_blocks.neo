@@ -1,0 +1,19 @@
+# Lexical Borrow Blocks with with (spec/06)
+
+struct Transform:
+    x: i32
+    y: i32
+    scale: i32
+
+fn main() -> i32:
+    mut t = Transform(x: 10, y: 20, scale: 1)
+
+    with mut t:
+        t.x += 5
+        t.y *= 2
+        t.scale = 3
+
+    assert(t.x == 15)
+    assert(t.y == 40)
+    assert(t.scale == 3)
+    return 0

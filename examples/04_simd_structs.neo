@@ -1,0 +1,29 @@
+# @simd Structs and @swizzle (spec/03)
+
+@simd, swizzle
+struct Vec3:
+    x: f32
+    y: f32
+    z: f32
+
+@simd, swizzle
+struct Color:
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+
+fn main() -> i32:
+    v = Vec3(1.0, 2.0, 3.0)
+    scaled = (v + 1.0) * 2.0        # lane-wise ops + scalar broadcast
+    assert(scaled == Vec3(4.0, 6.0, 8.0))
+
+    white = Color(1.0)              # scalar splat constructor
+    assert(white.a == 1.0)
+
+    mut c = Color(1.0, 2.0, 3.0, 4.0)
+    swapped = c.bgra                # same-arity read swizzle
+    c.bgra = c                      # aliasing-safe write swizzle
+    assert(c == swapped)
+    assert(c == Color(3.0, 2.0, 1.0, 4.0))
+    return 0

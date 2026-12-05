@@ -1,28 +1,25 @@
+# Enums / Tagged Unions (spec/03)
+
 enum Status:
     Pending
     Active
     Error(i32)
 
-fn handle_status(s: Status) -> i32:
+struct Job:
+    id: i32
+    status: Status
+
+fn status_code(s: Status) -> i32:
     match s:
-        Status.Pending:
-            return 1
-        Status.Active:
-            return 2
-        Status.Error(code):
-            return code
+        Status.Pending: 0
+        Status.Active: 1
+        Status.Error(code): code
 
 fn main() -> i32:
-    s1 = Status.Pending
-    s2 = Status.Active
-    s3 = Status.Error(404)
+    j1 = Job(1, Status.Active)
+    j2 = Job(2, Status.Error(404))
 
-    r1 = handle_status(s1)
-    r2 = handle_status(s2)
-    r3 = handle_status(s3)
-
-    print(r1)
-    print(r2)
-    print(r3)
-
-    r1 + r2 + r3
+    assert(status_code(Status.Pending) == 0)
+    assert(status_code(j1.status) == 1)
+    assert(status_code(j2.status) == 404)
+    return 0

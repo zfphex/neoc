@@ -1,4 +1,4 @@
-# Native GPU Spinning Triangle in 100% Neolang (`@gpu(vertex)` + `@gpu(fragment)` + `noapi`)
+# Native GPU Spinning Triangle with @gpu(vertex) and @gpu(fragment) (spec/10)
 
 use window
 use gpu

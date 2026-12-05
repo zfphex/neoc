@@ -1,0 +1,20 @@
+# Fluent Builder Parameters with set (spec/04)
+
+struct BoxProps:
+    w: i32 = 10
+    h: i32 = 5
+
+fn box_area(scale: i32) -> i32:
+    set:
+        ..BoxProps(..default) as b
+        pad: i32 = 0
+    return (b.w + pad) * (b.h + pad) * scale
+
+fn main() -> i32:
+    # Default builder values
+    assert(box_area(1) == 50)
+
+    # Fluent chained overrides
+    assert(box_area(2).w(20).h(3) == 120)
+    assert(box_area(1).pad(2) == 84)
+    return 0
