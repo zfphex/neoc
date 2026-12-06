@@ -346,7 +346,7 @@ SliceType :
     containers such as `String` and `Vec[T]` for persistent storage). String literals have
     static storage duration and MAY be used anywhere a `str` is expected.
   - While a `[T]` or `str` slice is live, its backing storage is immutably borrowed (and
-    structural mutations such as `reserve`, `spawn`, `destroy`, `push`, or `clear` are
+    structural mutations such as `reserve`, `resize`, `spawn`, `destroy`, `push`, or `clear` are
     compile errors). While a `mut [T]` slice is live, its backing storage is exclusively
     borrowed.
   - Any function returning a slice (or composite containing slices, such as `Option[str]`,
@@ -384,9 +384,13 @@ SliceType :
   queues `Vec[Handle[T]]`) where SoA layout is unnecessary.
   - `Vec[T]` follows affine ownership and frees its backing buffer automatically on scope
     exit (`Drop`).
+  - `Vec[T]` supports `push(val)`, `pop() -> Option[T]`, `len() -> u64`, `clear()`,
+    `reserve(cap: u64)`, and `resize(len: u64, val: T)` (which extends with copies of `val`
+    or truncates to `len`).
   - `Vec[T]` borrows as a lexically scoped slice `[T]` via `.as_slice()` and as `mut [T]`
-    via `.as_mut_slice()` (requiring a `mut` binding); mutating capacity (`push`, `pop`,
-    `reserve`, `clear`) is a compile-time error while a slice borrow is live.
+    via `.as_mut_slice()` (requiring a `mut` binding); mutating capacity or length (`push`,
+    `pop`, `reserve`, `resize`, `clear`) is a compile-time error while a slice borrow is
+    live.
 ]
 
 #rule("types.table")[

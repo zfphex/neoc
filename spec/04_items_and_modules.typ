@@ -58,8 +58,8 @@ AttrArg :
     skipped completely in normal builds (zero codegen overhead).
   - `@allow(lint, ...)` — suppresses specified compiler warnings (such as
     `@allow(set_collision)` or `@allow(unused)`) within the annotated item or scope.
-  - `@inline(always)` — marks a pure leaf `fn` for mandatory inlining, including lane-wise
-    vector inlining inside `simd loop` bodies (`data.simd-loop`).
+  - `@inline` — marks a `fn` for mandatory inlining at call sites, including lane-wise
+    vector inlining of pure leaf functions inside `simd loop` bodies (`data.simd-loop`).
   - `@align(N)` — requests power-of-two byte alignment (`N <= 4096`, e.g., `@align(64)`) on
     a local stack binding or fixed-size array (`@align(64) mut tile: [u32, 1024]`).
 ]

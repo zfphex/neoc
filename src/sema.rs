@@ -267,7 +267,7 @@ pub enum CompiledShader {
     Spirv(Vec<u8>),
 }
 
-/// Parsed AST snapshot for a `@inline(always)` function body, captured once in Pass 1
+/// Parsed AST snapshot for a `@inline` function body, captured once in Pass 1
 /// so parallel Pass 1.5 workers can inline it inside `simd loop` without mutating `ProgramIndex`.
 #[derive(Debug)]
 pub struct InlineBody {
@@ -1308,7 +1308,7 @@ impl ProgramIndex {
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
                     let is_inline_always =
-                        has_attr_arg(&hdr.attrs, &self.interner, "inline", Some("always"));
+                        has_attr_arg(&hdr.attrs, &self.interner, "inline", None);
 
                     // Fast Pass 1 peek for leading `set` builder declarations in the body!
                     let full_src = src_for(hdr.header_span.file);

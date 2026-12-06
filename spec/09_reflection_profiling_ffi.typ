@@ -192,3 +192,23 @@ UnsafeStmt :
     wrapper module exposing safe `@drop` structs and bounded slices so application and UI
     code remains 100% safe and portable to the `sandbox` profile.
 ]
+
+=== Standard File & Environment Module (`std/file.neo`)
+
+#rule("std.file")[
+  The standard `file` module (`use file`, `--profile=native`, backed by `neort`) provides a
+  minimal, safe file and environment API with all `extern:` and `unsafe:` calls quarantined
+  inside the module:
+  - *Types:* `FileError` (`NotFound`, `PermissionDenied`, `InvalidUtf8`, `Io`), `FileMode`
+    (`Read`, `Write`, `Append`), and `File` (a `@drop(file_close)` RAII handle that closes
+    deterministically on scope exit).
+  - *Handle operations:* `file_open(path: str, mode: FileMode) -> Result[File, FileError]`,
+    `file_size(f: File) -> Result[u64, FileError]`, `file_read(mut f: File, mut buf: mut [u8]) -> Result[u64, FileError]`,
+    `file_write(mut f: File, data: [u8]) -> Result[u64, FileError]`, and idempotent
+    `file_close(mut f: File)`.
+  - *One-shot helpers & environment:* `read_bytes(path: str) -> Result[Vec[u8], FileError]`
+    (single-allocation read via `Vec.resize`), `read_string(path: str) -> Result[String, FileError]`
+    (zero-copy UTF-8 validation via `String.from_utf8`), `write_bytes(path: str, data: [u8]) -> Result[u64, FileError]`,
+    `write_string(path: str, text: str) -> Result[u64, FileError]`, `file_exists(path: str) -> bool`,
+    and `env_var(name: str) -> Option[String]`.
+]

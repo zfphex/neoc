@@ -209,7 +209,7 @@ SimdLoopStmt :
     legal in the enclosing `fn` before and after the loop.
   - Inside a `simd loop` body, the following are compile-time errors: allocations, I/O,
     structural table mutations, handle lookups (`t[h]`), raw pointers, `unsafe:` blocks,
-    non-inlinable calls (calls to functions not marked `@inline(always)` and not built-in
+    non-inlinable calls (calls to functions not marked `@inline` and not built-in
     vector math intrinsics `min`, `max`, `clamp`, `abs`, `sqrt`, `fma`), early exits
     (`break`, `continue`, `return`), nested loops, statement-level branching (`if`/`match`
     blocks with side effects), and data-dependent indirect indexing (gather/scatter such as

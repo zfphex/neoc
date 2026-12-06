@@ -3415,7 +3415,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
-    /// Vector-inlines a pure `@inline(always)` leaf function inside a `simd loop`.
+    /// Vector-inlines a pure `@inline` leaf function inside a `simd loop`.
     fn lower_inline_simd_fn(
         &mut self,
         fid: FnId,
@@ -10110,19 +10110,147 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     VecOp::Push => {
                         let ev = self.lower_expr(call_args[0].expr);
                         let ev = self.coerce_value(ev, elem_ty);
-                        let ep = self.spill_scalar_to_temp(ev, elem_ty);
-                        let eszv = self
-                            .ir
-                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
-                        let r = self.ir.push_args(&[vp, eszv, ep]);
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::CallRuntime {
-                                func: RuntimeFn::VecPush,
-                                args: r,
-                            },
-                        );
+                        let is_scalar = matches!(self.tmeta(elem_ty).kind, TypeKind::Primitive)
+                            && ev != ValueId::NONE
+                            && !matches!(self.ir.val_ty(ev), IrType::Void | IrType::V128(_));
+                        if is_scalar {
+                            // Inline fast path: if len < cap { ptr[len] = ev; len += 1; }
+                            // Cold path calls `rt_vec_push` to grow capacity.
+                            let len_v = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::Load { ptr: vp, offset: 8 },
+                            );
+                            let cap_v = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::Load {
+                                    ptr: vp,
+                                    offset: 16,
+                                },
+                            );
+                            let has_room = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I8,
+                                Op::ICmp(ICmpCond::Ult, len_v, cap_v),
+                            );
+                            let fast_bb = self.ir.create_block(&[]);
+                            let grow_bb = self.ir.create_block(&[]);
+                            let done_bb = self.ir.create_block(&[]);
+                            self.ir.set_term(
+                                self.cur_bb,
+                                Term::BrIf {
+                                    cond: has_room,
+                                    then_bb: fast_bb,
+                                    then_args: ArgRange::EMPTY,
+                                    else_bb: grow_bb,
+                                    else_args: ArgRange::EMPTY,
+                                },
+                            );
+
+                            self.ir.begin_block(fast_bb);
+                            self.cur_bb = fast_bb;
+                            let data_ptr = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Ptr,
+                                Op::Load { ptr: vp, offset: 0 },
+                            );
+                            let dst_ptr = if esz == 1 {
+                                self.ir
+                                    .push_inst(self.cur_bb, IrType::Ptr, Op::Add(data_ptr, len_v))
+                            } else {
+                                let esz_c = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::ConstInt(esz),
+                                );
+                                let byte_off = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::Mul(len_v, esz_c),
+                                );
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Add(data_ptr, byte_off),
+                                )
+                            };
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr: dst_ptr,
+                                    offset: 0,
+                                    val: ev,
+                                },
+                            );
+                            let one = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::ConstInt(1),
+                            );
+                            let new_len = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::Add(len_v, one),
+                            );
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr: vp,
+                                    offset: 8,
+                                    val: new_len,
+                                },
+                            );
+                            self.ir.set_term(
+                                self.cur_bb,
+                                Term::Br {
+                                    target: done_bb,
+                                    args: ArgRange::EMPTY,
+                                },
+                            );
+
+                            self.ir.begin_block(grow_bb);
+                            self.cur_bb = grow_bb;
+                            let ep = self.spill_scalar_to_temp(ev, elem_ty);
+                            let eszv = self
+                                .ir
+                                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                            let r = self.ir.push_args(&[vp, eszv, ep]);
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::CallRuntime {
+                                    func: RuntimeFn::VecPush,
+                                    args: r,
+                                },
+                            );
+                            self.ir.set_term(
+                                self.cur_bb,
+                                Term::Br {
+                                    target: done_bb,
+                                    args: ArgRange::EMPTY,
+                                },
+                            );
+
+                            self.ir.begin_block(done_bb);
+                            self.cur_bb = done_bb;
+                        } else {
+                            let ep = self.spill_scalar_to_temp(ev, elem_ty);
+                            let eszv = self
+                                .ir
+                                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                            let r = self.ir.push_args(&[vp, eszv, ep]);
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::CallRuntime {
+                                    func: RuntimeFn::VecPush,
+                                    args: r,
+                                },
+                            );
+                        }
                         ValueId::NONE
                     }
                     VecOp::Pop => {

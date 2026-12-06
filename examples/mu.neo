@@ -204,242 +204,127 @@ struct RawSong:
     disc: i32 = 1
     track: i32 = 1
     year: i32 = 0
-    duration: f32 = 0.0
+    duration: i32 = 0
 
-fn parse_i32(s: str) -> i32:
-    if s.len == 0:
-        return 0
-    mut i: u64 = 0
-    mut neg = false
-    if s[0] == 45:
-        neg = true
-        i = 1
-    mut val: i32 = 0
-    loop i < s.len:
+fn parse_int(s: str) -> i32:
+    mut v: i32 = 0
+    loop i in 0..s.len:
         c = s[i]
-        if c < 48 || c > 57:
-            break
-        val = val * 10 + ((c - 48) as i32)
-        i += 1
-    return if neg: -val else: val
-
-fn parse_f32(s: str) -> f32:
-    if s.len == 0:
-        return 0.0
-    mut i: u64 = 0
-    mut neg = false
-    if s[0] == 45:
-        neg = true
-        i = 1
-    mut whole: f32 = 0.0
-    loop i < s.len:
-        c = s[i]
-        if c < 48 || c > 57:
-            break
-        whole = whole * 10.0 + ((c - 48) as f32)
-        i += 1
-    mut frac: f32 = 0.0
-    if i < s.len && s[i] == 46:
-        i += 1
-        mut scale: f32 = 0.1
-        loop i < s.len:
-            c = s[i]
-            if c < 48 || c > 57:
-                break
-            frac += ((c - 48) as f32) * scale
-            scale *= 0.1
-            i += 1
-    res = whole + frac
-    return if neg: -res else: res
+        if c < 48 || c > 57: break
+        v = v * 10 + ((c - 48) as i32)
+    return v
 
 fn str_cmp(a: str, b: str) -> i32:
     n = if a.len < b.len: a.len else: b.len
-    mut i: u64 = 0
-    loop i < n:
-        ca = a[i]
-        cb = b[i]
-        if ca != cb:
-            return if ca < cb: -1 else: 1
-        i += 1
-    if a.len < b.len:
-        return -1
-    if a.len > b.len:
-        return 1
-    return 0
-
-fn raw_song_less(a: RawSong, b: RawSong) -> bool:
-    c1 = str_cmp(a.artist, b.artist)
-    if c1 != 0:
-        return c1 < 0
-    c2 = str_cmp(a.album, b.album)
-    if c2 != 0:
-        return c2 < 0
-    if a.disc != b.disc:
-        return a.disc < b.disc
-    return a.track < b.track
-
-fn sort_raw_songs(mut raw: Vec[RawSong]):
-    n = raw.len as i32
-    mut gap: i32 = 1
-    loop gap < n / 3:
-        gap = gap * 3 + 1
-    loop gap > 0:
-        mut i = gap
-        loop i < n:
-            cur = raw[i]
-            mut j = i
-            loop j >= gap && raw_song_less(cur, raw[j - gap]):
-                raw[j] = raw[j - gap]
-                j -= gap
-            raw[j] = cur
-            i += 1
-        gap /= 3
-
-fn artist_letter(name: str) -> str:
-    if name.len == 0:
-        return "#"
-    mut b = name[0]
-    if b >= 97 && b <= 122:
-        b -= 32
-    if b >= 65 && b <= 90:
-        idx = (b - 65) as u64
-        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        return alphabet[idx..(idx + 1)]
-    return "#"
-
-fn album_colors(title: str) -> (u32, u32):
-    bgs: [u32, 8] = [0xFF1E2A32, 0xFF26353B, 0xFF2A2338, 0xFF2F2925, 0xFF24292E, 0xFF3A1E2D, 0xFF2E241F, 0xFF1E2638]
-    accs: [u32, 8] = [0xFF62A8AC, 0xFFD9A05B, 0xFF9B84D9, 0xFFC89F7B, 0xFF8BA3B8, 0xFFE06C9F, 0xFFE58F54, 0xFF7A9CE0]
-    mut h: u32 = 2166136261
-    mut i: u64 = 0
-    loop i < title.len:
-        h = (h ^ (title[i] as u32)) *% 16777619
-        i += 1
-    idx = (h & 7) as i32
-    return bgs[idx], accs[idx]
-
-fn mu_db_path() -> String:
-    return match env_var("APPDATA"):
-        Option.Some(dir):
-            mut p = dir
-            p.push_str("/mu/mu.db")
-            p
-        Option.None:
-            match env_var("HOME"):
-                Option.Some(dir):
-                    mut p = dir
-                    p.push_str("/.config/mu/mu.db")
-                    p
-                Option.None:
-                    String.from("mu.db")
+    loop i in 0..n:
+        if a[i] != b[i]: return if a[i] < b[i]: -1 else: 1
+    return if a.len < b.len: -1 else if a.len > b.len: 1 else: 0
 
 fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: Table[Album], mut songs: Table[Song]):
     mut raw = Vec[RawSong]()
     mut pos: u64 = 0
     loop pos < text.len:
-        mut line_end = pos
-        loop line_end < text.len && text[line_end] != 10:
-            line_end += 1
-        mut trim_end = line_end
-        if trim_end > pos && text[trim_end - 1] == 13:
-            trim_end -= 1
-        if trim_end > pos:
-            line = text[pos..trim_end]
-            mut f_start: [u64, 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
-            mut f_end: [u64, 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        mut end = pos
+        loop end < text.len && text[end] != 10:
+            end += 1
+        trim = if end > pos && text[end - 1] == 13: end - 1 else: end
+        if trim > pos:
+            line = text[pos..trim]
+            mut fs: [u64, 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+            mut fe: [u64, 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
             mut fc: i32 = 0
             mut cur: u64 = 0
-            mut p: u64 = 0
-            loop p <= line.len && fc < 9:
+            loop p in (0 as u64)..(line.len + 1):
+                if fc >= 9: break
                 if p == line.len || line[p] == 9:
-                    f_start[fc] = cur
-                    f_end[fc] = p
+                    fs[fc] = cur
+                    fe[fc] = p
                     fc += 1
                     cur = p + 1
-                p += 1
             if fc >= 7:
                 raw.push(RawSong(
-                    title: line[f_start[0]..f_end[0]],
-                    album: line[f_start[1]..f_end[1]],
-                    artist: line[f_start[2]..f_end[2]],
-                    disc: parse_i32(line[f_start[3]..f_end[3]]),
-                    track: parse_i32(line[f_start[4]..f_end[4]]),
-                    year: if fc >= 8: parse_i32(line[f_start[7]..f_end[7]]) else: 0,
-                    duration: if fc >= 9: parse_f32(line[f_start[8]..f_end[8]]) else: 0.0,
+                    title: line[fs[0]..fe[0]],
+                    album: line[fs[1]..fe[1]],
+                    artist: line[fs[2]..fe[2]],
+                    disc: parse_int(line[fs[3]..fe[3]]),
+                    track: parse_int(line[fs[4]..fe[4]]),
+                    year: if fc >= 8: parse_int(line[fs[7]..fe[7]]) else: 0,
+                    duration: if fc >= 9: parse_int(line[fs[8]..fe[8]]) else: 0,
                 ))
-        pos = if line_end < text.len: line_end + 1 else: text.len
-
-    sort_raw_songs(raw)
+        pos = if end < text.len: end + 1 else: text.len
 
     n = raw.len as i32
+    mut order = Vec[i32]()
+    order.reserve(n as u64)
+    loop i in 0..n:
+        order.push(i)
+    mut gap: i32 = 1
+    loop gap < n / 3:
+        gap = gap * 3 + 1
+    loop gap > 0:
+        loop i in gap..n:
+            cur_idx = order[i]
+            cur = raw[cur_idx]
+            mut j = i
+            loop j >= gap:
+                prev_idx = order[j - gap]
+                prev = raw[prev_idx]
+                ca = str_cmp(cur.artist, prev.artist)
+                cb = if ca == 0: str_cmp(cur.album, prev.album) else: ca
+                less = if cb != 0: cb < 0 else if cur.disc != prev.disc: cur.disc < prev.disc else: cur.track < prev.track
+                if !less: break
+                order[j] = prev_idx
+                j -= gap
+            order[j] = cur_idx
+        gap /= 3
+
+    bgs: [u32, 8] = [0xFF1E2A32, 0xFF26353B, 0xFF2A2338, 0xFF2F2925, 0xFF24292E, 0xFF3A1E2D, 0xFF2E241F, 0xFF1E2638]
+    accs: [u32, 8] = [0xFF62A8AC, 0xFFD9A05B, 0xFF9B84D9, 0xFFC89F7B, 0xFF8BA3B8, 0xFFE06C9F, 0xFFE58F54, 0xFF7A9CE0]
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     mut i: i32 = 0
     loop i < n:
-        artist_name = raw[i].artist
+        artist_name = raw[order[i]].artist
         a_idx = artists.count as i32
         alb_start = albums.count as i32
-        art_song_start = songs.count as i32
+        art_s_start = songs.count as i32
         mut j = i
-        loop j < n && raw[j].artist == artist_name:
-            album_title = raw[j].album
+        loop j < n && raw[order[j]].artist == artist_name:
+            album_title = raw[order[j]].album
             alb_idx = albums.count as i32
-            alb_song_start = songs.count as i32
-            art_bg, art_acc = album_colors(album_title)
-            aa_str = arena.format("% - %", artist_name, album_title)
-            mut alb_year: i32 = 0
+            alb_s_start = songs.count as i32
+            bg = bgs[alb_idx & 7]
+            acc = accs[alb_idx & 7]
+            aa = arena.format("% - %", artist_name, album_title)
+            mut year: i32 = 0
             mut k = j
-            loop k < n && raw[k].artist == artist_name && raw[k].album == album_title:
-                rs = raw[k]
-                if alb_year == 0 && rs.year != 0:
-                    alb_year = rs.year
-                t_str = if rs.track < 10: arena.format("0%", rs.track) else: arena.format("%", rs.track)
-                sec = (rs.duration as i32).max(0)
-                dm = sec / 60
-                ds = sec % 60
-                d_str = if dm < 10 && ds < 10: arena.format("0%:0%", dm, ds) else if dm < 10: arena.format("0%:%", dm, ds) else if ds < 10: arena.format("%:0%", dm, ds) else: arena.format("%:%", dm, ds)
+            loop k < n && raw[order[k]].artist == artist_name && raw[order[k]].album == album_title:
+                rs = raw[order[k]]
+                if year == 0 && rs.year != 0:
+                    year = rs.year
                 songs.push(Song(
-                    artist_idx: a_idx,
-                    album_idx: alb_idx,
-                    track_str: t_str,
-                    title: rs.title,
-                    artist_album: aa_str,
-                    duration: rs.duration,
-                    dur_str: d_str,
-                    art_color: art_bg,
-                    art_accent: art_acc,
+                    artist_idx: a_idx, album_idx: alb_idx,
+                    track_str: arena.format("%02", rs.track),
+                    title: rs.title, artist_album: aa,
+                    duration: rs.duration as f32,
+                    dur_str: arena.format("%02:%02", rs.duration / 60, rs.duration % 60),
+                    art_color: bg, art_accent: acc,
                 ))
                 k += 1
-            s_cnt = (songs.count as i32) - alb_song_start
-            meta_str = if alb_year > 0:
-                if s_cnt == 1: arena.format("% - 1 track", alb_year) else: arena.format("% - % tracks", alb_year, s_cnt)
-            else:
-                if s_cnt == 1: "1 track" else: arena.format("% tracks", s_cnt)
-            albums.push(Album(
-                title: album_title,
-                meta: meta_str,
-                art_color: art_bg,
-                art_accent: art_acc,
-                song_start: alb_song_start,
-                song_count: s_cnt,
-            ))
+            sc = (songs.count as i32) - alb_s_start
+            meta = if year > 0: arena.format("% - % tracks", year, sc) else: arena.format("% tracks", sc)
+            albums.push(Album(title: album_title, meta: meta, art_color: bg, art_accent: acc, song_start: alb_s_start, song_count: sc))
             j = k
-        alb_cnt = (albums.count as i32) - alb_start
-        art_song_cnt = (songs.count as i32) - art_song_start
-        sum_str = if alb_cnt == 1 && art_song_cnt == 1:
-            "1 ALBUM - 1 TRACK"
-        else if alb_cnt == 1:
-            arena.format("1 ALBUM - % TRACKS", art_song_cnt)
-        else if art_song_cnt == 1:
-            arena.format("% ALBUMS - 1 TRACK", alb_cnt)
-        else:
-            arena.format("% ALBUMS - % TRACKS", alb_cnt, art_song_cnt)
+        ac = (albums.count as i32) - alb_start
+        asc = (songs.count as i32) - art_s_start
+        mut ch: u8 = if artist_name.len > 0: artist_name[0] else: 0
+        if ch >= 97 && ch <= 122:
+            ch -= 32
+        ltr = if ch >= 65 && ch <= 90: alphabet[((ch - 65) as u64)..((ch - 64) as u64)] else: "#"
         artists.push(Artist(
-            name: artist_name,
-            letter: artist_letter(artist_name),
-            album_start: alb_start,
-            album_count: alb_cnt,
-            song_start: art_song_start,
-            song_count: art_song_cnt,
-            summary: sum_str,
+            name: artist_name, letter: ltr,
+            album_start: alb_start, album_count: ac,
+            song_start: art_s_start, song_count: asc,
+            summary: arena.format("% ALBUMS - % TRACKS", ac, asc),
         ))
         i = j
 
@@ -608,19 +493,30 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
         artist_r, alpha_r = ui.split_h(-30)
 
         with ui.scroll(app.artist_scroll).bounds(artist_r).padlr(8):
+            view_y0 = artist_r.y
+            view_y1 = rect_bottom(artist_r)
+            mut cur_y = view_y0 - round_i32(app.artist_scroll.offset + app.artist_scroll.stretch)
             mut last_letter = ""
             loop i in 0..(artists.count as i32):
                 ltr = artists.letter[i]
                 if ltr != last_letter:
                     last_letter = ltr
-                    ui.text(ltr).h(28).padlr(12).fg(TEXT_MUTED)
-                if ui.text(artists.name[i])
-                    .style(artist_row)
-                    .is_selected(app.selected_artist == i)
-                    .clicked:
-                    app.selected_artist = i
-                    app.selected_mode = Mode.Library
-                    scroll_jump(app.library_scroll, 0.0)
+                    if cur_y + 28 > view_y0 && cur_y < view_y1:
+                        ui.text(ltr).h(28).padlr(12).fg(TEXT_MUTED)
+                    else:
+                        ui.gap(28)
+                    cur_y += 28
+                if cur_y + 32 > view_y0 && cur_y < view_y1:
+                    if ui.text(artists.name[i])
+                        .style(artist_row)
+                        .is_selected(app.selected_artist == i)
+                        .clicked:
+                        app.selected_artist = i
+                        app.selected_mode = Mode.Library
+                        scroll_jump(app.library_scroll, 0.0)
+                else:
+                    ui.gap(32)
+                cur_y += 32
 
         max_artist_scroll = ui.last_scroll.max_scroll
         paint_rect(ui, alpha_r).border(BORDER_DIM).border_sides(BorderSide.Left)
@@ -672,7 +568,11 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
         ui.rect().fillw().h(1).bg(BORDER_DIM)
         ui.gap(12)
 
+        lib_r = ui.current_frame_bounds()
         with ui.scroll(app.library_scroll):
+            lib_y0 = lib_r.y
+            lib_y1 = rect_bottom(lib_r)
+            mut cur_y = lib_y0 - round_i32(app.library_scroll.offset + app.library_scroll.stretch)
             alb_start = artists.album_start[a_idx]
             alb_cnt = artists.album_count[a_idx]
             loop ai in 0..alb_cnt:
@@ -682,50 +582,58 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                 rows_h = 34 + s_cnt * 38
                 block_h = rows_h.max(148)
 
-                with ui.flow_right().h(block_h).fillw():
-                    artwork(ui, 148, 8, albums.art_color[alb_id], albums.art_accent[alb_id])
-                    ui.gap(24)
+                if cur_y + block_h <= lib_y0 || cur_y >= lib_y1:
+                    ui.gap(block_h)
+                else:
+                    with ui.flow_right().h(block_h).fillw():
+                        artwork(ui, 148, 8, albums.art_color[alb_id], albums.art_accent[alb_id])
+                        ui.gap(24)
 
-                    with ui.flow_down().fillw():
-                        with ui.flow_right().gap(12).h(24).children_center():
-                            ui.text(albums.title[alb_id]).fg(TEXT).font_scale(2)
-                            ui.text(albums.meta[alb_id]).fg(TEXT_MUTED)
-                        ui.gap(10)
+                        with ui.flow_down().fillw():
+                            with ui.flow_right().gap(12).h(24).children_center():
+                                ui.text(albums.title[alb_id]).fg(TEXT).font_scale(2)
+                                ui.text(albums.meta[alb_id]).fg(TEXT_MUTED)
+                            ui.gap(10)
 
-                        loop si in 0..s_cnt:
-                            sid = s_start + si
-                            is_play = app.has_playing_song && app.playing_song == sid
-                            is_sel = app.has_selected_song && app.selected_song == sid
-                            rbg = if is_play || is_sel: ROW_SELECTED else: 0
+                            loop si in 0..s_cnt:
+                                sid = s_start + si
+                                is_play = app.has_playing_song && app.playing_song == sid
+                                is_sel = app.has_selected_song && app.selected_song == sid
+                                rbg = if is_play || is_sel: ROW_SELECTED else: 0
 
-                            with ui.flow_right()
-                                .fillw()
-                                .h(36)
-                                .rad(12)
-                                .padlr(12)
-                                .gap(12)
-                                .bg(rbg)
-                                .hover(ROW_HOVER)
-                                .children_center():
-                                ui.text(songs.track_str[sid]).fg(if is_play: ACCENT else: TEXT_MUTED)
-                                ui.text(songs.title[sid]).fg(if is_play: TEXT else: TEXT_SECONDARY)
-                                ui.text(songs.dur_str[sid]).fg(TEXT_MUTED).fillw().content_right()
-                            if ui.last.double_clicked:
-                                play_song(app, queue, artists, songs, sid)
-                            else if ui.last.clicked:
-                                if app.has_selected_song && app.selected_song == sid:
+                                with ui.flow_right()
+                                    .fillw()
+                                    .h(36)
+                                    .rad(12)
+                                    .padlr(12)
+                                    .gap(12)
+                                    .bg(rbg)
+                                    .hover(ROW_HOVER)
+                                    .children_center():
+                                    ui.text(songs.track_str[sid]).fg(if is_play: ACCENT else: TEXT_MUTED)
+                                    ui.text(songs.title[sid]).fg(if is_play: TEXT else: TEXT_SECONDARY)
+                                    ui.text(songs.dur_str[sid]).fg(TEXT_MUTED).fillw().content_right()
+                                if ui.last.double_clicked:
                                     play_song(app, queue, artists, songs, sid)
-                                else:
-                                    app.selected_song = sid
-                                    app.has_selected_song = true
+                                else if ui.last.clicked:
+                                    if app.has_selected_song && app.selected_song == sid:
+                                        play_song(app, queue, artists, songs, sid)
+                                    else:
+                                        app.selected_song = sid
+                                        app.has_selected_song = true
 
-                            if si + 1 < s_cnt:
-                                ui.gap(2)
+                                if si + 1 < s_cnt:
+                                    ui.gap(2)
+                cur_y += block_h
 
                 if ai + 1 < alb_cnt:
-                    ui.gap(24)
-                    ui.rect().fillw().h(1).bg(BORDER_DIM)
-                    ui.gap(24)
+                    if cur_y + 49 > lib_y0 && cur_y < lib_y1:
+                        ui.gap(24)
+                        ui.rect().fillw().h(1).bg(BORDER_DIM)
+                        ui.gap(24)
+                    else:
+                        ui.gap(49)
+                    cur_y += 49
 
 fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], songs: Table[Song], bounds: Rect):
     with ui.flow_down().bounds(bounds).padlr(36).padtb(12):
@@ -786,6 +694,8 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                 carried = (y - list_y + app.queue_scroll.offset) / row_step_f
 
         scroll_off = app.queue_scroll.offset + app.queue_scroll.stretch
+        list_y0_i = list_r.y
+        list_y1_i = rect_bottom(list_r)
         with ui.flow_scroll(app.queue_scroll).gap(ROW_GAP):
             loop i in 0..app.queue_len:
                 sid = queue[i]
@@ -794,6 +704,9 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                 slot = ui.animate_f32(ANIM_QUEUE_BASE + (sid as u64), if is_drag: carried else: (i as f32), if is_drag: 0.0 else: 0.18, Ease.OutCubic)
                 ry_f = list_y + slot * row_step_f - scroll_off
                 ry = round_i32(ry_f)
+                if !is_drag && (ry + ROW_HEIGHT <= list_y0_i || ry >= list_y1_i):
+                    ui.gap(ROW_STEP)
+                    continue
 
                 if is_drag:
                     with ui.place_down()
@@ -1018,7 +931,11 @@ fn main():
     mut albums = Table[Album](cap: 512)
     mut songs = Table[Song](cap: 4096)
     str_arena = Region(cap: 262144)
-    db_path = mu_db_path()
+    db_path = match env_var("APPDATA"):
+        Option.Some(d): format("%/mu/mu.db", d)
+        Option.None: match env_var("HOME"):
+            Option.Some(h): format("%/.config/mu/mu.db", h)
+            Option.None: String.from("mu.db")
     db_text = match read_string(db_path):
         Result.Ok(s): s
         Result.Err(_): String.from("")
@@ -1081,8 +998,8 @@ fn main():
         ui.draw().bg(BODY)
 
         if app.playing:
-            bar_w = ((ui.window.width() as f32) * 0.44 - 120.0).max(80.0)
-            bar_px = (bar_w * (ui.window.scale_factor() as f32)).max(1.0)
+            bar_w = ((ui.win_w as f32) * 0.44 - 120.0).max(80.0)
+            bar_px = (bar_w * (ui.win_scale as f32)).max(1.0)
             dur = app.duration.max(0.001)
             cur_px = ((app.elapsed / dur) * bar_px) as i32
             next_px_dt = (((cur_px + 1) as f32) * (dur / bar_px)) - app.elapsed

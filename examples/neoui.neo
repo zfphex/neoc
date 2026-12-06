@@ -15,15 +15,15 @@ use font_renderer
 # ------------------------------------------------------------------------------
 
 const TILE_W: i32 = 64
-const TILE_H: i32 = 16
+const TILE_H: i32 = 32
 const TILE_W_SHIFT: i32 = 6
-const TILE_H_SHIFT: i32 = 4
-const TILE_PIXELS: i32 = 1024
+const TILE_H_SHIFT: i32 = 5
+const TILE_PIXELS: i32 = 2048
 
 const CMD_RECT: u32 = 0
 const CMD_CIRCLE: u32 = 1
 const CMD_TRI: u32 = 2
-const CMD_GLYPH: u32 = 3
+const CMD_TEXT: u32 = 3
 const CMD_IDX_MASK: u32 = 0x3FFFFFFF
 
 const HASH_PRIME: u32 = 0x9E3779B1
@@ -74,28 +74,28 @@ flags BorderSide: u8:
     Right
     All = Top | Bottom | Left | Right
 
-@inline(always)
+@inline
 fn rgb(r: u32, g: u32, b: u32) -> u32:
     return (0xFF000000 as u32) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
 
-@inline(always)
+@inline
 fn rgba(r: u32, g: u32, b: u32, a: u32) -> u32:
     return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
 
-@inline(always)
+@inline
 fn with_alpha(col: u32, a: u32) -> u32:
     return (col & 0x00FFFFFF) | ((a & 0xFF) << 24)
 
-@inline(always)
+@inline
 fn round_i32(x: f32) -> i32:
     return if x >= 0.0: (x + 0.5) as i32 else: (x - 0.5) as i32
 
-@inline(always)
+@inline
 fn ceil_i32(x: f32) -> i32:
     i = x as i32
     return if (i as f32) < x: i + 1 else: i
 
-@inline(always)
+@inline
 fn color_alpha(col: u32) -> u32:
     return (col >> 24) & 0xFF
 
@@ -106,27 +106,27 @@ struct Rect:
     w: i32 = 0
     h: i32 = 0
 
-@inline(always)
+@inline
 fn rect_right(r: Rect) -> i32:
     return r.x + r.w
 
-@inline(always)
+@inline
 fn rect_bottom(r: Rect) -> i32:
     return r.y + r.h
 
-@inline(always)
+@inline
 fn rect_outer(r: Rect, dx: i32, dy: i32) -> Rect:
     return Rect(r.x - dx, r.y - dy, r.w + dx * 2, r.h + dy * 2)
 
-@inline(always)
+@inline
 fn rect_with_w(r: Rect, w: i32) -> Rect:
     return Rect(r.x, r.y, max(0, w), r.h)
 
-@inline(always)
+@inline
 fn rect_with_h(r: Rect, h: i32) -> Rect:
     return Rect(r.x, r.y, r.w, max(0, h))
 
-@inline(always)
+@inline
 fn rect_inset(r: Rect, pl: i32, pt: i32, pr: i32, pb: i32) -> Rect:
     return Rect(r.x + pl, r.y + pt, max(0, r.w - pl - pr), max(0, r.h - pt - pb))
 
@@ -138,11 +138,11 @@ struct Box4:
     nx1: f32 = -10000.0
     ny1: f32 = -10000.0
 
-@inline(always)
+@inline
 fn box_from_rect(x: f32, y: f32, w: f32, h: f32) -> Box4:
     return Box4(x, y, -(x + w), -(y + h))
 
-@inline(always)
+@inline
 fn box_intersect(a: Box4, b: Box4) -> Box4:
     return max(a, b)
 
@@ -387,50 +387,25 @@ struct TriCmd:
     vx1: i32 = 0
     vy1: i32 = 0
 
-struct GlyphCmd:
+struct TextRunCmd:
     x: f32 = 0.0
     y: f32 = 0.0
+    w: f32 = 0.0
+    line_h: f32 = 13.0
     cx0: f32 = 0.0
     cy0: f32 = 0.0
     cx1: f32 = 10000.0
     cy1: f32 = 10000.0
-    line_h: f32 = 13.0
     px_size: f32 = 13.0
-    gid: u32 = 0
     color: u32 = 0xFFFFFFFF
-    # Prepared screen-space fields (written by `prep_glyphs`)
-    px: i32 = 0
-    py: i32 = 0
-    atlas_x: i32 = 0
-    atlas_y: i32 = 0
-    atlas_w: i32 = 0
-    atlas_h: i32 = 0
+    str_off: i32 = 0
+    str_len: i32 = 0
+    str_hash: u32 = 0
+    # Prepared screen-space fields (written by `prep_texts_simd`)
     vx0: i32 = 0
     vy0: i32 = 0
     vx1: i32 = 0
     vy1: i32 = 0
-
-# ------------------------------------------------------------------------------
-# 3. Damage Tracker
-# ------------------------------------------------------------------------------
-
-struct DamageTracker:
-    prev_mx: f32 = -100.0
-    prev_my: f32 = -100.0
-    prev_down: bool = false
-    prev_pressed: bool = false
-    prev_scroll_y: i32 = 0
-    force_redraw: bool = true
-
-fn check_damage(mut tracker: DamageTracker, mx: f32, my: f32, m_down: bool, m_pressed: bool, scroll_y: i32) -> bool:
-    is_dirty = tracker.force_redraw || mx != tracker.prev_mx || my != tracker.prev_my || m_down != tracker.prev_down || m_pressed != tracker.prev_pressed || scroll_y != tracker.prev_scroll_y
-    tracker.force_redraw = false
-    tracker.prev_mx = mx
-    tracker.prev_my = my
-    tracker.prev_down = m_down
-    tracker.prev_pressed = m_pressed
-    tracker.prev_scroll_y = scroll_y
-    return is_dirty
 
 # ------------------------------------------------------------------------------
 # 4. Ui Context & Input / Animation / Scroll State
@@ -444,7 +419,8 @@ struct Ui:
     rects: Table[RectCmd]
     circles: Table[CircleCmd]
     tris: Table[TriCmd]
-    glyphs: Table[GlyphCmd]
+    texts: Table[TextRunCmd]
+    text_arena: Vec[u8]
     draw_cmds: Vec[u32]
     draw_depths: Vec[u8]
     frames: [Frame, 32]
@@ -453,10 +429,14 @@ struct Ui:
     max_depth: u8 = 0
     win_w: i32 = 0
     win_h: i32 = 0
+    win_fb_w: i32 = 0
+    win_fb_h: i32 = 0
+    win_scale: i32 = 1
     dt: f32 = 0.016
     time: f64 = 0.0
     last_time: f64 = 0.0
     frame_begun: bool = false
+    last_rendered: bool = false
     vsync: bool = true
     mouse_x: f32 = 0.0
     mouse_y: f32 = 0.0
@@ -479,6 +459,9 @@ struct Ui:
     scroll_slot_count: i32 = 0
     anims: [AnimSlot, 256]
     animating: bool = false
+    tw_keys: [u64, 256]
+    tw_lens: [i32, 256]
+    tw_vals: [f32, 256]
     font_renderer: FontRenderer
     has_font: bool = false
     owns_font: bool = false
@@ -494,29 +477,38 @@ fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
     scroll_max: [f32, 32] = splat(0.0)
     scroll_content_h: [f32, 32] = splat(0.0)
     anims: [AnimSlot, 256] = splat(AnimSlot(..default))
+    tw_keys: [u64, 256] = splat(0)
+    tw_lens: [i32, 256] = splat(0)
+    tw_vals: [f32, 256] = splat(0.0)
     now = clock_seconds()
     mut ui = Ui(
         window: win,
         cache: render_cache_create(0),
-        rects: Table[RectCmd](cap: 512),
+        rects: Table[RectCmd](cap: 256),
         circles: Table[CircleCmd](cap: 64),
         tris: Table[TriCmd](cap: 64),
-        glyphs: Table[GlyphCmd](cap: 2048),
+        texts: Table[TextRunCmd](cap: 256),
+        text_arena: Vec[u8](),
         draw_cmds: Vec[u32](),
         draw_depths: Vec[u8](),
         frames: frames,
         win_w: win_w,
         win_h: win_h,
+        win_fb_w: win_w,
+        win_fb_h: win_h,
+        win_scale: 1,
         last_time: now,
         scroll_max: scroll_max,
         scroll_content_h: scroll_content_h,
         anims: anims,
+        tw_keys: tw_keys,
+        tw_lens: tw_lens,
+        tw_vals: tw_vals,
         font_renderer: font_renderer_empty(),
         ..default
     )
     load_system_font(ui)
     if ui.window.handle != 0:
-        ui.window.poll_events()
         begin_frame_from_window(ui)
     return ui
 
@@ -534,9 +526,14 @@ fn ui_destroy(mut ui: Ui):
     ui.owns_font = false
     ui.font_renderer = font_renderer_empty()
 
+fn clear_tw_cache(mut ui: Ui):
+    loop i in 0..256:
+        ui.tw_keys[i] = 0
+
 fn set_font(mut ui: Ui, f: Font):
     if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
         font_destroy(ui.font_renderer.font)
+    clear_tw_cache(ui)
     if font_is_valid(f):
         ui.font_renderer = font_renderer_create(f)
         ui.has_font = true
@@ -553,6 +550,7 @@ fn load_font(mut ui: Ui, path: str) -> bool:
         return false
     if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
         font_destroy(ui.font_renderer.font)
+    clear_tw_cache(ui)
     ui.font_renderer = font_renderer_create(f)
     ui.has_font = true
     ui.owns_font = true
@@ -565,6 +563,7 @@ fn load_system_font(mut ui: Ui) -> bool:
         return false
     if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
         font_destroy(ui.font_renderer.font)
+    clear_tw_cache(ui)
     ui.font_renderer = font_renderer_create(f)
     ui.has_font = true
     ui.owns_font = true
@@ -597,15 +596,33 @@ fn set_base_font_size(mut ui: Ui, size: f32):
 fn invalidate(mut ui: Ui):
     ui.cache.force_full = true
 
-@inline(always)
+@inline
 fn font_scale_to_px(ui: Ui, font_scale: i32) -> f32:
     s = max(1, font_scale)
     return ui.font_config.base_size + ((s - 1) as f32) * 7.0
 
-fn measure_text_width(ui: Ui, txt: str, px_size: f32) -> f32:
-    if !ui.has_font:
+fn hash_str_64(txt: str) -> u64:
+    mut h: u64 = 0xCBF29CE484222325
+    tlen = txt.len as i32
+    loop i in 0..tlen:
+        h = (h ^ (txt[i] as u64)) *% (0x100000001B3 as u64)
+    return h
+
+fn measure_text_width(mut ui: Ui, txt: str, px_size: f32) -> f32:
+    tlen = txt.len as i32
+    if !ui.has_font || tlen <= 0:
         return 0.0
-    return font_measure_width(ui.font_renderer, txt, px_size)
+    sh = hash_str_64(txt)
+    sz_q = ((px_size * 16.0) + 0.5) as u64
+    key = ((sh ^ (sz_q *% (0x9E3779B97F4A7C15 as u64))) | (1 as u64))
+    slot = ((key >> 56) as i32) & 255
+    if ui.tw_keys[slot] == key && ui.tw_lens[slot] == tlen:
+        return ui.tw_vals[slot]
+    w = font_measure_width(ui.font_renderer, txt, px_size)
+    ui.tw_keys[slot] = key
+    ui.tw_lens[slot] = tlen
+    ui.tw_vals[slot] = w
+    return w
 
 fn measure_text_height(ui: Ui, px_size: f32) -> f32:
     if !ui.has_font:
@@ -616,7 +633,8 @@ fn ui_begin(mut ui: Ui, win_w: i32, win_h: i32, mx: f32, my: f32, m_down: bool, 
     ui.rects.clear()
     ui.circles.clear()
     ui.tris.clear()
-    ui.glyphs.clear()
+    ui.texts.clear()
+    ui.text_arena.clear()
     ui.draw_cmds.clear()
     ui.draw_depths.clear()
     ui.depth = 0
@@ -662,39 +680,35 @@ fn begin_frame_from_window(mut ui: Ui):
     now = clock_seconds()
     dt = (now - ui.last_time) as f32
     ui.last_time = now
-    win_w = ui.window.width()
-    win_h = ui.window.height()
-    mx = ui.window.mouse_x() as f32
-    my = ui.window.mouse_y() as f32
-    m_down = ui.window.is_mouse_down(MouseButton.Left)
-    m_pressed = ui.window.is_mouse_pressed(MouseButton.Left)
-    s_dy = ui.window.scroll_dy()
-    ui_begin(ui, win_w, win_h, mx, my, m_down, m_pressed, s_dy, dt, now)
+    fi = ui.window.poll_frame()
+    ui.win_fb_w = fi.scaled_w
+    ui.win_fb_h = fi.scaled_h
+    ui.win_scale = max(1, fi.scale)
+    ui_begin(ui, fi.width, fi.height, fi.mouse_x as f32, fi.mouse_y as f32, (fi.mouse_down & 1) != 0, (fi.mouse_pressed & 1) != 0, fi.scroll_dy, dt, now)
     ui.frame_begun = true
 
-@inline(always)
+@inline
 fn ensure_frame(mut ui: Ui):
     if !ui.frame_begun && ui.window.handle != 0:
-        ui.window.poll_events()
         begin_frame_from_window(ui)
 
 # ------------------------------------------------------------------------------
 # 5. Low-Level Primitive Emission (Fallback / Custom Painting)
 # ------------------------------------------------------------------------------
 
-@inline(always)
+@inline
 fn current_clip(ui: Ui) -> Box4:
     if ui.depth > 0:
         return ui.frames[ui.depth - 1].clip
     return Box4(0.0, 0.0, -(ui.win_w as f32), -(ui.win_h as f32))
 
-@inline(always)
+@inline
 fn current_depth(ui: Ui) -> u8:
     if ui.depth > 0:
         return ui.frames[ui.depth - 1].depth
     return 0
 
-@inline(always)
+@inline
 fn emit_draw_cmd(mut ui: Ui, tag: u32, z: u8):
     ui.draw_cmds.push(tag)
     ui.draw_depths.push(z)
@@ -750,51 +764,39 @@ fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, co
     emit_draw_cmd(ui, (CMD_TRI << 30) | t_idx, z)
     return t_idx as i32
 
-fn push_text_px(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, px_size: f32):
+fn push_text_px_w(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, px_size: f32, tw_hint: f32):
     tlen = txt.len as i32
     if !ui.has_font || tlen <= 0 || color_alpha(color) == 0 || px_size <= 0.0:
         return
-    z = current_depth(ui)
     c = current_clip(ui)
     cx0, cy0, cx1, cy1 = c.x0, c.y0, -c.nx1, -c.ny1
     lh = font_line_height(ui.font_renderer, px_size)
-    if ty + lh <= cy0 || ty >= cy1:
+    if ty + lh <= cy0 || ty >= cy1 || tx >= cx1:
         return
-    baseline_y = ty + font_ascender(ui.font_renderer, px_size)
-    scale = px_size / (ui.font_renderer.metrics.units_per_em as f32)
-    has_kern = ui.font_renderer.has_kern
-    mut pen_x = tx
-    mut prev_ch: i32 = -1
-    mut prev_gid: u32 = 0
-    loop ch_i in 0..tlen:
-        ch = txt[ch_i] as i32
-        gid = if ch >= 0 && ch < 128: ui.font_renderer.ascii_gid[ch] else: font_glyph_id(ui.font_renderer.font, ch as u32)
-        if has_kern && prev_gid != 0 && gid != 0:
-            kern = if prev_ch >= 0 && prev_ch < 128 && ch >= 0 && ch < 128:
-                ui.font_renderer.ascii_kern[(prev_ch << 7) | ch]
-            else:
-                font_kerning(ui.font_renderer.font, prev_gid, gid)
-            if kern != 0:
-                pen_x += (kern as f32) * scale
-        adv_units = if ch >= 0 && ch < 128:
-            ui.font_renderer.ascii_adv[ch]
-        else:
-            font_glyph_metrics(ui.font_renderer.font, gid).advance
-        adv_px = (adv_units as f32) * scale
-        if ch != 32 && pen_x + adv_px + px_size > cx0 && pen_x - px_size < cx1:
-            g_idx = ui.glyphs.push(GlyphCmd(
-                x: pen_x, y: baseline_y,
-                cx0: cx0, cy0: cy0, cx1: cx1, cy1: cy1,
-                line_h: lh,
-                px_size: px_size,
-                gid: gid,
-                color: color,
-                ..default
-            ))
-            emit_draw_cmd(ui, (CMD_GLYPH << 30) | g_idx, z)
-        pen_x += adv_px
-        prev_ch = ch
-        prev_gid = gid
+    tw = if tw_hint > 0.0: tw_hint else: measure_text_width(ui, txt, px_size)
+    if tx + tw + px_size <= cx0:
+        return
+    z = current_depth(ui)
+    str_off = ui.text_arena.len as i32
+    mut h: u32 = 0x811C9DC5
+    loop i in 0..tlen:
+        b = txt[i]
+        ui.text_arena.push(b)
+        h = (h ^ (b as u32)) *% HASH_PRIME
+    t_idx = ui.texts.push(TextRunCmd(
+        x: tx, y: ty, w: tw, line_h: lh,
+        cx0: cx0, cy0: cy0, cx1: cx1, cy1: cy1,
+        px_size: px_size,
+        color: color,
+        str_off: str_off,
+        str_len: tlen,
+        str_hash: h,
+        ..default
+    ))
+    emit_draw_cmd(ui, (CMD_TEXT << 30) | t_idx, z)
+
+fn push_text_px(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, px_size: f32):
+    push_text_px_w(ui, tx, ty, txt, color, px_size, 0.0)
 
 fn push_text(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, font_scale: i32):
     push_text_px(ui, tx, ty, txt, color, font_scale_to_px(ui, font_scale))
@@ -815,7 +817,7 @@ fn paint_triangle(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f
 # 6. Clipped Hit-Testing & Drag Helpers
 # ------------------------------------------------------------------------------
 
-@inline(always)
+@inline
 fn point_in_clipped(ui: Ui, px: f32, py: f32, b: Rect) -> bool:
     c = current_clip(ui)
     x0 = max(b.x as f32, c.x0)
@@ -824,7 +826,7 @@ fn point_in_clipped(ui: Ui, px: f32, py: f32, b: Rect) -> bool:
     y1 = min((b.y + b.h) as f32, -c.ny1)
     return x1 > x0 && y1 > y0 && px >= x0 && px < x1 && py >= y0 && py < y1
 
-@inline(always)
+@inline
 fn rect_state_inner(ui: Ui, b: Rect, inner: Rect) -> State:
     h = point_in_clipped(ui, ui.mouse_x, ui.mouse_y, b)
     rel = h && ui.mouse_released && ui.has_drag_start && point_in_clipped(ui, ui.drag_start_x, ui.drag_start_y, b)
@@ -838,19 +840,19 @@ fn rect_state_inner(ui: Ui, b: Rect, inner: Rect) -> State:
         inner: inner
     )
 
-@inline(always)
+@inline
 fn rect_state(ui: Ui, b: Rect) -> State:
     return rect_state_inner(ui, b, b)
 
-@inline(always)
+@inline
 fn hovered(ui: Ui, r: Rect) -> bool:
     return point_in_clipped(ui, ui.mouse_x, ui.mouse_y, r)
 
-@inline(always)
+@inline
 fn dragged(ui: Ui, r: Rect) -> bool:
     return ui.mouse_down && ui.has_drag_start && point_in_clipped(ui, ui.drag_start_x, ui.drag_start_y, r)
 
-@inline(always)
+@inline
 fn released_in(ui: Ui, r: Rect) -> bool:
     return ui.mouse_released && point_in_clipped(ui, ui.mouse_x, ui.mouse_y, r)
 
@@ -870,7 +872,7 @@ fn drag_percentage_y(ui: Ui, r: Rect) -> f32:
 # 7. Layout Resolution, Splits & Scoped Containers (flow_* / place_* / scroll)
 # ------------------------------------------------------------------------------
 
-@inline(always)
+@inline
 fn resolve_edges(all: i32, axis: i32, edge: i32) -> i32:
     if edge != 0:
         return edge
@@ -878,7 +880,7 @@ fn resolve_edges(all: i32, axis: i32, edge: i32) -> i32:
         return axis
     return all
 
-@inline(always)
+@inline
 fn resolve_dim(req: i32, avail: i32, intrinsic: i32) -> i32:
     if req > 0:
         return req
@@ -1019,12 +1021,12 @@ fn center_row_primitives(mut ui: Ui, r_start: u32, c_start: u32, t_start: u32, g
             ui.tris.ay[k] += dy
             ui.tris.by[k] += dy
             ui.tris.cy[k] += dy
-    g_end = ui.glyphs.count
+    g_end = ui.texts.count
     if g_start < g_end:
-        simd loop k in ui.glyphs.rows[g_start..g_end]:
-            ch_h = ui.glyphs.line_h[k]
+        simd loop k in ui.texts.rows[g_start..g_end]:
+            ch_h = ui.texts.line_h[k]
             dy = if ch_h > 0.0 && ch_h < fitted_h: (fitted_h - ch_h) * 0.5 else: 0.0
-            ui.glyphs.y[k] += dy
+            ui.texts.y[k] += dy
 
 fn pop(mut ui: Ui):
     if ui.depth <= 0:
@@ -1164,7 +1166,7 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
         r_start: ui.rects.count,
         c_start: ui.circles.count,
         t_start: ui.tris.count,
-        g_start: ui.glyphs.count,
+        g_start: ui.texts.count,
         flow: flow,
         x: rx,
         y: ry,
@@ -1384,9 +1386,9 @@ fn text(mut ui: Ui, txt: str) -> State:
 
     if style.clip:
         with ui.clipped(inner_b):
-            push_text_px(ui, (inner_b.x as f32) + tx_off, (inner_b.y as f32) + ty_off, txt, fcol, eff_px)
+            push_text_px_w(ui, (inner_b.x as f32) + tx_off, (inner_b.y as f32) + ty_off, txt, fcol, eff_px, tw)
     else:
-        push_text_px(ui, (inner_b.x as f32) + tx_off, (inner_b.y as f32) + ty_off, txt, fcol, eff_px)
+        push_text_px_w(ui, (inner_b.x as f32) + tx_off, (inner_b.y as f32) + ty_off, txt, fcol, eff_px, tw)
     return st
 
 fn circle(mut ui: Ui) -> State:
@@ -1437,7 +1439,7 @@ fn paint_gradient_v5(mut ui: Ui, r: Rect, c0: u32, p0: f32, c1: u32, p1: f32, c2
 # 9. Keyed Animations & Fixed-Point Blending
 # ------------------------------------------------------------------------------
 
-@inline(always)
+@inline
 fn ease_eval(t: f32, ease_type: Ease) -> f32:
     inv = t - 1.0
     return match ease_type:
@@ -1501,14 +1503,14 @@ fn animate_i32(mut ui: Ui, id: u64, target: i32, duration: f32, ease_type: Ease)
     return round_i32(animate_f32(ui, id, target as f32, duration, ease_type))
 
 # Branchless SWAR fixed-point blend (a in 0..256), vector-inlined inside `simd loop`
-@inline(always)
+@inline
 fn blend_u32_fast(fg: u32, bg: u32, a: u32) -> u32:
     inv_a = (256 as u32) - a
     rb = (((fg & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) >> 8
     ag = ((((fg >> 8) & 0x00FF00FF) *% a) +% (((bg >> 8) & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
     return (0xFF000000 as u32) | (rb & 0x00FF00FF) | (ag & 0x0000FF00)
 
-@inline(always)
+@inline
 fn alpha_to_256(a: u32) -> u32:
     return a + (a >> 7)
 
@@ -1639,72 +1641,29 @@ fn prep_tris_simd(mut tris: Table[TriCmd], scale: f32, fb_w: i32, fb_h: i32):
         tris.vx1[i] = if ok: min(sc_x1, max_x) as i32 else: z
         tris.vy1[i] = if ok: min(sc_y1, max_y) as i32 else: z
 
-fn prep_glyphs(mut glyphs: Table[GlyphCmd], mut r: FontRenderer, win_scale: i32, fb_w: i32, fb_h: i32):
-    count = glyphs.count as i32
-    if count <= 0:
-        return
-    s = win_scale as f32
+fn prep_texts_simd(mut texts: Table[TextRunCmd], scale: f32, fb_w: i32, fb_h: i32):
     fw = fb_w as f32
     fh = fb_h as f32
-    mut attempt = 0
-    loop attempt < 2:
-        start_gen = r.atlas_gen
-        loop i in 0..count:
-            phys_x = glyphs.x[i] * s
-            phys_y = glyphs.y[i] * s
-            phys_size = glyphs.px_size[i] * s
-            size_q = ((phys_size * 4.0) + 0.5) as u32
-            px_floor = floor_i32(phys_x)
-            frac = phys_x - (px_floor as f32)
-            mut phase = floor_i32(frac * (SUBPIXEL_PHASES as f32))
-            if phase < 0:
-                phase = 0
-            if phase >= SUBPIXEL_PHASES:
-                phase = SUBPIXEL_PHASES - 1
-
-            gid = glyphs.gid[i]
-            key = glyph_cache_key(gid, size_q, phase)
-            mut g_idx = cache_lookup(r, key)
-            if g_idx < 0:
-                g_idx = rasterize_glyph(r, gid, phys_size, size_q, phase)
-
-            gw = r.glyphs.width[g_idx]
-            gh = r.glyphs.height[g_idx]
-            if gw <= 0 || gh <= 0:
-                glyphs.atlas_w[i] = 0
-                glyphs.atlas_h[i] = 0
-                glyphs.vx0[i] = 0
-                glyphs.vy0[i] = 0
-                glyphs.vx1[i] = 0
-                glyphs.vy1[i] = 0
-                continue
-
-            gx = px_floor + r.glyphs.bearing_x[g_idx]
-            gy = floor_i32(phys_y + 0.5) + r.glyphs.bearing_y[g_idx]
-            sc_x0 = max(0.0, glyphs.cx0[i] * s) as i32
-            sc_y0 = max(0.0, glyphs.cy0[i] * s) as i32
-            sc_x1 = min(fw, glyphs.cx1[i] * s) as i32
-            sc_y1 = min(fh, glyphs.cy1[i] * s) as i32
-
-            glyphs.px[i] = gx
-            glyphs.py[i] = gy
-            glyphs.atlas_x[i] = r.glyphs.atlas_x[g_idx]
-            glyphs.atlas_y[i] = r.glyphs.atlas_y[g_idx]
-            glyphs.atlas_w[i] = gw
-            glyphs.atlas_h[i] = gh
-            glyphs.vx0[i] = max(gx, sc_x0)
-            glyphs.vy0[i] = max(gy, sc_y0)
-            glyphs.vx1[i] = min(gx + gw, sc_x1)
-            glyphs.vy1[i] = min(gy + gh, sc_y1)
-        if r.atlas_gen == start_gen:
-            break
-        attempt += 1
+    pad: f32 = 2.0 * scale
+    simd loop i in texts.rows:
+        rx0 = texts.x[i] * scale - pad
+        ry0 = texts.y[i] * scale - pad
+        rx1 = (texts.x[i] + texts.w[i]) * scale + pad
+        ry1 = (texts.y[i] + texts.line_h[i]) * scale + pad
+        sc_x0 = max(0.0, texts.cx0[i] * scale)
+        sc_y0 = max(0.0, texts.cy0[i] * scale)
+        sc_x1 = min(fw, texts.cx1[i] * scale)
+        sc_y1 = min(fh, texts.cy1[i] * scale)
+        texts.vx0[i] = max(sc_x0, rx0) as i32
+        texts.vy0[i] = max(sc_y0, ry0) as i32
+        texts.vx1[i] = min(sc_x1, rx1) as i32
+        texts.vy1[i] = min(sc_y1, ry1) as i32
 
 # ------------------------------------------------------------------------------
 # 11. L1 Tile Rasterization Kernels (Alpha-Aware SIMD)
 # ------------------------------------------------------------------------------
 
-@inline(always)
+@inline
 fn tile_fill_span(mut tile: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32):
     a = color_alpha(col)
     if a == 0 || x1 <= x0:
@@ -1965,23 +1924,121 @@ fn raster_tri_tile(mut tile: mut [u32], tx0: i32, ty0: i32, tris: Table[TriCmd],
         r1 += dy1
         r2 += dy2
 
-fn raster_glyph_tile(mut tile: mut [u32], tx0: i32, ty0: i32, glyphs: Table[GlyphCmd], r: FontRenderer, idx: i32):
-    vx0 = max(glyphs.vx0[idx], tx0)
-    vy0 = max(glyphs.vy0[idx], ty0)
-    vx1 = min(glyphs.vx1[idx], tx0 + TILE_W)
-    vy1 = min(glyphs.vy1[idx], ty0 + TILE_H)
-    if vx1 <= vx0 || vy1 <= vy0:
+fn raster_text_tile(
+    mut tile: mut [u32],
+    tx0: i32,
+    ty0: i32,
+    texts: Table[TextRunCmd],
+    text_arena: [u8],
+    mut r: FontRenderer,
+    win_scale: f32,
+    idx: i32
+):
+    tvx0 = max(texts.vx0[idx], tx0)
+    tvy0 = max(texts.vy0[idx], ty0)
+    tvx1 = min(texts.vx1[idx], tx0 + TILE_W)
+    tvy1 = min(texts.vy1[idx], ty0 + TILE_H)
+    if tvx1 <= tvx0 || tvy1 <= tvy0:
         return
 
-    col = glyphs.color[idx]
-    if color_alpha(col) == 0:
+    col = texts.color[idx]
+    a_u = (col >> 24) & 255
+    if a_u == 0:
         return
 
-    span_w = vx1 - vx0
-    rows = vy1 - vy0
-    tile_base = (vy0 - ty0) * TILE_W + (vx0 - tx0)
-    at_base = (glyphs.atlas_y[idx] + (vy0 - glyphs.py[idx])) * ATLAS_W + (glyphs.atlas_x[idx] + (vx0 - glyphs.px[idx]))
-    font_blit_glyph(r, tile, tile_base, TILE_W, at_base, span_w, rows, col)
+    inv255: f32 = 1.0 / 255.0
+    fg_a = (a_u as f32) * inv255
+    fg_r = ((col >> 16) & 255) as f32
+    fg_g = ((col >> 8) & 255) as f32
+    fg_b = (col & 255) as f32
+    fr_n = fg_r * inv255
+    fg_n = fg_g * inv255
+    fb_n = fg_b * inv255
+    fr_lin = fr_n * fr_n
+    fg_lin = fg_n * fg_n
+    fb_lin = fb_n * fb_n
+    f_mode = r.subpixel_mode
+    f_gamma = r.gamma_correct
+
+    px_size = texts.px_size[idx]
+    phys_size = px_size * win_scale
+    size_q = ((phys_size * 4.0) + 0.5) as u32
+    scale_units = phys_size / (r.metrics.units_per_em as f32)
+    base_y = floor_i32((texts.y[idx] + font_ascender(r, px_size)) * win_scale + 0.5)
+    has_kern = r.has_kern
+    str_off = texts.str_off[idx]
+    str_end = str_off + texts.str_len[idx]
+
+    mut pen_x = texts.x[idx] * win_scale
+    mut prev_ch: i32 = -1
+    mut prev_gid: u32 = 0
+    tile_x0_f = tvx0 as f32
+    tile_x1_f = tvx1 as f32
+
+    loop ci in str_off..str_end:
+        ch = text_arena[ci] as i32
+        gid = if ch < 128: r.ascii_gid[ch] else: font_glyph_id(r.font, ch as u32)
+        if has_kern && prev_gid != 0 && gid != 0:
+            kern = if prev_ch >= 0 && prev_ch < 128 && ch < 128:
+                r.ascii_kern[(prev_ch << 7) | ch]
+            else:
+                font_kerning(r.font, prev_gid, gid)
+            if kern != 0:
+                pen_x += (kern as f32) * scale_units
+
+        adv_units = if ch < 128:
+            r.ascii_adv[ch]
+        else:
+            font_glyph_metrics(r.font, gid).advance
+        adv_px = (adv_units as f32) * scale_units
+
+        if pen_x - phys_size >= tile_x1_f:
+            break
+        if ch != 32 && pen_x + adv_px + phys_size > tile_x0_f:
+            px_floor = floor_i32(pen_x)
+            frac = pen_x - (px_floor as f32)
+            mut phase = floor_i32(frac * (SUBPIXEL_PHASES as f32))
+            if phase < 0:
+                phase = 0
+            if phase >= SUBPIXEL_PHASES:
+                phase = SUBPIXEL_PHASES - 1
+
+            key = glyph_cache_key(gid, size_q, phase)
+            mut g_idx = cache_lookup(r, key)
+            if g_idx < 0:
+                g_idx = rasterize_glyph(r, gid, phys_size, size_q, phase)
+
+            gw = r.glyphs.width[g_idx]
+            gh = r.glyphs.height[g_idx]
+            if gw > 0 && gh > 0:
+                gx = px_floor + r.glyphs.bearing_x[g_idx]
+                gy = base_y + r.glyphs.bearing_y[g_idx]
+                gvx0 = max(gx, tvx0)
+                gvy0 = max(gy, tvy0)
+                gvx1 = min(gx + gw, tvx1)
+                gvy1 = min(gy + gh, tvy1)
+                if gvx1 > gvx0 && gvy1 > gvy0:
+                    g_span = gvx1 - gvx0
+                    g_rows = gvy1 - gvy0
+                    g_tbase = (gvy0 - ty0) * TILE_W + (gvx0 - tx0)
+                    g_abase = (r.glyphs.atlas_y[g_idx] + (gvy0 - gy)) * ATLAS_W + (r.glyphs.atlas_x[g_idx] + (gvx0 - gx))
+                    if f_gamma:
+                        if f_mode == SUBPIXEL_RGB:
+                            blit_glyph_rgb_gamma_simd(tile, g_tbase, TILE_W, r.atlas.as_slice(), g_abase, ATLAS_W, g_span, g_rows, fr_lin, fg_lin, fb_lin, fg_a)
+                        else if f_mode == SUBPIXEL_BGR:
+                            blit_glyph_bgr_gamma_simd(tile, g_tbase, TILE_W, r.atlas.as_slice(), g_abase, ATLAS_W, g_span, g_rows, fr_lin, fg_lin, fb_lin, fg_a)
+                        else:
+                            blit_glyph_gray_gamma_simd(tile, g_tbase, TILE_W, r.atlas.as_slice(), g_abase, ATLAS_W, g_span, g_rows, fr_lin, fg_lin, fb_lin, fg_a)
+                    else:
+                        if f_mode == SUBPIXEL_RGB:
+                            blit_glyph_rgb_srgb_simd(tile, g_tbase, TILE_W, r.atlas.as_slice(), g_abase, ATLAS_W, g_span, g_rows, fg_r, fg_g, fg_b, fg_a)
+                        else if f_mode == SUBPIXEL_BGR:
+                            blit_glyph_bgr_srgb_simd(tile, g_tbase, TILE_W, r.atlas.as_slice(), g_abase, ATLAS_W, g_span, g_rows, fg_r, fg_g, fg_b, fg_a)
+                        else:
+                            blit_glyph_gray_srgb_simd(tile, g_tbase, TILE_W, r.atlas.as_slice(), g_abase, ATLAS_W, g_span, g_rows, fg_r, fg_g, fg_b, fg_a)
+        pen_x += adv_px
+        prev_ch = ch
+        prev_gid = gid
 
 # ------------------------------------------------------------------------------
 # 12. RenderCache & Frame Entry Point (Depth Sorting + Tile Hashes + Streaming)
@@ -1997,6 +2054,7 @@ struct RenderCache:
     bucket_offsets: Vec[i32]
     bucket_cmds: Vec[u32]
     sorted_cmds: Vec[u32]
+    damage_rects: Vec[DamageRect]
     cols: i32 = 0
     rows: i32 = 0
     width: i32 = 0
@@ -2025,6 +2083,7 @@ fn render_cache_create(size: i32) -> RenderCache:
         bucket_offsets: b_off,
         bucket_cmds: Vec[u32](),
         sorted_cmds: Vec[u32](),
+        damage_rects: Vec[DamageRect](),
         ..default
     )
 
@@ -2059,136 +2118,107 @@ fn sort_cmds_by_depth(mut ui: Ui):
         ui.cache.sorted_cmds[pos] = ui.draw_cmds[i]
         offsets[d] = pos + 1
 
-fn blit_dirty_tiles(
-    mut win: Window,
+fn blit_dirty_tiles_buf(
+    mut fb: mut [u32],
     fb_w: i32,
     fb_h: i32,
     cols: i32,
     rows: i32,
+    win_scale: f32,
     bg_color: u32,
     rects: Table[RectCmd],
     circles: Table[CircleCmd],
     tris: Table[TriCmd],
-    glyphs: Table[GlyphCmd],
-    font_renderer: FontRenderer,
+    texts: Table[TextRunCmd],
+    text_arena: [u8],
+    mut font_renderer: FontRenderer,
     mut cache: RenderCache
-):
+) -> i32:
     @align(64)
-    mut tile: [u32, 1024] = splat(0)
-    mut dmg_x0 = fb_w
-    mut dmg_y0 = fb_h
-    mut dmg_x1 = 0
-    mut dmg_y1 = 0
+    mut tile: [u32, 2048] = unsafe: uninit()
+    cache.damage_rects.clear()
+    mut dirty_count = 0
 
-    f_mode = font_renderer.subpixel_mode
-    f_gamma = font_renderer.gamma_correct
-    f_atlas = font_renderer.atlas.as_slice()
-    inv255: f32 = 1.0 / 255.0
-    mut last_gcol: u32 = 0
-    mut g_fg_a: f32 = 0.0
-    mut g_fg_r: f32 = 0.0
-    mut g_fg_g: f32 = 0.0
-    mut g_fg_b: f32 = 0.0
-    mut g_fr_lin: f32 = 0.0
-    mut g_fg_lin: f32 = 0.0
-    mut g_fb_lin: f32 = 0.0
-
-    with win.framebuffer_slice() as fb:
-        loop ty in 0..rows:
-            if cols <= 128 && cache.dirty_row_lo[ty] == 0 && cache.dirty_row_hi[ty] == 0:
+    loop ty in 0..rows:
+        if cols <= 128 && cache.dirty_row_lo[ty] == 0 && cache.dirty_row_hi[ty] == 0:
+            continue
+        tile_y0 = ty << TILE_H_SHIFT
+        copy_h = min(TILE_H, fb_h - tile_y0)
+        row_base = ty * cols
+        mut run_x0 = -1
+        mut run_x1 = 0
+        loop tx in 0..cols:
+            t_idx = row_base + tx
+            if cache.dirty_flags[t_idx] == 0:
+                if run_x0 >= 0:
+                    cache.damage_rects.push(DamageRect(x: run_x0, y: tile_y0, w: run_x1 - run_x0, h: copy_h))
+                    run_x0 = -1
                 continue
-            tile_y0 = ty << TILE_H_SHIFT
-            copy_h = min(TILE_H, fb_h - tile_y0)
-            row_base = ty * cols
-            loop tx in 0..cols:
-                t_idx = row_base + tx
-                if cache.dirty_flags[t_idx] == 0:
-                    continue
 
-                tile_x0 = tx << TILE_W_SHIFT
-                copy_w = min(TILE_W, fb_w - tile_x0)
+            dirty_count += 1
+            tile_x0 = tx << TILE_W_SHIFT
+            copy_w = min(TILE_W, fb_w - tile_x0)
+            tile_x1 = tile_x0 + copy_w
+            tile_y1 = tile_y0 + copy_h
 
-                simd loop p in (0 as i32)..(1024 as i32):
-                    tile[p] = bg_color
+            b_start = cache.bucket_offsets[t_idx]
+            b_end = b_start + cache.bucket_counts[t_idx]
 
-                b_start = cache.bucket_offsets[t_idx]
-                b_end = b_start + cache.bucket_counts[t_idx]
-                loop bi in b_start..b_end:
-                    tag = cache.bucket_cmds[bi]
-                    kind = tag >> 30
-                    p_idx = (tag & CMD_IDX_MASK) as i32
-                    if kind == CMD_RECT:
-                        raster_rect_tile(tile.as_mut_slice(), tile_x0, tile_y0, rects, p_idx)
-                    else if kind == CMD_CIRCLE:
-                        raster_circle_tile(tile.as_mut_slice(), tile_x0, tile_y0, circles, p_idx)
-                    else if kind == CMD_TRI:
-                        raster_tri_tile(tile.as_mut_slice(), tile_x0, tile_y0, tris, p_idx)
-                    else:
-                        gvx0 = max(glyphs.vx0[p_idx], tile_x0)
-                        gvy0 = max(glyphs.vy0[p_idx], tile_y0)
-                        gvx1 = min(glyphs.vx1[p_idx], tile_x0 + TILE_W)
-                        gvy1 = min(glyphs.vy1[p_idx], tile_y0 + TILE_H)
-                        if gvx1 > gvx0 && gvy1 > gvy0:
-                            gcol = glyphs.color[p_idx]
-                            if (gcol >> 24) != 0:
-                                if gcol != last_gcol:
-                                    last_gcol = gcol
-                                    g_fg_a = (((gcol >> 24) & 255) as f32) * inv255
-                                    g_fg_r = ((gcol >> 16) & 255) as f32
-                                    g_fg_g = ((gcol >> 8) & 255) as f32
-                                    g_fg_b = (gcol & 255) as f32
-                                    fr_n = g_fg_r * inv255
-                                    fg_n = g_fg_g * inv255
-                                    fb_n = g_fg_b * inv255
-                                    g_fr_lin = fr_n * fr_n
-                                    g_fg_lin = fg_n * fg_n
-                                    g_fb_lin = fb_n * fb_n
-                                g_span = gvx1 - gvx0
-                                g_rows = gvy1 - gvy0
-                                g_tbase = (gvy0 - tile_y0) * TILE_W + (gvx0 - tile_x0)
-                                g_abase = (glyphs.atlas_y[p_idx] + (gvy0 - glyphs.py[p_idx])) * ATLAS_W + (glyphs.atlas_x[p_idx] + (gvx0 - glyphs.px[p_idx]))
-                                if f_gamma:
-                                    if f_mode == SUBPIXEL_RGB:
-                                        blit_glyph_rgb_gamma_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fr_lin, g_fg_lin, g_fb_lin, g_fg_a)
-                                    else if f_mode == SUBPIXEL_BGR:
-                                        blit_glyph_bgr_gamma_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fr_lin, g_fg_lin, g_fb_lin, g_fg_a)
-                                    else:
-                                        blit_glyph_gray_gamma_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fr_lin, g_fg_lin, g_fb_lin, g_fg_a)
-                                else:
-                                    if f_mode == SUBPIXEL_RGB:
-                                        blit_glyph_rgb_srgb_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fg_r, g_fg_g, g_fg_b, g_fg_a)
-                                    else if f_mode == SUBPIXEL_BGR:
-                                        blit_glyph_bgr_srgb_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fg_r, g_fg_g, g_fg_b, g_fg_a)
-                                    else:
-                                        blit_glyph_gray_srgb_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fg_r, g_fg_g, g_fg_b, g_fg_a)
+            # Opaque tile occlusion: find last full-tile opaque solid rect
+            mut fill_col = bg_color
+            mut start_bi = b_start
+            mut scan = b_end - 1
+            loop scan >= b_start:
+                stag = cache.bucket_cmds[scan]
+                if (stag >> 30) == CMD_RECT:
+                    sp = (stag & CMD_IDX_MASK) as i32
+                    if rects.stop_count[sp] == 0 && rects.pradius[sp] <= 0.0 && rects.pborder[sp] <= 0.0 && (rects.color[sp] >> 24) == 255:
+                        if rects.vx0[sp] <= tile_x0 && rects.vy0[sp] <= tile_y0 && rects.vx1[sp] >= tile_x1 && rects.vy1[sp] >= tile_y1:
+                            fill_col = rects.color[sp]
+                            start_bi = scan + 1
+                            break
+                scan -= 1
 
-                if copy_w == TILE_W:
-                    loop ly in 0..copy_h:
-                        src_off = ly * TILE_W
-                        dst_off = (tile_y0 + ly) * fb_w + tile_x0
-                        simd loop x in (0 as i32)..(64 as i32):
-                            fb[dst_off + x] = tile[src_off + x]
+            fill_px = copy_h * TILE_W
+            simd loop p in (0 as i32)..fill_px:
+                tile[p] = fill_col
+
+            loop bi in start_bi..b_end:
+                tag = cache.bucket_cmds[bi]
+                kind = tag >> 30
+                p_idx = (tag & CMD_IDX_MASK) as i32
+                if kind == CMD_RECT:
+                    raster_rect_tile(tile.as_mut_slice(), tile_x0, tile_y0, rects, p_idx)
+                else if kind == CMD_CIRCLE:
+                    raster_circle_tile(tile.as_mut_slice(), tile_x0, tile_y0, circles, p_idx)
+                else if kind == CMD_TRI:
+                    raster_tri_tile(tile.as_mut_slice(), tile_x0, tile_y0, tris, p_idx)
                 else:
-                    loop ly in 0..copy_h:
-                        src_off = ly * TILE_W
-                        dst_off = (tile_y0 + ly) * fb_w + tile_x0
-                        simd loop x in (0 as i32)..copy_w:
-                            fb[dst_off + x] = tile[src_off + x]
+                    raster_text_tile(tile.as_mut_slice(), tile_x0, tile_y0, texts, text_arena, font_renderer, win_scale, p_idx)
 
-                dmg_x0 = min(dmg_x0, tile_x0)
-                dmg_y0 = min(dmg_y0, tile_y0)
-                dmg_x1 = max(dmg_x1, tile_x0 + copy_w)
-                dmg_y1 = max(dmg_y1, tile_y0 + copy_h)
+            if copy_w == TILE_W:
+                loop ly in 0..copy_h:
+                    src_off = ly * TILE_W
+                    dst_off = (tile_y0 + ly) * fb_w + tile_x0
+                    simd loop x in (0 as i32)..(64 as i32):
+                        fb[dst_off + x] = tile[src_off + x]
+            else:
+                loop ly in 0..copy_h:
+                    src_off = ly * TILE_W
+                    dst_off = (tile_y0 + ly) * fb_w + tile_x0
+                    simd loop x in (0 as i32)..copy_w:
+                        fb[dst_off + x] = tile[src_off + x]
 
-    if dmg_x1 > dmg_x0 && dmg_y1 > dmg_y0:
-        win.present_rect(dmg_x0, dmg_y0, dmg_x1 - dmg_x0, dmg_y1 - dmg_y0)
+            if run_x0 < 0:
+                run_x0 = tile_x0
+            run_x1 = tile_x1
+        if run_x0 >= 0:
+            cache.damage_rects.push(DamageRect(x: run_x0, y: tile_y0, w: run_x1 - run_x0, h: copy_h))
+    return dirty_count
 
-fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
-    fb_w = ui.window.scaled_width()
-    fb_h = ui.window.scaled_height()
+fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_scale: i32, bg_color: u32) -> i32:
     if fb_w <= 0 || fb_h <= 0:
-        return false
-    win_scale = ui.window.scale_factor()
+        return 0
     s = win_scale as f32
 
     cols = (fb_w + TILE_W - 1) >> TILE_W_SHIFT
@@ -2212,12 +2242,12 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
         ui.cache.rows = rows
         ui.cache.force_full = true
 
-    # Step 1: Vectorized geometry prep
+    # Step 1: Vectorized geometry prep (0 glyph cache lookups!)
     prep_rects_simd(ui.rects, s, fb_w, fb_h)
     prep_circles_simd(ui.circles, s, fb_w, fb_h)
     prep_tris_simd(ui.tris, s, fb_w, fb_h)
     if ui.has_font:
-        prep_glyphs(ui.glyphs, ui.font_renderer, win_scale, fb_w, fb_h)
+        prep_texts_simd(ui.texts, s, fb_w, fb_h)
 
     # Optional O(N) stable depth sort only when depth > 0 is used
     use_sorted = ui.max_depth > 0
@@ -2267,15 +2297,15 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
             vy1 = ui.tris.vy1[idx]
             h = (h ^ ui.tris.color[idx]) *% HASH_PRIME
         else:
-            vx0 = ui.glyphs.vx0[idx]
-            vy0 = ui.glyphs.vy0[idx]
-            vx1 = ui.glyphs.vx1[idx]
-            vy1 = ui.glyphs.vy1[idx]
-            h = (h ^ ui.glyphs.color[idx]) *% HASH_PRIME
-            h = (h ^ (ui.glyphs.atlas_x[idx] as u32)) *% HASH_PRIME
-            h = (h ^ (ui.glyphs.atlas_y[idx] as u32)) *% HASH_PRIME
-            h = (h ^ (ui.glyphs.atlas_w[idx] as u32)) *% HASH_PRIME
-            h = (h ^ (ui.glyphs.atlas_h[idx] as u32)) *% HASH_PRIME
+            vx0 = ui.texts.vx0[idx]
+            vy0 = ui.texts.vy0[idx]
+            vx1 = ui.texts.vx1[idx]
+            vy1 = ui.texts.vy1[idx]
+            h = (h ^ ui.texts.color[idx]) *% HASH_PRIME
+            h = (h ^ ui.texts.str_hash[idx]) *% HASH_PRIME
+            h = (h ^ ((ui.texts.px_size[idx] * 16.0) as u32)) *% HASH_PRIME
+            h = (h ^ ((ui.texts.x[idx] * 16.0) as u32)) *% HASH_PRIME
+            h = (h ^ ((ui.texts.y[idx] * 16.0) as u32)) *% HASH_PRIME
             h = (h ^ font_cfg_hash) *% HASH_PRIME
 
         if vx1 > vx0 && vy1 > vy0:
@@ -2323,17 +2353,17 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
         any_dirty = any_dirty | lo | hi
 
     if any_dirty == 0 && cols <= 128:
-        return false
+        return 0
 
     # Step 4: Dirty-tile binning
     loop ci in 0..cmd_count:
         tag = if use_sorted: ui.cache.sorted_cmds[ci] else: ui.draw_cmds[ci]
         kind = tag >> 30
         idx = (tag & CMD_IDX_MASK) as i32
-        vx0 = if kind == CMD_RECT: ui.rects.vx0[idx] else if kind == CMD_CIRCLE: ui.circles.vx0[idx] else if kind == CMD_TRI: ui.tris.vx0[idx] else: ui.glyphs.vx0[idx]
-        vy0 = if kind == CMD_RECT: ui.rects.vy0[idx] else if kind == CMD_CIRCLE: ui.circles.vy0[idx] else if kind == CMD_TRI: ui.tris.vy0[idx] else: ui.glyphs.vy0[idx]
-        vx1 = if kind == CMD_RECT: ui.rects.vx1[idx] else if kind == CMD_CIRCLE: ui.circles.vx1[idx] else if kind == CMD_TRI: ui.tris.vx1[idx] else: ui.glyphs.vx1[idx]
-        vy1 = if kind == CMD_RECT: ui.rects.vy1[idx] else if kind == CMD_CIRCLE: ui.circles.vy1[idx] else if kind == CMD_TRI: ui.tris.vy1[idx] else: ui.glyphs.vy1[idx]
+        vx0 = if kind == CMD_RECT: ui.rects.vx0[idx] else if kind == CMD_CIRCLE: ui.circles.vx0[idx] else if kind == CMD_TRI: ui.tris.vx0[idx] else: ui.texts.vx0[idx]
+        vy0 = if kind == CMD_RECT: ui.rects.vy0[idx] else if kind == CMD_CIRCLE: ui.circles.vy0[idx] else if kind == CMD_TRI: ui.tris.vy0[idx] else: ui.texts.vy0[idx]
+        vx1 = if kind == CMD_RECT: ui.rects.vx1[idx] else if kind == CMD_CIRCLE: ui.circles.vx1[idx] else if kind == CMD_TRI: ui.tris.vx1[idx] else: ui.texts.vx1[idx]
+        vy1 = if kind == CMD_RECT: ui.rects.vy1[idx] else if kind == CMD_CIRCLE: ui.circles.vy1[idx] else if kind == CMD_TRI: ui.tris.vy1[idx] else: ui.texts.vy1[idx]
         if vx1 > vx0 && vy1 > vy0:
             tx0 = vx0 >> TILE_W_SHIFT
             ty0 = vy0 >> TILE_H_SHIFT
@@ -2370,10 +2400,10 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
         tag = if use_sorted: ui.cache.sorted_cmds[ci] else: ui.draw_cmds[ci]
         kind = tag >> 30
         idx = (tag & CMD_IDX_MASK) as i32
-        vx0 = if kind == CMD_RECT: ui.rects.vx0[idx] else if kind == CMD_CIRCLE: ui.circles.vx0[idx] else if kind == CMD_TRI: ui.tris.vx0[idx] else: ui.glyphs.vx0[idx]
-        vy0 = if kind == CMD_RECT: ui.rects.vy0[idx] else if kind == CMD_CIRCLE: ui.circles.vy0[idx] else if kind == CMD_TRI: ui.tris.vy0[idx] else: ui.glyphs.vy0[idx]
-        vx1 = if kind == CMD_RECT: ui.rects.vx1[idx] else if kind == CMD_CIRCLE: ui.circles.vx1[idx] else if kind == CMD_TRI: ui.tris.vx1[idx] else: ui.glyphs.vx1[idx]
-        vy1 = if kind == CMD_RECT: ui.rects.vy1[idx] else if kind == CMD_CIRCLE: ui.circles.vy1[idx] else if kind == CMD_TRI: ui.tris.vy1[idx] else: ui.glyphs.vy1[idx]
+        vx0 = if kind == CMD_RECT: ui.rects.vx0[idx] else if kind == CMD_CIRCLE: ui.circles.vx0[idx] else if kind == CMD_TRI: ui.tris.vx0[idx] else: ui.texts.vx0[idx]
+        vy0 = if kind == CMD_RECT: ui.rects.vy0[idx] else if kind == CMD_CIRCLE: ui.circles.vy0[idx] else if kind == CMD_TRI: ui.tris.vy0[idx] else: ui.texts.vy0[idx]
+        vx1 = if kind == CMD_RECT: ui.rects.vx1[idx] else if kind == CMD_CIRCLE: ui.circles.vx1[idx] else if kind == CMD_TRI: ui.tris.vx1[idx] else: ui.texts.vx1[idx]
+        vy1 = if kind == CMD_RECT: ui.rects.vy1[idx] else if kind == CMD_CIRCLE: ui.circles.vy1[idx] else if kind == CMD_TRI: ui.tris.vy1[idx] else: ui.texts.vy1[idx]
         if vx1 > vx0 && vy1 > vy0:
             tx0 = vx0 >> TILE_W_SHIFT
             ty0 = vy0 >> TILE_H_SHIFT
@@ -2400,14 +2430,29 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
                         ui.cache.bucket_counts[t_idx] += 1
 
     # Step 5: Rasterize dirty tiles strictly in L1 and flush to framebuffer
-    blit_dirty_tiles(ui.window, fb_w, fb_h, cols, rows, bg_color, ui.rects, ui.circles, ui.tris, ui.glyphs, ui.font_renderer, ui.cache)
-    return true
+    return blit_dirty_tiles_buf(fb, fb_w, fb_h, cols, rows, s, bg_color, ui.rects, ui.circles, ui.tris, ui.texts, ui.text_arena.as_slice(), ui.font_renderer, ui.cache)
+
+fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
+    fb_w = if ui.win_fb_w > 0: ui.win_fb_w else: ui.window.scaled_width()
+    fb_h = if ui.win_fb_h > 0: ui.win_fb_h else: ui.window.scaled_height()
+    if fb_w <= 0 || fb_h <= 0:
+        return false
+    win_scale = max(1, ui.win_scale)
+    mut dirty_count = 0
+    with ui.window.framebuffer_slice() as fb:
+        mut fb_s = fb
+        dirty_count = render_ui_to_buffer(ui, fb_s, fb_w, fb_h, win_scale, bg_color)
+    if dirty_count > 0 && ui.cache.damage_rects.len > 0:
+        ui.window.present_rects(ui.cache.damage_rects.as_slice())
+        return true
+    return false
 
 fn draw(mut ui: Ui) -> bool:
     set:
         bg: u32 = 0xFF000000
     ensure_frame(ui)
     rendered = render_ui_cached(ui, bg)
+    ui.last_rendered = rendered
     ui.frame_begun = false
     return rendered
 
@@ -2416,11 +2461,10 @@ fn wait(mut ui: Ui):
         timeout_ms: i32 = -1
     if ui.window.handle == 0 || !ui.window.is_open():
         return
-    if ui.animating && ui.vsync:
+    if (ui.animating || ui.last_rendered) && ui.vsync:
         ui.window.wait_for_vsync()
     else if timeout_ms >= 0:
         ui.window.wait_for_event_timeout(timeout_ms)
     else:
         ui.window.wait_for_event()
-    ui.window.poll_events()
     begin_frame_from_window(ui)

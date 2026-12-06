@@ -4665,7 +4665,7 @@ struct Box4:
     nx1: f32 = 0.0
     ny1: f32 = 0.0
 
-@inline(always)
+@inline
 fn blend_u32_fast(fg: u32, bg: u32, a: u32) -> u32:
     inv_a = (256 as u32) - a
     rb = (((fg & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) >> 8
@@ -4680,7 +4680,7 @@ fn main() -> i32:
     box_sum = (inter.x0 + inter.y0 - inter.nx1 - inter.ny1) as i32
     # 15 + 20 + 80 + 200 = 315
 
-    # 2. `@align(64)` stack array + affine indexing + tail-elided `simd loop` + `@inline(always)` + shifts + fma + clamp
+    # 2. `@align(64)` stack array + affine indexing + tail-elided `simd loop` + `@inline` + shifts + fma + clamp
     @align(64)
     mut tile: [u32, 128] = splat(0x000000FF)
     row_off: i32 = 64

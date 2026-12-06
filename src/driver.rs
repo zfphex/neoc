@@ -15,7 +15,7 @@ use crate::link::{
 };
 use crate::lower::lower_fn_with_outlining;
 use crate::lower::LowerScratch;
-use crate::opt::{OptScratch, run_ir_opts};
+use crate::opt::{OptScratch, pass_inline, run_ir_opts};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::regalloc::{
     FramePlan, RegAllocScratch, RegAllocation, TargetDesc, allocate_regs, plan_frame_into,
@@ -24,6 +24,147 @@ use crate::sema::{FnId, ProgramIndex, SemaScratch, TypedBody, check_body_with_sc
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, SourceMap, Span};
 use crate::x86_64::{Gpr as X64Gpr, X64Enc, emit_x64_with_mode};
 use std::time::{Duration, Instant};
+
+/// Precompiles `@inline` functions to optimized IR so Pass 1.5 can inline scalar calls.
+fn precompile_inline_irs(
+    index: &ProgramIndex,
+    file_srcs: &[&str],
+    opts: CompileOptions,
+    rodata: &mut Vec<Vec<u8>>,
+    allow_rodata: bool,
+) -> Vec<Option<IrFunc>> {
+    if !opts.opt.inline
+        || !index
+            .fns
+            .iter()
+            .any(|f| f.is_inline_always && !f.is_extern && f.gpu_stage.is_none())
+    {
+        return Vec::new();
+    }
+    let mut out: Vec<Option<IrFunc>> = vec![None; index.fns.len()];
+    let mut scratch = WorkerScratch::new();
+    let mut local_interner = LocalInterner::new(&index.interner);
+    let mut extra_thunks: Vec<IrFunc> = Vec::new();
+    let mut inline_opt = opts.opt;
+    inline_opt.tail_call = false;
+
+    for fi in 0..index.fns.len() {
+        let sig = &index.fns[fi];
+        if !sig.is_inline_always
+            || sig.is_extern
+            || sig.gpu_stage.is_some()
+            || (sig.test_name.is_some() && !opts.test_mode)
+        {
+            continue;
+        }
+        let fsrc = file_srcs
+            .get(sig.header_span.file.0 as usize)
+            .copied()
+            .unwrap_or("");
+        scratch.clear();
+        local_interner.clear();
+        extra_thunks.clear();
+        let parsed = parse_body_with_scratch(
+            fsrc,
+            sig.body_span,
+            &mut scratch.tokens,
+            &mut scratch.ast,
+            &mut scratch.parser,
+            &mut local_interner,
+            &mut scratch.diags,
+        );
+        if scratch.diags.has_errors() {
+            continue;
+        }
+        let fid = FnId(fi as u32);
+        check_body_with_scratch(
+            fsrc,
+            index,
+            &local_interner,
+            fid,
+            &scratch.ast,
+            parsed,
+            &mut scratch.sema,
+            &mut scratch.typed,
+            &mut scratch.diags,
+        );
+        if scratch.diags.has_errors() {
+            continue;
+        }
+        let ro_before = rodata.len();
+        lower_fn_with_outlining(
+            fsrc,
+            index,
+            &local_interner,
+            fid,
+            &scratch.ast,
+            parsed,
+            &mut scratch.typed,
+            &mut scratch.lower,
+            opts.enable_profiling,
+            opts.overflow_checks_enabled(),
+            rodata,
+            index.fns.len() as u32,
+            &mut extra_thunks,
+            true,
+            &mut scratch.ir,
+        );
+        if !extra_thunks.is_empty() {
+            continue;
+        }
+        if !allow_rodata
+            && (rodata.len() != ro_before
+                || scratch
+                    .ir
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i.op, crate::ir::Op::DataAddr(_))))
+        {
+            rodata.truncate(ro_before);
+            continue;
+        }
+        let entry_is_target = scratch.ir.blocks.iter().any(|b| match b.term {
+            crate::ir::Term::Br { target, .. } => target.0 == 0,
+            crate::ir::Term::BrIf {
+                then_bb, else_bb, ..
+            } => then_bb.0 == 0 || else_bb.0 == 0,
+            _ => false,
+        });
+        if entry_is_target {
+            continue;
+        }
+        run_ir_opts(&mut scratch.ir, &inline_opt, &mut scratch.opt);
+        if scratch
+            .ir
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, crate::ir::Term::TailCall { .. }))
+        {
+            continue;
+        }
+        out[fi] = Some(scratch.ir.clone());
+    }
+
+    // Flatten nested `@inline` calls (e.g., rect_state -> rect_state_inner -> point_in_clipped).
+    for _ in 0..3 {
+        let snap = out.clone();
+        let mut any = false;
+        for slot in &mut out {
+            if let Some(ir) = slot.as_mut() {
+                let before = ir.blocks.len() + ir.insts.len();
+                pass_inline(ir, &snap);
+                if ir.blocks.len() + ir.insts.len() != before {
+                    run_ir_opts(ir, &inline_opt, &mut scratch.opt);
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    out
+}
 
 /// Emits a zero-frame tail-branch trampoline stub for an `extern:` function in JIT mode.
 fn emit_jit_extern_trampoline(arch: TargetArch, sym_name: &str, buf: &mut CodeBuf) {
@@ -468,6 +609,9 @@ fn compile_parallel_chunks(
     let batch_size = 16usize;
     let index_ref = &index;
     let next_ref = &next_fn;
+    let mut dummy_rodata = Vec::new();
+    let inline_irs = precompile_inline_irs(&index, &[src], opts, &mut dummy_rodata, false);
+    let inline_irs_ref = &inline_irs;
 
     let worker_outputs: Vec<(WorkerCodeChunk, DiagBag, [Duration; 6])> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
@@ -614,6 +758,9 @@ fn compile_parallel_chunks(
                             }
 
                             let t3 = if sample { Some(Instant::now()) } else { None };
+                            if opts.opt.inline {
+                                pass_inline(&mut scratch.ir, inline_irs_ref);
+                            }
                             run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
                             if let Some(t) = t3 {
                                 sub[3] += t.elapsed() * 16;
@@ -842,6 +989,7 @@ fn compile_source_single(
     let mut total_spills = 0usize;
     let num_user_fns = index.fns.len() as u32;
     let mut extra_funcs: Vec<IrFunc> = Vec::new();
+    let inline_irs = precompile_inline_irs(&index, &[src], opts, &mut rodata, true);
 
     for fi in 0..index.fns.len() {
         let fid = FnId(fi as u32);
@@ -932,6 +1080,9 @@ fn compile_source_single(
             );
         }
 
+        if opts.opt.inline {
+            pass_inline(&mut scratch.ir, &inline_irs);
+        }
         run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
 
         if keep_ir {
@@ -1482,6 +1633,7 @@ fn compile_multi_files(
     let mut total_spills = 0usize;
     let num_user_fns = index.fns.len() as u32;
     let mut extra_funcs: Vec<IrFunc> = Vec::new();
+    let inline_irs = precompile_inline_irs(&index, &file_srcs, opts, &mut rodata, true);
 
     for fi in 0..index.fns.len() {
         let fid = FnId(fi as u32);
@@ -1561,6 +1713,9 @@ fn compile_multi_files(
             true,
             &mut scratch.ir,
         );
+        if opts.opt.inline {
+            pass_inline(&mut scratch.ir, &inline_irs);
+        }
         match emit_scratch_ir(&target, &opts, &mut scratch) {
             Ok((buf, spills)) => {
                 total_spills += spills;
@@ -1572,6 +1727,9 @@ fn compile_multi_files(
 
     for mut thunk_ir in extra_funcs {
         std::mem::swap(&mut scratch.ir, &mut thunk_ir);
+        if opts.opt.inline {
+            pass_inline(&mut scratch.ir, &inline_irs);
+        }
         match emit_scratch_ir(&target, &opts, &mut scratch) {
             Ok((buf, spills)) => {
                 total_spills += spills;

@@ -94,12 +94,12 @@ struct FontRenderer:
     contrast: f32 = 0.18
     atlas_contrast: f32 = 0.18
 
-@inline(always)
+@inline
 fn floor_i32(x: f32) -> i32:
     i = x as i32
     return if (i as f32) > x: i - 1 else: i
 
-@inline(always)
+@inline
 fn ceil_i32(x: f32) -> i32:
     i = x as i32
     return if (i as f32) < x: i + 1 else: i
@@ -567,11 +567,11 @@ fn font_renderer_reset_atlas(mut r: FontRenderer):
     r.shelf_h = 0
     r.atlas_gen += 1
 
-@inline(always)
+@inline
 fn glyph_cache_key(gid: u32, size_q: u32, phase: i32) -> u64:
     return 1 | ((gid as u64) << 1) | ((size_q as u64) << 20) | ((phase as u64) << 44)
 
-@inline(always)
+@inline
 fn cache_lookup(r: FontRenderer, key: u64) -> i32:
     mut slot = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 52) & CACHE_MASK
     loop step in 0..CACHE_CAP:

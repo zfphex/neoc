@@ -137,8 +137,8 @@ WithClause :
   - Each worker chunk appends into a private thread-local `Vec[T]` or `Table[T]` buffer
     with zero locks or atomics in the hot loop.
   - Inside the loop body, `out` MAY only be mutated via `.push(val)`. Reading `out.len` or
-    `out.count`, indexing `out`, or calling `spawn`, `destroy`, `clear`, `reserve`, or
-    `append` on `out` inside the loop body are compile-time errors.
+    `out.count`, indexing `out`, or calling `spawn`, `destroy`, `clear`, `reserve`, `resize`,
+    or `append` on `out` inside the loop body are compile-time errors.
   - On join, partial buffers are spliced into `out` in deterministic chunk order—using
     bulk `memcpy` for `Vec[T]` and bulk per-column `memcpy` (`out.append(chunk_buf)`) for
     `Table[T]`—making parallel culling, filtering, and draw-list generation reproducible

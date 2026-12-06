@@ -10,6 +10,7 @@ mod imp {
     struct WinState {
         win: Pin<Box<Window>>,
         pressed_vk: Vec<i32>,
+        damage_buf: Vec<Rect>,
     }
 
     #[inline(always)]
@@ -42,7 +43,7 @@ mod imp {
             }
         };
         let win = create_window(title, None, width.max(1), height.max(1), gpu, WindowStyle::Standard);
-        Box::into_raw(Box::new(WinState { win, pressed_vk: Vec::new() })) as usize as i64
+        Box::into_raw(Box::new(WinState { win, pressed_vk: Vec::new(), damage_buf: Vec::new() })) as usize as i64
     }
 
     fn vk_to_key(vk: i32) -> Key {
@@ -138,6 +139,31 @@ mod imp {
         fn neolang_window_poll_events(handle: i64) {
             with_win(handle, (), |w| w.draw(|_| {}));
         }
+        fn neolang_window_poll_frame(handle: i64, out: *mut i32) {
+            if out.is_null() {
+                return;
+            }
+            with_state(handle, (), |s| {
+                s.win.draw(|_| {});
+                let open = i32::from(s.win.open());
+                let (sw, sh) = s.win.scaled_size();
+                let scale = s.win.scale_factor().round().max(1.0) as i32;
+                let w = (sw as i32) / scale;
+                let h = (sh as i32) / scale;
+                let (mx, my) = s.win.mouse_pos().map(|(x, y)| (x.round() as i32, y.round() as i32)).unwrap_or((-1, -1));
+                let md = i32::from(s.win.mouse_down(Mouse::Left))
+                    | (i32::from(s.win.mouse_down(Mouse::Right)) << 1)
+                    | (i32::from(s.win.mouse_down(Mouse::Middle)) << 2);
+                let mp = i32::from(s.win.mouse_pressed(Mouse::Left))
+                    | (i32::from(s.win.mouse_pressed(Mouse::Right)) << 1)
+                    | (i32::from(s.win.mouse_pressed(Mouse::Middle)) << 2);
+                let (sdx, sdy) = s.win.scroll_delta();
+                let vals: [i32; 12] = [open, w, h, sw as i32, sh as i32, scale, mx, my, md, mp, sdx.round() as i32, sdy.round() as i32];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(vals.as_ptr(), out, 12);
+                }
+            });
+        }
         fn neolang_window_present(handle: i64) {
             with_win(handle, (), |w| w.present());
         }
@@ -150,15 +176,16 @@ mod imp {
             if rects_ptr.is_null() || count <= 0 {
                 return;
             }
-            with_win(handle, (), |win| {
+            with_state(handle, (), |s| {
                 let raw = unsafe { std::slice::from_raw_parts(rects_ptr, count as usize * 4) };
-                let rects: Vec<Rect> = raw
-                    .chunks_exact(4)
-                    .filter(|c| c[2] > 0 && c[3] > 0)
-                    .map(|c| Rect { x: c[0], y: c[1], width: c[2], height: c[3] })
-                    .collect();
-                if !rects.is_empty() {
-                    win.present_damage(&rects);
+                s.damage_buf.clear();
+                for c in raw.chunks_exact(4) {
+                    if c[2] > 0 && c[3] > 0 {
+                        s.damage_buf.push(Rect { x: c[0], y: c[1], width: c[2], height: c[3] });
+                    }
+                }
+                if !s.damage_buf.is_empty() {
+                    s.win.present_damage(&s.damage_buf);
                 }
             });
         }

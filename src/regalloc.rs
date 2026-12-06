@@ -225,6 +225,8 @@ pub struct RegAllocScratch {
     call_positions: Vec<u32>,
     val_start: Vec<u32>,
     val_end: Vec<u32>,
+    val_weight: Vec<u32>,
+    block_loop_depth: Vec<u8>,
     val_hint: Vec<Option<PReg>>,
     /// Coalescing peer: `peer[dst] = Some(src)` so `dst` inherits `src`'s assigned reg.
     val_peer: Vec<Option<ValueId>>,
@@ -245,6 +247,8 @@ impl RegAllocScratch {
         self.call_positions.clear();
         self.val_start.clear();
         self.val_end.clear();
+        self.val_weight.clear();
+        self.block_loop_depth.clear();
         self.val_hint.clear();
         self.val_peer.clear();
         self.spill_ends.clear();
@@ -320,6 +324,26 @@ fn compute_liveness(
     scratch.val_start.resize(nvals, u32::MAX);
     scratch.val_end.clear();
     scratch.val_end.resize(nvals, 0);
+    scratch.val_weight.clear();
+    scratch.val_weight.resize(nvals, 0);
+    scratch.block_loop_depth.clear();
+    scratch.block_loop_depth.resize(nblocks, 0);
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let targets: [Option<usize>; 2] = match b.term {
+            Term::Br { target, .. } => [Some(target.0 as usize), None],
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => [Some(then_bb.0 as usize), Some(else_bb.0 as usize)],
+            _ => [None, None],
+        };
+        for t in targets.into_iter().flatten() {
+            if t <= bi {
+                for lb in t..=bi {
+                    scratch.block_loop_depth[lb] = scratch.block_loop_depth[lb].saturating_add(1);
+                }
+            }
+        }
+    }
     scratch.val_hint.clear();
     scratch.val_hint.resize(nvals, None);
     scratch.val_peer.clear();
@@ -369,6 +393,7 @@ fn compute_liveness(
         }
         pos += 2;
 
+        let blk_w = 1u32 << ((scratch.block_loop_depth[bi].min(3) as u32) * 3);
         for inst in &func.insts[b.insts_range()] {
             if matches!(inst.op, Op::Nop) {
                 continue;
@@ -379,6 +404,8 @@ fn compute_liveness(
                     set_bit(&mut scratch.use_bits, bi, u);
                 }
                 scratch.val_end[u.0 as usize] = scratch.val_end[u.0 as usize].max(cur_pos);
+                scratch.val_weight[u.0 as usize] =
+                    scratch.val_weight[u.0 as usize].saturating_add(blk_w);
             });
             if let Op::Call { args, .. } | Op::CallRuntime { args, .. } = inst.op {
                 out.has_calls = true;
@@ -713,6 +740,7 @@ fn run_linear_scan(
         };
         let mut reg_start = [0u32; 32];
         let mut reg_end = [0u32; 32];
+        let mut reg_density = [0u64; 32];
         let mut reg_val = [ValueId::NONE; 32];
         let mut used_mask: u64 = 0;
         let mut ever_used: u64 = 0;
@@ -765,26 +793,34 @@ fn run_linear_scan(
                 used_mask |= bit;
                 ever_used |= bit;
                 out.locs[iv.val.0 as usize] = Loc::Reg(reg);
+                let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
+                let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
                 reg_start[r] = iv.start;
                 reg_end[r] = iv.end;
+                reg_density[r] = iv_d;
                 reg_val[r] = iv.val;
                 if iv.end < min_active_end {
                     min_active_end = iv.end;
                 }
             } else {
-                // Spill the active interval with the farthest end (if farther than `iv.end`),
-                // respecting `crosses_call` eligibility.
+                // Spill the lowest use-density interval (weight / length, tie-breaking by farthest end),
+                // respecting `crosses_call` eligibility so inner-loop values and hot pointers stay in regs.
                 let mut m = if iv.crosses_call {
                     used_mask & callee_mask
                 } else {
                     used_mask
                 };
+                let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
+                let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
                 let mut best_r = usize::MAX;
+                let mut best_d = iv_d;
                 let mut best_end = iv.end;
                 while m != 0 {
                     let r = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    if reg_end[r] > best_end {
+                    let rd = reg_density[r];
+                    if rd < best_d || (rd == best_d && reg_end[r] > best_end) {
+                        best_d = rd;
                         best_end = reg_end[r];
                         best_r = r;
                     }
@@ -795,6 +831,7 @@ fn run_linear_scan(
                     let ee = reg_end[best_r];
                     reg_start[best_r] = iv.start;
                     reg_end[best_r] = iv.end;
+                    reg_density[best_r] = iv_d;
                     reg_val[best_r] = iv.val;
                     out.locs[iv.val.0 as usize] = Loc::Reg(PReg(best_r as u8));
                     if iv.end < min_active_end {
