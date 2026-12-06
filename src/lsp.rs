@@ -1397,6 +1397,7 @@ fn hover_from_resolved_field(
     let index = &doc.index;
     let typed = &fa.typed;
     match rf {
+        ResolvedField::StrLines(_) => None,
         ResolvedField::None => None,
         ResolvedField::GpuSlicePtr => Some("```neolang\n(property) ptr: Gpu[T]\n```".into()),
         ResolvedField::GpuBufferBlock => Some("```neolang\n(property) block: u32\n```".into()),
@@ -2919,7 +2920,7 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
             Some((ST_KEYWORD, 0))
         } else if matches!(tok.kind, TokKind::IntLit | TokKind::FloatLit) {
             Some((ST_NUMBER, 0))
-        } else if tok.kind == TokKind::StrLit {
+        } else if matches!(tok.kind, TokKind::StrLit | TokKind::ByteLit) {
             Some((ST_STRING, 0))
         } else if is_operator_tok(tok.kind) {
             Some((ST_OPERATOR, 0))

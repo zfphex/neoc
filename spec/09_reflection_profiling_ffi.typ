@@ -212,3 +212,16 @@ UnsafeStmt :
     `write_string(path: str, text: str) -> Result[u64, FileError]`, `file_exists(path: str) -> bool`,
     and `env_var(name: str) -> Option[String]`.
 ]
+
+=== Standard String Helpers (`std/str.neo`)
+
+#rule("std.str")[
+  The standard `str` module (`use str`, pure safe Neolang, available in both `sandbox` and
+  `native` profiles) provides zero-allocation string helpers and `enum ParseError: i32`
+  (`Empty`, `Invalid`, `Overflow`):
+  - `split_once(s: str, sep: str) -> Option[(str, str)] from s`: splits `s` on the first
+    occurrence of `sep`, returning `Option.None` if `sep` is empty or not found.
+  - `parse_i32(s: str) -> Result[i32, ParseError]` and
+    `parse_f32(s: str) -> Result[f32, ParseError]`: strict decimal number parsing (rejecting
+    empty input, trailing characters, and `i32` overflow).
+]

@@ -2,6 +2,7 @@ use math
 use window
 use neoui
 use file
+use str
 
 # Palette (strict 0xAARRGGBB, matching mu_gui2)
 const GRAY_100: u32 = 0xFFEDE9E5
@@ -206,99 +207,66 @@ struct RawSong:
     year: i32 = 0
     duration: i32 = 0
 
-fn parse_int(s: str) -> i32:
-    mut v: i32 = 0
-    loop i in 0..s.len:
-        c = s[i]
-        if c < 48 || c > 57: break
-        v = v * 10 + ((c - 48) as i32)
-    return v
+fn song_less(a: RawSong, b: RawSong) -> bool:
+    if a.artist != b.artist: return a.artist < b.artist
+    if a.album != b.album: return a.album < b.album
+    if a.disc != b.disc: return a.disc < b.disc
+    return a.track < b.track
 
-fn str_cmp(a: str, b: str) -> i32:
-    n = if a.len < b.len: a.len else: b.len
-    loop i in 0..n:
-        if a[i] != b[i]: return if a[i] < b[i]: -1 else: 1
-    return if a.len < b.len: -1 else if a.len > b.len: 1 else: 0
+fn artist_letter(s: str) -> str:
+    if s.len == 0: return "#"
+    mut ch = s[0]
+    if ch >= 'a' && ch <= 'z':
+        ch -= 32
+    if ch >= 'A' && ch <= 'Z':
+        idx = (ch - 'A') as u64
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        return alphabet[idx..(idx + 1)]
+    return "#"
 
 fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: Table[Album], mut songs: Table[Song]):
     mut raw = Vec[RawSong]()
-    mut pos: u64 = 0
-    loop pos < text.len:
-        mut end = pos
-        loop end < text.len && text[end] != 10:
-            end += 1
-        trim = if end > pos && text[end - 1] == 13: end - 1 else: end
-        if trim > pos:
-            line = text[pos..trim]
-            mut fs: [u64, 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
-            mut fe: [u64, 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
-            mut fc: i32 = 0
-            mut cur: u64 = 0
-            loop p in (0 as u64)..(line.len + 1):
-                if fc >= 9: break
-                if p == line.len || line[p] == 9:
-                    fs[fc] = cur
-                    fe[fc] = p
-                    fc += 1
-                    cur = p + 1
-            if fc >= 7:
-                raw.push(RawSong(
-                    title: line[fs[0]..fe[0]],
-                    album: line[fs[1]..fe[1]],
-                    artist: line[fs[2]..fe[2]],
-                    disc: parse_int(line[fs[3]..fe[3]]),
-                    track: parse_int(line[fs[4]..fe[4]]),
-                    year: if fc >= 8: parse_int(line[fs[7]..fe[7]]) else: 0,
-                    duration: if fc >= 9: parse_int(line[fs[8]..fe[8]]) else: 0,
-                ))
-        pos = if end < text.len: end + 1 else: text.len
+    loop line in text.lines():
+        if line.len == 0: continue
+        title, r1 = line.split_once("\t") or_else: continue
+        album, r2 = r1.split_once("\t") or_else: continue
+        artist, r3 = r2.split_once("\t") or_else: continue
+        disc, r4 = r3.split_once("\t") or_else: continue
+        track, r5 = r4.split_once("\t") or_else: continue
+        _, r6 = r5.split_once("\t") or_else: continue
+        _, r7 = r6.split_once("\t") or_else ("", "")
+        year, dur = r7.split_once("\t") or_else (r7, "")
+        raw.push(RawSong(
+            title: title, album: album, artist: artist,
+            disc: parse_i32(disc) or_else 0, track: parse_i32(track) or_else 0,
+            year: parse_i32(year) or_else 0, duration: (parse_f32(dur) or_else 0.0) as i32,
+        ))
 
-    n = raw.len as i32
-    mut order = Vec[i32]()
-    order.reserve(n as u64)
-    loop i in 0..n:
-        order.push(i)
-    mut gap: i32 = 1
-    loop gap < n / 3:
-        gap = gap * 3 + 1
-    loop gap > 0:
-        loop i in gap..n:
-            cur_idx = order[i]
-            cur = raw[cur_idx]
-            mut j = i
-            loop j >= gap:
-                prev_idx = order[j - gap]
-                prev = raw[prev_idx]
-                ca = str_cmp(cur.artist, prev.artist)
-                cb = if ca == 0: str_cmp(cur.album, prev.album) else: ca
-                less = if cb != 0: cb < 0 else if cur.disc != prev.disc: cur.disc < prev.disc else: cur.track < prev.track
-                if !less: break
-                order[j] = prev_idx
-                j -= gap
-            order[j] = cur_idx
-        gap /= 3
+    raw.sort_by(song_less)
 
     bgs: [u32, 8] = [0xFF1E2A32, 0xFF26353B, 0xFF2A2338, 0xFF2F2925, 0xFF24292E, 0xFF3A1E2D, 0xFF2E241F, 0xFF1E2638]
     accs: [u32, 8] = [0xFF62A8AC, 0xFFD9A05B, 0xFF9B84D9, 0xFFC89F7B, 0xFF8BA3B8, 0xFFE06C9F, 0xFFE58F54, 0xFF7A9CE0]
-    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    mut i: i32 = 0
+    n = raw.len as i32
+    mut i = 0
     loop i < n:
-        artist_name = raw[order[i]].artist
+        artist_name = raw[i].artist
         a_idx = artists.count as i32
         alb_start = albums.count as i32
-        art_s_start = songs.count as i32
+        art_songs = songs.count as i32
+
         mut j = i
-        loop j < n && raw[order[j]].artist == artist_name:
-            album_title = raw[order[j]].album
+        loop j < n && raw[j].artist == artist_name:
+            album_title = raw[j].album
             alb_idx = albums.count as i32
-            alb_s_start = songs.count as i32
+            alb_songs = songs.count as i32
             bg = bgs[alb_idx & 7]
             acc = accs[alb_idx & 7]
             aa = arena.format("% - %", artist_name, album_title)
-            mut year: i32 = 0
+            mut year = 0
+
             mut k = j
-            loop k < n && raw[order[k]].artist == artist_name && raw[order[k]].album == album_title:
-                rs = raw[order[k]]
+            loop k < n && raw[k].artist == artist_name && raw[k].album == album_title:
+                rs = raw[k]
                 if year == 0 && rs.year != 0:
                     year = rs.year
                 songs.push(Song(
@@ -310,20 +278,18 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
                     art_color: bg, art_accent: acc,
                 ))
                 k += 1
-            sc = (songs.count as i32) - alb_s_start
+
+            sc = (songs.count as i32) - alb_songs
             meta = if year > 0: arena.format("% - % tracks", year, sc) else: arena.format("% tracks", sc)
-            albums.push(Album(title: album_title, meta: meta, art_color: bg, art_accent: acc, song_start: alb_s_start, song_count: sc))
+            albums.push(Album(title: album_title, meta: meta, art_color: bg, art_accent: acc, song_start: alb_songs, song_count: sc))
             j = k
+
         ac = (albums.count as i32) - alb_start
-        asc = (songs.count as i32) - art_s_start
-        mut ch: u8 = if artist_name.len > 0: artist_name[0] else: 0
-        if ch >= 97 && ch <= 122:
-            ch -= 32
-        ltr = if ch >= 65 && ch <= 90: alphabet[((ch - 65) as u64)..((ch - 64) as u64)] else: "#"
+        asc = (songs.count as i32) - art_songs
         artists.push(Artist(
-            name: artist_name, letter: ltr,
+            name: artist_name, letter: artist_letter(artist_name),
             album_start: alb_start, album_count: ac,
-            song_start: art_s_start, song_count: asc,
+            song_start: art_songs, song_count: asc,
             summary: arena.format("% ALBUMS - % TRACKS", ac, asc),
         ))
         i = j

@@ -171,6 +171,100 @@ pub extern "C" fn rt_vec_append(dst: *mut NeoVec, src: *const NeoVec, elem_size:
     }
 }
 
+#[inline(always)]
+unsafe fn cmp_less(a: *const u8, b: *const u8, cmp: *const u8, k: u8) -> bool {
+    unsafe {
+        use std::mem::transmute as tr;
+        match k {
+            1 => tr::<_, extern "C" fn(u8, u8) -> u8>(cmp)(*a, *b) != 0,
+            2 => tr::<_, extern "C" fn(u16, u16) -> u8>(cmp)(*(a as *const u16), *(b as *const u16)) != 0,
+            3 => tr::<_, extern "C" fn(u32, u32) -> u8>(cmp)(*(a as *const u32), *(b as *const u32)) != 0,
+            4 => tr::<_, extern "C" fn(u64, u64) -> u8>(cmp)(*(a as *const u64), *(b as *const u64)) != 0,
+            5 => tr::<_, extern "C" fn(f32, f32) -> u8>(cmp)(*(a as *const f32), *(b as *const f32)) != 0,
+            6 => tr::<_, extern "C" fn(f64, f64) -> u8>(cmp)(*(a as *const f64), *(b as *const f64)) != 0,
+            _ => tr::<_, extern "C" fn(*const u8, *const u8) -> u8>(cmp)(a, b) != 0,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_sort_by(v: *mut NeoVec, elem_size: u64, cmp: *const u8, scalar_kind: u8) {
+    if v.is_null() || cmp.is_null() { return; }
+    unsafe {
+        use std::ptr::swap_nonoverlapping as swap;
+        let rv = &mut *v;
+        let (base, len, esz) = (rv.ptr, rv.len as usize, elem_size as usize);
+        if len <= 1 || esz == 0 || base.is_null() { return; }
+        let mut stack = [(0usize, 0usize, 0u32); 64];
+        let (mut sp, mut lo, mut hi) = (0usize, 0usize, len);
+        let mut depth = 2 * (usize::BITS - len.leading_zeros());
+
+        loop {
+            let n = hi - lo;
+            if n <= 16 {
+                for i in (lo + 1)..hi {
+                    let mut j = i;
+                    while j > lo && cmp_less(base.add(j * esz), base.add((j - 1) * esz), cmp, scalar_kind) {
+                        swap(base.add(j * esz), base.add((j - 1) * esz), esz);
+                        j -= 1;
+                    }
+                }
+            } else if depth == 0 {
+                let p = base.add(lo * esz);
+                let (mut start, mut end) = (n / 2, n);
+                while end > 1 {
+                    if start > 0 {
+                        start -= 1;
+                    } else {
+                        end -= 1;
+                        swap(p, p.add(end * esz), esz);
+                    }
+                    let mut root = start;
+                    while root * 2 + 1 < end {
+                        let mut c = root * 2 + 1;
+                        if c + 1 < end && cmp_less(p.add(c * esz), p.add((c + 1) * esz), cmp, scalar_kind) {
+                            c += 1;
+                        }
+                        if !cmp_less(p.add(root * esz), p.add(c * esz), cmp, scalar_kind) {
+                            break;
+                        }
+                        swap(p.add(root * esz), p.add(c * esz), esz);
+                        root = c;
+                    }
+                }
+            } else {
+                let (mid, last) = (lo + n / 2, hi - 1);
+                let (p_lo, p_mid, pivot) = (base.add(lo * esz), base.add(mid * esz), base.add(last * esz));
+                if cmp_less(p_mid, p_lo, cmp, scalar_kind) { swap(p_lo, p_mid, esz); }
+                if cmp_less(pivot, p_lo, cmp, scalar_kind) { swap(p_lo, pivot, esz); }
+                if cmp_less(p_mid, pivot, cmp, scalar_kind) { swap(p_mid, pivot, esz); }
+                let (mut i, mut j) = (lo, last);
+                loop {
+                    while i < j && cmp_less(base.add(i * esz), pivot, cmp, scalar_kind) { i += 1; }
+                    while i < j && cmp_less(pivot, base.add((j - 1) * esz), cmp, scalar_kind) { j -= 1; }
+                    if i + 1 >= j { break; }
+                    j -= 1;
+                    swap(base.add(i * esz), base.add(j * esz), esz);
+                    i += 1;
+                }
+                if i != last { swap(base.add(i * esz), pivot, esz); }
+                depth -= 1;
+                if i - lo > hi - (i + 1) {
+                    if i - lo > 1 { stack[sp] = (lo, i, depth); sp += 1; }
+                    lo = i + 1;
+                } else {
+                    if hi - (i + 1) > 1 { stack[sp] = (i + 1, hi, depth); sp += 1; }
+                    hi = i;
+                }
+                continue;
+            }
+            if sp == 0 { break; }
+            sp -= 1;
+            (lo, hi, depth) = stack[sp];
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_drop(v: *mut NeoVec, elem_size: u64) {
     unsafe {
@@ -997,6 +1091,60 @@ pub extern "C" fn rt_string_push_str(s: *mut NeoVec, ptr: *const u8, len: u64) {
         std::ptr::copy_nonoverlapping(ptr, (*s).ptr.add(cur_len as usize), len as usize);
         (*s).len = new_len;
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_str_cmp(a_ptr: *const u8, a_len: u64, b_ptr: *const u8, b_len: u64) -> i32 {
+    let a = if a_len == 0 || a_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(a_ptr, a_len as usize) }
+    };
+    let b = if b_len == 0 || b_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(b_ptr, b_len as usize) }
+    };
+    match a.cmp(b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_str_next_line(
+    data: *const u8,
+    len: u64,
+    pos: u64,
+    out_str: *mut u64,
+) -> u64 {
+    let total = len as usize;
+    let start = (pos as usize).min(total);
+    let slice = if total == 0 || data.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, total) }
+    };
+    let mut end = start;
+    while end < total && slice[end] != b'\n' {
+        end += 1;
+    }
+    let trim = if end > start && slice[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    };
+    unsafe {
+        let line_ptr = if data.is_null() {
+            std::ptr::null()
+        } else {
+            data.add(start)
+        };
+        *out_str = line_ptr as usize as u64;
+        *out_str.add(1) = (trim - start) as u64;
+    }
+    if end < total { (end + 1) as u64 } else { total as u64 }
 }
 
 #[unsafe(no_mangle)]

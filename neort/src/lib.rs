@@ -120,6 +120,7 @@ define_runtime_fns! {
     VecReserve          => rt_vec_reserve,
     VecClear            => rt_vec_clear,
     VecResize           => rt_vec_resize,
+    VecSortBy           => rt_vec_sort_by,
     VecAppend           => rt_vec_append,
     VecDrop             => rt_vec_drop,
 
@@ -206,6 +207,8 @@ define_runtime_fns! {
     DebugPrint          => rt_debug_print,
     StringPushStr       => rt_string_push_str,
     StringFromUtf8      => rt_string_from_utf8,
+    StrCmp              => rt_str_cmp,
+    StrNextLine         => rt_str_next_line,
     FmtBegin            => rt_fmt_begin,
     FmtEndString        => rt_fmt_end_string,
     FmtEndPush          => rt_fmt_end_push,

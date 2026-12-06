@@ -1965,6 +1965,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             ExprKind::Int(v) => self.m.const_int_for_ty(ety, v),
             ExprKind::Float(v) => self.m.const_f32(v as f32),
             ExprKind::Bool(b) => self.m.const_bool(b),
+            ExprKind::Byte(b) => self.m.const_int_for_ty(ety, b as i128),
             ExprKind::Ident(sym) => {
                 if let Some((var_id, _, spv_ty)) = self.find_local(sym) {
                     let id = self.m.alloc_id();

@@ -722,6 +722,7 @@ impl ProgramIndex {
                     VecOp::Clear => format!("fn Vec[{t}].clear(mut self)"),
                     VecOp::Reserve => format!("fn Vec[{t}].reserve(mut self, cap: u64)"),
                     VecOp::Resize => format!("fn Vec[{t}].resize(mut self, len: u64, val: {t})"),
+                    VecOp::SortBy => format!("fn Vec[{t}].sort_by(mut self, cmp: fn({t}, {t}) -> bool)"),
                     VecOp::AsSlice => format!("fn Vec[{t}].as_slice(self) -> [{t}]"),
                     VecOp::GetUnchecked => format!("fn Vec[{t}].get_unchecked(self, idx: u64) -> {t}"),
                     VecOp::SetUnchecked => format!("fn Vec[{t}].set_unchecked(mut self, idx: u64, val: {t})"),
@@ -3491,6 +3492,7 @@ fn eval_const_expr_inner<I: SymInterner>(
         }
         ExprKind::Float(v) => Some((expected.unwrap_or(TypeId::F64), ConstVal::Float(*v))),
         ExprKind::Bool(b) => Some((TypeId::BOOL, ConstVal::Bool(*b))),
+        ExprKind::Byte(b) => Some((TypeId::U8, ConstVal::Int(*b as i64))),
         ExprKind::Str(sp) => Some((TypeId::STR, ConstVal::Str(*sp))),
         ExprKind::Ident(sym) => {
             if let Some(&cv) = local_consts.get(sym) {
@@ -4088,6 +4090,7 @@ pub enum VecOp {
     Clear,
     Reserve,
     Resize,
+    SortBy,
     AsSlice,
     GetUnchecked,
     SetUnchecked,
@@ -4454,6 +4457,7 @@ pub enum ResolvedField {
     TableRows,
     TableRowSlice,
     ZipIter,
+    StrLines(ExprId),
     TableCol {
         tbl_ty: TypeId,
         col_idx: u16,
@@ -6246,7 +6250,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return;
         };
         match self.ast.expr(eid).kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Byte(_)
+            | ExprKind::Ident(_) => {
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
             ExprKind::Index(base, idx) => {
@@ -7053,9 +7061,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if self.try_check_fields_of_loop(sid, *is_simd, *var, *iter, *filter, *body, span) {
                     return TypeId::VOID;
                 }
-                let iter_ty = self
-                    .check_zip_iter(*iter, *is_simd, span)
-                    .unwrap_or_else(|| self.check_expr(*iter, None));
+                let mut is_str_lines = false;
+                if let ExprKind::Call { callee, args, .. } = self.ast.expr(*iter).kind {
+                    if args.len == 0 {
+                        if let ExprKind::Field(recv, sym) = self.ast.expr(callee).kind {
+                            if self.interner.resolve_sym(sym) == "lines" {
+                                let rty = self.check_expr(recv, None);
+                                if matches!(rty, TypeId::STR | TypeId::STRING) {
+                                    is_str_lines = true;
+                                    self.out.field_targets[iter.0 as usize] =
+                                        ResolvedField::StrLines(recv);
+                                    self.out.expr_types[iter.0 as usize] = TypeId::STR;
+                                }
+                            }
+                        }
+                    }
+                }
+                let iter_ty = if is_str_lines {
+                    TypeId::STR
+                } else {
+                    self.check_zip_iter(*iter, *is_simd, span)
+                        .unwrap_or_else(|| self.check_expr(*iter, None))
+                };
                 let is_table_rows = matches!(
                     self.out.field_targets[iter.0 as usize],
                     ResolvedField::TableRows
@@ -7071,15 +7098,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "`simd loop` must iterate over `Table.rows`, `view.rows`, row sub-ranges, `zip(...)`, or a slice",
                     );
                 }
-                let elem_ty = match &self.tmeta(iter_ty).kind {
-                    TypeKind::Slice { elem, .. } | TypeKind::Array { elem, .. } => *elem,
-                    _ => {
-                        if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
-                            self.out.expr_types[l.0 as usize]
-                        } else if is_table_rows {
-                            TypeId::U32
-                        } else {
-                            TypeId::I32
+                let elem_ty = if is_str_lines {
+                    TypeId::STR
+                } else {
+                    match &self.tmeta(iter_ty).kind {
+                        TypeKind::Slice { elem, .. } | TypeKind::Array { elem, .. } => *elem,
+                        _ => {
+                            if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
+                                self.out.expr_types[l.0 as usize]
+                            } else if is_table_rows {
+                                TypeId::U32
+                            } else {
+                                TypeId::I32
+                            }
                         }
                     }
                 };
@@ -7281,6 +7312,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "`par simd loop` requires a single loop target, not a 2D tuple",
                     );
                 }
+                // ParLoop does not support str.lines(); keep standard iter check
                 let iter_ty = self
                     .check_zip_iter(*iter, *is_simd, span)
                     .unwrap_or_else(|| self.check_expr(*iter, None));
@@ -7763,9 +7795,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let lid = self.lookup_local(sym)?;
                 self.out.locals[lid.0 as usize].slice_origin
             }
+            ExprKind::Field(inner, _) => {
+                if matches!(self.out.field_targets[eid.0 as usize], ResolvedField::OptionNone(_)) {
+                    Some(0)
+                } else {
+                    self.infer_slice_origin(inner)
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                let mut mask = 0u64;
+                for &e in &self.ast.expr_ids[elems.as_usize()] {
+                    if self.index.type_contains_slice(self.out.expr_types[e.0 as usize]) {
+                        mask |= self.infer_slice_origin(e)?;
+                    }
+                }
+                Some(mask)
+            }
             ExprKind::Paren(inner)
             | ExprKind::Index(inner, _)
-            | ExprKind::Field(inner, _)
             | ExprKind::Try(inner)
             | ExprKind::OrReturn(inner, _) => self.infer_slice_origin(inner),
             ExprKind::OrElse(inner, fb) => {
@@ -7877,6 +7924,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 _ => TypeId::F64,
             },
             ExprKind::Bool(_) => TypeId::BOOL,
+            ExprKind::Byte(_) => TypeId::U8,
             ExprKind::Str(_) => TypeId::STR,
             ExprKind::Ident(sym) => {
                 let cur_file = self.sig.header_span.file;
@@ -9839,7 +9887,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             // Built-in container & slice methods (`Vec`, `Map`, `Region`, `Slice`, `Table`, `Channel`)
             match self.tmeta(recv_ty).kind.clone() {
                 TypeKind::Vec(elem_ty) => {
-                    let is_mut_op = matches!(mname, "push" | "pop" | "clear" | "reserve" | "resize");
+                    let is_mut_op = matches!(mname, "push" | "pop" | "clear" | "reserve" | "resize" | "sort_by");
                     if is_mut_op {
                         if let Some((lid, field)) = self.resolve_place(base) {
                             if !self.out.locals[lid.0 as usize].is_mut {
@@ -9934,6 +9982,35 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         arg_list[1].span,
                                         "types.vec",
                                         format!("`Vec.resize` fill type mismatch: expected `{elem_s}`, found `{got_s}`"),
+                                    );
+                                }
+                            }
+                            return TypeId::VOID;
+                        }
+                        "sort_by" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::SortBy,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "sort_by", 1, arg_list.len(), call) {
+                                let expected_cmp = self.intern_local_fn_ptr(FnPtrMeta {
+                                    params: vec![
+                                        (ParamMode::Borrow, elem_ty),
+                                        (ParamMode::Borrow, elem_ty),
+                                    ],
+                                    ret: TypeId::BOOL,
+                                    is_extern: false,
+                                });
+                                let ct = self.check_expr(arg_list[0].expr, Some(expected_cmp));
+                                if ct != TypeId::ERROR && !self.types_exact_eq(ct, expected_cmp) {
+                                    let exp_s = self.fmt_ty(expected_cmp);
+                                    let got_s = self.fmt_ty(ct);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.vec",
+                                        format!("`Vec.sort_by` expects `{exp_s}`, found `{got_s}`"),
                                     );
                                 }
                             }

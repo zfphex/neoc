@@ -935,6 +935,9 @@ impl<'a> BodyEmitter<'a> {
                 }
             }
             ExprKind::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
+            ExprKind::Byte(b) => {
+                let _ = write!(self.out, "{b}u");
+            }
             ExprKind::Ident(sym) => {
                 self.out
                     .push_str(self.cf.locals.resolve(&self.index.interner, *sym));

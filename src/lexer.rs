@@ -22,6 +22,7 @@ pub enum TokKind {
     IntLit,
     FloatLit,
     StrLit,
+    ByteLit,
 
     // Keywords: Declarations
     KwUse,
@@ -143,6 +144,7 @@ impl TokKind {
             TokKind::IntLit => "integer literal",
             TokKind::FloatLit => "float literal",
             TokKind::StrLit => "string literal",
+            TokKind::ByteLit => "byte literal",
             TokKind::KwUse => "keyword `use`",
             TokKind::KwFn => "keyword `fn`",
             TokKind::KwConst => "keyword `const`",
@@ -606,6 +608,31 @@ pub fn lex_slice(
                     );
                 }
                 out.push(TokKind::StrLit, start as u32, i.min(end) as u32);
+            }
+            b'\'' => {
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < end {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'\'' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\n' => break,
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    diags.error(
+                        Span::new(file, start as u32, i.min(end) as u32),
+                        "lex.lit.byte",
+                        "unterminated byte literal",
+                    );
+                }
+                out.push(TokKind::ByteLit, start as u32, i.min(end) as u32);
             }
             b'(' => {
                 paren_depth += 1;

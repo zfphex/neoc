@@ -290,6 +290,7 @@ DivergeStmt :
 Pattern :
       "_"
     | "-"? IntLiteral ( ".." "-"? IntLiteral )?
+    | ByteLiteral ( ".." ByteLiteral )?
     | StringLiteral
     | BoolLiteral
     | Identifier

@@ -125,6 +125,7 @@ Literal :
       IntLiteral
     | FloatLiteral
     | StringLiteral
+    | ByteLiteral
     | BoolLiteral
 
 IntLiteral :
@@ -138,6 +139,9 @@ FloatLiteral :
 
 StringLiteral :
     '"' ( EscapeSeq | [^"\\] )* '"'
+
+ByteLiteral :
+    "'" ( ByteEscape | [\x00-\x7F] ) "'"
 
 BoolLiteral :
     "true" | "false"
@@ -158,6 +162,12 @@ BoolLiteral :
   operations with a concrete float operand (e.g., `1.0 / x`), `if`/`match` branches where
   another branch has a concrete float type, and polymorphic math intrinsics (`min`, `max`,
   `clamp`)—and default to `f64` only when unconstrained.
+]
+
+#rule("lex.lit.byte")[
+  Single-quoted byte literals (`'A'`, `'0'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`,
+  `'\"'`, `'\xHH'`) evaluate to a single ASCII byte with concrete type `u8`. Empty literals
+  and non-ASCII or multi-byte characters inside single quotes are compile-time errors.
 ]
 
 == Operators and Punctuation

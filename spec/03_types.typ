@@ -384,6 +384,9 @@ SliceType :
     implicitly borrows as `str` when passed to a `str` parameter) and as `[u8]` via
     `.as_bytes()`. Mutating a `String` while a `str` or `[u8]` borrow is live is a
     compile-time error.
+  - *Comparison & line iteration:* `str` and `String` support bytewise lexicographical
+    comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) and zero-copy line iteration via
+    `loop line in s.lines():` (yielding `str` slices with trailing `\r` stripped).
 ]
 
 #rule("types.vec")[
@@ -394,12 +397,13 @@ SliceType :
   - `Vec[T]` follows affine ownership and frees its backing buffer automatically on scope
     exit (`Drop`).
   - `Vec[T]` supports `push(val)`, `pop() -> Option[T]`, `len() -> u64`, `clear()`,
-    `reserve(cap: u64)`, and `resize(len: u64, val: T)` (which extends with copies of `val`
-    or truncates to `len`).
+    `reserve(cap: u64)`, `resize(len: u64, val: T)` (which extends with copies of `val` or
+    truncates to `len`), and `sort_by(cmp: fn(T, T) -> bool)` (in-place sort using a
+    non-null comparator function pointer).
   - `Vec[T]` borrows as a lexically scoped slice `[T]` via `.as_slice()` and as `mut [T]`
     via `.as_mut_slice()` (requiring a `mut` binding); mutating capacity or length (`push`,
-    `pop`, `reserve`, `resize`, `clear`) is a compile-time error while a slice borrow is
-    live.
+    `pop`, `reserve`, `resize`, `sort_by`, `clear`) is a compile-time error while a slice
+    borrow is live.
 ]
 
 #rule("types.table")[

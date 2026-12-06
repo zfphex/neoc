@@ -13,7 +13,11 @@ use crate::span::{DiagBag, Diagnostic, FileId, Interner, Span, SymId, SymInterne
 
 fn describe_found(kind: TokKind, text: &str) -> String {
     match kind {
-        TokKind::Ident | TokKind::IntLit | TokKind::FloatLit | TokKind::StrLit
+        TokKind::Ident
+        | TokKind::IntLit
+        | TokKind::FloatLit
+        | TokKind::StrLit
+        | TokKind::ByteLit
             if !text.is_empty() && text.len() <= 24 =>
         {
             format!("{} `{text}`", kind.describe())
@@ -2815,6 +2819,18 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 let sp = self.bump().1;
                 Some(self.arena.alloc_expr(ExprKind::Str(sp), sp))
             }
+            TokKind::ByteLit => {
+                let txt = self.cur_text();
+                let sp = self.bump().1;
+                let val = match parse_byte_literal(txt) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.diags.error(sp, "lex.lit.byte", msg);
+                        0
+                    }
+                };
+                Some(self.arena.alloc_expr(ExprKind::Byte(val), sp))
+            }
             TokKind::Ident => {
                 let txt = self.cur_text();
                 if self.peek_at(1) == TokKind::LBracket
@@ -3238,6 +3254,32 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 let sp = self.bump().1;
                 Some(self.arena.alloc_pat(PatKind::Str(sp), sp))
             }
+            TokKind::ByteLit => {
+                let txt = self.cur_text();
+                let mut end = self.bump().1;
+                let lo = match parse_byte_literal(txt) {
+                    Ok(v) => v as i128,
+                    Err(msg) => {
+                        self.diags.error(end, "lex.lit.byte", msg);
+                        0
+                    }
+                };
+                let hi = if self.eat(TokKind::DotDot) {
+                    let htxt = self.cur_text();
+                    end = self.expect(TokKind::ByteLit, "pat.exhaustiveness")?;
+                    let v = match parse_byte_literal(htxt) {
+                        Ok(v) => v as i128,
+                        Err(msg) => {
+                            self.diags.error(end, "lex.lit.byte", msg);
+                            0
+                        }
+                    };
+                    Some(v)
+                } else {
+                    None
+                };
+                Some(self.arena.alloc_pat(PatKind::Int(lo, hi), start.merge(end)))
+            }
             TokKind::IntLit | TokKind::Minus => {
                 let neg = self.eat(TokKind::Minus);
                 let txt = self.cur_text();
@@ -3408,6 +3450,36 @@ fn infix_bp(k: TokKind) -> Option<(BinOp, u8, u8)> {
         TokKind::StarPipe => (BinOp::SaturatingMul, 21, 22),
         _ => return None,
     })
+}
+
+fn parse_byte_literal(txt: &str) -> Result<u8, &'static str> {
+    let Some(inner) = txt.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        // Lexer already reported "unterminated byte literal".
+        return Ok(0);
+    };
+    let b = inner.as_bytes();
+    if b.is_empty() {
+        return Err("empty byte literal");
+    }
+    if b[0] == b'\\' {
+        return match b {
+            [b'\\', b'n'] => Ok(b'\n'),
+            [b'\\', b'r'] => Ok(b'\r'),
+            [b'\\', b't'] => Ok(b'\t'),
+            [b'\\', b'0'] => Ok(0),
+            [b'\\', b'\\'] => Ok(b'\\'),
+            [b'\\', b'\''] => Ok(b'\''),
+            [b'\\', b'"'] => Ok(b'"'),
+            [b'\\', b'x', _, _] => u8::from_str_radix(&inner[2..4], 16)
+                .map_err(|_| "invalid hex escape in byte literal"),
+            _ => Err("invalid escape sequence in byte literal"),
+        };
+    }
+    if b.len() == 1 && b[0] < 128 {
+        Ok(b[0])
+    } else {
+        Err("byte literal must be a single ASCII character")
+    }
 }
 
 #[cfg(test)]

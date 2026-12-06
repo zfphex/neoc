@@ -116,36 +116,55 @@ fn mu_db_real_file_parses_cleanly() {
         return;
     }
 
-    // Verify reading the real mu.db via std/file.neo succeeds and returns non-empty valid UTF-8.
+    // Verify reading and parsing the real mu.db via std/file.neo + std/str.neo + str.lines() + Vec.sort_by.
     let tmp_dir = std::env::temp_dir().join("neolang_mu_db_test");
     let _ = fs::create_dir_all(&tmp_dir);
     let neo_path = tmp_dir.join("test_mu_db.neo");
 
     let src = r#"use file
+use str
+
+struct RawSong:
+    title: str = ""
+    album: str = ""
+    artist: str = ""
+    disc: i32 = 1
+    track: i32 = 1
+
+fn song_less(a: RawSong, b: RawSong) -> bool:
+    if a.artist != b.artist: return a.artist < b.artist
+    if a.album != b.album: return a.album < b.album
+    if a.disc != b.disc: return a.disc < b.disc
+    return a.track < b.track
 
 fn main() -> i32:
-    mut p = match env_var("APPDATA"):
-        Option.Some(d): d
+    db_path = match env_var("APPDATA"):
+        Option.Some(d): format("%/mu/mu.db", d)
         Option.None: return 1
-    p.push_str("/mu/mu.db")
-    text = match read_string(p):
+    text = match read_string(db_path):
         Result.Ok(s): s
         Result.Err(_): return 2
     if text.len() == 0:
         return 3
-    # Count non-empty lines
-    mut lines: i32 = 0
-    mut pos: u64 = 0
-    s = text.as_str()
-    loop pos < s.len:
-        mut end = pos
-        loop end < s.len && s[end] != 10:
-            end += 1
-        if end > pos:
-            lines += 1
-        pos = if end < s.len: end + 1 else: s.len
-    if lines < 1:
+    mut raw = Vec[RawSong]()
+    loop line in text.lines():
+        if line.len == 0: continue
+        title, r1 = line.split_once("\t") or_else: continue
+        album, r2 = r1.split_once("\t") or_else: continue
+        artist, r3 = r2.split_once("\t") or_else: continue
+        disc, r4 = r3.split_once("\t") or_else: continue
+        track, _ = r4.split_once("\t") or_else: continue
+        raw.push(RawSong(
+            title: title, album: album, artist: artist,
+            disc: parse_i32(disc) or_else 0, track: parse_i32(track) or_else 0,
+        ))
+    if raw.len < 1:
         return 4
+    raw.sort_by(song_less)
+    # Verify sorted order
+    loop i in 1..(raw.len as i32):
+        if song_less(raw[i], raw[i - 1]):
+            return 5
     return 0
 "#;
     fs::write(&neo_path, src).expect("write temp mu_db test");
@@ -156,6 +175,120 @@ fn main() -> i32:
     let jit = JitMemory::from_code(&prog.linked.code).expect("JIT load");
     let code = jit.call_i32(entry);
     assert_eq!(code, 0, "mu_db test returned {code}");
+
+    let _ = fs::remove_file(&neo_path);
+    let _ = fs::remove_dir(&tmp_dir);
+}
+
+#[test]
+fn str_ops_sort_by_and_compiler_fixes() {
+    let tmp_dir = std::env::temp_dir().join("neolang_str_sort_test");
+    let _ = fs::create_dir_all(&tmp_dir);
+    let neo_path = tmp_dir.join("test_str_sort.neo");
+
+    let src = r##"use str
+
+struct Pair:
+    a: i32
+    b: i32
+
+fn i32_less(a: i32, b: i32) -> bool:
+    return a < b
+
+fn pair_less(x: Pair, y: Pair) -> bool:
+    if x.a != y.a: return x.a < y.a
+    return x.b < y.b
+
+fn main() -> i32:
+    # str lexicographical ordering
+    assert("abc" < "abd")
+    assert("abc" <= "abc")
+    assert("abd" > "abc")
+    assert("abd" >= "abd")
+    assert(!("abc" < "abc"))
+    assert(String.from("a") < String.from("b"))
+
+    # byte literals (`'A'` -> u8)
+    b = 'A'
+    assert(b == 65)
+    assert('\n' == 10 && '\t' == 9 && '\'' == 39 && '\\' == 92 && '\0' == 0)
+    is_digit = match '5':
+        '0'..'9': true
+        _: false
+    assert(is_digit)
+
+    # std/str.neo helpers
+    assert((parse_i32("-42") or_else 0) == -42)
+    assert((parse_i32("+17") or_else 0) == 17)
+    assert((parse_i32("-2147483648") or_else 0) == -2147483647 - 1)
+    e1 = match parse_i32(""):
+        Result.Err(ParseError.Empty): true
+        _: false
+    assert(e1)
+    e2 = match parse_i32("238.5"):
+        Result.Err(ParseError.Invalid): true
+        _: false
+    assert(e2)
+    e3 = match parse_i32("9999999999"):
+        Result.Err(ParseError.Overflow): true
+        _: false
+    assert(e3)
+    f = parse_f32("1.5") or_else 0.0
+    assert(f > 1.4 && f < 1.6)
+    e4 = match parse_f32("."):
+        Result.Err(ParseError.Invalid): true
+        _: false
+    assert(e4)
+    h, t = "a=b=c".split_once("=") or_else ("", "")
+    assert(h == "a" && t == "b=c")
+    e5 = match "abc".split_once("="):
+        Option.None: true
+        _: false
+    assert(e5)
+
+    # Vec.sort_by on scalars and structs
+    mut nums = Vec[i32]()
+    nums.push(4)
+    nums.push(1)
+    nums.push(3)
+    nums.push(2)
+    nums.sort_by(i32_less)
+    assert(nums[0] == 1 && nums[1] == 2 && nums[2] == 3 && nums[3] == 4)
+
+    mut pairs = Vec[Pair]()
+    pairs.push(Pair(a: 2, b: 1))
+    pairs.push(Pair(a: 1, b: 3))
+    pairs.push(Pair(a: 1, b: 2))
+    pairs.sort_by(pair_less)
+    assert(pairs[0].a == 1 && pairs[0].b == 2)
+    assert(pairs[1].a == 1 && pairs[1].b == 3)
+    assert(pairs[2].a == 2 && pairs[2].b == 1)
+
+    # Copy-aggregate value semantics on Vec indexing
+    cur = pairs[0]
+    pairs[0] = pairs[2]
+    assert(cur.a == 1 && cur.b == 2)
+
+    # Match-arm tail move of owned String
+    opt: Option[String] = Option.Some(String.from("hello"))
+    s = match opt:
+        Option.Some(v):
+            mut t = v
+            t.push_str("_world")
+            t
+        Option.None:
+            String.from("")
+    assert(s == "hello_world")
+    return 0
+"##;
+    fs::write(&neo_path, src).expect("write temp str_sort test");
+    let prog = compile_file(&neo_path, native_opts()).unwrap_or_else(|err| {
+        panic!("str_sort test failed to compile:\n{}", err.render());
+    });
+    let entry = prog.linked.entry_offset.expect("missing main");
+    let jit = JitMemory::from_code(&prog.linked.code).expect("JIT load");
+    let code = jit.call_i32(entry);
+    assert_eq!(code, 0, "str_sort test returned {code}");
 
     let _ = fs::remove_file(&neo_path);
     let _ = fs::remove_dir(&tmp_dir);

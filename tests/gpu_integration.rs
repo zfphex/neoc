@@ -15,7 +15,16 @@ fn native_opts() -> CompileOptions {
 
 #[cfg(feature = "gpu")]
 fn run_gpu_neo_jit(name: &str, src: &str) -> Result<i32, String> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    use std::sync::Mutex;
+    static GPU_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = match GPU_LOCK.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("{name}.neo"));
     std::fs::write(&file, src).map_err(|e| e.to_string())?;

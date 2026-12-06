@@ -539,6 +539,7 @@ pub enum ExprKind {
     Int(i128),
     Float(f64),
     Bool(bool),
+    Byte(u8),
     Str(Span),
     Ident(SymId),
     Unary(UnOp, ExprId),
