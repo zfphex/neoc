@@ -1689,6 +1689,7 @@ pub fn emit_arm64_with_mode(
                     frame,
                     cfg,
                     args,
+                    None,
                     &mut scratch.tmp_copies,
                     &mut scratch.resolved,
                     buf,
@@ -1987,7 +1988,10 @@ fn emit_arm64_inst(
     };
     if inst.dst != ValueId::NONE
         && dst_loc == Loc::None
-        && !matches!(inst.op, Op::Call { .. } | Op::CallRuntime { .. })
+        && !matches!(
+            inst.op,
+            Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. }
+        )
     {
         return; // Dead value never allocated
     }
@@ -2841,7 +2845,7 @@ fn emit_arm64_inst(
         }
         Op::Call { target_fn, args } => {
             emit_arm64_call_args(
-                func, target, locs, frame, cfg, args, tmp_copies, resolved, buf,
+                func, target, locs, frame, cfg, args, None, tmp_copies, resolved, buf,
             );
             Arm64Enc::new(buf).bl_reloc(target_fn);
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
@@ -2863,9 +2867,40 @@ fn emit_arm64_inst(
                 emit_arm64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
             }
         }
+        Op::CallIndirect { callee, args } => {
+            emit_arm64_call_args(
+                func,
+                target,
+                locs,
+                frame,
+                cfg,
+                args,
+                Some((loc_of(callee), Gpr::X9)),
+                tmp_copies,
+                resolved,
+                buf,
+            );
+            Arm64Enc::new(buf).blr(Gpr::X9);
+            if inst.dst != ValueId::NONE && dst_loc != Loc::None {
+                let ret_loc = match TargetDesc::reg_class(inst.ty) {
+                    Some(RegClass::Gp) => {
+                        let r = Gpr(target.gp_ret);
+                        match inst.ty {
+                            IrType::I8 => Arm64Enc::new(buf).and_low_mask(false, r, r, 8),
+                            IrType::I16 => Arm64Enc::new(buf).and_low_mask(false, r, r, 16),
+                            _ => {}
+                        }
+                        Loc::Reg(PReg(target.gp_ret))
+                    }
+                    Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
+                    None => Loc::None,
+                };
+                emit_arm64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
+            }
+        }
         Op::CallRuntime { func: rt, args } => {
             emit_arm64_call_args(
-                func, target, locs, frame, cfg, args, tmp_copies, resolved, buf,
+                func, target, locs, frame, cfg, args, None, tmp_copies, resolved, buf,
             );
             let mut e = Arm64Enc::new(buf);
             if aot {
@@ -3899,6 +3934,7 @@ fn emit_arm64_call_args(
     frame: &FramePlan,
     cfg: &OptConfig,
     args: ArgRange,
+    extra_callee: Option<(Loc, Gpr)>,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
@@ -3936,6 +3972,9 @@ fn emit_arm64_call_args(
             }
             None => continue,
         }
+    }
+    if let Some((cloc, cgpr)) = extra_callee {
+        tmp_copies.push((Loc::Reg(PReg(cgpr.0)), cloc, IrType::Ptr));
     }
     resolve_parallel_copies(tmp_copies, PReg(S0.0), PReg(FS0.0), resolved);
     for &mv in resolved.iter() {

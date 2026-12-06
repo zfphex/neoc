@@ -376,6 +376,10 @@ pub enum Op {
         target_fn: u32,
         args: ArgRange,
     },
+    CallIndirect {
+        callee: ValueId,
+        args: ArgRange,
+    },
     CallRuntime {
         func: crate::runtime::RuntimeFn,
         args: ArgRange,
@@ -669,6 +673,12 @@ impl IrFunc {
                 f(b);
             }
             Op::Call { args, .. } | Op::CallRuntime { args, .. } => {
+                for &a in &self.args[args.as_usize()] {
+                    f(a);
+                }
+            }
+            Op::CallIndirect { callee, args } => {
+                f(callee);
                 for &a in &self.args[args.as_usize()] {
                     f(a);
                 }
@@ -2787,6 +2797,22 @@ fn interp_call(
                             funcs,
                             data_addrs,
                             target_fn as usize,
+                            &cargs,
+                            mem,
+                            depth + 1,
+                        )?;
+                        last_rets.first().copied().unwrap_or(0)
+                    }
+                    Op::CallIndirect { callee, args } => {
+                        let target_fn = vals[callee.0 as usize] as usize;
+                        let cargs: Vec<i64> = func.args[args.as_usize()]
+                            .iter()
+                            .map(|a| vals[a.0 as usize])
+                            .collect();
+                        last_rets = interp_call(
+                            funcs,
+                            data_addrs,
+                            target_fn,
                             &cargs,
                             mem,
                             depth + 1,

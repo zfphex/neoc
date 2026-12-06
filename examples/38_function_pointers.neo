@@ -1,0 +1,45 @@
+# Function Pointers (spec/03, spec/04, spec/09)
+
+type UnaryOp = fn(i32) -> i32
+
+struct Counter:
+    val: i32
+
+fn Counter.bump(mut c: Counter, delta: i32):
+    c.val += delta
+
+struct Button:
+    on_click: fn(mut Counter, i32)
+
+fn add(a: i32, b: i32) -> i32:
+    return a + b
+
+fn dbl(x: i32) -> i32:
+    return x * 2
+
+@extern
+fn c_sub(a: i32, b: i32) -> i32:
+    return a - b
+
+fn apply(f: fn(i32, i32) -> i32, x: i32, y: i32) -> i32:
+    return f(x, y)
+
+fn main() -> i32:
+    f: fn(i32, i32) -> i32 = add
+    assert(f == add && apply(f, 10, 5) == 15)
+
+    ops: [UnaryOp, 1] = [UnaryOp(dbl)]
+    assert((ops[0] as fn(i32) -> i32)(6) == 12)
+
+    mut c = Counter(val: 10)
+    btn = Button(on_click: Counter.bump)
+    btn.on_click(c, 5)
+    assert(c.val == 15)
+
+    maybe: Option[fn(i32) -> i32] = Option.Some(dbl)
+    if Option.Some(cb) in maybe:
+        assert(cb(4) == 8)
+
+    cfb: extern fn(i32, i32) -> i32 = c_sub
+    assert((unsafe: cfb(20, 8)) == 12)
+    return 0

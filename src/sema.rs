@@ -132,8 +132,16 @@ pub enum TypeKind {
     GpuSlice { elem: TypeId, is_rw: bool },
     GpuBuffer(TypeId),
     Tuple(Vec<TypeId>),
+    FnPtr(FnPtrMeta),
     Error,
     Never,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FnPtrMeta {
+    pub params: Vec<(ParamMode, TypeId)>,
+    pub ret: TypeId,
+    pub is_extern: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +294,7 @@ pub struct FnSig {
     pub ret_ty: TypeId,
     pub origin_params: Vec<u32>,
     pub is_extern: bool,
+    pub is_c_abi: bool,
     pub is_inline_always: bool,
     pub inline_body: Option<std::sync::Arc<InlineBody>>,
     pub profile_tag: Option<String>,
@@ -334,7 +343,7 @@ pub struct ProgramIndex {
     composite_cache: FxHashMap<CompositeKey, TypeId>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum CompositeKey {
     Slice(TypeId, bool),
     Array(TypeId, u32),
@@ -346,6 +355,7 @@ enum CompositeKey {
     Handle(TypeId),
     Task(TypeId),
     Channel(TypeId),
+    FnPtr(FnPtrMeta),
     Ptr(TypeId),
     GpuPtr(TypeId, bool),
     GpuSlice(TypeId, bool),
@@ -657,6 +667,30 @@ impl ProgramIndex {
                 }
             }
             TypeKind::GpuBuffer(e) => format!("GpuBuffer[{}]", self.format_type(typed, *e)),
+            TypeKind::FnPtr(fp) => {
+                let prefix = if fp.is_extern { "extern fn(" } else { "fn(" };
+                let params: Vec<String> = fp
+                    .params
+                    .iter()
+                    .map(|(m, t)| {
+                        let ts = self.format_type(typed, *t);
+                        match m {
+                            ParamMode::Borrow => ts,
+                            ParamMode::Mut => format!("mut {ts}"),
+                            ParamMode::Own => format!("own {ts}"),
+                        }
+                    })
+                    .collect();
+                if fp.ret == TypeId::VOID {
+                    format!("{prefix}{})", params.join(", "))
+                } else {
+                    format!(
+                        "{prefix}{}) -> {}",
+                        params.join(", "),
+                        self.format_type(typed, fp.ret)
+                    )
+                }
+            }
             TypeKind::Tuple(elems) => {
                 let parts: Vec<String> = elems
                     .iter()
@@ -877,6 +911,7 @@ impl ProgramIndex {
             TypeKind::Flags(_)
             | TypeKind::Handle(_)
             | TypeKind::Ptr(_)
+            | TypeKind::FnPtr(_)
             | TypeKind::GpuPtr { .. }
             | TypeKind::Table(_)
             | TypeKind::Map(..)
@@ -1313,6 +1348,32 @@ impl ProgramIndex {
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
                     let is_inline_always =
                         has_attr_arg(&hdr.attrs, &self.interner, "inline", None);
+                    let is_c_abi = has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
+                    if is_c_abi {
+                        if self.profile == CompileProfile::Sandbox {
+                            diags.error(
+                                hdr.header_span,
+                                "ffi.profiles",
+                                "`@extern` functions are forbidden in the `sandbox` profile",
+                            );
+                        }
+                        for p in &params {
+                            if !self.is_c_abi_compatible(p.ty) {
+                                diags.error(
+                                    p.span,
+                                    "ffi.extern.abi",
+                                    "`@extern` parameter must be C-ABI-compatible",
+                                );
+                            }
+                        }
+                        if !self.is_c_abi_compatible(ret_ty) {
+                            diags.error(
+                                hdr.header_span,
+                                "ffi.extern.abi",
+                                "`@extern` return type must be C-ABI-compatible",
+                            );
+                        }
+                    }
 
                     // Fast Pass 1 peek for leading `set` builder declarations in the body!
                     let full_src = src_for(hdr.header_span.file);
@@ -1390,6 +1451,7 @@ impl ProgramIndex {
                         ret_ty,
                         origin_params,
                         is_extern: false,
+                        is_c_abi,
                         is_inline_always,
                         inline_body,
                         profile_tag,
@@ -1498,6 +1560,7 @@ impl ProgramIndex {
                             ret_ty,
                             origin_params: Vec::new(),
                             is_extern: true,
+                            is_c_abi: true,
                             is_inline_always: false,
                             inline_body: None,
                             profile_tag: None,
@@ -2515,6 +2578,7 @@ impl ProgramIndex {
         }
         match &self.type_meta(ty).kind {
             TypeKind::Ptr(_) => true,
+            TypeKind::FnPtr(fp) => fp.is_extern,
             TypeKind::Struct(sm) => {
                 sm.repr_c && sm.fields.iter().all(|f| self.is_c_abi_compatible(f.ty))
             }
@@ -2578,6 +2642,16 @@ impl ProgramIndex {
         let align = m.align;
         let is_copy = m.is_copy;
         let tid = self.intern_composite(TypeKind::Array { elem, len }, size, align, is_copy);
+        self.composite_cache.insert(key, tid);
+        tid
+    }
+
+    pub fn intern_fn_ptr(&mut self, meta: FnPtrMeta) -> TypeId {
+        let key = CompositeKey::FnPtr(meta.clone());
+        if let Some(&tid) = self.composite_cache.get(&key) {
+            return tid;
+        }
+        let tid = self.intern_composite(TypeKind::FnPtr(meta), 8, 8, true);
         self.composite_cache.insert(key, tid);
         tid
     }
@@ -2763,6 +2837,47 @@ impl ProgramIndex {
                 }
                 let size = align_up(offset, max_align);
                 self.intern_composite(TypeKind::Tuple(tids), size, max_align, is_copy)
+            }
+            TypeRefKind::FnPtr {
+                params,
+                ret,
+                is_extern,
+            } => {
+                if *is_extern && self.profile == CompileProfile::Sandbox {
+                    diags.error(
+                        tr.span,
+                        "ffi.profiles",
+                        "`extern fn` types are forbidden in the `sandbox` profile",
+                    );
+                }
+                let mut resolved_params = Vec::with_capacity(params.len());
+                for (mode, pt) in params {
+                    let pty = self.resolve_type_ref(pt, diags);
+                    if *is_extern && pty != TypeId::ERROR && !self.is_c_abi_compatible(pty) {
+                        diags.error(
+                            pt.span,
+                            "ffi.extern.abi",
+                            "`extern fn` parameter must be C-ABI-compatible",
+                        );
+                    }
+                    resolved_params.push((*mode, pty));
+                }
+                let ret_ty = ret
+                    .as_ref()
+                    .map(|r| self.resolve_type_ref(r, diags))
+                    .unwrap_or(TypeId::VOID);
+                if *is_extern && ret_ty != TypeId::ERROR && !self.is_c_abi_compatible(ret_ty) {
+                    diags.error(
+                        tr.span,
+                        "ffi.extern.abi",
+                        "`extern fn` return type must be C-ABI-compatible",
+                    );
+                }
+                self.intern_fn_ptr(FnPtrMeta {
+                    params: resolved_params,
+                    ret: ret_ty,
+                    is_extern: *is_extern,
+                })
             }
             TypeRefKind::Generic(name, args) => {
                 let gname = self.interner.resolve(*name).to_string();
@@ -4063,6 +4178,11 @@ pub enum BitOp {
 pub enum ResolvedCall {
     None,
     DirectFn(FnId),
+    /// Indirect call through a function pointer (`types.fnptr.repr`).
+    IndirectFn {
+        callee: ExprId,
+        fn_ty: TypeId,
+    },
     /// UFCS method call: receiver expression is prepended as arg 0.
     UfcsFn {
         fid: FnId,
@@ -4487,6 +4607,8 @@ pub struct TypedBody {
     /// Compact per-expr move flags; empty when a function has no non-Copy moves.
     pub expr_moves: Vec<bool>,
     pub expr_consts: Vec<Option<ConstVal>>,
+    /// Top-level function reference in expression position (`types.fnptr.repr`).
+    pub expr_fn_refs: Vec<Option<FnId>>,
     pub call_targets: Vec<ResolvedCall>,
     pub field_targets: Vec<ResolvedField>,
     pub stmt_locals: Vec<Option<LocalId>>,
@@ -4514,6 +4636,7 @@ impl TypedBody {
         self.expr_locals.clear();
         self.expr_moves.clear();
         self.expr_consts.clear();
+        self.expr_fn_refs.clear();
         self.call_targets.clear();
         self.field_targets.clear();
         self.stmt_locals.clear();
@@ -4583,6 +4706,7 @@ impl TypedBody {
                     | TypeKind::Task(_)
                     | TypeKind::Channel(_)
                     | TypeKind::Ptr(_)
+                    | TypeKind::FnPtr(_)
                     | TypeKind::GpuPtr { .. }
                     | TypeKind::Region
             )
@@ -4658,6 +4782,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
     out.expr_types.resize(ast.exprs.len(), TypeId::ERROR);
     out.expr_locals.resize(ast.exprs.len(), None);
     out.expr_consts.resize(ast.exprs.len(), None);
+    out.expr_fn_refs.resize(ast.exprs.len(), None);
     out.call_targets.resize(ast.exprs.len(), ResolvedCall::None);
     out.field_targets
         .resize(ast.exprs.len(), ResolvedField::None);
@@ -4841,6 +4966,54 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         None
     }
 
+    fn types_exact_eq(&self, a: TypeId, b: TypeId) -> bool {
+        if a == b || a == TypeId::ERROR || b == TypeId::ERROR {
+            return true;
+        }
+        match (&self.tmeta(a).kind, &self.tmeta(b).kind) {
+            (TypeKind::FnPtr(fa), TypeKind::FnPtr(fb)) => {
+                fa.is_extern == fb.is_extern
+                    && fa.params.len() == fb.params.len()
+                    && self.types_exact_eq(fa.ret, fb.ret)
+                    && fa
+                        .params
+                        .iter()
+                        .zip(fb.params.iter())
+                        .all(|((m1, t1), (m2, t2))| m1 == m2 && self.types_exact_eq(*t1, *t2))
+            }
+            (
+                TypeKind::Slice {
+                    elem: e1,
+                    is_mut: m1,
+                },
+                TypeKind::Slice {
+                    elem: e2,
+                    is_mut: m2,
+                },
+            ) => m1 == m2 && self.types_exact_eq(*e1, *e2),
+            (
+                TypeKind::Array { elem: e1, len: l1 },
+                TypeKind::Array { elem: e2, len: l2 },
+            ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
+            (TypeKind::Vec(e1), TypeKind::Vec(e2)) => self.types_exact_eq(*e1, *e2),
+            (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => {
+                self.types_exact_eq(*k1, *k2) && self.types_exact_eq(*v1, *v2)
+            }
+            (TypeKind::Option(x), TypeKind::Option(y)) => self.types_exact_eq(*x, *y),
+            (TypeKind::Result(o1, e1), TypeKind::Result(o2, e2)) => {
+                self.types_exact_eq(*o1, *o2) && self.types_exact_eq(*e1, *e2)
+            }
+            (TypeKind::Tuple(ta), TypeKind::Tuple(tb)) => {
+                ta.len() == tb.len()
+                    && ta
+                        .iter()
+                        .zip(tb.iter())
+                        .all(|(&x, &y)| self.types_exact_eq(x, y))
+            }
+            _ => false,
+        }
+    }
+
     fn types_compatible(&self, src: TypeId, dst: TypeId) -> bool {
         if src == dst || src == TypeId::ERROR || dst == TypeId::ERROR || src == TypeId::NEVER {
             return true;
@@ -4867,12 +5040,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (
                 TypeKind::Array { elem: e1, len: l1 },
                 TypeKind::Array { elem: e2, len: l2 },
-            ) => e1 == e2 && l1 == l2,
-            (TypeKind::Array { elem: e1, .. }, TypeKind::Slice { elem: e2, .. }) => e1 == e2,
-            (TypeKind::Vec(e1), TypeKind::Vec(e2)) => e1 == e2,
-            (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => k1 == k2 && v1 == v2,
-            (TypeKind::Option(a), TypeKind::Option(b)) => a == b,
-            (TypeKind::Result(o1, e1), TypeKind::Result(o2, e2)) => o1 == o2 && e1 == e2,
+            ) => self.types_exact_eq(*e1, *e2) && l1 == l2,
+            (TypeKind::Array { elem: e1, .. }, TypeKind::Slice { elem: e2, .. }) => {
+                self.types_exact_eq(*e1, *e2)
+            }
+            (TypeKind::Vec(e1), TypeKind::Vec(e2)) => self.types_exact_eq(*e1, *e2),
+            (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => {
+                self.types_exact_eq(*k1, *k2) && self.types_exact_eq(*v1, *v2)
+            }
+            (TypeKind::Option(a), TypeKind::Option(b)) => self.types_exact_eq(*a, *b),
+            (TypeKind::Result(o1, e1), TypeKind::Result(o2, e2)) => {
+                self.types_exact_eq(*o1, *o2) && self.types_exact_eq(*e1, *e2)
+            }
+            (TypeKind::FnPtr(_), TypeKind::FnPtr(_)) => self.types_exact_eq(src, dst),
             (TypeKind::Handle(a), TypeKind::Handle(b)) => a == b,
             (TypeKind::Table(t1), TypeKind::Table(t2)) => t1.row_ty == t2.row_ty,
             (TypeKind::Channel(a), TypeKind::Channel(b)) => a == b,
@@ -5224,6 +5404,70 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.intern_local_type(TypeKind::GpuBuffer(elem), 32, 8, true)
     }
 
+    fn intern_local_fn_ptr(&mut self, meta: FnPtrMeta) -> TypeId {
+        if let Some(&t) = self
+            .index
+            .composite_cache
+            .get(&CompositeKey::FnPtr(meta.clone()))
+        {
+            return t;
+        }
+        let base = self.index.types.len();
+        for (i, m) in self.out.extra_types.iter().enumerate() {
+            if let TypeKind::FnPtr(existing) = &m.kind {
+                if *existing == meta {
+                    return TypeId((base + i) as u32);
+                }
+            }
+        }
+        self.intern_local_type(TypeKind::FnPtr(meta), 8, 8, true)
+    }
+
+    fn fn_ptr_type_for_fn(&mut self, fid: FnId, span: Span) -> TypeId {
+        let sig = &self.index.fns[fid.0 as usize];
+        if !sig.set_fields.is_empty() {
+            self.diags.error(
+                span,
+                "types.fnptr.restrictions",
+                "cannot take a function pointer to a function with `set` parameters",
+            );
+            return TypeId::ERROR;
+        }
+        if sig.is_inline_always {
+            self.diags.error(
+                span,
+                "types.fnptr.restrictions",
+                "cannot take a function pointer to an `@inline` function",
+            );
+            return TypeId::ERROR;
+        }
+        if !sig.origin_params.is_empty() {
+            self.diags.error(
+                span,
+                "types.fnptr.restrictions",
+                "cannot take a function pointer to a function with `from` return origin tracking",
+            );
+            return TypeId::ERROR;
+        }
+        if sig.gpu_stage.is_some() || self.sig.gpu_stage.is_some() {
+            self.diags.error(
+                span,
+                "types.fnptr.restrictions",
+                "function pointers are forbidden with `@gpu` functions",
+            );
+            return TypeId::ERROR;
+        }
+        let params: Vec<(ParamMode, TypeId)> =
+            sig.params.iter().map(|p| (p.mode, p.ty)).collect();
+        let ret = sig.ret_ty;
+        let is_extern = sig.is_c_abi;
+        self.intern_local_fn_ptr(FnPtrMeta {
+            params,
+            ret,
+            is_extern,
+        })
+    }
+
     fn intern_local_vec(&mut self, elem: TypeId) -> TypeId {
         if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Vec(elem)) {
             return t;
@@ -5335,6 +5579,63 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let size = align_up(offset, max_align);
                 self.intern_local_type(TypeKind::Tuple(tids), size, max_align, is_copy)
+            }
+            TypeRefKind::FnPtr {
+                params,
+                ret,
+                is_extern,
+            } => {
+                if *is_extern && self.index.profile == CompileProfile::Sandbox {
+                    self.diags.error(
+                        tr.span,
+                        "ffi.profiles",
+                        "`extern fn` types are forbidden in the `sandbox` profile",
+                    );
+                }
+                let mut resolved_params = Vec::with_capacity(params.len());
+                for (mode, pt) in params {
+                    let pty = self.resolve_local_type_ref_node(pt);
+                    if *is_extern
+                        && pty != TypeId::ERROR
+                        && !((pty.0 as usize) < self.index.types.len()
+                            && self.index.is_c_abi_compatible(pty))
+                        && !matches!(
+                            self.tmeta(pty).kind,
+                            TypeKind::FnPtr(ref fp) if fp.is_extern
+                        )
+                    {
+                        self.diags.error(
+                            pt.span,
+                            "ffi.extern.abi",
+                            "`extern fn` parameter must be C-ABI-compatible",
+                        );
+                    }
+                    resolved_params.push((*mode, pty));
+                }
+                let ret_ty = ret
+                    .as_ref()
+                    .map(|r| self.resolve_local_type_ref_node(r))
+                    .unwrap_or(TypeId::VOID);
+                if *is_extern
+                    && ret_ty != TypeId::ERROR
+                    && !((ret_ty.0 as usize) < self.index.types.len()
+                        && self.index.is_c_abi_compatible(ret_ty))
+                    && !matches!(
+                        self.tmeta(ret_ty).kind,
+                        TypeKind::FnPtr(ref fp) if fp.is_extern
+                    )
+                {
+                    self.diags.error(
+                        tr.span,
+                        "ffi.extern.abi",
+                        "`extern fn` return type must be C-ABI-compatible",
+                    );
+                }
+                self.intern_local_fn_ptr(FnPtrMeta {
+                    params: resolved_params,
+                    ret: ret_ty,
+                    is_extern: *is_extern,
+                })
             }
             TypeRefKind::Generic(name, args) => {
                 let gname = self.interner.resolve_sym(*name).to_string();
@@ -7551,6 +7852,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let idx = eid.0 as usize;
             self.out.expr_locals[idx] = None;
             self.out.expr_consts[idx] = None;
+            self.out.expr_fn_refs[idx] = None;
             self.out.call_targets[idx] = ResolvedCall::None;
             self.out.field_targets[idx] = ResolvedField::None;
             if let Some(m) = self.out.expr_moves.get_mut(idx) {
@@ -7602,6 +7904,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     tid
                 } else if self.index.resolve_import(cur_file, *sym).is_some() {
                     TypeId::VOID
+                } else if let Some(fid) = self.index.resolve_fn_in_file(cur_file, *sym) {
+                    self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
+                    self.fn_ptr_type_for_fn(fid, span)
                 } else {
                     let ident_name = self.interner.resolve_sym(*sym).to_string();
                     let mut diag = Diagnostic::error(
@@ -7927,6 +8232,34 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             span,
                             "types.distinct.typing",
                             "cannot cast directly between unrelated distinct types; cast via the underlying type",
+                        );
+                    }
+                }
+                // `types.fnptr.restrictions`: forbid casting function pointers to/from integers in safe code.
+                let src_is_fn = matches!(self.tmeta(src_ty).kind, TypeKind::FnPtr(_));
+                let dst_is_fn = matches!(self.tmeta(dst_ty).kind, TypeKind::FnPtr(_));
+                if src_is_fn || dst_is_fn {
+                    let distinct_wrap_or_unwrap = matches!(
+                        (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind),
+                        (TypeKind::Distinct { underlying }, _) if self.types_exact_eq(*underlying, dst_ty)
+                    ) || matches!(
+                        (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind),
+                        (_, TypeKind::Distinct { underlying }) if self.types_exact_eq(src_ty, *underlying)
+                    );
+                    let unsafe_ptr_cast = self.unsafe_depth > 0
+                        && self.index.profile == CompileProfile::Native
+                        && matches!(
+                            (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind),
+                            (TypeKind::FnPtr(_), TypeKind::Ptr(p)) if *p == TypeId::VOID
+                        );
+                    if !self.types_exact_eq(src_ty, dst_ty)
+                        && !distinct_wrap_or_unwrap
+                        && !unsafe_ptr_cast
+                    {
+                        self.diags.error(
+                            span,
+                            "types.fnptr.restrictions",
+                            "cannot cast function pointer to or from this type",
                         );
                     }
                 }
@@ -8307,6 +8640,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                 }
+                if matches!(self.tmeta(lt).kind, TypeKind::FnPtr(_))
+                    || matches!(self.tmeta(rt).kind, TypeKind::FnPtr(_))
+                {
+                    if !matches!(op, BinOp::Eq | BinOp::Ne) || !self.types_exact_eq(lt, rt) {
+                        self.diags.error(
+                            span,
+                            "types.fnptr.repr",
+                            "function pointers only support `==` and `!=` between identical function pointer types",
+                        );
+                    }
+                }
                 TypeId::BOOL
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
@@ -8595,8 +8939,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if let Some(tid) = self.index.resolve_qualified_type(cur_file, bsym, field_sym) {
                 return tid;
             }
-            // Check `EnumName.Variant` or `FlagsName.Bit`
+            if let Some(fid) = self.index.resolve_qualified_fn(cur_file, bsym, field_sym) {
+                self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
+                return self.fn_ptr_type_for_fn(fid, span);
+            }
+            // Check `EnumName.Variant`, `FlagsName.Bit`, or `Type.method` function pointer
             if let Some(tid) = self.index.resolve_type_in_file(cur_file, bsym) {
+                if let Some(&fid) = self.index.method_by_key.get(&(tid, field_sym)) {
+                    self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
+                    return self.fn_ptr_type_for_fn(fid, span);
+                }
                 match &self.index.type_meta(tid).kind {
                     TypeKind::Enum(em) => {
                         if let Some(v) = em.variants.iter().find(|v| v.name == field_sym) {
@@ -9015,7 +9367,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 // Built-in `Option.Some(v)`, `Result.Ok(v)`, `Result.Err(e)`
                 if bname == "Option" && mname == "Some" && arg_list.len() == 1 {
-                    let inner_exp = expected.and_then(|t| match self.index.type_meta(t).kind {
+                    let inner_exp = expected.and_then(|t| match self.tmeta(t).kind {
                         TypeKind::Option(inner) => Some(inner),
                         _ => None,
                     });
@@ -10421,6 +10773,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 };
                 return res_ty;
             }
+            if let TypeKind::Struct(sm) = &self.tmeta(recv_ty).kind {
+                if let Some((offset, field_ty)) = sm
+                    .fields
+                    .iter()
+                    .find(|f| f.name == method_sym)
+                    .map(|f| (f.offset, f.ty))
+                {
+                    if matches!(self.tmeta(field_ty).kind, TypeKind::FnPtr(_)) {
+                        self.out.field_targets[callee.0 as usize] =
+                            ResolvedField::StructField { offset, field_ty };
+                        self.out.expr_types[callee.0 as usize] = field_ty;
+                        return self.check_indirect_fn_call(eid, callee, field_ty, &arg_list, span);
+                    }
+                }
+            }
             self.diags.error(
                 span,
                 "items.fn.ufcs",
@@ -10429,8 +10796,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return TypeId::ERROR;
         }
 
-        // Case 2: Simple identifier call `foo(args...)` (free fn, struct ctor, or builtin intrinsic)
+        // Case 2: Simple identifier call `foo(args...)` (local fn ptr, free fn, struct ctor, or builtin intrinsic)
         if let ExprKind::Ident(sym) = self.ast.expr(callee).kind {
+            if let Some(lid) = self.lookup_local(sym) {
+                let lty = self.out.locals[lid.0 as usize].ty;
+                if matches!(self.tmeta(lty).kind, TypeKind::FnPtr(_)) {
+                    let cty = self.check_expr(callee, None);
+                    return self.check_indirect_fn_call(eid, callee, cty, &arg_list, span);
+                }
+            }
             let name = self.interner.resolve_sym(sym);
 
             // Built-in smart `assert(expr, msg...)` (`test.assert`)
@@ -10827,6 +11201,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if let Some(fid) = self.index.resolve_fn_in_file(cur_file, sym) {
                 return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
             }
+        } else {
+            let cty = self.check_expr(callee, None);
+            if matches!(self.tmeta(cty).kind, TypeKind::FnPtr(_)) {
+                return self.check_indirect_fn_call(eid, callee, cty, &arg_list, span);
+            }
         }
 
         let mut diag = if let ExprKind::Ident(sym) = self.ast.expr(callee).kind {
@@ -11170,6 +11549,195 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             receiver: receiver.map(|(r, _)| r),
         };
         common_ty
+    }
+
+    fn check_indirect_fn_call(
+        &mut self,
+        eid: ExprId,
+        callee: ExprId,
+        fn_ty: TypeId,
+        args: &[CallArg],
+        span: Span,
+    ) -> TypeId {
+        let TypeKind::FnPtr(fp) = self.tmeta(fn_ty).kind.clone() else {
+            return TypeId::ERROR;
+        };
+        if self.sig.gpu_stage.is_some() {
+            self.diags.error(
+                span,
+                "types.fnptr.restrictions",
+                "calling function pointers is forbidden inside `@gpu` functions",
+            );
+        }
+        if self.simd_loop_depth > 0 {
+            self.diags.error(
+                span,
+                "types.fnptr.restrictions",
+                "calling function pointers is forbidden inside `simd loop`",
+            );
+        }
+        if fp.is_extern && self.unsafe_depth == 0 {
+            self.diags.error(
+                span,
+                "ffi.ptr.quarantine",
+                "calling an `extern fn` pointer requires an `unsafe:` block",
+            );
+        }
+        self.out.call_targets[eid.0 as usize] = ResolvedCall::IndirectFn { callee, fn_ty };
+
+        if args.len() != fp.params.len() {
+            let exp = fp.params.len();
+            let got = args.len();
+            let noun = if exp == 1 { "argument" } else { "arguments" };
+            self.diags.error(
+                span,
+                "items.fn",
+                format!("this function pointer takes {exp} {noun} but {got} were supplied"),
+            );
+        }
+
+        let call_borrow_mark = self.borrows.len();
+        let mut call_borrows: [(LocalId, FieldPath, bool, Option<(u64, u64)>); 16] =
+            [(LocalId(0), FieldPath::EMPTY, false, None); 16];
+        let mut cb_len = 0usize;
+
+        for (i, a) in args.iter().enumerate() {
+            let param = fp.params.get(i).copied();
+            let pt = param.map(|(_, t)| t);
+            let at = self.check_expr(a.expr, pt);
+            if let Some((mode, pty)) = param {
+                if !self.types_compatible(at, pty) {
+                    let exp_s = self.fmt_ty(pty);
+                    let got_s = self.fmt_ty(at);
+                    self.diags.error(
+                        a.span,
+                        "types.prim.widening",
+                        format!("mismatched argument type: expected `{exp_s}`, found `{got_s}`"),
+                    );
+                }
+                if let Some((lid, field)) = self.resolve_place(a.expr) {
+                    match mode {
+                        ParamMode::Own => self.consume_expr(a.expr),
+                        ParamMode::Mut => {
+                            if !self.out.locals[lid.0 as usize].is_mut {
+                                let loc = self.out.locals[lid.0 as usize];
+                                let lname = self.interner.resolve_sym(loc.name).to_string();
+                                self.diags.error(
+                                    a.span,
+                                    "mem.borrow.call-scoped",
+                                    format!("cannot pass immutable binding `{lname}` to `mut` parameter"),
+                                );
+                            }
+                            self.check_borrow_conflict(lid, field, true, a.span);
+                            for &(bl, bf, _, _) in &call_borrows[..cb_len] {
+                                if bl == lid && !bf.is_disjoint(field) {
+                                    self.diags.error(
+                                        a.span,
+                                        "mem.borrow.aliasing",
+                                        "conflicting `mut` borrow in same call expression",
+                                    );
+                                }
+                            }
+                            if cb_len < 16 {
+                                call_borrows[cb_len] = (lid, field, true, None);
+                                cb_len += 1;
+                            }
+                            if self.track_accesses {
+                                self.accesses.push((lid, u64::MAX, u64::MAX));
+                            }
+                        }
+                        ParamMode::Borrow => {
+                            let view_has_mut =
+                                matches!(&self.tmeta(pty).kind, TypeKind::View(vm) if vm.has_mut());
+                            let slice_is_mut = matches!(
+                                self.tmeta(pty).kind,
+                                TypeKind::Slice { is_mut: true, .. }
+                            );
+                            let borrow_is_mut = view_has_mut || slice_is_mut;
+                            let by_val_copy =
+                                self.tmeta(pty).is_copy && self.out.is_scalar_ir(self.index, pty);
+                            let view_mask = if matches!(self.tmeta(at).kind, TypeKind::Table(_))
+                                && matches!(self.tmeta(pty).kind, TypeKind::View(_))
+                            {
+                                Some(self.view_table_masks(at, pty))
+                            } else {
+                                None
+                            };
+                            if matches!(self.tmeta(at).kind, TypeKind::Array { .. })
+                                && slice_is_mut
+                                && !self.out.locals[lid.0 as usize].is_mut
+                            {
+                                self.diags.error(
+                                    a.span,
+                                    "mem.borrow.call-scoped",
+                                    "cannot borrow immutable array as `mut [T]`",
+                                );
+                            }
+                            if !by_val_copy {
+                                if let Some((rm, wm)) = view_mask {
+                                    if wm != 0 && !self.out.locals[lid.0 as usize].is_mut {
+                                        self.diags.error(
+                                            a.span,
+                                            "data.view.usage",
+                                            "cannot pass immutable `Table` to a `view` with `mut` columns",
+                                        );
+                                    }
+                                    for &(bl, _, bmut, bmask) in &call_borrows[..cb_len] {
+                                        if bl == lid {
+                                            let conflict = match bmask {
+                                                Some((brm, bwm)) => {
+                                                    (wm & (brm | bwm)) != 0 || (bwm & rm) != 0
+                                                }
+                                                None => bmut || wm != 0,
+                                            };
+                                            if conflict {
+                                                self.diags.error(
+                                                    a.span,
+                                                    "mem.borrow.aliasing",
+                                                    "conflicting table column borrows in same call expression",
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if cb_len < 16 {
+                                        call_borrows[cb_len] =
+                                            (lid, field, wm != 0, Some((rm, wm)));
+                                        cb_len += 1;
+                                    }
+                                    if self.track_accesses {
+                                        self.accesses.push((lid, rm, wm));
+                                    }
+                                } else {
+                                    self.check_borrow_conflict(lid, field, borrow_is_mut, a.span);
+                                    for &(bl, bf, bmut, _) in &call_borrows[..cb_len] {
+                                        if bl == lid
+                                            && !bf.is_disjoint(field)
+                                            && (borrow_is_mut || bmut)
+                                        {
+                                            self.diags.error(
+                                                a.span,
+                                                "mem.borrow.aliasing",
+                                                "conflicting borrow in same call expression",
+                                            );
+                                        }
+                                    }
+                                    if cb_len < 16 {
+                                        call_borrows[cb_len] = (lid, field, borrow_is_mut, None);
+                                        cb_len += 1;
+                                    }
+                                    if self.track_accesses {
+                                        let wm = if borrow_is_mut { u64::MAX } else { 0 };
+                                        self.accesses.push((lid, u64::MAX, wm));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.borrows.truncate(call_borrow_mark);
+        fp.ret
     }
 
     fn check_direct_fn_call(

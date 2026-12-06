@@ -485,6 +485,11 @@ impl<'a> TokCursor<'a> {
     }
 
     #[inline]
+    fn peek_at(&self, off: usize) -> TokKind {
+        self.toks.get_kind(self.pos + off)
+    }
+
+    #[inline]
     fn cur_span(&self) -> Span {
         if self.pos < self.toks.len() {
             self.toks.span(self.pos, self.file)
@@ -649,6 +654,46 @@ impl<'a> TokCursor<'a> {
 
     fn parse_type_ref(&mut self) -> Option<TypeRef> {
         let start = self.cur_span();
+        if self.peek() == TokKind::KwFn
+            || (self.peek() == TokKind::KwExtern && self.peek_at(1) == TokKind::KwFn)
+        {
+            let is_extern = self.eat(TokKind::KwExtern);
+            self.expect(TokKind::KwFn, "types.fnptr.repr")?;
+            self.expect(TokKind::LParen, "types.fnptr.repr")?;
+            let mut params = Vec::new();
+            while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                let mode = if self.peek() == TokKind::KwMut && self.peek_at(1) != TokKind::LBracket
+                {
+                    self.bump();
+                    ParamMode::Mut
+                } else if self.eat(TokKind::KwOwn) {
+                    ParamMode::Own
+                } else {
+                    ParamMode::Borrow
+                };
+                let ty = self.parse_type_ref()?;
+                params.push((mode, ty));
+                if !self.eat(TokKind::Comma) {
+                    break;
+                }
+            }
+            let mut end = self.expect(TokKind::RParen, "types.fnptr.repr")?;
+            let ret = if self.eat(TokKind::Arrow) {
+                let r = self.parse_type_ref()?;
+                end = r.span;
+                Some(Box::new(r))
+            } else {
+                None
+            };
+            return Some(TypeRef {
+                kind: TypeRefKind::FnPtr {
+                    params,
+                    ret,
+                    is_extern,
+                },
+                span: start.merge(end),
+            });
+        }
         if self.eat(TokKind::KwMut) {
             self.expect(TokKind::LBracket, "types.slice")?;
             let inner = self.parse_type_ref()?;
@@ -1476,6 +1521,46 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
 
     fn parse_type_ref(&mut self) -> Option<TypeRef> {
         let start = self.cur_span();
+        if self.peek() == TokKind::KwFn
+            || (self.peek() == TokKind::KwExtern && self.peek_at(1) == TokKind::KwFn)
+        {
+            let is_extern = self.eat(TokKind::KwExtern);
+            self.expect(TokKind::KwFn, "types.fnptr.repr")?;
+            self.expect(TokKind::LParen, "types.fnptr.repr")?;
+            let mut params = Vec::new();
+            while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                let mode = if self.peek() == TokKind::KwMut && self.peek_at(1) != TokKind::LBracket
+                {
+                    self.bump();
+                    ParamMode::Mut
+                } else if self.eat(TokKind::KwOwn) {
+                    ParamMode::Own
+                } else {
+                    ParamMode::Borrow
+                };
+                let ty = self.parse_type_ref()?;
+                params.push((mode, ty));
+                if !self.eat(TokKind::Comma) {
+                    break;
+                }
+            }
+            let mut end = self.expect(TokKind::RParen, "types.fnptr.repr")?;
+            let ret = if self.eat(TokKind::Arrow) {
+                let r = self.parse_type_ref()?;
+                end = r.span;
+                Some(Box::new(r))
+            } else {
+                None
+            };
+            return Some(TypeRef {
+                kind: TypeRefKind::FnPtr {
+                    params,
+                    ret,
+                    is_extern,
+                },
+                span: start.merge(end),
+            });
+        }
         if self.eat(TokKind::KwMut) {
             self.expect(TokKind::LBracket, "types.slice")?;
             let inner = self.parse_type_ref()?;

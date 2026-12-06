@@ -468,6 +468,14 @@ fn collect_local_syms(
                     walk_tr(t, record);
                 }
             }
+            TypeRefKind::FnPtr { params, ret, .. } => {
+                for (_, p) in params {
+                    walk_tr(p, record);
+                }
+                if let Some(r) = ret {
+                    walk_tr(r, record);
+                }
+            }
         }
     }
     for tr in &ast.type_refs {
@@ -1114,6 +1122,19 @@ fn find_type_ref_at(tr: &TypeRef, offset: u32) -> Option<&TypeRef> {
             }
             Some(tr)
         }
+        TypeRefKind::FnPtr { params, ret, .. } => {
+            for (_, p) in params {
+                if let Some(found) = find_type_ref_at(p, offset) {
+                    return Some(found);
+                }
+            }
+            if let Some(r) = ret {
+                if let Some(found) = find_type_ref_at(r, offset) {
+                    return Some(found);
+                }
+            }
+            Some(tr)
+        }
         TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) => Some(tr),
     }
 }
@@ -1346,6 +1367,10 @@ fn hover_from_resolved_call(
             Some(format!(
                 "```neolang\nfn as_slice(col) -> [{ct}]\n```\nBorrows a single `Table`/`view` column as a contiguous slice (`data.table.borrowing`)."
             ))
+        }
+        ResolvedCall::IndirectFn { fn_ty, .. } => {
+            let ft = format_type(index, Some(typed), fn_ty);
+            Some(format!("```neolang\n{ft}\n```\nIndirect function pointer call."))
         }
         ResolvedCall::ColReduce { col_ty, op, .. } => {
             let ct = format_type(index, Some(typed), col_ty);
@@ -3519,6 +3544,14 @@ fn walk_type_ref(tr: &TypeRef, f: &mut impl FnMut(&TypeRef)) {
         TypeRefKind::Tuple(elems) => {
             for e in elems {
                 walk_type_ref(e, f);
+            }
+        }
+        TypeRefKind::FnPtr { params, ret, .. } => {
+            for (_, p) in params {
+                walk_type_ref(p, f);
+            }
+            if let Some(r) = ret {
+                walk_type_ref(r, f);
             }
         }
         TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) => {}

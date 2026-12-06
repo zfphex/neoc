@@ -407,7 +407,10 @@ fn compute_liveness(
                 scratch.val_weight[u.0 as usize] =
                     scratch.val_weight[u.0 as usize].saturating_add(blk_w);
             });
-            if let Op::Call { args, .. } | Op::CallRuntime { args, .. } = inst.op {
+            if let Op::Call { args, .. }
+            | Op::CallIndirect { args, .. }
+            | Op::CallRuntime { args, .. } = inst.op
+            {
                 out.has_calls = true;
                 let is_noreturn_trap = matches!(
                     inst.op,
@@ -475,7 +478,12 @@ fn compute_liveness(
                     scratch.val_start[inst.dst.0 as usize].min(dpos);
                 scratch.val_end[inst.dst.0 as usize] =
                     scratch.val_end[inst.dst.0 as usize].max(dpos);
-                if cfg.reg_hints && matches!(inst.op, Op::Call { .. } | Op::CallRuntime { .. }) {
+                if cfg.reg_hints
+                    && matches!(
+                        inst.op,
+                        Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. }
+                    )
+                {
                     let r = match TargetDesc::reg_class(inst.ty) {
                         Some(RegClass::Gp) => Some(PReg(target.gp_ret)),
                         Some(RegClass::Fp) => Some(PReg(target.fp_ret)),
@@ -1327,7 +1335,10 @@ fn block_is_shrink_wrap_safe(
     for inst in &func.insts[b.insts_range()] {
         if matches!(
             inst.op,
-            Op::Call { .. } | Op::CallRuntime { .. } | Op::SlotAddr(_)
+            Op::Call { .. }
+                | Op::CallIndirect { .. }
+                | Op::CallRuntime { .. }
+                | Op::SlotAddr(_)
         ) {
             return false;
         }

@@ -5659,6 +5659,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let ty = self.typed.expr_types[eid.0 as usize];
         let ir_ty = self.scalar_ty(ty);
 
+        // Top-level function reference in expression position (`types.fnptr.repr`).
+        if let Some(fid) = self.typed.expr_fn_refs[eid.0 as usize] {
+            return self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(fid.0));
+        }
+
         // Compile-time evaluated `const` identifier!
         if let Some(cv) = self.typed.expr_consts[eid.0 as usize] {
             let dp = match dest {
@@ -9266,14 +9271,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 ptr
             }
             ResolvedCall::OptionSome(opt_ty) => {
-                let inner_ty = match self.index.type_meta(opt_ty).kind {
+                let inner_ty = match self.tmeta(opt_ty).kind {
                     TypeKind::Option(t) => t,
                     _ => return ValueId::NONE,
                 };
                 self.emit_tagged_value(opt_ty, 1, call_args[0].expr, inner_ty)
             }
             ResolvedCall::ResultOk(res_ty) => {
-                let ok_ty = match self.index.type_meta(res_ty).kind {
+                let ok_ty = match self.tmeta(res_ty).kind {
                     TypeKind::Result(ok, _) => ok,
                     _ => return ValueId::NONE,
                 };
@@ -10396,7 +10401,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
                         let sty = self.scalar_ty(elem_ty);
-                        if sty != IrType::Ptr || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_)) {
+                        if sty != IrType::Ptr
+                            || matches!(
+                                self.tmeta(elem_ty).kind,
+                                TypeKind::Ptr(_) | TypeKind::FnPtr(_)
+                            )
+                        {
                             self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: ep, offset: 0 })
                         } else {
                             ep
@@ -10422,7 +10432,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
                         let sty = self.scalar_ty(elem_ty);
-                        if sty != IrType::Ptr || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_)) {
+                        if sty != IrType::Ptr
+                            || matches!(
+                                self.tmeta(elem_ty).kind,
+                                TypeKind::Ptr(_) | TypeKind::FnPtr(_)
+                            )
+                        {
                             self.ir.push_inst(
                                 self.cur_bb,
                                 IrType::Void,
@@ -10970,7 +10985,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
                         let sty = self.scalar_ty(elem_ty);
-                        if sty != IrType::Ptr || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_)) {
+                        if sty != IrType::Ptr
+                            || matches!(
+                                self.tmeta(elem_ty).kind,
+                                TypeKind::Ptr(_) | TypeKind::FnPtr(_)
+                            )
+                        {
                             self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: ep, offset: 0 })
                         } else {
                             ep
@@ -10997,7 +11017,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
                         let sty = self.scalar_ty(elem_ty);
-                        if sty != IrType::Ptr || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_)) {
+                        if sty != IrType::Ptr
+                            || matches!(
+                                self.tmeta(elem_ty).kind,
+                                TypeKind::Ptr(_) | TypeKind::FnPtr(_)
+                            )
+                        {
                             self.ir.push_inst(
                                 self.cur_bb,
                                 IrType::Void,
@@ -12087,6 +12112,191 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 sret_val.unwrap_or(res)
             }
+            ResolvedCall::IndirectFn { callee, fn_ty } => {
+                let TypeKind::FnPtr(fp) = self.tmeta(fn_ty).kind.clone() else {
+                    return ValueId::NONE;
+                };
+                let callee_val = self.lower_expr(callee);
+                let ret_ty = fp.ret;
+                let uses_sret = if (ret_ty.0 as usize) < self.index.types.len() {
+                    fn_uses_sret(self.index, ret_ty)
+                } else {
+                    !self.typed.is_scalar_ir(self.index, ret_ty)
+                        && !matches!(self.tmeta(ret_ty).kind, TypeKind::Tuple(_))
+                };
+                let vm = self.vals_buf.len();
+                let sret_val = if uses_sret {
+                    let p = if let Some((dp, dt)) = dest {
+                        if dt == ret_ty {
+                            dp
+                        } else {
+                            let m = self.tmeta(ret_ty);
+                            let slot = self.ir.new_slot(m.size.max(1), m.align);
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+                        }
+                    } else {
+                        let m = self.tmeta(ret_ty);
+                        let slot = self.ir.new_slot(m.size.max(1), m.align);
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+                    };
+                    self.vals_buf.push(p);
+                    Some(p)
+                } else {
+                    None
+                };
+
+                let rstart = args.start as usize;
+                let rlen = args.len as usize;
+                for i in 0..rlen {
+                    let aexpr = self.ast.call_args[rstart + i].expr;
+                    if let Some(&(_, pty)) = fp.params.get(i) {
+                        let a_ty = self.typed.expr_types[aexpr.0 as usize];
+                        let v = self.lower_expr(aexpr);
+                        let v = if let (TypeKind::Array { len, .. }, TypeKind::Slice { .. }) =
+                            (&self.tmeta(a_ty).kind, &self.tmeta(pty).kind)
+                        {
+                            let len = *len;
+                            self.emit_array_to_slice(v, len)
+                        } else if matches!(self.tmeta(a_ty).kind, TypeKind::Table(_))
+                            && matches!(self.tmeta(pty).kind, TypeKind::View(_))
+                        {
+                            let (TypeKind::Table(tm), TypeKind::View(vm_meta)) =
+                                (self.tmeta(a_ty).kind.clone(), self.tmeta(pty).kind.clone())
+                            else {
+                                unreachable!()
+                            };
+                            let slot_sz = (8 + vm_meta.columns.len() * 8) as u32;
+                            let slot = self.ir.new_slot(slot_sz, 8);
+                            let vp =
+                                self.ir
+                                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                            let cnt = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I32,
+                                Op::Load { ptr: v, offset: 0 },
+                            );
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr: vp,
+                                    offset: 0,
+                                    val: cnt,
+                                },
+                            );
+                            for (vi, vcol) in vm_meta.columns.iter().enumerate() {
+                                let ci = tm
+                                    .cols
+                                    .iter()
+                                    .position(|c| c.path == vcol.path)
+                                    .unwrap_or(0);
+                                let cp = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Load {
+                                        ptr: v,
+                                        offset: 16 + (ci as i32) * 8,
+                                    },
+                                );
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Store {
+                                        ptr: vp,
+                                        offset: 8 + (vi as i32) * 8,
+                                        val: cp,
+                                    },
+                                );
+                            }
+                            vp
+                        } else if matches!(self.tmeta(a_ty).kind, TypeKind::View(_))
+                            && matches!(self.tmeta(pty).kind, TypeKind::View(_))
+                            && a_ty != pty
+                        {
+                            let (TypeKind::View(src_vm), TypeKind::View(dst_vm)) =
+                                (self.tmeta(a_ty).kind.clone(), self.tmeta(pty).kind.clone())
+                            else {
+                                unreachable!()
+                            };
+                            let slot_sz = (8 + dst_vm.columns.len() * 8) as u32;
+                            let slot = self.ir.new_slot(slot_sz, 8);
+                            let vp =
+                                self.ir
+                                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                            let cnt = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I32,
+                                Op::Load { ptr: v, offset: 0 },
+                            );
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr: vp,
+                                    offset: 0,
+                                    val: cnt,
+                                },
+                            );
+                            for (di, dcol) in dst_vm.columns.iter().enumerate() {
+                                let si = src_vm
+                                    .columns
+                                    .iter()
+                                    .position(|c| c.path == dcol.path)
+                                    .unwrap_or(0);
+                                let cp = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Load {
+                                        ptr: v,
+                                        offset: 8 + (si as i32) * 8,
+                                    },
+                                );
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Store {
+                                        ptr: vp,
+                                        offset: 8 + (di as i32) * 8,
+                                        val: cp,
+                                    },
+                                );
+                            }
+                            vp
+                        } else {
+                            self.coerce_value(v, pty)
+                        };
+                        self.vals_buf.push(v);
+                    }
+                }
+
+                let call_ret_ty = if ret_ty == TypeId::VOID
+                    || ret_ty == TypeId::ERROR
+                    || ret_ty == TypeId::NEVER
+                    || uses_sret
+                {
+                    IrType::Void
+                } else if let TypeKind::Tuple(elems) = &self.tmeta(ret_ty).kind {
+                    elems
+                        .first()
+                        .map(|&e| self.scalar_ty(e))
+                        .unwrap_or(IrType::Void)
+                } else {
+                    self.scalar_ty(ret_ty)
+                };
+                let range = self.ir.push_args(&self.vals_buf[vm..]);
+                self.vals_buf.truncate(vm);
+                let res = self.ir.push_inst(
+                    self.cur_bb,
+                    call_ret_ty,
+                    Op::CallIndirect {
+                        callee: callee_val,
+                        args: range,
+                    },
+                );
+                sret_val.unwrap_or(res)
+            }
             ResolvedCall::None => ValueId::NONE,
         }
     }
@@ -12098,8 +12308,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         val_expr: ExprId,
         payload_ty: TypeId,
     ) -> ValueId {
-        let meta = self.index.type_meta(container_ty);
-        let slot = self.ir.new_slot(meta.size.max(1), meta.align);
+        let (size, align) = {
+            let meta = self.tmeta(container_ty);
+            (meta.size.max(1), meta.align)
+        };
+        let slot = self.ir.new_slot(size, align);
         let ptr = self
             .ir
             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -12117,8 +12330,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         );
         let v = self.lower_expr(val_expr);
         let v = self.coerce_value(v, payload_ty);
-        let p_off = align_up(1, meta.align) as i32;
-        if self.index.is_scalar_ir(payload_ty) {
+        let p_off = align_up(1, align) as i32;
+        if self.typed.is_scalar_ir(self.index, payload_ty) {
             self.ir.push_inst(
                 self.cur_bb,
                 IrType::Void,

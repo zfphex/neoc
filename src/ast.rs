@@ -40,7 +40,7 @@ impl IdRange {
 // Top-Level Declarations (Pass 1)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParamMode {
     Borrow,
     Mut,
@@ -111,6 +111,11 @@ pub enum TypeRefKind {
     MutSlice(Box<TypeRef>),
     Array(Box<TypeRef>, ArrayLen),
     Tuple(Vec<TypeRef>),
+    FnPtr {
+        params: Vec<(ParamMode, TypeRef)>,
+        ret: Option<Box<TypeRef>>,
+        is_extern: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +351,14 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
             TypeRefKind::Tuple(elems) => {
                 for e in elems {
                     remap_tr(e, remap);
+                }
+            }
+            TypeRefKind::FnPtr { params, ret, .. } => {
+                for (_, p) in params {
+                    remap_tr(p, remap);
+                }
+                if let Some(r) = ret {
+                    remap_tr(r, remap);
                 }
             }
         }

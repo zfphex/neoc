@@ -1481,6 +1481,7 @@ pub fn emit_x64_with_mode(
                     frame,
                     cfg,
                     args,
+                    None,
                     false,
                     &mut tmp_copies,
                     &mut resolved,
@@ -1693,7 +1694,10 @@ fn emit_x64_inst(
     };
     if inst.dst != ValueId::NONE
         && dst_loc == Loc::None
-        && !matches!(inst.op, Op::Call { .. } | Op::CallRuntime { .. })
+        && !matches!(
+            inst.op,
+            Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. }
+        )
     {
         return;
     }
@@ -2342,7 +2346,7 @@ fn emit_x64_inst(
         }
         Op::Call { target_fn, args } => {
             emit_x64_call_args(
-                func, target, alloc, frame, cfg, args, false, tmp_copies, resolved, buf,
+                func, target, alloc, frame, cfg, args, None, false, tmp_copies, resolved, buf,
             );
             X64Enc::new(buf).call_reloc(target_fn);
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
@@ -2364,9 +2368,41 @@ fn emit_x64_inst(
                 emit_x64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
             }
         }
+        Op::CallIndirect { callee, args } => {
+            emit_x64_call_args(
+                func,
+                target,
+                alloc,
+                frame,
+                cfg,
+                args,
+                Some((alloc.loc(callee), Gpr::RAX)),
+                false,
+                tmp_copies,
+                resolved,
+                buf,
+            );
+            X64Enc::new(buf).call_reg(Gpr::RAX);
+            if inst.dst != ValueId::NONE && dst_loc != Loc::None {
+                let ret_loc = match TargetDesc::reg_class(inst.ty) {
+                    Some(RegClass::Gp) => {
+                        let r = Gpr(target.gp_ret);
+                        match inst.ty {
+                            IrType::I8 => X64Enc::new(buf).movzx_r8(r, r),
+                            IrType::I16 => X64Enc::new(buf).movzx_r16(r, r),
+                            _ => {}
+                        }
+                        Loc::Reg(PReg(target.gp_ret))
+                    }
+                    Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
+                    None => Loc::None,
+                };
+                emit_x64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
+            }
+        }
         Op::CallRuntime { func: rt, args } => {
             emit_x64_call_args(
-                func, target, alloc, frame, cfg, args, true, tmp_copies, resolved, buf,
+                func, target, alloc, frame, cfg, args, None, true, tmp_copies, resolved, buf,
             );
             let mut e = X64Enc::new(buf);
             if aot {
@@ -3552,6 +3588,7 @@ fn emit_x64_call_args(
     frame: &FramePlan,
     cfg: &OptConfig,
     args: ArgRange,
+    extra_callee: Option<(Loc, Gpr)>,
     _is_c_abi: bool,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
@@ -3624,6 +3661,9 @@ fn emit_x64_call_args(
                 None => continue,
             }
         }
+    }
+    if let Some((cloc, cgpr)) = extra_callee {
+        tmp_copies.push((Loc::Reg(PReg(cgpr.0)), cloc, IrType::Ptr));
     }
     resolve_parallel_copies(tmp_copies, PReg(XS0.0), PReg(XFS0.0), resolved);
     for &mv in resolved.iter() {

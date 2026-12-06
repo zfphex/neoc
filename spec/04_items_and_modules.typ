@@ -62,6 +62,9 @@ AttrArg :
     vector inlining of pure leaf functions inside `simd loop` bodies (`data.simd-loop`).
   - `@align(N)` — requests power-of-two byte alignment (`N <= 4096`, e.g., `@align(64)`) on
     a local stack binding or fixed-size array (`@align(64) mut tile: [u32, 1024]`).
+  - `@extern` — marks a top-level `fn` (in the `native` profile, with C-ABI-compatible
+    parameters and return type) to use the platform C ABI so it may be passed as an
+    `extern fn(...)` callback across FFI boundaries.
 ]
 
 == Packages and Imports (`use`) #status("Core v1")

@@ -364,6 +364,7 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) {
                 for inst in &func.insts[func.blocks[bi].insts_range()] {
                     match inst.op {
                         Op::Call { .. }
+                        | Op::CallIndirect { .. }
                         | Op::CallRuntime { .. }
                         | Op::Memcpy { .. }
                         | Op::MemZero { .. } => {
@@ -958,6 +959,7 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         | Op::VStreamStore { .. }
                         | Op::VTruncStore { .. }
                         | Op::Call { .. }
+                        | Op::CallIndirect { .. }
                         | Op::CallRuntime { .. }
                         | Op::Trap
                 )
@@ -1997,6 +1999,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch) {
             let has_side_effects = matches!(
                 inst.op,
                 Op::Call { .. }
+                    | Op::CallIndirect { .. }
                     | Op::CallRuntime { .. }
                     | Op::CallRet(_)
                     | Op::Store { .. }
@@ -2213,6 +2216,15 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
                 *a = r(*a);
             }
             Op::Call { target_fn, args }
+        }
+        Op::CallIndirect { callee, args } => {
+            for a in &mut args_pool[args.as_usize()] {
+                *a = r(*a);
+            }
+            Op::CallIndirect {
+                callee: r(callee),
+                args,
+            }
         }
         Op::CallRuntime { func, args } => {
             for a in &mut args_pool[args.as_usize()] {
@@ -2431,6 +2443,10 @@ fn clone_callee_op(
         },
         Op::Call { target_fn, args } => Op::Call {
             target_fn,
+            args: copy_args(args, dst_args),
+        },
+        Op::CallIndirect { callee, args } => Op::CallIndirect {
+            callee: m(callee),
             args: copy_args(args, dst_args),
         },
         Op::CallRuntime { func, args } => Op::CallRuntime {

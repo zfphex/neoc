@@ -5240,3 +5240,217 @@ fn main():
         "types.slice",
     );
 }
+
+#[test]
+fn test_function_pointers() {
+    // 1. Differential IR + native JIT execution: locals, params, returns, structs, arrays, Vec, Option,
+    //    type-qualified methods, mut params, distinct newtypes, equality, and @extern callbacks.
+    let src = r#"
+struct Counter:
+    val: i32
+
+fn Counter.bump(mut c: Counter, delta: i32) -> i32:
+    c.val += delta
+    return c.val
+
+type UnaryOp = fn(i32) -> i32
+
+struct Dispatch:
+    op: fn(i32, i32) -> i32
+
+fn add(a: i32, b: i32) -> i32:
+    return a + b
+
+fn mul(a: i32, b: i32) -> i32:
+    return a * b
+
+fn inc(x: i32) -> i32:
+    return x + 1
+
+fn dbl(x: i32) -> i32:
+    return x * 2
+
+fn apply_bin(f: fn(i32, i32) -> i32, x: i32, y: i32) -> i32:
+    return f(x, y)
+
+fn pick_op(use_mul: bool) -> fn(i32, i32) -> i32:
+    if use_mul:
+        return mul
+    return add
+
+@extern
+fn c_sub(a: i32, b: i32) -> i32:
+    return a - b
+
+fn main() -> i32:
+    mut total = 0
+
+    # Local fn ptr + equality
+    f: fn(i32, i32) -> i32 = add
+    if f == add && f != mul:
+        total += apply_bin(f, 10, 5) # +15 -> 15
+
+    # Returning a fn ptr and calling immediately
+    total += (pick_op(true))(3, 4) # +12 -> 27
+
+    # Struct field fn ptr
+    d = Dispatch(op: mul)
+    total += d.op(2, 5) # +10 -> 37
+
+    # Array of fn ptrs
+    ops: [fn(i32) -> i32, 2] = [inc, dbl]
+    total += ops[0](ops[1](4)) # dbl(4)=8, inc(8)=9 -> 46
+
+    # Option[fn(...)]
+    opt: Option[fn(i32) -> i32] = Option.Some(dbl)
+    match opt:
+        Option.Some(cb): total += cb(3) # +6 -> 52
+        Option.None: total += 0
+
+    # Type-qualified method + mut parameter
+    mut c = Counter(val: 10)
+    bumper: fn(mut Counter, i32) -> i32 = Counter.bump
+    total += bumper(c, 7) # c.val becomes 17 -> 69
+
+    # Distinct newtype wrapping fn ptr
+    u = UnaryOp(inc)
+    raw = u as fn(i32) -> i32
+    total += raw(4) # +5 -> 74
+
+    # @extern C-ABI function pointer called inside unsafe:
+    cfb: extern fn(i32, i32) -> i32 = c_sub
+    unsafe:
+        total += cfb(20, 10) # +10 -> 84
+
+    return total
+"#;
+    verify_differential_i32(src, 84);
+
+    // 1b. Native JIT execution for Vec[fn(i32) -> i32] (heap container).
+    let vec_src = r#"
+fn inc(x: i32) -> i32:
+    return x + 1
+
+fn dbl(x: i32) -> i32:
+    return x * 2
+
+fn main() -> i32:
+    mut v = Vec[fn(i32) -> i32]()
+    v.push(dbl)
+    v.push(inc)
+    return v[0](5) + v[1](5)
+"#;
+    let res = run_jit_i32(vec_src, CompileOptions::default()).expect("JIT Vec[fn]");
+    assert_eq!(res, 16);
+
+    // 2. Reject taking a function pointer to a function with `set` parameters.
+    expect_error_rule(
+        r#"
+fn with_set(x: i32) -> i32:
+    set bias: i32 = 1
+    return x + bias
+
+fn main() -> i32:
+    f = with_set
+    return 0
+"#,
+        "types.fnptr.restrictions",
+    );
+
+    // 3. Reject taking a function pointer to an `@inline` function.
+    expect_error_rule(
+        r#"
+@inline
+fn fast(x: i32) -> i32:
+    return x + 1
+
+fn main() -> i32:
+    f = fast
+    return 0
+"#,
+        "types.fnptr.restrictions",
+    );
+
+    // 4. Reject taking a function pointer to a `from`-origin function.
+    expect_error_rule(
+        r#"
+fn id_str(s: str) -> str from s:
+    return s
+
+fn main() -> i32:
+    f = id_str
+    return 0
+"#,
+        "types.fnptr.restrictions",
+    );
+
+    // 5. Reject calling a function pointer inside `simd loop`.
+    expect_error_rule(
+        r#"
+fn inc(x: i32) -> i32:
+    return x + 1
+
+fn main() -> i32:
+    mut arr: [i32, 8] = splat(1)
+    f: fn(i32) -> i32 = inc
+    simd loop i in 0..8:
+        arr[i] = f(arr[i])
+    return 0
+"#,
+        "types.fnptr.restrictions",
+    );
+
+    // 6. Reject `as_bytes` on a function pointer.
+    expect_error_rule(
+        r#"
+fn inc(x: i32) -> i32:
+    return x + 1
+
+fn main() -> i32:
+    f: fn(i32) -> i32 = inc
+    b = as_bytes(f)
+    return b.len as i32
+"#,
+        "builtins.as_bytes",
+    );
+
+    // 7. Reject casting a function pointer to an integer in safe code.
+    expect_error_rule(
+        r#"
+fn inc(x: i32) -> i32:
+    return x + 1
+
+fn main() -> i32:
+    f: fn(i32) -> i32 = inc
+    addr = f as u64
+    return addr as i32
+"#,
+        "types.fnptr.restrictions",
+    );
+
+    // 8. Reject calling an `extern fn` pointer outside `unsafe:`.
+    expect_error_rule(
+        r#"
+@extern
+fn c_id(x: i32) -> i32:
+    return x
+
+fn main() -> i32:
+    f: extern fn(i32) -> i32 = c_id
+    return f(42)
+"#,
+        "ffi.ptr.quarantine",
+    );
+
+    // 9. Reject `extern fn` in `sandbox` profile.
+    expect_error_rule_with_profile(
+        r#"
+fn take(f: extern fn(i32) -> i32) -> i32:
+    return 0
+fn main() -> i32:
+    return 0
+"#,
+        "ffi.profiles",
+        CompileProfile::Sandbox,
+    );
+}

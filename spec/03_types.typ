@@ -16,6 +16,13 @@ Type :
     | "mut" "[" Type "]"
     | "[" Type "," ArrayLen "]"
     | "(" Type ( "," Type )+ ","? ")"
+    | "extern"? "fn" "(" FnParamTypeList? ")" ( "->" ReturnType )?
+
+FnParamTypeList :
+    FnParamType ( "," FnParamType )* ","?
+
+FnParamType :
+    ( "own" | "mut" )? Type
 
 ArrayLen :
     IntLiteral | Identifier
@@ -412,6 +419,51 @@ SliceType :
     `m["panel"]` or `if v in m[key_slice]:`) without allocating a `String`.
   - `Map[K, V]` follows affine ownership and frees its storage automatically on scope
     exit (`Drop`). Lookup returns `Option[V]` (or a scoped borrow via `if v in m[k]:`).
+]
+
+== Function Pointers (`fn(...)`) #status("Core v1")
+
+#syntax[
+```
+FnType :
+    "extern"? "fn" "(" FnParamTypeList? ")" ( "->" ReturnType )?
+
+FnParamTypeList :
+    FnParamType ( "," FnParamType )* ","?
+
+FnParamType :
+    ( "own" | "mut" )? Type
+```
+]
+
+#rule("types.fnptr.repr")[
+  A function pointer type `fn(P1, P2, ...) -> Ret` (omitting `-> Ret` for `void` return)
+  represents a non-null, stateless 8-byte pointer (size 8, align 8) to a top-level function.
+  - *Structural typing:* Two function pointer types are identical if and only if their ABI
+    (Neolang vs. `extern`), parameter count, per-parameter passing modes (`borrow`, `mut`,
+    `own`), parameter types, and return type match exactly. Distinct nominal callback types
+    are defined via `type Name = fn(...)`.
+  - *Non-null & `Copy`:* Function pointers are `Copy`, support `==` and `!=`, and MAY be
+    stored in `struct` fields, `Vec[T]`, `Map[K, V]`, `[T, N]`, `Option[T]`, and passed to
+    `spawn` or `Channel[T]`. Nullable function pointers are represented as `Option[fn(...)]`.
+  - *Obtaining & calling:* Referring to a top-level function (`f`, `pkg.f`, or `Type.method`)
+    in expression position without an immediate `(` yields its function pointer value.
+    Invoking a function-pointer-typed expression uses standard call syntax `cb(args...)` and
+    enforces the same borrow/aliasing/move rules as a direct call.
+]
+
+#rule("types.fnptr.restrictions")[
+  To preserve 1.5-pass compilation, memory safety, and zero-overhead SIMD/GPU lowering:
+  - Taking a function pointer to a function with `set` parameters, an `@inline` function,
+    or a function returning a `from`-tracked borrow is a compile-time error.
+  - Function pointer types CANNOT declare `from` return origins.
+  - Calling a function pointer inside a `simd loop` or `@gpu` function is a compile-time error.
+  - Function pointers are NOT permitted in `as_bytes` (preventing address disclosure in
+    `sandbox` builds) and CANNOT be cast to or from integers in safe code.
+  - `extern fn(...) -> Ret` is restricted to the `native` profile, accepts only C-ABI-compatible
+    parameter and return types, is valid in `@repr(c)` structs and `extern:` signatures, and
+    requires an `unsafe:` block to call. Plain `fn(...) -> Ret` is memory-safe in both
+    `sandbox` and `native` profiles.
 ]
 
 == Views and Handles

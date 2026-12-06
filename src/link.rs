@@ -386,7 +386,10 @@ pub fn link_functions_full(
                             .ok_or_else(|| format!("invalid runtime fn id #{}", rel.target_fn))?;
                         ensure_import(rt.symbol_name(), ImportLib::Runtime, &mut code);
                     }
-                    RelocKind::Arm64Branch26 | RelocKind::X86Rel32 => {
+                    RelocKind::Arm64Branch26
+                    | RelocKind::X86Rel32
+                    | RelocKind::Arm64FnAdr
+                    | RelocKind::X86FnRipRel32 => {
                         if let Some(Some(ext_name)) = extern_fn_names.get(rel.target_fn as usize) {
                             let lib = classify_import_lib(ext_name);
                             let stub_off = ensure_import(ext_name, lib, &mut code);
