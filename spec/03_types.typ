@@ -335,6 +335,8 @@ SliceType :
   - Table columns, fixed-size arrays `[T, N]`, and `Vec[T]` borrow as `[T]` via
     `.as_slice()` and as `mut [T]` via `.as_mut_slice()` (requiring a `mut` binding; on
     table columns this acquires a read or write borrow on that column's access bit).
+  - Inside an `unsafe:` block, `.get_unchecked(idx)` reads an element and `.set_unchecked(idx, val)`
+    writes an element (requiring `mut [T]` or a `mut Vec[T]`) without a runtime bounds check.
 ]
 
 #rule("types.slice.scope")[

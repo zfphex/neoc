@@ -689,6 +689,8 @@ impl ProgramIndex {
                     VecOp::Reserve => format!("fn Vec[{t}].reserve(mut self, cap: u64)"),
                     VecOp::Resize => format!("fn Vec[{t}].resize(mut self, len: u64, val: {t})"),
                     VecOp::AsSlice => format!("fn Vec[{t}].as_slice(self) -> [{t}]"),
+                    VecOp::GetUnchecked => format!("fn Vec[{t}].get_unchecked(self, idx: u64) -> {t}"),
+                    VecOp::SetUnchecked => format!("fn Vec[{t}].set_unchecked(mut self, idx: u64, val: {t})"),
                 })
             }
             ResolvedCall::MapMethod {
@@ -751,6 +753,8 @@ impl ProgramIndex {
                     SliceOp::Fill => format!("fn mut [{t}].fill(mut self, val: {t})"),
                     SliceOp::CopyFrom => format!("fn mut [{t}].copy_from(mut self, src: [{t}])"),
                     SliceOp::AsBytes => format!("fn [{t}].as_bytes(self) -> [u8]"),
+                    SliceOp::GetUnchecked => format!("fn [{t}].get_unchecked(self, idx: u64) -> {t}"),
+                    SliceOp::SetUnchecked => format!("fn mut [{t}].set_unchecked(mut self, idx: u64, val: {t})"),
                 })
             }
             ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
@@ -3970,6 +3974,8 @@ pub enum VecOp {
     Reserve,
     Resize,
     AsSlice,
+    GetUnchecked,
+    SetUnchecked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4013,6 +4019,8 @@ pub enum SliceOp {
     SplitAt,
     Fill,
     CopyFrom,
+    GetUnchecked,
+    SetUnchecked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9608,6 +9616,60 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                             return self.intern_local_slice(elem_ty, is_mut_req);
                         }
+                        "get_unchecked" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::GetUnchecked,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.unsafe_depth == 0 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    "`Vec.get_unchecked` requires an `unsafe:` block",
+                                );
+                            }
+                            if self.check_builtin_arity(span, recv_ty, "get_unchecked", 1, arg_list.len(), call) {
+                                let it = self.check_expr(arg_list[0].expr, None);
+                                if !it.is_int() && it != TypeId::ERROR {
+                                    self.diags.error(span, "types.index", "index must be an integer");
+                                }
+                            }
+                            return elem_ty;
+                        }
+                        "set_unchecked" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::SetUnchecked,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.unsafe_depth == 0 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    "`Vec.set_unchecked` requires an `unsafe:` block",
+                                );
+                            }
+                            if let Some((lid, _)) = self.resolve_place(base) {
+                                if !self.out.locals[lid.0 as usize].is_mut {
+                                    self.diags.error(
+                                        span,
+                                        "types.vec",
+                                        "cannot mutate immutable `Vec` via `set_unchecked`",
+                                    );
+                                }
+                            }
+                            if self.check_builtin_arity(span, recv_ty, "set_unchecked", 2, arg_list.len(), call) {
+                                let it = self.check_expr(arg_list[0].expr, None);
+                                if !it.is_int() && it != TypeId::ERROR {
+                                    self.diags.error(span, "types.index", "index must be an integer");
+                                }
+                                self.check_expr(arg_list[1].expr, Some(elem_ty));
+                            }
+                            return TypeId::VOID;
+                        }
                         _ => {}
                     }
                 }
@@ -9881,6 +9943,46 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         if self.check_builtin_arity(span, recv_ty, "copy_from", 1, arg_list.len(), call) {
                             self.check_expr(arg_list[0].expr, None);
+                        }
+                        return TypeId::VOID;
+                    }
+                    "get_unchecked" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::GetUnchecked };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`slice.get_unchecked` requires an `unsafe:` block",
+                            );
+                        }
+                        if self.check_builtin_arity(span, recv_ty, "get_unchecked", 1, arg_list.len(), call) {
+                            let it = self.check_expr(arg_list[0].expr, None);
+                            if !it.is_int() && it != TypeId::ERROR {
+                                self.diags.error(span, "types.index", "index must be an integer");
+                            }
+                        }
+                        return elem;
+                    }
+                    "set_unchecked" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::SetUnchecked };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if !is_mut {
+                            self.diags.error(span, "types.slice", "`slice.set_unchecked` requires `mut [T]`");
+                        }
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`slice.set_unchecked` requires an `unsafe:` block",
+                            );
+                        }
+                        if self.check_builtin_arity(span, recv_ty, "set_unchecked", 2, arg_list.len(), call) {
+                            let it = self.check_expr(arg_list[0].expr, None);
+                            if !it.is_int() && it != TypeId::ERROR {
+                                self.diags.error(span, "types.index", "index must be an integer");
+                            }
+                            self.check_expr(arg_list[1].expr, Some(elem));
                         }
                         return TypeId::VOID;
                     }

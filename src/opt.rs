@@ -131,6 +131,8 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
         }
     }
     if cfg.licm && func.blocks.len() >= 3 {
+        pass_loop_bce(func, scratch);
+        debug_verify(func, "loop_bce");
         pass_licm(func, scratch);
         debug_verify(func, "licm");
     }
@@ -145,6 +147,308 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
     if cfg.peephole && func.blocks.len() > 2 {
         pass_jump_thread(func, scratch);
         debug_verify(func, "jump_thread");
+    }
+}
+
+/// Semantics-preserving loop induction-variable bounds-check elimination (O(N)).
+/// For canonical `loop iv in c..end` (c >= 0, step +1), elides `ICmp(Ult, iv, bound)`
+/// when `bound` is provably >= `end`.
+fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) {
+    let nblocks = func.blocks.len();
+    let nvals = func.value_types.len();
+    if nblocks < 3 || nvals == 0 {
+        return;
+    }
+
+    // Map each ValueId -> instruction index in func.insts (u32::MAX if block param).
+    scratch.val_slot.clear();
+    scratch.val_slot.resize(nvals, u32::MAX);
+    for (ii, inst) in func.insts.iter().enumerate() {
+        if inst.dst != ValueId::NONE {
+            scratch.val_slot[inst.dst.0 as usize] = ii as u32;
+        }
+    }
+
+    // Compute min/max predecessor block index per block (for single-entry loop check).
+    scratch.licm_min_pred.clear();
+    scratch.licm_min_pred.resize(nblocks, u32::MAX);
+    scratch.licm_max_pred.clear();
+    scratch.licm_max_pred.resize(nblocks, 0);
+    for (pi, b) in func.blocks.iter().enumerate() {
+        let p = pi as u32;
+        let mut mark = |succ: BlockId| {
+            let s = succ.0 as usize;
+            if s < nblocks {
+                if p < scratch.licm_min_pred[s] {
+                    scratch.licm_min_pred[s] = p;
+                }
+                if p > scratch.licm_max_pred[s] {
+                    scratch.licm_max_pred[s] = p;
+                }
+            }
+        };
+        match b.term {
+            Term::Br { target, .. } => mark(target),
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                mark(then_bb);
+                mark(else_bb);
+            }
+            _ => {}
+        }
+    }
+
+    let op_of = |v: ValueId, val_def: &[u32], insts: &[Inst]| -> Option<Op> {
+        let idx = *val_def.get(v.0 as usize)?;
+        if idx == u32::MAX {
+            None
+        } else {
+            Some(insts[idx as usize].op)
+        }
+    };
+
+    for hdr in 1..nblocks {
+        if func.blocks[hdr].params_len == 0 {
+            continue;
+        }
+        let iv = func.block_param(BlockId(hdr as u32), 0);
+        let Term::BrIf {
+            cond, then_bb, ..
+        } = func.blocks[hdr].term
+        else {
+            continue;
+        };
+        let body_start = then_bb.0 as usize;
+        if body_start <= hdr || body_start >= nblocks {
+            continue;
+        }
+        let Some(Op::ICmp(cmp_cond, lhs, end_v)) = op_of(cond, &scratch.val_slot, &func.insts)
+        else {
+            continue;
+        };
+        if lhs != iv || !matches!(cmp_cond, ICmpCond::Slt | ICmpCond::Ult) {
+            continue;
+        }
+
+        let min_p = scratch.licm_min_pred[hdr];
+        let max_p = scratch.licm_max_pred[hdr] as usize;
+        if min_p == u32::MAX || (min_p as usize) >= hdr || max_p < body_start {
+            continue;
+        }
+        // Validate every edge into `hdr` (all predecessors lie in min_p..=max_p):
+        // - entry edges (p < hdr) pass ConstInt(c >= 0)
+        // - backedges (p >= hdr) pass Add/SAddTrap/UAddTrap(iv, ConstInt(1))
+        let mut has_entry = false;
+        let mut max_back = 0usize;
+        let mut valid_iv = true;
+        for pi in (min_p as usize)..=max_p {
+            let b = &func.blocks[pi];
+            let mut check_edge = |target: BlockId, args: ArgRange| {
+                if target.0 as usize != hdr || !valid_iv {
+                    return;
+                }
+                if args.len == 0 {
+                    valid_iv = false;
+                    return;
+                }
+                let arg0 = func.args[args.start as usize];
+                if pi < hdr {
+                    has_entry = true;
+                    match op_of(arg0, &scratch.val_slot, &func.insts) {
+                        Some(Op::ConstInt(c)) if c >= 0 => {}
+                        _ => valid_iv = false,
+                    }
+                } else {
+                    if pi > max_back {
+                        max_back = pi;
+                    }
+                    let ok = match op_of(arg0, &scratch.val_slot, &func.insts) {
+                        Some(
+                            Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b),
+                        ) => {
+                            (a == iv
+                                && matches!(
+                                    op_of(b, &scratch.val_slot, &func.insts),
+                                    Some(Op::ConstInt(1))
+                                ))
+                                || (b == iv
+                                    && matches!(
+                                        op_of(a, &scratch.val_slot, &func.insts),
+                                        Some(Op::ConstInt(1))
+                                    ))
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        valid_iv = false;
+                    }
+                }
+            };
+            match b.term {
+                Term::Br { target, args } => check_edge(target, args),
+                Term::BrIf {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    check_edge(then_bb, then_args);
+                    check_edge(else_bb, else_args);
+                }
+                _ => {}
+            }
+            if !valid_iv {
+                break;
+            }
+        }
+        if !valid_iv || !has_entry || max_back < body_start {
+            continue;
+        }
+
+        // Single-entry loop region check: every block in body_start..=max_back must only be entered from hdr..=max_back.
+        let mut single_entry = true;
+        for bi in body_start..=max_back {
+            if scratch.licm_min_pred[bi] != u32::MAX
+                && ((scratch.licm_min_pred[bi] as usize) < hdr
+                    || (scratch.licm_max_pred[bi] as usize) > max_back)
+            {
+                single_entry = false;
+                break;
+            }
+        }
+        if !single_entry {
+            continue;
+        }
+
+        let end_const = match op_of(end_v, &scratch.val_slot, &func.insts) {
+            Some(Op::ConstInt(c)) if c >= 0 => Some(c),
+            _ => None,
+        };
+        let end_trunc_src = match op_of(end_v, &scratch.val_slot, &func.insts) {
+            Some(Op::Trunc(src)) => Some(src),
+            _ => None,
+        };
+        // Normalize `Load { ptr, offset }` through up to 4 nested `Add(base, ConstInt(c))` field GEPs.
+        let norm_addr = |mut p: ValueId, mut off: i64, val_def: &[u32], insts: &[Inst]| -> (ValueId, i64) {
+            for _ in 0..4 {
+                match op_of(p, val_def, insts) {
+                    Some(Op::Add(a, b)) => {
+                        if let Some(Op::ConstInt(c)) = op_of(b, val_def, insts) {
+                            p = a;
+                            off = off.wrapping_add(c);
+                        } else if let Some(Op::ConstInt(c)) = op_of(a, val_def, insts) {
+                            p = b;
+                            off = off.wrapping_add(c);
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            (p, off)
+        };
+        let raw_end_load = match op_of(end_v, &scratch.val_slot, &func.insts) {
+            Some(Op::Load { ptr, offset }) => Some(norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts)),
+            Some(Op::Trunc(src)) => match op_of(src, &scratch.val_slot, &func.insts) {
+                Some(Op::Load { ptr, offset }) => Some(norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let end_load = if let Some((lp, lo)) = raw_end_load {
+            let mut safe = true;
+            for bi in hdr..=max_back {
+                for inst in &func.insts[func.blocks[bi].insts_range()] {
+                    match inst.op {
+                        Op::Call { .. }
+                        | Op::CallRuntime { .. }
+                        | Op::Memcpy { .. }
+                        | Op::MemZero { .. } => {
+                            safe = false;
+                            break;
+                        }
+                        Op::Store { ptr, offset, .. }
+                        | Op::VStore { ptr, offset, .. }
+                        | Op::VStreamStore { ptr, offset, .. }
+                        | Op::VTruncStore { ptr, offset, .. } => {
+                            let (sp, so) = norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts);
+                            if sp == lp && (so - lo).abs() < 16 {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !safe {
+                    break;
+                }
+            }
+            if safe { Some((lp, lo)) } else { None }
+        } else {
+            None
+        };
+
+        // Elide proven-in-bounds `ICmp(Ult, iv_ext, bound)` checks in `body_start..=max_back`.
+        for bi in body_start..=max_back {
+            let Term::BrIf {
+                cond: bcond,
+                then_bb: bok,
+                then_args,
+                ..
+            } = func.blocks[bi].term
+            else {
+                continue;
+            };
+            let Some(Op::ICmp(ICmpCond::Ult, idx_v, bound_v)) =
+                op_of(bcond, &scratch.val_slot, &func.insts)
+            else {
+                continue;
+            };
+            let idx_matches = idx_v == iv
+                || matches!(
+                    op_of(idx_v, &scratch.val_slot, &func.insts),
+                    Some(Op::ZExt(s) | Op::SExt(s)) if s == iv
+                );
+            if !idx_matches {
+                continue;
+            }
+            let bound_ok = bound_v == end_v
+                || end_trunc_src == Some(bound_v)
+                || matches!(
+                    op_of(bound_v, &scratch.val_slot, &func.insts),
+                    Some(Op::ZExt(s) | Op::SExt(s)) if s == end_v
+                )
+                || matches!(
+                    (end_const, op_of(bound_v, &scratch.val_slot, &func.insts)),
+                    (Some(e), Some(Op::ConstInt(l))) if l >= 0 && e <= l
+                )
+                || if let Some((lp, lo)) = end_load {
+                    match op_of(bound_v, &scratch.val_slot, &func.insts) {
+                        Some(Op::Load { ptr, offset }) => {
+                            norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts) == (lp, lo)
+                        }
+                        Some(Op::ZExt(s) | Op::SExt(s)) => match op_of(s, &scratch.val_slot, &func.insts) {
+                            Some(Op::Load { ptr, offset }) => {
+                                norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts) == (lp, lo)
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+            if bound_ok {
+                func.blocks[bi].term = Term::Br {
+                    target: bok,
+                    args: then_args,
+                };
+            }
+        }
     }
 }
 

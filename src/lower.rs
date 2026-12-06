@@ -10378,6 +10378,65 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         sp
                     }
+                    VecOp::GetUnchecked => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let i64v = self.coerce_value(iv, TypeId::U64);
+                        let dp = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::Load { ptr: vp, offset: 0 },
+                        );
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let off = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Mul(i64v, eszv));
+                        let ep = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
+                        let sty = self.scalar_ty(elem_ty);
+                        if sty != IrType::Ptr || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_)) {
+                            self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: ep, offset: 0 })
+                        } else {
+                            ep
+                        }
+                    }
+                    VecOp::SetUnchecked => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let i64v = self.coerce_value(iv, TypeId::U64);
+                        let val = self.lower_expr(call_args[1].expr);
+                        let val = self.coerce_value(val, elem_ty);
+                        let dp = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::Load { ptr: vp, offset: 0 },
+                        );
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let off = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Mul(i64v, eszv));
+                        let ep = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
+                        let sty = self.scalar_ty(elem_ty);
+                        if sty != IrType::Ptr || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_)) {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store { ptr: ep, offset: 0, val },
+                            );
+                        } else {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Memcpy { dst: ep, src: val, size: esz as u32 },
+                            );
+                        }
+                        ValueId::NONE
+                    }
                 }
             }
             ResolvedCall::MapMethod {
@@ -10891,6 +10950,67 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     SliceOp::AsPtr => {
                         self.ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: sp, offset: 0 })
+                    }
+                    SliceOp::GetUnchecked => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let i64v = self.coerce_value(iv, TypeId::U64);
+                        let dp = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::Load { ptr: sp, offset: 0 },
+                        );
+                        let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let off = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Mul(i64v, eszv));
+                        let ep = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
+                        let sty = self.scalar_ty(elem_ty);
+                        if sty != IrType::Ptr || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_)) {
+                            self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: ep, offset: 0 })
+                        } else {
+                            ep
+                        }
+                    }
+                    SliceOp::SetUnchecked => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let i64v = self.coerce_value(iv, TypeId::U64);
+                        let val = self.lower_expr(call_args[1].expr);
+                        let val = self.coerce_value(val, elem_ty);
+                        let dp = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::Load { ptr: sp, offset: 0 },
+                        );
+                        let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let off = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Mul(i64v, eszv));
+                        let ep = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
+                        let sty = self.scalar_ty(elem_ty);
+                        if sty != IrType::Ptr || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_)) {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store { ptr: ep, offset: 0, val },
+                            );
+                        } else {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Memcpy { dst: ep, src: val, size: esz as u32 },
+                            );
+                        }
+                        ValueId::NONE
                     }
                     SliceOp::AsBytes => {
                         let dp = self.ir.push_inst(

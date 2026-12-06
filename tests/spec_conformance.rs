@@ -5189,3 +5189,54 @@ fn main() -> i32:
 "#;
     verify_differential_i32(src, 35);
 }
+
+#[test]
+fn test_unchecked_indexing_and_loop_bce() {
+    // 1. Valid get_unchecked / set_unchecked on slice inside unsafe:, plus loop BCE.
+    let src = r#"
+fn sum_slice(s: [i32]) -> i32:
+    mut acc = 0
+    n = s.len as i32
+    loop i in 0..n:
+        acc += s[i]
+    return acc
+
+fn main() -> i32:
+    mut arr: [i32, 8] = [0, 10, 20, 30, 40, 50, 60, 70]
+    mut a = 0
+    mut b = 0
+    unsafe:
+        s = arr.as_mut_slice()
+        s.set_unchecked(2, 99)
+        a = s.get_unchecked(2)
+        s.set_unchecked(3, 1)
+        b = s.get_unchecked(3)
+    return a + b + sum_slice(arr.as_slice())
+"#;
+    // arr = [0, 10, 99, 1, 40, 50, 60, 70] -> sum = 330; a=99, b=1 -> 430
+    verify_differential_i32(src, 430);
+
+    // 2. Rejected outside unsafe: (Vec and slice)
+    expect_error_rule(
+        r#"
+fn main() -> i32:
+    mut v = Vec[i32]()
+    v.push(1)
+    return v.get_unchecked(0)
+"#,
+        "ffi.ptr.quarantine",
+    );
+
+    // 3. set_unchecked rejected on immutable slice
+    expect_error_rule(
+        r#"
+fn bad(s: [i32]):
+    unsafe:
+        s.set_unchecked(0, 1)
+
+fn main():
+    return
+"#,
+        "types.slice",
+    );
+}

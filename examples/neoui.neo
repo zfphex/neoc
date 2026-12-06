@@ -2321,7 +2321,9 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
                 row_off = ty * cols
                 loop tx in tx0..(tx1 + 1):
                     t_idx = row_off + tx
-                    ui.cache.curr_hashes[t_idx] = (ui.cache.curr_hashes[t_idx] ^ h) *% HASH_PRIME
+                    unsafe:
+                        cur_h = ui.cache.curr_hashes.get_unchecked(t_idx)
+                        ui.cache.curr_hashes.set_unchecked(t_idx, (cur_h ^ h) *% HASH_PRIME)
 
     # Step 3: Vectorized dirty-tile detection + 128-bit per-row dirty masks
     force_u8: u8 = if ui.cache.force_full: 1 else: 0
@@ -2341,15 +2343,18 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
         mut hi: u64 = 0
         lo_end = min(cols, 64)
         loop tx in 0..lo_end:
-            if ui.cache.dirty_flags[row_base + tx] != 0:
-                lo = lo | ((1 as u64) << (tx as u64))
+            unsafe:
+                if ui.cache.dirty_flags.get_unchecked(row_base + tx) != 0:
+                    lo = lo | ((1 as u64) << (tx as u64))
         if cols > 64:
             hi_end = min(cols, 128)
             loop tx in 64..hi_end:
-                if ui.cache.dirty_flags[row_base + tx] != 0:
-                    hi = hi | ((1 as u64) << ((tx - 64) as u64))
-        ui.cache.dirty_row_lo[ty] = lo
-        ui.cache.dirty_row_hi[ty] = hi
+                unsafe:
+                    if ui.cache.dirty_flags.get_unchecked(row_base + tx) != 0:
+                        hi = hi | ((1 as u64) << ((tx - 64) as u64))
+        unsafe:
+            ui.cache.dirty_row_lo.set_unchecked(ty, lo)
+            ui.cache.dirty_row_hi.set_unchecked(ty, hi)
         any_dirty = any_dirty | lo | hi
 
     if any_dirty == 0 && cols <= 128:
@@ -2379,19 +2384,23 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
                 hi_w = hi_b - hi_a + 1
                 pm_hi = if hi_b < hi_a: 0 else if hi_w >= 64: 0xFFFFFFFFFFFFFFFF else: (((1 as u64) << (hi_w as u64)) - 1) << (hi_a as u64)
             loop ty in ty0..(ty1 + 1):
-                if cols <= 128 && (ui.cache.dirty_row_lo[ty] & pm_lo) == 0 && (ui.cache.dirty_row_hi[ty] & pm_hi) == 0:
-                    continue
+                unsafe:
+                    if cols <= 128 && (ui.cache.dirty_row_lo.get_unchecked(ty) & pm_lo) == 0 && (ui.cache.dirty_row_hi.get_unchecked(ty) & pm_hi) == 0:
+                        continue
                 row_off = ty * cols
                 loop tx in tx0..(tx1 + 1):
                     t_idx = row_off + tx
-                    if ui.cache.dirty_flags[t_idx] != 0:
-                        ui.cache.bucket_counts[t_idx] += 1
+                    unsafe:
+                        if ui.cache.dirty_flags.get_unchecked(t_idx) != 0:
+                            c = ui.cache.bucket_counts.get_unchecked(t_idx)
+                            ui.cache.bucket_counts.set_unchecked(t_idx, c + 1)
 
     mut total_binned = 0
     loop t in 0..tile_count:
-        ui.cache.bucket_offsets[t] = total_binned
-        total_binned += ui.cache.bucket_counts[t]
-        ui.cache.bucket_counts[t] = 0
+        unsafe:
+            ui.cache.bucket_offsets.set_unchecked(t, total_binned)
+            total_binned += ui.cache.bucket_counts.get_unchecked(t)
+            ui.cache.bucket_counts.set_unchecked(t, 0)
 
     loop (ui.cache.bucket_cmds.len as i32) < total_binned:
         ui.cache.bucket_cmds.push(0)
@@ -2419,15 +2428,18 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
                 hi_w = hi_b - hi_a + 1
                 pm_hi = if hi_b < hi_a: 0 else if hi_w >= 64: 0xFFFFFFFFFFFFFFFF else: (((1 as u64) << (hi_w as u64)) - 1) << (hi_a as u64)
             loop ty in ty0..(ty1 + 1):
-                if cols <= 128 && (ui.cache.dirty_row_lo[ty] & pm_lo) == 0 && (ui.cache.dirty_row_hi[ty] & pm_hi) == 0:
-                    continue
+                unsafe:
+                    if cols <= 128 && (ui.cache.dirty_row_lo.get_unchecked(ty) & pm_lo) == 0 && (ui.cache.dirty_row_hi.get_unchecked(ty) & pm_hi) == 0:
+                        continue
                 row_off = ty * cols
                 loop tx in tx0..(tx1 + 1):
                     t_idx = row_off + tx
-                    if ui.cache.dirty_flags[t_idx] != 0:
-                        pos = ui.cache.bucket_offsets[t_idx] + ui.cache.bucket_counts[t_idx]
-                        ui.cache.bucket_cmds[pos] = tag
-                        ui.cache.bucket_counts[t_idx] += 1
+                    unsafe:
+                        if ui.cache.dirty_flags.get_unchecked(t_idx) != 0:
+                            c = ui.cache.bucket_counts.get_unchecked(t_idx)
+                            pos = ui.cache.bucket_offsets.get_unchecked(t_idx) + c
+                            ui.cache.bucket_cmds.set_unchecked(pos, tag)
+                            ui.cache.bucket_counts.set_unchecked(t_idx, c + 1)
 
     # Step 5: Rasterize dirty tiles strictly in L1 and flush to framebuffer
     return blit_dirty_tiles_buf(fb, fb_w, fb_h, cols, rows, s, bg_color, ui.rects, ui.circles, ui.tris, ui.texts, ui.text_arena.as_slice(), ui.font_renderer, ui.cache)
