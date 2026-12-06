@@ -10194,6 +10194,26 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         ValueId::NONE
                     }
+                    VecOp::Resize => {
+                        let nv = self.lower_expr(call_args[0].expr);
+                        let n64 = self.coerce_value(nv, TypeId::U64);
+                        let fv = self.lower_expr(call_args[1].expr);
+                        let fv = self.coerce_value(fv, elem_ty);
+                        let fp = self.spill_scalar_to_temp(fv, elem_ty);
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let r = self.ir.push_args(&[vp, eszv, n64, fp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecResize,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
                     VecOp::AsSlice => {
                         // NeoVec layout starts with `{ ptr: *mut u8, len: u64 }` — identical to Slice!
                         let slot = self.ir.new_slot(16, 8);

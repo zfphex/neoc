@@ -1,0 +1,145 @@
+# Minimal Safe File & Environment API (`--profile=native`)
+
+enum FileError: i32:
+    NotFound = 1
+    PermissionDenied = 2
+    InvalidUtf8 = 3
+    Io = 4
+
+enum FileMode: i32:
+    Read = 0
+    Write = 1
+    Append = 2
+
+@repr(c)
+@drop(file_close)
+struct File:
+    handle: i64
+
+extern:
+    fn neolang_file_open(path_ptr: Ptr[u8], path_len: i64, mode: i32) -> i64
+    fn neolang_file_close(handle: i64)
+    fn neolang_file_size(handle: i64) -> i64
+    fn neolang_file_read(handle: i64, dst_ptr: Ptr[u8], dst_len: u64) -> i64
+    fn neolang_file_write(handle: i64, src_ptr: Ptr[u8], src_len: u64) -> i64
+    fn neolang_file_exists(path_ptr: Ptr[u8], path_len: i64) -> i32
+    fn neolang_env_get(name_ptr: Ptr[u8], name_len: i64, dst_ptr: Ptr[u8], dst_cap: u64) -> i64
+
+fn file_err(code: i64) -> FileError:
+    return match code:
+        -1: FileError.NotFound
+        -2: FileError.PermissionDenied
+        _: FileError.Io
+
+fn file_open(path: str, mode: FileMode) -> Result[File, FileError]:
+    mut h: i64 = 0
+    unsafe:
+        h = neolang_file_open(path.as_ptr(), path.len as i64, mode as i32)
+    if h <= 0:
+        return Result.Err(file_err(h))
+    return Result.Ok(File(handle: h))
+
+fn file_close(mut f: File):
+    if f.handle > 0:
+        unsafe:
+            neolang_file_close(f.handle)
+        f.handle = 0
+
+fn file_size(f: File) -> Result[u64, FileError]:
+    mut sz: i64 = 0
+    unsafe:
+        sz = neolang_file_size(f.handle)
+    if sz < 0:
+        return Result.Err(file_err(sz))
+    return Result.Ok(sz as u64)
+
+fn file_read(mut f: File, mut buf: mut [u8]) -> Result[u64, FileError]:
+    if buf.len == 0:
+        return Result.Ok(0)
+    mut n: i64 = 0
+    unsafe:
+        n = neolang_file_read(f.handle, buf.as_ptr(), buf.len)
+    if n < 0:
+        return Result.Err(file_err(n))
+    return Result.Ok(n as u64)
+
+fn file_write(mut f: File, data: [u8]) -> Result[u64, FileError]:
+    if data.len == 0:
+        return Result.Ok(0)
+    mut n: i64 = 0
+    unsafe:
+        n = neolang_file_write(f.handle, data.as_ptr(), data.len)
+    if n < 0:
+        return Result.Err(file_err(n))
+    return Result.Ok(n as u64)
+
+fn read_bytes(path: str) -> Result[Vec[u8], FileError]:
+    mut f = file_open(path, FileMode.Read)?
+    sz = f.file_size()?
+    if sz == 0:
+        return Result.Ok(Vec[u8]())
+    mut buf = Vec[u8]()
+    buf.resize(sz, 0)
+    mut pos: u64 = 0
+    loop pos < sz:
+        mut sl = buf.as_mut_slice()
+        n = f.file_read(sl[pos..sz])?
+        if n == 0:
+            break
+        pos += n
+    if pos < sz:
+        buf.resize(pos, 0)
+    return Result.Ok(buf)
+
+fn read_string(path: str) -> Result[String, FileError]:
+    bytes = read_bytes(path)?
+    return match String.from_utf8(bytes):
+        Result.Ok(s): Result.Ok(s)
+        Result.Err(_): Result.Err(FileError.InvalidUtf8)
+
+fn write_bytes(path: str, data: [u8]) -> Result[u64, FileError]:
+    mut f = file_open(path, FileMode.Write)?
+    mut pos: u64 = 0
+    loop pos < data.len:
+        n = f.file_write(data[pos..data.len])?
+        if n == 0:
+            return Result.Err(FileError.Io)
+        pos += n
+    return Result.Ok(pos)
+
+fn write_string(path: str, text: str) -> Result[u64, FileError]:
+    mut f = file_open(path, FileMode.Write)?
+    mut pos: u64 = 0
+    loop pos < text.len:
+        sub = text[pos..text.len]
+        mut n: i64 = 0
+        unsafe:
+            n = neolang_file_write(f.handle, sub.as_ptr(), sub.len)
+        if n < 0:
+            return Result.Err(file_err(n))
+        if n == 0:
+            return Result.Err(FileError.Io)
+        pos += n as u64
+    return Result.Ok(pos)
+
+fn file_exists(path: str) -> bool:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_file_exists(path.as_ptr(), path.len as i64)
+    return ok != 0
+
+fn env_var(name: str) -> Option[String]:
+    mut dummy: [u8, 1] = [0]
+    mut n: i64 = 0
+    unsafe:
+        n = neolang_env_get(name.as_ptr(), name.len as i64, dummy.as_mut_slice().as_ptr(), 0)
+    if n < 0:
+        return Option.None
+    mut buf = Vec[u8]()
+    if n > 0:
+        buf.resize(n as u64, 0)
+        unsafe:
+            neolang_env_get(name.as_ptr(), name.len as i64, buf.as_mut_slice().as_ptr(), n as u64)
+    return match String.from_utf8(buf):
+        Result.Ok(s): Option.Some(s)
+        Result.Err(_): Option.None

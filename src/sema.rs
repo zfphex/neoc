@@ -687,6 +687,7 @@ impl ProgramIndex {
                     VecOp::Len => format!("fn Vec[{t}].len(self) -> u64"),
                     VecOp::Clear => format!("fn Vec[{t}].clear(mut self)"),
                     VecOp::Reserve => format!("fn Vec[{t}].reserve(mut self, cap: u64)"),
+                    VecOp::Resize => format!("fn Vec[{t}].resize(mut self, len: u64, val: {t})"),
                     VecOp::AsSlice => format!("fn Vec[{t}].as_slice(self) -> [{t}]"),
                 })
             }
@@ -3967,6 +3968,7 @@ pub enum VecOp {
     Len,
     Clear,
     Reserve,
+    Resize,
     AsSlice,
 }
 
@@ -9477,7 +9479,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             // Built-in container & slice methods (`Vec`, `Map`, `Region`, `Slice`, `Table`, `Channel`)
             match self.tmeta(recv_ty).kind.clone() {
                 TypeKind::Vec(elem_ty) => {
-                    let is_mut_op = matches!(mname, "push" | "pop" | "clear" | "reserve");
+                    let is_mut_op = matches!(mname, "push" | "pop" | "clear" | "reserve" | "resize");
                     if is_mut_op {
                         if let Some((lid, field)) = self.resolve_place(base) {
                             if !self.out.locals[lid.0 as usize].is_mut {
@@ -9552,6 +9554,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "reserve", 1, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            }
+                            return TypeId::VOID;
+                        }
+                        "resize" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Resize,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "resize", 2, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                                let vt = self.check_expr(arg_list[1].expr, Some(elem_ty));
+                                if !self.types_compatible(vt, elem_ty) {
+                                    let elem_s = self.fmt_ty(elem_ty);
+                                    let got_s = self.fmt_ty(vt);
+                                    self.diags.error(
+                                        arg_list[1].span,
+                                        "types.vec",
+                                        format!("`Vec.resize` fill type mismatch: expected `{elem_s}`, found `{got_s}`"),
+                                    );
+                                }
                             }
                             return TypeId::VOID;
                         }

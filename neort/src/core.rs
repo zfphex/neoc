@@ -130,6 +130,28 @@ pub extern "C" fn rt_vec_clear(v: *mut NeoVec) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_resize(v: *mut NeoVec, elem_size: u64, new_len: u64, val_ptr: *const u8) {
+    unsafe {
+        let old_len = (*v).len;
+        if new_len > old_len {
+            rt_vec_reserve(v, elem_size, new_len);
+            let rv = &mut *v;
+            let esz = elem_size as usize;
+            let add = (new_len - old_len) as usize;
+            if esz == 1 {
+                std::ptr::write_bytes(rv.ptr.add(old_len as usize), *val_ptr, add);
+            } else if esz > 0 {
+                for i in 0..add {
+                    let dst = rv.ptr.add((old_len as usize + i) * esz);
+                    std::ptr::copy_nonoverlapping(val_ptr, dst, esz);
+                }
+            }
+        }
+        (*v).len = new_len;
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_append(dst: *mut NeoVec, src: *const NeoVec, elem_size: u64) {
     unsafe {
         let s = &*src;

@@ -32,6 +32,7 @@ macro_rules! export_rt {
 }
 
 pub mod core;
+pub mod file;
 pub mod font;
 pub mod gpu;
 pub mod window;
@@ -118,6 +119,7 @@ define_runtime_fns! {
     VecPop              => rt_vec_pop,
     VecReserve          => rt_vec_reserve,
     VecClear            => rt_vec_clear,
+    VecResize           => rt_vec_resize,
     VecAppend           => rt_vec_append,
     VecDrop             => rt_vec_drop,
 
@@ -223,6 +225,9 @@ define_runtime_fns! {
 /// Checks built-in `neort` bindings (`window`, `font`, `gpu`, `core`) and OS dynamic libraries (`dlsym`).
 pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
     if let Some(addr) = window::resolve_window_symbol(name) {
+        return Some(addr);
+    }
+    if let Some(addr) = file::resolve_file_symbol(name) {
         return Some(addr);
     }
     if let Some(addr) = font::resolve_font_symbol(name) {
