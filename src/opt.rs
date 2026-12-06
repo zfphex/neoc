@@ -31,6 +31,7 @@ impl Default for CseSlot {
 const CK_NONE: u8 = 0;
 const CK_INT: u8 = 1;
 const CK_FLOAT: u8 = 2;
+const CK_VSPLAT_INT: u8 = 3;
 
 #[derive(Debug)]
 pub struct OptScratch {
@@ -390,7 +391,7 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
 // ---------------------------------------------------------------------------
 
 fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
-    const MAX_HOISTED_SPLATS: usize = 6;
+    const MAX_HOISTED_SPLATS: usize = 8;
     let nblocks = func.blocks.len();
     let nvals = func.value_types.len();
 
@@ -525,6 +526,30 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
             }
         }
         let mut hoisted_splats = 0usize;
+        // Re-hoist invariant instructions that an inner loop already hoisted into a preheader inside `hdr..=bi`.
+        for entry in &mut scratch.licm_hoisted {
+            let p = entry.0 as usize;
+            if p >= hdr && p <= bi {
+                let can_rehoist = match entry.1.op {
+                    Op::ConstInt(_) | Op::ConstFloat(_) => true,
+                    Op::VSplat(s) => {
+                        hoisted_splats < MAX_HOISTED_SPLATS
+                            && scratch.licm_in_loop[s.0 as usize] != epoch
+                    }
+                    _ => false,
+                };
+                if can_rehoist {
+                    if matches!(entry.1.op, Op::VSplat(_)) {
+                        hoisted_splats += 1;
+                    }
+                    if entry.1.dst != ValueId::NONE {
+                        scratch.licm_in_loop[entry.1.dst.0 as usize] = 0;
+                    }
+                    entry.0 = pre as u32;
+                    scratch.licm_pre_has_hoist[pre] = true;
+                }
+            }
+        }
         for lb in hdr..=bi {
             let range = func.blocks[lb].insts_range();
             for ii in range {
@@ -618,6 +643,30 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                     scratch.const_kind[d] = CK_FLOAT;
                     scratch.const_vals[d] = bits;
                     None
+                }
+                Op::VSplat(s) => {
+                    if scratch.const_kind[s.0 as usize] == CK_INT {
+                        scratch.const_kind[d] = CK_VSPLAT_INT;
+                        scratch.const_vals[d] = scratch.const_vals[s.0 as usize];
+                    }
+                    None
+                }
+                Op::VShl(a, b) | Op::VLShr(a, b) | Op::VAShr(a, b) => {
+                    if scratch.const_kind[b.0 as usize] == CK_VSPLAT_INT
+                        && matches!(
+                            ty,
+                            IrType::V128(V128Lane::I16x8 | V128Lane::I32x4 | V128Lane::I64x2)
+                        )
+                    {
+                        let imm = scratch.const_vals[b.0 as usize].min(255) as u8;
+                        Some(match op {
+                            Op::VShl(..) => Op::VShlImm(a, imm),
+                            Op::VLShr(..) => Op::VLShrImm(a, imm),
+                            _ => Op::VAShrImm(a, imm),
+                        })
+                    } else {
+                        None
+                    }
                 }
                 Op::Copy(a) => {
                     let ai = a.0 as usize;
@@ -1741,6 +1790,9 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
         Op::VShl(a, b) => Op::VShl(r(a), r(b)),
         Op::VLShr(a, b) => Op::VLShr(r(a), r(b)),
         Op::VAShr(a, b) => Op::VAShr(r(a), r(b)),
+        Op::VShlImm(a, imm) => Op::VShlImm(r(a), imm),
+        Op::VLShrImm(a, imm) => Op::VLShrImm(r(a), imm),
+        Op::VAShrImm(a, imm) => Op::VAShrImm(r(a), imm),
         Op::VFma(a, b, c) => Op::VFma(r(a), r(b), r(c)),
         Op::VSqrt(a) => Op::VSqrt(r(a)),
         Op::VAbs(a) => Op::VAbs(r(a)),

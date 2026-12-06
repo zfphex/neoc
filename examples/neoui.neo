@@ -2080,6 +2080,19 @@ fn blit_dirty_tiles(
     mut dmg_x1 = 0
     mut dmg_y1 = 0
 
+    f_mode = font_renderer.subpixel_mode
+    f_gamma = font_renderer.gamma_correct
+    f_atlas = font_renderer.atlas.as_slice()
+    inv255: f32 = 1.0 / 255.0
+    mut last_gcol: u32 = 0
+    mut g_fg_a: f32 = 0.0
+    mut g_fg_r: f32 = 0.0
+    mut g_fg_g: f32 = 0.0
+    mut g_fg_b: f32 = 0.0
+    mut g_fr_lin: f32 = 0.0
+    mut g_fg_lin: f32 = 0.0
+    mut g_fb_lin: f32 = 0.0
+
     with win.framebuffer_slice() as fb:
         loop ty in 0..rows:
             if cols <= 128 && cache.dirty_row_lo[ty] == 0 && cache.dirty_row_hi[ty] == 0:
@@ -2111,7 +2124,43 @@ fn blit_dirty_tiles(
                     else if kind == CMD_TRI:
                         raster_tri_tile(tile.as_mut_slice(), tile_x0, tile_y0, tris, p_idx)
                     else:
-                        raster_glyph_tile(tile.as_mut_slice(), tile_x0, tile_y0, glyphs, font_renderer, p_idx)
+                        gvx0 = max(glyphs.vx0[p_idx], tile_x0)
+                        gvy0 = max(glyphs.vy0[p_idx], tile_y0)
+                        gvx1 = min(glyphs.vx1[p_idx], tile_x0 + TILE_W)
+                        gvy1 = min(glyphs.vy1[p_idx], tile_y0 + TILE_H)
+                        if gvx1 > gvx0 && gvy1 > gvy0:
+                            gcol = glyphs.color[p_idx]
+                            if (gcol >> 24) != 0:
+                                if gcol != last_gcol:
+                                    last_gcol = gcol
+                                    g_fg_a = (((gcol >> 24) & 255) as f32) * inv255
+                                    g_fg_r = ((gcol >> 16) & 255) as f32
+                                    g_fg_g = ((gcol >> 8) & 255) as f32
+                                    g_fg_b = (gcol & 255) as f32
+                                    fr_n = g_fg_r * inv255
+                                    fg_n = g_fg_g * inv255
+                                    fb_n = g_fg_b * inv255
+                                    g_fr_lin = fr_n * fr_n
+                                    g_fg_lin = fg_n * fg_n
+                                    g_fb_lin = fb_n * fb_n
+                                g_span = gvx1 - gvx0
+                                g_rows = gvy1 - gvy0
+                                g_tbase = (gvy0 - tile_y0) * TILE_W + (gvx0 - tile_x0)
+                                g_abase = (glyphs.atlas_y[p_idx] + (gvy0 - glyphs.py[p_idx])) * ATLAS_W + (glyphs.atlas_x[p_idx] + (gvx0 - glyphs.px[p_idx]))
+                                if f_gamma:
+                                    if f_mode == SUBPIXEL_RGB:
+                                        blit_glyph_rgb_gamma_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fr_lin, g_fg_lin, g_fb_lin, g_fg_a)
+                                    else if f_mode == SUBPIXEL_BGR:
+                                        blit_glyph_bgr_gamma_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fr_lin, g_fg_lin, g_fb_lin, g_fg_a)
+                                    else:
+                                        blit_glyph_gray_gamma_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fr_lin, g_fg_lin, g_fb_lin, g_fg_a)
+                                else:
+                                    if f_mode == SUBPIXEL_RGB:
+                                        blit_glyph_rgb_srgb_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fg_r, g_fg_g, g_fg_b, g_fg_a)
+                                    else if f_mode == SUBPIXEL_BGR:
+                                        blit_glyph_bgr_srgb_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fg_r, g_fg_g, g_fg_b, g_fg_a)
+                                    else:
+                                        blit_glyph_gray_srgb_simd(tile.as_mut_slice(), g_tbase, TILE_W, f_atlas, g_abase, ATLAS_W, g_span, g_rows, g_fg_r, g_fg_g, g_fg_b, g_fg_a)
 
                 if copy_w == TILE_W:
                     loop ly in 0..copy_h:

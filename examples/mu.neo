@@ -871,7 +871,7 @@ fn main():
         if !ui.window.is_open():
             break
 
-        with ui.flow_down().bg(BODY):
+        with ui.flow_down():
             sb_w = ui.animate_i32(ANIM_SIDEBAR, if app.sidebar_active: 280 else: 56, 0.15, Ease.OutCubic)
             sb_r, right_r = ui.split_h(sb_w)
 
@@ -890,7 +890,7 @@ fn main():
 
             draw_controls(ui, app, queue, songs, con_r)
 
-        ui.draw()
+        ui.draw().bg(BODY)
 
         if app.playing:
             bar_w = ((ui.window.width() as f32) * 0.44 - 120.0).max(80.0)

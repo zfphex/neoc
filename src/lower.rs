@@ -2799,9 +2799,29 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             col_ptrs.push((blid, col_idx, cptr, col_ty));
         }
 
-        let mut slice_ptrs = Vec::with_capacity(plan.slices.len());
+        let mut slice_ptrs: Vec<(LocalId, ExprId, ValueId, TypeId)> =
+            Vec::with_capacity(plan.slices.len());
+        let mut seen_slices: Vec<(LocalId, Option<SymId>, ValueId)> =
+            Vec::with_capacity(plan.slices.len());
         let mut oob_any: Option<ValueId> = None;
         for acc in &plan.slices {
+            // Deduplicate identical (slice_local, offset_ident) accesses (e.g. read-modify-write `fb[off + x]`).
+            let off_key = match acc.offset_expr {
+                None => Some(None),
+                Some(oe) => match &self.ast.exprs[oe.0 as usize].kind {
+                    ExprKind::Ident(sym) => Some(Some(*sym)),
+                    _ => None,
+                },
+            };
+            if let Some(ok) = off_key {
+                if let Some(&(_, _, prev_dptr)) = seen_slices
+                    .iter()
+                    .find(|&&(loc, prev_ok, _)| loc == acc.local && prev_ok == ok)
+                {
+                    slice_ptrs.push((acc.local, acc.idx_expr, prev_dptr, acc.elem_ty));
+                    continue;
+                }
+            }
             let sptr = self.local_vals[acc.local.0 as usize];
             let (base_dptr, slen) = if let Some(arr_len) = acc.array_len {
                 let len_c =
@@ -2878,6 +2898,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             .push_inst(self.cur_bb, IrType::I8, Op::Or(prev, oob)),
                     });
                 }
+            }
+            if let Some(ok) = off_key {
+                seen_slices.push((acc.local, ok, dptr));
             }
             slice_ptrs.push((acc.local, acc.idx_expr, dptr, acc.elem_ty));
         }

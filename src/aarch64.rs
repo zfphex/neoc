@@ -3177,6 +3177,45 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).not_16b(fd, fa);
             store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
+        Op::VShlImm(a, imm) | Op::VLShrImm(a, imm) | Op::VAShrImm(a, imm) => {
+            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            if let IrType::V128(lane) = inst.ty {
+                let sz: u32 = match lane {
+                    V128Lane::I8x16 => 0,
+                    V128Lane::I16x8 => 1,
+                    V128Lane::I32x4 => 2,
+                    V128Lane::I64x2 => 3,
+                    _ => 2,
+                };
+                let arr = ["16b", "8h", "4s", "2d"][sz as usize];
+                let imm5: u32 = 1u32 << sz;
+                e.mov_imm64(S0, imm as u64);
+                e.emit(0x4E00_0C00 | (imm5 << 16) | (S0.enc() << 5) | FS1.enc());
+                asm!(e, "dup {}.{}, {}", FS1.v(), arr, if sz == 3 { S0.x() } else { S0.w() });
+                match inst.op {
+                    Op::VShlImm(..) => {
+                        e.emit(0x6E20_4400 | (sz << 22) | (FS1.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                        asm!(e, "ushl {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, FS1.v(), arr);
+                    }
+                    Op::VLShrImm(..) => {
+                        e.emit(0x6E20_B800 | (sz << 22) | (FS1.enc() << 5) | FS1.enc());
+                        asm!(e, "neg {}.{}, {}.{}", FS1.v(), arr, FS1.v(), arr);
+                        e.emit(0x6E20_4400 | (sz << 22) | (FS1.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                        asm!(e, "ushl {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, FS1.v(), arr);
+                    }
+                    Op::VAShrImm(..) => {
+                        e.emit(0x6E20_B800 | (sz << 22) | (FS1.enc() << 5) | FS1.enc());
+                        asm!(e, "neg {}.{}, {}.{}", FS1.v(), arr, FS1.v(), arr);
+                        e.emit(0x4E20_4400 | (sz << 22) | (FS1.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                        asm!(e, "sshl {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, FS1.v(), arr);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
         Op::VShl(a, b) | Op::VLShr(a, b) | Op::VAShr(a, b) => {
             let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
             let fb = load_v128_reg(loc_of(b), FS1, frame, buf);

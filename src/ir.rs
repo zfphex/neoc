@@ -330,6 +330,10 @@ pub enum Op {
     VShl(ValueId, ValueId),
     VLShr(ValueId, ValueId),
     VAShr(ValueId, ValueId),
+    /// Lane-wise immediate integer shifts (`I16x8`, `I32x4`, `I64x2`) folded from `VSplat(ConstInt)`.
+    VShlImm(ValueId, u8),
+    VLShrImm(ValueId, u8),
+    VAShrImm(ValueId, u8),
     /// Lane-wise fused multiply-add `a * b + c` (`F32x4`, `F64x2`).
     VFma(ValueId, ValueId, ValueId),
     /// Lane-wise square root (`F32x4`, `F64x2`).
@@ -593,6 +597,9 @@ impl IrFunc {
             | Op::VSplat(a)
             | Op::VNeg(a)
             | Op::VNot(a)
+            | Op::VShlImm(a, _)
+            | Op::VLShrImm(a, _)
+            | Op::VAShrImm(a, _)
             | Op::VSqrt(a)
             | Op::VAbs(a)
             | Op::VStep(a)
@@ -2148,6 +2155,52 @@ fn interp_call(
                     Op::VNot(a) => {
                         let la = vecs[a.0 as usize];
                         vecs[inst.dst.0 as usize] = [!la[0], !la[1], !la[2], !la[3]];
+                        0
+                    }
+                    Op::VShlImm(a, imm) | Op::VLShrImm(a, imm) | Op::VAShrImm(a, imm) => {
+                        let la = vecs[a.0 as usize];
+                        let s = imm as u32;
+                        let mut out = [0u32; 4];
+                        match inst.ty {
+                            IrType::V128(V128Lane::I64x2) => {
+                                for k in 0..2 {
+                                    let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
+                                    let r = match inst.op {
+                                        Op::VShlImm(..) => x.wrapping_shl(s),
+                                        Op::VLShrImm(..) => x.wrapping_shr(s),
+                                        _ => (x as i64).wrapping_shr(s) as u64,
+                                    };
+                                    out[k * 2] = r as u32;
+                                    out[k * 2 + 1] = (r >> 32) as u32;
+                                }
+                            }
+                            IrType::V128(V128Lane::I32x4) => {
+                                for k in 0..4 {
+                                    out[k] = match inst.op {
+                                        Op::VShlImm(..) => la[k].wrapping_shl(s),
+                                        Op::VLShrImm(..) => la[k].wrapping_shr(s),
+                                        _ => (la[k] as i32).wrapping_shr(s) as u32,
+                                    };
+                                }
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                for k in 0..4 {
+                                    let mut word = 0u32;
+                                    for h in 0..2 {
+                                        let x = ((la[k] >> (h * 16)) & 0xFFFF) as u16;
+                                        let r = match inst.op {
+                                            Op::VShlImm(..) => x.wrapping_shl(s),
+                                            Op::VLShrImm(..) => x.wrapping_shr(s),
+                                            _ => (x as i16).wrapping_shr(s) as u16,
+                                        };
+                                        word |= (r as u32) << (h * 16);
+                                    }
+                                    out[k] = word;
+                                }
+                            }
+                            _ => {}
+                        }
+                        vecs[inst.dst.0 as usize] = out;
                         0
                     }
                     Op::VShl(a, b) | Op::VLShr(a, b) | Op::VAShr(a, b) => {
