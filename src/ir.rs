@@ -68,6 +68,24 @@ impl V128Lane {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum V256Lane {
+    I32x8,
+    F32x8,
+}
+
+impl V256Lane {
+    #[inline]
+    pub const fn lanes(self) -> usize {
+        8
+    }
+
+    #[inline]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32x8)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VReduceOp {
     Sum,
     Prod,
@@ -89,6 +107,7 @@ pub enum IrType {
     F64,
     Ptr,
     V128(V128Lane),
+    V256(V256Lane),
 }
 
 impl IrType {
@@ -119,6 +138,7 @@ impl IrType {
             Self::I32 | Self::F32 => 4,
             Self::I64 | Self::F64 | Self::Ptr => 8,
             Self::V128(_) => 16,
+            Self::V256(_) => 32,
         }
     }
 }
@@ -296,6 +316,7 @@ pub enum Op {
         aligned: bool,
     },
     /// Store fence for non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64).
+    VZeroUpper,
     StoreFence,
     /// Extracts the sign bit (MSB) of each lane of a `V128` register into a `u32` bitmask.
     VMoveMask(ValueId),
@@ -585,6 +606,7 @@ impl IrFunc {
             | Op::FnAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
+            | Op::VZeroUpper
             | Op::Trap => {}
             Op::Copy(a)
             | Op::Neg(a)
@@ -1724,7 +1746,7 @@ fn interp_call(
                         }
                         0
                     }
-                    Op::StoreFence => 0,
+                    Op::StoreFence | Op::VZeroUpper => 0,
                     Op::VMoveMask(a) => {
                         let la = vecs[a.0 as usize];
                         let mut mask: u32 = 0;

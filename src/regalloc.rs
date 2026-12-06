@@ -170,7 +170,7 @@ impl TargetDesc {
     pub fn reg_class(ty: IrType) -> Option<RegClass> {
         match ty {
             IrType::Void => None,
-            IrType::F32 | IrType::F64 | IrType::V128(_) => Some(RegClass::Fp),
+            IrType::F32 | IrType::F64 | IrType::V128(_) | IrType::V256(_) => Some(RegClass::Fp),
             _ => Some(RegClass::Gp),
         }
     }
@@ -183,6 +183,7 @@ pub struct LiveInterval {
     pub val: ValueId,
     pub cls: RegClass,
     pub crosses_call: bool,
+    pub is_v256: bool,
     pub hint: Option<PReg>,
 }
 
@@ -196,6 +197,7 @@ pub struct RegAllocation {
     pub used_callee_fp: Vec<PReg>,
     pub has_calls: bool,
     pub has_v128: bool,
+    pub has_v256: bool,
     pub max_out_bytes: u32,
 }
 
@@ -208,6 +210,7 @@ impl RegAllocation {
         self.used_callee_fp.clear();
         self.has_calls = false;
         self.has_v128 = false;
+        self.has_v256 = false;
         self.max_out_bytes = 0;
     }
 
@@ -686,6 +689,9 @@ fn compute_liveness(
         if matches!(ty, IrType::V128(_)) {
             out.has_v128 = true;
         }
+        if matches!(ty, IrType::V256(_)) {
+            out.has_v256 = true;
+        }
         let start = scratch.val_start[vi];
         if start == u32::MAX {
             continue;
@@ -713,6 +719,7 @@ fn compute_liveness(
             start,
             end,
             crosses_call,
+            is_v256: matches!(ty, IrType::V256(_)),
             hint: scratch.val_hint[vi],
         });
     }
@@ -787,6 +794,13 @@ fn run_linear_scan(
             } else {
                 None
             };
+            // Windows x64: upper 128 bits of YMM6..YMM15 are volatile across calls.
+            if iv.crosses_call && iv.is_v256 {
+                let slot = out.num_spills;
+                out.num_spills += 1;
+                out.locs[iv.val.0 as usize] = Loc::Spill(slot);
+                continue;
+            }
             let chosen = pick_free_reg(
                 used_mask,
                 iv.crosses_call,
@@ -918,6 +932,12 @@ fn run_reverse_sweep(
                 }
             }
 
+            if iv.crosses_call && iv.is_v256 {
+                let slot = out.num_spills;
+                out.num_spills += 1;
+                out.locs[iv.val.0 as usize] = Loc::Spill(slot);
+                continue;
+            }
             if let Some(reg) = pick_free_reg(
                 used_mask,
                 iv.crosses_call,
@@ -1117,8 +1137,14 @@ pub fn plan_frame_into(
         off += s.size;
     }
 
-    // Spill slots (8 bytes each, or 16 bytes when V128 values are present).
-    let spill_stride = if alloc.has_v128 { 16u32 } else { 8u32 };
+    // Spill slots (8 bytes each, 16 when V128 present, 32 when V256 present).
+    let spill_stride = if alloc.has_v256 {
+        32u32
+    } else if alloc.has_v128 {
+        16u32
+    } else {
+        8u32
+    };
     off = (off + spill_stride - 1) & !(spill_stride - 1);
     let spill_base = off;
     off += (alloc.num_spills as u32) * spill_stride;

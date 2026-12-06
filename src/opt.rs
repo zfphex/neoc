@@ -560,7 +560,7 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
                     }
                     if offset != 0
                         || scratch.slot_block[s] != bi as u32
-                        || matches!(inst.ty, IrType::Void | IrType::V128(_))
+                        || matches!(inst.ty, IrType::Void | IrType::V128(_) | IrType::V256(_))
                     {
                         scratch.slot_eligible[s] = false;
                         remaining_eligible -= 1;
@@ -593,7 +593,7 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
                     }
                     if offset != 0
                         || scratch.slot_block[s] != bi as u32
-                        || matches!(vty, IrType::Void | IrType::V128(_))
+                        || matches!(vty, IrType::Void | IrType::V128(_) | IrType::V256(_))
                     {
                         scratch.slot_eligible[s] = false;
                         remaining_eligible -= 1;
@@ -698,7 +698,7 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
 // ---------------------------------------------------------------------------
 
 fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
-    const MAX_HOISTED_SPLATS: usize = 8;
+    const MAX_HOISTED_SPLATS: usize = 16;
     let nblocks = func.blocks.len();
     let nvals = func.value_types.len();
 
@@ -995,6 +995,7 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         && matches!(
                             ty,
                             IrType::V128(V128Lane::I16x8 | V128Lane::I32x4 | V128Lane::I64x2)
+                                | IrType::V256(V256Lane::I32x8)
                         )
                     {
                         let imm = scratch.const_vals[b.0 as usize].min(255) as u8;
@@ -1829,6 +1830,8 @@ fn cse_ty_bits(ty: IrType) -> u64 {
         IrType::V128(V128Lane::I64x2) => 11,
         IrType::V128(V128Lane::I8x16) => 12,
         IrType::V128(V128Lane::I16x8) => 13,
+        IrType::V256(V256Lane::F32x8) => 14,
+        IrType::V256(V256Lane::I32x8) => 15,
     }
 }
 
@@ -2006,6 +2009,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch) {
                     | Op::VStore { .. }
                     | Op::VStreamStore { .. }
                     | Op::StoreFence
+        | Op::VZeroUpper
                     | Op::VTruncStore { .. }
                     | Op::Memcpy { .. }
                     | Op::MemZero { .. }
@@ -2063,6 +2067,7 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
         | Op::FnAddr(_)
         | Op::CallRet(_)
         | Op::StoreFence
+        | Op::VZeroUpper
         | Op::Trap => op,
         Op::Copy(a) => Op::Copy(r(a)),
         Op::Add(a, b) => Op::Add(r(a), r(b)),
@@ -2297,6 +2302,7 @@ fn clone_callee_op(
         | Op::FnAddr(_)
         | Op::CallRet(_)
         | Op::StoreFence
+        | Op::VZeroUpper
         | Op::Trap => op,
         Op::SlotAddr(s) => Op::SlotAddr(SlotId(s.0 + slot_off)),
         Op::Copy(a) => Op::Copy(m(a)),

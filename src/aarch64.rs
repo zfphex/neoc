@@ -2966,6 +2966,7 @@ fn emit_arm64_inst(
             e.emit(0x6C00_0000 | (imm7 << 15) | (FS1.enc() << 10) | (base.enc() << 5) | fv.enc());
             asm!(e, "stnp d{}, d{}, [{}, #{}]", fv.0, FS1.0, base.name(true), if offset % 8 == 0 && (-512..=504).contains(&offset) { offset } else { 0 });
         }
+        Op::VZeroUpper => {}
         Op::StoreFence => {
             // ARMv8 `stnp` is coherent on the same core without an explicit fence.
         }

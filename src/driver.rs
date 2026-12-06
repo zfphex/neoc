@@ -92,6 +92,11 @@ fn precompile_inline_irs(
             continue;
         }
         let ro_before = rodata.len();
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = opts.target == TargetArch::X86_64 && std::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        scratch.lower.enable_avx2 = use_avx2;
         lower_fn_with_outlining(
             fsrc,
             index,
@@ -731,6 +736,11 @@ fn compile_parallel_chunks(
                             worker_thunks.clear();
                             let thunk_base_id =
                                 WORKER_THUNK_TAG | (chunk.thunk_offsets.len() as u32);
+                            #[cfg(target_arch = "x86_64")]
+                            let use_avx2 = opts.target == TargetArch::X86_64 && std::is_x86_feature_detected!("avx2");
+                            #[cfg(not(target_arch = "x86_64"))]
+                            let use_avx2 = false;
+                            scratch.lower.enable_avx2 = use_avx2;
                             lower_fn_with_outlining(
                                 src,
                                 index_ref,
@@ -1054,6 +1064,11 @@ fn compile_source_single(
             diags.extend(std::mem::take(&mut scratch.diags));
         }
 
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = opts.target == TargetArch::X86_64 && std::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        scratch.lower.enable_avx2 = use_avx2;
         lower_fn_with_outlining(
             src,
             &index,
@@ -1696,6 +1711,11 @@ fn compile_multi_files(
             continue;
         }
 
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = opts.target == TargetArch::X86_64 && std::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        scratch.lower.enable_avx2 = use_avx2;
         lower_fn_with_outlining(
             fsrc,
             &index,
