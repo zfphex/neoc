@@ -229,6 +229,12 @@ pub enum Op {
     // Comparisons (produce I8 0/1)
     ICmp(ICmpCond, ValueId, ValueId),
     FCmp(FCmpCond, ValueId, ValueId),
+    /// Branchless scalar select: `if cond != 0 { a } else { b }` (integer/ptr types).
+    Select {
+        cond: ValueId,
+        a: ValueId,
+        b: ValueId,
+    },
 
     // Conversions
     SExt(ValueId),
@@ -667,7 +673,7 @@ impl IrFunc {
                 f(b);
                 f(c);
             }
-            Op::VSelect { mask, a, b } => {
+            Op::Select { cond: mask, a, b } | Op::VSelect { mask, a, b } => {
                 f(mask);
                 f(a);
                 f(b);
@@ -2061,6 +2067,13 @@ fn interp_call(
                         }
                         vecs[inst.dst.0 as usize] = out;
                         0
+                    }
+                    Op::Select { cond, a, b } => {
+                        if vals[cond.0 as usize] != 0 {
+                            vals[a.0 as usize]
+                        } else {
+                            vals[b.0 as usize]
+                        }
                     }
                     Op::VSelect { mask, a, b } => {
                         let lm = vecs[mask.0 as usize];

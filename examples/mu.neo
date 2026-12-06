@@ -922,7 +922,9 @@ fn main():
     loop ui.window.is_open():
         tick_playback(app, queue, songs, ui.dt)
 
+        mut any_key = false
         loop key in ui.window.pressed_keys():
+            any_key = true
             match key:
                 KeyCode.Escape: ui.window.close()
                 KeyCode.Tab: app.sidebar_active = !app.sidebar_active
@@ -942,26 +944,31 @@ fn main():
         if !ui.window.is_open():
             break
 
-        with ui.flow_down():
-            sb_w = ui.animate_i32(ANIM_SIDEBAR, if app.sidebar_active: 280 else: 56, 0.15, Ease.OutCubic)
-            sb_r, right_r = ui.split_h(sb_w)
+        if ui.input_changed() || app.playing || any_key:
+            with ui.flow_down():
+                sb_w = ui.animate_i32(ANIM_SIDEBAR, if app.sidebar_active: 280 else: 56, 0.15, Ease.OutCubic)
+                sb_r, right_r = ui.split_h(sb_w)
 
-            if sb_w > 168:
-                draw_sidebar(ui, app, artists, sb_r)
-            else:
-                draw_rail(ui, app, sb_r)
+                if sb_w > 168:
+                    draw_sidebar(ui, app, artists, sb_r)
+                else:
+                    draw_rail(ui, app, sb_r)
 
-            body_r, con_r = right_r.split_v(-84)
+                body_r, con_r = right_r.split_v(-84)
 
-            match app.selected_mode:
-                Mode.Library: draw_library(ui, app, queue, artists, albums, songs, body_r)
-                Mode.Queue: draw_queue(ui, app, queue, artists, songs, body_r)
-                Mode.Playlist: draw_placeholder_page(ui, "Playlist", body_r)
-                Mode.Settings: draw_settings_page(ui, body_r)
+                match app.selected_mode:
+                    Mode.Library: draw_library(ui, app, queue, artists, albums, songs, body_r)
+                    Mode.Queue: draw_queue(ui, app, queue, artists, songs, body_r)
+                    Mode.Playlist: draw_placeholder_page(ui, "Playlist", body_r)
+                    Mode.Settings: draw_settings_page(ui, body_r)
 
-            draw_controls(ui, app, queue, songs, con_r)
+                draw_controls(ui, app, queue, songs, con_r)
 
-        ui.draw().bg(BODY)
+            ui.draw().bg(BODY)
+        else:
+            ui.last_rendered = false
+            ui.consec_renders = 0
+            ui.frame_begun = false
 
         if app.playing:
             bar_w = ((ui.win_w as f32) * 0.44 - 120.0).max(80.0)

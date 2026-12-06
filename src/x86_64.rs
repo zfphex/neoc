@@ -442,11 +442,36 @@ impl<'a> X64Enc<'a> {
         self.emit_modrm(0b11, dst.low3(), src.low3());
         asm!(self, "bsr {}, {}", dst.name(is_64), src.name(is_64));
     }
+    pub fn cmove(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
+        self.emit_rex(is_64, dst.hi(), false, src.hi());
+        self.buf.emit_bytes(&[0x0F, 0x44]);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "cmove {}, {}", dst.name(is_64), src.name(is_64));
+    }
     pub fn cmovne(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
         self.emit_rex(is_64, dst.hi(), false, src.hi());
         self.buf.emit_bytes(&[0x0F, 0x45]);
         self.emit_modrm(0b11, dst.low3(), src.low3());
         asm!(self, "cmovne {}, {}", dst.name(is_64), src.name(is_64));
+    }
+    /// VEX.128.66.0F38.W0/W1 A8/A9 /r: `dst = dst * src1 + src2`.
+    pub fn vfmadd213(&mut self, scalar: bool, is_f64: bool, dst: Xmm, src1: Xmm, src2: Xmm) {
+        let r = if dst.hi() { 0u8 } else { 1u8 };
+        let b = if src2.hi() { 0u8 } else { 1u8 };
+        let w = if is_f64 { 1u8 } else { 0u8 };
+        let vvvv = (!src1.0) & 0x0F;
+        self.buf.emit_u8(0xC4);
+        self.buf.emit_u8((r << 7) | (1 << 6) | (b << 5) | 0x02);
+        self.buf.emit_u8((w << 7) | (vvvv << 3) | 0x01);
+        self.buf.emit_u8(if scalar { 0xA9 } else { 0xA8 });
+        self.emit_modrm(0b11, dst.low3(), src2.low3());
+        let mnem = match (scalar, is_f64) {
+            (false, false) => "vfmadd213ps",
+            (false, true) => "vfmadd213pd",
+            (true, false) => "vfmadd213ss",
+            (true, true) => "vfmadd213sd",
+        };
+        asm!(self, "{} {}, {}, {}", mnem, dst.name(), src1.name(), src2.name());
     }
     pub fn popcnt(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
         self.buf.emit_u8(0xF3);
@@ -2884,41 +2909,62 @@ fn emit_x64_inst(
         }
         Op::VFma(a, b, c) => {
             let is_f64 = matches!(inst.ty, IrType::V128(V128Lane::F64x2));
+            #[cfg(target_arch = "x86_64")]
+            let use_fma = std::is_x86_feature_detected!("fma")
+                && (!matches!(alloc.loc(b), Loc::Spill(_))
+                    || !matches!(alloc.loc(c), Loc::Spill(_)));
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_fma = false;
             let xa = x64_load_v128(alloc.loc(a), XFS0, frame, buf);
-            let xb = x64_load_v128(alloc.loc(b), XFS1, frame, buf);
-            {
-                let mut e = X64Enc::new(buf);
+            if use_fma {
                 if xa != XFS0 {
-                    e.movaps(XFS0, xa);
+                    X64Enc::new(buf).movaps(XFS0, xa);
                 }
+                let xb = x64_load_v128(alloc.loc(b), XFS1, frame, buf);
+                let xc = x64_load_v128(alloc.loc(c), XFS1, frame, buf);
+                let xd = x64_dst_fp(dst_loc, XFS0);
+                let mut e = X64Enc::new(buf);
+                e.vfmadd213(false, is_f64, XFS0, xb, xc);
+                if xd != XFS0 {
+                    e.movaps(xd, XFS0);
+                }
+                x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+            } else {
+                let xb = x64_load_v128(alloc.loc(b), XFS1, frame, buf);
+                {
+                    let mut e = X64Enc::new(buf);
+                    if xa != XFS0 {
+                        e.movaps(XFS0, xa);
+                    }
+                    if is_f64 {
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, XFS0.hi(), false, xb.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0x59);
+                        e.emit_modrm(0b11, XFS0.low3(), xb.low3());
+                        asm!(e, "mulpd {}, {}", XFS0.name(), xb.name());
+                    } else {
+                        e.mulps(XFS0, xb);
+                    }
+                }
+                let xc = x64_load_v128(alloc.loc(c), XFS1, frame, buf);
+                let xd = x64_dst_fp(dst_loc, XFS0);
+                let mut e = X64Enc::new(buf);
                 if is_f64 {
                     e.buf.emit_u8(0x66);
-                    e.emit_rex(false, XFS0.hi(), false, xb.hi());
+                    e.emit_rex(false, XFS0.hi(), false, xc.hi());
                     e.buf.emit_u8(0x0F);
-                    e.buf.emit_u8(0x59);
-                    e.emit_modrm(0b11, XFS0.low3(), xb.low3());
-                    asm!(e, "mulpd {}, {}", XFS0.name(), xb.name());
+                    e.buf.emit_u8(0x58);
+                    e.emit_modrm(0b11, XFS0.low3(), xc.low3());
+                    asm!(e, "addpd {}, {}", XFS0.name(), xc.name());
                 } else {
-                    e.mulps(XFS0, xb);
+                    e.addps(XFS0, xc);
                 }
+                if xd != XFS0 {
+                    e.movaps(xd, XFS0);
+                }
+                x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
             }
-            let xc = x64_load_v128(alloc.loc(c), XFS1, frame, buf);
-            let xd = x64_dst_fp(dst_loc, XFS0);
-            let mut e = X64Enc::new(buf);
-            if is_f64 {
-                e.buf.emit_u8(0x66);
-                e.emit_rex(false, XFS0.hi(), false, xc.hi());
-                e.buf.emit_u8(0x0F);
-                e.buf.emit_u8(0x58);
-                e.emit_modrm(0b11, XFS0.low3(), xc.low3());
-                asm!(e, "addpd {}, {}", XFS0.name(), xc.name());
-            } else {
-                e.addps(XFS0, xc);
-            }
-            if xd != XFS0 {
-                e.movaps(xd, XFS0);
-            }
-            x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
         }
         Op::VSqrt(a) => {
             let xa = x64_load_v128(alloc.loc(a), XFS1, frame, buf);
@@ -3332,6 +3378,28 @@ fn emit_x64_inst(
             }
             x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
         }
+        Op::Select { cond, a, b } => {
+            let is_64 = matches!(inst.ty, IrType::I64 | IrType::Ptr);
+            let rc = x64_load_gp(alloc.loc(cond), XS0, false, frame, buf);
+            X64Enc::new(buf).test(false, rc, rc);
+            let rb = x64_load_gp(alloc.loc(b), XS0, is_64, frame, buf);
+            let ra = x64_load_gp(alloc.loc(a), XS1, is_64, frame, buf);
+            let rd = x64_dst_gp(dst_loc, XS0);
+            {
+                let mut e = X64Enc::new(buf);
+                if rd == ra {
+                    if rd != rb {
+                        e.cmove(is_64, rd, rb);
+                    }
+                } else {
+                    if rd != rb {
+                        e.mov(is_64, rd, rb);
+                    }
+                    e.cmovne(is_64, rd, ra);
+                }
+            }
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::VSelect { mask, a, b } => {
             // dst = ((a ^ b) & mask) ^ b  (safe for all reg/spill/aliasing combinations)
             let xa = x64_load_v128(alloc.loc(a), XFS0, frame, buf);
@@ -3534,23 +3602,44 @@ fn emit_x64_inst(
         }
         Op::FFma(a, b, c) => {
             let is_f64 = inst.ty == IrType::F64;
+            #[cfg(target_arch = "x86_64")]
+            let use_fma = std::is_x86_feature_detected!("fma")
+                && (!matches!(alloc.loc(b), Loc::Spill(_))
+                    || !matches!(alloc.loc(c), Loc::Spill(_)));
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_fma = false;
             let xa = x64_load_fp(alloc.loc(a), XFS0, is_f64, frame, buf);
-            let xb = x64_load_fp(alloc.loc(b), XFS1, is_f64, frame, buf);
-            {
-                let mut e = X64Enc::new(buf);
+            if use_fma {
                 if xa != XFS0 {
-                    e.movfp(is_f64, XFS0, xa);
+                    X64Enc::new(buf).movfp(is_f64, XFS0, xa);
                 }
-                e.mulfp(is_f64, XFS0, xb);
+                let xb = x64_load_fp(alloc.loc(b), XFS1, is_f64, frame, buf);
+                let xc = x64_load_fp(alloc.loc(c), XFS1, is_f64, frame, buf);
+                let xd = x64_dst_fp(dst_loc, XFS0);
+                let mut e = X64Enc::new(buf);
+                e.vfmadd213(true, is_f64, XFS0, xb, xc);
+                if xd != XFS0 {
+                    e.movfp(is_f64, xd, XFS0);
+                }
+                x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
+            } else {
+                let xb = x64_load_fp(alloc.loc(b), XFS1, is_f64, frame, buf);
+                {
+                    let mut e = X64Enc::new(buf);
+                    if xa != XFS0 {
+                        e.movfp(is_f64, XFS0, xa);
+                    }
+                    e.mulfp(is_f64, XFS0, xb);
+                }
+                let xc = x64_load_fp(alloc.loc(c), XFS1, is_f64, frame, buf);
+                let xd = x64_dst_fp(dst_loc, XFS0);
+                let mut e = X64Enc::new(buf);
+                e.addfp(is_f64, XFS0, xc);
+                if xd != XFS0 {
+                    e.movfp(is_f64, xd, XFS0);
+                }
+                x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
             }
-            let xc = x64_load_fp(alloc.loc(c), XFS1, is_f64, frame, buf);
-            let xd = x64_dst_fp(dst_loc, XFS0);
-            let mut e = X64Enc::new(buf);
-            e.addfp(is_f64, XFS0, xc);
-            if xd != XFS0 {
-                e.movfp(is_f64, xd, XFS0);
-            }
-            x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
         }
         Op::FloatCast(a) => {
             let src_f64 = func.val_ty(a) == IrType::F64;

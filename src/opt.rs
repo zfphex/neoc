@@ -2157,6 +2157,11 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
         Op::VSSubSat(a, b) => Op::VSSubSat(r(a), r(b)),
         Op::VEq(a, b) => Op::VEq(r(a), r(b)),
         Op::VCmp(c, a, b) => Op::VCmp(c, r(a), r(b)),
+        Op::Select { cond, a, b } => Op::Select {
+            cond: r(cond),
+            a: r(a),
+            b: r(b),
+        },
         Op::VSelect { mask, a, b } => Op::VSelect {
             mask: r(mask),
             a: r(a),
@@ -2386,6 +2391,11 @@ fn clone_callee_op(
         Op::VUSubSat(a, b) => Op::VUSubSat(m(a), m(b)),
         Op::VSSubSat(a, b) => Op::VSSubSat(m(a), m(b)),
         Op::VEq(a, b) => Op::VEq(m(a), m(b)),
+        Op::Select { cond, a, b } => Op::Select {
+            cond: m(cond),
+            a: m(a),
+            b: m(b),
+        },
         Op::VSelect { mask, a, b } => Op::VSelect {
             mask: m(mask),
             a: m(a),

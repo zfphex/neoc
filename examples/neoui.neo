@@ -304,17 +304,7 @@ struct AnimSlot:
 # 2. Homogeneous POD Primitive Tables (Pure SIMD SoA)
 # ------------------------------------------------------------------------------
 
-struct RectCmd:
-    x0: f32 = 0.0
-    y0: f32 = 0.0
-    x1: f32 = 0.0
-    y1: f32 = 0.0
-    cx0: f32 = 0.0
-    cy0: f32 = 0.0
-    cx1: f32 = 10000.0
-    cy1: f32 = 10000.0
-    color: u32 = 0
-    grad_angle: f32 = 0.0
+struct GradCmd:
     stop_count: u8 = 0
     s0_pos: f32 = 0.0
     s1_pos: f32 = 1.0
@@ -326,6 +316,18 @@ struct RectCmd:
     s2_col: u32 = 0
     s3_col: u32 = 0
     s4_col: u32 = 0
+
+struct RectCmd:
+    x0: f32 = 0.0
+    y0: f32 = 0.0
+    x1: f32 = 0.0
+    y1: f32 = 0.0
+    cx0: f32 = 0.0
+    cy0: f32 = 0.0
+    cx1: f32 = 10000.0
+    cy1: f32 = 10000.0
+    color: u32 = 0
+    grad_idx: i32 = -1
     radius: f32 = 0.0
     border_thickness: f32 = 0.0
     border_color: u32 = 0
@@ -417,6 +419,7 @@ struct Ui:
     window: Window
     cache: RenderCache
     rects: Table[RectCmd]
+    grads: Vec[GradCmd]
     circles: Table[CircleCmd]
     tris: Table[TriCmd]
     texts: Table[TextRunCmd]
@@ -437,7 +440,16 @@ struct Ui:
     last_time: f64 = 0.0
     frame_begun: bool = false
     last_rendered: bool = false
+    consec_renders: i32 = 0
     vsync: bool = true
+    had_frame: bool = false
+    input_dirty: bool = true
+    prev_animating: bool = false
+    prev_had_action: bool = false
+    prev_mx: f32 = -10000.0
+    prev_my: f32 = -10000.0
+    prev_w: i32 = 0
+    prev_h: i32 = 0
     mouse_x: f32 = 0.0
     mouse_y: f32 = 0.0
     mouse_down: bool = false
@@ -485,6 +497,7 @@ fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         window: win,
         cache: render_cache_create(0),
         rects: Table[RectCmd](cap: 256),
+        grads: Vec[GradCmd](),
         circles: Table[CircleCmd](cap: 64),
         tris: Table[TriCmd](cap: 64),
         texts: Table[TextRunCmd](cap: 256),
@@ -631,6 +644,7 @@ fn measure_text_height(ui: Ui, px_size: f32) -> f32:
 
 fn ui_begin(mut ui: Ui, win_w: i32, win_h: i32, mx: f32, my: f32, m_down: bool, m_pressed: bool, s_dy: i32, dt: f32, now: f64):
     ui.rects.clear()
+    ui.grads.clear()
     ui.circles.clear()
     ui.tris.clear()
     ui.texts.clear()
@@ -644,12 +658,20 @@ fn ui_begin(mut ui: Ui, win_w: i32, win_h: i32, mx: f32, my: f32, m_down: bool, 
     ui.win_h = win_h
     ui.dt = dt
     ui.time = now
+    ui.prev_animating = ui.animating
     ui.animating = false
     ui.last = State(..default)
     ui.last_scroll = ScrollState(..default)
 
     ui.mouse_released = ui.prev_mouse_down && !m_down
+    ui.input_dirty = !ui.had_frame || ui.prev_animating || ui.prev_had_action || ui.cache.force_full || win_w != ui.prev_w || win_h != ui.prev_h || mx != ui.prev_mx || my != ui.prev_my || m_down != ui.prev_mouse_down || m_pressed || ui.mouse_released || s_dy != 0
+    ui.prev_had_action = m_pressed || ui.mouse_released || s_dy != 0
+    ui.prev_w = win_w
+    ui.prev_h = win_h
+    ui.prev_mx = mx
+    ui.prev_my = my
     ui.prev_mouse_down = m_down
+    ui.had_frame = true
     ui.mouse_x = mx
     ui.mouse_y = my
     ui.mouse_down = m_down
@@ -1410,13 +1432,17 @@ fn circle(mut ui: Ui) -> State:
 fn paint_gradient_v3(mut ui: Ui, r: Rect, c0: u32, p0: f32, c1: u32, p1: f32, c2: u32, p2: f32):
     z = current_depth(ui)
     c = current_clip(ui)
-    r_idx = ui.rects.push(RectCmd(
-        x0: r.x as f32, y0: r.y as f32, x1: (r.x + r.w) as f32, y1: (r.y + r.h) as f32,
-        cx0: c.x0, cy0: c.y0, cx1: -c.nx1, cy1: -c.ny1,
-        grad_angle: 180.0,
+    g_idx = ui.grads.len as i32
+    ui.grads.push(GradCmd(
         stop_count: 3,
         s0_pos: p0, s1_pos: p1, s2_pos: p2,
         s0_col: c0, s1_col: c1, s2_col: c2,
+        ..default
+    ))
+    r_idx = ui.rects.push(RectCmd(
+        x0: r.x as f32, y0: r.y as f32, x1: (r.x + r.w) as f32, y1: (r.y + r.h) as f32,
+        cx0: c.x0, cy0: c.y0, cx1: -c.nx1, cy1: -c.ny1,
+        grad_idx: g_idx,
         ..default
     ))
     emit_draw_cmd(ui, (CMD_RECT << 30) | r_idx, z)
@@ -1424,13 +1450,17 @@ fn paint_gradient_v3(mut ui: Ui, r: Rect, c0: u32, p0: f32, c1: u32, p1: f32, c2
 fn paint_gradient_v5(mut ui: Ui, r: Rect, c0: u32, p0: f32, c1: u32, p1: f32, c2: u32, p2: f32, c3: u32, p3: f32, c4: u32, p4: f32):
     z = current_depth(ui)
     c = current_clip(ui)
-    r_idx = ui.rects.push(RectCmd(
-        x0: r.x as f32, y0: r.y as f32, x1: (r.x + r.w) as f32, y1: (r.y + r.h) as f32,
-        cx0: c.x0, cy0: c.y0, cx1: -c.nx1, cy1: -c.ny1,
-        grad_angle: 180.0,
+    g_idx = ui.grads.len as i32
+    ui.grads.push(GradCmd(
         stop_count: 5,
         s0_pos: p0, s1_pos: p1, s2_pos: p2, s3_pos: p3, s4_pos: p4,
         s0_col: c0, s1_col: c1, s2_col: c2, s3_col: c3, s4_col: c4,
+        ..default
+    ))
+    r_idx = ui.rects.push(RectCmd(
+        x0: r.x as f32, y0: r.y as f32, x1: (r.x + r.w) as f32, y1: (r.y + r.h) as f32,
+        cx0: c.x0, cy0: c.y0, cx1: -c.nx1, cy1: -c.ny1,
+        grad_idx: g_idx,
         ..default
     ))
     emit_draw_cmd(ui, (CMD_RECT << 30) | r_idx, z)
@@ -1547,7 +1577,7 @@ fn prep_rects_simd(mut rects: Table[RectCmd], scale: f32, fb_w: i32, fb_h: i32):
         rects.pborder[i] = rects.border_thickness[i] * scale
         col_a = (rects.color[i] >> 24) & (0xFF as u32)
         b_a = (rects.border_color[i] >> 24) & (0xFF as u32)
-        vis = col_a != (0 as u32) || rects.stop_count[i] > (0 as u8) || (rects.border_thickness[i] > 0.0 && b_a != (0 as u32))
+        vis = col_a != (0 as u32) || rects.grad_idx[i] >= 0 || (rects.border_thickness[i] > 0.0 && b_a != (0 as u32))
         x0 = max(0.0, max(rx0, rects.cx0[i]) * scale)
         y0 = max(0.0, max(ry0, rects.cy0[i]) * scale)
         x1 = min(fw, min(rx1, rects.cx1[i]) * scale)
@@ -1663,7 +1693,6 @@ fn prep_texts_simd(mut texts: Table[TextRunCmd], scale: f32, fb_w: i32, fb_h: i3
 # 11. L1 Tile Rasterization Kernels (Alpha-Aware SIMD)
 # ------------------------------------------------------------------------------
 
-@inline
 fn tile_fill_span(mut tile: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32):
     a = color_alpha(col)
     if a == 0 || x1 <= x0:
@@ -1684,28 +1713,28 @@ fn tile_fill_span(mut tile: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32)
         simd loop x in (0 as i32)..span_len:
             tile[base + x] = blend_u32_fast(col, tile[base + x], a256)
 
-fn sample_grad(rects: Table[RectCmd], idx: i32, t: f32) -> u32:
-    sc = rects.stop_count[idx] as i32
-    p0 = rects.s0_pos[idx]
-    p1 = rects.s1_pos[idx]
+fn sample_grad(g: GradCmd, t: f32) -> u32:
+    sc = g.stop_count as i32
+    p0 = g.s0_pos
+    p1 = g.s1_pos
     if t <= p0:
-        return rects.s0_col[idx]
+        return g.s0_col
     if t <= p1 || sc <= 2:
         f = if p1 > p0: ((t - p0) / (p1 - p0)).clamp(0.0, 1.0) else: 1.0
-        return blend_color_rgba(rects.s1_col[idx], rects.s0_col[idx], f)
-    p2 = rects.s2_pos[idx]
+        return blend_color_rgba(g.s1_col, g.s0_col, f)
+    p2 = g.s2_pos
     if t <= p2 || sc <= 3:
         f = if p2 > p1: ((t - p1) / (p2 - p1)).clamp(0.0, 1.0) else: 1.0
-        return blend_color_rgba(rects.s2_col[idx], rects.s1_col[idx], f)
-    p3 = rects.s3_pos[idx]
+        return blend_color_rgba(g.s2_col, g.s1_col, f)
+    p3 = g.s3_pos
     if t <= p3 || sc <= 4:
         f = if p3 > p2: ((t - p2) / (p3 - p2)).clamp(0.0, 1.0) else: 1.0
-        return blend_color_rgba(rects.s3_col[idx], rects.s2_col[idx], f)
-    p4 = rects.s4_pos[idx]
+        return blend_color_rgba(g.s3_col, g.s2_col, f)
+    p4 = g.s4_pos
     f = if p4 > p3: ((t - p3) / (p4 - p3)).clamp(0.0, 1.0) else: 1.0
-    return blend_color_rgba(rects.s4_col[idx], rects.s3_col[idx], f)
+    return blend_color_rgba(g.s4_col, g.s3_col, f)
 
-fn raster_rect_tile(mut tile: mut [u32], tx0: i32, ty0: i32, rects: Table[RectCmd], idx: i32):
+fn raster_rect_tile(mut tile: mut [u32], tx0: i32, ty0: i32, rects: Table[RectCmd], grads: [GradCmd], idx: i32):
     vx0 = max(rects.vx0[idx], tx0)
     vy0 = max(rects.vy0[idx], ty0)
     vx1 = min(rects.vx1[idx], tx0 + TILE_W)
@@ -1723,11 +1752,13 @@ fn raster_rect_tile(mut tile: mut [u32], tx0: i32, ty0: i32, rects: Table[RectCm
     px1 = rects.px1[idx]
     py1 = rects.py1[idx]
 
-    if rects.stop_count[idx] > 0:
+    g_idx = rects.grad_idx[idx]
+    if g_idx >= 0:
+        g = grads[g_idx]
         bh = max(1.0, (py1 - py0) as f32)
         loop ly in ly0..ly1:
             t = ((((ty0 + ly) - py0) as f32) / bh).clamp(0.0, 1.0)
-            c = sample_grad(rects, idx, t)
+            c = sample_grad(g, t)
             tile_fill_span(tile, ly * TILE_W, lx0, lx1, c)
     else if color_alpha(col) > 0:
         col_a = color_alpha(col)
@@ -2127,6 +2158,7 @@ fn blit_dirty_tiles_buf(
     win_scale: f32,
     bg_color: u32,
     rects: Table[RectCmd],
+    grads: [GradCmd],
     circles: Table[CircleCmd],
     tris: Table[TriCmd],
     texts: Table[TextRunCmd],
@@ -2172,7 +2204,7 @@ fn blit_dirty_tiles_buf(
                 stag = cache.bucket_cmds[scan]
                 if (stag >> 30) == CMD_RECT:
                     sp = (stag & CMD_IDX_MASK) as i32
-                    if rects.stop_count[sp] == 0 && rects.pradius[sp] <= 0.0 && rects.pborder[sp] <= 0.0 && (rects.color[sp] >> 24) == 255:
+                    if rects.grad_idx[sp] < 0 && rects.pradius[sp] <= 0.0 && rects.pborder[sp] <= 0.0 && (rects.color[sp] >> 24) == 255:
                         if rects.vx0[sp] <= tile_x0 && rects.vy0[sp] <= tile_y0 && rects.vx1[sp] >= tile_x1 && rects.vy1[sp] >= tile_y1:
                             fill_col = rects.color[sp]
                             start_bi = scan + 1
@@ -2188,7 +2220,7 @@ fn blit_dirty_tiles_buf(
                 kind = tag >> 30
                 p_idx = (tag & CMD_IDX_MASK) as i32
                 if kind == CMD_RECT:
-                    raster_rect_tile(tile.as_mut_slice(), tile_x0, tile_y0, rects, p_idx)
+                    raster_rect_tile(tile.as_mut_slice(), tile_x0, tile_y0, rects, grads, p_idx)
                 else if kind == CMD_CIRCLE:
                     raster_circle_tile(tile.as_mut_slice(), tile_x0, tile_y0, circles, p_idx)
                 else if kind == CMD_TRI:
@@ -2263,9 +2295,27 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
         font_cfg_hash = font_cfg_hash | 8
     font_cfg_hash = (font_cfg_hash ^ ((ui.font_renderer.contrast * 1000.0) as u32) ^ (ui.font_renderer.atlas_gen as u32)) *% HASH_PRIME
 
+    r_vx0 = ui.rects.vx0.as_slice()
+    r_vy0 = ui.rects.vy0.as_slice()
+    r_vx1 = ui.rects.vx1.as_slice()
+    r_vy1 = ui.rects.vy1.as_slice()
+    r_col = ui.rects.color.as_slice()
+    r_bcol = ui.rects.border_color.as_slice()
+    r_prad = ui.rects.pradius.as_slice()
+    r_gidx = ui.rects.grad_idx.as_slice()
+    t_vx0 = ui.texts.vx0.as_slice()
+    t_vy0 = ui.texts.vy0.as_slice()
+    t_vx1 = ui.texts.vx1.as_slice()
+    t_vy1 = ui.texts.vy1.as_slice()
+    t_col = ui.texts.color.as_slice()
+    t_shash = ui.texts.str_hash.as_slice()
+    t_pxsz = ui.texts.px_size.as_slice()
+    t_x = ui.texts.x.as_slice()
+    t_y = ui.texts.y.as_slice()
+
     cmd_count = ui.draw_cmds.len as i32
     loop ci in 0..cmd_count:
-        tag = if use_sorted: ui.cache.sorted_cmds[ci] else: ui.draw_cmds[ci]
+        tag = unsafe: if use_sorted: ui.cache.sorted_cmds.get_unchecked(ci) else: ui.draw_cmds.get_unchecked(ci)
         kind = tag >> 30
         idx = (tag & CMD_IDX_MASK) as i32
         mut vx0 = 0
@@ -2274,15 +2324,18 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
         mut vy1 = 0
         mut h: u32 = 0x811C9DC5
         if kind == CMD_RECT:
-            vx0 = ui.rects.vx0[idx]
-            vy0 = ui.rects.vy0[idx]
-            vx1 = ui.rects.vx1[idx]
-            vy1 = ui.rects.vy1[idx]
-            h = (h ^ ui.rects.color[idx]) *% HASH_PRIME
-            h = (h ^ ui.rects.border_color[idx]) *% HASH_PRIME
-            h = (h ^ (ui.rects.pradius[idx] as u32)) *% HASH_PRIME
-            if ui.rects.stop_count[idx] > 0:
-                h = (h ^ ui.rects.s0_col[idx] ^ ui.rects.s2_col[idx]) *% HASH_PRIME
+            unsafe:
+                vx0 = r_vx0.get_unchecked(idx)
+                vy0 = r_vy0.get_unchecked(idx)
+                vx1 = r_vx1.get_unchecked(idx)
+                vy1 = r_vy1.get_unchecked(idx)
+                h = (h ^ r_col.get_unchecked(idx)) *% HASH_PRIME
+                h = (h ^ r_bcol.get_unchecked(idx)) *% HASH_PRIME
+                h = (h ^ (r_prad.get_unchecked(idx) as u32)) *% HASH_PRIME
+                g_idx = r_gidx.get_unchecked(idx)
+                if g_idx >= 0:
+                    g = ui.grads.get_unchecked(g_idx)
+                    h = (h ^ g.s0_col ^ g.s2_col) *% HASH_PRIME
         else if kind == CMD_CIRCLE:
             vx0 = ui.circles.vx0[idx]
             vy0 = ui.circles.vy0[idx]
@@ -2297,16 +2350,17 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
             vy1 = ui.tris.vy1[idx]
             h = (h ^ ui.tris.color[idx]) *% HASH_PRIME
         else:
-            vx0 = ui.texts.vx0[idx]
-            vy0 = ui.texts.vy0[idx]
-            vx1 = ui.texts.vx1[idx]
-            vy1 = ui.texts.vy1[idx]
-            h = (h ^ ui.texts.color[idx]) *% HASH_PRIME
-            h = (h ^ ui.texts.str_hash[idx]) *% HASH_PRIME
-            h = (h ^ ((ui.texts.px_size[idx] * 16.0) as u32)) *% HASH_PRIME
-            h = (h ^ ((ui.texts.x[idx] * 16.0) as u32)) *% HASH_PRIME
-            h = (h ^ ((ui.texts.y[idx] * 16.0) as u32)) *% HASH_PRIME
-            h = (h ^ font_cfg_hash) *% HASH_PRIME
+            unsafe:
+                vx0 = t_vx0.get_unchecked(idx)
+                vy0 = t_vy0.get_unchecked(idx)
+                vx1 = t_vx1.get_unchecked(idx)
+                vy1 = t_vy1.get_unchecked(idx)
+                h = (h ^ t_col.get_unchecked(idx)) *% HASH_PRIME
+                h = (h ^ t_shash.get_unchecked(idx)) *% HASH_PRIME
+                h = (h ^ ((t_pxsz.get_unchecked(idx) * 16.0) as u32)) *% HASH_PRIME
+                h = (h ^ ((t_x.get_unchecked(idx) * 16.0) as u32)) *% HASH_PRIME
+                h = (h ^ ((t_y.get_unchecked(idx) * 16.0) as u32)) *% HASH_PRIME
+                h = (h ^ font_cfg_hash) *% HASH_PRIME
 
         if vx1 > vx0 && vy1 > vy0:
             h = (h ^ (vx0 as u32)) *% HASH_PRIME
@@ -2362,13 +2416,13 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
 
     # Step 4: Dirty-tile binning
     loop ci in 0..cmd_count:
-        tag = if use_sorted: ui.cache.sorted_cmds[ci] else: ui.draw_cmds[ci]
+        tag = unsafe: if use_sorted: ui.cache.sorted_cmds.get_unchecked(ci) else: ui.draw_cmds.get_unchecked(ci)
         kind = tag >> 30
         idx = (tag & CMD_IDX_MASK) as i32
-        vx0 = if kind == CMD_RECT: ui.rects.vx0[idx] else if kind == CMD_CIRCLE: ui.circles.vx0[idx] else if kind == CMD_TRI: ui.tris.vx0[idx] else: ui.texts.vx0[idx]
-        vy0 = if kind == CMD_RECT: ui.rects.vy0[idx] else if kind == CMD_CIRCLE: ui.circles.vy0[idx] else if kind == CMD_TRI: ui.tris.vy0[idx] else: ui.texts.vy0[idx]
-        vx1 = if kind == CMD_RECT: ui.rects.vx1[idx] else if kind == CMD_CIRCLE: ui.circles.vx1[idx] else if kind == CMD_TRI: ui.tris.vx1[idx] else: ui.texts.vx1[idx]
-        vy1 = if kind == CMD_RECT: ui.rects.vy1[idx] else if kind == CMD_CIRCLE: ui.circles.vy1[idx] else if kind == CMD_TRI: ui.tris.vy1[idx] else: ui.texts.vy1[idx]
+        vx0 = unsafe: if kind == CMD_RECT: r_vx0.get_unchecked(idx) else if kind == CMD_TEXT: t_vx0.get_unchecked(idx) else if kind == CMD_CIRCLE: ui.circles.vx0[idx] else: ui.tris.vx0[idx]
+        vy0 = unsafe: if kind == CMD_RECT: r_vy0.get_unchecked(idx) else if kind == CMD_TEXT: t_vy0.get_unchecked(idx) else if kind == CMD_CIRCLE: ui.circles.vy0[idx] else: ui.tris.vy0[idx]
+        vx1 = unsafe: if kind == CMD_RECT: r_vx1.get_unchecked(idx) else if kind == CMD_TEXT: t_vx1.get_unchecked(idx) else if kind == CMD_CIRCLE: ui.circles.vx1[idx] else: ui.tris.vx1[idx]
+        vy1 = unsafe: if kind == CMD_RECT: r_vy1.get_unchecked(idx) else if kind == CMD_TEXT: t_vy1.get_unchecked(idx) else if kind == CMD_CIRCLE: ui.circles.vy1[idx] else: ui.tris.vy1[idx]
         if vx1 > vx0 && vy1 > vy0:
             tx0 = vx0 >> TILE_W_SHIFT
             ty0 = vy0 >> TILE_H_SHIFT
@@ -2406,13 +2460,13 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
         ui.cache.bucket_cmds.push(0)
 
     loop ci in 0..cmd_count:
-        tag = if use_sorted: ui.cache.sorted_cmds[ci] else: ui.draw_cmds[ci]
+        tag = unsafe: if use_sorted: ui.cache.sorted_cmds.get_unchecked(ci) else: ui.draw_cmds.get_unchecked(ci)
         kind = tag >> 30
         idx = (tag & CMD_IDX_MASK) as i32
-        vx0 = if kind == CMD_RECT: ui.rects.vx0[idx] else if kind == CMD_CIRCLE: ui.circles.vx0[idx] else if kind == CMD_TRI: ui.tris.vx0[idx] else: ui.texts.vx0[idx]
-        vy0 = if kind == CMD_RECT: ui.rects.vy0[idx] else if kind == CMD_CIRCLE: ui.circles.vy0[idx] else if kind == CMD_TRI: ui.tris.vy0[idx] else: ui.texts.vy0[idx]
-        vx1 = if kind == CMD_RECT: ui.rects.vx1[idx] else if kind == CMD_CIRCLE: ui.circles.vx1[idx] else if kind == CMD_TRI: ui.tris.vx1[idx] else: ui.texts.vx1[idx]
-        vy1 = if kind == CMD_RECT: ui.rects.vy1[idx] else if kind == CMD_CIRCLE: ui.circles.vy1[idx] else if kind == CMD_TRI: ui.tris.vy1[idx] else: ui.texts.vy1[idx]
+        vx0 = unsafe: if kind == CMD_RECT: r_vx0.get_unchecked(idx) else if kind == CMD_TEXT: t_vx0.get_unchecked(idx) else if kind == CMD_CIRCLE: ui.circles.vx0[idx] else: ui.tris.vx0[idx]
+        vy0 = unsafe: if kind == CMD_RECT: r_vy0.get_unchecked(idx) else if kind == CMD_TEXT: t_vy0.get_unchecked(idx) else if kind == CMD_CIRCLE: ui.circles.vy0[idx] else: ui.tris.vy0[idx]
+        vx1 = unsafe: if kind == CMD_RECT: r_vx1.get_unchecked(idx) else if kind == CMD_TEXT: t_vx1.get_unchecked(idx) else if kind == CMD_CIRCLE: ui.circles.vx1[idx] else: ui.tris.vx1[idx]
+        vy1 = unsafe: if kind == CMD_RECT: r_vy1.get_unchecked(idx) else if kind == CMD_TEXT: t_vy1.get_unchecked(idx) else if kind == CMD_CIRCLE: ui.circles.vy1[idx] else: ui.tris.vy1[idx]
         if vx1 > vx0 && vy1 > vy0:
             tx0 = vx0 >> TILE_W_SHIFT
             ty0 = vy0 >> TILE_H_SHIFT
@@ -2442,7 +2496,7 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
                             ui.cache.bucket_counts.set_unchecked(t_idx, c + 1)
 
     # Step 5: Rasterize dirty tiles strictly in L1 and flush to framebuffer
-    return blit_dirty_tiles_buf(fb, fb_w, fb_h, cols, rows, s, bg_color, ui.rects, ui.circles, ui.tris, ui.texts, ui.text_arena.as_slice(), ui.font_renderer, ui.cache)
+    return blit_dirty_tiles_buf(fb, fb_w, fb_h, cols, rows, s, bg_color, ui.rects, ui.grads.as_slice(), ui.circles, ui.tris, ui.texts, ui.text_arena.as_slice(), ui.font_renderer, ui.cache)
 
 fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
     fb_w = if ui.win_fb_w > 0: ui.win_fb_w else: ui.window.scaled_width()
@@ -2459,12 +2513,19 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
         return true
     return false
 
+fn input_changed(ui: Ui) -> bool:
+    return ui.input_dirty || ui.animating || ui.cache.force_full
+
 fn draw(mut ui: Ui) -> bool:
     set:
         bg: u32 = 0xFF000000
     ensure_frame(ui)
     rendered = render_ui_cached(ui, bg)
     ui.last_rendered = rendered
+    if rendered:
+        ui.consec_renders += 1
+    else:
+        ui.consec_renders = 0
     ui.frame_begun = false
     return rendered
 
@@ -2473,10 +2534,11 @@ fn wait(mut ui: Ui):
         timeout_ms: i32 = -1
     if ui.window.handle == 0 || !ui.window.is_open():
         return
-    if (ui.animating || ui.last_rendered) && ui.vsync:
+    if (ui.animating || ui.consec_renders >= 2) && ui.vsync:
         ui.window.wait_for_vsync()
-    else if timeout_ms >= 0:
-        ui.window.wait_for_event_timeout(timeout_ms)
-    else:
-        ui.window.wait_for_event()
+    else if !ui.prev_had_action:
+        if timeout_ms >= 0:
+            ui.window.wait_for_event_timeout(timeout_ms)
+        else:
+            ui.window.wait_for_event()
     begin_frame_from_window(ui)

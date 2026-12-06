@@ -11572,14 +11572,152 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(data_id));
                         let r = self.ir.push_args(&[tp, row_p, off_p]);
                         if op == TableOp::Push {
+                            // Inline fast path: if count < capacity, scatter columns directly and bump count.
+                            let count_v = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I32,
+                                Op::Load { ptr: tp, offset: 0 },
+                            );
+                            let cap_v = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I32,
+                                Op::Load { ptr: tp, offset: 4 },
+                            );
+                            let has_room = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I8,
+                                Op::ICmp(ICmpCond::Ult, count_v, cap_v),
+                            );
+                            let fast_bb = self.ir.create_block(&[]);
+                            let grow_bb = self.ir.create_block(&[]);
+                            let done_bb = self.ir.create_block(&[IrType::I32]);
+                            self.ir.set_term(
+                                self.cur_bb,
+                                Term::BrIf {
+                                    cond: has_room,
+                                    then_bb: fast_bb,
+                                    then_args: ArgRange::EMPTY,
+                                    else_bb: grow_bb,
+                                    else_args: ArgRange::EMPTY,
+                                },
+                            );
+
+                            self.ir.begin_block(fast_bb);
+                            self.cur_bb = fast_bb;
+                            let idx64 =
+                                self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(count_v));
+                            for (ci, col) in tm.cols.iter().enumerate() {
+                                let col_ptr = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Load {
+                                        ptr: tp,
+                                        offset: 24 + (ci as i32) * 8,
+                                    },
+                                );
+                                let esz = self.tmeta(col.ty).size.max(1) as i64;
+                                let esz_v = self
+                                    .ir
+                                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                                let byte_off = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::Mul(idx64, esz_v),
+                                );
+                                let dst_p = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Add(col_ptr, byte_off),
+                                );
+                                let sty = self.scalar_ty(col.ty);
+                                if sty != IrType::Ptr
+                                    || matches!(self.tmeta(col.ty).kind, TypeKind::Ptr(_))
+                                {
+                                    let val = self.ir.push_inst(
+                                        self.cur_bb,
+                                        sty,
+                                        Op::Load {
+                                            ptr: row_p,
+                                            offset: col.struct_offset as i32,
+                                        },
+                                    );
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Void,
+                                        Op::Store {
+                                            ptr: dst_p,
+                                            offset: 0,
+                                            val,
+                                        },
+                                    );
+                                } else {
+                                    let src_off = self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::I64,
+                                        Op::ConstInt(col.struct_offset as i64),
+                                    );
+                                    let src_p = self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Ptr,
+                                        Op::Add(row_p, src_off),
+                                    );
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Void,
+                                        Op::Memcpy {
+                                            dst: dst_p,
+                                            src: src_p,
+                                            size: esz as u32,
+                                        },
+                                    );
+                                }
+                            }
+                            let one = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(1));
+                            let next_cnt = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I32,
+                                Op::Add(count_v, one),
+                            );
                             self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr: tp,
+                                    offset: 0,
+                                    val: next_cnt,
+                                },
+                            );
+                            let fast_args = self.ir.push_args(&[count_v]);
+                            self.ir.set_term(
+                                self.cur_bb,
+                                Term::Br {
+                                    target: done_bb,
+                                    args: fast_args,
+                                },
+                            );
+
+                            self.ir.begin_block(grow_bb);
+                            self.cur_bb = grow_bb;
+                            let slow_idx = self.ir.push_inst(
                                 self.cur_bb,
                                 IrType::I32,
                                 Op::CallRuntime {
                                     func: RuntimeFn::TablePushRow,
                                     args: r,
                                 },
-                            )
+                            );
+                            let slow_args = self.ir.push_args(&[slow_idx]);
+                            self.ir.set_term(
+                                self.cur_bb,
+                                Term::Br {
+                                    target: done_bb,
+                                    args: slow_args,
+                                },
+                            );
+
+                            self.ir.begin_block(done_bb);
+                            self.cur_bb = done_bb;
+                            self.ir.block_param(done_bb, 0)
                         } else {
                             self.ir.push_inst(
                                 self.cur_bb,
@@ -13543,6 +13681,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         else_val: ValueId,
         ir_ty: IrType,
     ) -> ValueId {
+        if matches!(
+            ir_ty,
+            IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 | IrType::Ptr
+        ) {
+            return self.ir.push_inst(
+                self.cur_bb,
+                ir_ty,
+                Op::Select {
+                    cond,
+                    a: then_val,
+                    b: else_val,
+                },
+            );
+        }
         let then_bb = self.ir.create_block(&[]);
         let else_bb = self.ir.create_block(&[]);
         let join_bb = self.ir.create_block(&[ir_ty]);

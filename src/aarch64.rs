@@ -3718,6 +3718,16 @@ fn emit_arm64_inst(
             }
             store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
+        Op::Select { cond, a, b } => {
+            let is_64 = matches!(inst.ty, IrType::I64 | IrType::Ptr);
+            let rc = load_gp_reg(loc_of(cond), S0, false, frame, buf);
+            Arm64Enc::new(buf).cmp_imm(false, rc, 0);
+            let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
+            let rb = load_gp_reg(loc_of(b), S1, is_64, frame, buf);
+            let rd = dst_gp_reg(dst_loc, S0);
+            Arm64Enc::new(buf).csel(is_64, rd, ra, rb, Cond::Ne);
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::VSelect { mask, a, b } => {
             // dst = (mask & a) | (~mask & b), safe even when all operands and dst are spilled.
             let lm = loc_of(mask);
