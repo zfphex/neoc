@@ -118,7 +118,13 @@ pub enum TypeKind {
     View(ViewMeta),
     Slice { elem: TypeId, is_mut: bool },
     Array { elem: TypeId, len: u32 },
-    Distinct { underlying: TypeId },
+    Distinct { underlying: TypeId, is_simd: bool },
+    /// Built-in SIMD lane predicate mask `Mask[N]` (`types.simd.mask`).
+    Mask(u8),
+    /// Structural register-resident SIMD vector of `len` scalar lanes (used by `Soa[T, N]` channels).
+    SimdVec { elem: TypeId, len: u8 },
+    /// Built-in stack/register-resident Structure-of-Arrays block `Soa[T, N]` (`types.simd.soa`).
+    Soa { elem: TypeId, len: u8 },
     Vec(TypeId),
     Table(TableMeta),
     Map(TypeId, TypeId),
@@ -339,6 +345,8 @@ pub struct ProgramIndex {
     pub has_gpu_fns: bool,
     pub gpu_shaders: Vec<(FnId, CompiledShader)>,
     pub profile: CompileProfile,
+    /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
+    pub target_simd_bytes: u32,
     /// Composite type deduplication cache (Option[T], Result[T,E], Slice[T], etc.).
     composite_cache: FxHashMap<CompositeKey, TypeId>,
 }
@@ -360,12 +368,16 @@ enum CompositeKey {
     GpuPtr(TypeId, bool),
     GpuSlice(TypeId, bool),
     GpuBuffer(TypeId),
+    Mask(u8),
+    SimdVec(TypeId, u8),
+    Soa(TypeId, u8),
 }
 
 impl ProgramIndex {
-    pub fn new(mut interner: Interner, profile: CompileProfile) -> Self {
+    pub fn new(mut interner: Interner, profile: CompileProfile, target_simd_bytes: u32) -> Self {
         let mut types = Vec::with_capacity(64);
         let mut type_by_name = FxHashMap::default();
+        let target_simd_bytes = target_simd_bytes.max(16);
 
         let builtins: [(&str, u32, u32, bool, TypeKind); 17] = [
             ("void", 0, 1, true, TypeKind::Primitive),
@@ -401,11 +413,15 @@ impl ProgramIndex {
             }
         }
 
+        let mut consts = FxHashMap::default();
+        let sym_simd_bytes = interner.intern("TARGET_SIMD_BYTES");
+        consts.insert(sym_simd_bytes, (TypeId::U32, ConstVal::Int(target_simd_bytes as i64)));
+
         Self {
             interner,
             types,
             type_by_name,
-            consts: FxHashMap::default(),
+            consts,
             const_aggregates: Vec::new(),
             fns: Vec::new(),
             fn_by_name: FxHashMap::default(),
@@ -425,8 +441,37 @@ impl ProgramIndex {
             has_gpu_fns: false,
             gpu_shaders: Vec::new(),
             profile,
+            target_simd_bytes,
             composite_cache: FxHashMap::default(),
         }
+    }
+
+    /// Returns `(lane_scalar_ty, lane_count)` if `ty` is a `@simd` struct or `@simd` distinct array.
+    pub fn simd_shape(&self, ty: TypeId) -> Option<(TypeId, u8)> {
+        match &self.type_meta(ty).kind {
+            TypeKind::Struct(sm) if sm.is_simd && sm.simd_lane.is_some() => {
+                Some((sm.simd_lane.unwrap(), sm.simd_lanes))
+            }
+            TypeKind::Distinct {
+                underlying,
+                is_simd: true,
+            } => match self.type_meta(*underlying).kind {
+                TypeKind::Array { elem, len } if elem.is_numeric() && len >= 2 && len <= 64 => {
+                    Some((elem, len as u8))
+                }
+                _ => None,
+            },
+            TypeKind::SimdVec { elem, len } => Some((*elem, *len)),
+            _ => None,
+        }
+    }
+
+    /// Returns the exact hardware vector register count for a `@simd` type on the active target.
+    pub fn simd_registers(&self, ty: TypeId) -> Option<u32> {
+        self.simd_shape(ty)?;
+        let sz = self.type_meta(ty).size;
+        let w = self.target_simd_bytes.max(16);
+        Some(sz.div_ceil(w).max(1))
     }
 
     /// Configures multi-package Go-style import tables before calling `register_items_multi`.
@@ -649,6 +694,13 @@ impl ProgramIndex {
                 self.format_type(typed, *err)
             ),
             TypeKind::Handle(e) => format!("Handle[{}]", self.format_type(typed, *e)),
+            TypeKind::Mask(n) => format!("Mask[{n}]"),
+            TypeKind::SimdVec { elem, len } => {
+                format!("@simd [{}, {len}]", self.format_type(typed, *elem))
+            }
+            TypeKind::Soa { elem, len } => {
+                format!("Soa[{}, {len}]", self.format_type(typed, *elem))
+            }
             TypeKind::Task(e) => format!("Task[{}]", self.format_type(typed, *e)),
             TypeKind::Channel(e) => format!("Channel[{}]", self.format_type(typed, *e)),
             TypeKind::Ptr(e) => format!("Ptr[{}]", self.format_type(typed, *e)),
@@ -891,7 +943,7 @@ impl ProgramIndex {
     /// Unwraps nested `TypeKind::Distinct` to its underlying representation `TypeId`.
     pub fn peel_distinct(&self, mut ty: TypeId) -> TypeId {
         let mut guard = 0;
-        while let TypeKind::Distinct { underlying } = self.type_meta(ty).kind {
+        while let TypeKind::Distinct { underlying, .. } = self.type_meta(ty).kind {
             if underlying == TypeId::ERROR || underlying == ty || guard > 32 {
                 break;
             }
@@ -910,6 +962,7 @@ impl ProgramIndex {
         match &self.type_meta(ty).kind {
             TypeKind::Enum(em) => !em.has_payload,
             TypeKind::Flags(_)
+            | TypeKind::Mask(_)
             | TypeKind::Handle(_)
             | TypeKind::Ptr(_)
             | TypeKind::FnPtr(_)
@@ -931,7 +984,7 @@ impl ProgramIndex {
         match &self.type_meta(tid).kind {
             TypeKind::Enum(em) => !em.has_payload,
             TypeKind::Flags(_) | TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. } => true,
-            TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
+            TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
                 self.is_gpu_pod_type(*underlying)
             }
             TypeKind::Array { elem, .. } => self.is_gpu_pod_type(*elem),
@@ -990,6 +1043,7 @@ impl ProgramIndex {
                         is_copy: true,
                         kind: TypeKind::Distinct {
                             underlying: TypeId::ERROR,
+                            is_simd: false,
                         },
                     });
                     self.type_pkgs.push(pkg);
@@ -1932,15 +1986,45 @@ impl ProgramIndex {
                 "lexically borrowed slice `[T]` cannot be wrapped in a `type` declaration",
             );
         }
-        let (sz, al, cp) = {
+        let is_simd_attr = dt
+            .attrs
+            .iter()
+            .any(|a| self.interner.resolve(a.name) == "simd");
+        let mut is_simd = false;
+        let (sz, mut al, cp) = {
             let um = self.type_meta(underlying);
             (um.size, um.align, um.is_copy)
         };
+        if is_simd_attr {
+            let valid = match self.type_meta(underlying).kind {
+                TypeKind::Array { elem, len } => {
+                    let elem_sz = self.type_meta(elem).size;
+                    elem.is_numeric()
+                        && len >= 2
+                        && len.is_power_of_two()
+                        && len.saturating_mul(elem_sz) <= 64
+                }
+                _ => false,
+            };
+            if !valid {
+                diags.error(
+                    dt.span,
+                    "types.struct.simd",
+                    "@simd type alias must wrap a fixed-size numeric array `[Scalar, N]` with power-of-two `N >= 2` and total size `<= 64` bytes",
+                );
+            } else {
+                is_simd = true;
+                al = sz.min(16).max(1);
+            }
+        }
         let meta = &mut self.types[tid.0 as usize];
         meta.size = sz;
         meta.align = al;
         meta.is_copy = cp;
-        meta.kind = TypeKind::Distinct { underlying };
+        meta.kind = TypeKind::Distinct {
+            underlying,
+            is_simd,
+        };
     }
 
     fn recompute_all_layouts(&mut self) {
@@ -1949,9 +2033,16 @@ impl ProgramIndex {
             let mut changed = false;
             for ti in 0..n {
                 match &self.types[ti].kind {
-                    TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
+                    TypeKind::Distinct {
+                        underlying,
+                        is_simd,
+                    } if *underlying != TypeId::ERROR => {
+                        let is_simd = *is_simd;
                         let um = &self.types[underlying.0 as usize];
-                        let (sz, al, cp) = (um.size, um.align, um.is_copy);
+                        let (sz, mut al, cp) = (um.size, um.align, um.is_copy);
+                        if is_simd {
+                            al = sz.min(16).max(1);
+                        }
                         let m = &mut self.types[ti];
                         if m.size != sz || m.align != al || m.is_copy != cp {
                             m.size = sz;
@@ -2563,7 +2654,7 @@ impl ProgramIndex {
         match &self.type_meta(ty).kind {
             TypeKind::Slice { .. } | TypeKind::View(_) => true,
             TypeKind::Array { elem, .. } => self.type_contains_slice(*elem),
-            TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
+            TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
                 self.type_contains_slice(*underlying)
             }
             TypeKind::Tuple(elems) => elems.iter().any(|&e| self.type_contains_slice(e)),
@@ -2586,7 +2677,7 @@ impl ProgramIndex {
             TypeKind::Enum(em) => em.has_explicit_discriminants && !em.has_payload,
             TypeKind::Flags(_) => true,
             TypeKind::Array { elem, .. } => self.is_c_abi_compatible(*elem),
-            TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
+            TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
                 self.is_c_abi_compatible(*underlying)
             }
             _ => false,
@@ -2880,8 +2971,94 @@ impl ProgramIndex {
                     is_extern: *is_extern,
                 })
             }
+            TypeRefKind::ConstInt(_) => TypeId::ERROR,
             TypeRefKind::Generic(name, args) => {
                 let gname = self.interner.resolve(*name).to_string();
+                if gname == "Mask" && args.len() == 1 {
+                    let n = match &args[0].kind {
+                        TypeRefKind::ConstInt(k) => Some(*k),
+                        TypeRefKind::Named(sym) => match self.consts.get(sym) {
+                            Some((_, ConstVal::Int(k))) if *k > 0 => Some(*k as u32),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(lanes) = n.filter(|&k| (2..=64).contains(&k)) {
+                        let k = CompositeKey::Mask(lanes as u8);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::Mask(lanes as u8), 8, 8, true);
+                        self.composite_cache.insert(k, t);
+                        return t;
+                    }
+                    diags.error(
+                        tr.span,
+                        "types.simd.mask",
+                        "`Mask[N]` requires a constant lane count `N` in `2..=64`",
+                    );
+                    return TypeId::ERROR;
+                }
+                if gname == "Soa" && args.len() == 2 {
+                    let elem = self.resolve_type_ref(&args[0], diags);
+                    let n = match &args[1].kind {
+                        TypeRefKind::ConstInt(k) => Some(*k),
+                        TypeRefKind::Named(sym) => match self.consts.get(sym) {
+                            Some((_, ConstVal::Int(k))) if *k > 0 => Some(*k as u32),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(lanes) = n.filter(|&k| k >= 2 && k.is_power_of_two() && k <= 64) else {
+                        diags.error(
+                            tr.span,
+                            "types.simd.soa",
+                            "`Soa[T, N]` requires a power-of-two lane count `N` in `2..=64`",
+                        );
+                        return TypeId::ERROR;
+                    };
+                    let mut total_sz = 0u32;
+                    let valid_struct = match &self.type_meta(elem).kind {
+                        TypeKind::Struct(sm)
+                            if (2..=4).contains(&sm.fields.len())
+                                && sm.fields.iter().all(|f| f.ty.is_numeric()) =>
+                        {
+                            for f in &sm.fields {
+                                let fsz = self.type_meta(f.ty).size;
+                                if lanes * fsz > 64 {
+                                    total_sz = 0;
+                                    break;
+                                }
+                                total_sz += lanes * fsz;
+                            }
+                            total_sz > 0
+                        }
+                        _ => false,
+                    };
+                    if elem != TypeId::ERROR && !valid_struct {
+                        diags.error(
+                            tr.span,
+                            "types.simd.soa",
+                            "`Soa[T, N]` requires a POD struct `T` with 2..=4 numeric scalar fields (each channel <= 64 bytes)",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    let k = CompositeKey::Soa(elem, lanes as u8);
+                    if let Some(&t) = self.composite_cache.get(&k) {
+                        return t;
+                    }
+                    let t = self.intern_composite(
+                        TypeKind::Soa {
+                            elem,
+                            len: lanes as u8,
+                        },
+                        total_sz.max(1),
+                        16,
+                        true,
+                    );
+                    self.composite_cache.insert(k, t);
+                    return t;
+                }
                 let arg_tids: Vec<TypeId> = args
                     .iter()
                     .map(|a| self.resolve_type_ref(a, diags))
@@ -3169,11 +3346,14 @@ impl ProgramIndex {
             let first_ty = fields.first().map(|f| f.ty);
             let homogeneous =
                 first_ty.is_some_and(|ft| ft.is_numeric() && fields.iter().all(|f| f.ty == ft));
-            if !homogeneous || !(2..=4).contains(&n) {
+            let valid_n = n == 3 || (n >= 2 && n.is_power_of_two());
+            let total_ok = first_ty
+                .is_some_and(|ft| (n as u32).saturating_mul(self.types[ft.0 as usize].size) <= 64);
+            if !homogeneous || !valid_n || !total_ok {
                 diags.error(
                     span,
                     "types.struct.simd",
-                    "@simd struct must consist of 2, 3, or 4 homogeneous numeric scalar fields",
+                    "@simd struct must consist of 3 or power-of-two (>= 2) homogeneous numeric scalar fields totaling <= 64 bytes",
                 );
             } else {
                 let ft = first_ty.unwrap();
@@ -3264,7 +3444,7 @@ fn default_zero_const(
         return Some(ConstVal::Int(0));
     }
     match &index.type_meta(ty).kind {
-        TypeKind::Distinct { underlying } => default_zero_const(index, *underlying, aggs),
+        TypeKind::Distinct { underlying, .. } => default_zero_const(index, *underlying, aggs),
         TypeKind::Flags(_) => Some(ConstVal::Int(0)),
         TypeKind::Enum(em) if !em.has_payload => Some(ConstVal::Int(0)),
         TypeKind::Struct(sm) if index.type_meta(ty).is_copy => {
@@ -3336,6 +3516,8 @@ fn eval_comptime_reflection_call<I: SymInterner>(
         "size_of" => Some(meta.size as i64),
         "align_of" => Some(meta.align as i64),
         "type_id" => Some(tid.0 as i64),
+        "simd_lanes" => index.simd_shape(tid).map(|(_, n)| n as i64),
+        "simd_registers" => index.simd_registers(tid).map(|r| r as i64),
         "field_count" => match &meta.kind {
             TypeKind::Struct(sm) => Some(sm.fields.len() as i64),
             _ => None,
@@ -3594,7 +3776,7 @@ fn eval_const_expr_inner<I: SymInterner>(
             let p1_sym = index.interner.lookup(name)?;
             let &tid = index.type_by_name.get(&p1_sym)?;
             match &index.type_meta(tid).kind {
-                TypeKind::Distinct { underlying } if call_args.len() == 1 && spread.is_none() => {
+                TypeKind::Distinct { underlying, .. } if call_args.len() == 1 && spread.is_none() => {
                     let (et, cv) = eval_const_expr_inner(
                         index,
                         interner,
@@ -4264,6 +4446,46 @@ pub enum ResolvedCall {
     StructInit(TypeId),
     /// Distinct newtype constructor `Name(val)`
     DistinctInit(TypeId),
+    /// `@simd` distinct array scalar splat `Name(scalar)`
+    SimdSplat(TypeId),
+    /// `@simd` distinct array slice load `Name.load(slice)`
+    SimdLoad(TypeId),
+    /// `@simd` distinct array slice store `val.store(mut_slice)`
+    SimdStore {
+        recv: ExprId,
+        ty: TypeId,
+    },
+    /// `Mask[N]` built-in methods: `.bits()`, `.any()`, `.all()`, `.count()`
+    MaskMethod {
+        recv: ExprId,
+        lanes: u8,
+        op: MaskOp,
+    },
+    /// `@simd` active-lane compaction: `v.compact(mask) -> (Self, u32)`
+    SimdCompact {
+        recv: ExprId,
+        ty: TypeId,
+        lanes: u8,
+    },
+    /// `@simd` hardware value methods: `.dot(b)`, `.avg(b)`, `.rcp_approx()`, `.rsqrt_approx()`
+    SimdMethod {
+        recv: ExprId,
+        ty: TypeId,
+        op: SimdMethodOp,
+    },
+    /// `Soa[T, N].load(slice)` deinterleaving load (`types.simd.soa`)
+    SoaLoad {
+        soa_ty: TypeId,
+        elem_ty: TypeId,
+        len: u8,
+    },
+    /// `block.store(mut_slice)` interleaving store (`types.simd.soa`)
+    SoaStore {
+        recv: ExprId,
+        soa_ty: TypeId,
+        elem_ty: TypeId,
+        len: u8,
+    },
     /// Fixed-size array `.as_slice()` -> `[T]` / `mut [T]`
     ArrayAsSlice {
         recv: ExprId,
@@ -4373,6 +4595,22 @@ pub enum ResolvedCall {
     ComptimeStr(u32),
     /// Compile-time no-op (e.g. `static_assert`)
     Noop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimdMethodOp {
+    Dot,
+    Avg,
+    RcpApprox,
+    RsqrtApprox,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskOp {
+    Bits,
+    Any,
+    All,
+    Count,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4489,6 +4727,11 @@ pub enum ResolvedField {
         plan_idx: u32,
         offset: u32,
         field_ty: TypeId,
+    },
+    /// `m.indices()` bit-scan iterator inside `loop lane in m.indices():` (`types.simd.mask`).
+    MaskIndices {
+        recv: ExprId,
+        lanes: u8,
     },
 }
 
@@ -4663,7 +4906,7 @@ impl TypedBody {
     }
 
     pub fn simd_type_native_lanes(&self, index: &ProgramIndex, ty: TypeId) -> Option<usize> {
-        let base = if let TypeKind::Distinct { underlying } = self.type_meta(index, ty).kind {
+        let base = if let TypeKind::Distinct { underlying, .. } = self.type_meta(index, ty).kind {
             underlying
         } else {
             ty
@@ -4705,6 +4948,7 @@ impl TypedBody {
             matches!(
                 self.type_meta(index, tid).kind,
                 TypeKind::Handle(_)
+                    | TypeKind::Mask(_)
                     | TypeKind::Table(_)
                     | TypeKind::Map(..)
                     | TypeKind::Task(_)
@@ -5000,6 +5244,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Array { elem: e2, len: l2 },
             ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
             (TypeKind::Vec(e1), TypeKind::Vec(e2)) => self.types_exact_eq(*e1, *e2),
+            (TypeKind::Mask(a), TypeKind::Mask(b)) => a == b,
+            (
+                TypeKind::SimdVec { elem: e1, len: l1 },
+                TypeKind::SimdVec { elem: e2, len: l2 },
+            ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
+            (
+                TypeKind::Soa { elem: e1, len: l1 },
+                TypeKind::Soa { elem: e2, len: l2 },
+            ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
             (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => {
                 self.types_exact_eq(*k1, *k2) && self.types_exact_eq(*v1, *v2)
             }
@@ -5049,6 +5302,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.types_exact_eq(*e1, *e2)
             }
             (TypeKind::Vec(e1), TypeKind::Vec(e2)) => self.types_exact_eq(*e1, *e2),
+            (TypeKind::Mask(a), TypeKind::Mask(b)) => a == b,
+            (
+                TypeKind::SimdVec { elem: e1, len: l1 },
+                TypeKind::SimdVec { elem: e2, len: l2 },
+            ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
+            (
+                TypeKind::Soa { elem: e1, len: l1 },
+                TypeKind::Soa { elem: e2, len: l2 },
+            ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
             (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => {
                 self.types_exact_eq(*k1, *k2) && self.types_exact_eq(*v1, *v2)
             }
@@ -5323,7 +5585,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         match &self.tmeta(tid).kind {
             TypeKind::Enum(em) => !em.has_payload,
             TypeKind::Flags(_) | TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. } => true,
-            TypeKind::Distinct { underlying } if *underlying != TypeId::ERROR => {
+            TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
                 self.is_pod_bytes_type(*underlying)
             }
             TypeKind::Array { elem, .. } => self.is_pod_bytes_type(*elem),
@@ -5490,9 +5752,57 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.intern_local_type(TypeKind::Handle(row_ty), 8, 4, true)
     }
 
+    #[inline]
+    fn simd_shape(&self, ty: TypeId) -> Option<(TypeId, u8)> {
+        match &self.tmeta(ty).kind {
+            TypeKind::Struct(sm) if sm.is_simd && sm.simd_lane.is_some() => {
+                Some((sm.simd_lane.unwrap(), sm.simd_lanes))
+            }
+            TypeKind::Distinct {
+                underlying,
+                is_simd: true,
+            } => match self.tmeta(*underlying).kind {
+                TypeKind::Array { elem, len } if elem.is_numeric() && len >= 2 && len <= 64 => {
+                    Some((elem, len as u8))
+                }
+                _ => None,
+            },
+            TypeKind::SimdVec { elem, len } => Some((*elem, *len)),
+            _ => None,
+        }
+    }
+
+    fn intern_local_mask(&mut self, lanes: u8) -> TypeId {
+        if let Some(&t) = self
+            .index
+            .composite_cache
+            .get(&CompositeKey::Mask(lanes))
+        {
+            return t;
+        }
+        self.intern_local_type(TypeKind::Mask(lanes), 8, 8, true)
+    }
+
+    fn intern_local_simd_vec(&mut self, elem: TypeId, lanes: u8) -> TypeId {
+        if let Some(&t) = self
+            .index
+            .composite_cache
+            .get(&CompositeKey::SimdVec(elem, lanes))
+        {
+            return t;
+        }
+        let sz = (lanes as u32) * self.tmeta(elem).size;
+        self.intern_local_type(
+            TypeKind::SimdVec { elem, len: lanes },
+            sz,
+            sz.min(16).max(1),
+            true,
+        )
+    }
+
     fn peel_distinct(&self, mut ty: TypeId) -> TypeId {
         let mut guard = 0;
-        while let TypeKind::Distinct { underlying } = self.tmeta(ty).kind {
+        while let TypeKind::Distinct { underlying, .. } = self.tmeta(ty).kind {
             if underlying == TypeId::ERROR || underlying == ty || guard > 32 {
                 break;
             }
@@ -5641,8 +5951,99 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     is_extern: *is_extern,
                 })
             }
+            TypeRefKind::ConstInt(_) => TypeId::ERROR,
             TypeRefKind::Generic(name, args) => {
                 let gname = self.interner.resolve_sym(*name).to_string();
+                if gname == "Mask" && args.len() == 1 {
+                    let n = match &args[0].kind {
+                        TypeRefKind::ConstInt(k) => Some(*k),
+                        TypeRefKind::Named(sym) => {
+                            let cname = self.interner.resolve_sym(*sym);
+                            self.index.interner.lookup(cname).and_then(|ps| {
+                                match self.index.consts.get(&ps) {
+                                    Some((_, ConstVal::Int(k))) if *k > 0 => Some(*k as u32),
+                                    _ => None,
+                                }
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(lanes) = n.filter(|&k| (2..=64).contains(&k)) {
+                        return self.intern_local_mask(lanes as u8);
+                    }
+                    self.diags.error(
+                        tr.span,
+                        "types.simd.mask",
+                        "`Mask[N]` requires a constant lane count `N` in `2..=64`",
+                    );
+                    return TypeId::ERROR;
+                }
+                if gname == "Soa" && args.len() == 2 {
+                    let elem = self.resolve_local_type_ref_node(&args[0]);
+                    let n = match &args[1].kind {
+                        TypeRefKind::ConstInt(k) => Some(*k),
+                        TypeRefKind::Named(sym) => {
+                            let cname = self.interner.resolve_sym(*sym);
+                            self.index.interner.lookup(cname).and_then(|ps| {
+                                match self.index.consts.get(&ps) {
+                                    Some((_, ConstVal::Int(k))) if *k > 0 => Some(*k as u32),
+                                    _ => None,
+                                }
+                            })
+                        }
+                        _ => None,
+                    };
+                    let Some(lanes) = n.filter(|&k| k >= 2 && k.is_power_of_two() && k <= 64) else {
+                        self.diags.error(
+                            tr.span,
+                            "types.simd.soa",
+                            "`Soa[T, N]` requires a power-of-two lane count `N` in `2..=64`",
+                        );
+                        return TypeId::ERROR;
+                    };
+                    let mut total_sz = 0u32;
+                    let valid_struct = match &self.tmeta(elem).kind {
+                        TypeKind::Struct(sm)
+                            if (2..=4).contains(&sm.fields.len())
+                                && sm.fields.iter().all(|f| f.ty.is_numeric()) =>
+                        {
+                            for f in &sm.fields {
+                                let fsz = self.tmeta(f.ty).size;
+                                if lanes * fsz > 64 {
+                                    total_sz = 0;
+                                    break;
+                                }
+                                total_sz += lanes * fsz;
+                            }
+                            total_sz > 0
+                        }
+                        _ => false,
+                    };
+                    if elem != TypeId::ERROR && !valid_struct {
+                        self.diags.error(
+                            tr.span,
+                            "types.simd.soa",
+                            "`Soa[T, N]` requires a POD struct `T` with 2..=4 numeric scalar fields (each channel <= 64 bytes)",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    if let Some(&t) = self
+                        .index
+                        .composite_cache
+                        .get(&CompositeKey::Soa(elem, lanes as u8))
+                    {
+                        return t;
+                    }
+                    return self.intern_local_type(
+                        TypeKind::Soa {
+                            elem,
+                            len: lanes as u8,
+                        },
+                        total_sz.max(1),
+                        16,
+                        true,
+                    );
+                }
                 let arg_tids: Vec<TypeId> = args
                     .iter()
                     .map(|a| self.resolve_local_type_ref_node(a))
@@ -5999,7 +6400,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Field(base, _)
             | ExprKind::Unary(_, base)
             | ExprKind::Try(base)
-            | ExprKind::Cast(base, _)
+            | ExprKind::Cast(base, _, _)
             | ExprKind::Paren(base)
             | ExprKind::Spawn(base) => {
                 self.check_collect_uses_expr(base, collects);
@@ -6029,6 +6430,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_collect_uses_expr(cond, collects);
                 self.check_collect_uses_stmts(then_stmts, collects);
                 self.check_collect_uses_stmts(else_stmts, collects);
+            }
+            ExprKind::WhereSelect {
+                mask,
+                then_val,
+                else_val,
+            } => {
+                self.check_collect_uses_expr(mask, collects);
+                self.check_collect_uses_expr(then_val, collects);
+                self.check_collect_uses_expr(else_val, collects);
             }
             ExprKind::IfLet {
                 scrutinee,
@@ -6234,7 +6644,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return true;
         }
         match self.ast.expr(eid).kind {
-            ExprKind::Paren(inner) | ExprKind::Unary(_, inner) | ExprKind::Cast(inner, _) => {
+            ExprKind::Paren(inner) | ExprKind::Unary(_, inner) | ExprKind::Cast(inner, _, _) => {
                 self.expr_uses_local(inner, target)
             }
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
@@ -6383,7 +6793,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
-            ExprKind::Cast(_, _) => {
+            ExprKind::Cast(_, _, _) => {
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
             ExprKind::If {
@@ -7062,10 +7472,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return TypeId::VOID;
                 }
                 let mut is_str_lines = false;
+                let mut is_mask_indices = false;
                 if let ExprKind::Call { callee, args, .. } = self.ast.expr(*iter).kind {
                     if args.len == 0 {
                         if let ExprKind::Field(recv, sym) = self.ast.expr(callee).kind {
-                            if self.interner.resolve_sym(sym) == "lines" {
+                            let mname = self.interner.resolve_sym(sym);
+                            if mname == "lines" {
                                 let rty = self.check_expr(recv, None);
                                 if matches!(rty, TypeId::STR | TypeId::STRING) {
                                     is_str_lines = true;
@@ -7073,12 +7485,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         ResolvedField::StrLines(recv);
                                     self.out.expr_types[iter.0 as usize] = TypeId::STR;
                                 }
+                            } else if mname == "indices" {
+                                let rty = self.check_expr(recv, None);
+                                if let TypeKind::Mask(lanes) = self.tmeta(rty).kind {
+                                    is_mask_indices = true;
+                                    self.out.field_targets[iter.0 as usize] =
+                                        ResolvedField::MaskIndices { recv, lanes };
+                                    self.out.expr_types[iter.0 as usize] = TypeId::U32;
+                                }
                             }
                         }
                     }
                 }
                 let iter_ty = if is_str_lines {
                     TypeId::STR
+                } else if is_mask_indices {
+                    TypeId::U32
                 } else {
                     self.check_zip_iter(*iter, *is_simd, span)
                         .unwrap_or_else(|| self.check_expr(*iter, None))
@@ -7100,6 +7522,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let elem_ty = if is_str_lines {
                     TypeId::STR
+                } else if is_mask_indices {
+                    TypeId::U32
                 } else {
                     match &self.tmeta(iter_ty).kind {
                         TypeKind::Slice { elem, .. } | TypeKind::Array { elem, .. } => *elem,
@@ -8021,6 +8445,50 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::Paren(inner) => self.check_expr(*inner, expected),
             ExprKind::GenericInit { type_ref, args } => {
+                let tid = self.resolve_local_type_ref(*type_ref);
+                if let TypeKind::Soa { elem, len } = self.tmeta(tid).kind {
+                    if self.sig.gpu_stage.is_some() {
+                        self.diags.error(
+                            span,
+                            "gpu.types.math",
+                            "`Soa[T, N]` is CPU-only and forbidden inside `@gpu` functions",
+                        );
+                    }
+                    let astart = args.start as usize;
+                    let alen = args.len as usize;
+                    if alen != 1 {
+                        self.diags.error(
+                            span,
+                            "types.simd.soa",
+                            "`Soa[T, N].load(slice)` expects exactly 1 argument",
+                        );
+                    } else {
+                        let a = self.ast.call_args[astart];
+                        let at = self.check_expr(a.expr, None);
+                        let ok = at == TypeId::ERROR
+                            || matches!(
+                                self.tmeta(at).kind,
+                                TypeKind::Slice { elem: e, .. }
+                                    | TypeKind::Array { elem: e, .. }
+                                    | TypeKind::Vec(e)
+                                    if self.types_exact_eq(e, elem)
+                            );
+                        if !ok {
+                            let es = self.fmt_ty(elem);
+                            self.diags.error(
+                                a.span,
+                                "types.simd.soa",
+                                format!("`Soa[{es}, {len}].load(...)` expects a `[{es}]` slice or array"),
+                            );
+                        }
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SoaLoad {
+                        soa_ty: tid,
+                        elem_ty: elem,
+                        len,
+                    };
+                    return tid;
+                }
                 if self.simd_loop_depth > 0 {
                     self.diags.error(
                         span,
@@ -8028,7 +8496,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "allocations are forbidden inside `simd loop`",
                     );
                 }
-                let tid = self.resolve_local_type_ref(*type_ref);
                 if self.sig.gpu_stage.is_some() {
                     self.diags.error(
                         span,
@@ -8188,14 +8655,111 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         {
                             self.check_expr(l, Some(TypeId::U64));
                             self.check_expr(r, Some(TypeId::U64));
-                            match self.tmeta(bty).kind {
-                                TypeKind::Vec(elem) | TypeKind::Array { elem, .. } => {
-                                    self.intern_local_slice(elem, false)
+                            // Cross-vector sliding window: `(prev, curr)[k..k+N]` (`expr.simd.ops`)
+                            if let TypeKind::Tuple(ts) = &self.tmeta(bty).kind {
+                                if ts.len() == 2 && self.types_exact_eq(ts[0], ts[1]) {
+                                    let t0 = ts[0];
+                                    if let Some((_, n)) = self.simd_shape(t0) {
+                                        let lo_c = self.out.expr_consts[l.0 as usize]
+                                            .or_else(|| match self.ast.expr(l).kind {
+                                                ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
+                                                _ => None,
+                                            });
+                                        let hi_c = self.out.expr_consts[r.0 as usize]
+                                            .or_else(|| match self.ast.expr(r).kind {
+                                                ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
+                                                _ => None,
+                                            });
+                                        match (lo_c, hi_c) {
+                                            (Some(ConstVal::Int(lo)), Some(ConstVal::Int(hi)))
+                                                if lo >= 0
+                                                    && hi >= lo
+                                                    && (hi - lo) == n as i64
+                                                    && hi <= (n as i64) * 2 =>
+                                            {
+                                                t0
+                                            }
+                                            _ => {
+                                                self.diags.error(
+                                                    span,
+                                                    "expr.simd.ops",
+                                                    format!("sliding window slice on `(@simd, @simd)` requires a constant range of length {n} within `0..{}`", n * 2),
+                                                );
+                                                t0
+                                            }
+                                        }
+                                    } else {
+                                        bty
+                                    }
+                                } else {
+                                    bty
                                 }
-                                _ => bty,
+                            } else {
+                                match self.tmeta(bty).kind {
+                                    TypeKind::Vec(elem) | TypeKind::Array { elem, .. } => {
+                                        self.intern_local_slice(elem, false)
+                                    }
+                                    _ => bty,
+                                }
+                            }
+                        } else if let ExprKind::ArrayLit(elems) = self.ast.expr(*idx).kind {
+                            // Constant index-array shuffle: `v[[3, 2, 1, 0]]` (`expr.simd.ops`)
+                            if let Some((_, n)) = self.simd_shape(bty) {
+                                let el_ids = self.ast.expr_ids[elems.as_usize()].to_vec();
+                                for e in &el_ids {
+                                    self.check_expr(*e, Some(TypeId::U32));
+                                }
+                                if el_ids.len() != n as usize {
+                                    self.diags.error(
+                                        span,
+                                        "expr.simd.ops",
+                                        format!("constant SIMD shuffle expects {n} lane indices, got {}", el_ids.len()),
+                                    );
+                                } else {
+                                    for &e in &el_ids {
+                                        let cv = self.out.expr_consts[e.0 as usize]
+                                            .or_else(|| match self.ast.expr(e).kind {
+                                                ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
+                                                _ => None,
+                                            });
+                                        match cv {
+                                            Some(ConstVal::Int(k)) if k >= 0 && k < n as i64 => {}
+                                            _ => {
+                                                self.diags.error(
+                                                    self.ast.expr(e).span,
+                                                    "expr.simd.ops",
+                                                    format!("SIMD shuffle index must be a compile-time constant in `0..{n}`"),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                bty
+                            } else {
+                                self.check_expr(*idx, Some(TypeId::U64));
+                                TypeId::ERROR
                             }
                         } else {
-                            self.check_expr(*idx, Some(TypeId::U64));
+                            let ity = self.check_expr(*idx, None);
+                            // Parallel lookup `lut[idx]` (`pshufb` / `tbl`, `expr.simd.ops`)
+                            if let (Some((l_lane, ln)), Some((i_lane, in_))) =
+                                (self.simd_shape(bty), self.simd_shape(ity))
+                            {
+                                if matches!(l_lane, TypeId::U8 | TypeId::I8)
+                                    && matches!(i_lane, TypeId::U8 | TypeId::I8)
+                                    && ln == in_
+                                    && matches!(ln, 16 | 32)
+                                {
+                                    bty
+                                } else {
+                                    self.diags.error(
+                                        span,
+                                        "expr.simd.ops",
+                                        "parallel SIMD lookup `lut[idx]` requires matching 16- or 32-byte `u8`/`i8` `@simd` types",
+                                    );
+                                    bty
+                                }
+                            } else {
                             if self.simd_loop_depth > 0
                                 && matches!(self.ast.expr(*idx).kind, ExprKind::Index(..))
                             {
@@ -8208,7 +8772,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             match self.tmeta(bty).kind {
                                 TypeKind::Slice { elem, .. }
                                 | TypeKind::Array { elem, .. }
-                                | TypeKind::Vec(elem) => elem,
+                                | TypeKind::Vec(elem)
+                                | TypeKind::SimdVec { elem, .. } => elem,
+                                TypeKind::Distinct {
+                                    underlying,
+                                    is_simd: true,
+                                } => match self.tmeta(underlying).kind {
+                                    TypeKind::Array { elem, .. } => elem,
+                                    _ => TypeId::ERROR,
+                                },
                                 TypeKind::GpuPtr { elem, .. } => {
                                     if self.sig.gpu_stage.is_none() {
                                         self.diags.error(
@@ -8244,13 +8816,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 TypeKind::Error => TypeId::ERROR,
                                 _ => TypeId::I32,
                             }
+                            }
                         }
                     }
                 };
                 self.active_simd = saved_simd;
                 res
             }
-            ExprKind::Cast(inner, tr) => {
+            ExprKind::Cast(inner, tr, _kind) => {
                 let src_ty = self.check_expr(*inner, None);
                 let dst_ty = self.resolve_local_type_ref(*tr);
                 // `types.enum.cast`: check enum cast rules strictly!
@@ -8271,11 +8844,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 if let (
-                    TypeKind::Distinct { underlying: su },
-                    TypeKind::Distinct { underlying: du },
+                    TypeKind::Distinct { underlying: su, .. },
+                    TypeKind::Distinct { underlying: du, .. },
                 ) = (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind)
                 {
-                    if src_ty != dst_ty && *su != dst_ty && *du != src_ty {
+                    let simd_match = matches!(
+                        (self.simd_shape(src_ty), self.simd_shape(dst_ty)),
+                        (Some((_, sl)), Some((_, dl))) if sl == dl
+                    );
+                    if src_ty != dst_ty && *su != dst_ty && *du != src_ty && !simd_match {
                         self.diags.error(
                             span,
                             "types.distinct.typing",
@@ -8289,10 +8866,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if src_is_fn || dst_is_fn {
                     let distinct_wrap_or_unwrap = matches!(
                         (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind),
-                        (TypeKind::Distinct { underlying }, _) if self.types_exact_eq(*underlying, dst_ty)
+                        (TypeKind::Distinct { underlying, .. }, _) if self.types_exact_eq(*underlying, dst_ty)
                     ) || matches!(
                         (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind),
-                        (_, TypeKind::Distinct { underlying }) if self.types_exact_eq(src_ty, *underlying)
+                        (_, TypeKind::Distinct { underlying, .. }) if self.types_exact_eq(src_ty, *underlying)
                     );
                     let unsafe_ptr_cast = self.unsafe_depth > 0
                         && self.index.profile == CompileProfile::Native
@@ -8450,11 +9027,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.intern_local_type(TypeKind::Task(inner_ty), 8, 8, false)
             }
             ExprKind::Tuple(elems) => {
+                let mut elem_tys = Vec::with_capacity(elems.len as usize);
                 for &e in &self.ast.expr_ids[elems.as_usize()] {
-                    self.check_expr(e, None);
+                    elem_tys.push(self.check_expr(e, None));
                     self.consume_expr(e);
                 }
-                expected.unwrap_or(TypeId::VOID)
+                if let Some(exp) = expected {
+                    exp
+                } else {
+                    let mut offset = 0u32;
+                    let mut max_align = 1u32;
+                    let mut is_copy = true;
+                    for &t in &elem_tys {
+                        let m = self.tmeta(t);
+                        max_align = max_align.max(m.align);
+                        offset = align_up(offset, m.align) + m.size;
+                        is_copy &= m.is_copy;
+                    }
+                    let sz = align_up(offset, max_align);
+                    self.intern_local_type(TypeKind::Tuple(elem_tys), sz, max_align, is_copy)
+                }
             }
             ExprKind::ArrayLit(elems_range) => {
                 let exp_elem = expected.and_then(|t| match self.tmeta(t).kind {
@@ -8526,6 +9118,52 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 self.check_if(*cond, *then_stmts, *else_stmts, expected)
+            }
+            ExprKind::WhereSelect {
+                mask,
+                then_val,
+                else_val,
+            } => {
+                let mty = self.check_expr(*mask, None);
+                let tty = self.check_expr(*then_val, expected);
+                let ety = self.check_expr(*else_val, Some(tty));
+                let mask_lanes = match self.tmeta(mty).kind {
+                    TypeKind::Mask(n) => Some(n),
+                    _ => None,
+                };
+                let then_shape = self.simd_shape(tty);
+                if mty != TypeId::ERROR && mask_lanes.is_none() {
+                    self.diags.error(
+                        self.ast.expr(*mask).span,
+                        "expr.simd.ops",
+                        "`where` select condition must have type `Mask[N]`",
+                    );
+                }
+                if tty != TypeId::ERROR && ety != TypeId::ERROR {
+                    if let (Some(mn), Some((_, tn))) = (mask_lanes, then_shape) {
+                        if mn != tn {
+                            self.diags.error(
+                                span,
+                                "expr.simd.ops",
+                                format!("`where` mask width `Mask[{mn}]` does not match `@simd` lane count `{tn}`"),
+                            );
+                        }
+                    } else if then_shape.is_none() {
+                        self.diags.error(
+                            self.ast.expr(*then_val).span,
+                            "expr.simd.ops",
+                            "`where` select branches must have a `@simd` type",
+                        );
+                    }
+                    if !self.types_exact_eq(tty, ety) {
+                        self.diags.error(
+                            span,
+                            "expr.simd.ops",
+                            "`where` select branches must have the same `@simd` type",
+                        );
+                    }
+                }
+                tty
             }
             ExprKind::IfLet {
                 pat,
@@ -8646,6 +9284,53 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     return rty;
                 }
+                // `@simd` lane-wise comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) return `Mask[N]`,
+                // supporting both vector-vector and scalar broadcast (`chunk == '"'`, `v < 0.0`).
+                if let Some((lane, lanes)) = self.simd_shape(lt) {
+                    let mut rt_eff = rt;
+                    if rt_eff != lt
+                        && rt_eff != lane
+                        && matches!(
+                            self.ast.expr(rhs).kind,
+                            ExprKind::Int(_) | ExprKind::Float(_)
+                        )
+                    {
+                        rt_eff = self.check_expr(rhs, Some(lane));
+                    }
+                    if rt_eff == lt || rt_eff == lane {
+                        return self.intern_local_mask(lanes);
+                    }
+                    if rt_eff != TypeId::ERROR {
+                        self.diags.error(
+                            span,
+                            "types.struct.simd",
+                            "invalid `@simd` comparison operands",
+                        );
+                    }
+                    return self.intern_local_mask(lanes);
+                }
+                if let Some((lane, lanes)) = self.simd_shape(rt) {
+                    let mut lt_eff = lt;
+                    if lt_eff != lane
+                        && matches!(
+                            self.ast.expr(lhs).kind,
+                            ExprKind::Int(_) | ExprKind::Float(_)
+                        )
+                    {
+                        lt_eff = self.check_expr(lhs, Some(lane));
+                    }
+                    if lt_eff == lane {
+                        return self.intern_local_mask(lanes);
+                    }
+                    if lt_eff != TypeId::ERROR {
+                        self.diags.error(
+                            span,
+                            "types.struct.simd",
+                            "invalid `@simd` comparison operands",
+                        );
+                    }
+                    return self.intern_local_mask(lanes);
+                }
                 if lt != TypeId::ERROR
                     && rt != TypeId::ERROR
                     && (matches!(self.tmeta(lt).kind, TypeKind::Flags(_))
@@ -8708,10 +9393,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     return rty;
                 }
-                if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
-                    if sm.is_simd && lt == rt && sm.simd_lane.is_some_and(|l| l.is_int()) {
+                if let Some((lane, _)) = self.simd_shape(lt) {
+                    if lt == rt && lane.is_int() {
                         return lt;
                     }
+                }
+                if matches!(self.tmeta(lt).kind, TypeKind::Mask(_)) {
+                    if !self.types_exact_eq(lt, rt) {
+                        self.diags.error(
+                            span,
+                            "types.simd.mask",
+                            "bitwise operators on `Mask[N]` require matching lane counts",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    return lt;
                 }
                 if matches!(self.tmeta(lt).kind, TypeKind::Flags(_)) {
                     if rt != lt {
@@ -8780,33 +9476,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     lt = self.check_expr(lhs, Some(rt));
                 }
                 // Re-type untyped literal on RHS for `@simd` scalar broadcast (`v * 2.0`, `v + 1.0`).
-                if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
-                    if sm.is_simd && is_broadcast_op {
-                        if let Some(lane) = sm.simd_lane {
-                            if rt != lt
-                                && rt != lane
-                                && matches!(
-                                    self.ast.expr(rhs).kind,
-                                    ExprKind::Int(_) | ExprKind::Float(_)
-                                )
-                            {
-                                rt = self.check_expr(rhs, Some(lane));
-                            }
+                if let Some((lane, _)) = self.simd_shape(lt) {
+                    if is_broadcast_op || (is_int_only_simd_op && lane.is_int()) {
+                        if rt != lt
+                            && rt != lane
+                            && matches!(
+                                self.ast.expr(rhs).kind,
+                                ExprKind::Int(_) | ExprKind::Float(_)
+                            )
+                        {
+                            rt = self.check_expr(rhs, Some(lane));
                         }
                     }
                 }
                 // Handle commutative `@simd` scalar-on-left (`0.5 * vec4`, `1.0 + vec4`).
-                if let TypeKind::Struct(sm) = &self.tmeta(rt).kind {
-                    if sm.is_simd && is_broadcast_op {
-                        if let Some(lane) = sm.simd_lane {
-                            if lt != lane
-                                && matches!(
-                                    self.ast.expr(lhs).kind,
-                                    ExprKind::Int(_) | ExprKind::Float(_)
-                                )
-                            {
-                                lt = self.check_expr(lhs, Some(lane));
-                            }
+                if let Some((lane, _)) = self.simd_shape(rt) {
+                    if is_broadcast_op || (is_int_only_simd_op && lane.is_int()) {
+                        if lt != lane
+                            && matches!(
+                                self.ast.expr(lhs).kind,
+                                ExprKind::Int(_) | ExprKind::Float(_)
+                            )
+                        {
+                            lt = self.check_expr(lhs, Some(lane));
                         }
                     }
                 }
@@ -8815,11 +9507,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     rty
-                } else if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
-                    let lane_ok = !is_int_only_simd_op || sm.simd_lane.is_some_and(|l| l.is_int());
-                    if sm.is_simd
-                        && lane_ok
-                        && (rt == lt || (is_broadcast_op && Some(rt) == sm.simd_lane))
+                } else if let Some((lane, _)) = self.simd_shape(lt) {
+                    let lane_ok = !is_int_only_simd_op || lane.is_int();
+                    if lane_ok
+                        && (rt == lt
+                            || ((is_broadcast_op || (is_int_only_simd_op && lane.is_int()))
+                                && rt == lane))
                     {
                         lt
                     } else {
@@ -8830,8 +9523,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                         TypeId::ERROR
                     }
-                } else if let TypeKind::Struct(sm) = &self.tmeta(rt).kind {
-                    if sm.is_simd && is_broadcast_op && Some(lt) == sm.simd_lane {
+                } else if let Some((lane, _)) = self.simd_shape(rt) {
+                    let lane_ok = !is_int_only_simd_op || lane.is_int();
+                    if lane_ok
+                        && (is_broadcast_op || (is_int_only_simd_op && lane.is_int()))
+                        && lt == lane
+                    {
                         rt
                     } else {
                         self.diags.error(
@@ -9096,6 +9793,35 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             bty
         };
         let found_res: Option<(ResolvedField, TypeId)> = match &self.tmeta(eff_bty).kind {
+            TypeKind::Soa { elem, len } => {
+                let (elem, len) = (*elem, *len);
+                let field_info = match &self.tmeta(elem).kind {
+                    TypeKind::Struct(sm) => {
+                        let mut off = 0u32;
+                        let mut found = None;
+                        for f in &sm.fields {
+                            let chan_sz = (len as u32) * self.tmeta(f.ty).size;
+                            if f.name == field_sym {
+                                found = Some((off, f.ty));
+                                break;
+                            }
+                            off += chan_sz;
+                        }
+                        found
+                    }
+                    _ => None,
+                };
+                field_info.map(|(off, fty)| {
+                    let vty = self.intern_local_simd_vec(fty, len);
+                    (
+                        ResolvedField::StructField {
+                            offset: off,
+                            field_ty: vty,
+                        },
+                        vty,
+                    )
+                })
+            }
             TypeKind::Struct(sm) => {
                 if let Some(f) = sm.fields.iter().find(|f| f.name == field_sym) {
                     Some((
@@ -9498,6 +10224,30 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if let Some(tid) = self.index.get_type_fast(bsym) {
                         if let Some(fid) = self.index.get_method_fast(tid, method_sym) {
                             return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
+                        }
+                        // Built-in `SimdType.load(slice)` (`types.struct.simd`)
+                        if mname == "load" && arg_list.len() == 1 {
+                            if let Some((lane_ty, _)) = self.simd_shape(tid) {
+                                let at = self.check_expr(arg_list[0].expr, None);
+                                let ok = at == TypeId::ERROR
+                                    || matches!(
+                                        self.tmeta(at).kind,
+                                        TypeKind::Slice { elem, .. }
+                                            | TypeKind::Array { elem, .. }
+                                            | TypeKind::Vec(elem)
+                                            if elem == lane_ty
+                                    );
+                                if !ok {
+                                    let l_s = self.fmt_ty(lane_ty);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.struct.simd",
+                                        format!("`@simd` `.load(...)` expects a `[{l_s}]` slice or array"),
+                                    );
+                                }
+                                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdLoad(tid);
+                                return tid;
+                            }
                         }
                         if let TypeKind::Enum(em) = &self.index.type_meta(tid).kind {
                             if mname == "from_int"
@@ -10497,6 +11247,212 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     _ => {}
                 },
+                TypeKind::Mask(lanes) => match mname {
+                    "bits" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
+                            recv: base,
+                            lanes,
+                            op: MaskOp::Bits,
+                        };
+                        return if lanes > 32 { TypeId::U64 } else { TypeId::U32 };
+                    }
+                    "any" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
+                            recv: base,
+                            lanes,
+                            op: MaskOp::Any,
+                        };
+                        return TypeId::BOOL;
+                    }
+                    "all" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
+                            recv: base,
+                            lanes,
+                            op: MaskOp::All,
+                        };
+                        return TypeId::BOOL;
+                    }
+                    "count" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
+                            recv: base,
+                            lanes,
+                            op: MaskOp::Count,
+                        };
+                        return TypeId::U32;
+                    }
+                    _ => {}
+                },
+                TypeKind::Soa { elem, len } if mname == "store" && arg_list.len() == 1 => {
+                    let at = self.check_expr(arg_list[0].expr, None);
+                    let ok = at == TypeId::ERROR
+                        || matches!(
+                            self.tmeta(at).kind,
+                            TypeKind::Slice { elem: e, is_mut: true }
+                                | TypeKind::Array { elem: e, .. }
+                                | TypeKind::Vec(e)
+                                if self.types_exact_eq(e, elem)
+                        );
+                    if !ok {
+                        let es = self.fmt_ty(elem);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "types.simd.soa",
+                            format!("`Soa[{es}, {len}].store(...)` expects a `mut [{es}]` slice or array"),
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SoaStore {
+                        recv: base,
+                        soa_ty: recv_ty,
+                        elem_ty: elem,
+                        len,
+                    };
+                    return TypeId::VOID;
+                }
+                TypeKind::Distinct { is_simd: true, .. }
+                | TypeKind::Struct(_)
+                | TypeKind::SimdVec { .. }
+                    if matches!(mname, "dot" | "avg" | "rcp_approx" | "rsqrt_approx")
+                        && self.simd_shape(recv_ty).is_some() =>
+                {
+                    let (lane_ty, _) = self.simd_shape(recv_ty).unwrap();
+                    match mname {
+                        "dot" if arg_list.len() == 1 => {
+                            let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
+                            if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "expr.simd.ops",
+                                    "`.dot(other)` requires matching `@simd` types",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                recv: base,
+                                ty: recv_ty,
+                                op: SimdMethodOp::Dot,
+                            };
+                            return lane_ty;
+                        }
+                        "avg" if arg_list.len() == 1 => {
+                            let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
+                            if !lane_ty.is_int() {
+                                self.diags.error(
+                                    span,
+                                    "expr.simd.ops",
+                                    "`.avg(other)` requires an integer `@simd` type",
+                                );
+                            } else if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "expr.simd.ops",
+                                    "`.avg(other)` requires matching `@simd` types",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                recv: base,
+                                ty: recv_ty,
+                                op: SimdMethodOp::Avg,
+                            };
+                            return recv_ty;
+                        }
+                        "rcp_approx" if arg_list.is_empty() => {
+                            if !lane_ty.is_float() {
+                                self.diags.error(
+                                    span,
+                                    "expr.simd.ops",
+                                    "`.rcp_approx()` requires a floating-point `@simd` type",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                recv: base,
+                                ty: recv_ty,
+                                op: SimdMethodOp::RcpApprox,
+                            };
+                            return recv_ty;
+                        }
+                        "rsqrt_approx" if arg_list.is_empty() => {
+                            if !lane_ty.is_float() {
+                                self.diags.error(
+                                    span,
+                                    "expr.simd.ops",
+                                    "`.rsqrt_approx()` requires a floating-point `@simd` type",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                recv: base,
+                                ty: recv_ty,
+                                op: SimdMethodOp::RsqrtApprox,
+                            };
+                            return recv_ty;
+                        }
+                        _ => {}
+                    }
+                }
+                TypeKind::Distinct { is_simd: true, .. }
+                | TypeKind::Struct(_)
+                | TypeKind::SimdVec { .. }
+                    if mname == "compact"
+                        && arg_list.len() == 1
+                        && self.simd_shape(recv_ty).is_some() =>
+                {
+                    let (_, lanes) = self.simd_shape(recv_ty).unwrap();
+                    let mty = self.check_expr(arg_list[0].expr, None);
+                    let mask_ok = mty == TypeId::ERROR
+                        || matches!(self.tmeta(mty).kind, TypeKind::Mask(n) if n == lanes);
+                    if !mask_ok {
+                        self.diags.error(
+                            arg_list[0].span,
+                            "types.simd.mask",
+                            format!("`.compact(mask)` expects a `Mask[{lanes}]` argument"),
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdCompact {
+                        recv: base,
+                        ty: recv_ty,
+                        lanes,
+                    };
+                    let rm = self.tmeta(recv_ty);
+                    let (rsz, ral) = (rm.size, rm.align);
+                    let off2 = align_up(rsz, 4);
+                    let t_al = ral.max(4);
+                    let t_sz = align_up(off2 + 4, t_al);
+                    return self.intern_local_type(
+                        TypeKind::Tuple(vec![recv_ty, TypeId::U32]),
+                        t_sz,
+                        t_al,
+                        true,
+                    );
+                }
+                TypeKind::Distinct { is_simd: true, .. }
+                | TypeKind::Struct(_)
+                | TypeKind::SimdVec { .. }
+                    if mname == "store"
+                        && arg_list.len() == 1
+                        && self.simd_shape(recv_ty).is_some() =>
+                {
+                    let (lane_ty, _) = self.simd_shape(recv_ty).unwrap();
+                    let at = self.check_expr(arg_list[0].expr, None);
+                    let ok = at == TypeId::ERROR
+                        || matches!(
+                            self.tmeta(at).kind,
+                            TypeKind::Slice { elem, is_mut: true }
+                                | TypeKind::Array { elem, .. }
+                                | TypeKind::Vec(elem)
+                                if elem == lane_ty
+                        );
+                    if !ok {
+                        let l_s = self.fmt_ty(lane_ty);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "types.struct.simd",
+                            format!("`@simd` `.store(...)` expects a `mut [{l_s}]` slice or array"),
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdStore {
+                        recv: base,
+                        ty: recv_ty,
+                    };
+                    return TypeId::VOID;
+                }
                 TypeKind::GpuBuffer(elem) => match mname {
                     "ptr" => {
                         let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Ptr };
@@ -10926,7 +11882,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             // Comptime reflection intrinsics (`refl.comptime`)
             if let Some(val) = self.try_comptime_reflection(name, &arg_list) {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeInt(val);
-                return if name == "type_id" {
+                return if matches!(name, "type_id" | "simd_lanes" | "simd_registers") {
                     TypeId::U32
                 } else {
                     TypeId::U64
@@ -11150,15 +12106,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return TypeId::U32;
                 }
                 let vty = self.check_expr(arg_list[0].expr, None);
-                let is_simd_struct = matches!(
-                    &self.tmeta(vty).kind,
-                    TypeKind::Struct(sm) if sm.is_simd && sm.simd_lane.is_some()
-                );
-                if vty != TypeId::ERROR && !is_simd_struct {
+                let is_simd_ty = self.simd_shape(vty).is_some();
+                if vty != TypeId::ERROR && !is_simd_ty {
                     self.diags.error(
                         self.ast.expr(arg_list[0].expr).span,
                         "types.struct.simd",
-                        "`simd_movemask` requires a `@simd` struct argument",
+                        "`simd_movemask` requires a `@simd` value argument",
                     );
                 }
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMoveMask(vty);
@@ -11334,7 +12287,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     ) -> TypeId {
         {
             {
-                if let TypeKind::Distinct { underlying } = self.index.type_meta(tid).kind {
+                if let TypeKind::Distinct { underlying, is_simd } = self.index.type_meta(tid).kind {
                     if arg_list.len() != 1 || arg_list[0].name.is_some() {
                         self.diags.error(
                             span,
@@ -11342,6 +12295,37 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             "distinct type constructor expects exactly one positional argument",
                         );
                         return tid;
+                    }
+                    if is_simd {
+                        if let TypeKind::Array { elem, .. } = self.tmeta(underlying).kind {
+                            let is_array_lit = matches!(
+                                self.ast.expr(arg_list[0].expr).kind,
+                                ExprKind::ArrayLit(_)
+                            );
+                            if !is_array_lit {
+                                let at = self.check_expr(arg_list[0].expr, Some(elem));
+                                self.consume_expr(arg_list[0].expr);
+                                if self.types_compatible(at, elem) {
+                                    self.out.call_targets[eid.0 as usize] =
+                                        ResolvedCall::SimdSplat(tid);
+                                    return tid;
+                                }
+                                if !self.types_compatible(at, underlying) {
+                                    let exp_s = self.fmt_ty(elem);
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.struct.simd",
+                                        format!(
+                                            "@simd splat argument mismatch: expected `{exp_s}`, found `{got_s}`"
+                                        ),
+                                    );
+                                }
+                                self.out.call_targets[eid.0 as usize] =
+                                    ResolvedCall::DistinctInit(tid);
+                                return tid;
+                            }
+                        }
                     }
                     let at = self.check_expr(arg_list[0].expr, Some(underlying));
                     self.consume_expr(arg_list[0].expr);
@@ -11589,10 +12573,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             if first_is_untyped_flt && common_ty == TypeId::F64 && aty == TypeId::F32 {
                 common_ty = self.check_expr(arg_list[0].expr, Some(TypeId::F32));
-            } else if common_ty == aty
-                && matches!(&self.tmeta(common_ty).kind, TypeKind::Struct(sm) if sm.is_simd)
-            {
-                // Same `@simd` struct type (component-wise min/max/abs/clamp/fma)
+            } else if common_ty == aty && self.simd_shape(common_ty).is_some() {
+                // Same `@simd` type (component-wise min/max/abs/clamp/fma)
             } else if let Some(merged) = common_numeric(common_ty, aty) {
                 common_ty = merged;
             } else {
@@ -11607,9 +12589,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
 
-        let is_simd_struct =
-            matches!(&self.tmeta(common_ty).kind, TypeKind::Struct(sm) if sm.is_simd);
-        if !common_ty.is_numeric() && !is_simd_struct {
+        let is_simd_ty = self.simd_shape(common_ty).is_some();
+        if !common_ty.is_numeric() && !is_simd_ty {
             if common_ty != TypeId::ERROR {
                 self.diags.error(
                     span,

@@ -674,7 +674,7 @@ impl<'a, 's> SpvModule<'a, 's> {
                 None => self.index.type_meta(tid),
             };
             match &meta.kind {
-                TypeKind::Distinct { underlying } => tid = *underlying,
+                TypeKind::Distinct { underlying, .. } => tid = *underlying,
                 TypeKind::Enum(em) => tid = em.repr_ty,
                 TypeKind::Flags(fm) => tid = fm.repr_ty,
                 _ => return tid,
@@ -2014,7 +2014,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 let rv = self.emit_expr(rhs);
                 self.emit_binop(op, lv, lty, rv, rty, ety)
             }
-            ExprKind::Cast(inner, _) => {
+            ExprKind::Cast(inner, _, _) => {
                 let from_ty = self.cf.typed.expr_types[inner.0 as usize];
                 let iv = self.emit_expr(inner);
                 self.emit_cast(iv, from_ty, ety)

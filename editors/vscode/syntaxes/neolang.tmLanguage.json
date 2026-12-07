@@ -89,7 +89,7 @@
       "patterns": [
         {
           "name": "keyword.declaration.neo",
-          "match": "\\b(fn|const|struct|enum|flags|view|use|pipeline|extern)\\b"
+          "match": "\\b(fn|const|struct|enum|flags|view|type|use|pipeline|extern)\\b"
         },
         {
           "name": "keyword.control.neo",
@@ -97,7 +97,7 @@
         },
         {
           "name": "keyword.other.neo",
-          "match": "\\b(as|from|set)\\b"
+          "match": "\\b(as[%|]?|from|set)\\b"
         },
         {
           "name": "storage.modifier.neo",
@@ -130,7 +130,7 @@
           }
         },
         {
-          "match": "\\b(print|write|debug|sin|cos|tan|asin|acos|atan|atan2|sqrt|pow|floor|ceil|round|exp|ln|log2|log10|abs|min|max|clamp|sincos|type_name|size_of|align_of|field_count|variant_count)\\b\\s*(?=\\()",
+          "match": "\\b(print|write|debug|assert|static_assert|sin|cos|tan|asin|acos|atan|atan2|sqrt|pow|floor|ceil|round|exp|ln|log2|log10|abs|min|max|clamp|fma|sincos|ctz|clz|popcnt|type_name|size_of|align_of|field_count|variant_count|simd_lanes|simd_registers|simd_movemask)\\b\\s*(?=\\()",
           "captures": {
             "1": { "name": "support.function.builtin.neo" }
           }

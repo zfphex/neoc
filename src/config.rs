@@ -35,6 +35,14 @@ impl TargetArch {
             compile_error!("neoc supports 64-bit x86_64 and aarch64 hosts only")
         }
     }
+
+    pub fn default_simd_bytes(self) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if self == TargetArch::X86_64 && std::is_x86_feature_detected!("avx2") {
+            return 32;
+        }
+        16
+    }
 }
 
 /// Swappable register allocation strategies operating directly on `IrFunc`
@@ -228,6 +236,9 @@ pub struct CompileOptions {
     pub test_mode: bool,
     /// When `true`, records human-readable assembly text during codegen (`neoc asm`).
     pub emit_asm: bool,
+    /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
+    /// Drives `TARGET_SIMD_BYTES`, `simd_registers(T)`, and AVX2/NEON vector lowering.
+    pub target_simd_bytes: u32,
 }
 
 impl CompileOptions {
@@ -235,12 +246,18 @@ impl CompileOptions {
     pub const fn overflow_checks_enabled(self) -> bool {
         self.check_overflow || matches!(self.profile, CompileProfile::Sandbox)
     }
+
+    #[inline]
+    pub const fn use_avx2(self) -> bool {
+        matches!(self.target, TargetArch::X86_64) && self.target_simd_bytes >= 32
+    }
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
+        let target = TargetArch::host();
         Self {
-            target: TargetArch::host(),
+            target,
             profile: CompileProfile::Native,
             opt: OptConfig::default(),
             enable_profiling: false,
@@ -248,6 +265,7 @@ impl Default for CompileOptions {
             aot: false,
             test_mode: false,
             emit_asm: false,
+            target_simd_bytes: target.default_simd_bytes(),
         }
     }
 }

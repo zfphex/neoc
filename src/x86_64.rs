@@ -2813,6 +2813,73 @@ fn emit_x64_inst(
             e.buf.emit_u8(0xF8);
             asm!(e, "sfence");
         }
+        Op::VPermuteU8 { lut, idx, bounded } => {
+            let xlut = x64_load_v128(alloc.loc(lut), XFS0, frame, buf);
+            let xidx = x64_load_v128(alloc.loc(idx), XFS1, frame, buf);
+            let xd = x64_dst_fp(dst_loc, XFS0);
+            let mut e = X64Enc::new(buf);
+            // Pick `work` for lut copy (cannot alias xidx) and `tmp` for 0x70 splat (cannot alias work).
+            let work = if xd != xidx && xd != XFS1 { xd } else { XFS0 };
+            if work != xlut {
+                e.movaps(work, xlut);
+            }
+            let idx_reg = if bounded {
+                xidx
+            } else {
+                // Save xidx in memory-safe scratch: if xidx == XFS1, we can't overwrite XFS1 before paddusb,
+                // so splat 0x70 into XFS1 only when xidx != XFS1; if xidx == XFS1, spill-free trick:
+                // use Xmm(15) if free? No, xidx can be XFS1 only if idx was spilled, in which case we can
+                // reload idx into XFS1 AFTER or just emit paddusb XFS1, [mem]—even simpler:
+                // if xidx != XFS1, splat 0x70 into XFS1 and `paddusb XFS1, xidx`.
+                // if xidx == XFS1, push 0x7070..70 onto stack (16B) and `paddusb XFS1, [rsp]`!
+                e.mov_imm64(XS0, 0x7070_7070_7070_7070u64);
+                if xidx != XFS1 {
+                    // movq XFS1, XS0 (66 [REX.W] 0F 6E /r)
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(true, XFS1.hi(), false, XS0.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0x6E);
+                    e.emit_modrm(0b11, XFS1.low3(), XS0.low3());
+                    // punpcklqdq XFS1, XFS1 (66 [REX] 0F 6C /r)
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, XFS1.hi(), false, XFS1.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0x6C);
+                    e.emit_modrm(0b11, XFS1.low3(), XFS1.low3());
+                    // paddusb XFS1, xidx (66 [REX] 0F DC /r)
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, XFS1.hi(), false, xidx.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0xDC);
+                    e.emit_modrm(0b11, XFS1.low3(), xidx.low3());
+                } else {
+                    // Push 16 bytes of 0x70 onto stack, `paddusb XFS1, [rsp]`, add rsp, 16
+                    e.push(XS0);
+                    e.push(XS0);
+                    // paddusb XFS1, [rsp] (66 [REX] 0F DC /r, mod=00, rm=100, SIB=0x24)
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, XFS1.hi(), false, false);
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0xDC);
+                    e.emit_modrm(0b00, XFS1.low3(), 0b100);
+                    e.buf.emit_u8(0x24);
+                    e.add_imm(true, Gpr::RSP, 16);
+                }
+                XFS1
+            };
+            // pshufb work, idx_reg (66 [REX] 0F 38 00 /r)
+            e.buf.emit_u8(0x66);
+            e.emit_rex(false, work.hi(), false, idx_reg.hi());
+            e.buf.emit_u8(0x0F);
+            e.buf.emit_u8(0x38);
+            e.buf.emit_u8(0x00);
+            e.emit_modrm(0b11, work.low3(), idx_reg.low3());
+            asm!(e, "pshufb {}, {}", work.name(), idx_reg.name());
+            if work != xd {
+                e.movaps(xd, work);
+            }
+            x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+        }
         Op::VMoveMask(a) => {
             let xa = x64_load_v128(alloc.loc(a), XFS0, frame, buf);
             let rd = x64_dst_gp(dst_loc, XS0);

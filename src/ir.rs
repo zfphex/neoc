@@ -320,6 +320,13 @@ pub enum Op {
     StoreFence,
     /// Extracts the sign bit (MSB) of each lane of a `V128` register into a `u32` bitmask.
     VMoveMask(ValueId),
+    /// 16-byte parallel lookup (`pshufb` / `tbl`): lane `i` = `idx[i] < 16 ? lut[idx[i]] : 0`.
+    /// When `bounded` is true, `idx` is statically guaranteed `< 16` so x86-64 emits raw `pshufb`.
+    VPermuteU8 {
+        lut: ValueId,
+        idx: ValueId,
+        bounded: bool,
+    },
     /// Broadcasts a scalar `f32`/`i32` into all 4 lanes of a `V128`.
     VSplat(ValueId),
     VAdd(ValueId, ValueId),
@@ -639,6 +646,10 @@ impl IrFunc {
             | Op::VReduceAdd(a)
             | Op::VMoveMask(a)
             | Op::VReduce { val: a, .. } => f(a),
+            Op::VPermuteU8 { lut, idx, .. } => {
+                f(lut);
+                f(idx);
+            }
             Op::Add(a, b)
             | Op::Sub(a, b)
             | Op::Mul(a, b)
@@ -1747,6 +1758,32 @@ fn interp_call(
                         0
                     }
                     Op::StoreFence | Op::VZeroUpper => 0,
+                    Op::VPermuteU8 { lut, idx, .. } => {
+                        let la = vecs[lut.0 as usize];
+                        let ia = vecs[idx.0 as usize];
+                        let mut lb = [0u8; 16];
+                        let mut ib = [0u8; 16];
+                        for k in 0..4 {
+                            lb[k * 4..k * 4 + 4].copy_from_slice(&la[k].to_le_bytes());
+                            ib[k * 4..k * 4 + 4].copy_from_slice(&ia[k].to_le_bytes());
+                        }
+                        let mut out = [0u8; 16];
+                        for i in 0..16 {
+                            let k = ib[i] as usize;
+                            out[i] = if k < 16 { lb[k] } else { 0 };
+                        }
+                        let mut ov = [0u32; 4];
+                        for k in 0..4 {
+                            ov[k] = u32::from_le_bytes([
+                                out[k * 4],
+                                out[k * 4 + 1],
+                                out[k * 4 + 2],
+                                out[k * 4 + 3],
+                            ]);
+                        }
+                        vecs[inst.dst.0 as usize] = ov;
+                        0
+                    }
                     Op::VMoveMask(a) => {
                         let la = vecs[a.0 as usize];
                         let mut mask: u32 = 0;

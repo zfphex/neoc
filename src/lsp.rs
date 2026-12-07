@@ -450,6 +450,7 @@ fn collect_local_syms(
         match &tr.kind {
             TypeRefKind::Named(s) => record(*s),
             TypeRefKind::Qualified(_, s) => record(*s),
+            TypeRefKind::ConstInt(_) => {}
             TypeRefKind::Generic(s, args) => {
                 record(*s);
                 for a in args {
@@ -679,7 +680,7 @@ fn analyze_document(
 
     let profile = CompileProfile::default();
 
-    let mut index = ProgramIndex::new(interner, profile);
+    let mut index = ProgramIndex::new(interner, profile, crate::config::TargetArch::host().default_simd_bytes());
     index.register_items(&combined_src, &items, &mut diags);
 
     // Record declaration spans for go-to-definition.
@@ -1002,6 +1003,8 @@ fn builtin_hover(name: &str) -> Option<&'static str> {
         "Vec" => "```neolang\nVec[T]\n```\nOwned, dynamically resizable contiguous array (`push`, `pop`, `len`, `clear`, `reserve`, `as_slice`).",
         "Map" => "```neolang\nMap[K, V]\n```\nOwned hash map (`insert`, `get`, `contains`, `remove`, `len`).",
         "Table" => "```neolang\nTable[T]\n```\nOwned 64B-aligned SIMD-padded SoA table (`push`, `spawn`, `destroy`, `get`, `set`, `clear`, `reserve`, `append`, `count`, `rows`).",
+        "Soa" => "```neolang\nSoa[T, N]\n```\nStack/register-resident Structure-of-Arrays block of `N` structs (`Soa[T, N].load(slice)`, `block.store(mut_slice)`).",
+        "Mask" => "```neolang\nMask[N]\n```\nBuilt-in `N`-lane SIMD predicate mask (`where mask: a else: b`, `.bits()`, `.any()`, `.all()`, `.count()`, `.indices()`).",
         "Region" => "```neolang\nRegion(cap_bytes: i64)\n```\nLinear bump allocator arena with `checkpoint()` and `with` scope rollback.",
         "Option" => "```neolang\nOption[T]\n```\nOptional value: `Option.Some(val)` or `Option.None`.",
         "Result" => "```neolang\nResult[T, E]\n```\nFallible result: `Result.Ok(val)` or `Result.Err(err)`. Supports `?`, `or_return`, and `or_else`.",
@@ -1135,7 +1138,7 @@ fn find_type_ref_at(tr: &TypeRef, offset: u32) -> Option<&TypeRef> {
             }
             Some(tr)
         }
-        TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) => Some(tr),
+        TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) | TypeRefKind::ConstInt(_) => Some(tr),
     }
 }
 
@@ -1182,7 +1185,10 @@ fn hover_from_resolved_call(
                 index.interner.resolve(sig.name)
             ))
         }
-        ResolvedCall::StructInit(tid) | ResolvedCall::DistinctInit(tid) => {
+        ResolvedCall::StructInit(tid)
+        | ResolvedCall::DistinctInit(tid)
+        | ResolvedCall::SimdSplat(tid)
+        | ResolvedCall::SimdLoad(tid) => {
             Some(format_type_hover(index, tid))
         }
         ResolvedCall::ArrayAsSlice { elem_ty, is_mut, .. } => {
@@ -1385,6 +1391,43 @@ fn hover_from_resolved_call(
                 "```neolang\nfn {mname}(col) -> {ct}\n```\nDeterministic column reduction (`data.simd-loop.reductions`)."
             ))
         }
+        ResolvedCall::SimdStore { ty, .. } => {
+            let st = format_type(index, Some(typed), ty);
+            Some(format!(
+                "```neolang\nfn {st}.store(self, dst: mut [Scalar])\n```\nStore `@simd` lanes to slice or array (`types.struct.simd`)."
+            ))
+        }
+        ResolvedCall::MaskMethod { lanes, op, .. } => {
+            let (m, ret) = match op {
+                crate::sema::MaskOp::Bits => ("bits", if lanes > 32 { "u64" } else { "u32" }),
+                crate::sema::MaskOp::Any => ("any", "bool"),
+                crate::sema::MaskOp::All => ("all", "bool"),
+                crate::sema::MaskOp::Count => ("count", "u32"),
+            };
+            Some(format!("```neolang\nfn Mask[{lanes}].{m}(self) -> {ret}\n```"))
+        }
+        ResolvedCall::SimdCompact { ty, lanes, .. } => {
+            let st = format_type(index, Some(typed), ty);
+            Some(format!("```neolang\nfn {st}.compact(self, mask: Mask[{lanes}]) -> ({st}, u32)\n```"))
+        }
+        ResolvedCall::SimdMethod { ty, op, .. } => {
+            let st = format_type(index, Some(typed), ty);
+            let m = match op {
+                crate::sema::SimdMethodOp::Dot => "dot(self, other)",
+                crate::sema::SimdMethodOp::Avg => "avg(self, other)",
+                crate::sema::SimdMethodOp::RcpApprox => "rcp_approx(self)",
+                crate::sema::SimdMethodOp::RsqrtApprox => "rsqrt_approx(self)",
+            };
+            Some(format!("```neolang\nfn {st}.{m}\n```"))
+        }
+        ResolvedCall::SoaLoad { elem_ty, len, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            Some(format!("```neolang\nfn Soa[{et}, {len}].load(src: [{et}]) -> Soa[{et}, {len}]\n```"))
+        }
+        ResolvedCall::SoaStore { elem_ty, len, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            Some(format!("```neolang\nfn Soa[{et}, {len}].store(self, dst: mut [{et}])\n```"))
+        }
     }
 }
 
@@ -1463,6 +1506,9 @@ fn hover_from_resolved_field(
         ResolvedField::FieldsOfValue { field_ty, .. } => Some(format!(
             "```neolang\n(field metadata) value: {}\n```",
             format_type(index, Some(typed), field_ty)
+        )),
+        ResolvedField::MaskIndices { lanes, .. } => Some(format!(
+            "```neolang\nfn Mask[{lanes}].indices(self) -> iter u32\n```"
         )),
     }
 }
@@ -2505,6 +2551,8 @@ fn push_type_completions(doc: &DocAnalysis, out: &mut CompletionCollector) {
         ("Vec", "Vec[T]"),
         ("Map", "Map[K, V]"),
         ("Table", "Table[T]"),
+        ("Soa", "Soa[T, N]"),
+        ("Mask", "Mask[N]"),
         ("Option", "Option[T]"),
         ("Result", "Result[T, E]"),
         ("Handle", "Handle[T]"),
@@ -2822,6 +2870,7 @@ fn is_keyword_tok(kind: TokKind) -> bool {
             | TokKind::KwEnum
             | TokKind::KwFlags
             | TokKind::KwView
+            | TokKind::KwType
             | TokKind::KwPipeline
             | TokKind::KwExtern
             | TokKind::KwIf
@@ -3040,7 +3089,23 @@ fn classify_ident_token(
     // Built-in generic containers
     if matches!(
         word,
-        "Vec" | "Map" | "Table" | "Option" | "Result" | "Handle" | "Task" | "Channel" | "Ptr"
+        "Vec"
+            | "Map"
+            | "Table"
+            | "Soa"
+            | "Mask"
+            | "Option"
+            | "Result"
+            | "Handle"
+            | "Task"
+            | "Channel"
+            | "Ptr"
+            | "Gpu"
+            | "GpuRw"
+            | "GpuSlice"
+            | "GpuSliceRw"
+            | "GpuBuffer"
+            | "GpuTable"
     ) {
         return Some((ST_TYPE, 0));
     }
@@ -3555,7 +3620,7 @@ fn walk_type_ref(tr: &TypeRef, f: &mut impl FnMut(&TypeRef)) {
                 walk_type_ref(r, f);
             }
         }
-        TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) => {}
+        TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) | TypeRefKind::ConstInt(_) => {}
     }
 }
 
@@ -3916,7 +3981,10 @@ fn resolve_rename_target(doc: &DocAnalysis, offset: u32) -> Option<(RenameTarget
                                         doc.index.interner.resolve(sf.name),
                                     )
                                 }),
-                            ResolvedCall::StructInit(tid) | ResolvedCall::DistinctInit(tid) => {
+                            ResolvedCall::StructInit(tid)
+        | ResolvedCall::DistinctInit(tid)
+        | ResolvedCall::SimdSplat(tid)
+        | ResolvedCall::SimdLoad(tid) => {
                                 RenameTarget::from_type(doc, tid)
                             }
                             ResolvedCall::EnumInit { enum_ty, variant_idx } => {

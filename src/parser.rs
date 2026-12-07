@@ -738,6 +738,15 @@ impl<'a> TokCursor<'a> {
             });
         }
 
+        if self.peek() == TokKind::IntLit {
+            let txt = self.cur_text().replace('_', "");
+            let n = txt.parse::<u32>().unwrap_or(0);
+            self.bump();
+            return Some(TypeRef {
+                kind: TypeRefKind::ConstInt(n),
+                span: start,
+            });
+        }
         let (name, mut end_sp) = self.expect_ident_as("type", "types.syntax")?;
         if self.eat(TokKind::Dot) {
             let (ty_name, sp2) = self.expect_ident_as("type name", "types.syntax")?;
@@ -1604,6 +1613,15 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 span: start.merge(end),
             });
         }
+        if self.peek() == TokKind::IntLit {
+            let txt = self.cur_text().replace('_', "");
+            let n = txt.parse::<u32>().unwrap_or(0);
+            self.bump();
+            return Some(TypeRef {
+                kind: TypeRefKind::ConstInt(n),
+                span: start,
+            });
+        }
         let (name, mut end_sp) = self.expect_ident_as("type", "types.syntax")?;
         if self.eat(TokKind::Dot) {
             let (ty_name, sp2) = self.expect_ident_as("type name", "types.syntax")?;
@@ -2393,7 +2411,9 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     is_simd: false,
                     is_stream: false,
                     stream_unfenced: false,
+                    simd_width: 0,
                     simd_unroll: 0,
+                    simd_tail: SimdTailPolicy::Auto,
                     var,
                     iter,
                     filter,
@@ -2413,8 +2433,83 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         )
     }
 
+    /// Parses optional execution shape `[W x U]` or `[NATIVE x U, tail: mask|scalar]` after `simd`.
+    fn parse_simd_shape(&mut self) -> (u8, u8, SimdTailPolicy) {
+        if !self.eat(TokKind::LBracket) {
+            return (0, 0, SimdTailPolicy::Auto);
+        }
+        let mut width = 0u8;
+        let mut unroll = 1u8;
+        let mut tail = SimdTailPolicy::Auto;
+        if self.peek() == TokKind::Ident && self.cur_text() == "NATIVE" {
+            self.bump();
+            width = 0;
+        } else if self.peek() == TokKind::IntLit {
+            let txt = self.cur_text().replace('_', "");
+            width = txt.parse::<u8>().unwrap_or(0);
+            self.bump();
+        } else {
+            self.diags.error(
+                self.cur_span(),
+                "data.simd-loop",
+                "`simd[...]` expects a lane width integer or `NATIVE`",
+            );
+        }
+        if self.peek() == TokKind::Ident && self.cur_text() == "x" {
+            self.bump();
+            if self.peek() == TokKind::IntLit {
+                let txt = self.cur_text().replace('_', "");
+                let u = txt.parse::<u8>().unwrap_or(1);
+                if matches!(u, 1 | 2 | 4) {
+                    unroll = u;
+                } else {
+                    self.diags.error(
+                        self.cur_span(),
+                        "data.simd-loop",
+                        "`simd[W x U]` unroll factor `U` must be 1, 2, or 4",
+                    );
+                }
+                self.bump();
+            } else {
+                self.diags.error(
+                    self.cur_span(),
+                    "data.simd-loop",
+                    "`simd[W x U]` expects an integer unroll factor after `x`",
+                );
+            }
+        }
+        if self.eat(TokKind::Comma) {
+            if self.peek() == TokKind::Ident && self.cur_text() == "tail" {
+                self.bump();
+                let _ = self.expect(TokKind::Colon, "data.simd-loop");
+                if self.peek() == TokKind::Ident {
+                    match self.cur_text() {
+                        "mask" => {
+                            tail = SimdTailPolicy::Mask;
+                            self.bump();
+                        }
+                        "scalar" => {
+                            tail = SimdTailPolicy::Scalar;
+                            self.bump();
+                        }
+                        _ => {
+                            self.diags.error(
+                                self.cur_span(),
+                                "data.simd-loop",
+                                "tail policy must be `mask` or `scalar`",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.expect(TokKind::RBracket, "data.simd-loop");
+        (width, unroll, tail)
+    }
+
     fn parse_simd_loop_stmt(&mut self) -> Option<StmtId> {
         let start = self.expect(TokKind::KwSimd, "data.simd-loop")?;
+        let (simd_width, simd_unroll, simd_tail) = self.parse_simd_shape();
         self.expect(TokKind::KwLoop, "data.simd-loop")?;
         let (var, _) = self.expect_ident("data.simd-loop")?;
         self.expect(TokKind::KwIn, "data.simd-loop")?;
@@ -2432,7 +2527,9 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 is_simd: true,
                 is_stream: false,
                 stream_unfenced: false,
-                simd_unroll: 0,
+                simd_width,
+                simd_unroll,
+                simd_tail,
                 var,
                 iter,
                 filter,
@@ -2445,6 +2542,11 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     fn parse_par_stmt(&mut self) -> Option<StmtId> {
         let start = self.expect(TokKind::KwPar, "conc.parloop.disjoint")?;
         let is_simd = self.eat(TokKind::KwSimd);
+        let (simd_width, simd_unroll, simd_tail) = if is_simd {
+            self.parse_simd_shape()
+        } else {
+            (0, 0, SimdTailPolicy::Auto)
+        };
         self.expect(TokKind::KwLoop, "conc.parloop.disjoint")?;
         let (index_var, var_mut, var) = if self.eat(TokKind::LParen) {
             let (idx, _) = self.expect_ident("conc.parloop.disjoint")?;
@@ -2508,7 +2610,9 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 is_simd,
                 is_stream: false,
                 stream_unfenced: false,
-                simd_unroll: 0,
+                simd_width,
+                simd_unroll,
+                simd_tail,
                 index_var,
                 var_mut,
                 var,
@@ -2567,7 +2671,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             let mut alias = None;
             // Because `as` is a postfix cast operator in `parse_expr`, a trailing `as alias`
             // on a `with` item is parsed as `ExprKind::Cast(inner, Named(alias))`; unwrap it.
-            if let ExprKind::Cast(inner, tr_id) = self.arena.expr(expr).kind {
+            if let ExprKind::Cast(inner, tr_id, CastKind::Normal) = self.arena.expr(expr).kind {
                 if let TypeRefKind::Named(sym) = self.arena.type_ref(tr_id).kind {
                     expr = inner;
                     alias = Some(sym);
@@ -2690,10 +2794,17 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 }
                 TokKind::KwAs => {
                     self.bump();
+                    let kind = if self.eat(TokKind::Percent) {
+                        CastKind::Wrap
+                    } else if self.eat(TokKind::Pipe) {
+                        CastKind::Sat
+                    } else {
+                        CastKind::Normal
+                    };
                     let tr = self.parse_type_ref()?;
                     let sp = self.arena.expr(lhs).span.merge(tr.span);
                     let tid = self.arena.alloc_type_ref(tr);
-                    lhs = self.arena.alloc_expr(ExprKind::Cast(lhs, tid), sp);
+                    lhs = self.arena.alloc_expr(ExprKind::Cast(lhs, tid, kind), sp);
                     continue;
                 }
                 // Level 13: `or_return` / `or_else` (lowest infix precedence: bp = 1)
@@ -2834,10 +2945,14 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             TokKind::Ident => {
                 let txt = self.cur_text();
                 if self.peek_at(1) == TokKind::LBracket
-                    && matches!(txt, "Vec" | "Map" | "Table" | "Channel" | "GpuBuffer")
+                    && matches!(txt, "Vec" | "Map" | "Table" | "Channel" | "GpuBuffer" | "Soa")
                 {
+                    let is_soa = txt == "Soa";
                     let tr = self.parse_type_ref()?;
                     let tr_id = self.arena.alloc_type_ref(tr);
+                    if is_soa && self.eat(TokKind::Dot) {
+                        let _ = self.expect_ident("types.simd.soa");
+                    }
                     self.expect(TokKind::LParen, "items.generics.builtins")?;
                     let mark = self.scratch.arg_buf.len();
                     while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
@@ -2909,6 +3024,24 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 Some(self.arena.alloc_expr(ExprKind::Spawn(e), sp))
             }
             TokKind::KwIf => self.parse_if_expr(),
+            TokKind::KwWhere => {
+                self.bump();
+                let mask = self.parse_expr(0)?;
+                self.expect(TokKind::Colon, "expr.simd.ops")?;
+                let then_val = self.parse_expr(0)?;
+                self.expect(TokKind::KwElse, "expr.simd.ops")?;
+                self.expect(TokKind::Colon, "expr.simd.ops")?;
+                let else_val = self.parse_expr(0)?;
+                let sp = start.merge(self.arena.expr(else_val).span);
+                Some(self.arena.alloc_expr(
+                    ExprKind::WhereSelect {
+                        mask,
+                        then_val,
+                        else_val,
+                    },
+                    sp,
+                ))
+            }
             TokKind::KwMatch => self.parse_match_expr(),
             TokKind::KwUnsafe => self.parse_unsafe_expr(),
             TokKind::LBracket => {

@@ -2151,6 +2151,11 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
             aligned,
         },
         Op::VMoveMask(a) => Op::VMoveMask(r(a)),
+        Op::VPermuteU8 { lut, idx, bounded } => Op::VPermuteU8 {
+            lut: r(lut),
+            idx: r(idx),
+            bounded,
+        },
         Op::VSplat(a) => Op::VSplat(r(a)),
         Op::VAdd(a, b) => Op::VAdd(r(a), r(b)),
         Op::VSub(a, b) => Op::VSub(r(a), r(b)),
@@ -2387,6 +2392,11 @@ fn clone_callee_op(
             aligned,
         },
         Op::VMoveMask(a) => Op::VMoveMask(m(a)),
+        Op::VPermuteU8 { lut, idx, bounded } => Op::VPermuteU8 {
+            lut: m(lut),
+            idx: m(idx),
+            bounded,
+        },
         Op::VSplat(a) => Op::VSplat(m(a)),
         Op::VAdd(a, b) => Op::VAdd(m(a), m(b)),
         Op::VSub(a, b) => Op::VSub(m(a), m(b)),

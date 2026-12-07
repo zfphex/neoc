@@ -581,8 +581,8 @@ fn main() -> i32:
     a = Vec4(1.0, 2.0, 3.0, 4.0)
     b = Vec4(10.0, 20.0, 30.0, 40.0)
     c = (a + b) * 2.0
-    same = c == Vec4(22.0, 44.0, 66.0, 88.0)
-    diff = c != a
+    same = (c == Vec4(22.0, 44.0, 66.0, 88.0)).all()
+    diff = (c != a).any()
     ok = if same && diff: 1 else: 0
     return (c.x + c.y + c.z + c.w) as i32 + ok
 "#;
@@ -2425,7 +2425,7 @@ fn main() -> i32:
     # c2 = (3, 2, 1, 4)
     c.bgra = c
     # c is now (3, 2, 1, 4)
-    swiz_ok = if c == c2 && c.rrrr == Color(3.0): 10 else: 0
+    swiz_ok = if (c == c2).all() && (c.rrrr == Color(3.0)).all(): 10 else: 0
 
     # Integer @simd saturating & wrapping arithmetic (`Rgba8`)
     p1 = Rgba8(200, 10, 50, 255)
@@ -2436,7 +2436,7 @@ fn main() -> i32:
     # (100, 0, 0, 245)
     pwrap = p1 +% p2
     # (44, 30, 150, 9)
-    rgba_ok = if psat == Rgba8(255, 30, 150, 255) && psub == Rgba8(100, 0, 0, 245) && pwrap.r == 44: 100 else: 0
+    rgba_ok = if (psat == Rgba8(255, 30, 150, 255)).all() && (psub == Rgba8(100, 0, 0, 245)).all() && pwrap.r == 44: 100 else: 0
 
     # `@op` overloading: Mat4 * Color, Mat4 * Mat4, Duration + Duration, -Duration, +=
     id = Mat4(
@@ -2561,7 +2561,7 @@ fn test_simd_loops() -> i32:
 
     ok_b = if d_bytes[0] == 255 && d_bytes[18] == 255: 10 else: 0
     ok_a = if d_audio[0] == 32767 && d_audio[9] == 32767: 100 else: 0
-    ok_p = if d_px[0] == Rgba8(255, 30, 255, 255) && d_px[4] == Rgba8(255, 30, 255, 255): 1000 else: 0
+    ok_p = if (d_px[0] == Rgba8(255, 30, 255, 255)).all() && (d_px[4] == Rgba8(255, 30, 255, 255)).all(): 1000 else: 0
     return ok_b + ok_a + ok_p
 
 fn main() -> i32:
@@ -5452,5 +5452,192 @@ fn main() -> i32:
 "#,
         "ffi.profiles",
         CompileProfile::Sandbox,
+    );
+}
+
+#[test]
+fn test_human_shaped_simd_all_stages() {
+    // Stage 1: Generalized @simd distinct arrays, 32-byte multi-register splitting,
+    // reflection (`simd_lanes`, `simd_registers`, `TARGET_SIMD_BYTES`), load/store/splat/index.
+    let stage1_src = r#"
+@simd
+type Utf8Chunk = [u8, 16]
+
+@simd
+type AudioFrame = [f32, 8]
+
+static_assert(simd_lanes(Utf8Chunk) == 16)
+static_assert(simd_registers(Utf8Chunk) == 1)
+static_assert(simd_lanes(AudioFrame) == 8)
+static_assert(TARGET_SIMD_BYTES >= 16)
+
+fn main() -> i32:
+    mut buf: [u8, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    a = Utf8Chunk.load(buf)
+    b = Utf8Chunk(10)
+    c = a +| b
+    mut out: [u8, 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    c.store(out)
+    # out[0] = 11, out[15] = 26 -> 37
+
+    mut fbuf: [f32, 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    af = AudioFrame.load(fbuf)
+    af2 = af * 2.0 + AudioFrame(1.0)
+    # af2[0] = 3.0, af2[7] = 17.0 -> 20
+    return (out[0] as i32) + (out[15] as i32) + (af2[0] as i32) + (af2[7] as i32)
+"#;
+    let mut opts16 = CompileOptions::default();
+    opts16.target_simd_bytes = 16;
+    assert_eq!(run_jit_i32(stage1_src, opts16).expect("stage1 16B"), 57);
+    assert_eq!(
+        run_jit_i32(stage1_src, CompileOptions::default()).expect("stage1 default"),
+        57
+    );
+
+    // Stage 2: Mask[N], where select, bits/any/all/count, mask.indices() bit-scan loop, compact.
+    let stage2_src = r#"
+@simd
+type Utf8Chunk = [u8, 16]
+
+fn main() -> i32:
+    buf: [u8, 16] = [10, 42, 20, 42, 30, 5, 42, 7, 8, 9, 10, 11, 12, 13, 14, 42]
+    chunk = Utf8Chunk.load(buf)
+    is_star = chunk == 42
+    # Matching lanes: 1, 3, 6, 15 -> count = 4, index sum = 25
+    cnt = is_star.count() as i32
+    mut idx_sum: i32 = 0
+    loop lane in is_star.indices():
+        idx_sum += lane as i32
+
+    rep = Utf8Chunk(99)
+    blended = where is_star: rep else: chunk
+    # blended[0] = 10, blended[1] = 99
+
+    (packed, pcnt) = chunk.compact(is_star)
+    # packed[0] = 42, packed[3] = 42, pcnt = 4
+    any_ok = if is_star.any() && !is_star.all(): 1 else: 0
+    return cnt + idx_sum + (blended[0] as i32) + (blended[1] as i32) + (packed[0] as i32) + (pcnt as i32) + any_ok
+"#;
+    // 4 + 25 + 10 + 99 + 42 + 4 + 1 = 185
+    assert_eq!(
+        run_jit_i32(stage2_src, CompileOptions::default()).expect("stage2"),
+        185
+    );
+
+    // Stage 3: lut[idx] (unbounded >=16->0 and bounded & 0x0F), (prev, curr)[k..k+N],
+    // v[[...]] shuffle, as / as% / as| casts, dot / avg / rcp_approx / rsqrt_approx.
+    let stage3_src = r#"
+@simd
+type Bytes16 = [u8, 16]
+
+@simd
+struct ColorU8:
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+
+@simd
+struct ColorU16:
+    r: u16
+    g: u16
+    b: u16
+    a: u16
+
+@simd
+struct Vec4f:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+fn main() -> i32:
+    lut_arr: [u8, 16] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160]
+    lut = Bytes16.load(lut_arr)
+    # Index 0->10, 2->30, 16->0 (out of range), 200->0 (out of range)
+    idx_arr: [u8, 16] = [0, 2, 16, 200, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    idx = Bytes16.load(idx_arr)
+    looked = lut[idx]
+    # looked[0]=10, looked[1]=30, looked[2]=0, looked[3]=0, looked[4]=20 -> sum = 60
+    s_lut = (looked[0] as i32) + (looked[1] as i32) + (looked[2] as i32) + (looked[3] as i32) + (looked[4] as i32)
+
+    # Bounded nibble lookup (idx & 0x0F -> raw pshufb path)
+    nib = idx & Bytes16(15)
+    looked_b = lut[nib]
+    # nib[1] = 2 -> 30, nib[2] = 0 -> 10 -> 40
+    s_nib = (looked_b[1] as i32) + (looked_b[2] as i32)
+
+    # Sliding window (prev, curr)[13..29]
+    prev = Bytes16(5)
+    curr = Bytes16(9)
+    win = (prev, curr)[13..29]
+    # win[0..3] = 5, win[3..16] = 9 -> win[2] + win[3] = 14
+    s_win = (win[2] as i32) + (win[3] as i32)
+
+    # Constant index-array shuffle
+    rev = Vec4f(1.0, 2.0, 3.0, 4.0)[[3, 2, 1, 0]]
+    # rev.x = 4.0, rev.w = 1.0 -> 5
+    s_shuf = (rev.x + rev.w) as i32
+
+    # Casts: widen `as`, wrapping narrow `as%`, saturating narrow `as|`
+    wide = ColorU16(300, 10, 500, 255)
+    sat = wide as| ColorU8
+    wrap = wide as% ColorU8
+    # sat.r = 255, sat.g = 10, wrap.r = 44 (300 & 255) -> 309
+    s_cast = (sat.r as i32) + (sat.g as i32) + (wrap.r as i32)
+
+    # Value methods: dot, avg, rcp_approx, rsqrt_approx
+    d = Vec4f(1.0, 2.0, 3.0, 4.0).dot(Vec4f(2.0, 2.0, 2.0, 2.0))
+    # dot = 20
+    av = ColorU8(10, 20, 30, 255).avg(ColorU8(11, 20, 31, 255))
+    # avg: (10+11+1)>>1 = 11, (255+255+1)>>1 = 255 -> 266
+    rcp = Vec4f(0.5, 0.25, 1.0, 0.5).rcp_approx()
+    # rcp.x = 2.0, rcp.y = 4.0 -> 6
+    rsq = Vec4f(0.25, 1.0, 1.0, 1.0).rsqrt_approx()
+    # rsq.x = 2.0 -> 2
+    return s_lut + s_nib + s_win + s_shuf + s_cast + (d as i32) + (av.r as i32) + (av.a as i32) + (rcp.x as i32) + (rcp.y as i32) + (rsq.x as i32)
+"#;
+    // 60 + 40 + 14 + 5 + 309 + 20 + 11 + 255 + 2 + 4 + 2 = 722
+    assert_eq!(
+        run_jit_i32(stage3_src, CompileOptions::default()).expect("stage3"),
+        722
+    );
+
+    // Stage 4: Soa[T, N].load / channel math / .store, and simd[W x U] loop / simd[NATIVE x U] loop.
+    let stage4_src = r#"
+@simd
+struct Color:
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+
+fn main() -> i32:
+    mut pixels: [Color, 4] = [
+        Color(10, 20, 30, 255),
+        Color(100, 20, 30, 255),
+        Color(200, 20, 30, 255),
+        Color(50, 20, 30, 255),
+    ]
+    mut block = Soa[Color, 4].load(pixels)
+    block.r = block.r +| 60
+    block.store(pixels)
+    # pixels[0].r = 70, pixels[2].r = 255 (saturated) -> 325
+    soa_sum = (pixels[0].r as i32) + (pixels[2].r as i32)
+
+    mut arr: [i32, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    simd[4 x 2] loop i in 0..16:
+        arr[i] = arr[i] * 2
+
+    simd[NATIVE x 2] loop i in 0..16:
+        arr[i] = arr[i] + 1
+
+    # arr[0] = 3, arr[15] = 33 -> 36
+    return soa_sum + arr[0] + arr[15]
+"#;
+    // 325 + 3 + 33 = 361
+    assert_eq!(
+        run_jit_i32(stage4_src, CompileOptions::default()).expect("stage4"),
+        361
     );
 }

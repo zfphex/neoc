@@ -1,4 +1,4 @@
-# @simd Structs and @swizzle (spec/03)
+# Human-Shaped SIMD: @simd, Masks, Shuffles, Soa[T, N], and simd[W x U] loop
 
 @simd, swizzle
 struct Vec3:
@@ -13,17 +13,96 @@ struct Color:
     b: f32
     a: f32
 
-fn main() -> i32:
-    v = Vec3(1.0, 2.0, 3.0)
-    scaled = (v + 1.0) * 2.0        # lane-wise ops + scalar broadcast
-    assert(scaled == Vec3(4.0, 6.0, 8.0))
+@simd
+struct Rgba8:
+    r: u8
+    g: u8
+    b: u8
+    a: u8
 
-    white = Color(1.0)              # scalar splat constructor
-    assert(white.a == 1.0)
+@simd
+struct Rgba16:
+    r: u16
+    g: u16
+    b: u16
+    a: u16
+
+@simd
+type Bytes16 = [u8, 16]
+
+@simd
+type Audio8 = [f32, 8]
+
+static_assert(simd_lanes(Bytes16) == 16)
+static_assert(simd_registers(Bytes16) == 1)
+static_assert(simd_lanes(Audio8) == 8)
+static_assert(TARGET_SIMD_BYTES >= 16)
+
+fn main() -> i32:
+    # 1. @simd structs, scalar splat, read/write swizzles, and value methods
+    v = Vec3(1.0, 2.0, 3.0)
+    assert(((v + 1.0) * 2.0 == Vec3(4.0, 6.0, 8.0)).all())
+    assert(v.dot(Vec3(2.0)) == 12.0)
 
     mut c = Color(1.0, 2.0, 3.0, 4.0)
-    swapped = c.bgra                # same-arity read swizzle
-    c.bgra = c                      # aliasing-safe write swizzle
-    assert(c == swapped)
-    assert(c == Color(3.0, 2.0, 1.0, 4.0))
+    swapped = c.bgra
+    c.bgra = c
+    assert((c == swapped).all())
+    assert((Color(0.5, 0.25, 1.0, 0.5).rcp_approx() == Color(2.0, 4.0, 1.0, 2.0)).all())
+    assert(Color(0.25, 1.0, 1.0, 1.0).rsqrt_approx().r == 2.0)
+
+    # 2. Explicit narrowing casts (`as%` wrapping, `as|` saturating) and rounding `.avg`
+    hdr = Rgba16(300, 10, 500, 255)
+    assert(((hdr as| Rgba8) == Rgba8(255, 10, 255, 255)).all())
+    assert((hdr as% Rgba8).r == 44)
+    assert(Rgba8(10, 20, 30, 255).avg(Rgba8(11, 20, 31, 255)).r == 11)
+
+    # 3. @simd array newtypes, Mask[N], `where` select, `.indices()`, and `.compact()`
+    raw: [u8, 16] = [10, 42, 20, 42, 30, 5, 42, 7, 8, 9, 10, 11, 12, 13, 14, 42]
+    chunk = Bytes16.load(raw)
+    is_star = chunk == 42
+    assert(is_star.any() && !is_star.all() && is_star.count() == 4)
+
+    mut idx_sum: u32 = 0
+    loop lane in is_star.indices():
+        idx_sum += lane
+    assert(idx_sum == 25)
+
+    blended = where is_star: Bytes16(99) else: chunk
+    assert(blended[0] == 10 && blended[1] == 99)
+
+    (packed, pcnt) = chunk.compact(is_star)
+    assert(pcnt == 4 && packed[0] == 42 && packed[3] == 42)
+
+    # 4. Structural shuffles: `lut[idx]`, `(prev, curr)[k..k+N]`, and `v[[...]]`
+    lut_arr: [u8, 16] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160]
+    idx_arr: [u8, 16] = [0, 2, 16, 200, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    looked = Bytes16.load(lut_arr)[Bytes16.load(idx_arr)]
+    assert(looked[0] == 10 && looked[1] == 30 && looked[2] == 0 && looked[3] == 0)
+
+    win = (Bytes16(5), Bytes16(9))[13..29]
+    assert(win[2] == 5 && win[3] == 9)
+
+    rev = Color(1.0, 2.0, 3.0, 4.0)[[3, 2, 1, 0]]
+    assert(rev.r == 4.0 && rev.a == 1.0)
+
+    # 5. Register-resident SoA (`Soa[T, N].load` / `.store`)
+    mut pixels: [Rgba8, 4] = [
+        Rgba8(10, 20, 30, 255),
+        Rgba8(100, 20, 30, 255),
+        Rgba8(200, 20, 30, 255),
+        Rgba8(50, 20, 30, 255),
+    ]
+    mut block = Soa[Rgba8, 4].load(pixels)
+    block.r = block.r +| 60
+    block.store(pixels)
+    assert(pixels[0].r == 70 && pixels[2].r == 255)
+
+    # 6. Explicit execution shapes on `simd loop`
+    mut samples: [i32, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    simd[4 x 2] loop i in 0..16:
+        samples[i] = samples[i] * 2
+    simd[NATIVE x 2] loop i in 0..16:
+        samples[i] = samples[i] + 1
+    assert(samples[0] == 3 && samples[15] == 33)
     return 0

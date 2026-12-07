@@ -106,6 +106,7 @@ pub enum ArrayLen {
 pub enum TypeRefKind {
     Named(SymId),
     Qualified(SymId, SymId),
+    ConstInt(u32),
     Generic(SymId, Vec<TypeRef>),
     Slice(Box<TypeRef>),
     MutSlice(Box<TypeRef>),
@@ -331,6 +332,7 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
                     *s = remap[s.0 as usize];
                 }
             }
+            TypeRefKind::ConstInt(_) => {}
             TypeRefKind::Generic(s, args) => {
                 if *s != SymId::INVALID {
                     *s = remap[s.0 as usize];
@@ -534,6 +536,13 @@ pub enum StructSpread {
     Base(ExprId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastKind {
+    Normal,
+    Wrap,
+    Sat,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i128),
@@ -558,7 +567,7 @@ pub enum ExprKind {
     Paren(ExprId),
     Field(ExprId, SymId),
     Index(ExprId, ExprId),
-    Cast(ExprId, TypeRefId),
+    Cast(ExprId, TypeRefId, CastKind),
     Try(ExprId),
     OrReturn(ExprId, Option<ExprId>),
     OrElse(ExprId, ExprId),
@@ -574,6 +583,12 @@ pub enum ExprKind {
         cond: ExprId,
         then_stmts: IdRange,
         else_stmts: IdRange,
+    },
+    /// Branchless SIMD lane select: `where mask: then_val else: else_val` (`expr.simd.ops`).
+    WhereSelect {
+        mask: ExprId,
+        then_val: ExprId,
+        else_val: ExprId,
     },
     IfLet {
         pat: PatId,
@@ -672,6 +687,14 @@ pub struct Stmt {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SimdTailPolicy {
+    #[default]
+    Auto,
+    Mask,
+    Scalar,
+}
+
 #[derive(Clone, Debug)]
 pub enum StmtKind {
     VarDecl {
@@ -703,7 +726,9 @@ pub enum StmtKind {
         is_simd: bool,
         is_stream: bool,
         stream_unfenced: bool,
+        simd_width: u8,
         simd_unroll: u8,
+        simd_tail: SimdTailPolicy,
         var: SymId,
         iter: ExprId,
         filter: Option<ExprId>,
@@ -713,7 +738,9 @@ pub enum StmtKind {
         is_simd: bool,
         is_stream: bool,
         stream_unfenced: bool,
+        simd_width: u8,
         simd_unroll: u8,
+        simd_tail: SimdTailPolicy,
         index_var: Option<SymId>,
         var_mut: bool,
         var: SymId,

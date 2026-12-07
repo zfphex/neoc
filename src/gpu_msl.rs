@@ -281,7 +281,7 @@ fn write_msl_type(
                 None => index.type_meta(tid),
             };
             match &meta.kind {
-                TypeKind::Distinct { underlying } => {
+                TypeKind::Distinct { underlying, .. } => {
                     write_msl_type(out, index, typed, *underlying, packed_3);
                 }
                 TypeKind::Enum(em) => write_msl_type(out, index, typed, em.repr_ty, packed_3),
@@ -1006,7 +1006,7 @@ impl<'a> BodyEmitter<'a> {
                 self.emit_expr(*rhs);
                 self.out.push(')');
             }
-            ExprKind::Cast(inner, _) => {
+            ExprKind::Cast(inner, _, _) => {
                 self.out.push_str("static_cast<");
                 self.write_ty(ety);
                 self.out.push_str(">(");

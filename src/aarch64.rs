@@ -2970,6 +2970,16 @@ fn emit_arm64_inst(
         Op::StoreFence => {
             // ARMv8 `stnp` is coherent on the same core without an explicit fence.
         }
+        Op::VPermuteU8 { lut, idx, .. } => {
+            let flut = load_v128_reg(loc_of(lut), FS0, frame, buf);
+            let fidx = load_v128_reg(loc_of(idx), FS1, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let e = Arm64Enc::new(buf);
+            // NEON `tbl vd.16b, {vn.16b}, vm.16b`: 0x4E00_0000 | (rm << 16) | (rn << 5) | rd
+            let insn = 0x4E00_0000u32 | ((fidx.0 as u32) << 16) | ((flut.0 as u32) << 5) | (fd.0 as u32);
+            e.buf.emit_u32(insn);
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
         Op::VMoveMask(a) => {
             let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
             let rd = dst_gp_reg(dst_loc, S0);
