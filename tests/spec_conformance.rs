@@ -5510,7 +5510,7 @@ fn main() -> i32:
         idx_sum += lane as i32
 
     rep = Utf8Chunk(99)
-    blended = where is_star: rep else: chunk
+    blended = is_star.select(rep, chunk)
     # blended[0] = 10, blended[1] = 99
 
     (packed, pcnt) = chunk.compact(is_star)
@@ -5557,25 +5557,25 @@ fn main() -> i32:
     # Index 0->10, 2->30, 16->0 (out of range), 200->0 (out of range)
     idx_arr: [u8, 16] = [0, 2, 16, 200, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     idx = Bytes16.load(idx_arr)
-    looked = lut[idx]
+    looked = lut.lookup(idx)
     # looked[0]=10, looked[1]=30, looked[2]=0, looked[3]=0, looked[4]=20 -> sum = 60
     s_lut = (looked[0] as i32) + (looked[1] as i32) + (looked[2] as i32) + (looked[3] as i32) + (looked[4] as i32)
 
     # Bounded nibble lookup (idx & 0x0F -> raw pshufb path)
     nib = idx & Bytes16(15)
-    looked_b = lut[nib]
+    looked_b = lut.lookup(nib)
     # nib[1] = 2 -> 30, nib[2] = 0 -> 10 -> 40
     s_nib = (looked_b[1] as i32) + (looked_b[2] as i32)
 
-    # Sliding window (prev, curr)[13..29]
+    # Sliding window prev.slide(curr, 13)
     prev = Bytes16(5)
     curr = Bytes16(9)
-    win = (prev, curr)[13..29]
+    win = prev.slide(curr, 13)
     # win[0..3] = 5, win[3..16] = 9 -> win[2] + win[3] = 14
     s_win = (win[2] as i32) + (win[3] as i32)
 
-    # Constant index-array shuffle
-    rev = Vec4f(1.0, 2.0, 3.0, 4.0)[[3, 2, 1, 0]]
+    # Constant lane shuffle
+    rev = Vec4f(1.0, 2.0, 3.0, 4.0).shuffle(3, 2, 1, 0)
     # rev.x = 4.0, rev.w = 1.0 -> 5
     s_shuf = (rev.x + rev.w) as i32
 
@@ -5626,10 +5626,12 @@ fn main() -> i32:
     soa_sum = (pixels[0].r as i32) + (pixels[2].r as i32)
 
     mut arr: [i32, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-    simd[4 x 2] loop i in 0..16:
+    @lanes(4), unroll(2)
+    simd loop i in 0..16:
         arr[i] = arr[i] * 2
 
-    simd[NATIVE x 2] loop i in 0..16:
+    @unroll(2)
+    simd loop i in 0..16:
         arr[i] = arr[i] + 1
 
     # arr[0] = 3, arr[15] = 33 -> 36

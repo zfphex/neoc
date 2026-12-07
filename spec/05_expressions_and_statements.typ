@@ -120,7 +120,7 @@ WithItem :
 LoopStmt :
       "loop" ":" Block
     | "loop" Expr ":" Block
-    | ( "simd" SimdShape? )? "loop" Identifier "in" Expr ( "where" Expr )? ":" Block
+    | "simd"? "loop" Identifier "in" Expr ( "where" Expr )? ":" Block
 ```
 ]
 
@@ -202,30 +202,30 @@ From highest to lowest precedence:
 ]
 
 #rule("expr.simd.ops")[
-  Structural SIMD operations lower deterministically to hardware vector instructions with
-  no raw register intrinsics:
-  - *Parallel byte lookup (`lut[idx]`):* Indexing a 16-byte `@simd` `u8`/`i8` array by a
-    16-byte `@simd` `u8` array performs a branchless parallel table lookup (and does not
-    trap on out-of-range lanes). Lanes with `idx < 16` return `lut[idx]`; lanes with
-    `idx >= 16` deterministically return `0` on all targets. On AArch64 this lowers to a
-    single `tbl` instruction; on x86-64 it lowers to `paddusb(idx, 0x70)` + `pshufb`
-    (eliding `paddusb` when `idx` is statically bounded to `< 16`, such as `x & 0x0F` or
-    `x >> 4`). A 32-byte lookup lowers to a fixed two-register `tbl` sequence on NEON and
-    `vperm2i128` + `vpshufb` on AVX2.
-  - *Cross-vector sliding window (`(prev, curr)[k..k+N]`):* Slicing a 2-tuple of identical
-    `@simd` values with a compile-time constant range of length `N` (`0 <= k` and
-    `k + N <= 2 * N`) lowers directly to `palignr` (x86-64) or `ext` (AArch64).
-  - *Constant index-array shuffle (`v[[i0, i1, ...]]`):* Indexing an $N$-lane `@simd`
-    array by a compile-time constant integer array of length `N` (with each index in
-    `0..N`) lowers directly to a hardware shuffle (`pshufd`/`shufps`/`pshufb`/`tbl`).
+  SIMD value methods and explicit casts lower deterministically to hardware vector
+  instructions with no raw register intrinsics:
+  - *Parallel byte lookup (`lut.lookup(idx)`):* Indexes a 16-byte `@simd` `u8`/`i8` array
+    by a 16-byte `@simd` `u8` array without trapping on out-of-range lanes (keeping `[]`
+    strictly for bounds-checked scalar indexing). Lanes with `idx < 16` return
+    `lut[idx]`; lanes with `idx >= 16` deterministically return `0` on all targets. On
+    AArch64 this lowers to a single `tbl` instruction; on x86-64 it lowers to
+    `paddusb(idx, 0x70)` + `pshufb` (eliding `paddusb` when `idx` is statically bounded
+    to `< 16`, such as `x & 0x0F` or `x >> 4`). A 32-byte lookup lowers to a fixed
+    two-register `tbl` sequence on NEON and `vperm2i128` + `vpshufb` on AVX2.
+  - *Cross-vector sliding window (`prev.slide(curr, k)`):* Extracts $N$ contiguous lanes
+    starting at compile-time constant lane offset `k` (`0 <= k <= N`) across `prev`
+    followed by `curr`, lowering directly to `palignr` (x86-64) or `ext` (AArch64).
+  - *Constant lane shuffle (`v.shuffle(i0, i1, ...)`):* Rearranges an $N$-lane `@simd`
+    value using $N$ compile-time constant integer indices in `0..N`, lowering directly to
+    a hardware shuffle (`pshufd`/`shufps`/`pshufb`/`tbl`).
   - *Explicit casts (`as`, `as%`, `as|`):* Element-wise casts between `@simd` types of
     matching lane count (and between integer scalars) use `as` for lossless widening or
     int/float conversion, `as%` for explicit truncating/wrapping narrowing, and `as|` for
     explicit saturating narrowing (clamping to the target lane's `[MIN, MAX]` via
     `packus*`/`packss*` on x86-64 and `sqxtn`/`uqxtn`/`sqxtun` on AArch64).
-  - *Lane select (`where mask: a else: b`):* Given `mask: Mask[N]` and two $N$-lane
-    `@simd` values `a` and `b` of the same type, selects lanes from `a` where `mask` is
-    set and `b` otherwise, lowering to `vblendv`/`blendv` on x86-64 and `bsl` on AArch64.
+  - *Lane select (`mask.select(a, b)`):* Given `mask: Mask[N]` and two $N$-lane `@simd`
+    values `a` and `b` of the same type, selects lanes from `a` where `mask` is set and
+    `b` otherwise, lowering to `vblendv`/`blendv` on x86-64 and `bsl` on AArch64.
   - *Hardware value methods:* `a.fma(b, c)` (guaranteed FMA `vfmadd`/`fmadd`), `a.dot(b)`
     (deterministic dot product), `a.avg(b)` (hardware rounding average `(a + b + 1) >> 1`
     via `pavgb`/`pavgw`/`urhadd`), and `x.rcp_approx()` / `x.rsqrt_approx()` (~12-bit

@@ -1004,7 +1004,7 @@ fn builtin_hover(name: &str) -> Option<&'static str> {
         "Map" => "```neolang\nMap[K, V]\n```\nOwned hash map (`insert`, `get`, `contains`, `remove`, `len`).",
         "Table" => "```neolang\nTable[T]\n```\nOwned 64B-aligned SIMD-padded SoA table (`push`, `spawn`, `destroy`, `get`, `set`, `clear`, `reserve`, `append`, `count`, `rows`).",
         "Soa" => "```neolang\nSoa[T, N]\n```\nStack/register-resident Structure-of-Arrays block of `N` structs (`Soa[T, N].load(slice)`, `block.store(mut_slice)`).",
-        "Mask" => "```neolang\nMask[N]\n```\nBuilt-in `N`-lane SIMD predicate mask (`where mask: a else: b`, `.bits()`, `.any()`, `.all()`, `.count()`, `.indices()`).",
+        "Mask" => "```neolang\nMask[N]\n```\nBuilt-in `N`-lane SIMD predicate mask (`.select(a, b)`, `.bits()`, `.any()`, `.all()`, `.count()`, `.indices()`).",
         "Region" => "```neolang\nRegion(cap_bytes: i64)\n```\nLinear bump allocator arena with `checkpoint()` and `with` scope rollback.",
         "Option" => "```neolang\nOption[T]\n```\nOptional value: `Option.Some(val)` or `Option.None`.",
         "Result" => "```neolang\nResult[T, E]\n```\nFallible result: `Result.Ok(val)` or `Result.Err(err)`. Supports `?`, `or_return`, and `or_else`.",
@@ -1403,6 +1403,7 @@ fn hover_from_resolved_call(
                 crate::sema::MaskOp::Any => ("any", "bool"),
                 crate::sema::MaskOp::All => ("all", "bool"),
                 crate::sema::MaskOp::Count => ("count", "u32"),
+                crate::sema::MaskOp::Select => ("select", "T"),
             };
             Some(format!("```neolang\nfn Mask[{lanes}].{m}(self) -> {ret}\n```"))
         }
@@ -1417,6 +1418,9 @@ fn hover_from_resolved_call(
                 crate::sema::SimdMethodOp::Avg => "avg(self, other)",
                 crate::sema::SimdMethodOp::RcpApprox => "rcp_approx(self)",
                 crate::sema::SimdMethodOp::RsqrtApprox => "rsqrt_approx(self)",
+                crate::sema::SimdMethodOp::Lookup => "lookup(self, idx)",
+                crate::sema::SimdMethodOp::Slide => "slide(self, next, k)",
+                crate::sema::SimdMethodOp::Shuffle => "shuffle(self, i0, ...)",
             };
             Some(format!("```neolang\nfn {st}.{m}\n```"))
         }

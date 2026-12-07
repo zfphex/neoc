@@ -584,12 +584,6 @@ pub enum ExprKind {
         then_stmts: IdRange,
         else_stmts: IdRange,
     },
-    /// Branchless SIMD lane select: `where mask: then_val else: else_val` (`expr.simd.ops`).
-    WhereSelect {
-        mask: ExprId,
-        then_val: ExprId,
-        else_val: ExprId,
-    },
     IfLet {
         pat: PatId,
         scrutinee: ExprId,
@@ -687,14 +681,6 @@ pub struct Stmt {
     pub span: Span,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SimdTailPolicy {
-    #[default]
-    Auto,
-    Mask,
-    Scalar,
-}
-
 #[derive(Clone, Debug)]
 pub enum StmtKind {
     VarDecl {
@@ -728,7 +714,6 @@ pub enum StmtKind {
         stream_unfenced: bool,
         simd_width: u8,
         simd_unroll: u8,
-        simd_tail: SimdTailPolicy,
         var: SymId,
         iter: ExprId,
         filter: Option<ExprId>,
@@ -740,7 +725,6 @@ pub enum StmtKind {
         stream_unfenced: bool,
         simd_width: u8,
         simd_unroll: u8,
-        simd_tail: SimdTailPolicy,
         index_var: Option<SymId>,
         var_mut: bool,
         var: SymId,

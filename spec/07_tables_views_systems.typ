@@ -193,11 +193,8 @@ ViewField :
 #syntax[
 ```
 SimdLoopStmt :
-    "simd" SimdShape? "loop" Identifier "in" Expr ( "where" Expr )? ":" NEWLINE
+    "simd" "loop" Identifier "in" Expr ( "where" Expr )? ":" NEWLINE
     INDENT Statement+ DEDENT
-
-SimdShape :
-    "[" ( IntLiteral | "NATIVE" ) ( "x" IntLiteral )? ( "," "tail" ":" ( "mask" | "scalar" ) )? "]"
 ```
 ]
 
@@ -246,15 +243,12 @@ SimdShape :
     AArch64) after all streaming writes complete. Masked lanes and scalar tails automatically
     fall back to normal cached stores. Using `@stream` on an assignment outside a `simd loop`
     or on a non-SIMD loop is a compile-time error.
-  - *Explicit execution shapes (`simd[W x U] loop`):* A `simd loop` or `par simd loop`
-    MAY specify an explicit vector lane width and unroll factor directly on the loop header:
-    `simd[8 x 2] loop` processes 8 lanes per vector step, unrolled 2x (16 elements per
-    iteration), and `simd[NATIVE x 2] loop` uses the target's native register width
-    (`TARGET_SIMD_BYTES / size_of(elem)`) unrolled 2x. Bare `simd loop` defaults to
-    `simd[NATIVE x 1]` with no hidden statement-count heuristics. Every scalar local inside
-    a `simd[W x U] loop` mechanically occupies `U` registers of `W` lanes. An optional tail
-    policy (`tail: mask` or `tail: scalar`) selects how non-padded slices and sub-ranges
-    handle trailing elements; padded `Table[T].rows` and `view.rows` require no tail loop.
+  - *Explicit execution shape attributes (`@lanes(W)`, `@unroll(U)`):* A `simd loop` or
+    `par simd loop` MAY be annotated with `@lanes(W)` (explicit vector lane width) and/or
+    `@unroll(U)` (`1`, `2`, or `4`), combinable as `@lanes(4), unroll(2)`. Bare `simd loop`
+    uses the target's native register width (`TARGET_SIMD_BYTES / size_of(elem)`) with 1x
+    unrolling and no hidden statement-count heuristics. Every scalar local inside an
+    annotated `simd loop` mechanically occupies `U` registers of `W` lanes.
   - *Strict lane independence:* `simd loop` bodies are strictly lane-independent (no
     cross-lane shuffles or neighbor-lane reads on loop variables). Algorithms requiring
     cross-lane permutes or sliding windows use explicit `@simd` types inside a regular

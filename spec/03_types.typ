@@ -151,8 +151,9 @@ StructField :
 #rule("types.simd.mask")[
   `Mask[N]` is a built-in value type representing an $N$-lane SIMD predicate mask
   (produced by lane-wise comparisons on an $N$-lane `@simd` value):
-  - *Lane select:* `where mask: a else: b` performs a branchless hardware vector select
-    (`vblendv` / `bsl`) between two `@simd` values of matching lane count $N$.
+  - *Lane select:* `m.select(a, b)` performs a branchless hardware vector select
+    (`vblendv` / `bsl`) between two `@simd` values of matching lane count $N$ (both `a`
+    and `b` are always evaluated).
   - *Bitwise & reduction methods:* `Mask[N]` supports bitwise `&`, `|`, `^`, `~`, plus
     `m.bits() -> u32` (or `u64` for `N == 64`), `m.any() -> bool`, `m.all() -> bool`, and
     `m.count() -> u32` (lowering to `movmsk*`/`ptest`/`umaxv`/`popcnt`).
@@ -178,7 +179,7 @@ StructField :
     (statically elided for `[T, N]` or constant-length slices `s[i..i+N]` checked against
     `i + N <= s.len`).
   - *Channel access:* Accessing a field `block.f` yields a `@simd` vector of $N$ lanes of
-    `f`'s scalar type, supporting all `@simd` operators, `where` selects, casts (`as`,
+    `f`'s scalar type, supporting all `@simd` operators, `mask.select(...)`, casts (`as`,
     `as%`, `as|`), and in-place mutation (`block.r = block.r *| gain_r`). Casting
     `block.f as MySimdArray` converts zero-cost to any `@simd` distinct array newtype with
     matching element type and lane count.

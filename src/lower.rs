@@ -6301,63 +6301,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 then_stmts,
                 else_stmts,
             } => self.lower_if(*cond, *then_stmts, *else_stmts, ty),
-            ExprKind::WhereSelect {
-                mask,
-                then_val,
-                else_val,
-            } => {
-                let mask_bits = self.lower_expr(*mask);
-                let a_ptr = self.lower_expr(*then_val);
-                let b_ptr = self.lower_expr(*else_val);
-                let (lane_ty, lanes) = self.simd_shape(ty).unwrap();
-                let meta = self.tmeta(ty);
-                let (sz, al) = (meta.size, meta.align);
-                let slot = self.ir.new_slot(sz.max(1), al.max(1));
-                let dst = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                let esz = self.tmeta(lane_ty).size as i32;
-                let int_ir = match esz {
-                    1 => IrType::I8,
-                    2 => IrType::I16,
-                    4 => IrType::I32,
-                    _ => IrType::I64,
-                };
-                let one64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                let zero64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
-                for i in 0..lanes as i32 {
-                    let off = i * esz;
-                    let la = self.ir.push_inst(
-                        self.cur_bb,
-                        int_ir,
-                        Op::Load { ptr: a_ptr, offset: off },
-                    );
-                    let lb = self.ir.push_inst(
-                        self.cur_bb,
-                        int_ir,
-                        Op::Load { ptr: b_ptr, offset: off },
-                    );
-                    let shifted = if i == 0 {
-                        mask_bits
-                    } else {
-                        let sh = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(i as i64));
-                        self.ir.push_inst(self.cur_bb, IrType::I64, Op::LShr(mask_bits, sh))
-                    };
-                    let bit = self.ir.push_inst(self.cur_bb, IrType::I64, Op::And(shifted, one64));
-                    let cond = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, bit, zero64));
-                    let sel = self.ir.push_inst(
-                        self.cur_bb,
-                        int_ir,
-                        Op::Select { cond, a: la, b: lb },
-                    );
-                    self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::Void,
-                        Op::Store { ptr: dst, offset: off, val: sel },
-                    );
-                }
-                dst
-            }
             ExprKind::IfLet {
                 pat,
                 scrutinee,
@@ -8944,246 +8887,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             return opt_ptr;
         }
 
-        // Cross-vector sliding window `(prev, curr)[k..k+N]` (`expr.simd.ops`)
-        if let ExprKind::Binary(BinOp::Range, lo, _hi) = self.ast.expr(idx).kind {
-            if let TypeKind::Tuple(ts) = &self.tmeta(bty).kind {
-                if ts.len() == 2 && self.simd_shape(ts[0]).is_some() {
-                    let t0 = ts[0];
-                    let (lane_ty, _) = self.simd_shape(t0).unwrap();
-                    let esz = self.tmeta(lane_ty).size as i32;
-                    let tmeta = self.tmeta(t0);
-                    let (sz, al) = (tmeta.size, tmeta.align);
-                    let lo_val = self.const_int_expr(lo).unwrap_or(0) as i32;
-                    let tup_ptr = self.lower_expr(base);
-                    let slot = self.ir.new_slot(sz.max(1), al.max(1));
-                    let dst = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                    let byte_off = lo_val * esz;
-                    if sz >= 16 && sz % 16 == 0 {
-                        for c in 0..(sz / 16) as i32 {
-                            let v = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::V128(V128Lane::I8x16),
-                                Op::VLoad {
-                                    ptr: tup_ptr,
-                                    offset: byte_off + c * 16,
-                                },
-                            );
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::VStore {
-                                    ptr: dst,
-                                    offset: c * 16,
-                                    val: v,
-                                },
-                            );
-                        }
-                    } else {
-                        let off_v = self
-                            .ir
-                            .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(byte_off as i64));
-                        let src_shifted = self
-                            .ir
-                            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(tup_ptr, off_v));
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::Memcpy {
-                                dst,
-                                src: src_shifted,
-                                size: sz,
-                            },
-                        );
-                    }
-                    return dst;
-                }
-            }
-        }
-
-        // Constant index-array shuffle `v[[i0, i1, ...]]` (`expr.simd.ops`)
-        if let ExprKind::ArrayLit(elems) = self.ast.expr(idx).kind {
-            if let Some((lane_ty, lanes)) = self.simd_shape(bty) {
-                let src_ptr = self.lower_expr(base);
-                let meta = self.tmeta(bty);
-                let (sz, al) = (meta.size, meta.align);
-                let esz = self.tmeta(lane_ty).size as i32;
-                let lane_ir = lower_scalar_type(self.index, lane_ty);
-                let el_ids: Vec<ExprId> = self.ast.expr_ids[elems.as_usize()].to_vec();
-                let mut idxs = Vec::with_capacity(el_ids.len());
-                for &e in &el_ids {
-                    let k = self.const_int_expr(e).unwrap_or(0) as i32;
-                    idxs.push(k);
-                }
-                let slot = self.ir.new_slot(sz.max(1), al.max(1));
-                let dst = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                if sz == 16 && esz == 1 && idxs.len() == 16 {
-                    let idx_slot = self.ir.new_slot(16, 16);
-                    let idx_ptr = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(idx_slot));
-                    for (i, &k) in idxs.iter().enumerate() {
-                        let kv = self
-                            .ir
-                            .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(k as i64));
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::Store {
-                                ptr: idx_ptr,
-                                offset: i as i32,
-                                val: kv,
-                            },
-                        );
-                    }
-                    let vlut = self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::V128(V128Lane::I8x16),
-                        Op::VLoad { ptr: src_ptr, offset: 0 },
-                    );
-                    let vidx = self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::V128(V128Lane::I8x16),
-                        Op::VLoad { ptr: idx_ptr, offset: 0 },
-                    );
-                    let vres = self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::V128(V128Lane::I8x16),
-                        Op::VPermuteU8 {
-                            lut: vlut,
-                            idx: vidx,
-                            bounded: true,
-                        },
-                    );
-                    self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::Void,
-                        Op::VStore {
-                            ptr: dst,
-                            offset: 0,
-                            val: vres,
-                        },
-                    );
-                } else {
-                    for (i, &k) in idxs.iter().enumerate().take(lanes as usize) {
-                        let v = self.ir.push_inst(
-                            self.cur_bb,
-                            lane_ir,
-                            Op::Load {
-                                ptr: src_ptr,
-                                offset: k * esz,
-                            },
-                        );
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::Store {
-                                ptr: dst,
-                                offset: (i as i32) * esz,
-                                val: v,
-                            },
-                        );
-                    }
-                }
-                return dst;
-            }
-        }
-
-        // Parallel byte lookup `lut[idx]` (`pshufb` / `tbl`, `expr.simd.ops`)
-        {
-            let ity = self.typed.expr_types[idx.0 as usize];
-            if let (Some((_, ln)), Some((_, in_))) =
-                (self.simd_shape(bty), self.simd_shape(ity))
-            {
-                if ln == in_ && matches!(ln, 16 | 32) {
-                    let lut_ptr = self.lower_expr(base);
-                    let idx_ptr = self.lower_expr(idx);
-                    let bounded = match self.ast.expr(idx).kind {
-                        ExprKind::Binary(BinOp::BitAnd, _, r) => {
-                            self.const_int_expr(r).is_some_and(|m| (0..=15).contains(&m))
-                        }
-                        ExprKind::Binary(BinOp::Shr, _, r) => {
-                            self.const_int_expr(r).is_some_and(|s| s >= 4)
-                        }
-                        _ => false,
-                    };
-                    let sz = ln as u32;
-                    let slot = self.ir.new_slot(sz, 16);
-                    let dst = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                    let vty = IrType::V128(V128Lane::I8x16);
-                    if ln == 16 {
-                        let vlut = self.ir.push_inst(
-                            self.cur_bb,
-                            vty,
-                            Op::VLoad { ptr: lut_ptr, offset: 0 },
-                        );
-                        let vidx = self.ir.push_inst(
-                            self.cur_bb,
-                            vty,
-                            Op::VLoad { ptr: idx_ptr, offset: 0 },
-                        );
-                        let res = self.ir.push_inst(
-                            self.cur_bb,
-                            vty,
-                            Op::VPermuteU8 {
-                                lut: vlut,
-                                idx: vidx,
-                                bounded,
-                            },
-                        );
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::VStore { ptr: dst, offset: 0, val: res },
-                        );
-                    } else {
-                        let lut_lo = self.ir.push_inst(
-                            self.cur_bb,
-                            vty,
-                            Op::VLoad { ptr: lut_ptr, offset: 0 },
-                        );
-                        let lut_hi = self.ir.push_inst(
-                            self.cur_bb,
-                            vty,
-                            Op::VLoad { ptr: lut_ptr, offset: 16 },
-                        );
-                        let c16 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(16));
-                        let v16 = self.ir.push_inst(self.cur_bb, vty, Op::VSplat(c16));
-                        for half in 0..2i32 {
-                            let vidx = self.ir.push_inst(
-                                self.cur_bb,
-                                vty,
-                                Op::VLoad { ptr: idx_ptr, offset: half * 16 },
-                            );
-                            let p_lo = self.ir.push_inst(
-                                self.cur_bb,
-                                vty,
-                                Op::VPermuteU8 { lut: lut_lo, idx: vidx, bounded: false },
-                            );
-                            let idx_hi = self.ir.push_inst(self.cur_bb, vty, Op::VSub(vidx, v16));
-                            let p_hi = self.ir.push_inst(
-                                self.cur_bb,
-                                vty,
-                                Op::VPermuteU8 { lut: lut_hi, idx: idx_hi, bounded: false },
-                            );
-                            let comb = self.ir.push_inst(self.cur_bb, vty, Op::VOr(p_lo, p_hi));
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::VStore { ptr: dst, offset: half * 16, val: comb },
-                            );
-                        }
-                    }
-                    return dst;
-                }
-            }
-        }
-
         // Sub-slicing `s[a..b]` or `arr[a..b]`!
         if let ExprKind::Binary(BinOp::Range, lo, hi) = self.ast.expr(idx).kind {
             let (elem_ty, arr_len) = match self.tmeta(bty).kind {
@@ -9990,6 +9693,61 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, mv, fc))
                     }
                     MaskOp::Count => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Popcnt(mv)),
+                    MaskOp::Select => {
+                        let a_e = self.ast.call_args[args.start as usize].expr;
+                        let b_e = self.ast.call_args[args.start as usize + 1].expr;
+                        let a_ptr = self.lower_expr(a_e);
+                        let b_ptr = self.lower_expr(b_e);
+                        let sel_ty = self.typed.expr_types[a_e.0 as usize];
+                        let (lane_ty, _) = self.simd_shape(sel_ty).unwrap();
+                        let meta = self.tmeta(sel_ty);
+                        let (sz, al) = (meta.size, meta.align);
+                        let slot = self.ir.new_slot(sz.max(1), al.max(1));
+                        let dst = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let esz = self.tmeta(lane_ty).size as i32;
+                        let int_ir = match esz {
+                            1 => IrType::I8,
+                            2 => IrType::I16,
+                            4 => IrType::I32,
+                            _ => IrType::I64,
+                        };
+                        let one64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                        let zero64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                        for i in 0..lanes as i32 {
+                            let off = i * esz;
+                            let la = self.ir.push_inst(
+                                self.cur_bb,
+                                int_ir,
+                                Op::Load { ptr: a_ptr, offset: off },
+                            );
+                            let lb = self.ir.push_inst(
+                                self.cur_bb,
+                                int_ir,
+                                Op::Load { ptr: b_ptr, offset: off },
+                            );
+                            let shifted = if i == 0 {
+                                mv
+                            } else {
+                                let sh = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(i as i64));
+                                self.ir.push_inst(self.cur_bb, IrType::I64, Op::LShr(mv, sh))
+                            };
+                            let bit = self.ir.push_inst(self.cur_bb, IrType::I64, Op::And(shifted, one64));
+                            let cond = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, bit, zero64));
+                            let sel = self.ir.push_inst(
+                                self.cur_bb,
+                                int_ir,
+                                Op::Select { cond, a: la, b: lb },
+                            );
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store { ptr: dst, offset: off, val: sel },
+                            );
+                        }
+                        dst
+                    }
                 }
             }
             ResolvedCall::SimdCompact { recv, ty, lanes } => {
@@ -10105,6 +9863,178 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let esz = self.tmeta(lane_ty).size as i32;
                 let lane_ir = lower_scalar_type(self.index, lane_ty);
                 match op {
+                    SimdMethodOp::Lookup => {
+                        let idx_e = self.ast.call_args[args.start as usize].expr;
+                        let idx_ptr = self.lower_expr(idx_e);
+                        let bounded = match self.ast.expr(idx_e).kind {
+                            ExprKind::Binary(BinOp::BitAnd, _, r) => {
+                                self.const_int_expr(r).is_some_and(|m| (0..=15).contains(&m))
+                            }
+                            ExprKind::Binary(BinOp::Shr, _, r) => {
+                                self.const_int_expr(r).is_some_and(|s| s >= 4)
+                            }
+                            _ => false,
+                        };
+                        let slot = self.ir.new_slot(sz, 16);
+                        let dst = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let vty = IrType::V128(V128Lane::I8x16);
+                        if lanes == 16 {
+                            let vlut = self.ir.push_inst(
+                                self.cur_bb,
+                                vty,
+                                Op::VLoad { ptr: a_ptr, offset: 0 },
+                            );
+                            let vidx = self.ir.push_inst(
+                                self.cur_bb,
+                                vty,
+                                Op::VLoad { ptr: idx_ptr, offset: 0 },
+                            );
+                            let res = self.ir.push_inst(
+                                self.cur_bb,
+                                vty,
+                                Op::VPermuteU8 {
+                                    lut: vlut,
+                                    idx: vidx,
+                                    bounded,
+                                },
+                            );
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::VStore { ptr: dst, offset: 0, val: res },
+                            );
+                        } else {
+                            let lut_lo = self.ir.push_inst(
+                                self.cur_bb,
+                                vty,
+                                Op::VLoad { ptr: a_ptr, offset: 0 },
+                            );
+                            let lut_hi = self.ir.push_inst(
+                                self.cur_bb,
+                                vty,
+                                Op::VLoad { ptr: a_ptr, offset: 16 },
+                            );
+                            let c16 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(16));
+                            let v16 = self.ir.push_inst(self.cur_bb, vty, Op::VSplat(c16));
+                            for half in 0..2i32 {
+                                let vidx = self.ir.push_inst(
+                                    self.cur_bb,
+                                    vty,
+                                    Op::VLoad { ptr: idx_ptr, offset: half * 16 },
+                                );
+                                let p_lo = self.ir.push_inst(
+                                    self.cur_bb,
+                                    vty,
+                                    Op::VPermuteU8 { lut: lut_lo, idx: vidx, bounded: false },
+                                );
+                                let idx_hi = self.ir.push_inst(self.cur_bb, vty, Op::VSub(vidx, v16));
+                                let p_hi = self.ir.push_inst(
+                                    self.cur_bb,
+                                    vty,
+                                    Op::VPermuteU8 { lut: lut_hi, idx: idx_hi, bounded: false },
+                                );
+                                let comb = self.ir.push_inst(self.cur_bb, vty, Op::VOr(p_lo, p_hi));
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::VStore { ptr: dst, offset: half * 16, val: comb },
+                                );
+                            }
+                        }
+                        dst
+                    }
+                    SimdMethodOp::Slide => {
+                        let b_ptr = self.lower_expr(self.ast.call_args[args.start as usize].expr);
+                        let k = self
+                            .const_int_expr(self.ast.call_args[args.start as usize + 1].expr)
+                            .unwrap_or(0) as i32;
+                        let slot = self.ir.new_slot(sz.max(1), al.max(1));
+                        let dst = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        for i in 0..lanes as i32 {
+                            let pos = k + i;
+                            let (src_p, src_off) = if pos < lanes as i32 {
+                                (a_ptr, pos * esz)
+                            } else {
+                                (b_ptr, (pos - lanes as i32) * esz)
+                            };
+                            let v = self.ir.push_inst(
+                                self.cur_bb,
+                                lane_ir,
+                                Op::Load { ptr: src_p, offset: src_off },
+                            );
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store { ptr: dst, offset: i * esz, val: v },
+                            );
+                        }
+                        dst
+                    }
+                    SimdMethodOp::Shuffle => {
+                        let mut idxs = Vec::with_capacity(args.len as usize);
+                        for j in 0..args.len as usize {
+                            let e = self.ast.call_args[args.start as usize + j].expr;
+                            idxs.push(self.const_int_expr(e).unwrap_or(0) as i32);
+                        }
+                        let slot = self.ir.new_slot(sz.max(1), al.max(1));
+                        let dst = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        if sz == 16 && esz == 1 && idxs.len() == 16 {
+                            let idx_slot = self.ir.new_slot(16, 16);
+                            let idx_ptr = self
+                                .ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(idx_slot));
+                            for (i, &k) in idxs.iter().enumerate() {
+                                let kv = self
+                                    .ir
+                                    .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(k as i64));
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Store { ptr: idx_ptr, offset: i as i32, val: kv },
+                                );
+                            }
+                            let vlut = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::V128(V128Lane::I8x16),
+                                Op::VLoad { ptr: a_ptr, offset: 0 },
+                            );
+                            let vidx = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::V128(V128Lane::I8x16),
+                                Op::VLoad { ptr: idx_ptr, offset: 0 },
+                            );
+                            let vres = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::V128(V128Lane::I8x16),
+                                Op::VPermuteU8 { lut: vlut, idx: vidx, bounded: true },
+                            );
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::VStore { ptr: dst, offset: 0, val: vres },
+                            );
+                        } else {
+                            for (i, &k) in idxs.iter().enumerate().take(lanes as usize) {
+                                let v = self.ir.push_inst(
+                                    self.cur_bb,
+                                    lane_ir,
+                                    Op::Load { ptr: a_ptr, offset: k * esz },
+                                );
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Store { ptr: dst, offset: (i as i32) * esz, val: v },
+                                );
+                            }
+                        }
+                        dst
+                    }
                     SimdMethodOp::Dot => {
                         let b_ptr = self.lower_expr(self.ast.call_args[args.start as usize].expr);
                         let mut acc = if lane_ty.is_float() {

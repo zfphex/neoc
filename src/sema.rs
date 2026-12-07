@@ -4603,6 +4603,9 @@ pub enum SimdMethodOp {
     Avg,
     RcpApprox,
     RsqrtApprox,
+    Lookup,
+    Slide,
+    Shuffle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4611,6 +4614,7 @@ pub enum MaskOp {
     Any,
     All,
     Count,
+    Select,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6430,15 +6434,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_collect_uses_expr(cond, collects);
                 self.check_collect_uses_stmts(then_stmts, collects);
                 self.check_collect_uses_stmts(else_stmts, collects);
-            }
-            ExprKind::WhereSelect {
-                mask,
-                then_val,
-                else_val,
-            } => {
-                self.check_collect_uses_expr(mask, collects);
-                self.check_collect_uses_expr(then_val, collects);
-                self.check_collect_uses_expr(else_val, collects);
             }
             ExprKind::IfLet {
                 scrutinee,
@@ -8655,111 +8650,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         {
                             self.check_expr(l, Some(TypeId::U64));
                             self.check_expr(r, Some(TypeId::U64));
-                            // Cross-vector sliding window: `(prev, curr)[k..k+N]` (`expr.simd.ops`)
-                            if let TypeKind::Tuple(ts) = &self.tmeta(bty).kind {
-                                if ts.len() == 2 && self.types_exact_eq(ts[0], ts[1]) {
-                                    let t0 = ts[0];
-                                    if let Some((_, n)) = self.simd_shape(t0) {
-                                        let lo_c = self.out.expr_consts[l.0 as usize]
-                                            .or_else(|| match self.ast.expr(l).kind {
-                                                ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
-                                                _ => None,
-                                            });
-                                        let hi_c = self.out.expr_consts[r.0 as usize]
-                                            .or_else(|| match self.ast.expr(r).kind {
-                                                ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
-                                                _ => None,
-                                            });
-                                        match (lo_c, hi_c) {
-                                            (Some(ConstVal::Int(lo)), Some(ConstVal::Int(hi)))
-                                                if lo >= 0
-                                                    && hi >= lo
-                                                    && (hi - lo) == n as i64
-                                                    && hi <= (n as i64) * 2 =>
-                                            {
-                                                t0
-                                            }
-                                            _ => {
-                                                self.diags.error(
-                                                    span,
-                                                    "expr.simd.ops",
-                                                    format!("sliding window slice on `(@simd, @simd)` requires a constant range of length {n} within `0..{}`", n * 2),
-                                                );
-                                                t0
-                                            }
-                                        }
-                                    } else {
-                                        bty
-                                    }
-                                } else {
-                                    bty
+                            match self.tmeta(bty).kind {
+                                TypeKind::Vec(elem) | TypeKind::Array { elem, .. } => {
+                                    self.intern_local_slice(elem, false)
                                 }
-                            } else {
-                                match self.tmeta(bty).kind {
-                                    TypeKind::Vec(elem) | TypeKind::Array { elem, .. } => {
-                                        self.intern_local_slice(elem, false)
-                                    }
-                                    _ => bty,
-                                }
-                            }
-                        } else if let ExprKind::ArrayLit(elems) = self.ast.expr(*idx).kind {
-                            // Constant index-array shuffle: `v[[3, 2, 1, 0]]` (`expr.simd.ops`)
-                            if let Some((_, n)) = self.simd_shape(bty) {
-                                let el_ids = self.ast.expr_ids[elems.as_usize()].to_vec();
-                                for e in &el_ids {
-                                    self.check_expr(*e, Some(TypeId::U32));
-                                }
-                                if el_ids.len() != n as usize {
-                                    self.diags.error(
-                                        span,
-                                        "expr.simd.ops",
-                                        format!("constant SIMD shuffle expects {n} lane indices, got {}", el_ids.len()),
-                                    );
-                                } else {
-                                    for &e in &el_ids {
-                                        let cv = self.out.expr_consts[e.0 as usize]
-                                            .or_else(|| match self.ast.expr(e).kind {
-                                                ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
-                                                _ => None,
-                                            });
-                                        match cv {
-                                            Some(ConstVal::Int(k)) if k >= 0 && k < n as i64 => {}
-                                            _ => {
-                                                self.diags.error(
-                                                    self.ast.expr(e).span,
-                                                    "expr.simd.ops",
-                                                    format!("SIMD shuffle index must be a compile-time constant in `0..{n}`"),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                bty
-                            } else {
-                                self.check_expr(*idx, Some(TypeId::U64));
-                                TypeId::ERROR
+                                _ => bty,
                             }
                         } else {
-                            let ity = self.check_expr(*idx, None);
-                            // Parallel lookup `lut[idx]` (`pshufb` / `tbl`, `expr.simd.ops`)
-                            if let (Some((l_lane, ln)), Some((i_lane, in_))) =
-                                (self.simd_shape(bty), self.simd_shape(ity))
-                            {
-                                if matches!(l_lane, TypeId::U8 | TypeId::I8)
-                                    && matches!(i_lane, TypeId::U8 | TypeId::I8)
-                                    && ln == in_
-                                    && matches!(ln, 16 | 32)
-                                {
-                                    bty
-                                } else {
-                                    self.diags.error(
-                                        span,
-                                        "expr.simd.ops",
-                                        "parallel SIMD lookup `lut[idx]` requires matching 16- or 32-byte `u8`/`i8` `@simd` types",
-                                    );
-                                    bty
-                                }
-                            } else {
+                            self.check_expr(*idx, Some(TypeId::U64));
                             if self.simd_loop_depth > 0
                                 && matches!(self.ast.expr(*idx).kind, ExprKind::Index(..))
                             {
@@ -8815,7 +8713,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 TypeKind::Primitive if bty == TypeId::STR => TypeId::U8,
                                 TypeKind::Error => TypeId::ERROR,
                                 _ => TypeId::I32,
-                            }
                             }
                         }
                     }
@@ -9118,52 +9015,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 self.check_if(*cond, *then_stmts, *else_stmts, expected)
-            }
-            ExprKind::WhereSelect {
-                mask,
-                then_val,
-                else_val,
-            } => {
-                let mty = self.check_expr(*mask, None);
-                let tty = self.check_expr(*then_val, expected);
-                let ety = self.check_expr(*else_val, Some(tty));
-                let mask_lanes = match self.tmeta(mty).kind {
-                    TypeKind::Mask(n) => Some(n),
-                    _ => None,
-                };
-                let then_shape = self.simd_shape(tty);
-                if mty != TypeId::ERROR && mask_lanes.is_none() {
-                    self.diags.error(
-                        self.ast.expr(*mask).span,
-                        "expr.simd.ops",
-                        "`where` select condition must have type `Mask[N]`",
-                    );
-                }
-                if tty != TypeId::ERROR && ety != TypeId::ERROR {
-                    if let (Some(mn), Some((_, tn))) = (mask_lanes, then_shape) {
-                        if mn != tn {
-                            self.diags.error(
-                                span,
-                                "expr.simd.ops",
-                                format!("`where` mask width `Mask[{mn}]` does not match `@simd` lane count `{tn}`"),
-                            );
-                        }
-                    } else if then_shape.is_none() {
-                        self.diags.error(
-                            self.ast.expr(*then_val).span,
-                            "expr.simd.ops",
-                            "`where` select branches must have a `@simd` type",
-                        );
-                    }
-                    if !self.types_exact_eq(tty, ety) {
-                        self.diags.error(
-                            span,
-                            "expr.simd.ops",
-                            "`where` select branches must have the same `@simd` type",
-                        );
-                    }
-                }
-                tty
             }
             ExprKind::IfLet {
                 pat,
@@ -11280,6 +11131,42 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         return TypeId::U32;
                     }
+                    "select" if arg_list.len() == 2 => {
+                        let tty = self.check_expr(arg_list[0].expr, expected);
+                        let ety = self.check_expr(arg_list[1].expr, Some(tty));
+                        if tty != TypeId::ERROR && ety != TypeId::ERROR {
+                            match self.simd_shape(tty) {
+                                Some((_, tn)) if tn == lanes => {}
+                                Some((_, tn)) => {
+                                    self.diags.error(
+                                        span,
+                                        "expr.simd.ops",
+                                        format!("`Mask[{lanes}].select(...)` does not match `@simd` lane count `{tn}`"),
+                                    );
+                                }
+                                None => {
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "expr.simd.ops",
+                                        "`Mask[N].select(a, b)` requires `@simd` operands",
+                                    );
+                                }
+                            }
+                            if !self.types_exact_eq(tty, ety) {
+                                self.diags.error(
+                                    span,
+                                    "expr.simd.ops",
+                                    "`Mask[N].select(a, b)` requires matching `@simd` operand types",
+                                );
+                            }
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
+                            recv: base,
+                            lanes,
+                            op: MaskOp::Select,
+                        };
+                        return tty;
+                    }
                     _ => {}
                 },
                 TypeKind::Soa { elem, len } if mname == "store" && arg_list.len() == 1 => {
@@ -11311,11 +11198,102 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Distinct { is_simd: true, .. }
                 | TypeKind::Struct(_)
                 | TypeKind::SimdVec { .. }
-                    if matches!(mname, "dot" | "avg" | "rcp_approx" | "rsqrt_approx")
-                        && self.simd_shape(recv_ty).is_some() =>
+                    if matches!(
+                        mname,
+                        "dot" | "avg" | "rcp_approx" | "rsqrt_approx" | "lookup" | "slide" | "shuffle"
+                    ) && self.simd_shape(recv_ty).is_some() =>
                 {
-                    let (lane_ty, _) = self.simd_shape(recv_ty).unwrap();
+                    let (lane_ty, lanes) = self.simd_shape(recv_ty).unwrap();
                     match mname {
+                        "lookup" if arg_list.len() == 1 => {
+                            let ity = self.check_expr(arg_list[0].expr, Some(recv_ty));
+                            let ok = ity == TypeId::ERROR
+                                || matches!(
+                                    self.simd_shape(ity),
+                                    Some((il, in_))
+                                        if matches!(lane_ty, TypeId::U8 | TypeId::I8)
+                                            && matches!(il, TypeId::U8 | TypeId::I8)
+                                            && in_ == lanes
+                                            && matches!(lanes, 16 | 32)
+                                );
+                            if !ok {
+                                self.diags.error(
+                                    span,
+                                    "expr.simd.ops",
+                                    "`.lookup(idx)` requires matching 16- or 32-byte `u8`/`i8` `@simd` types",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                recv: base,
+                                ty: recv_ty,
+                                op: SimdMethodOp::Lookup,
+                            };
+                            return recv_ty;
+                        }
+                        "slide" if arg_list.len() == 2 => {
+                            let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
+                            self.check_expr(arg_list[1].expr, Some(TypeId::U32));
+                            if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "expr.simd.ops",
+                                    "`.slide(next, k)` requires matching `@simd` types",
+                                );
+                            }
+                            let k_cv = self.out.expr_consts[arg_list[1].expr.0 as usize]
+                                .or_else(|| match self.ast.expr(arg_list[1].expr).kind {
+                                    ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
+                                    _ => None,
+                                });
+                            if !matches!(k_cv, Some(ConstVal::Int(k)) if k >= 0 && k <= lanes as i64)
+                            {
+                                self.diags.error(
+                                    arg_list[1].span,
+                                    "expr.simd.ops",
+                                    format!("`.slide(next, k)` offset `k` must be a compile-time constant in `0..={lanes}`"),
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                recv: base,
+                                ty: recv_ty,
+                                op: SimdMethodOp::Slide,
+                            };
+                            return recv_ty;
+                        }
+                        "shuffle" => {
+                            for a in arg_list {
+                                self.check_expr(a.expr, Some(TypeId::U32));
+                            }
+                            if arg_list.len() != lanes as usize {
+                                self.diags.error(
+                                    span,
+                                    "expr.simd.ops",
+                                    format!("`.shuffle(...)` expects {lanes} lane indices, got {}", arg_list.len()),
+                                );
+                            } else {
+                                for a in arg_list {
+                                    let cv = self.out.expr_consts[a.expr.0 as usize]
+                                        .or_else(|| match self.ast.expr(a.expr).kind {
+                                            ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
+                                            _ => None,
+                                        });
+                                    if !matches!(cv, Some(ConstVal::Int(k)) if k >= 0 && k < lanes as i64)
+                                    {
+                                        self.diags.error(
+                                            a.span,
+                                            "expr.simd.ops",
+                                            format!("`.shuffle(...)` index must be a compile-time constant in `0..{lanes}`"),
+                                        );
+                                    }
+                                }
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                recv: base,
+                                ty: recv_ty,
+                                op: SimdMethodOp::Shuffle,
+                            };
+                            return recv_ty;
+                        }
                         "dot" if arg_list.len() == 1 => {
                             let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
                             if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {

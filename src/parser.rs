@@ -2005,52 +2005,93 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     }
                     return Some(sid);
                 }
-                if attr_str == "simd_unroll" {
-                    self.expect(TokKind::LParen, "data.simd-loop")?;
-                    let mut factor: u8 = 0;
-                    if self.peek() == TokKind::IntLit {
-                        let (_, tok_span) = self.bump();
-                        let s = &self.src[tok_span.start as usize..tok_span.end as usize];
-                        let n = s.parse::<u8>().unwrap_or(0);
-                        if matches!(n, 1 | 2 | 4) {
-                            factor = n;
-                        } else {
-                            self.diags.error(
-                                tok_span,
-                                "data.simd-loop",
-                                "`@simd_unroll(N)` requires N to be 1, 2, or 4",
-                            );
+                if matches!(attr_str, "simd_unroll" | "unroll" | "lanes") {
+                    let mut width_opt: Option<u8> = None;
+                    let mut unroll_opt: Option<u8> = None;
+                    let mut is_lanes = attr_str == "lanes";
+                    loop {
+                        self.expect(TokKind::LParen, "data.simd-loop")?;
+                        if is_lanes {
+                            if self.peek() == TokKind::IntLit {
+                                let (_, tok_span) = self.bump();
+                                let s = &self.src[tok_span.start as usize..tok_span.end as usize];
+                                let n = s.parse::<u8>().unwrap_or(0);
+                                if n >= 2 && n.is_power_of_two() && n <= 64 {
+                                    width_opt = Some(n);
+                                } else {
+                                    self.diags.error(
+                                        tok_span,
+                                        "data.simd-loop",
+                                        "`@lanes(W)` requires a power-of-two lane count in `2..=64`",
+                                    );
+                                }
+                            } else {
+                                self.diags.error(
+                                    self.cur_span(),
+                                    "data.simd-loop",
+                                    "`@lanes(W)` expects an integer lane count",
+                                );
+                            }
+                        } else if self.peek() == TokKind::IntLit {
+                            let (_, tok_span) = self.bump();
+                            let s = &self.src[tok_span.start as usize..tok_span.end as usize];
+                            let n = s.parse::<u8>().unwrap_or(0);
+                            if matches!(n, 1 | 2 | 4) {
+                                unroll_opt = Some(n);
+                            } else {
+                                self.diags.error(
+                                    tok_span,
+                                    "data.simd-loop",
+                                    "`@unroll(N)` requires N to be 1, 2, or 4",
+                                );
+                            }
+                        } else if let Some((id_sym, id_span)) =
+                            self.expect_ident("data.simd-loop")
+                        {
+                            if self.interner.resolve_sym(id_sym) != "auto" {
+                                self.diags.error(
+                                    id_span,
+                                    "data.simd-loop",
+                                    "`@unroll(...)` expects 1, 2, or 4",
+                                );
+                            }
                         }
-                    } else if let Some((id_sym, id_span)) = self.expect_ident("data.simd-loop") {
-                        if self.interner.resolve_sym(id_sym) != "auto" {
-                            self.diags.error(
-                                id_span,
-                                "data.simd-loop",
-                                "`@simd_unroll(...)` expects 1, 2, 4, or `auto`",
-                            );
+                        self.expect(TokKind::RParen, "data.simd-loop")?;
+                        if self.eat(TokKind::Comma) {
+                            if let Some((next_sym, _)) = self.expect_ident("data.simd-loop") {
+                                is_lanes = self.interner.resolve_sym(next_sym) == "lanes";
+                                continue;
+                            }
                         }
+                        break;
                     }
-                    self.expect(TokKind::RParen, "data.simd-loop")?;
                     while self.eat(TokKind::Newline) {}
                     let sid = self.parse_stmt()?;
                     match &mut self.arena.stmts[sid.0 as usize].kind {
                         StmtKind::LoopFor {
                             is_simd: true,
+                            simd_width,
                             simd_unroll,
                             ..
                         }
                         | StmtKind::ParLoop {
                             is_simd: true,
+                            simd_width,
                             simd_unroll,
                             ..
                         } => {
-                            *simd_unroll = factor;
+                            if let Some(w) = width_opt {
+                                *simd_width = w;
+                            }
+                            if let Some(u) = unroll_opt {
+                                *simd_unroll = u;
+                            }
                         }
                         _ => {
                             self.diags.error(
                                 aspan,
                                 "data.simd-loop",
-                                "`@simd_unroll` is only valid on `simd loop` or `par simd loop`",
+                                "`@lanes` / `@unroll` is only valid on `simd loop` or `par simd loop`",
                             );
                         }
                     }
@@ -2413,7 +2454,6 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     stream_unfenced: false,
                     simd_width: 0,
                     simd_unroll: 0,
-                    simd_tail: SimdTailPolicy::Auto,
                     var,
                     iter,
                     filter,
@@ -2433,83 +2473,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         )
     }
 
-    /// Parses optional execution shape `[W x U]` or `[NATIVE x U, tail: mask|scalar]` after `simd`.
-    fn parse_simd_shape(&mut self) -> (u8, u8, SimdTailPolicy) {
-        if !self.eat(TokKind::LBracket) {
-            return (0, 0, SimdTailPolicy::Auto);
-        }
-        let mut width = 0u8;
-        let mut unroll = 1u8;
-        let mut tail = SimdTailPolicy::Auto;
-        if self.peek() == TokKind::Ident && self.cur_text() == "NATIVE" {
-            self.bump();
-            width = 0;
-        } else if self.peek() == TokKind::IntLit {
-            let txt = self.cur_text().replace('_', "");
-            width = txt.parse::<u8>().unwrap_or(0);
-            self.bump();
-        } else {
-            self.diags.error(
-                self.cur_span(),
-                "data.simd-loop",
-                "`simd[...]` expects a lane width integer or `NATIVE`",
-            );
-        }
-        if self.peek() == TokKind::Ident && self.cur_text() == "x" {
-            self.bump();
-            if self.peek() == TokKind::IntLit {
-                let txt = self.cur_text().replace('_', "");
-                let u = txt.parse::<u8>().unwrap_or(1);
-                if matches!(u, 1 | 2 | 4) {
-                    unroll = u;
-                } else {
-                    self.diags.error(
-                        self.cur_span(),
-                        "data.simd-loop",
-                        "`simd[W x U]` unroll factor `U` must be 1, 2, or 4",
-                    );
-                }
-                self.bump();
-            } else {
-                self.diags.error(
-                    self.cur_span(),
-                    "data.simd-loop",
-                    "`simd[W x U]` expects an integer unroll factor after `x`",
-                );
-            }
-        }
-        if self.eat(TokKind::Comma) {
-            if self.peek() == TokKind::Ident && self.cur_text() == "tail" {
-                self.bump();
-                let _ = self.expect(TokKind::Colon, "data.simd-loop");
-                if self.peek() == TokKind::Ident {
-                    match self.cur_text() {
-                        "mask" => {
-                            tail = SimdTailPolicy::Mask;
-                            self.bump();
-                        }
-                        "scalar" => {
-                            tail = SimdTailPolicy::Scalar;
-                            self.bump();
-                        }
-                        _ => {
-                            self.diags.error(
-                                self.cur_span(),
-                                "data.simd-loop",
-                                "tail policy must be `mask` or `scalar`",
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let _ = self.expect(TokKind::RBracket, "data.simd-loop");
-        (width, unroll, tail)
-    }
-
     fn parse_simd_loop_stmt(&mut self) -> Option<StmtId> {
         let start = self.expect(TokKind::KwSimd, "data.simd-loop")?;
-        let (simd_width, simd_unroll, simd_tail) = self.parse_simd_shape();
         self.expect(TokKind::KwLoop, "data.simd-loop")?;
         let (var, _) = self.expect_ident("data.simd-loop")?;
         self.expect(TokKind::KwIn, "data.simd-loop")?;
@@ -2527,9 +2492,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 is_simd: true,
                 is_stream: false,
                 stream_unfenced: false,
-                simd_width,
-                simd_unroll,
-                simd_tail,
+                simd_width: 0,
+                simd_unroll: 0,
                 var,
                 iter,
                 filter,
@@ -2542,11 +2506,6 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     fn parse_par_stmt(&mut self) -> Option<StmtId> {
         let start = self.expect(TokKind::KwPar, "conc.parloop.disjoint")?;
         let is_simd = self.eat(TokKind::KwSimd);
-        let (simd_width, simd_unroll, simd_tail) = if is_simd {
-            self.parse_simd_shape()
-        } else {
-            (0, 0, SimdTailPolicy::Auto)
-        };
         self.expect(TokKind::KwLoop, "conc.parloop.disjoint")?;
         let (index_var, var_mut, var) = if self.eat(TokKind::LParen) {
             let (idx, _) = self.expect_ident("conc.parloop.disjoint")?;
@@ -2610,9 +2569,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 is_simd,
                 is_stream: false,
                 stream_unfenced: false,
-                simd_width,
-                simd_unroll,
-                simd_tail,
+                simd_width: 0,
+                simd_unroll: 0,
                 index_var,
                 var_mut,
                 var,
@@ -3024,24 +2982,6 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 Some(self.arena.alloc_expr(ExprKind::Spawn(e), sp))
             }
             TokKind::KwIf => self.parse_if_expr(),
-            TokKind::KwWhere => {
-                self.bump();
-                let mask = self.parse_expr(0)?;
-                self.expect(TokKind::Colon, "expr.simd.ops")?;
-                let then_val = self.parse_expr(0)?;
-                self.expect(TokKind::KwElse, "expr.simd.ops")?;
-                self.expect(TokKind::Colon, "expr.simd.ops")?;
-                let else_val = self.parse_expr(0)?;
-                let sp = start.merge(self.arena.expr(else_val).span);
-                Some(self.arena.alloc_expr(
-                    ExprKind::WhereSelect {
-                        mask,
-                        then_val,
-                        else_val,
-                    },
-                    sp,
-                ))
-            }
             TokKind::KwMatch => self.parse_match_expr(),
             TokKind::KwUnsafe => self.parse_unsafe_expr(),
             TokKind::LBracket => {
