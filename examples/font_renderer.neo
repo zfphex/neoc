@@ -575,9 +575,9 @@ fn glyph_cache_key(gid: u32, size_q: u32, phase: i32) -> u64:
 fn cache_lookup(r: FontRenderer, key: u64) -> i32:
     mut slot = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 52) & CACHE_MASK
     loop step in 0..CACHE_CAP:
-        k = r.cache_keys[slot as i32]
+        k = unsafe: r.cache_keys.get_unchecked(slot as i32)
         if k == key:
-            return r.cache_vals[slot as i32]
+            return unsafe: r.cache_vals.get_unchecked(slot as i32)
         if k == 0:
             return -1
         slot = (slot + 1) & CACHE_MASK
@@ -869,10 +869,12 @@ fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, pha
 fn font_begin_frame(mut r: FontRenderer):
     r.draws.clear()
 
+@inline
 fn font_line_height(r: FontRenderer, px_size: f32) -> f32:
     scale = px_size / (r.metrics.units_per_em as f32)
     return ((r.metrics.ascender - r.metrics.descender + r.metrics.line_gap) as f32) * scale
 
+@inline
 fn font_ascender(r: FontRenderer, px_size: f32) -> f32:
     scale = px_size / (r.metrics.units_per_em as f32)
     return (r.metrics.ascender as f32) * scale

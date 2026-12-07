@@ -613,6 +613,7 @@ fn font_scale_to_px(ui: Ui, font_scale: i32) -> f32:
     s = max(1, font_scale)
     return ui.font_config.base_size + ((s - 1) as f32) * 7.0
 
+@inline
 fn hash_str_64(txt: str) -> u64:
     mut h: u64 = 0xCBF29CE484222325
     tlen = txt.len as i32
@@ -620,6 +621,7 @@ fn hash_str_64(txt: str) -> u64:
         h = (h ^ (txt[i] as u64)) *% (0x100000001B3 as u64)
     return h
 
+@inline
 fn measure_text_width_h(mut ui: Ui, txt: str, px_size: f32, sh: u64) -> f32:
     tlen = txt.len as i32
     if !ui.has_font || tlen <= 0:
@@ -640,6 +642,7 @@ fn measure_text_width(mut ui: Ui, txt: str, px_size: f32) -> f32:
         return 0.0
     return measure_text_width_h(ui, txt, px_size, hash_str_64(txt))
 
+@inline
 fn measure_text_height(ui: Ui, px_size: f32) -> f32:
     if !ui.has_font:
         return 0.0
@@ -2064,11 +2067,6 @@ struct RenderCache:
     prev_hashes: Vec[u32]
     curr_hashes: Vec[u32]
     dirty_flags: Vec[u8]
-    dirty_row_lo: Vec[u64]
-    dirty_row_hi: Vec[u64]
-    bucket_counts: Vec[i32]
-    bucket_offsets: Vec[i32]
-    bucket_cmds: Vec[u32]
     sorted_cmds: Vec[u32]
     damage_rects: Vec[DamageRect]
     cols: i32 = 0
@@ -2081,32 +2079,22 @@ fn render_cache_create(size: i32) -> RenderCache:
     mut prev_h = Vec[u32]()
     mut curr_h = Vec[u32]()
     mut d_flags = Vec[u8]()
-    mut b_cnt = Vec[i32]()
-    mut b_off = Vec[i32]()
     loop i in 0..size:
         prev_h.push(0)
         curr_h.push(0)
         d_flags.push(0)
-        b_cnt.push(0)
-        b_off.push(0)
     return RenderCache(
         prev_hashes: prev_h,
         curr_hashes: curr_h,
         dirty_flags: d_flags,
-        dirty_row_lo: Vec[u64](),
-        dirty_row_hi: Vec[u64](),
-        bucket_counts: b_cnt,
-        bucket_offsets: b_off,
-        bucket_cmds: Vec[u32](),
         sorted_cmds: Vec[u32](),
         damage_rects: Vec[DamageRect](),
         ..default
     )
 
-fn init_tile_hashes_simd(mut curr: mut [u32], mut counts: mut [i32], tile_count: i32, seed: u32):
+fn init_tile_hashes_simd(mut curr: mut [u32], tile_count: i32, seed: u32):
     simd loop t in (0 as i32)..tile_count:
         curr[t] = seed
-        counts[t] = 0
 
 fn diff_tile_hashes_simd(curr: [u32], mut prev: mut [u32], mut dirty: mut [u8], tile_count: i32, force_all: u8):
     simd loop t in (0 as i32)..tile_count:
@@ -2147,11 +2135,6 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
         ui.cache.prev_hashes.push(0)
         ui.cache.curr_hashes.push(0)
         ui.cache.dirty_flags.push(0)
-        ui.cache.bucket_counts.push(0)
-        ui.cache.bucket_offsets.push(0)
-    loop (ui.cache.dirty_row_lo.len as i32) < rows:
-        ui.cache.dirty_row_lo.push(0)
-        ui.cache.dirty_row_hi.push(0)
 
     if ui.cache.width != fb_w || ui.cache.height != fb_h:
         ui.cache.width = fb_w
@@ -2172,9 +2155,9 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
     if use_sorted:
         sort_cmds_by_depth(ui)
 
-    # Step 2: 32-bit multiply-xorshift tile hashing
+    # Step 2: Order-shift-immune 64x32 tile hashing (immune to queue reordering / depth sorting)
     seed: u32 = (bg_color ^ HASH_PRIME) *% HASH_PRIME
-    init_tile_hashes_simd(ui.cache.curr_hashes.as_mut_slice(), ui.cache.bucket_counts.as_mut_slice(), tile_count, seed)
+    init_tile_hashes_simd(ui.cache.curr_hashes.as_mut_slice(), tile_count, seed)
 
     mut font_cfg_hash: u32 = ui.font_renderer.subpixel_mode as u32
     if ui.font_renderer.gamma_correct:
@@ -2265,7 +2248,7 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
                         cur_h = ui.cache.curr_hashes.get_unchecked(t_idx)
                         ui.cache.curr_hashes.set_unchecked(t_idx, (cur_h ^ h) *% HASH_PRIME)
 
-    # Step 3: Vectorized dirty-tile detection + 128-bit per-row dirty masks
+    # Step 3: Vectorized dirty-tile detection
     force_u8: u8 = if ui.cache.force_full: 1 else: 0
     diff_tile_hashes_simd(
         ui.cache.curr_hashes.as_slice(),
@@ -2283,18 +2266,19 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
         dirty_count = tile_count
         ui.cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
     else:
+        dflags = ui.cache.dirty_flags.as_slice()
         loop ty in 0..rows:
             row_base = ty * cols
             tile_y0 = ty << TILE_H_SHIFT
             copy_h = min(TILE_H, fb_h - tile_y0)
             mut tx = 0
             loop tx < cols:
-                if (unsafe: ui.cache.dirty_flags.get_unchecked(row_base + tx)) == 0:
+                if (unsafe: dflags.get_unchecked(row_base + tx)) == 0:
                     tx += 1
                     continue
                 start_tx = tx
                 tx += 1
-                loop tx < cols && (unsafe: ui.cache.dirty_flags.get_unchecked(row_base + tx)) != 0:
+                loop tx < cols && (unsafe: dflags.get_unchecked(row_base + tx)) != 0:
                     tx += 1
                 dirty_count += tx - start_tx
                 px = start_tx << TILE_W_SHIFT
