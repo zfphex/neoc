@@ -120,7 +120,7 @@ WithItem :
 LoopStmt :
       "loop" ":" Block
     | "loop" Expr ":" Block
-    | "simd"? "loop" Identifier "in" Expr ( "where" Expr )? ":" Block
+    | ( "simd" SimdShape? )? "loop" Identifier "in" Expr ( "where" Expr )? ":" Block
 ```
 ]
 
@@ -149,7 +149,7 @@ From highest to lowest precedence:
   inset: 5pt,
   stroke: 0.5pt + luma(210),
   [*Level*], [*Operators*], [*Associativity*],
-  [1], [Postfix: `f(...)`, `x.f`, `x[i]`, `x?`, `x as T`], [Left],
+  [1], [Postfix: `f(...)`, `x.f`, `x[i]`, `x?`, `x as T`, `x as% T`, `x as| T`], [Left],
   [2], [Unary prefix: `-x`, `!x`, `~x`], [Right],
   [3], [Multiplicative: `*`, `/`, `%`, `*%`, `*|`], [Left],
   [4], [Additive: `+`, `-`, `+%`, `-%`, `+|`, `-|`], [Left],
@@ -199,6 +199,37 @@ From highest to lowest precedence:
     Lowers to `clz` on AArch64 and branchless `bsr`+`cmovne`+`xor` on x86-64.
   - `popcnt(x) -> u32`: Counts the number of set (`1`) bits in the operand's width (zero-extending
     sub-32-bit types). Lowers to NEON `cnt.8b`+`addv` on AArch64 and `popcnt` on x86-64.
+]
+
+#rule("expr.simd.ops")[
+  Structural SIMD operations lower deterministically to hardware vector instructions with
+  no raw register intrinsics:
+  - *Parallel byte lookup (`lut[idx]`):* Indexing a 16-byte `@simd` `u8`/`i8` array by a
+    16-byte `@simd` `u8` array performs a branchless parallel table lookup (and does not
+    trap on out-of-range lanes). Lanes with `idx < 16` return `lut[idx]`; lanes with
+    `idx >= 16` deterministically return `0` on all targets. On AArch64 this lowers to a
+    single `tbl` instruction; on x86-64 it lowers to `paddusb(idx, 0x70)` + `pshufb`
+    (eliding `paddusb` when `idx` is statically bounded to `< 16`, such as `x & 0x0F` or
+    `x >> 4`). A 32-byte lookup lowers to a fixed two-register `tbl` sequence on NEON and
+    `vperm2i128` + `vpshufb` on AVX2.
+  - *Cross-vector sliding window (`(prev, curr)[k..k+N]`):* Slicing a 2-tuple of identical
+    `@simd` values with a compile-time constant range of length `N` (`0 <= k` and
+    `k + N <= 2 * N`) lowers directly to `palignr` (x86-64) or `ext` (AArch64).
+  - *Constant index-array shuffle (`v[[i0, i1, ...]]`):* Indexing an $N$-lane `@simd`
+    array by a compile-time constant integer array of length `N` (with each index in
+    `0..N`) lowers directly to a hardware shuffle (`pshufd`/`shufps`/`pshufb`/`tbl`).
+  - *Explicit casts (`as`, `as%`, `as|`):* Element-wise casts between `@simd` types of
+    matching lane count (and between integer scalars) use `as` for lossless widening or
+    int/float conversion, `as%` for explicit truncating/wrapping narrowing, and `as|` for
+    explicit saturating narrowing (clamping to the target lane's `[MIN, MAX]` via
+    `packus*`/`packss*` on x86-64 and `sqxtn`/`uqxtn`/`sqxtun` on AArch64).
+  - *Lane select (`where mask: a else: b`):* Given `mask: Mask[N]` and two $N$-lane
+    `@simd` values `a` and `b` of the same type, selects lanes from `a` where `mask` is
+    set and `b` otherwise, lowering to `vblendv`/`blendv` on x86-64 and `bsl` on AArch64.
+  - *Hardware value methods:* `a.fma(b, c)` (guaranteed FMA `vfmadd`/`fmadd`), `a.dot(b)`
+    (deterministic dot product), `a.avg(b)` (hardware rounding average `(a + b + 1) >> 1`
+    via `pavgb`/`pavgw`/`urhadd`), and `x.rcp_approx()` / `x.rsqrt_approx()` (~12-bit
+    hardware reciprocal approximations via `rcpps`/`rsqrtps`/`frecpe`/`frsqrte`).
 ]
 
 === `if`, `if let`, and `match` Expressions #status("Core v1")

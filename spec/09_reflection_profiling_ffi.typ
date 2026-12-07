@@ -16,6 +16,9 @@ Neolang provides zero-overhead compile-time reflection backed directly by the co
   - Structs: `field_count(T)`, `field_name(T, idx)`, `field_offset(T, idx)`
   - Enums & Flags: `variant_count(T)`, `variant_name(T, idx)`, `variant_value(T, idx)`
   - Tables: `column_count(T)`, `column_name(T, idx)`
+  - SIMD: `simd_lanes(T) -> u32`, `simd_registers(T) -> u32` (exact hardware vector
+    register count on the active target: `ceil(size_of(T) / TARGET_SIMD_BYTES)`), and
+    compile-time target constant `TARGET_SIMD_BYTES: u32` (`16`, `32`, or `64`).
 ]
 
 === Static Field Unrolling (`fields_of`)
@@ -127,7 +130,8 @@ TestAttr :
     optional message.
   - `static_assert(cond, "msg"?)` — compile-time assertion evaluated against constant
     expressions and $O(1)$ reflection intrinsics (`size_of`, `align_of`, `field_offset`,
-    `column_count`); aborts compilation with the optional message if `cond` is `false`.
+    `column_count`, `simd_lanes`, `simd_registers`, `TARGET_SIMD_BYTES`); aborts
+    compilation with the optional message if `cond` is `false`.
   Inside a `@test` function, a failed runtime assertion aborts only the active test and
   reports a structured failure to the runner without terminating the test process; outside
   `@test`, it prints the diagnostic to stderr and traps cleanly.

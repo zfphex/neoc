@@ -78,7 +78,7 @@ SpawnExpr :
 #syntax[
 ```
 ParallelLoopStmt :
-    "par" "simd"? "loop" ParLoopTarget "in" Expr
+    "par" ( "simd" SimdShape? )? "loop" ParLoopTarget "in" Expr
     ( "where" Expr )?
     ( "with" WithClauseList )? ":" NEWLINE
     INDENT Statement+ DEDENT

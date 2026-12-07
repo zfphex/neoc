@@ -193,8 +193,11 @@ ViewField :
 #syntax[
 ```
 SimdLoopStmt :
-    "simd" "loop" Identifier "in" Expr ( "where" Expr )? ":" NEWLINE
+    "simd" SimdShape? "loop" Identifier "in" Expr ( "where" Expr )? ":" NEWLINE
     INDENT Statement+ DEDENT
+
+SimdShape :
+    "[" ( IntLiteral | "NATIVE" ) ( "x" IntLiteral )? ( "," "tail" ":" ( "mask" | "scalar" ) )? "]"
 ```
 ]
 
@@ -243,13 +246,19 @@ SimdLoopStmt :
     AArch64) after all streaming writes complete. Masked lanes and scalar tails automatically
     fall back to normal cached stores. Using `@stream` on an assignment outside a `simd loop`
     or on a non-SIMD loop is a compile-time error.
-  - *Target-adaptive SIMD loop unrolling (`@simd_unroll`):* By default (`@simd_unroll(auto)`),
-    the compiler automatically unrolls compact `simd loop` / `par simd loop` bodies into a
-    multi-vector main loop (4× for `<= 4` statements or 2× for `<= 8` statements on AArch64;
-    2× for `<= 6` statements on x86-64, clamped to compile-time constant trip counts) that
-    falls through to the 1× vector cleanup loop and any scalar tail. Callers MAY explicitly
-    override the factor with `@simd_unroll(1)`, `@simd_unroll(2)`, `@simd_unroll(4)`, or
-    `@simd_unroll(auto)` on any `simd loop` or `par simd loop`.
+  - *Explicit execution shapes (`simd[W x U] loop`):* A `simd loop` or `par simd loop`
+    MAY specify an explicit vector lane width and unroll factor directly on the loop header:
+    `simd[8 x 2] loop` processes 8 lanes per vector step, unrolled 2x (16 elements per
+    iteration), and `simd[NATIVE x 2] loop` uses the target's native register width
+    (`TARGET_SIMD_BYTES / size_of(elem)`) unrolled 2x. Bare `simd loop` defaults to
+    `simd[NATIVE x 1]` with no hidden statement-count heuristics. Every scalar local inside
+    a `simd[W x U] loop` mechanically occupies `U` registers of `W` lanes. An optional tail
+    policy (`tail: mask` or `tail: scalar`) selects how non-padded slices and sub-ranges
+    handle trailing elements; padded `Table[T].rows` and `view.rows` require no tail loop.
+  - *Strict lane independence:* `simd loop` bodies are strictly lane-independent (no
+    cross-lane shuffles or neighbor-lane reads on loop variables). Algorithms requiring
+    cross-lane permutes or sliding windows use explicit `@simd` types inside a regular
+    `loop`.
   - For `[T]` and `mut [T]` slice parameters, fixed-size arrays `[T, N]`, and integer
     ranges `start..end`, non-aliasing is guaranteed by Neolang's lexical `mut` borrow
     rules; `simd loop` emits unaligned SIMD loads/stores followed by a scalar/masked tail

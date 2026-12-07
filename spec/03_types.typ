@@ -105,33 +105,83 @@ StructField :
 ]
 
 #rule("types.struct.simd")[
-  A struct annotated with `@simd` MUST consist of 2, 3, or 4 homogeneous numeric scalar
-  fields (any of `f32`, `f64`, `i8`..`i64`, `u8`..`u64`). `@simd` structs unify CPU
-  SIMD and GPU vector math under a single nominal type mechanism:
-  - *Layout & ABI:* Fields are stored in declaration order with no reordering. 2-lane and
-    4-lane `@simd` structs have natural power-of-two vector size and alignment
-    (`size = align = N * size_of(T)`, capped at 16-byte alignment, e.g., `f32x2` is
-    8/8, `f32x4` is 16/16, `Rgba8` of four `u8`s is 4/4). 3-lane `@simd` structs use
-    tight memory layout (`size = 3 * size_of(T)`, `align = align_of(T)`, matching Vulkan
-    `scalarBlockLayout` and compact vertex buffers) and are loaded/passed in hardware
-    vector registers with lane 3 undefined. Values are passed and returned directly in
-    hardware vector registers (`XMM0`–`XMM15` on x86-64, `D0`–`D31` / `Q0`–`Q31` on
-    AArch64) and lower natively to SPIR-V `OpTypeVector` and MSL vectors in `@gpu` code.
-  - *Construction:* Supports standard positional/named struct construction `T(e1, ...)`,
-    scalar splat `T(scalar)` (broadcasting `scalar` to all lanes), and sub-vector
-    concatenation from smaller `@simd` structs of the same lane type (e.g.,
-    `Vec4(pos, 1.0)` or `Vec4(xy, zw)`).
-  - *Operators:* Supports component-wise `+`, `-`, `*`, `/` between two values of the
-    same `@simd` type, commutative scalar broadcast `+`, `-`, `*`, `/` with the lane's
-    scalar type, and constant-time `==` and `!=` returning `bool`. Integer `@simd` structs
-    additionally support component-wise `%`, bitwise (`&`, `|`, `^`, `~`, `<<`, `>>`),
-    wrapping (`+%`, `-%`, `*%`), and saturating (`+|`, `-|`, `*|`) operators.
-  - *Lane access:* Supports direct scalar field reads and in-place lane mutation
-    (`v.x = 45.0`).
+  `@simd` applies to two declaration forms: homogeneous numeric `struct`s (2, 3, or any
+  power-of-two lane count up to 64 bytes total) and distinct fixed-size array newtypes
+  (`@simd type Name = [Scalar, N]` where `Scalar` is one of `f32`, `f64`, `i8`..`i64`,
+  `u8`..`u64`, `N` is a power of two >= 2, and `N * size_of(Scalar) <= 64`). `@simd`
+  types unify CPU SIMD and GPU vector math under nominal domain types:
+  - *Layout & ABI:* Fields are stored in declaration order with no reordering. Power-of-two
+    `@simd` types have `size = N * size_of(T)` and `align = min(size, 16)` (keeping stack
+    frames 16-byte aligned with zero-penalty unaligned vector loads/stores on wider types).
+    3-lane `@simd` structs use tight memory layout (`size = 3 * size_of(T)`,
+    `align = align_of(T)`, matching Vulkan `scalarBlockLayout` and compact vertex buffers)
+    and are loaded/passed in hardware vector registers with lane 3 undefined.
+  - *Deterministic register lowering:* A `@simd` type of $B$ bytes maps mechanically to
+    $ceil(B / W)$ hardware vector registers, where $W$ is `TARGET_SIMD_BYTES` (`16` on
+    AArch64 NEON and baseline x86-64 SSE, `32` on x86-64 AVX2, `64` on AVX-512). Operations
+    on types wider than $W$ split across $ceil(B / W)$ registers in lockstep. Values up to
+    32 bytes are passed and returned directly in hardware vector registers (`XMM`/`YMM` on
+    x86-64, `D`/`Q` pairs on AArch64); 2-, 3-, and 4-lane `@simd` structs also lower
+    natively to SPIR-V `OpTypeVector` and MSL vectors in `@gpu` code.
+  - *Construction:* `@simd` structs support positional/named construction `T(e1, ...)`,
+    scalar splat `T(scalar)`, and sub-vector concatenation from smaller `@simd` structs of
+    the same lane type (e.g., `Vec4(pos, 1.0)` or `Vec4(xy, zw)`). `@simd` array newtypes
+    support scalar splat `T(scalar)`, array literal construction `T([e0, e1, ...])`, and
+    slice loading `T.load(slice)` / `val.store(mut_slice)` (bounds-checked once for `N`
+    elements).
+  - *Operators:* Supports lane-wise `+`, `-`, `*`, `/` between two values of the same
+    `@simd` type and commutative scalar broadcast `+`, `-`, `*`, `/` with the lane's scalar
+    type. Integer `@simd` types additionally support lane-wise `%`, bitwise (`&`, `|`, `^`,
+    `~`, `<<`, `>>`), wrapping (`+%`, `-%`, `*%`), and saturating (`+|`, `-|`, `*|`)
+    operators.
+  - *Comparisons & masks:* Lane-wise `==`, `!=`, `<`, `<=`, `>`, `>=` (between two `@simd`
+    values of the same type, or with a scalar broadcast) return `Mask[N]` (see
+    `types.simd.mask`). To test whole-vector equality as a `bool`, write `(a == b).all()`
+    or `(a != b).any()`.
+  - *Lane access:* `@simd` structs support direct scalar field reads and in-place lane
+    mutation (`v.x = 45.0`). `@simd` array newtypes support scalar lane reads/writes
+    `v[i]` and structural SIMD shuffles (`expr.simd.ops`).
   - *Mask extraction:* The built-in `simd_movemask(v) -> u32` extracts the sign bit (MSB)
-    of each lane of any `@simd` struct into bits `0..N` of a `u32` bitmask (with unused
-    padding lanes on 2- or 3-lane structs masked to `0`), lowering to `movmskps` /
-    `movmskpd` / `pmovmskb` on x86-64 and a register-only NEON/SWAR sequence on AArch64.
+    of each lane of any `@simd` value (up to 32 lanes) into bits `0..N` of a `u32` bitmask
+    (with unused padding lanes on 2- or 3-lane structs masked to `0`), lowering to
+    `movmskps` / `movmskpd` / `pmovmskb` on x86-64 and a register-only NEON/SWAR sequence
+    on AArch64.
+]
+
+#rule("types.simd.mask")[
+  `Mask[N]` is a built-in value type representing an $N$-lane SIMD predicate mask
+  (produced by lane-wise comparisons on an $N$-lane `@simd` value):
+  - *Lane select:* `where mask: a else: b` performs a branchless hardware vector select
+    (`vblendv` / `bsl`) between two `@simd` values of matching lane count $N$.
+  - *Bitwise & reduction methods:* `Mask[N]` supports bitwise `&`, `|`, `^`, `~`, plus
+    `m.bits() -> u32` (or `u64` for `N == 64`), `m.any() -> bool`, `m.all() -> bool`, and
+    `m.count() -> u32` (lowering to `movmsk*`/`ptest`/`umaxv`/`popcnt`).
+  - *Bit-scan iteration:* `loop lane in m.indices():` iterates over set lane indices
+    (`u32`) in ascending order, lowering deterministically to `m.bits()`, `ctz`, and
+    `bits &= bits - 1` with zero allocation.
+  - *Compaction:* `v.compact(m) -> (Self, u32)` packs all active lanes of a `@simd` value
+    to the front and returns the packed vector and active lane count (lowering to native
+    compress instructions on AVX-512 and a fixed LUT + `pshufb`/`tbl` + `popcnt` sequence
+    on SSE/AVX2/NEON).
+]
+
+#rule("types.simd.soa")[
+  `Soa[T, N]` is a built-in stack/register-resident Structure-of-Arrays block of $N$
+  elements of a POD struct `T` (where `T` has 2 to 4 homogeneous numeric scalar fields and
+  $N$ is a power of two with `N * size_of(field) <= 64`), pairing with heap `Table[T]` the
+  same way `[T, N]` pairs with `Vec[T]`:
+  - *Deinterleaving load & interleaving store:* `Soa[T, N].load(slice)` loads $N$
+    interleaved AoS structs from a `[T]` slice (or `[T, N]` array) into $K$ per-field
+    vector registers (emitting `ld2`/`ld3`/`ld4` on AArch64 NEON and a fixed
+    unpack/transpose sequence on x86-64). `block.store(mut_slice)` interleaves the lanes
+    back to AoS memory (`st2`/`st3`/`st4` on NEON). Bounds are checked once for length `N`
+    (statically elided for `[T, N]` or constant-length slices `s[i..i+N]` checked against
+    `i + N <= s.len`).
+  - *Channel access:* Accessing a field `block.f` yields a `@simd` vector of $N$ lanes of
+    `f`'s scalar type, supporting all `@simd` operators, `where` selects, casts (`as`,
+    `as%`, `as|`), and in-place mutation (`block.r = block.r *| gain_r`). Casting
+    `block.f as MySimdArray` converts zero-cost to any `@simd` distinct array newtype with
+    matching element type and lane count.
 ]
 
 #rule("types.struct.swizzle")[
@@ -289,7 +339,7 @@ ArrayLiteral :
 #syntax[
 ```
 DistinctTypeDecl :
-    "type" Identifier "=" Type NEWLINE
+    Attribute* "type" Identifier "=" Type NEWLINE
 ```
 ]
 
@@ -297,7 +347,9 @@ DistinctTypeDecl :
   A `type Name = UnderlyingType` declaration defines a zero-cost distinct nominal wrapper
   type with the exact size, alignment, ABI representation, and `Copy`/affine semantics of
   `UnderlyingType`, recorded directly in Pass 1 `TypeMeta` with no generics or runtime
-  overhead.
+  overhead. When annotated with `@simd` over a fixed-size numeric array `[Scalar, N]`
+  (power-of-two `N >= 2`, `N * size_of(Scalar) <= 64`), it defines a register-backed
+  `@simd` vector type (`types.struct.simd`).
 ]
 
 #rule("types.distinct.typing")[

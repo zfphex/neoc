@@ -36,8 +36,9 @@ AttrArg :
   line separated by commas (e.g., `@simd, swizzle` is equivalent to `@simd` followed by
   `@swizzle`). An `AttrName` MAY be either an `Identifier` or a reserved keyword (such as
   `@simd` or `@profile`). Core attributes in v1 are:
-  - `@simd` — lays out a 2-, 3-, or 4-lane homogeneous numeric `struct` in hardware vector
-    registers (CPU NEON/SSE and v2 GPU vectors) with component-wise arithmetic.
+  - `@simd` — lays out a homogeneous numeric `struct` (2, 3, or power-of-two lanes up to
+    64 bytes) or distinct numeric array (`@simd type Name = [T, N]`) in hardware vector
+    registers with lane-wise arithmetic and structural SIMD operations.
   - `@swizzle` — enables zero-cost same-arity lane swizzles (e.g., `c.bgra`, `v.yx`) on a
     `@simd` struct whose fields are single ASCII letters.
   - `@packed` — marks a nested POD or `@simd` struct field inside a `Table[T]` element

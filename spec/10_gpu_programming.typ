@@ -80,6 +80,8 @@ GpuAttr :
   Any 2-, 3-, or 4-lane Core v1 `@simd` struct lowers directly to native NEON/SSE
   operations on CPU and native vector instructions (`OpTypeVector` in SPIR-V,
   `floatN`/`intN`/`uintN` in MSL) on GPU—with no separate shader-only vector type system.
+  Wider CPU `@simd` types (8+ lanes) and `Soa[T, N]` are CPU-only; using them inside a
+  `@gpu` function is a compile-time error.
   `std.math` defines standard vector and matrix structs (`f32x2`, `f32x3`, `f32x4`,
   `i32x2`, `i32x4`, `u32x3`, `f32x4x4`) as ordinary `@simd` / `@op` structs, and Neolang
   v2 adds the `f16` (IEEE-754 half-precision float) scalar primitive for use inside `@simd`
