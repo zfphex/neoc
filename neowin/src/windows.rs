@@ -1,0 +1,647 @@
+//! Minimal Win32 backend for `neowin`. Zero external dependencies.
+
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
+
+use crate::{Rect, SharedState};
+
+type Hwnd = *mut c_void;
+type Hdc = *mut c_void;
+type Hbitmap = *mut c_void;
+type Hinstance = *mut c_void;
+type Hcursor = *mut c_void;
+type Hbrush = *mut c_void;
+type Hmenu = *mut c_void;
+type Lresult = isize;
+type Wparam = usize;
+type Lparam = isize;
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_KILLFOCUS: u32 = 0x0008;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const WM_XBUTTONUP: u32 = 0x020C;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+const WM_DPICHANGED: u32 = 0x02E0;
+const WM_APP_CMD: u32 = 0x8001;
+const WM_APP_EXIT: u32 = 0x8002;
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const SW_SHOW: i32 = 5;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
+const CW_USEDEFAULT: i32 = -0x8000_0000;
+const CS_OWNDC: u32 = 0x0020;
+const GWLP_USERDATA: i32 = -21;
+const IDC_ARROW: *const u16 = 32512 as *const u16;
+const HWND_MESSAGE: Hwnd = (-3isize) as Hwnd;
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: *mut c_void = (-4isize) as *mut c_void;
+const SRCCOPY: u32 = 0x00CC_0020;
+const DIB_RGB_COLORS: u32 = 0;
+const BI_RGB: u32 = 0;
+const COINIT_MULTITHREADED: u32 = 0x0;
+const INFINITE: u32 = 0xFFFF_FFFF;
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: Hinstance,
+    h_icon: *mut c_void,
+    h_cursor: Hcursor,
+    h_br_background: Hbrush,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: *mut c_void,
+}
+
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: Hwnd,
+    message: u32,
+    w_param: Wparam,
+    l_param: Lparam,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> Hinstance;
+    fn GetCurrentThreadId() -> u32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetProcessDpiAwarenessContext(value: *mut c_void) -> i32;
+    fn RegisterClassExW(wc: *const WndClassExW) -> u16;
+    fn LoadCursorW(hinstance: Hinstance, name: *const u16) -> Hcursor;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: Hwnd,
+        menu: Hmenu,
+        instance: Hinstance,
+        param: *mut c_void,
+    ) -> Hwnd;
+    fn DestroyWindow(hwnd: Hwnd) -> i32;
+    fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
+    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
+    fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> Lresult;
+    fn PostQuitMessage(exit_code: i32);
+    fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> i32;
+    fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
+    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn GetClientRect(hwnd: Hwnd, rect: *mut WinRect) -> i32;
+    fn AdjustWindowRectEx(rect: *mut WinRect, style: u32, menu: i32, ex_style: u32) -> i32;
+    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    fn GetDC(hwnd: Hwnd) -> Hdc;
+    fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
+    fn ValidateRect(hwnd: Hwnd, rect: *const WinRect) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+    fn DeleteDC(hdc: Hdc) -> i32;
+    fn CreateDIBSection(
+        hdc: Hdc,
+        bmi: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: *mut c_void,
+        offset: u32,
+    ) -> Hbitmap;
+    fn SelectObject(hdc: Hdc, obj: *mut c_void) -> *mut c_void;
+    fn DeleteObject(obj: *mut c_void) -> i32;
+    fn BitBlt(
+        dst: Hdc,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: Hdc,
+        sx: i32,
+        sy: i32,
+        rop: u32,
+    ) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmFlush() -> i32;
+    fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, val: *const c_void, cb: u32) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    fn CoUninitialize();
+}
+
+#[link(name = "synchronization")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const c_void,
+        compare_address: *const c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressAll(address: *const c_void);
+}
+
+static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static COORD_HWND: AtomicIsize = AtomicIsize::new(0);
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+const CLASS_NAME: [u16; 12] = [
+    b'N' as u16, b'e' as u16, b'o' as u16, b'W' as u16, b'i' as u16, b'n' as u16,
+    b'C' as u16, b'l' as u16, b'a' as u16, b's' as u16, b's' as u16, 0,
+];
+
+#[repr(C)]
+struct MainCmd {
+    f: extern "C" fn(*mut u8),
+    data: *mut u8,
+}
+
+pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+        MAIN_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
+
+        let hinst = GetModuleHandleW(null());
+        let wc = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: CS_OWNDC,
+            lpfn_wnd_proc: wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: null_mut(),
+            h_cursor: LoadCursorW(null_mut(), IDC_ARROW),
+            h_br_background: null_mut(),
+            lpsz_menu_name: null(),
+            lpsz_class_name: CLASS_NAME.as_ptr(),
+            h_icon_sm: null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let coord = CreateWindowExW(
+            0,
+            CLASS_NAME.as_ptr(),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        COORD_HWND.store(coord as isize, Ordering::Release);
+
+        let entry_addr = entry as usize;
+        let coord_addr = coord as usize;
+        let handle = std::thread::Builder::new()
+            .name("neolang-main".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+                let f: extern "C" fn() -> i32 = std::mem::transmute(entry_addr);
+                let rc = f();
+                EXIT_CODE.store(rc, Ordering::Release);
+                CoUninitialize();
+                PostMessageW(coord_addr as Hwnd, WM_APP_EXIT, 0, 0);
+            })
+            .expect("neowin: failed to spawn app thread");
+
+        let mut msg: Msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = handle.join();
+        DestroyWindow(coord);
+        COORD_HWND.store(0, Ordering::Release);
+        MAIN_THREAD_ID.store(0, Ordering::Release);
+        CoUninitialize();
+        EXIT_CODE.load(Ordering::Acquire)
+    }
+}
+
+pub fn dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
+    unsafe {
+        let tid = MAIN_THREAD_ID.load(Ordering::Acquire);
+        if tid == 0 || GetCurrentThreadId() == tid {
+            f(data);
+            return;
+        }
+        let coord = COORD_HWND.load(Ordering::Acquire) as Hwnd;
+        if coord.is_null() {
+            f(data);
+            return;
+        }
+        let mut cmd = MainCmd { f, data };
+        SendMessageW(coord, WM_APP_CMD, 0, &mut cmd as *mut MainCmd as Lparam);
+    }
+}
+
+pub fn wake_event_waiters(seq: &AtomicU32) {
+    unsafe {
+        WakeByAddressAll(seq as *const AtomicU32 as *const c_void);
+    }
+}
+
+pub fn wait_event(seq: &AtomicU32, expected: u32, timeout_ms: i32) {
+    let ms = if timeout_ms < 0 { INFINITE } else { timeout_ms as u32 };
+    let cmp = expected;
+    unsafe {
+        WaitOnAddress(
+            seq as *const AtomicU32 as *const c_void,
+            &cmp as *const u32 as *const c_void,
+            std::mem::size_of::<u32>(),
+            ms,
+        );
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult {
+    match msg {
+        WM_APP_CMD => {
+            let cmd = unsafe { &*(lparam as *const MainCmd) };
+            (cmd.f)(cmd.data);
+            return 0;
+        }
+        WM_APP_EXIT => {
+            unsafe { PostQuitMessage(0) };
+            return 0;
+        }
+        _ => {}
+    }
+
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let shared = unsafe { &*ptr };
+
+    match msg {
+        WM_CLOSE => {
+            shared.open.store(false, Ordering::Relaxed);
+            shared.bump_event();
+            0
+        }
+        WM_DESTROY => 0,
+        WM_PAINT => {
+            unsafe { ValidateRect(hwnd, null()) };
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_SIZE => {
+            let sw = (lparam & 0xFFFF) as i32;
+            let sh = ((lparam >> 16) & 0xFFFF) as i32;
+            if sw > 0 && sh > 0 {
+                let scale = shared.scale.load(Ordering::Relaxed);
+                shared.set_size(sw, sh, scale);
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let dpi = ((wparam >> 16) & 0xFFFF) as i32;
+            let scale = ((dpi + 48) / 96).max(1);
+            let mut rc = WinRect { left: 0, top: 0, right: 0, bottom: 0 };
+            unsafe { GetClientRect(hwnd, &mut rc) };
+            shared.set_size((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1), scale);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            shared.set_key((wparam & 0xFF) as i32, true);
+            0
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            shared.set_key((wparam & 0xFF) as i32, false);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let px = (lparam & 0xFFFF) as i16 as i32;
+            let py = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let scale = shared.scale.load(Ordering::Relaxed).max(1);
+            shared.set_mouse_pos(px / scale, py / scale);
+            0
+        }
+        WM_LBUTTONDOWN => { shared.set_mouse_button(0, true); 0 }
+        WM_LBUTTONUP => { shared.set_mouse_button(0, false); 0 }
+        WM_RBUTTONDOWN => { shared.set_mouse_button(1, true); 0 }
+        WM_RBUTTONUP => { shared.set_mouse_button(1, false); 0 }
+        WM_MBUTTONDOWN => { shared.set_mouse_button(2, true); 0 }
+        WM_MBUTTONUP => { shared.set_mouse_button(2, false); 0 }
+        WM_XBUTTONDOWN => {
+            let btn = if ((wparam >> 16) & 0xFFFF) == 1 { 3 } else { 4 };
+            shared.set_mouse_button(btn, true);
+            1
+        }
+        WM_XBUTTONUP => {
+            let btn = if ((wparam >> 16) & 0xFFFF) == 1 { 3 } else { 4 };
+            shared.set_mouse_button(btn, false);
+            1
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            shared.add_scroll(0, delta / 120);
+            0
+        }
+        WM_MOUSEHWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            shared.add_scroll(delta / 120, 0);
+            0
+        }
+        WM_KILLFOCUS => {
+            for w in &shared.key_down {
+                w.store(0, Ordering::Relaxed);
+            }
+            shared.mouse_down.store(0, Ordering::Relaxed);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+pub(crate) struct PlatformWindow {
+    hwnd: Hwnd,
+    shared: Box<SharedState>,
+    gpu: bool,
+    mem_dc: Hdc,
+    dib: Hbitmap,
+    fb_ptr: *mut u32,
+    fb_w: i32,
+    fb_h: i32,
+}
+
+#[repr(C)]
+struct CreateArgs {
+    title: *const u16,
+    width: i32,
+    height: i32,
+    shared: *const SharedState,
+    out_hwnd: Hwnd,
+    out_sw: i32,
+    out_sh: i32,
+    out_scale: i32,
+}
+
+extern "C" fn create_on_main(raw: *mut u8) {
+    unsafe {
+        let args = &mut *(raw as *mut CreateArgs);
+        let hinst = GetModuleHandleW(null());
+        let style = WS_OVERLAPPEDWINDOW;
+        let mut rc = WinRect { left: 0, top: 0, right: args.width, bottom: args.height };
+        AdjustWindowRectEx(&mut rc, style, 0, 0);
+        let hwnd = CreateWindowExW(
+            0,
+            CLASS_NAME.as_ptr(),
+            args.title,
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        let dark: i32 = 1;
+        let dp = &dark as *const i32 as *const c_void;
+        if DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dp, 4) != 0 {
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, dp, 4);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, args.shared as isize);
+        ShowWindow(hwnd, SW_SHOW);
+        let dpi = GetDpiForWindow(hwnd) as i32;
+        let scale = if dpi > 0 { ((dpi + 48) / 96).max(1) } else { 1 };
+        let mut crc = WinRect { left: 0, top: 0, right: args.width, bottom: args.height };
+        GetClientRect(hwnd, &mut crc);
+        args.out_hwnd = hwnd;
+        args.out_sw = (crc.right - crc.left).max(1);
+        args.out_sh = (crc.bottom - crc.top).max(1);
+        args.out_scale = scale;
+    }
+}
+
+extern "C" fn destroy_on_main(raw: *mut u8) {
+    unsafe {
+        let hwnd = *(raw as *const Hwnd);
+        if !hwnd.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+impl PlatformWindow {
+    pub fn create(title: &str, width: i32, height: i32, gpu: bool) -> Self {
+        let shared = Box::new(SharedState::new(width, height, 1));
+        let mut title_w: Vec<u16> = title.encode_utf16().collect();
+        title_w.push(0);
+
+        let mut args = CreateArgs {
+            title: title_w.as_ptr(),
+            width,
+            height,
+            shared: &*shared as *const SharedState,
+            out_hwnd: null_mut(),
+            out_sw: width,
+            out_sh: height,
+            out_scale: 1,
+        };
+        dispatch_main_sync(create_on_main, &mut args as *mut CreateArgs as *mut u8);
+        shared.set_size(args.out_sw, args.out_sh, args.out_scale);
+
+        let mut win = Self {
+            hwnd: args.out_hwnd,
+            shared,
+            gpu,
+            mem_dc: null_mut(),
+            dib: null_mut(),
+            fb_ptr: null_mut(),
+            fb_w: 0,
+            fb_h: 0,
+        };
+        if !gpu {
+            win.sync_framebuffer(args.out_sw, args.out_sh);
+        }
+        win
+    }
+
+    #[inline]
+    pub fn shared(&self) -> &SharedState {
+        &self.shared
+    }
+
+    #[inline]
+    pub fn native_handle(&self) -> usize {
+        self.hwnd as usize
+    }
+
+    #[inline]
+    pub fn framebuffer_ptr(&self) -> *mut u32 {
+        self.fb_ptr
+    }
+
+    pub fn sync_framebuffer(&mut self, w: i32, h: i32) {
+        if self.gpu || w <= 0 || h <= 0 || (w == self.fb_w && h == self.fb_h && !self.fb_ptr.is_null()) {
+            return;
+        }
+        unsafe {
+            if !self.dib.is_null() {
+                DeleteObject(self.dib);
+                self.dib = null_mut();
+            }
+            if self.mem_dc.is_null() {
+                let hdc = GetDC(self.hwnd);
+                self.mem_dc = CreateCompatibleDC(hdc);
+                ReleaseDC(self.hwnd, hdc);
+            }
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w,
+                    bi_height: -h,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let mut bits: *mut c_void = null_mut();
+            self.dib = CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if !self.dib.is_null() {
+                SelectObject(self.mem_dc, self.dib);
+                self.fb_ptr = bits as *mut u32;
+                self.fb_w = w;
+                self.fb_h = h;
+            }
+        }
+    }
+
+    pub fn present(&mut self, rects: &[Rect]) {
+        if self.gpu || self.fb_ptr.is_null() || self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let hdc = GetDC(self.hwnd);
+            if rects.is_empty() {
+                BitBlt(hdc, 0, 0, self.fb_w, self.fb_h, self.mem_dc, 0, 0, SRCCOPY);
+            } else {
+                for r in rects {
+                    if r.w > 0 && r.h > 0 {
+                        BitBlt(hdc, r.x, r.y, r.w, r.h, self.mem_dc, r.x, r.y, SRCCOPY);
+                    }
+                }
+            }
+            ReleaseDC(self.hwnd, hdc);
+        }
+    }
+
+    pub fn wait_for_vsync(&self) {
+        unsafe {
+            DwmFlush();
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.shared.open.store(false, Ordering::Relaxed);
+        self.shared.bump_event();
+    }
+}
+
+impl Drop for PlatformWindow {
+    fn drop(&mut self) {
+        let mut hwnd = self.hwnd;
+        self.hwnd = null_mut();
+        if !hwnd.is_null() {
+            dispatch_main_sync(destroy_on_main, &mut hwnd as *mut Hwnd as *mut u8);
+        }
+        unsafe {
+            if !self.dib.is_null() {
+                DeleteObject(self.dib);
+            }
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}

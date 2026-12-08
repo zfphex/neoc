@@ -892,6 +892,7 @@ fn load_mu_font(mut ui: Ui):
         if ui.load_font(path):
             return
 
+@offthread
 fn main():
     mut artists = Table[Artist](cap: 256)
     mut albums = Table[Album](cap: 512)

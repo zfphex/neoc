@@ -1,0 +1,704 @@
+//! Minimal macOS Cocoa/AppKit backend for `neowin`. Zero external dependencies.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+use crate::{Rect, SharedState};
+
+type Id = *mut c_void;
+type Sel = *mut c_void;
+type Class = *mut c_void;
+type Bool = i8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRect {
+    origin: NSPoint,
+    size: NSSize,
+}
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> Class;
+    fn sel_registerName(name: *const c_char) -> Sel;
+    fn objc_allocateClassPair(superclass: Class, name: *const c_char, extra_bytes: usize) -> Class;
+    fn objc_registerClassPair(cls: Class);
+    fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const c_char) -> Bool;
+    fn class_addIvar(cls: Class, name: *const c_char, size: usize, alignment: u8, types: *const c_char) -> Bool;
+    fn object_setInstanceVariable(obj: Id, name: *const c_char, value: *mut c_void) -> *mut c_void;
+    fn object_getInstanceVariable(obj: Id, name: *const c_char, out_value: *mut *mut c_void) -> *mut c_void;
+    fn objc_msgSend();
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+    fn CGColorSpaceRelease(cs: *mut c_void);
+    fn CGDataProviderCreateWithData(
+        info: *mut c_void,
+        data: *const c_void,
+        size: usize,
+        release_data: *const c_void,
+    ) -> *mut c_void;
+    fn CGDataProviderRelease(provider: *mut c_void);
+    fn CGImageCreate(
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bits_per_pixel: usize,
+        bytes_per_row: usize,
+        space: *mut c_void,
+        bitmap_info: u32,
+        provider: *mut c_void,
+        decode: *const f64,
+        should_interpolate: bool,
+        intent: i32,
+    ) -> *mut c_void;
+    fn CGImageRelease(image: *mut c_void);
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVDisplayLinkCreateWithActiveCGDisplays(out: *mut *mut c_void) -> i32;
+    fn CVDisplayLinkSetOutputCallback(
+        link: *mut c_void,
+        cb: extern "C" fn(*mut c_void, *const c_void, *const c_void, u64, *mut u64, *mut c_void) -> i32,
+        user_info: *mut c_void,
+    ) -> i32;
+    fn CVDisplayLinkStart(link: *mut c_void) -> i32;
+    fn CVDisplayLinkStop(link: *mut c_void) -> i32;
+    fn CVDisplayLinkRelease(link: *mut c_void);
+}
+
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+const KCG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
+const KCG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
+
+#[repr(C)]
+struct PthreadAttr {
+    _opaque: [u8; 64],
+}
+
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_sync_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn pthread_main_np() -> i32;
+    fn pthread_attr_init(attr: *mut PthreadAttr) -> i32;
+    fn pthread_attr_destroy(attr: *mut PthreadAttr) -> i32;
+    fn pthread_attr_setstacksize(attr: *mut PthreadAttr, size: usize) -> i32;
+    fn pthread_attr_set_qos_class_np(attr: *mut PthreadAttr, qos_class: u32, rel_prio: i32) -> i32;
+    fn pthread_create(
+        thread: *mut usize,
+        attr: *const PthreadAttr,
+        start: extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+    ) -> i32;
+    fn pthread_join(thread: usize, retval: *mut *mut c_void) -> i32;
+}
+
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+static APP_ID: AtomicUsize = AtomicUsize::new(0);
+static VSYNC_SEQ: AtomicU32 = AtomicU32::new(0);
+static EVENT_WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static VSYNC_WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+#[inline]
+unsafe fn sel(name: &[u8]) -> Sel {
+    sel_registerName(name.as_ptr() as *const c_char)
+}
+
+#[inline]
+unsafe fn cls(name: &[u8]) -> Class {
+    objc_getClass(name.as_ptr() as *const c_char)
+}
+
+#[inline]
+unsafe fn msg0(obj: Id, s: Sel) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg1_id(obj: Id, s: Sel, a: Id) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s, a)
+}
+
+#[inline]
+unsafe fn msg1_isize(obj: Id, s: Sel, a: isize) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel, isize) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s, a)
+}
+
+#[inline]
+unsafe fn msg1_bool(obj: Id, s: Sel, a: Bool) {
+    let f: unsafe extern "C" fn(Id, Sel, Bool) = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s, a);
+}
+
+#[inline]
+unsafe fn msg0_f64(obj: Id, s: Sel) -> f64 {
+    let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_u16(obj: Id, s: Sel) -> u16 {
+    let f: unsafe extern "C" fn(Id, Sel) -> u16 = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_rect(obj: Id, s: Sel) -> NSRect {
+    let f: unsafe extern "C" fn(Id, Sel) -> NSRect = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_point(obj: Id, s: Sel) -> NSPoint {
+    let f: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s)
+}
+
+extern "C" fn stop_app_on_main(_: *mut c_void) {
+    unsafe {
+        let app = APP_ID.load(Ordering::Acquire) as Id;
+        if !app.is_null() {
+            msg1_id(app, sel(b"stop:\0"), null_mut());
+            // Post a dummy application-defined event so [NSApp run] wakes up and exits immediately.
+            let ev_cls = cls(b"NSEvent\0");
+            let make_ev: unsafe extern "C" fn(
+                Class, Sel, u64, NSPoint, u64, f64, isize, Id, i16, isize, isize,
+            ) -> Id = std::mem::transmute(objc_msgSend as *const c_void);
+            let ev = make_ev(
+                ev_cls,
+                sel(b"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:\0"),
+                15,
+                NSPoint { x: 0.0, y: 0.0 },
+                0,
+                0.0,
+                0,
+                null_mut(),
+                0,
+                0,
+                0,
+            );
+            let post: unsafe extern "C" fn(Id, Sel, Id, Bool) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            post(app, sel(b"postEvent:atStart:\0"), ev, 1);
+        }
+    }
+}
+
+extern "C" fn app_thread_entry(arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        let entry: extern "C" fn() -> i32 = std::mem::transmute(arg);
+        let rc = entry();
+        EXIT_CODE.store(rc, Ordering::Release);
+        dispatch_sync_f(&_dispatch_main_q, null_mut(), stop_app_on_main);
+    }
+    null_mut()
+}
+
+extern "C" fn display_link_cb(
+    _link: *mut c_void,
+    _now: *const c_void,
+    _out: *const c_void,
+    _flags_in: u64,
+    _flags_out: *mut u64,
+    _user: *mut c_void,
+) -> i32 {
+    VSYNC_SEQ.fetch_add(1, Ordering::Release);
+    VSYNC_WAKE.1.notify_all();
+    0
+}
+
+fn ensure_view_class() -> Class {
+    unsafe {
+        let existing = cls(b"NeoWinView\0");
+        if !existing.is_null() {
+            return existing;
+        }
+        let superclass = cls(b"NSView\0");
+        let view_cls = objc_allocateClassPair(superclass, b"NeoWinView\0".as_ptr() as *const c_char, 0);
+        class_addIvar(
+            view_cls,
+            b"_neowin_shared\0".as_ptr() as *const c_char,
+            std::mem::size_of::<*mut c_void>(),
+            3,
+            b"^v\0".as_ptr() as *const c_char,
+        );
+        class_addMethod(view_cls, sel(b"acceptsFirstResponder\0"), accepts_first_responder as *const c_void, b"c@:\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"keyDown:\0"), on_key_down as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"keyUp:\0"), on_key_up as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"mouseMoved:\0"), on_mouse_move as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"mouseDragged:\0"), on_mouse_move as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"rightMouseDragged:\0"), on_mouse_move as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"otherMouseDragged:\0"), on_mouse_move as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"mouseDown:\0"), on_lmb_down as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"mouseUp:\0"), on_lmb_up as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"rightMouseDown:\0"), on_rmb_down as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"rightMouseUp:\0"), on_rmb_up as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"otherMouseDown:\0"), on_mmb_down as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"otherMouseUp:\0"), on_mmb_up as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"scrollWheel:\0"), on_scroll as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"windowShouldClose:\0"), on_window_should_close as *const c_void, b"c@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"windowDidResize:\0"), on_window_resize as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        objc_registerClassPair(view_cls);
+        view_cls
+    }
+}
+
+unsafe fn view_shared(this: Id) -> Option<&'static SharedState> {
+    let mut ptr: *mut c_void = null_mut();
+    object_getInstanceVariable(this, b"_neowin_shared\0".as_ptr() as *const c_char, &mut ptr);
+    if ptr.is_null() { None } else { Some(&*(ptr as *const SharedState)) }
+}
+
+extern "C" fn accepts_first_responder(_this: Id, _cmd: Sel) -> Bool { 1 }
+
+fn mac_keycode_to_vk(kc: u16) -> i32 {
+    match kc {
+        0x00 => 0x41, 0x0B => 0x42, 0x08 => 0x43, 0x02 => 0x44, 0x0E => 0x45,
+        0x03 => 0x46, 0x05 => 0x47, 0x04 => 0x48, 0x22 => 0x49, 0x26 => 0x4A,
+        0x28 => 0x4B, 0x25 => 0x4C, 0x2E => 0x4D, 0x2D => 0x4E, 0x1F => 0x4F,
+        0x23 => 0x50, 0x0C => 0x51, 0x0F => 0x52, 0x01 => 0x53, 0x11 => 0x54,
+        0x20 => 0x55, 0x09 => 0x56, 0x0D => 0x57, 0x07 => 0x58, 0x10 => 0x59,
+        0x06 => 0x5A,
+        0x1D => 0x30, 0x12 => 0x31, 0x13 => 0x32, 0x14 => 0x33, 0x15 => 0x34,
+        0x17 => 0x35, 0x16 => 0x36, 0x1A => 0x37, 0x1C => 0x38, 0x19 => 0x39,
+        0x33 => 0x08, 0x30 => 0x09, 0x24 => 0x0D, 0x35 => 0x1B, 0x31 => 0x20,
+        0x7B => 0x25, 0x7E => 0x26, 0x7C => 0x27, 0x7D => 0x28, 0x75 => 0x2E,
+        0x73 => 0x24, 0x77 => 0x23, 0x74 => 0x21, 0x79 => 0x22,
+        0x7A => 0x70, 0x78 => 0x71, 0x63 => 0x72, 0x76 => 0x73, 0x60 => 0x74,
+        0x61 => 0x75, 0x62 => 0x76, 0x64 => 0x77, 0x65 => 0x78, 0x6D => 0x79,
+        0x67 => 0x7A, 0x6F => 0x7B,
+        _ => -1,
+    }
+}
+
+extern "C" fn on_key_down(this: Id, _cmd: Sel, ev: Id) {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            s.set_key(mac_keycode_to_vk(msg0_u16(ev, sel(b"keyCode\0"))), true);
+        }
+    }
+}
+
+extern "C" fn on_key_up(this: Id, _cmd: Sel, ev: Id) {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            s.set_key(mac_keycode_to_vk(msg0_u16(ev, sel(b"keyCode\0"))), false);
+        }
+    }
+}
+
+extern "C" fn on_mouse_move(this: Id, _cmd: Sel, ev: Id) {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            let pt = msg0_point(ev, sel(b"locationInWindow\0"));
+            let bounds = msg0_rect(this, sel(b"bounds\0"));
+            let x = pt.x.round() as i32;
+            let y = (bounds.size.height - pt.y).round() as i32;
+            s.set_mouse_pos(x, y);
+        }
+    }
+}
+
+extern "C" fn on_lmb_down(this: Id, _cmd: Sel, ev: Id) {
+    on_mouse_move(this, _cmd, ev);
+    unsafe { if let Some(s) = view_shared(this) { s.set_mouse_button(0, true); } }
+}
+extern "C" fn on_lmb_up(this: Id, _cmd: Sel, ev: Id) {
+    on_mouse_move(this, _cmd, ev);
+    unsafe { if let Some(s) = view_shared(this) { s.set_mouse_button(0, false); } }
+}
+extern "C" fn on_rmb_down(this: Id, _cmd: Sel, ev: Id) {
+    on_mouse_move(this, _cmd, ev);
+    unsafe { if let Some(s) = view_shared(this) { s.set_mouse_button(1, true); } }
+}
+extern "C" fn on_rmb_up(this: Id, _cmd: Sel, ev: Id) {
+    on_mouse_move(this, _cmd, ev);
+    unsafe { if let Some(s) = view_shared(this) { s.set_mouse_button(1, false); } }
+}
+extern "C" fn on_mmb_down(this: Id, _cmd: Sel, ev: Id) {
+    on_mouse_move(this, _cmd, ev);
+    unsafe { if let Some(s) = view_shared(this) { s.set_mouse_button(2, true); } }
+}
+extern "C" fn on_mmb_up(this: Id, _cmd: Sel, ev: Id) {
+    on_mouse_move(this, _cmd, ev);
+    unsafe { if let Some(s) = view_shared(this) { s.set_mouse_button(2, false); } }
+}
+
+extern "C" fn on_scroll(this: Id, _cmd: Sel, ev: Id) {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            let dx = msg0_f64(ev, sel(b"scrollingDeltaX\0")).round() as i32;
+            let dy = msg0_f64(ev, sel(b"scrollingDeltaY\0")).round() as i32;
+            s.add_scroll(dx, dy);
+        }
+    }
+}
+
+extern "C" fn on_window_should_close(this: Id, _cmd: Sel, _sender: Id) -> Bool {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            s.open.store(false, Ordering::Relaxed);
+            s.bump_event();
+        }
+    }
+    0
+}
+
+extern "C" fn on_window_resize(this: Id, _cmd: Sel, _notif: Id) {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            let win = msg0(this, sel(b"window\0"));
+            let scale = if !win.is_null() {
+                msg0_f64(win, sel(b"backingScaleFactor\0")).round().max(1.0) as i32
+            } else {
+                1
+            };
+            let bounds = msg0_rect(this, sel(b"bounds\0"));
+            let sw = (bounds.size.width * scale as f64).round().max(1.0) as i32;
+            let sh = (bounds.size.height * scale as f64).round().max(1.0) as i32;
+            s.set_size(sw, sh, scale);
+        }
+    }
+}
+
+pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
+    unsafe {
+        let app = msg0(cls(b"NSApplication\0"), sel(b"sharedApplication\0"));
+        APP_ID.store(app as usize, Ordering::Release);
+        msg1_isize(app, sel(b"setActivationPolicy:\0"), 0);
+        msg0(app, sel(b"finishLaunching\0"));
+
+        let mut dlink: *mut c_void = null_mut();
+        if CVDisplayLinkCreateWithActiveCGDisplays(&mut dlink) == 0 && !dlink.is_null() {
+            CVDisplayLinkSetOutputCallback(dlink, display_link_cb, null_mut());
+            CVDisplayLinkStart(dlink);
+        }
+
+        let mut attr: PthreadAttr = std::mem::zeroed();
+        pthread_attr_init(&mut attr);
+        pthread_attr_setstacksize(&mut attr, 8 * 1024 * 1024);
+        pthread_attr_set_qos_class_np(&mut attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        let mut tid: usize = 0;
+        let rc = pthread_create(&mut tid, &attr, app_thread_entry, entry as *mut c_void);
+        pthread_attr_destroy(&mut attr);
+        assert_eq!(rc, 0, "neowin: failed to spawn macOS app thread");
+
+        msg0(app, sel(b"run\0"));
+        pthread_join(tid, null_mut());
+
+        if !dlink.is_null() {
+            CVDisplayLinkStop(dlink);
+            CVDisplayLinkRelease(dlink);
+        }
+        APP_ID.store(0, Ordering::Release);
+        EXIT_CODE.load(Ordering::Acquire)
+    }
+}
+
+#[repr(C)]
+struct DispatchCtx {
+    f: extern "C" fn(*mut u8),
+    data: *mut u8,
+}
+
+extern "C" fn dispatch_trampoline(raw: *mut c_void) {
+    unsafe {
+        let ctx = &*(raw as *const DispatchCtx);
+        (ctx.f)(ctx.data);
+    }
+}
+
+pub fn dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
+    unsafe {
+        if pthread_main_np() != 0 {
+            f(data);
+            return;
+        }
+        let mut ctx = DispatchCtx { f, data };
+        dispatch_sync_f(&_dispatch_main_q, &mut ctx as *mut DispatchCtx as *mut c_void, dispatch_trampoline);
+    }
+}
+
+pub fn wake_event_waiters(_seq: &AtomicU32) {
+    EVENT_WAKE.1.notify_all();
+}
+
+pub fn wait_event(seq: &AtomicU32, expected: u32, timeout_ms: i32) {
+    let guard = EVENT_WAKE.0.lock().unwrap();
+    if seq.load(Ordering::Acquire) != expected {
+        return;
+    }
+    if timeout_ms < 0 {
+        let _ = EVENT_WAKE.1.wait(guard);
+    } else {
+        let _ = EVENT_WAKE.1.wait_timeout(guard, Duration::from_millis(timeout_ms as u64));
+    }
+}
+
+pub(crate) struct PlatformWindow {
+    ns_window: Id,
+    ns_view: Id,
+    shared: Box<SharedState>,
+    gpu: bool,
+    fb: Vec<u32>,
+    fb_w: i32,
+    fb_h: i32,
+}
+
+#[repr(C)]
+struct CreateArgs {
+    title_ptr: *const u8,
+    title_len: usize,
+    width: i32,
+    height: i32,
+    shared: *const SharedState,
+    out_win: Id,
+    out_view: Id,
+    out_scale: i32,
+}
+
+extern "C" fn create_on_main(raw: *mut u8) {
+    unsafe {
+        let args = &mut *(raw as *mut CreateArgs);
+        let rect = NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize { width: args.width as f64, height: args.height as f64 },
+        };
+        let win_alloc = msg0(cls(b"NSWindow\0"), sel(b"alloc\0"));
+        let init_win: unsafe extern "C" fn(Id, Sel, NSRect, u64, u64, Bool) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        // Titled | Closable | Miniaturizable | Resizable = 15, BackingStoreBuffered = 2
+        let win = init_win(
+            win_alloc,
+            sel(b"initWithContentRect:styleMask:backing:defer:\0"),
+            rect,
+            15,
+            2,
+            0,
+        );
+
+        let title_bytes = std::slice::from_raw_parts(args.title_ptr, args.title_len);
+        let mut cbuf = Vec::with_capacity(title_bytes.len() + 1);
+        cbuf.extend_from_slice(title_bytes);
+        cbuf.push(0);
+        let ns_str_f: unsafe extern "C" fn(Class, Sel, *const c_char) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let title_ns = ns_str_f(
+            cls(b"NSString\0"),
+            sel(b"stringWithUTF8String:\0"),
+            CStr::from_bytes_with_nul_unchecked(&cbuf).as_ptr(),
+        );
+        msg1_id(win, sel(b"setTitle:\0"), title_ns);
+
+        let view_cls = ensure_view_class();
+        let view_alloc = msg0(view_cls, sel(b"alloc\0"));
+        let init_view: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let view = init_view(view_alloc, sel(b"initWithFrame:\0"), rect);
+        object_setInstanceVariable(
+            view,
+            b"_neowin_shared\0".as_ptr() as *const c_char,
+            args.shared as *mut c_void,
+        );
+        msg1_bool(view, sel(b"setWantsLayer:\0"), 1);
+
+        msg1_id(win, sel(b"setContentView:\0"), view);
+        msg1_id(win, sel(b"setDelegate:\0"), view);
+        msg1_bool(win, sel(b"setAcceptsMouseMovedEvents:\0"), 1);
+        msg0(win, sel(b"center\0"));
+        msg1_id(win, sel(b"makeKeyAndOrderFront:\0"), null_mut());
+        msg1_id(win, sel(b"makeFirstResponder:\0"), view);
+
+        let app = APP_ID.load(Ordering::Acquire) as Id;
+        if !app.is_null() {
+            msg1_bool(app, sel(b"activateIgnoringOtherApps:\0"), 1);
+        }
+
+        let scale = msg0_f64(win, sel(b"backingScaleFactor\0")).round().max(1.0) as i32;
+        args.out_win = win;
+        args.out_view = view;
+        args.out_scale = scale;
+    }
+}
+
+#[repr(C)]
+struct PresentArgs {
+    view: Id,
+    pixels: *const u32,
+    w: usize,
+    h: usize,
+}
+
+extern "C" fn present_on_main(raw: *mut u8) {
+    unsafe {
+        let args = &*(raw as *const PresentArgs);
+        let layer = msg0(args.view, sel(b"layer\0"));
+        if layer.is_null() {
+            return;
+        }
+        let cs = CGColorSpaceCreateDeviceRGB();
+        let provider = CGDataProviderCreateWithData(
+            null_mut(),
+            args.pixels as *const c_void,
+            args.w * args.h * 4,
+            null(),
+        );
+        let img = CGImageCreate(
+            args.w,
+            args.h,
+            8,
+            32,
+            args.w * 4,
+            cs,
+            KCG_BITMAP_BYTE_ORDER_32_LITTLE | KCG_IMAGE_ALPHA_NONE_SKIP_FIRST,
+            provider,
+            null(),
+            false,
+            0,
+        );
+        msg1_id(layer, sel(b"setContents:\0"), img);
+        CGImageRelease(img);
+        CGDataProviderRelease(provider);
+        CGColorSpaceRelease(cs);
+    }
+}
+
+#[repr(C)]
+struct DestroyArgs {
+    win: Id,
+    view: Id,
+}
+
+extern "C" fn destroy_on_main(raw: *mut u8) {
+    unsafe {
+        let args = &*(raw as *const DestroyArgs);
+        if !args.view.is_null() {
+            object_setInstanceVariable(args.view, b"_neowin_shared\0".as_ptr() as *const c_char, null_mut());
+        }
+        if !args.win.is_null() {
+            msg1_id(args.win, sel(b"setDelegate:\0"), null_mut());
+            msg0(args.win, sel(b"close\0"));
+        }
+    }
+}
+
+impl PlatformWindow {
+    pub fn create(title: &str, width: i32, height: i32, gpu: bool) -> Self {
+        let shared = Box::new(SharedState::new(width, height, 1));
+        let mut args = CreateArgs {
+            title_ptr: title.as_ptr(),
+            title_len: title.len(),
+            width,
+            height,
+            shared: &*shared as *const SharedState,
+            out_win: null_mut(),
+            out_view: null_mut(),
+            out_scale: 1,
+        };
+        dispatch_main_sync(create_on_main, &mut args as *mut CreateArgs as *mut u8);
+        let sw = (width * args.out_scale).max(1);
+        let sh = (height * args.out_scale).max(1);
+        shared.set_size(sw, sh, args.out_scale);
+
+        let mut win = Self {
+            ns_window: args.out_win,
+            ns_view: args.out_view,
+            shared,
+            gpu,
+            fb: Vec::new(),
+            fb_w: 0,
+            fb_h: 0,
+        };
+        if !gpu {
+            win.sync_framebuffer(sw, sh);
+        }
+        win
+    }
+
+    #[inline]
+    pub fn shared(&self) -> &SharedState {
+        &self.shared
+    }
+
+    #[inline]
+    pub fn native_handle(&self) -> usize {
+        self.ns_view as usize
+    }
+
+    #[inline]
+    pub fn framebuffer_ptr(&self) -> *mut u32 {
+        self.fb.as_ptr() as *mut u32
+    }
+
+    pub fn sync_framebuffer(&mut self, w: i32, h: i32) {
+        if self.gpu || w <= 0 || h <= 0 || (w == self.fb_w && h == self.fb_h) {
+            return;
+        }
+        self.fb.resize((w as usize) * (h as usize), 0);
+        self.fb_w = w;
+        self.fb_h = h;
+    }
+
+    pub fn present(&mut self, _rects: &[Rect]) {
+        if self.gpu || self.fb.is_empty() || self.ns_view.is_null() {
+            return;
+        }
+        let mut args = PresentArgs {
+            view: self.ns_view,
+            pixels: self.fb.as_ptr(),
+            w: self.fb_w as usize,
+            h: self.fb_h as usize,
+        };
+        dispatch_main_sync(present_on_main, &mut args as *mut PresentArgs as *mut u8);
+    }
+
+    pub fn wait_for_vsync(&self) {
+        let cur = VSYNC_SEQ.load(Ordering::Acquire);
+        let guard = VSYNC_WAKE.0.lock().unwrap();
+        if VSYNC_SEQ.load(Ordering::Acquire) == cur {
+            let _ = VSYNC_WAKE.1.wait_timeout(guard, Duration::from_millis(32));
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.shared.open.store(false, Ordering::Relaxed);
+        self.shared.bump_event();
+    }
+}
+
+impl Drop for PlatformWindow {
+    fn drop(&mut self) {
+        let mut args = DestroyArgs { win: self.ns_window, view: self.ns_view };
+        self.ns_window = null_mut();
+        self.ns_view = null_mut();
+        if !args.win.is_null() {
+            dispatch_main_sync(destroy_on_main, &mut args as *mut DestroyArgs as *mut u8);
+        }
+    }
+}

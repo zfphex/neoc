@@ -398,6 +398,31 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         }
     }
     lowerer.finalize_trap_blocks();
+    drop(lowerer);
+
+    if sig.is_offthread {
+        let user_fid = extra_fn_base + extra_funcs.len() as u32;
+        let mut user_ir = std::mem::replace(out, IrFunc::new());
+        user_ir.fn_id = user_fid;
+        extra_funcs.push(user_ir);
+
+        out.fn_id = fn_id.0;
+        out.ret_types.push(IrType::I32);
+        let bb = out.create_block(&[]);
+        out.begin_block(bb);
+        let fn_ptr = out.push_inst(bb, IrType::Ptr, Op::FnAddr(user_fid));
+        let args = out.push_args(&[fn_ptr]);
+        let rc = out.push_inst(
+            bb,
+            IrType::I32,
+            Op::CallRuntime {
+                func: RuntimeFn::AppRunMain,
+                args,
+            },
+        );
+        let ret_args = out.push_args(&[rc]);
+        out.set_term(bb, Term::Ret(ret_args));
+    }
 }
 
 #[derive(Clone, Debug)]

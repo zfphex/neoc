@@ -524,6 +524,7 @@ fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         begin_frame_from_window(ui)
     return ui
 
+@requires(offthread)
 fn ui_create(title: str, width: i32, height: i32) -> Ui:
     win = window_create(title, width, height)
     return ui_create_with_window(win, width, height)

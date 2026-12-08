@@ -2,6 +2,7 @@
 
 use window
 
+@offthread
 fn main() -> i32:
     win = window_create("Neolang Window Demo", 400, 300)
     print(win.handle)

@@ -2,6 +2,7 @@
 
 use window
 
+@offthread
 fn main() -> i32:
     win = window_create("Neolang Canvas - Press ESC to Exit", 640, 480)
 

@@ -190,6 +190,7 @@ fn render_column(
     y += lh
     font_push_text(r, "linear-light gamma 2.0 per-channel blending with stem boost.", x0, y, body_size, fg)
 
+@offthread
 fn main() -> i32:
     f = match load_system_font():
         Result.Ok(loaded):

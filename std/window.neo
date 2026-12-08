@@ -1,4 +1,4 @@
-# Standard Window Host Bindings (`--profile=native`, backed by `minwin` C-ABI FFI)
+# Standard Window Host Bindings (`--profile=native`, backed by `neowin`)
 
 @repr(c)
 @drop(destroy)
@@ -118,96 +118,85 @@ enum MouseButton: i32:
     Forward = 4
 
 extern:
-    fn neolang_window_create(width: i32, height: i32) -> i64
-    fn neolang_window_create_titled(title_ptr: Ptr[u8], title_len: i64, width: i32, height: i32) -> i64
-    fn neolang_window_create_gpu(title_ptr: Ptr[u8], title_len: i64, width: i32, height: i32) -> i64
-    fn neolang_window_native_handle(handle: i64) -> i64
-    fn neolang_window_is_open(handle: i64) -> i32
-    fn neolang_window_poll_events(handle: i64)
-    fn neolang_window_poll_frame(handle: i64, out: Ptr[i32])
-    fn neolang_window_present(handle: i64)
-    fn neolang_window_present_rect(handle: i64, x: i32, y: i32, w: i32, h: i32)
-    fn neolang_window_present_rects(handle: i64, rects_ptr: Ptr[i32], count: i64)
-    fn neolang_window_wait_for_vsync(handle: i64)
-    fn neolang_window_wait_for_event(handle: i64)
-    fn neolang_window_wait_for_event_timeout(handle: i64, timeout_ms: i32)
-    fn neolang_window_clock_us() -> i64
-    fn neolang_window_scale_factor(handle: i64) -> i32
-    fn neolang_window_width(handle: i64) -> i32
-    fn neolang_window_height(handle: i64) -> i32
-    fn neolang_window_scaled_width(handle: i64) -> i32
-    fn neolang_window_scaled_height(handle: i64) -> i32
-    fn neolang_window_framebuffer(handle: i64) -> Ptr[u32]
-    fn neolang_window_clear(handle: i64, color: u32)
-    fn neolang_window_set_pixel(handle: i64, x: i32, y: i32, color: u32)
-    fn neolang_window_fill_rect(handle: i64, x: i32, y: i32, w: i32, h: i32, color: u32)
-    fn neolang_window_key_down(handle: i64, key: i32) -> i32
-    fn neolang_window_key_pressed(handle: i64, key: i32) -> i32
-    fn neolang_window_key_released(handle: i64, key: i32) -> i32
-    fn neolang_window_pressed_keys_ptr(handle: i64) -> Ptr[KeyCode]
-    fn neolang_window_pressed_keys_len(handle: i64) -> i64
-    fn neolang_window_mouse_down(handle: i64, button: i32) -> i32
-    fn neolang_window_mouse_pressed(handle: i64, button: i32) -> i32
-    fn neolang_window_mouse_x(handle: i64) -> i32
-    fn neolang_window_mouse_y(handle: i64) -> i32
-    fn neolang_window_scroll_dx(handle: i64) -> i32
-    fn neolang_window_scroll_dy(handle: i64) -> i32
-    fn neolang_window_close(handle: i64)
-    fn neolang_window_destroy(handle: i64)
+    fn neowin_create(title_ptr: Ptr[u8], title_len: i64, width: i32, height: i32, gpu: i32) -> i64
+    fn neowin_destroy(handle: i64)
+    fn neowin_close(handle: i64)
+    fn neowin_native_handle(handle: i64) -> i64
+    fn neowin_poll(handle: i64, out: Ptr[FrameInput])
+    fn neowin_key_state(handle: i64, key: i32, kind: i32) -> i32
+    fn neowin_pressed_keys(handle: i64, out_len: Ptr[i64]) -> Ptr[KeyCode]
+    fn neowin_framebuffer(handle: i64) -> Ptr[u32]
+    fn neowin_present(handle: i64, rects_ptr: Ptr[DamageRect], count: i64)
+    fn neowin_wait(handle: i64, mode: i32, timeout_ms: i32)
+    fn neowin_clock_us() -> i64
 
+@requires(offthread)
 fn window_create(title: str, width: i32, height: i32) -> Window:
     mut h: i64 = 0
     unsafe:
-        h = neolang_window_create_titled(title.as_ptr(), title.len as i64, width, height)
+        h = neowin_create(title.as_ptr(), title.len as i64, width, height, 0)
     return Window(handle: h)
 
+@requires(offthread)
 fn window_create_gpu(title: str, width: i32, height: i32) -> Window:
     mut h: i64 = 0
     unsafe:
-        h = neolang_window_create_gpu(title.as_ptr(), title.len as i64, width, height)
+        h = neowin_create(title.as_ptr(), title.len as i64, width, height, 1)
     return Window(handle: h)
 
 fn native_handle(win: Window) -> i64:
-    mut nh: i64 = 0
     unsafe:
-        nh = neolang_window_native_handle(win.handle)
-    return nh
+        return neowin_native_handle(win.handle)
 
-fn is_open(win: Window) -> bool:
-    mut open: i32 = 0
+@inline
+fn state_i32(win: Window, idx: u64, fallback: i32) -> i32:
+    if win.handle == 0:
+        return fallback
     unsafe:
-        open = neolang_window_is_open(win.handle)
-    return open != 0
+        s = slice_from_raw_parts(win.handle as Ptr[i32], 12)
+        return s[idx]
+
+@inline
+fn is_open(win: Window) -> bool:
+    return win.state_i32(0, 0) != 0
 
 fn poll_events(win: Window):
     unsafe:
-        neolang_window_poll_events(win.handle)
+        neowin_poll(win.handle, 0 as Ptr[FrameInput])
+
+fn poll_frame(win: Window) -> FrameInput:
+    mut buf: [FrameInput, 1] = [FrameInput()]
+    unsafe:
+        neowin_poll(win.handle, buf.as_slice().as_ptr())
+    return buf[0]
 
 fn present(win: Window):
     unsafe:
-        neolang_window_present(win.handle)
+        neowin_present(win.handle, 0 as Ptr[DamageRect], 0)
 
 fn present_rect(win: Window, x: i32, y: i32, w: i32, h: i32):
-    unsafe:
-        neolang_window_present_rect(win.handle, x, y, w, h)
+    if w > 0 && h > 0:
+        rects: [DamageRect, 1] = [DamageRect(x: x, y: y, w: w, h: h)]
+        unsafe:
+            neowin_present(win.handle, rects.as_slice().as_ptr(), 1)
 
 fn present_rects(win: Window, rects: [DamageRect]):
     if rects.len == 0:
         return
     unsafe:
-        neolang_window_present_rects(win.handle, rects.as_ptr() as Ptr[i32], rects.len as i64)
+        neowin_present(win.handle, rects.as_ptr(), rects.len as i64)
 
 fn wait_for_vsync(win: Window):
     unsafe:
-        neolang_window_wait_for_vsync(win.handle)
+        neowin_wait(win.handle, 1, 0)
 
 fn wait_for_event(win: Window):
     unsafe:
-        neolang_window_wait_for_event(win.handle)
+        neowin_wait(win.handle, 0, -1)
 
 fn wait_for_event_timeout(win: Window, timeout_ms: i32):
     unsafe:
-        neolang_window_wait_for_event_timeout(win.handle, timeout_ms)
+        neowin_wait(win.handle, 0, timeout_ms)
 
 fn wait(win: Window):
     set:
@@ -223,160 +212,153 @@ fn wait(win: Window):
 fn clock_seconds() -> f64:
     mut us: i64 = 0
     unsafe:
-        us = neolang_window_clock_us()
+        us = neowin_clock_us()
     return (us as f64) * 0.000001
 
+@inline
 fn scale_factor(win: Window) -> i32:
-    mut v: i32 = 1
-    unsafe:
-        v = neolang_window_scale_factor(win.handle)
-    return v
+    return win.state_i32(5, 1)
 
+@inline
 fn width(win: Window) -> i32:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_width(win.handle)
-    return v
+    return win.state_i32(1, 0)
 
+@inline
 fn height(win: Window) -> i32:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_height(win.handle)
-    return v
+    return win.state_i32(2, 0)
 
+@inline
 fn scaled_width(win: Window) -> i32:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_scaled_width(win.handle)
-    return v
+    return win.state_i32(3, 0)
 
+@inline
 fn scaled_height(win: Window) -> i32:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_scaled_height(win.handle)
-    return v
+    return win.state_i32(4, 0)
 
 fn framebuffer(win: Window) -> Ptr[u32]:
     unsafe:
-        return neolang_window_framebuffer(win.handle)
+        return neowin_framebuffer(win.handle)
 
 fn framebuffer_slice(mut win: Window) -> mut [u32] from win:
-    w = win.scaled_width()
-    h = win.scaled_height()
-    count: u64 = if w > 0 && h > 0: ((w as i64) * (h as i64)) as u64 else: 0
+    sw = win.scaled_width()
+    sh = win.scaled_height()
+    count: u64 = if sw > 0 && sh > 0: ((sw as i64) * (sh as i64)) as u64 else: 0
     unsafe:
-        return slice_from_raw_parts_mut(neolang_window_framebuffer(win.handle), count)
+        return slice_from_raw_parts_mut(neowin_framebuffer(win.handle), count)
 
 fn clear(win: Window, color: u32):
+    sw = win.scaled_width()
+    sh = win.scaled_height()
+    if sw <= 0 || sh <= 0:
+        return
+    total_px = sw * sh
+    count: u64 = total_px as u64
     unsafe:
-        neolang_window_clear(win.handle, color)
+        ptr = neowin_framebuffer(win.handle)
+        if (ptr as i64) == 0:
+            return
+        mut fb = slice_from_raw_parts_mut(ptr, count)
+        simd loop i in (0 as i32)..total_px:
+            fb[i] = color
 
 fn set_pixel(win: Window, x: i32, y: i32, color: u32):
+    sw = win.scaled_width()
+    sh = win.scaled_height()
+    if x < 0 || y < 0 || x >= sw || y >= sh:
+        return
+    count: u64 = ((sw as i64) * (sh as i64)) as u64
     unsafe:
-        neolang_window_set_pixel(win.handle, x, y, color)
+        ptr = neowin_framebuffer(win.handle)
+        if (ptr as i64) != 0:
+            mut fb = slice_from_raw_parts_mut(ptr, count)
+            idx: u64 = ((y as i64) * (sw as i64) + (x as i64)) as u64
+            fb[idx] = color
 
-fn fill_rect(win: Window, x: i32, y: i32, w: i32, h: i32, color: u32):
+fn fill_rect(win: Window, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
+    if rw <= 0 || rh <= 0:
+        return
+    w = win.scaled_width()
+    h = win.scaled_height()
+    x0 = if rx > 0: rx else: 0
+    y0 = if ry > 0: ry else: 0
+    x1_raw = rx + rw
+    y1_raw = ry + rh
+    x1 = if x1_raw < w: x1_raw else: w
+    y1 = if y1_raw < h: y1_raw else: h
+    if x0 >= x1 || y0 >= y1:
+        return
+    span_w = x1 - x0
+    count: u64 = ((w as i64) * (h as i64)) as u64
     unsafe:
-        neolang_window_fill_rect(win.handle, x, y, w, h, color)
+        ptr = neowin_framebuffer(win.handle)
+        if (ptr as i64) == 0:
+            return
+        mut fb = slice_from_raw_parts_mut(ptr, count)
+        mut y = y0
+        loop y < y1:
+            base = y * w + x0
+            simd loop x in (0 as i32)..span_w:
+                fb[base + x] = color
+            y += 1
 
 fn is_key_down(win: Window, key: KeyCode) -> bool:
-    mut v: i32 = 0
     unsafe:
-        v = neolang_window_key_down(win.handle, key as i32)
-    return v != 0
+        return neowin_key_state(win.handle, key as i32, 0) != 0
 
 fn is_key_pressed(win: Window, key: KeyCode) -> bool:
-    mut v: i32 = 0
     unsafe:
-        v = neolang_window_key_pressed(win.handle, key as i32)
-    return v != 0
+        return neowin_key_state(win.handle, key as i32, 1) != 0
 
 fn is_key_released(win: Window, key: KeyCode) -> bool:
-    mut v: i32 = 0
     unsafe:
-        v = neolang_window_key_released(win.handle, key as i32)
-    return v != 0
+        return neowin_key_state(win.handle, key as i32, 2) != 0
 
 fn pressed_keys(win: Window) -> [KeyCode] from win:
+    mut len_buf: [i64, 1] = [0]
     unsafe:
-        ptr = neolang_window_pressed_keys_ptr(win.handle)
-        len = neolang_window_pressed_keys_len(win.handle)
+        ptr = neowin_pressed_keys(win.handle, len_buf.as_slice().as_ptr())
+        len = len_buf[0]
         count: u64 = if len > 0: len as u64 else: 0
         return slice_from_raw_parts(ptr, count)
 
 fn is_escape_pressed(win: Window) -> bool:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_key_pressed(win.handle, KeyCode.Escape as i32)
-    return v != 0
+    return win.is_key_pressed(KeyCode.Escape)
 
 fn is_space_pressed(win: Window) -> bool:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_key_pressed(win.handle, KeyCode.Space as i32)
-    return v != 0
+    return win.is_key_pressed(KeyCode.Space)
 
+@inline
 fn is_mouse_down(win: Window, button: MouseButton) -> bool:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_mouse_down(win.handle, button as i32)
-    return v != 0
+    bit = 1 << (button as i32)
+    return (win.state_i32(8, 0) & bit) != 0
 
+@inline
 fn is_mouse_pressed(win: Window, button: MouseButton) -> bool:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_mouse_pressed(win.handle, button as i32)
-    return v != 0
+    bit = 1 << (button as i32)
+    return (win.state_i32(9, 0) & bit) != 0
 
+@inline
 fn mouse_x(win: Window) -> i32:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_mouse_x(win.handle)
-    return v
+    return win.state_i32(6, -1)
 
+@inline
 fn mouse_y(win: Window) -> i32:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_mouse_y(win.handle)
-    return v
+    return win.state_i32(7, -1)
 
+@inline
 fn scroll_dx(win: Window) -> i32:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_scroll_dx(win.handle)
-    return v
+    return win.state_i32(10, 0)
 
+@inline
 fn scroll_dy(win: Window) -> i32:
-    mut v: i32 = 0
-    unsafe:
-        v = neolang_window_scroll_dy(win.handle)
-    return v
-
-fn poll_frame(win: Window) -> FrameInput:
-    mut buf: [i32, 12] = splat(0)
-    unsafe:
-        neolang_window_poll_frame(win.handle, buf.as_slice().as_ptr())
-    return FrameInput(
-        open: buf[0],
-        width: buf[1],
-        height: buf[2],
-        scaled_w: buf[3],
-        scaled_h: buf[4],
-        scale: buf[5],
-        mouse_x: buf[6],
-        mouse_y: buf[7],
-        mouse_down: buf[8],
-        mouse_pressed: buf[9],
-        scroll_dx: buf[10],
-        scroll_dy: buf[11]
-    )
+    return win.state_i32(11, 0)
 
 fn close(win: Window):
     unsafe:
-        neolang_window_close(win.handle)
+        neowin_close(win.handle)
 
 fn destroy(mut win: Window):
     if win.handle != 0:
         unsafe:
-            neolang_window_destroy(win.handle)
+            neowin_destroy(win.handle)
         win.handle = 0

@@ -30,6 +30,7 @@ fn tri_vert(root: Gpu[DrawRoot]) -> VertexOut:
 fn tri_frag(inp: VertexOut) -> f32x4:
     return f32x4(inp.color.x, inp.color.y, inp.color.z, 1.0)
 
+@offthread
 fn main() -> i32:
     win = window_create_gpu("Neolang + noapi", 800, 600)
     mut g = gpu_create()

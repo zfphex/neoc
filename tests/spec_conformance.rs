@@ -1404,13 +1404,19 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
                     p1.linked
                         .imports
                         .iter()
-                        .any(|i| i.name == "neolang_window_create_titled")
+                        .any(|i| i.name == "neowin_create")
+                );
+                assert!(
+                    p1.linked
+                        .imports
+                        .iter()
+                        .any(|i| i.name == "rt_app_run_main")
                 );
                 assert!(
                     p2.linked
                         .imports
                         .iter()
-                        .any(|i| i.name == "neolang_window_present")
+                        .any(|i| i.name == "neowin_present")
                 );
             }
         }
@@ -1420,34 +1426,19 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
     {
         use neoc::runtime::resolve_extern_symbol;
 
-        // All 26 `std/window.neo` symbols resolve cleanly for JIT FFI.
+        // All 11 `neowin` C-ABI symbols resolve cleanly for JIT FFI.
         for sym in [
-            "neolang_window_create",
-            "neolang_window_is_open",
-            "neolang_window_poll_events",
-            "neolang_window_present",
-            "neolang_window_present_rect",
-            "neolang_window_wait_for_vsync",
-            "neolang_window_scale_factor",
-            "neolang_window_width",
-            "neolang_window_height",
-            "neolang_window_scaled_width",
-            "neolang_window_scaled_height",
-            "neolang_window_framebuffer",
-            "neolang_window_clear",
-            "neolang_window_set_pixel",
-            "neolang_window_fill_rect",
-            "neolang_window_key_down",
-            "neolang_window_key_pressed",
-            "neolang_window_key_released",
-            "neolang_window_mouse_down",
-            "neolang_window_mouse_pressed",
-            "neolang_window_mouse_x",
-            "neolang_window_mouse_y",
-            "neolang_window_scroll_dx",
-            "neolang_window_scroll_dy",
-            "neolang_window_close",
-            "neolang_window_destroy",
+            "neowin_create",
+            "neowin_destroy",
+            "neowin_close",
+            "neowin_native_handle",
+            "neowin_poll",
+            "neowin_key_state",
+            "neowin_pressed_keys",
+            "neowin_framebuffer",
+            "neowin_present",
+            "neowin_wait",
+            "neowin_clock_us",
         ] {
             assert!(
                 resolve_extern_symbol(sym).is_some(),
@@ -1455,26 +1446,22 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
             );
         }
 
-        // Live JIT execution of `extern:` calls to `neolang_window_*` with null handle (headless-safe).
+        // Live JIT execution of `extern:` calls to `neowin_*` with null handle (headless-safe).
         let null_handle_src = r#"
 extern:
-    fn neolang_window_is_open(handle: i64) -> i32
-    fn neolang_window_width(handle: i64) -> i32
-    fn neolang_window_scale_factor(handle: i64) -> i32
-    fn neolang_window_mouse_x(handle: i64) -> i32
+    fn neowin_native_handle(handle: i64) -> i64
+    fn neowin_key_state(handle: i64, key: i32, kind: i32) -> i32
+    fn neowin_clock_us() -> i64
 
 fn main() -> i32:
-    mut a: i32 = 0
-    mut b: i32 = 0
-    mut c: i32 = 0
-    mut d: i32 = 0
+    mut h: i64 = 0
+    mut k: i32 = 0
+    mut t: i64 = 0
     unsafe:
-        a = neolang_window_is_open(0)
-        b = neolang_window_width(0)
-        c = neolang_window_scale_factor(0)
-        d = neolang_window_mouse_x(0)
-    # a=0, b=0, c=1, d=-1 => 10*c - d = 11
-    return a + b + 10 * c - d
+        h = neowin_native_handle(0)
+        k = neowin_key_state(0, 0x1B, 0)
+        t = neowin_clock_us()
+    return (h as i32) + k + (if t >= 0: 11 else: 0)
 "#;
         let res = run_jit_i32(
             null_handle_src,
@@ -1485,6 +1472,58 @@ fn main() -> i32:
         )
         .expect("JIT null-handle window extern test");
         assert_eq!(res, 11);
+
+        // `@offthread fn main() -> i32` runs on the app thread and propagates exit code.
+        let offthread_i32 = r#"
+@offthread
+fn main() -> i32:
+    return 42
+"#;
+        assert_eq!(
+            run_jit_i32(offthread_i32, CompileOptions::default()).expect("@offthread i32 main"),
+            42
+        );
+
+        // `@offthread fn main()` (void) runs on the app thread and returns 0.
+        let offthread_void = r#"
+@offthread
+fn main():
+    x = 1 + 2
+"#;
+        assert_eq!(
+            run_jit_i32(offthread_void, CompileOptions::default()).expect("@offthread void main"),
+            0
+        );
+
+        // `@offthread` on a non-main function is rejected by sema.
+        let bad_offthread = r#"
+@offthread
+fn helper() -> i32:
+    return 1
+fn main() -> i32:
+    return helper()
+"#;
+        assert!(
+            run_jit_i32(bad_offthread, CompileOptions::default()).is_err(),
+            "`@offthread` on non-main must fail sema"
+        );
+
+        // Calling a `@requires(offthread)` function without `@offthread` on `fn main` fails with `offthread.required`.
+        let missing_offthread = r#"
+@requires(offthread)
+fn needs_win() -> i32:
+    return 1
+fn main() -> i32:
+    return needs_win()
+"#;
+        let err = neoc::driver::compile_source(
+            "<test>",
+            missing_offthread,
+            CompileOptions::default(),
+        )
+        .err()
+        .expect("calling @requires(offthread) without @offthread main must fail");
+        assert!(err.has_rule("offthread.required"));
     }
 }
 

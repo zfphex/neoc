@@ -45,6 +45,20 @@ extern "C" fn rt_gpu_feature_disabled() -> ! {
     std::process::abort();
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_app_run_main(entry: extern "C" fn() -> i32) -> i32 {
+    #[cfg(feature = "window")]
+    {
+        neowin::run_main(entry)
+    }
+    #[cfg(not(feature = "window"))]
+    {
+        let _ = entry;
+        eprintln!("neort error: `@offthread` requires `neort` built with the `window` feature");
+        std::process::abort();
+    }
+}
+
 unsafe extern "C" {
     fn sin(x: f64) -> f64;
     fn cos(x: f64) -> f64;
@@ -168,6 +182,7 @@ define_runtime_fns! {
     TaskTryTake         => rt_task_try_take,
     TaskCancel          => rt_task_cancel,
     TaskDrop            => rt_task_drop,
+    AppRunMain          => rt_app_run_main,
 
     // Profiling & Clock
     ClockCycles         => rt_clock_cycles,

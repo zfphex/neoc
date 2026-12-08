@@ -302,6 +302,8 @@ pub struct FnSig {
     pub is_extern: bool,
     pub is_c_abi: bool,
     pub is_inline_always: bool,
+    pub is_offthread: bool,
+    pub requires_offthread: bool,
     pub inline_body: Option<std::sync::Arc<InlineBody>>,
     pub profile_tag: Option<String>,
     pub test_name: Option<String>,
@@ -1403,6 +1405,29 @@ impl ProgramIndex {
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
                     let is_inline_always =
                         has_attr_arg(&hdr.attrs, &self.interner, "inline", None);
+                    let is_offthread =
+                        has_attr_arg(&hdr.attrs, &self.interner, "offthread", None);
+                    let requires_offthread =
+                        has_attr_arg(&hdr.attrs, &self.interner, "requires", Some("offthread"));
+                    if is_offthread {
+                        let is_main = owner_type.is_none()
+                            && hdr.kind == CallableKind::Fn
+                            && main_sym == Some(hdr.name);
+                        if !is_main || !params.is_empty() {
+                            diags.error(
+                                hdr.header_span,
+                                "offthread.attr",
+                                "`@offthread` is only allowed on top-level zero-parameter `fn main`",
+                            );
+                        }
+                        if ret_ty != TypeId::VOID && ret_ty != TypeId::I32 {
+                            diags.error(
+                                hdr.header_span,
+                                "offthread.attr",
+                                "`@offthread fn main` must return `void` or `i32`",
+                            );
+                        }
+                    }
                     let is_c_abi = has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
                     if is_c_abi {
                         if self.profile == CompileProfile::Sandbox {
@@ -1508,6 +1533,8 @@ impl ProgramIndex {
                         is_extern: false,
                         is_c_abi,
                         is_inline_always,
+                        is_offthread,
+                        requires_offthread,
                         inline_body,
                         profile_tag,
                         test_name,
@@ -1617,6 +1644,8 @@ impl ProgramIndex {
                             is_extern: true,
                             is_c_abi: true,
                             is_inline_always: false,
+                            is_offthread: false,
+                            requires_offthread: false,
                             inline_body: None,
                             profile_tag: None,
                             test_name: None,
@@ -12821,6 +12850,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 "ffi.ptr.quarantine",
                 "calling an `extern:` function requires an `unsafe:` block",
             );
+        }
+        if target_sig.requires_offthread && !self.sig.requires_offthread {
+            if let Some(main_fid) = self.index.entry_fn {
+                let main_sig = &self.index.fns[main_fid.0 as usize];
+                if !main_sig.is_offthread {
+                    let fn_name = self.index.interner.resolve(target_sig.name);
+                    self.diags.emit(
+                        Diagnostic::error(
+                            span,
+                            format!("calling `{fn_name}` requires `@offthread` on `fn main`"),
+                        )
+                        .with_rule("offthread.required")
+                        .with_primary_label("requires `@offthread` on `fn main`")
+                        .with_label(
+                            main_sig.header_span,
+                            "`fn main` declared here without `@offthread`",
+                        )
+                        .with_help("add `@offthread` above `fn main`"),
+                    );
+                }
+            }
         }
         self.out.call_targets[eid.0 as usize] = match ufcs_recv {
             Some(r) => ResolvedCall::UfcsFn { fid, receiver: r },
