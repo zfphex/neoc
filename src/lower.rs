@@ -1969,9 +1969,52 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 } else if vlen == 1 {
                     let e0 = self.ast.expr_ids[vstart];
-                    let v = self.lower_expr(e0);
-                    ret_arr[0] = self.coerce_value(v, sig.ret_ty);
-                    ret_count = 1;
+                    if self.ir.ret_types.len() > 1 {
+                        let elem_tys: Vec<TypeId> = match &self.index.type_meta(sig.ret_ty).kind {
+                            TypeKind::Tuple(es) => es.clone(),
+                            _ => Vec::new(),
+                        };
+                        if let ExprKind::Tuple(elems) = self.ast.expr(e0).kind {
+                            let estart = elems.start as usize;
+                            let elen = (elems.len as usize).min(4);
+                            for i in 0..elen {
+                                let vid = self.ast.expr_ids[estart + i];
+                                let v = self.lower_expr(vid);
+                                let v = elem_tys
+                                    .get(i)
+                                    .map(|&et| self.coerce_value(v, et))
+                                    .unwrap_or(v);
+                                ret_arr[ret_count] = v;
+                                ret_count += 1;
+                            }
+                        } else {
+                            let ptr = self.lower_expr(e0);
+                            let mut off = 0u32;
+                            for (i, &et) in elem_tys.iter().take(4).enumerate() {
+                                let (em_align, em_size) = {
+                                    let em = self.tmeta(et);
+                                    (em.align, em.size)
+                                };
+                                off = align_up(off, em_align);
+                                let ir_ty = self.ir.ret_types[i];
+                                let v = self.ir.push_inst(
+                                    self.cur_bb,
+                                    ir_ty,
+                                    Op::Load {
+                                        ptr,
+                                        offset: off as i32,
+                                    },
+                                );
+                                ret_arr[ret_count] = v;
+                                ret_count += 1;
+                                off += em_size;
+                            }
+                        }
+                    } else {
+                        let v = self.lower_expr(e0);
+                        ret_arr[0] = self.coerce_value(v, sig.ret_ty);
+                        ret_count = 1;
+                    }
                 } else if vlen > 1 {
                     let elem_tys = match &self.index.type_meta(sig.ret_ty).kind {
                         TypeKind::Tuple(es) => es.as_slice(),
@@ -2977,11 +3020,24 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    fn same_field_place(&self, a: ExprId, b: ExprId) -> bool {
+        match (&self.ast.expr(a).kind, &self.ast.expr(b).kind) {
+            (ExprKind::Ident(_), ExprKind::Ident(_)) => {
+                let la = self.typed.expr_locals[a.0 as usize];
+                la.is_some() && la == self.typed.expr_locals[b.0 as usize]
+            }
+            (ExprKind::Field(ba, fa), ExprKind::Field(bb, fb)) => {
+                fa == fb && self.same_field_place(*ba, *bb)
+            }
+            _ => false,
+        }
+    }
+
     fn resolve_simd_base_ptr(
         &self,
         base: ExprId,
         idx: ExprId,
-        col_ptrs: &[(LocalId, u16, ValueId, TypeId)],
+        col_ptrs: &[(ExprId, u16, ValueId, TypeId)],
         slice_ptrs: &[(LocalId, ExprId, ValueId, TypeId)],
     ) -> Option<(ValueId, TypeId)> {
         match self.typed.field_targets[base.0 as usize] {
@@ -2991,12 +3047,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             | ResolvedField::ViewCol {
                 col_idx, col_ty, ..
             } => {
-                let mut root = base;
-                while let ExprKind::Field(inner, _) = self.ast.expr(root).kind {
-                    root = inner;
+                let mut tbl_expr = base;
+                while let ExprKind::Field(inner, _) = self.ast.expr(tbl_expr).kind {
+                    tbl_expr = inner;
+                    if matches!(
+                        self.tmeta(self.typed.expr_types[tbl_expr.0 as usize]).kind,
+                        TypeKind::Table(_) | TypeKind::View(_)
+                    ) {
+                        break;
+                    }
                 }
-                let blid = self.typed.expr_locals[root.0 as usize]?;
-                let cptr = col_ptrs.iter().find(|c| c.0 == blid && c.1 == col_idx)?.2;
+                let cptr = col_ptrs
+                    .iter()
+                    .find(|c| c.1 == col_idx && self.same_field_place(c.0, tbl_expr))?
+                    .2;
                 Some((cptr, col_ty))
             }
             _ => {
@@ -3019,14 +3083,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         plan: &crate::sema::SimdLoopPlan,
         bounds_end_u64: Option<ValueId>,
     ) -> (
-        Vec<(LocalId, u16, ValueId, TypeId)>,
+        Vec<(ExprId, u16, ValueId, TypeId)>,
         Vec<(LocalId, ExprId, ValueId, TypeId)>,
     ) {
         let mut col_ptrs = Vec::with_capacity(plan.cols.len());
-        for &(blid, col_idx, is_table, col_ty) in &plan.cols {
-            let bptr = self.local_vals[blid.0 as usize];
+        for &(tbl_expr, col_idx, is_table, col_ty) in &plan.cols {
+            let bptr = self.lower_expr(tbl_expr);
             let cptr = self.emit_col_ptr(bptr, col_idx as usize, !is_table);
-            col_ptrs.push((blid, col_idx, cptr, col_ty));
+            col_ptrs.push((tbl_expr, col_idx, cptr, col_ty));
         }
 
         let mut slice_ptrs: Vec<(LocalId, ExprId, ValueId, TypeId)> =
@@ -3259,7 +3323,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         var_lid: LocalId,
         vi: ValueId,
         slice_iter: Option<(ValueId, TypeId)>,
-        col_ptrs: &[(LocalId, u16, ValueId, TypeId)],
+        col_ptrs: &[(ExprId, u16, ValueId, TypeId)],
         slice_ptrs: &[(LocalId, ExprId, ValueId, TypeId)],
         vlocals: &[(LocalId, ValueId, TypeId)],
     ) -> ValueId {
@@ -3603,7 +3667,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         var_lid: LocalId,
         vi: ValueId,
         slice_iter: Option<(ValueId, TypeId)>,
-        col_ptrs: &[(LocalId, u16, ValueId, TypeId)],
+        col_ptrs: &[(ExprId, u16, ValueId, TypeId)],
         slice_ptrs: &[(LocalId, ExprId, ValueId, TypeId)],
         vlocals: &[(LocalId, ValueId, TypeId)],
     ) -> ValueId {
@@ -4035,7 +4099,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         var_lid: LocalId,
         vi: ValueId,
         slice_iter: Option<(ValueId, TypeId)>,
-        col_ptrs: &[(LocalId, u16, ValueId, TypeId)],
+        col_ptrs: &[(ExprId, u16, ValueId, TypeId)],
         slice_ptrs: &[(LocalId, ExprId, ValueId, TypeId)],
         vlocals: &mut Vec<(LocalId, ValueId, TypeId)>,
         red_ops: &[(LocalId, ReduceOp)],
@@ -16422,7 +16486,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         all_lids.dedup();
 
         // Keep only locals that are either live inputs OR top-level outputs of a branch.
-        let mut captured: Vec<(LocalId, u32, bool, Option<SlotId>)> = Vec::new(); // (lid, env_off, was_live, fresh_agg_slot)
+        let mut captured: Vec<(LocalId, u32, bool, Option<SlotId>, bool)> = Vec::new(); // (lid, env_off, was_live, fresh_agg_slot, is_agg)
         let mut lid_to_idx: rustc_hash::FxHashMap<LocalId, usize> =
             rustc_hash::FxHashMap::default();
         for lid in all_lids {
@@ -16440,7 +16504,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 None
             };
             let idx = captured.len();
-            captured.push((lid, (idx as u32) * 8, was_live, fresh_agg_slot));
+            captured.push((lid, (idx as u32) * 8, was_live, fresh_agg_slot, !is_sc));
             lid_to_idx.insert(lid, idx);
         }
 
@@ -16450,7 +16514,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             .ir
             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(env_slot));
 
-        for &(lid, off, was_live, fresh_agg) in &captured {
+        for &(lid, off, was_live, fresh_agg, _) in &captured {
             if was_live {
                 let v = self.local_vals[lid.0 as usize];
                 self.ir.push_inst(
@@ -16486,7 +16550,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let sub_env = sub.ir.block_param(entry_bb, 0);
                 for &lid in b_refs {
                     if let Some(&ci) = lid_to_idx.get(&lid) {
-                        let (_, off, was_live, _) = captured[ci];
+                        let (_, off, was_live, _, _) = captured[ci];
                         if was_live {
                             let lty = sub.typed.locals[lid.0 as usize].ty;
                             let v = sub.ir.push_inst(
@@ -16505,12 +16569,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if !sub.terminated {
                     for &lid in b_assigns {
                         if let Some(&ci) = lid_to_idx.get(&lid) {
-                            let (_, off, _, fresh_agg) = captured[ci];
+                            let (_, off, _, _, is_agg) = captured[ci];
                             let v = sub.local_vals[lid.0 as usize];
                             if v == ValueId::NONE {
                                 continue;
                             }
-                            if fresh_agg.is_some() {
+                            if is_agg {
                                 let dst = sub.ir.push_inst(
                                     sub.cur_bb,
                                     IrType::Ptr,
@@ -16582,7 +16646,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         );
 
         // Reload all locals assigned inside `parallel:` back into caller SSA state.
-        for &(lid, off, _, _) in &captured {
+        for &(lid, off, _, _, _) in &captured {
             if per_branch_assigns.iter().any(|a| a.contains(&lid)) {
                 let lty = self.typed.locals[lid.0 as usize].ty;
                 let v = self.ir.push_inst(

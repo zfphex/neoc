@@ -5682,3 +5682,106 @@ fn main() -> i32:
         361
     );
 }
+
+#[test]
+fn test_parallel_ecs_struct_fields_agg_and_tuple_return() {
+    // 1. Disjoint struct fields, struct-field tables, inline `simd loop` on struct-field tables,
+    //    reassigned pre-existing aggregate inside `parallel:`, and parenthesized `return (a, b)`.
+    let ok_src = r#"
+struct Row:
+    x: i32 = 0
+    y: i32 = 0
+
+struct Box4:
+    a: i32 = 0
+    b: i32 = 0
+    c: i32 = 0
+    d: i32 = 0
+
+struct World:
+    t1: Table[Row]
+    t2: Table[Row]
+    s1: i32 = 0
+    s2: i32 = 0
+
+view MutX:
+    mut x: i32
+
+view MutY:
+    mut y: i32
+
+fn add_x(v: MutX, n: i32):
+    simd loop i in v.rows:
+        v.x[i] += n
+
+fn add_y(v: MutY, n: i32):
+    simd loop i in v.rows:
+        v.y[i] += n
+
+fn make_box(base: i32) -> Box4:
+    return Box4(a: base, b: base + 1, c: base + 2, d: base + 3)
+
+fn pair_ret(a: i32, b: i32) -> (i32, i32):
+    return (a + 1, b + 2)
+
+fn main() -> i32:
+    mut w = World(t1: Table[Row](), t2: Table[Row](), s1: 0, s2: 0)
+    w.t1.push(Row(x: 1, y: 2))
+    w.t2.push(Row(x: 10, y: 20))
+
+    mut b = Box4(..default)
+    parallel:
+        add_x(w.t1, 5)
+        add_y(w.t1, 7)
+        simd loop i in w.t2.rows:
+            w.t2.x[i] += 3
+        w.s1 = 100
+        w.s2 = 200
+        b = make_box(10)
+
+    p, q = pair_ret(b.a, b.d)
+    # t1: 6 + 9 = 15, t2: 13 + 20 = 33, s: 300, p+q: 11 + 15 = 26 -> 374
+    return w.t1.x[0] + w.t1.y[0] + w.t2.x[0] + w.t2.y[0] + w.s1 + w.s2 + p + q
+"#;
+    assert_eq!(
+        run_jit_i32(ok_src, CompileOptions::default()).expect("ecs parallel ok"),
+        374
+    );
+
+    // 2. Conflicting column on the same struct-field table MUST still fail!
+    expect_error_rule(
+        r#"
+struct Row:
+    x: i32 = 0
+struct World:
+    t1: Table[Row]
+view MutX:
+    mut x: i32
+fn inc(v: MutX):
+    simd loop i in v.rows:
+        v.x[i] += 1
+fn main() -> i32:
+    mut w = World(t1: Table[Row]())
+    parallel:
+        inc(w.t1)
+        inc(w.t1)
+    return 0
+"#,
+        "data.pipeline.vs-parallel",
+    );
+
+    // 3. Conflicting writes to the same plain struct field MUST still fail!
+    expect_error_rule(
+        r#"
+struct Stats:
+    a: i32 = 0
+fn main() -> i32:
+    mut s = Stats(a: 0)
+    parallel:
+        s.a = 1
+        s.a = 2
+    return 0
+"#,
+        "data.pipeline.vs-parallel",
+    );
+}

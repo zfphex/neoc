@@ -4832,7 +4832,7 @@ pub struct SimdSliceAccess {
 pub struct SimdLoopPlan {
     pub stmt: StmtId,
     pub step: usize,
-    pub cols: Vec<(LocalId, u16, bool, TypeId)>,
+    pub cols: Vec<(ExprId, u16, bool, TypeId)>,
     pub slices: Vec<SimdSliceAccess>,
 }
 
@@ -5003,7 +5003,7 @@ pub struct SemaScratch {
     move_spans: Vec<Span>,
     borrows: Vec<ActiveBorrow>,
     saved_moves: Vec<MoveState>,
-    accesses: Vec<(LocalId, u64, u64)>,
+    accesses: Vec<(LocalId, FieldPath, u64, u64)>,
 }
 
 impl SemaScratch {
@@ -5208,7 +5208,7 @@ struct ActiveSimdLoop {
     saw_any: bool,
     float_lanes: Option<usize>,
     valid: bool,
-    cols: Vec<(LocalId, u16, bool, TypeId)>,
+    cols: Vec<(ExprId, u16, bool, TypeId)>,
     slices: Vec<SimdSliceAccess>,
 }
 
@@ -5223,7 +5223,7 @@ struct BodyChecker<'a, I: SymInterner> {
     move_states: &'a mut Vec<MoveState>,
     move_spans: &'a mut Vec<Span>,
     borrows: &'a mut Vec<ActiveBorrow>,
-    accesses: &'a mut Vec<(LocalId, u64, u64)>,
+    accesses: &'a mut Vec<(LocalId, FieldPath, u64, u64)>,
     track_accesses: bool,
     has_non_copy: bool,
     scope_depth: usize,
@@ -6719,34 +6719,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 match self.out.field_targets[base.0 as usize] {
                     ResolvedField::TableCol {
                         col_idx, col_ty, ..
-                    } => {
-                        let mut root = base;
-                        while let ExprKind::Field(inner, _) = self.ast.expr(root).kind {
-                            root = inner;
-                        }
-                        if offset_expr.is_some() {
-                            plan.valid = false;
-                        } else if let Some(tlid) = self.out.expr_locals[root.0 as usize] {
-                            if !plan.cols.iter().any(|c| c.0 == tlid && c.1 == col_idx) {
-                                plan.cols.push((tlid, col_idx, true, col_ty));
-                            }
-                            self.simd_plan_consider_ty(&mut plan, col_ty);
-                        } else {
-                            plan.valid = false;
-                        }
                     }
-                    ResolvedField::ViewCol {
+                    | ResolvedField::ViewCol {
                         col_idx, col_ty, ..
                     } => {
-                        let mut root = base;
-                        while let ExprKind::Field(inner, _) = self.ast.expr(root).kind {
-                            root = inner;
+                        let is_table = matches!(
+                            self.out.field_targets[base.0 as usize],
+                            ResolvedField::TableCol { .. }
+                        );
+                        let mut tbl_expr = base;
+                        while let ExprKind::Field(inner, _) = self.ast.expr(tbl_expr).kind {
+                            tbl_expr = inner;
+                            if matches!(
+                                self.tmeta(self.out.expr_types[tbl_expr.0 as usize]).kind,
+                                TypeKind::Table(_) | TypeKind::View(_)
+                            ) {
+                                break;
+                            }
                         }
                         if offset_expr.is_some() {
                             plan.valid = false;
-                        } else if let Some(vlid) = self.out.expr_locals[root.0 as usize] {
-                            if !plan.cols.iter().any(|c| c.0 == vlid && c.1 == col_idx) {
-                                plan.cols.push((vlid, col_idx, false, col_ty));
+                        } else if let Some((tlid, tpath)) = self.resolve_place(tbl_expr) {
+                            let already = plan.cols.iter().any(|c| {
+                                c.1 == col_idx
+                                    && self.resolve_place(c.0) == Some((tlid, tpath))
+                            });
+                            if !already {
+                                plan.cols.push((tbl_expr, col_idx, is_table, col_ty));
                             }
                             self.simd_plan_consider_ty(&mut plan, col_ty);
                         } else {
@@ -7304,7 +7303,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                             self.check_borrow_conflict(lid, FieldPath::EMPTY, true, t.span);
                             if self.track_accesses {
-                                self.accesses.push((lid, 0, u64::MAX));
+                                self.accesses.push((lid, FieldPath::EMPTY, 0, u64::MAX));
                             }
                             if !self.types_compatible(inferred, info.ty) {
                                 let exp_s = self.fmt_ty(info.ty);
@@ -7961,10 +7960,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let stmt_end = self.accesses.len();
             let mut conflict = false;
             'chk: for p in batch_acc_start..stmt_start {
-                let (la, ra, wa) = self.accesses[p];
+                let (la, fa, ra, wa) = self.accesses[p];
                 for c in stmt_start..stmt_end {
-                    let (lb, rb, wb) = self.accesses[c];
-                    if la == lb && ((wa & (rb | wb)) | (wb & ra)) != 0 {
+                    let (lb, fb, rb, wb) = self.accesses[c];
+                    if la == lb && !fa.is_disjoint(fb) && ((wa & (rb | wb)) | (wb & ra)) != 0 {
                         conflict = true;
                         break 'chk;
                     }
@@ -8020,7 +8019,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     self.check_borrow_conflict(lid, FieldPath::EMPTY, true, span);
                     if self.track_accesses {
-                        self.accesses.push((lid, 0, u64::MAX));
+                        self.accesses.push((lid, FieldPath::EMPTY, 0, u64::MAX));
                     }
                     return info.ty;
                 }
@@ -8089,9 +8088,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if let Some(last) = self.accesses.last_mut() {
                             let bit = 1u64 << (col_idx & 63);
                             if is_plain_assign {
-                                last.1 &= !bit;
+                                last.2 &= !bit;
                             }
-                            last.2 |= bit;
+                            last.3 |= bit;
                         }
                     }
                 }
@@ -8118,9 +8117,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 mask |= 1u64 << ((col_start + k) & 63);
                             }
                             if is_plain_assign {
-                                last.1 &= !mask;
+                                last.2 &= !mask;
                             }
-                            last.2 |= mask;
+                            last.3 |= mask;
                         }
                     }
                 }
@@ -8130,9 +8129,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if let Some(last) = self.accesses.last_mut() {
                             let bit = 1u64 << (col_idx & 63);
                             if is_plain_assign {
-                                last.1 &= !bit;
+                                last.2 &= !bit;
                             }
-                            last.2 |= bit;
+                            last.3 |= bit;
                         }
                     }
                 }
@@ -8196,8 +8195,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             self.check_borrow_conflict(lid, field, true, span);
             if self.track_accesses && !is_col_write {
-                self.accesses
-                    .push((lid, if is_plain_assign { 0 } else { u64::MAX }, u64::MAX));
+                self.accesses.push((
+                    lid,
+                    field,
+                    if is_plain_assign { 0 } else { u64::MAX },
+                    u64::MAX,
+                ));
             }
         }
         lhs_ty
@@ -8390,7 +8393,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if self.track_accesses
                         && !matches!(self.tmeta(lty).kind, TypeKind::Table(_) | TypeKind::View(_))
                     {
-                        self.accesses.push((lid, u64::MAX, 0));
+                        self.accesses.push((lid, FieldPath::EMPTY, u64::MAX, 0));
                     }
                     lty
                 } else if let Some((cty, cval)) = self.index.resolve_const_in_file(cur_file, *sym) {
@@ -8463,7 +8466,30 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::Field(base, field_sym) => {
                 let saved_simd = self.active_simd.take();
+                let acc_mark = self.accesses.len();
                 let res = self.check_field(eid, *base, *field_sym, expected, span);
+                if self.track_accesses {
+                    if let Some((lid, fpath)) = self.resolve_place(eid) {
+                        if self.accesses.len() > acc_mark
+                            && self.accesses[acc_mark].0 == lid
+                            && !matches!(self.ast.expr(*base).kind, ExprKind::Index(..))
+                        {
+                            self.accesses.truncate(acc_mark);
+                            if !matches!(
+                                self.tmeta(res).kind,
+                                TypeKind::Table(_) | TypeKind::View(_)
+                            ) && !matches!(
+                                self.out.field_targets[eid.0 as usize],
+                                ResolvedField::TableCol { .. }
+                                    | ResolvedField::ViewCol { .. }
+                                    | ResolvedField::TableColGroup { .. }
+                                    | ResolvedField::TableRows
+                            ) {
+                                self.accesses.push((lid, fpath, u64::MAX, 0));
+                            }
+                        }
+                    }
+                }
                 self.active_simd = saved_simd;
                 res
             }
@@ -8601,12 +8627,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return TypeId::ERROR;
                         }
                         if self.track_accesses {
-                            if let Some((lid, _)) = self.resolve_place(root_expr) {
+                            if let Some((lid, fpath)) = self.resolve_place(root_expr) {
                                 let mut mask = 0u64;
                                 for k in 0..col_count {
                                     mask |= 1u64 << ((col_start + k) & 63);
                                 }
-                                self.accesses.push((lid, mask, 0));
+                                self.accesses.push((lid, fpath, mask, 0));
                             }
                         }
                         struct_ty
@@ -8629,8 +8655,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         if self.track_accesses {
                             if let ExprKind::Field(tbl_base, _) = self.ast.expr(*base).kind {
-                                if let Some((lid, _)) = self.resolve_place(tbl_base) {
-                                    self.accesses.push((lid, 1u64 << (col_idx & 63), 0));
+                                if let Some((lid, fpath)) = self.resolve_place(tbl_base) {
+                                    self.accesses.push((lid, fpath, 1u64 << (col_idx & 63), 0));
                                 }
                             }
                         }
@@ -10454,7 +10480,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if self.track_accesses {
                             let bit = 1u64 << (col_idx & 63);
                             self.accesses
-                                .push((lid, bit, if want_mut { bit } else { 0 }));
+                                .push((lid, field, bit, if want_mut { bit } else { 0 }));
                         }
                     }
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::TableColAsSlice {
@@ -10498,8 +10524,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         };
                         if self.track_accesses {
-                            if let Some((lid, _)) = self.resolve_place(base) {
-                                self.accesses.push((lid, 1u64 << (col_idx & 63), 0));
+                            if let Some((lid, fpath)) = self.resolve_place(base) {
+                                self.accesses.push((lid, fpath, 1u64 << (col_idx & 63), 0));
                             }
                         }
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::ColReduce {
@@ -11574,13 +11600,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                     if self.track_accesses {
-                        if let Some((lid, _)) = self.resolve_place(base) {
+                        if let Some((lid, fpath)) = self.resolve_place(base) {
                             let wm = if matches!(mname, "count" | "get") {
                                 0
                             } else {
                                 u64::MAX
                             };
-                            self.accesses.push((lid, u64::MAX, wm));
+                            self.accesses.push((lid, fpath, u64::MAX, wm));
                         }
                     }
                     match mname {
@@ -12708,7 +12734,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 cb_len += 1;
                             }
                             if self.track_accesses {
-                                self.accesses.push((lid, u64::MAX, u64::MAX));
+                                self.accesses.push((lid, field, u64::MAX, u64::MAX));
                             }
                         }
                         ParamMode::Borrow => {
@@ -12770,7 +12796,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         cb_len += 1;
                                     }
                                     if self.track_accesses {
-                                        self.accesses.push((lid, rm, wm));
+                                        self.accesses.push((lid, field, rm, wm));
                                     }
                                 } else {
                                     self.check_borrow_conflict(lid, field, borrow_is_mut, a.span);
@@ -12792,7 +12818,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     }
                                     if self.track_accesses {
                                         let wm = if borrow_is_mut { u64::MAX } else { 0 };
-                                        self.accesses.push((lid, u64::MAX, wm));
+                                        self.accesses.push((lid, field, u64::MAX, wm));
                                     }
                                 }
                             }
@@ -12979,7 +13005,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 cb_len += 1;
                             }
                             if self.track_accesses {
-                                self.accesses.push((lid, u64::MAX, u64::MAX));
+                                self.accesses.push((lid, field, u64::MAX, u64::MAX));
                             }
                         }
                         ParamMode::Borrow => {
@@ -13060,7 +13086,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         _ => (u64::MAX, 0),
                                     },
                                 };
-                                self.accesses.push((lid, rm, wm));
+                                self.accesses.push((lid, field, rm, wm));
                             }
                         }
                     }

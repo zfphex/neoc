@@ -1,0 +1,314 @@
+# ECS Game Engine Simulation showcasing `parallel:` (spec/07, spec/08)
+#
+# Demonstrates:
+# - Multiple SoA archetype tables (`Actor`, `Projectile`, `Particle`) inside a `World` struct
+# - Shared structural `view`s (`Kinematics`, `Vitals`, `ParticleFade`)
+# - Disjoint column mutations on the same table inside `parallel:`
+# - Inline `simd loop`s, column slices, and read-against-read sharing inside `parallel:`
+# - Explicit sync barriers (dedent) before structural mutations (`push` / `clear`)
+
+struct Actor:
+    pos_x: f32 = 0.0
+    pos_y: f32 = 0.0
+    vel_x: f32 = 0.0
+    vel_y: f32 = 0.0
+    hp: f32 = 100.0
+    max_hp: f32 = 100.0
+    regen: f32 = 2.0
+    cooldown: f32 = 0.0
+    damage_taken: f32 = 0.0
+    team: i32 = 0
+    alive: i32 = 1
+
+struct Projectile:
+    pos_x: f32 = 0.0
+    pos_y: f32 = 0.0
+    vel_x: f32 = 0.0
+    vel_y: f32 = 0.0
+    radius: f32 = 1.5
+    damage: f32 = 25.0
+    ttl: f32 = 3.0
+    team: i32 = 0
+    active: i32 = 1
+
+struct Particle:
+    pos_x: f32 = 0.0
+    pos_y: f32 = 0.0
+    vel_x: f32 = 0.0
+    vel_y: f32 = 0.0
+    life: f32 = 1.0
+    alpha: f32 = 1.0
+
+struct Bounds:
+    min_x: f32 = 0.0
+    max_x: f32 = 0.0
+    min_y: f32 = 0.0
+    max_y: f32 = 0.0
+
+struct World:
+    actors: Table[Actor]
+    projectiles: Table[Projectile]
+    particles: Table[Particle]
+    frame: i32 = 0
+    total_hits: i32 = 0
+
+# Structural views shared across archetypes
+view Kinematics:
+    mut pos_x: f32
+    mut pos_y: f32
+    vel_x: f32
+    vel_y: f32
+
+view Vitals:
+    mut hp: f32
+    max_hp: f32
+    regen: f32
+    mut cooldown: f32
+    alive: i32
+
+view ParticleFade:
+    mut life: f32
+    mut alpha: f32
+
+fn integrate_kinematics(k: Kinematics, dt: f32):
+    simd loop i in k.rows:
+        k.pos_x[i] += k.vel_x[i] * dt
+        k.pos_y[i] += k.vel_y[i] * dt
+
+fn tick_vitals(v: Vitals, dt: f32):
+    loop i in v.rows:
+        if v.alive[i] != 0:
+            mut next_hp = v.hp[i] + v.regen[i] * dt
+            if next_hp > v.max_hp[i]:
+                next_hp = v.max_hp[i]
+            v.hp[i] = next_hp
+            if v.cooldown[i] > 0.0:
+                mut cd = v.cooldown[i] - dt
+                if cd < 0.0:
+                    cd = 0.0
+                v.cooldown[i] = cd
+
+fn fade_particles(p: ParticleFade, dt: f32):
+    simd loop i in p.rows:
+        p.life[i] -= dt
+        p.alpha[i] = p.life[i]
+
+fn tick_ttl(mut ttl: mut [f32], mut active: mut [i32], dt: f32):
+    loop i in 0..ttl.len:
+        if active[i] != 0:
+            ttl[i] -= dt
+            if ttl[i] <= 0.0:
+                active[i] = 0
+
+fn detect_hits(
+    ax: [f32],
+    ay: [f32],
+    ateam: [i32],
+    aalive: [i32],
+    mut dmg_out: mut [f32],
+    px: [f32],
+    py: [f32],
+    prad: [f32],
+    pdmg: [f32],
+    pteam: [i32],
+    mut pactive: mut [i32],
+) -> i32:
+    mut hits = 0
+    loop j in 0..px.len:
+        if pactive[j] == 0:
+            continue
+        r2 = prad[j] * prad[j]
+        loop i in 0..ax.len:
+            if aalive[i] == 0 || ateam[i] == pteam[j]:
+                continue
+            dx = ax[i] - px[j]
+            dy = ay[i] - py[j]
+            if dx * dx + dy * dy <= r2:
+                dmg_out[i] += pdmg[j]
+                pactive[j] = 0
+                hits += 1
+                break
+    return hits
+
+fn compute_bounds(xs: [f32], ys: [f32], alive: [i32]) -> Bounds:
+    mut min_x: f32 = 1000000.0
+    mut max_x: f32 = -1000000.0
+    mut min_y: f32 = 1000000.0
+    mut max_y: f32 = -1000000.0
+    loop i in 0..xs.len:
+        if alive[i] != 0:
+            if xs[i] < min_x:
+                min_x = xs[i]
+            if xs[i] > max_x:
+                max_x = xs[i]
+            if ys[i] < min_y:
+                min_y = ys[i]
+            if ys[i] > max_y:
+                max_y = ys[i]
+    return Bounds(min_x: min_x, max_x: max_x, min_y: min_y, max_y: max_y)
+
+fn compute_centroid_x(xs: [f32], alive: [i32]) -> f32:
+    mut sum: f32 = 0.0
+    mut cnt = 0
+    loop i in 0..xs.len:
+        if alive[i] != 0:
+            sum += xs[i]
+            cnt += 1
+    if cnt == 0:
+        return 0.0
+    return sum / (cnt as f32)
+
+fn spawn_world() -> World:
+    mut actors = Table[Actor](cap: 128)
+    mut projectiles = Table[Projectile](cap: 128)
+    mut particles = Table[Particle](cap: 256)
+
+    # 32 actors split into two teams moving toward each other
+    loop i in 0..32:
+        fi = i as f32
+        if i % 2 == 0:
+            actors.push(Actor(
+                pos_x: -20.0 + fi * 0.5,
+                pos_y: fi * 1.0,
+                vel_x: 4.0,
+                vel_y: 0.0,
+                hp: 100.0,
+                max_hp: 100.0,
+                regen: 1.5,
+                cooldown: 0.25,
+                damage_taken: 0.0,
+                team: 0,
+                alive: 1,
+            ))
+        else:
+            actors.push(Actor(
+                pos_x: 20.0 - fi * 0.5,
+                pos_y: (fi - 1.0) * 1.0,
+                vel_x: -4.0,
+                vel_y: 0.0,
+                hp: 100.0,
+                max_hp: 100.0,
+                regen: 1.5,
+                cooldown: 0.25,
+                damage_taken: 0.0,
+                team: 1,
+                alive: 1,
+            ))
+
+    # 16 projectiles aimed across the arena
+    loop i in 0..16:
+        fi = (i * 2) as f32
+        projectiles.push(Projectile(
+            pos_x: -18.0 + fi * 0.5,
+            pos_y: fi * 1.0,
+            vel_x: 24.0,
+            vel_y: 0.0,
+            radius: 2.0,
+            damage: 35.0,
+            ttl: 2.0,
+            team: 0,
+            active: 1,
+        ))
+
+    # 64 ambient particles
+    loop i in 0..64:
+        fi = i as f32
+        particles.push(Particle(
+            pos_x: fi * 0.25,
+            pos_y: fi * 0.1,
+            vel_x: 1.0,
+            vel_y: 0.5,
+            life: 2.0,
+            alpha: 1.0,
+        ))
+
+    return World(
+        actors: actors,
+        projectiles: projectiles,
+        particles: particles,
+        frame: 0,
+        total_hits: 0,
+    )
+
+fn step_world(mut world: World, dt: f32) -> f32:
+    # Phase 1: Disjoint view passes on the SAME tables + across distinct tables on `world`
+    parallel:
+        integrate_kinematics(world.actors, dt)
+        tick_vitals(world.actors, dt)
+        integrate_kinematics(world.projectiles, dt)
+        integrate_kinematics(world.particles, dt)
+        fade_particles(world.particles, dt)
+
+    # Phase 2: Inline SIMD damping on world.actors.vel + column-slice TTL on world.projectiles
+    parallel:
+        simd loop i in world.actors.rows:
+            world.actors.vel_x[i] *= 0.995
+            world.actors.vel_y[i] *= 0.995
+        tick_ttl(
+            world.projectiles.ttl.as_mut_slice(),
+            world.projectiles.active.as_mut_slice(),
+            dt,
+        )
+
+    # Phase 3: Read-against-read sharing on world.actors.pos_x / alive while writing damage_taken
+    mut bounds = Bounds(..default)
+    parallel:
+        frame_hits = detect_hits(
+            world.actors.pos_x.as_slice(),
+            world.actors.pos_y.as_slice(),
+            world.actors.team.as_slice(),
+            world.actors.alive.as_slice(),
+            world.actors.damage_taken.as_mut_slice(),
+            world.projectiles.pos_x.as_slice(),
+            world.projectiles.pos_y.as_slice(),
+            world.projectiles.radius.as_slice(),
+            world.projectiles.damage.as_slice(),
+            world.projectiles.team.as_slice(),
+            world.projectiles.active.as_mut_slice(),
+        )
+        centroid_x = compute_centroid_x(
+            world.actors.pos_x.as_slice(),
+            world.actors.alive.as_slice(),
+        )
+        bounds = compute_bounds(
+            world.actors.pos_x.as_slice(),
+            world.actors.pos_y.as_slice(),
+            world.actors.alive.as_slice(),
+        )
+    assert(bounds.max_x > bounds.min_x)
+    assert(bounds.max_y > bounds.min_y)
+
+    # Phase 4 (after barrier): Resolve damage and emit hit-spark particles
+    loop i in world.actors.rows:
+        dmg = world.actors.damage_taken[i]
+        if dmg > 0.0:
+            world.actors.hp[i] -= dmg
+            world.actors.damage_taken[i] = 0.0
+            if world.actors.hp[i] <= 0.0:
+                world.actors.hp[i] = 0.0
+                world.actors.alive[i] = 0
+            world.particles.push(Particle(
+                pos_x: world.actors.pos_x[i],
+                pos_y: world.actors.pos_y[i],
+                vel_x: 0.0,
+                vel_y: 3.0,
+                life: 0.5,
+                alpha: 0.5,
+            ))
+
+    world.total_hits += frame_hits
+    world.frame += 1
+    return centroid_x
+
+fn main() -> i32:
+    mut world = spawn_world()
+    mut last_centroid: f32 = 0.0
+
+    loop f in 0..60:
+        last_centroid = step_world(world, 1.0 / 60.0)
+
+    assert(world.frame == 60)
+    assert(world.total_hits > 0)
+    assert(world.particles.count > 64)
+    print("ECS 60 frames complete: hits =", world.total_hits, "particles =", world.particles.count, "centroid_x =", last_centroid)
+    return 0
