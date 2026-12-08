@@ -1124,20 +1124,16 @@ pub fn plan_frame_into(
     cfg: &OptConfig,
     out: &mut FramePlan,
 ) {
+    // 1. Outgoing call stack arguments at [SP + 0 .. max_out_bytes].
     let mut off = if alloc.has_calls {
         alloc.max_out_bytes
     } else {
         0u32
     };
-    out.slot_offsets.clear();
-    for s in &func.slots {
-        let a = s.align.max(1);
-        off = (off + a - 1) & !(a - 1);
-        out.slot_offsets.push(off);
-        off += s.size;
-    }
 
-    // Spill slots (8 bytes each, 16 when V128 present, 32 when V256 present).
+    // 2. Spill slots (8 bytes each, 16 when V128 present, 32 when V256 present).
+    // Placed before local IR StackSlots so hot spills stay in short SP-relative
+    // immediate range even when a function has large local structs/arrays.
     let spill_stride = if alloc.has_v256 {
         32u32
     } else if alloc.has_v128 {
@@ -1154,27 +1150,37 @@ pub fn plan_frame_into(
     out.saved_fp.clear();
     out.saved_fp.extend_from_slice(&alloc.used_callee_fp);
 
-    // Space for callee-saved saves (paired on ARM64; GP pushed and FP saved on stack on x86-64).
+    // 3. Space for callee-saved saves (paired on ARM64; GP pushed and FP saved on stack on x86-64).
+    // Placed right after spill slots so STP/LDP (ARM64) and disp8 (x86-64) stay in range.
     let mut fp_save_base = 0u32;
-    let save_bytes = match target.arch {
+    match target.arch {
         TargetArch::AArch64 => {
-            let gp_pairs = (out.saved_gp.len() + 1) / 2;
-            let fp_pairs = (out.saved_fp.len() + 1) / 2;
-            ((gp_pairs + fp_pairs) * 16) as u32
+            if !out.saved_gp.is_empty() || !out.saved_fp.is_empty() {
+                off = (off + 15) & !15;
+                let gp_pairs = (out.saved_gp.len() + 1) / 2;
+                let fp_pairs = (out.saved_fp.len() + 1) / 2;
+                off += ((gp_pairs + fp_pairs) * 16) as u32;
+            }
         }
         TargetArch::X86_64 => {
             if !out.saved_fp.is_empty() {
                 off = (off + 15) & !15;
                 fp_save_base = off;
-                (out.saved_fp.len() as u32) * 16
-            } else {
-                0
+                off += (out.saved_fp.len() as u32) * 16;
             }
         }
-    };
+    }
 
-    let raw_stack = off + save_bytes;
-    let stack_size = (raw_stack + 15) & !15;
+    // 4. Local IR StackSlots (arrays/structs) above spills & callee-saves.
+    out.slot_offsets.clear();
+    for s in &func.slots {
+        let a = s.align.max(1);
+        off = (off + a - 1) & !(a - 1);
+        out.slot_offsets.push(off);
+        off += s.size;
+    }
+
+    let stack_size = (off + 15) & !15;
 
     let is_pure_leaf =
         !alloc.has_calls && out.saved_gp.is_empty() && out.saved_fp.is_empty() && stack_size == 0;

@@ -1851,8 +1851,19 @@ fn arm64_callee_save_base(alloc: &RegAllocation, frame: &FramePlan) -> u32 {
 fn emit_arm64_sp_sub(e: &mut Arm64Enc<'_>, sp_adjust: u32) {
     let hi = (sp_adjust >> 12) as u16;
     let lo = (sp_adjust & 0xFFF) as u16;
-    if hi > 0 {
-        e.sub_imm(true, Gpr::SP, Gpr::SP, hi, true);
+    if hi > 1 {
+        // Inline 4 KB stack probing so large frames touch every intermediate
+        // page and never skip the OS stack guard page.
+        e.movz(true, S0, hi, 0);
+        let probe_lbl = e.buf.new_label();
+        e.buf.bind_label(probe_lbl);
+        e.sub_imm(true, Gpr::SP, Gpr::SP, 1, true);
+        e.str_uoff(3, Gpr::XZR, Gpr::SP, 0);
+        e.sub_imm(true, S0, S0, 1, false);
+        e.cbnz(true, S0, probe_lbl);
+    } else if hi == 1 {
+        e.sub_imm(true, Gpr::SP, Gpr::SP, 1, true);
+        e.str_uoff(3, Gpr::XZR, Gpr::SP, 0);
     }
     if lo > 0 {
         e.sub_imm(true, Gpr::SP, Gpr::SP, lo, false);
@@ -1997,11 +2008,18 @@ fn emit_arm64_prologue(
     buf: &mut CodeBuf,
 ) {
     let mut e = Arm64Enc::new(buf);
-    if sp_adjust > 0 {
-        emit_arm64_sp_sub(&mut e, sp_adjust);
-    }
     if alloc.has_calls {
-        emit_arm64_store_pair(&mut e, Gpr::FP, Gpr::LR, sp_adjust - 16);
+        if sp_adjust <= 504 {
+            emit_arm64_sp_sub(&mut e, sp_adjust);
+            e.stp_off(Gpr::FP, Gpr::LR, Gpr::SP, (sp_adjust - 16) as i16);
+            e.add_imm(true, Gpr::FP, Gpr::SP, (sp_adjust - 16) as u16, false);
+        } else {
+            e.stp_pre(Gpr::FP, Gpr::LR, Gpr::SP, -16);
+            e.mov(true, Gpr::FP, Gpr::SP);
+            emit_arm64_sp_sub(&mut e, sp_adjust - 16);
+        }
+    } else if sp_adjust > 0 {
+        emit_arm64_sp_sub(&mut e, sp_adjust);
     }
     let mut off = arm64_callee_save_base(alloc, frame);
     let mut i = 0;
@@ -2053,9 +2071,14 @@ fn emit_arm64_epilogue(
         off += 8;
     }
     if alloc.has_calls {
-        emit_arm64_load_pair(&mut e, Gpr::FP, Gpr::LR, sp_adjust - 16);
-    }
-    if sp_adjust > 0 {
+        if sp_adjust <= 504 {
+            e.ldp_off(Gpr::FP, Gpr::LR, Gpr::SP, (sp_adjust - 16) as i16);
+            emit_arm64_sp_add(&mut e, sp_adjust);
+        } else {
+            emit_arm64_sp_add(&mut e, sp_adjust - 16);
+            e.ldp_post(Gpr::FP, Gpr::LR, Gpr::SP, 16);
+        }
+    } else if sp_adjust > 0 {
         emit_arm64_sp_add(&mut e, sp_adjust);
     }
 }
@@ -4461,5 +4484,90 @@ mod tests {
                 0x9E78_0020,
             ]
         );
+    }
+
+    #[test]
+    fn arm64_large_frame_layout_and_probe() {
+        use crate::config::TargetArch;
+        use crate::regalloc::plan_frame;
+
+        let mut func = IrFunc::new();
+        func.slots.push(StackSlot {
+            size: 40_960,
+            align: 16,
+        });
+        let target = TargetDesc::for_arch(TargetArch::AArch64);
+        let alloc = RegAllocation {
+            locs: Vec::new(),
+            intervals: Vec::new(),
+            num_spills: 4,
+            has_calls: true,
+            max_out_bytes: 16,
+            used_callee_gp: vec![PReg(19), PReg(20), PReg(21)],
+            used_callee_fp: vec![PReg(8)],
+            has_v128: false,
+            has_v256: false,
+        };
+        let frame = plan_frame(&func, &target, &alloc, &OptConfig::default());
+
+        // Spills and callee-saved regs stay at low SP offsets, below the 40 KB local slot.
+        let cs_base = arm64_callee_save_base(&alloc, &frame);
+        assert!(frame.spill_base < frame.slot_offsets[0]);
+        assert!(cs_base < frame.slot_offsets[0]);
+        assert!(cs_base <= 504);
+
+        let sp_adjust = compute_arm64_sp_adjust(&alloc, &frame);
+        assert!(sp_adjust > 40_960);
+
+        let mut buf = CodeBuf::new();
+        emit_arm64_prologue(&alloc, &frame, sp_adjust, &mut buf);
+        emit_arm64_epilogue(&alloc, &frame, sp_adjust, &mut buf);
+        buf.finish_labels().unwrap();
+
+        let w = words(&buf);
+        // Large-frame prologue starts with `stp x29, x30, [sp, #-16]!` and `mov x29, sp`.
+        assert_eq!(w[0], 0xA9BF_7BFD);
+        assert_eq!(w[1], 0x9100_03FD);
+        // Inline 4 KB stack probe touches `[sp]` with `str xzr, [sp]`.
+        assert!(w.contains(&0xF900_03FF));
+        // Large-frame epilogue ends with `ldp x29, x30, [sp], #16`.
+        assert_eq!(*w.last().unwrap(), 0xA8C1_7BFD);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm64_large_frame_jit_execution() {
+        use crate::config::{CompileOptions, TargetArch};
+        use crate::driver::run_jit_i32;
+
+        // Exercises > 40 KB local stack frame, > 8 params (stack-passed args at
+        // SP + sp_adjust), helper calls (FP/LR chaining & callee-saves), spills,
+        // and stack probing.
+        let src = r#"
+fn helper(x: i64) -> i64:
+    return x * 2 + 1
+
+fn big_frame(
+    a0: i64, a1: i64, a2: i64, a3: i64,
+    a4: i64, a5: i64, a6: i64, a7: i64,
+    a8: i64, a9: i64,
+) -> i64:
+    mut buf: [i64, 5120] = splat(0)
+    buf[0] = helper(a0 + a8)
+    buf[2559] = helper(a1 + a2 + a3 + a4)
+    buf[5119] = helper(a5 + a6 + a7 + a9)
+    return buf[0] + buf[2559] + buf[5119]
+
+fn main() -> i32:
+    v: i64 = big_frame(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    return v as i32
+"#;
+        // Expected: helper(10)=21, helper(14)=29, helper(31)=63 => 113
+        let opts = CompileOptions {
+            target: TargetArch::AArch64,
+            ..CompileOptions::default()
+        };
+        let res = run_jit_i32(src, opts).expect("large-frame JIT execution failed");
+        assert_eq!(res, 113);
     }
 }
