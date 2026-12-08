@@ -1,4 +1,5 @@
 //! Minimal macOS Cocoa/AppKit backend for `neowin`. Zero external dependencies.
+#![allow(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
@@ -455,9 +456,9 @@ pub fn wait_event(seq: &AtomicU32, expected: u32, timeout_ms: i32) {
         return;
     }
     if timeout_ms < 0 {
-        let _ = EVENT_WAKE.1.wait(guard);
+        drop(EVENT_WAKE.1.wait(guard));
     } else {
-        let _ = EVENT_WAKE.1.wait_timeout(guard, Duration::from_millis(timeout_ms as u64));
+        drop(EVENT_WAKE.1.wait_timeout(guard, Duration::from_millis(timeout_ms as u64)));
     }
 }
 

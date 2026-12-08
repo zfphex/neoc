@@ -1551,12 +1551,12 @@ pub fn emit_arm64_with_mode(
                 Some(RegClass::Fp) => {
                     let is_f64 = ty == IrType::F64;
                     let fd = dst_fp_reg(dst, FS0);
-                    Arm64Enc::new(buf).ldr_fp_uoff(is_f64, fd, Gpr::SP, off);
+                    emit_arm64_ldr_fp_sp(&mut Arm64Enc::new(buf), is_f64, fd, off, S1);
                     store_if_spilled_fp(dst, fd, is_f64, frame, buf);
                 }
                 Some(RegClass::Gp) => {
                     let rd = dst_gp_reg(dst, S0);
-                    Arm64Enc::new(buf).ldr_uoff(3, rd, Gpr::SP, off);
+                    emit_arm64_ldr_sp(&mut Arm64Enc::new(buf), rd, off);
                     store_if_spilled_gp(dst, rd, frame, buf);
                 }
                 None => {}
@@ -1870,21 +1870,123 @@ fn emit_arm64_sp_add(e: &mut Arm64Enc<'_>, sp_adjust: u32) {
     }
 }
 
+/// Emit `dst = SP + (off & !0xFFF)` and return `off & 0xFFF`.
+#[inline]
+fn emit_arm64_sp_page(e: &mut Arm64Enc<'_>, dst: Gpr, off: u32) -> u32 {
+    let hi = (off >> 12) as u16;
+    let lo = off & 0xFFF;
+    e.add_imm(true, dst, Gpr::SP, hi, true);
+    lo
+}
+
+#[inline]
+fn emit_arm64_ldr_sp(e: &mut Arm64Enc<'_>, rt: Gpr, off: u32) {
+    if (off >> 3) < 4096 {
+        e.ldr_uoff(3, rt, Gpr::SP, off);
+    } else {
+        let lo = emit_arm64_sp_page(e, rt, off);
+        e.ldr_uoff(3, rt, rt, lo);
+    }
+}
+
+#[inline]
+fn emit_arm64_str_sp(e: &mut Arm64Enc<'_>, rt: Gpr, off: u32, scratch: Gpr) {
+    debug_assert_ne!(rt, scratch);
+    if (off >> 3) < 4096 {
+        e.str_uoff(3, rt, Gpr::SP, off);
+    } else {
+        let lo = emit_arm64_sp_page(e, scratch, off);
+        e.str_uoff(3, rt, scratch, lo);
+    }
+}
+
+#[inline]
+fn emit_arm64_ldr_fp_sp(e: &mut Arm64Enc<'_>, is_f64: bool, rt: Fpr, off: u32, scratch: Gpr) {
+    let shift = if is_f64 { 3 } else { 2 };
+    if (off >> shift) < 4096 {
+        e.ldr_fp_uoff(is_f64, rt, Gpr::SP, off);
+    } else {
+        let lo = emit_arm64_sp_page(e, scratch, off);
+        e.ldr_fp_uoff(is_f64, rt, scratch, lo);
+    }
+}
+
+#[inline]
+fn emit_arm64_str_fp_sp(e: &mut Arm64Enc<'_>, is_f64: bool, rt: Fpr, off: u32, scratch: Gpr) {
+    let shift = if is_f64 { 3 } else { 2 };
+    if (off >> shift) < 4096 {
+        e.str_fp_uoff(is_f64, rt, Gpr::SP, off);
+    } else {
+        let lo = emit_arm64_sp_page(e, scratch, off);
+        e.str_fp_uoff(is_f64, rt, scratch, lo);
+    }
+}
+
+#[inline]
+fn emit_arm64_ldr_q_sp(e: &mut Arm64Enc<'_>, rt: Fpr, off: u32, scratch: Gpr) {
+    if off % 16 == 0 && (off >> 4) < 4096 {
+        e.ldr_q_uoff(rt, Gpr::SP, off);
+    } else if off <= 255 {
+        e.ldur_q(rt, Gpr::SP, off as i16);
+    } else {
+        let lo = emit_arm64_sp_page(e, scratch, off);
+        if lo % 16 == 0 {
+            e.ldr_q_uoff(rt, scratch, lo);
+        } else {
+            e.add_imm(true, scratch, scratch, lo as u16, false);
+            e.ldr_q_uoff(rt, scratch, 0);
+        }
+    }
+}
+
+#[inline]
+fn emit_arm64_str_q_sp(e: &mut Arm64Enc<'_>, rt: Fpr, off: u32, scratch: Gpr) {
+    if off % 16 == 0 && (off >> 4) < 4096 {
+        e.str_q_uoff(rt, Gpr::SP, off);
+    } else if off <= 255 {
+        e.stur_q(rt, Gpr::SP, off as i16);
+    } else {
+        let lo = emit_arm64_sp_page(e, scratch, off);
+        if lo % 16 == 0 {
+            e.str_q_uoff(rt, scratch, lo);
+        } else {
+            e.add_imm(true, scratch, scratch, lo as u16, false);
+            e.str_q_uoff(rt, scratch, 0);
+        }
+    }
+}
+
 fn emit_arm64_store_pair(e: &mut Arm64Enc<'_>, r1: Gpr, r2: Gpr, off: u32) {
     if off <= 504 {
         e.stp_off(r1, r2, Gpr::SP, off as i16);
-    } else {
+    } else if ((off + 8) >> 3) < 4096 {
         e.str_uoff(3, r1, Gpr::SP, off);
         e.str_uoff(3, r2, Gpr::SP, off + 8);
+    } else {
+        let lo = emit_arm64_sp_page(e, S0, off);
+        if lo <= 504 {
+            e.stp_off(r1, r2, S0, lo as i16);
+        } else {
+            e.str_uoff(3, r1, S0, lo);
+            e.str_uoff(3, r2, S0, lo + 8);
+        }
     }
 }
 
 fn emit_arm64_load_pair(e: &mut Arm64Enc<'_>, r1: Gpr, r2: Gpr, off: u32) {
     if off <= 504 {
         e.ldp_off(r1, r2, Gpr::SP, off as i16);
-    } else {
+    } else if ((off + 8) >> 3) < 4096 {
         e.ldr_uoff(3, r1, Gpr::SP, off);
         e.ldr_uoff(3, r2, Gpr::SP, off + 8);
+    } else {
+        let lo = emit_arm64_sp_page(e, S0, off);
+        if lo <= 504 {
+            e.ldp_off(r1, r2, S0, lo as i16);
+        } else {
+            e.ldr_uoff(3, r1, S0, lo);
+            e.ldr_uoff(3, r2, S0, lo + 8);
+        }
     }
 }
 
@@ -1914,11 +2016,11 @@ fn emit_arm64_prologue(
         i += 2;
     }
     if i < frame.saved_gp.len() {
-        e.str_uoff(3, Gpr(frame.saved_gp[i].0), Gpr::SP, off);
+        emit_arm64_str_sp(&mut e, Gpr(frame.saved_gp[i].0), off, S0);
         off += 16;
     }
     for &fr in &frame.saved_fp {
-        e.str_fp_uoff(true, Fpr(fr.0), Gpr::SP, off);
+        emit_arm64_str_fp_sp(&mut e, true, Fpr(fr.0), off, S0);
         off += 8;
     }
 }
@@ -1943,11 +2045,11 @@ fn emit_arm64_epilogue(
         i += 2;
     }
     if i < frame.saved_gp.len() {
-        e.ldr_uoff(3, Gpr(frame.saved_gp[i].0), Gpr::SP, off);
+        emit_arm64_ldr_sp(&mut e, Gpr(frame.saved_gp[i].0), off);
         off += 16;
     }
     for &fr in &frame.saved_fp {
-        e.ldr_fp_uoff(true, Fpr(fr.0), Gpr::SP, off);
+        emit_arm64_ldr_fp_sp(&mut e, true, Fpr(fr.0), off, S0);
         off += 8;
     }
     if alloc.has_calls {
@@ -4054,26 +4156,16 @@ fn emit_arm64_move(
         match (dst, src) {
             (Loc::Reg(d), Loc::Reg(s)) => e.mov_v128(Fpr(d.0), Fpr(s.0)),
             (Loc::Reg(d), Loc::Spill(slot)) => {
-                let off = arm64_spill_off(frame, slot);
-                if off % 16 == 0 {
-                    e.ldr_q_uoff(Fpr(d.0), Gpr::SP, off);
-                } else {
-                    e.ldur_q(Fpr(d.0), Gpr::SP, off as i16);
-                }
+                emit_arm64_ldr_q_sp(&mut e, Fpr(d.0), arm64_spill_off(frame, slot), S1);
             }
             (Loc::Spill(slot), Loc::Reg(s)) => {
-                let off = arm64_spill_off(frame, slot);
-                if off % 16 == 0 {
-                    e.str_q_uoff(Fpr(s.0), Gpr::SP, off);
-                } else {
-                    e.stur_q(Fpr(s.0), Gpr::SP, off as i16);
-                }
+                emit_arm64_str_q_sp(&mut e, Fpr(s.0), arm64_spill_off(frame, slot), S1);
             }
             (Loc::Spill(ds), Loc::Spill(ss)) => {
                 let soff = arm64_spill_off(frame, ss);
                 let doff = arm64_spill_off(frame, ds);
-                e.ldr_q_uoff(FS1, Gpr::SP, soff);
-                e.str_q_uoff(FS1, Gpr::SP, doff);
+                emit_arm64_ldr_q_sp(&mut e, FS1, soff, S1);
+                emit_arm64_str_q_sp(&mut e, FS1, doff, S1);
             }
             _ => {}
         }
@@ -4084,14 +4176,14 @@ fn emit_arm64_move(
         match (dst, src) {
             (Loc::Reg(d), Loc::Reg(s)) => e.fmov(is_f64, Fpr(d.0), Fpr(s.0)),
             (Loc::Reg(d), Loc::Spill(slot)) => {
-                e.ldr_fp_uoff(is_f64, Fpr(d.0), Gpr::SP, arm64_spill_off(frame, slot));
+                emit_arm64_ldr_fp_sp(&mut e, is_f64, Fpr(d.0), arm64_spill_off(frame, slot), S1);
             }
             (Loc::Spill(slot), Loc::Reg(s)) => {
-                e.str_fp_uoff(is_f64, Fpr(s.0), Gpr::SP, arm64_spill_off(frame, slot));
+                emit_arm64_str_fp_sp(&mut e, is_f64, Fpr(s.0), arm64_spill_off(frame, slot), S1);
             }
             (Loc::Spill(ds), Loc::Spill(ss)) => {
-                e.ldr_fp_uoff(is_f64, FS1, Gpr::SP, arm64_spill_off(frame, ss));
-                e.str_fp_uoff(is_f64, FS1, Gpr::SP, arm64_spill_off(frame, ds));
+                emit_arm64_ldr_fp_sp(&mut e, is_f64, FS1, arm64_spill_off(frame, ss), S1);
+                emit_arm64_str_fp_sp(&mut e, is_f64, FS1, arm64_spill_off(frame, ds), S1);
             }
             _ => {}
         }
@@ -4100,14 +4192,23 @@ fn emit_arm64_move(
         match (dst, src) {
             (Loc::Reg(d), Loc::Reg(s)) => e.mov(is_64, Gpr(d.0), Gpr(s.0)),
             (Loc::Reg(d), Loc::Spill(slot)) => {
-                e.ldr_uoff(3, Gpr(d.0), Gpr::SP, arm64_spill_off(frame, slot));
+                emit_arm64_ldr_sp(&mut e, Gpr(d.0), arm64_spill_off(frame, slot));
             }
             (Loc::Spill(slot), Loc::Reg(s)) => {
-                e.str_uoff(3, Gpr(s.0), Gpr::SP, arm64_spill_off(frame, slot));
+                let rs = Gpr(s.0);
+                let scratch = if rs == S1 { S0 } else { S1 };
+                emit_arm64_str_sp(&mut e, rs, arm64_spill_off(frame, slot), scratch);
             }
             (Loc::Spill(ds), Loc::Spill(ss)) => {
-                e.ldr_uoff(3, S1, Gpr::SP, arm64_spill_off(frame, ss));
-                e.str_uoff(3, S1, Gpr::SP, arm64_spill_off(frame, ds));
+                let soff = arm64_spill_off(frame, ss);
+                let doff = arm64_spill_off(frame, ds);
+                if (doff >> 3) < 4096 {
+                    emit_arm64_ldr_sp(&mut e, S1, soff);
+                    e.str_uoff(3, S1, Gpr::SP, doff);
+                } else {
+                    emit_arm64_ldr_fp_sp(&mut e, true, FS1, soff, S1);
+                    emit_arm64_str_fp_sp(&mut e, true, FS1, doff, S1);
+                }
             }
             _ => {}
         }
@@ -4124,7 +4225,7 @@ fn load_gp_reg(loc: Loc, scratch: Gpr, _is_64: bool, frame: &FramePlan, buf: &mu
     match loc {
         Loc::Reg(r) => Gpr(r.0),
         Loc::Spill(slot) => {
-            Arm64Enc::new(buf).ldr_uoff(3, scratch, Gpr::SP, arm64_spill_off(frame, slot));
+            emit_arm64_ldr_sp(&mut Arm64Enc::new(buf), scratch, arm64_spill_off(frame, slot));
             scratch
         }
         Loc::None => Gpr::XZR,
@@ -4142,7 +4243,8 @@ fn dst_gp_reg(loc: Loc, scratch: Gpr) -> Gpr {
 #[inline]
 fn store_if_spilled_gp(loc: Loc, r: Gpr, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
-        Arm64Enc::new(buf).str_uoff(3, r, Gpr::SP, arm64_spill_off(frame, slot));
+        let scratch = if r == S1 { S0 } else { S1 };
+        emit_arm64_str_sp(&mut Arm64Enc::new(buf), r, arm64_spill_off(frame, slot), scratch);
     }
 }
 
@@ -4151,11 +4253,12 @@ fn load_fp_reg(loc: Loc, scratch: Fpr, is_f64: bool, frame: &FramePlan, buf: &mu
     match loc {
         Loc::Reg(r) => Fpr(r.0),
         Loc::Spill(slot) => {
-            Arm64Enc::new(buf).ldr_fp_uoff(
+            emit_arm64_ldr_fp_sp(
+                &mut Arm64Enc::new(buf),
                 is_f64,
                 scratch,
-                Gpr::SP,
                 arm64_spill_off(frame, slot),
+                S1,
             );
             scratch
         }
@@ -4168,12 +4271,7 @@ fn load_v128_reg(loc: Loc, scratch: Fpr, frame: &FramePlan, buf: &mut CodeBuf) -
     match loc {
         Loc::Reg(r) => Fpr(r.0),
         Loc::Spill(slot) => {
-            let off = arm64_spill_off(frame, slot);
-            if off % 16 == 0 {
-                Arm64Enc::new(buf).ldr_q_uoff(scratch, Gpr::SP, off);
-            } else {
-                Arm64Enc::new(buf).ldur_q(scratch, Gpr::SP, off as i16);
-            }
+            emit_arm64_ldr_q_sp(&mut Arm64Enc::new(buf), scratch, arm64_spill_off(frame, slot), S1);
             scratch
         }
         Loc::None => scratch,
@@ -4191,19 +4289,20 @@ fn dst_fp_reg(loc: Loc, scratch: Fpr) -> Fpr {
 #[inline]
 fn store_if_spilled_fp(loc: Loc, r: Fpr, is_f64: bool, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
-        Arm64Enc::new(buf).str_fp_uoff(is_f64, r, Gpr::SP, arm64_spill_off(frame, slot));
+        emit_arm64_str_fp_sp(
+            &mut Arm64Enc::new(buf),
+            is_f64,
+            r,
+            arm64_spill_off(frame, slot),
+            S1,
+        );
     }
 }
 
 #[inline]
 fn store_if_spilled_v128(loc: Loc, r: Fpr, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
-        let off = arm64_spill_off(frame, slot);
-        if off % 16 == 0 {
-            Arm64Enc::new(buf).str_q_uoff(r, Gpr::SP, off);
-        } else {
-            Arm64Enc::new(buf).stur_q(r, Gpr::SP, off as i16);
-        }
+        emit_arm64_str_q_sp(&mut Arm64Enc::new(buf), r, arm64_spill_off(frame, slot), S1);
     }
 }
 
