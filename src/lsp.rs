@@ -3072,6 +3072,13 @@ fn classify_ident_token(
             };
             return Some((kind, 0));
         }
+        // Named struct/call argument (`Foo(field: val)`), not a local/param.
+        if next_kind == TokKind::Colon && matches!(prev_kind, TokKind::LParen | TokKind::Comma) {
+            return Some((ST_PROPERTY, 0));
+        }
+    } else if next_kind == TokKind::Colon && prev_kind != TokKind::Arrow {
+        // Struct/view field declarations (`field: Type`).
+        return Some((ST_PROPERTY, 0));
     }
 
     // Known top-level types, constants, and functions
@@ -5772,6 +5779,72 @@ fn main() -> i32:
                 "missing `{expected}` in {labels:?}"
             );
         }
+    }
+
+    #[test]
+    fn lsp_semantic_tokens_struct_fields_shadowing_fn_names() {
+        let src = "\
+fn mouse_x() -> f32:
+    return 0.0
+
+fn scroll_dy() -> i32:
+    return 0
+
+struct State:
+    mouse_x: f32 = 0.0
+    scroll_dy: i32 = 0
+
+fn make() -> State:
+    v = mouse_x()
+    return State(mouse_x: v, scroll_dy: 1)
+";
+        let uri = "file:///tmp/neoc_lsp_test/sem_field_shadow.neo";
+        let responses = run_session(&[
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, text: src } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 43,
+                method: "textDocument/semanticTokens/full",
+                params: { textDocument: { uri: uri } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let data: Vec<u32> = responses[1]["result"]["data"]
+            .members()
+            .map(|v| v.as_u32().unwrap())
+            .collect();
+        let mut decoded = Vec::new();
+        let (mut l, mut c) = (0u32, 0u32);
+        for chunk in data.chunks_exact(5) {
+            l += chunk[0];
+            c = if chunk[0] == 0 { c + chunk[1] } else { chunk[1] };
+            decoded.push((l, c, chunk[2], chunk[3], chunk[4]));
+        }
+
+        // Struct fields `mouse_x` (line 7 col 4) and `scroll_dy` (line 8 col 4) -> ST_PROPERTY
+        let field_mx = decoded.iter().find(|t| t.0 == 7 && t.1 == 4).unwrap();
+        assert_eq!(field_mx.3, ST_PROPERTY);
+        let field_sd = decoded.iter().find(|t| t.0 == 8 && t.1 == 4).unwrap();
+        assert_eq!(field_sd.3, ST_PROPERTY);
+
+        // Return type `State` in `fn make() -> State:` (line 10 col 13) -> ST_STRUCT
+        let ret_ty = decoded.iter().find(|t| t.0 == 10 && t.1 == 13).unwrap();
+        assert_eq!(ret_ty.3, ST_STRUCT);
+
+        // Direct call `mouse_x()` (line 11 col 8) -> ST_FUNCTION
+        let call_mx = decoded.iter().find(|t| t.0 == 11 && t.1 == 8).unwrap();
+        assert_eq!(call_mx.3, ST_FUNCTION);
+
+        // Named ctor args `mouse_x:` (line 12 col 17) and `scroll_dy:` (line 12 col 29) -> ST_PROPERTY
+        let arg_mx = decoded.iter().find(|t| t.0 == 12 && t.1 == 17).unwrap();
+        assert_eq!(arg_mx.3, ST_PROPERTY);
+        let arg_sd = decoded.iter().find(|t| t.0 == 12 && t.1 == 29).unwrap();
+        assert_eq!(arg_sd.3, ST_PROPERTY);
     }
 
     fn apply_text_edits(src: &str, edits: &JsonValue) -> String {
