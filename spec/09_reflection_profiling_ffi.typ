@@ -44,7 +44,7 @@ ProfileStmt :
 
 #rule("prof.block")[
   Profiling is supported at both function and block granularity:
-  - `@profile` (or `@profile("tag")`) on a `fn` or `pipeline` automatically
+  - `@profile` (or `@profile("tag")`) on a `fn` automatically
     records hardware cycle timestamps on entry and across all exit paths (using the
     function name if no tag is given).
   - A `profile "tag":` block records entry and exit timestamps around an arbitrary

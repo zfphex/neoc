@@ -1,11 +1,11 @@
 #import "template.typ": *
 
-= Tables, Views, SIMD Loops, and Pipelines
+= Tables, Views, and SIMD Loops
 
 This chapter defines Neolang's data-oriented core: Structure-of-Arrays (SoA) storage
 (`Table[T]`), zero-monomorphization column projections with per-column mutability
-(`view`), guaranteed-SIMD loops (`simd loop`), and automatically batched parallel
-`pipeline`s.
+(`view`), guaranteed-SIMD loops (`simd loop`), and compile-time hazard checking for
+`parallel:` blocks.
 
 == Tables (`Table[T]`) #status("Core v1")
 
@@ -169,7 +169,7 @@ ViewField :
 ]
 
 #rule("data.view.usage")[
-  Any `fn` or `pipeline` MAY accept `view` parameters (`v: Integrate`):
+  Any `fn` MAY accept `view` parameters (`v: Integrate`):
   - Per-column mutability lives solely on the `view` fields, so `view` parameters MUST NOT
     be prefixed with parameter-level `mut` (writing `mut v: Integrate` is a compile-time
     error). The compiler derives a parameter's exact 64-bit `(read_mask, write_mask)` from
@@ -200,7 +200,7 @@ SimdLoopStmt :
 
 #rule("data.simd-loop")[
   A `simd loop` is a guaranteed data-parallel vector loop that MAY appear inside any
-  regular `fn` or `pipeline` (with no separate function kind or function coloring). It
+  regular `fn` (with no separate function kind or function coloring). It
   iterates over `Table[T].rows`, `view.rows`, contiguous row sub-ranges
   (`t.rows[start..end]`, `v.rows[start..end]`), scalar slices (`[T]` / `mut [T]`),
   integer coordinate ranges (`start..end`), or the `zip(s1, s2, ...)` lockstep iterator
@@ -278,19 +278,11 @@ SimdLoopStmt :
   across runs.
 ]
 
-== Pipelines (`pipeline`) and Hazard Checking #status("Core v1")
+== Column Hazard Checking for `parallel:` #status("Core v1")
 
-#syntax[
-```
-PipelineDecl :
-    "pipeline" Identifier "(" ParamList? ")" ":" NEWLINE
-    INDENT Statement+ DEDENT
-```
-]
-
-#rule("data.pipeline.masks")[
-  Within a `pipeline` or `parallel:` block, the compiler computes per-table 64-bit access
-  bitmasks (`read_mask: u64`, `write_mask: u64`) and non-table binding access sets for
+#rule("data.parallel.masks")[
+  Within a `parallel:` block, the compiler computes per-table 64-bit access
+  bitmasks (`read_mask: u64`, `write_mask: u64`) and non-table binding/field access sets for
   each statement without scanning callee function bodies:
   - *`fn` calls with `view` parameters:* Each `mut` field in the `view` sets both
     `read_mask` and `write_mask` bits; each non-`mut` field sets its `read_mask` bit.
@@ -298,40 +290,28 @@ PipelineDecl :
     that column's bit in `read_mask` (and `write_mask` for `as_mut_slice()`).
   - *`fn` calls with whole `Table[T]` parameters:* Immutable `t: Table[T]` sets
     `read_mask = u64::MAX`, `write_mask = 0`; mutable `mut t: Table[T]` sets
-    `read_mask = u64::MAX`, `write_mask = u64::MAX` (acting as a full table barrier).
+    `read_mask = u64::MAX`, `write_mask = u64::MAX`.
   - *Non-table bindings:* Passing a non-table binding (or struct field) as a `mut`
     argument or assigning to it marks that binding (or field) as written; reading it marks
     it as read. Any read/write or write/write overlap on the same non-table binding or
-    struct field is a conflict.
+    overlapping struct field is a conflict.
   - *Inline loops (`simd loop`, `par simd loop`, `loop`, `par loop`):* Loops written
-    directly inside a `pipeline` or `parallel:` block have their table masks and local
+    directly inside a `parallel:` block have their table masks and local
     accesses computed locally in a single AST pass over the loop body during Pass 1.5,
     allowing short passes to be written inline without wrapper functions or `view`
     declarations.
-  - *Other statements:* Structural mutations (`push`, `spawn`, `destroy`, `clear`,
-    `reserve`, `append`) set `write_mask = u64::MAX` on that table; any statement with
-    untracked effects flushes the current batch and executes sequentially as a barrier in
-    `pipeline`.
+  - *Structural table mutations:* `push`, `spawn`, `destroy`, `clear`, `reserve`, and
+    `append` set `write_mask = u64::MAX` on that table.
 ]
 
-#rule("data.pipeline.hazard")[
-  Given two statements $A$ and $B$ (function calls or inline loops) within a `pipeline` or
-  `parallel:` block, a data hazard exists if and only if either:
-  - For any shared `Table[T]`:
+#rule("data.parallel.hazard")[
+  Given two statements $A$ and $B$ (function calls or inline loops) within a `parallel:`
+  block, a data hazard exists if and only if either:
+  - For any shared `Table[T]` (including tables stored in struct fields):
     $ "conflict"(A, B) = (A_"write" and (B_"read" or B_"write")) or (B_"write" and A_"read") != 0 $
   - Or both statements access the same non-table binding (or overlapping struct field)
     with at least one write.
-  Read-against-read is NOT a conflict, and statements operating on distinct tables and
-  distinct bindings NEVER conflict.
-]
-
-#rule("data.pipeline.vs-parallel")[
-  `pipeline` and `parallel:` use the same conflict check with complementary intent:
-  - *`parallel:`* asserts that all branches MUST be independent; any hazard
-    (`conflict != 0`) is a *compile-time error*.
-  - *`pipeline`* executes statements in logical source order, automatically batching
-    consecutive non-conflicting `fn` calls and inline loops concurrently on the thread
-    pool and inserting a synchronization barrier whenever `conflict != 0`.
-  - Both constructs guarantee data-race freedom; observable I/O (such as `print`) inside
-    concurrently executing calls MAY interleave within a batch.
+  Read-against-read is NOT a conflict, and statements operating on distinct tables,
+  distinct struct fields, or distinct bindings NEVER conflict. Any hazard
+  (`conflict != 0`) inside `parallel:` is a *compile-time error* (`conc.parallel.safety`).
 ]

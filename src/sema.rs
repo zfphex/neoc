@@ -292,7 +292,6 @@ pub struct InlineBody {
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub id: FnId,
-    pub kind: CallableKind,
     pub owner_type: Option<TypeId>,
     pub name: SymId,
     pub params: Vec<ParamSig>,
@@ -1411,7 +1410,6 @@ impl ProgramIndex {
                         has_attr_arg(&hdr.attrs, &self.interner, "requires", Some("offthread"));
                     if is_offthread {
                         let is_main = owner_type.is_none()
-                            && hdr.kind == CallableKind::Fn
                             && main_sym == Some(hdr.name);
                         if !is_main || !params.is_empty() {
                             diags.error(
@@ -1523,7 +1521,6 @@ impl ProgramIndex {
 
                     self.fns.push(FnSig {
                         id: fid,
-                        kind: hdr.kind,
                         owner_type,
                         name: hdr.name,
                         params,
@@ -1572,15 +1569,12 @@ impl ProgramIndex {
                         let pkg = self.file_pkg(hdr.header_span.file);
                         if self.multi_package {
                             self.pkg_fns.insert((pkg, hdr.name), fid);
-                            if main_sym == Some(hdr.name)
-                                && hdr.kind == CallableKind::Fn
-                                && pkg == PackageId(0)
-                            {
+                            if main_sym == Some(hdr.name) && pkg == PackageId(0) {
                                 self.entry_fn = Some(fid);
                             }
                         } else {
                             self.fn_by_name.insert(hdr.name, fid);
-                            if main_sym == Some(hdr.name) && hdr.kind == CallableKind::Fn {
+                            if main_sym == Some(hdr.name) {
                                 self.entry_fn = Some(fid);
                             }
                         }
@@ -1634,7 +1628,6 @@ impl ProgramIndex {
                             .unwrap_or(TypeId::VOID);
                         self.fns.push(FnSig {
                             id: fid,
-                            kind: CallableKind::Fn,
                             owner_type: None,
                             name: ef.name,
                             params,
@@ -4896,8 +4889,6 @@ pub struct TypedBody {
     pub locals: Vec<LocalInfo>,
     /// Body-local composite types synthesized without mutating `ProgramIndex`.
     pub extra_types: Vec<TypeMeta>,
-    /// Computed concurrent batch `(start_stmt_idx, end_stmt_idx)` ranges for `pipeline` bodies.
-    pub pipeline_batches: Vec<(u32, u32)>,
     /// Precomputed SIMD plans for `simd loop` / `par simd loop` statements.
     pub simd_plans: Vec<SimdLoopPlan>,
     /// Compile-time reflection strings referenced by `ResolvedCall::ComptimeStr(idx)` / `FieldsOfName(idx)`.
@@ -4923,7 +4914,6 @@ impl TypedBody {
         self.multi_target_locals.clear();
         self.locals.clear();
         self.extra_types.clear();
-        self.pipeline_batches.clear();
         self.simd_plans.clear();
         self.comptime_strs.clear();
         self.fields_of_plans.clear();
@@ -5158,12 +5148,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         diags,
     };
 
-    let tail_ty = if sig.kind == CallableKind::Pipeline {
-        checker.check_hazard_block(body.stmts, true);
-        TypeId::VOID
-    } else {
-        checker.check_block(body.stmts, Some(sig.ret_ty))
-    };
+    let tail_ty = checker.check_block(body.stmts, Some(sig.ret_ty));
     if sig.ret_ty != TypeId::VOID
         && tail_ty != TypeId::NEVER
         && tail_ty != TypeId::ERROR
@@ -7730,8 +7715,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::VOID
             }
             StmtKind::Parallel { body } => {
-                // `data.pipeline.vs-parallel` & `conc.parallel.safety`: check column/place hazards.
-                self.check_hazard_block(*body, false);
+                // `conc.parallel.safety`: check column/place hazards across branches.
+                self.check_parallel_hazards(*body);
                 TypeId::VOID
             }
             StmtKind::ParLoop {
@@ -7944,22 +7929,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         (rm, wm)
     }
 
-    /// Single-pass hazard checking for `parallel:` (error on conflict) and `pipeline` (batch barrier).
+    /// Single-pass hazard checking for `parallel:` (compile-time error on conflict).
     /// Reuses `self.accesses` populated directly while `check_stmt` runs—zero second AST walk!
-    fn check_hazard_block(&mut self, body: IdRange, is_pipeline: bool) {
+    fn check_parallel_hazards(&mut self, body: IdRange) {
         let stmts = body.as_usize();
         let prev_track = self.track_accesses;
         self.track_accesses = true;
         let base = self.accesses.len();
-        let mut batch_start = 0u32;
-        let mut batch_acc_start = base;
         for i in 0..stmts.len() {
             let sid = self.ast.stmt_ids[stmts.start + i];
             let stmt_start = self.accesses.len();
             self.check_stmt(sid, None);
             let stmt_end = self.accesses.len();
             let mut conflict = false;
-            'chk: for p in batch_acc_start..stmt_start {
+            'chk: for p in base..stmt_start {
                 let (la, fa, ra, wa) = self.accesses[p];
                 for c in stmt_start..stmt_end {
                     let (lb, fb, rb, wb) = self.accesses[c];
@@ -7970,23 +7953,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             if conflict {
-                if is_pipeline {
-                    self.out.pipeline_batches.push((batch_start, i as u32));
-                    batch_start = i as u32;
-                    batch_acc_start = stmt_start;
-                } else {
-                    self.diags.error(
-                        self.ast.stmt(sid).span,
-                        "data.pipeline.vs-parallel",
-                        "data hazard between parallel branches on the same table or mutable binding",
-                    );
-                }
+                self.diags.error(
+                    self.ast.stmt(sid).span,
+                    "conc.parallel.safety",
+                    "data hazard between parallel branches on the same table or mutable binding",
+                );
             }
-        }
-        if is_pipeline && !stmts.is_empty() {
-            self.out
-                .pipeline_batches
-                .push((batch_start, stmts.len() as u32));
         }
         self.track_accesses = prev_track;
         if !prev_track {

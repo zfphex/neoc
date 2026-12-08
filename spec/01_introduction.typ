@@ -20,7 +20,7 @@ alongside Rust.
 #rule("intro.goals.data-oriented")[
   *First-class Structure-of-Arrays (SoA) and SIMD.* Data-oriented layout (`Table[T]`),
   structural column projections (`view`), guaranteed-SIMD loops (`simd loop`), vector
-  structs (`@simd`), and hazard-checked `pipeline`s are core language constructs rather
+  structs (`@simd`), and hazard-checked `parallel:` blocks are core language constructs rather
   than library patterns.
 ]
 
@@ -68,10 +68,10 @@ Rust Reference:
 #rule("intro.compile.two-phase")[
   A Neolang translation unit is compiled in two lightweight phases (a "1.5-pass" architecture):
   1. *Pass 1 (Declaration & Layout Scan):* Scans all top-level declarations (`struct`, `enum`,
-     `flags`, `view`, `const`, and signatures of `fn` and `pipeline`) into a
+     `flags`, `view`, `const`, and `fn` signatures) into a
      read-only symbol and layout table. Function bodies are captured as lazy token spans
      (`LazyTokens`) without constructing a persistent AST.
-  2. *Pass 1.5 (Parallel Body Compilation):* Each function or pipeline body is
+  2. *Pass 1.5 (Parallel Body Compilation):* Each function body is
      parsed into a reusable scratch arena, type-checked, and lowered directly to native
      machine code (or JIT buffer) in parallel across worker threads.
 ]

@@ -143,7 +143,6 @@ pub enum LeadingSetHint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnHeader {
     pub attrs: Vec<Attr>,
-    pub kind: CallableKind,
     /// Optional `Type` in `fn Type.name(...)`.
     pub owner_type: Option<SymId>,
     pub name: SymId,
@@ -156,12 +155,6 @@ pub struct FnHeader {
     pub body_span: Span,
     /// Parallel Pass 1 pre-scan hint for leading `set` parameters.
     pub leading_set: LeadingSetHint,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallableKind {
-    Fn,
-    Pipeline,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

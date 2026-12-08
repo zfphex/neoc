@@ -10,7 +10,7 @@
   (slug: "04_items_and_modules", href: "04_items_and_modules.html", num: "04", title: "Items, Functions & Attributes"),
   (slug: "05_expressions_and_statements", href: "05_expressions_and_statements.html", num: "05", title: "Expressions & Statements"),
   (slug: "06_memory_and_ownership", href: "06_memory_and_ownership.html", num: "06", title: "Memory & Ownership"),
-  (slug: "07_tables_views_systems", href: "07_tables_views_systems.html", num: "07", title: "Tables, Views & Pipelines"),
+  (slug: "07_tables_views_systems", href: "07_tables_views_systems.html", num: "07", title: "Tables, Views & SIMD Loops"),
   (slug: "08_concurrency_and_parallelism", href: "08_concurrency_and_parallelism.html", num: "08", title: "Concurrency & Parallelism"),
   (slug: "09_reflection_profiling_ffi", href: "09_reflection_profiling_ffi.html", num: "09", title: "Reflection, Profiling & FFI"),
   (slug: "10_gpu_programming", href: "10_gpu_programming.html", num: "10", title: "Native GPU Programming (v2)"),

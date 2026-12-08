@@ -333,29 +333,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         }
     }
 
-    let tail = if sig.kind == CallableKind::Pipeline
-        && !lowerer.typed.pipeline_batches.is_empty()
-        && enable_outlining
-    {
-        for bi in 0..lowerer.typed.pipeline_batches.len() {
-            let (b_start, b_end) = lowerer.typed.pipeline_batches[bi];
-            if lowerer.terminated {
-                break;
-            }
-            let batch_range = IdRange {
-                start: body.stmts.start + b_start,
-                len: b_end - b_start,
-            };
-            if batch_range.len >= 2 {
-                lowerer.lower_parallel_block(batch_range);
-            } else {
-                lowerer.lower_block(batch_range, false);
-            }
-        }
-        None
-    } else {
-        lowerer.lower_block(body.stmts, true)
-    };
+    let tail = lowerer.lower_block(body.stmts, true);
     if !lowerer.terminated {
         if lowerer.sret_ptr.is_some() {
             if let Some(tv) = tail {

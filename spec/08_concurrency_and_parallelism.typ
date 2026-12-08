@@ -4,7 +4,7 @@
 
 Neolang divides concurrent execution into two clean, orthogonal mechanisms with zero
 `async`/`await` function coloring:
-- *Structured fork-join (`parallel:`, `par loop`, `pipeline`):* All concurrent work
+- *Structured fork-join (`parallel:`, `par loop`):* All concurrent work
   completes before the enclosing block exits, so lexical borrows remain statically safe.
 - *Non-blocking background tasks (`spawn` → `Task[T]`, `Channel[T]`):* Work that outlives
   a single frame (asset loading, library scanning, parallel web fetches) captures owned

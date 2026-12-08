@@ -33,7 +33,6 @@ pub enum TokKind {
     KwEnum,
     KwFlags,
     KwView,
-    KwPipeline,
     KwExtern,
 
     // Keywords: Control Flow
@@ -153,7 +152,6 @@ impl TokKind {
             TokKind::KwEnum => "keyword `enum`",
             TokKind::KwFlags => "keyword `flags`",
             TokKind::KwView => "keyword `view`",
-            TokKind::KwPipeline => "keyword `pipeline`",
             TokKind::KwExtern => "keyword `extern`",
             TokKind::KwIf => "keyword `if`",
             TokKind::KwElse => "keyword `else`",
@@ -936,7 +934,6 @@ fn classify_ident(w: &[u8]) -> TokKind {
         },
         8 => match w {
             b"continue" => TokKind::KwContinue,
-            b"pipeline" => TokKind::KwPipeline,
             b"parallel" => TokKind::KwParallel,
             _ => TokKind::Ident,
         },

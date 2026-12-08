@@ -834,14 +834,7 @@ fn format_param_mode(mode: ParamMode) -> &'static str {
 }
 
 fn format_fn_sig(index: &ProgramIndex, sig: &FnSig) -> String {
-    let kw = if sig.is_extern {
-        "extern fn"
-    } else {
-        match sig.kind {
-            CallableKind::Fn => "fn",
-            CallableKind::Pipeline => "pipeline",
-        }
-    };
+    let kw = if sig.is_extern { "extern fn" } else { "fn" };
     let name = if let Some(owner) = sig.owner_type {
         format!(
             "{}.{}",
@@ -2687,7 +2680,7 @@ fn get_completions(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
     }
 
     const KEYWORDS: &[&str] = &[
-        "fn", "struct", "enum", "flags", "view", "const", "use", "pipeline", "extern", "mut",
+        "fn", "struct", "enum", "flags", "view", "const", "use", "extern", "mut",
         "own", "if", "else", "match", "loop", "in", "where", "return", "break", "continue",
         "defer", "with", "set", "simd", "par", "parallel", "spawn", "profile", "unsafe",
         "or_return", "or_else", "as", "from", "true", "false",
@@ -2875,7 +2868,6 @@ fn is_keyword_tok(kind: TokKind) -> bool {
             | TokKind::KwFlags
             | TokKind::KwView
             | TokKind::KwType
-            | TokKind::KwPipeline
             | TokKind::KwExtern
             | TokKind::KwIf
             | TokKind::KwElse
@@ -3037,7 +3029,7 @@ fn classify_ident_token(
     match prev_kind {
         TokKind::KwStruct | TokKind::KwView => return Some((ST_STRUCT, 0)),
         TokKind::KwEnum | TokKind::KwFlags => return Some((ST_TYPE, 0)),
-        TokKind::KwFn | TokKind::KwPipeline => {
+        TokKind::KwFn => {
             if next_kind == TokKind::Dot {
                 return Some((ST_STRUCT, 0));
             }

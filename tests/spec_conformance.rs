@@ -590,7 +590,7 @@ fn main() -> i32:
     let simd_res = run_jit_i32(simd_src, CompileOptions::default()).expect("JIT @simd");
     assert_eq!(simd_res, 221);
 
-    // 2. `Table[T]`, `view` with per-field `mut`, `simd loop`, `par simd loop`, `pipeline`, `Handle[T]`, `Channel[T]`!
+    // 2. `Table[T]`, `view` with per-field `mut`, `simd loop`, `par simd loop`, `Handle[T]`, `Channel[T]`!
     let data_src = r#"
 struct Particle:
     px: i32
@@ -606,7 +606,7 @@ fn step(v: MoveView, dt: i32):
     simd loop i in v.rows:
         v.px[i] += v.vx[i] * dt
 
-pipeline frame(mut t: Table[Particle], dt: i32):
+fn frame(mut t: Table[Particle], dt: i32):
     step(t, dt)
     par simd loop i in t.rows:
         t.px[i] += 1
@@ -665,7 +665,7 @@ fn main() -> i32:
         read_x(t)
     return 0
 "#,
-        "data.pipeline.vs-parallel",
+        "conc.parallel.safety",
     );
 
     // 4. `data.pipeline.vs-parallel`: disjoint `view` signatures in `parallel:` MUST SUCCEED!
@@ -730,7 +730,7 @@ fn main() -> i32:
             t.y[i] = t.x[i]
     return 0
 "#,
-        "data.pipeline.vs-parallel",
+        "conc.parallel.safety",
     );
 
     // 6. `conc.parloop.disjoint`: mutating outer `mut` without `with` reduction MUST FAIL!
@@ -4389,8 +4389,8 @@ fn main() -> i32:
         "data.simd-loop",
     );
 
-    // 3. `pipeline` parallel batch execution (disjoint views batched concurrently, then barrier).
-    let pipeline_src = r#"
+    // 3. `parallel:` batch execution (disjoint views concurrently, then barrier at dedent).
+    let parallel_views_src = r#"
 struct Body:
     px: i32
     py: i32
@@ -4419,9 +4419,10 @@ fn combine(v: ViewSum):
     loop i in v.rows:
         v.sum[i] = v.px[i] + v.py[i]
 
-pipeline tick(mut t: Table[Body]):
-    step_x(t)
-    step_y(t)
+fn tick(mut t: Table[Body]):
+    parallel:
+        step_x(t)
+        step_y(t)
     combine(t)
 
 fn main() -> i32:
@@ -4433,7 +4434,7 @@ fn main() -> i32:
 "#;
     // (1+10 + 2+20) + (3+10 + 4+20) = 33 + 37 = 70
     assert_eq!(
-        run_jit_i32(pipeline_src, CompileOptions::default()).unwrap(),
+        run_jit_i32(parallel_views_src, CompileOptions::default()).unwrap(),
         70
     );
 }
@@ -4571,9 +4572,10 @@ fn bump_y(v: VY):
     loop i in v.rows:
         v.y[i] = v.y[i] + 7
 
-pipeline step_both(mut t: Table[Item]):
-    bump_x(t)
-    bump_y(t)
+fn step_both(mut t: Table[Item]):
+    parallel:
+        bump_x(t)
+        bump_y(t)
 
 fn compute(n: i32) -> i32:
     return n * 3
@@ -5767,7 +5769,7 @@ fn main() -> i32:
         inc(w.t1)
     return 0
 "#,
-        "data.pipeline.vs-parallel",
+        "conc.parallel.safety",
     );
 
     // 3. Conflicting writes to the same plain struct field MUST still fail!
@@ -5782,6 +5784,6 @@ fn main() -> i32:
         s.a = 2
     return 0
 "#,
-        "data.pipeline.vs-parallel",
+        "conc.parallel.safety",
     );
 }

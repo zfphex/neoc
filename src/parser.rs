@@ -122,7 +122,7 @@ pub fn scan_top_level(
         let attrs = std::mem::take(&mut pending_attrs);
 
         match kw {
-            b"fn" | b"pipeline" => {
+            b"fn" => {
                 // Header may span multiple lines inside `(...)` before `:`.
                 let hdr_end = find_header_colon_eol(bytes, pos, end);
                 let body_start = hdr_end;
@@ -820,13 +820,11 @@ impl<'a> TokCursor<'a> {
 
     fn parse_callable_header(&mut self, attrs: Vec<Attr>) -> Option<FnHeader> {
         let (kw, start) = self.bump();
-        let kind = match kw {
-            TokKind::KwFn => CallableKind::Fn,
-            TokKind::KwPipeline => CallableKind::Pipeline,
-            _ => return None,
-        };
+        if kw != TokKind::KwFn {
+            return None;
+        }
         let (first, _) = self.expect_ident("items.fn")?;
-        let (owner_type, name) = if kind == CallableKind::Fn && self.eat(TokKind::Dot) {
+        let (owner_type, name) = if self.eat(TokKind::Dot) {
             let (method, _) = self.expect_ident("items.fn.qualified")?;
             (Some(first), method)
         } else {
@@ -863,7 +861,6 @@ impl<'a> TokCursor<'a> {
         let colon = self.expect(TokKind::Colon, "items.fn")?;
         Some(FnHeader {
             attrs,
-            kind,
             owner_type,
             name,
             params,
