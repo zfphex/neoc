@@ -1,6 +1,6 @@
 //! 1.5-pass Parser adhering strictly to `spec/` Core v1:
 //! - Pass 1 (`scan_top_level`): scans column-0 declarations and captures raw byte
-//!   ranges for `fn`/`sys`/`pipeline` bodies without tokenizing body lines.
+//!   ranges for `fn` bodies without tokenizing body lines.
 //! - Pass 1.5 (`parse_body`): parses a single function body inside `WorkerScratch`
 //!   using a clean Pratt expression parser matching `spec/05` 13-level precedence.
 
@@ -68,7 +68,7 @@ fn emit_expected_desc(
 
 /// Scans all top-level items in `full_src[byte_start..byte_end]`.
 ///
-/// Function/system/pipeline bodies are NOT lexed or parsed here—only their raw
+/// Function bodies are NOT lexed or parsed here—only their raw
 /// byte ranges are recorded for Pass 1.5 parallel compilation.
 pub fn scan_top_level(
     full_src: &str,
@@ -1268,7 +1268,7 @@ impl ParserScratch {
     }
 }
 
-/// Parses a function/system/pipeline body slice into `arena` using reusable `toks`.
+/// Parses a function body slice into `arena` using reusable `toks`.
 pub fn parse_body<I: SymInterner>(
     full_src: &str,
     body_span: Span,

@@ -5,7 +5,7 @@
 //!   `@drop`/`@scope_exit`/`@profile` hooks, and O(1) symbol maps.
 //! - Pass 1.5 (`check_body`): type checking, UFCS, `set` chains, `match` exhaustiveness,
 //!   affine ownership & drop flags, lexical borrow + `from` origin checking, `sys` masks,
-//!   `parallel:`/`pipeline` hazard checks, and `sandbox`/`native` profile enforcement.
+//!   `parallel:` hazard checks, and `sandbox`/`native` profile enforcement.
 
 use crate::ast::*;
 use crate::config::CompileProfile;
@@ -1288,7 +1288,7 @@ impl ProgramIndex {
             }
         }
 
-        // Sub-pass 1d: Register all function / sys / pipeline / extern signatures.
+        // Sub-pass 1d: Register all function and extern signatures.
         let main_sym = self.interner.lookup("main");
         for item in items {
             match item {

@@ -639,10 +639,10 @@ fn main() -> i32:
     // row 0: px = 10 + 2*3 + 1 = 17; row 1 (h): px = 100 + 5*3 + 1 = 116 -> found = 116
     // destroy(h) -> stale = 0; remaining row 0 has px = 17 -> total = 17; got_ch = 77 => 210
     let data_res = run_jit_i32(data_src, CompileOptions::default())
-        .expect("JIT Table/view/simd loop/pipeline/Channel");
+        .expect("JIT Table/view/simd loop/Channel");
     assert_eq!(data_res, 210);
 
-    // 3. `data.pipeline.vs-parallel`: conflicting `view` signatures in `parallel:` MUST FAIL!
+    // 3. `conc.parallel.safety`: conflicting `view` signatures in `parallel:` MUST FAIL!
     expect_error_rule(
         r#"
 struct P:
@@ -668,7 +668,7 @@ fn main() -> i32:
         "conc.parallel.safety",
     );
 
-    // 4. `data.pipeline.vs-parallel`: disjoint `view` signatures in `parallel:` MUST SUCCEED!
+    // 4. `conc.parallel.safety`: disjoint `view` signatures in `parallel:` MUST SUCCEED!
     let disjoint_par = r#"
 struct P:
     x: i32
@@ -696,7 +696,7 @@ fn main() -> i32:
         33
     );
 
-    // 5. `data.pipeline.vs-parallel`: inline `simd loop`s in `parallel:` (disjoint succeeds, conflicting fails)!
+    // 5. `conc.parallel.safety`: inline `simd loop`s in `parallel:` (disjoint succeeds, conflicting fails)!
     let inline_par_ok = r#"
 struct P:
     x: i32
@@ -4338,7 +4338,7 @@ fn main() -> i32:
 }
 
 #[test]
-fn test_batch4_col_slices_reductions_simd_and_pipeline() {
+fn test_batch4_col_slices_reductions_and_simd() {
     // 1. `t.col.as_slice()` / `t.col.as_mut_slice()` with disjoint column borrows.
     let col_slice_src = r#"
 struct Particle:

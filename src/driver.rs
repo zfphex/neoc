@@ -840,7 +840,7 @@ fn compile_parallel_chunks(
                             }
 
                             // Immediately compile any worker-local outlined concurrency thunks
-                            // (`spawn`, `parallel:`, `par loop`, `pipeline`) right after the
+                            // (`spawn`, `parallel:`, `par loop`) right after the
                             // parent function so PC-relative relocs stay local and Pass 1.5
                             // remains 100% lock-free and parallel!
                             for mut thunk_ir in worker_thunks.drain(..) {
