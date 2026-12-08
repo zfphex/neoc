@@ -712,6 +712,8 @@ fn begin_frame_from_window(mut ui: Ui):
     ui.win_fb_w = fi.scaled_w
     ui.win_fb_h = fi.scaled_h
     ui.win_scale = max(1, fi.scale)
+    if fi.scaled_w != ui.cache.width || fi.scaled_h != ui.cache.height:
+        ui.cache.force_full = true
     ui_begin(ui, fi.width, fi.height, fi.mouse_x as f32, fi.mouse_y as f32, (fi.mouse_down & 1) != 0, (fi.mouse_pressed & 1) != 0, fi.scroll_dy, dt, now)
     ui.frame_begun = true
 
@@ -2371,11 +2373,15 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
     fb_w = if ui.win_fb_w > 0: ui.win_fb_w else: ui.window.scaled_width()
     fb_h = if ui.win_fb_h > 0: ui.win_fb_h else: ui.window.scaled_height()
     if fb_w <= 0 || fb_h <= 0:
+        ui.cache.force_full = true
         return false
     win_scale = max(1, ui.win_scale)
     mut dirty_count = 0
     with ui.window.framebuffer_slice() as fb:
         mut fb_s = fb
+        if (fb_s.len as i64) < (fb_w as i64) * (fb_h as i64):
+            ui.cache.force_full = true
+            return false
         dirty_count = render_ui_to_buffer(ui, fb_s, fb_w, fb_h, win_scale, bg_color)
     if dirty_count > 0 && ui.cache.damage_rects.len > 0:
         ui.window.present_rects(ui.cache.damage_rects.as_slice())
