@@ -447,6 +447,7 @@ pub fn dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
 }
 
 pub fn wake_event_waiters(_seq: &AtomicU32) {
+    let _guard = EVENT_WAKE.0.lock().unwrap();
     EVENT_WAKE.1.notify_all();
 }
 
@@ -528,6 +529,8 @@ extern "C" fn create_on_main(raw: *mut u8) {
             args.shared as *mut c_void,
         );
         msg1_bool(view, sel(b"setWantsLayer:\0"), 1);
+        // NSViewLayerContentsPlacementTopLeft = 11: avoid stretching stale frames during resize
+        msg1_isize(view, sel(b"setLayerContentsPlacement:\0"), 11);
 
         msg1_id(win, sel(b"setContentView:\0"), view);
         msg1_id(win, sel(b"setDelegate:\0"), view);
@@ -563,6 +566,18 @@ extern "C" fn present_on_main(raw: *mut u8) {
         if layer.is_null() {
             return;
         }
+        let win = msg0(args.view, sel(b"window\0"));
+        let scale = if !win.is_null() {
+            msg0_f64(win, sel(b"backingScaleFactor\0")).round().max(1.0) as i32
+        } else {
+            1
+        };
+        let bounds = msg0_rect(args.view, sel(b"bounds\0"));
+        let cur_w = (bounds.size.width * scale as f64).round().max(1.0) as usize;
+        let cur_h = (bounds.size.height * scale as f64).round().max(1.0) as usize;
+        if args.w != cur_w || args.h != cur_h {
+            return;
+        }
         let cs = CGColorSpaceCreateDeviceRGB();
         let provider = CGDataProviderCreateWithData(
             null_mut(),
@@ -583,7 +598,12 @@ extern "C" fn present_on_main(raw: *mut u8) {
             false,
             0,
         );
+        let cat = cls(b"CATransaction\0");
+        msg0(cat, sel(b"begin\0"));
+        msg1_bool(cat, sel(b"setDisableActions:\0"), 1);
         msg1_id(layer, sel(b"setContents:\0"), img);
+        msg0(cat, sel(b"commit\0"));
+        msg0(cat, sel(b"flush\0"));
         CGImageRelease(img);
         CGDataProviderRelease(provider);
         CGColorSpaceRelease(cs);

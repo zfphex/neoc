@@ -1303,26 +1303,21 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect):
         s.content_height = ui.scroll_content_h[s.slot]
 
     max_s = max(0.0, s.max_scroll)
-    mut just_started = false
     if ui.scroll_dy != 0 && point_in_clipped(ui, ui.mouse_x, ui.mouse_y, bounds):
         delta = -(ui.scroll_dy as f32) * s.wheel_step
         base = if s.wheel_elapsed < 0.15: s.wheel_target else: s.offset
         s.wheel_target = (base + delta).clamp(0.0, max_s)
         s.wheel_start = s.offset
         s.wheel_elapsed = 0.0
-        just_started = true
 
     if s.wheel_elapsed < 0.15:
-        if just_started:
+        s.wheel_elapsed += min(ui.dt, 0.05)
+        t = (s.wheel_elapsed / 0.15).clamp(0.0, 1.0)
+        inv = t - 1.0
+        ease = 1.0 + inv * inv * inv
+        s.offset = s.wheel_start + (s.wheel_target - s.wheel_start) * ease
+        if s.wheel_elapsed < 0.15:
             ui.animating = true
-        else:
-            s.wheel_elapsed += min(ui.dt, 0.05)
-            t = (s.wheel_elapsed / 0.15).clamp(0.0, 1.0)
-            inv = t - 1.0
-            ease = 1.0 + inv * inv * inv
-            s.offset = s.wheel_start + (s.wheel_target - s.wheel_start) * ease
-            if s.wheel_elapsed < 0.15:
-                ui.animating = true
 
     s.offset = s.offset.clamp(0.0, max_s)
 
