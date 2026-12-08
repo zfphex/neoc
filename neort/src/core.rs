@@ -1901,6 +1901,10 @@ struct NeoTask {
     result: Mutex<Vec<u8>>,
 }
 
+thread_local! {
+    static CURRENT_TASK_CANCEL: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
+}
+
 /// Spawns `thunk(env_copy, result_buf)` asynchronously on the work-stealing pool
 /// and immediately returns an owned `Task[T]` handle (`conc.spawn.owned`).
 #[unsafe(no_mangle)]
@@ -1926,7 +1930,9 @@ pub extern "C" fn rt_task_spawn(
     ThreadPool::global().submit(move || {
         if !worker_task.cancelled.load(Ordering::Acquire) {
             let mut out = vec![0u8; rsize];
+            let prev = CURRENT_TASK_CANCEL.replace(&worker_task.cancelled as *const AtomicBool);
             thunk(env_copy.as_mut_ptr(), out.as_mut_ptr());
+            CURRENT_TASK_CANCEL.set(prev);
             *worker_task.result.lock().unwrap() = out;
         }
         let mut st = worker_task.status.lock().unwrap();
@@ -1999,31 +2005,50 @@ pub extern "C" fn rt_task_cancel(task_ptr: *mut u8) {
     task.cancelled.store(true, Ordering::Release);
 }
 
-/// Blocks until every `Task[T]` in `tasks_vec` completes, populates `out_vec` with their
-/// results in original order, and consumes/frees `tasks_vec` (`conc.task.ops`).
+/// Returns `1` if the currently executing background `Task` has been cancelled, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_task_is_cancelled() -> u8 {
+    let ptr = CURRENT_TASK_CANCEL.get();
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { (*ptr).load(Ordering::Relaxed) as u8 }
+    }
+}
+
+/// Blocks until every `Task[T]` in `tasks_vec` completes, populates `out_vec` (when non-null
+/// and `elem_size > 0`) with their results in original order, and consumes/frees `tasks_vec`
+/// (`conc.task.ops`).
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_task_join_all(tasks_vec: *mut NeoVec, out_vec: *mut NeoVec, elem_size: u64) {
-    rt_vec_new(out_vec);
+    if !out_vec.is_null() {
+        rt_vec_new(out_vec);
+    }
     if tasks_vec.is_null() {
         return;
     }
     let (ptr, len) = unsafe { ((*tasks_vec).ptr, (*tasks_vec).len as usize) };
     if len > 0 {
-        if elem_size > 0 {
+        let has_out = elem_size > 0 && !out_vec.is_null();
+        if has_out {
             rt_vec_reserve(out_vec, elem_size, len as u64);
         }
         let task_ptrs = ptr as *const *mut u8;
-        let out_data = unsafe { (*out_vec).ptr };
+        let out_data = if has_out {
+            unsafe { (*out_vec).ptr }
+        } else {
+            std::ptr::null_mut()
+        };
         for i in 0..len {
             let tptr = unsafe { *task_ptrs.add(i) };
-            let dst = if elem_size > 0 && !out_data.is_null() {
+            let dst = if has_out {
                 unsafe { out_data.add(i * elem_size as usize) }
             } else {
                 std::ptr::null_mut()
             };
             rt_task_join(tptr, dst, elem_size);
         }
-        if elem_size > 0 {
+        if has_out {
             unsafe {
                 (*out_vec).len = len as u64;
             }

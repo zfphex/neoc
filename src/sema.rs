@@ -4564,6 +4564,8 @@ pub enum ResolvedCall {
     TaskTryTake(ExprId),
     /// `Task[T].cancel()`
     TaskCancel(ExprId),
+    /// `Task.is_cancelled() -> bool`
+    TaskIsCancelled,
     /// Math / Clock / IO runtime intrinsic
     Runtime(RuntimeFn),
     /// UFCS math intrinsic (`rad.cos()`, `y.atan2(x)`) where receiver is arg 0
@@ -9992,7 +9994,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                 }
-                // Built-in `Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]` (`conc.task.ops`)
+                // Built-in `Task.is_cancelled() -> bool` (`conc.task.ops`)
+                if bname == "Task" && mname == "is_cancelled" && arg_list.is_empty() {
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskIsCancelled;
+                    return TypeId::BOOL;
+                }
+                // Built-in `Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]` (or `void` for `Task[void]`) (`conc.task.ops`)
                 if bname == "Task" && mname == "join_all" && arg_list.len() == 1 {
                     let arg_ty = self.check_expr(arg_list[0].expr, None);
                     let inner_ty = match self.tmeta(arg_ty).kind {
@@ -10011,10 +10018,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::ERROR;
                     };
                     self.consume_expr(arg_list[0].expr);
-                    let out_vec_ty =
-                        self.intern_local_type(TypeKind::Vec(elem_ty), 24, 8, false);
                     self.out.call_targets[eid.0 as usize] =
                         ResolvedCall::TaskJoinAll { elem_ty };
+                    if elem_ty == TypeId::VOID {
+                        return TypeId::VOID;
+                    }
+                    let out_vec_ty =
+                        self.intern_local_type(TypeKind::Vec(elem_ty), 24, 8, false);
                     return out_vec_ty;
                 }
                 // Built-in `Option.Some(v)`, `Result.Ok(v)`, `Result.Err(e)`

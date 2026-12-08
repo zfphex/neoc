@@ -58,9 +58,13 @@ SpawnExpr :
   - `task.try_take() -> Option[T]` — non-blocking poll (ideal for 120fps UI frame loops).
   - `task.join() -> T` — blocks until the task completes and consumes the handle.
   - `task.cancel()` — requests cancellation of an in-flight task.
+  - `Task.is_cancelled() -> bool` — returns `true` inside a background task once
+    `cancel()` has been called or its `Task[T]` handle has been dropped (`false` outside
+    a task).
   - `Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]` — blocks until every task in
     `tasks` completes, consumes the handles, and returns the results in the original
-    order (complementing `parallel:` when the task count is dynamic).
+    order (or returns `void` when `T` is `void`, complementing `parallel:` when the task
+    count is dynamic).
   Dropping an unconsumed `Task[T]` automatically cancels/cleans it up. Streaming results
   between background tasks and the UI thread use typed `Channel[T]` endpoints
   (`tx.send(own val)` / `rx.try_recv()`).

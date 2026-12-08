@@ -2972,6 +2972,7 @@ fn interp_call(
                                 1
                             }
                             crate::runtime::RuntimeFn::TaskCancel
+                            | crate::runtime::RuntimeFn::TaskIsCancelled
                             | crate::runtime::RuntimeFn::TaskDrop => 0,
                             _ => interp_runtime(rt, &cargs)?,
                         }

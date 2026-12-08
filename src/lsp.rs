@@ -1317,8 +1317,18 @@ fn hover_from_resolved_call(
             builtin_hover("debug").map(String::from)
         }
         ResolvedCall::ComptimeInt(v) => Some(format!("```neolang\ncomptime -> {v}\n```")),
-        ResolvedCall::TaskJoinAll { .. } => Some(
-            "```neolang\nfn Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]\n```\nBlocks until every task completes and returns their results in original order (`conc.task.ops`)."
+        ResolvedCall::TaskJoinAll { elem_ty } => {
+            let sig = if elem_ty == TypeId::VOID {
+                "fn Task.join_all(own tasks: Vec[Task[void]])"
+            } else {
+                "fn Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]"
+            };
+            Some(format!(
+                "```neolang\n{sig}\n```\nBlocks until every task completes and returns their results in original order (`conc.task.ops`)."
+            ))
+        }
+        ResolvedCall::TaskIsCancelled => Some(
+            "```neolang\nfn Task.is_cancelled() -> bool\n```\nReturns `true` if the currently executing background `Task` has been cancelled (`conc.task.ops`)."
                 .to_string(),
         ),
         ResolvedCall::BuiltinAssert => Some(

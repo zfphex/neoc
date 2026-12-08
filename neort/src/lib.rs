@@ -181,6 +181,7 @@ define_runtime_fns! {
     TaskJoinAll         => rt_task_join_all,
     TaskTryTake         => rt_task_try_take,
     TaskCancel          => rt_task_cancel,
+    TaskIsCancelled     => rt_task_is_cancelled,
     TaskDrop            => rt_task_drop,
     AppRunMain          => rt_app_run_main,
 

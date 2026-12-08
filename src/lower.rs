@@ -9220,6 +9220,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 ValueId::NONE
             }
+            ResolvedCall::TaskIsCancelled => {
+                let r = self.ir.push_args(&[]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I8,
+                    Op::CallRuntime {
+                        func: RuntimeFn::TaskIsCancelled,
+                        args: r,
+                    },
+                )
+            }
             ResolvedCall::FlagsHas(recv) => {
                 let rv = self.lower_expr(recv);
                 let mv = self.lower_expr(call_args[0].expr);
@@ -16361,11 +16372,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
             }
         }
-        let out_slot = self.ir.new_slot(24, 8);
-        let out_ptr = self
-            .ir
-            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(out_slot));
-        let elem_size = if elem_ty == TypeId::VOID || elem_ty == TypeId::ERROR {
+        let is_void = elem_ty == TypeId::VOID || elem_ty == TypeId::ERROR;
+        let out_ptr = if is_void {
+            self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(0))
+        } else {
+            let out_slot = self.ir.new_slot(24, 8);
+            self.ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(out_slot))
+        };
+        let elem_size = if is_void {
             0i64
         } else {
             self.tmeta(elem_ty).size as i64
@@ -16382,7 +16397,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 args,
             },
         );
-        out_ptr
+        if is_void { ValueId::NONE } else { out_ptr }
     }
 
     fn lower_task_try_take(&mut self, recv: ExprId, opt_ty: TypeId) -> ValueId {

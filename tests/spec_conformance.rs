@@ -2909,6 +2909,49 @@ fn main() -> i32:
         "fn main():\n    mut v = Vec[i32]()\n    _ = Task.join_all(v)\n",
         "conc.task.ops",
     );
+
+    // `Task.join_all` on `Vec[Task[void]]` returns `void` cleanly.
+    let void_join_src = r#"
+fn send_val(ch: Channel[i32], v: i32):
+    ch.send(v)
+
+fn main() -> i32:
+    ch = Channel[i32](8)
+    mut tasks = Vec[Task[void]]()
+    tasks.push(spawn send_val(ch, 10))
+    tasks.push(spawn send_val(ch, 20))
+    tasks.push(spawn send_val(ch, 30))
+    Task.join_all(tasks)
+    return ch.recv() + ch.recv() + ch.recv()
+"#;
+    assert_eq!(
+        run_jit_i32(void_join_src, CompileOptions::default()).unwrap(),
+        60
+    );
+}
+
+#[test]
+fn test_task_is_cancelled() {
+    let src = r#"
+fn wait_for_cancel(ready: Channel[i32], done: Channel[i32]):
+    assert(!Task.is_cancelled())
+    ready.send(1)
+    loop !Task.is_cancelled():
+        continue
+    done.send(42)
+
+fn main() -> i32:
+    assert(!Task.is_cancelled())
+    ready = Channel[i32](2)
+    done = Channel[i32](2)
+    t = spawn wait_for_cancel(ready, done)
+    assert(ready.recv() == 1)
+    t.cancel()
+    got = done.recv()
+    t.join()
+    return got
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 42);
 }
 
 #[test]
