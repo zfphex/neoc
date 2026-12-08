@@ -879,6 +879,30 @@ fn font_ascender(r: FontRenderer, px_size: f32) -> f32:
     scale = px_size / (r.metrics.units_per_em as f32)
     return (r.metrics.ascender as f32) * scale
 
+# Decode a multi-byte UTF-8 sequence starting at `text[i]` (caller guarantees `i < tlen` and `text[i] >= 0x80`).
+# Kept out-of-line so the ASCII `< 128` fast path in text loops has zero extra branches or register pressure.
+fn utf8_decode_multibyte(text: str, i: i32, tlen: i32) -> (u32, i32):
+    b0 = text[i] as u32
+    if b0 >= 0xC2 && b0 <= 0xDF:
+        if i + 1 < tlen:
+            b1 = text[i + 1] as u32
+            if (b1 & 0xC0) == 0x80:
+                return ((b0 & 0x1F) << 6) | (b1 & 0x3F), i + 2
+    else if (b0 & 0xF0) == 0xE0:
+        if i + 2 < tlen:
+            b1 = text[i + 1] as u32
+            b2 = text[i + 2] as u32
+            if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80:
+                return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), i + 3
+    else if (b0 & 0xF8) == 0xF0:
+        if i + 3 < tlen:
+            b1 = text[i + 1] as u32
+            b2 = text[i + 2] as u32
+            b3 = text[i + 3] as u32
+            if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80:
+                return ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), i + 4
+    return 0xFFFD, i + 1
+
 # Measure horizontal text width in pixels (0 FFI calls in steady state for ASCII)
 fn font_measure_width(r: FontRenderer, text: str, px_size: f32) -> f32:
     tlen = text.len as i32
@@ -889,18 +913,27 @@ fn font_measure_width(r: FontRenderer, text: str, px_size: f32) -> f32:
     mut pen_x: f32 = 0.0
     mut prev_ch: i32 = -1
     mut prev_gid: u32 = 0
-    loop i in 0..tlen:
-        ch = text[i] as i32
-        gid = if ch >= 0 && ch < 128: r.ascii_gid[ch] else: font_glyph_id(r.font, ch as u32)
+    mut i: i32 = 0
+    loop i < tlen:
+        mut ch = text[i] as i32
+        mut gid: u32 = 0
+        if ch < 128:
+            gid = unsafe: r.ascii_gid.get_unchecked(ch)
+            i = i +% 1
+        else:
+            cp, next_i = utf8_decode_multibyte(text, i, tlen)
+            ch = cp as i32
+            i = next_i
+            gid = font_glyph_id(r.font, cp)
         if has_kern && prev_gid != 0 && gid != 0:
-            kern = if prev_ch >= 0 && prev_ch < 128 && ch >= 0 && ch < 128:
-                r.ascii_kern[(prev_ch << 7) | ch]
+            kern = unsafe: if prev_ch >= 0 && prev_ch < 128 && ch < 128:
+                r.ascii_kern.get_unchecked((prev_ch << 7) | ch)
             else:
                 font_kerning(r.font, prev_gid, gid)
             if kern != 0:
                 pen_x += (kern as f32) * scale
-        adv = if ch >= 0 && ch < 128:
-            r.ascii_adv[ch]
+        adv = unsafe: if ch < 128:
+            r.ascii_adv.get_unchecked(ch)
         else:
             font_glyph_metrics(r.font, gid).advance
         pen_x += (adv as f32) * scale
@@ -918,9 +951,18 @@ fn font_push_text(mut r: FontRenderer, text: str, x: f32, baseline_y: f32, px_si
     mut prev_ch: i32 = -1
     mut prev_gid: u32 = 0
     tlen = text.len as i32
-    loop i in 0..tlen:
-        ch = text[i] as i32
-        gid = if ch < 128: r.ascii_gid[ch] else: font_glyph_id(r.font, ch as u32)
+    mut i: i32 = 0
+    loop i < tlen:
+        mut ch = text[i] as i32
+        mut gid: u32 = 0
+        if ch < 128:
+            gid = unsafe: r.ascii_gid.get_unchecked(ch)
+            i = i +% 1
+        else:
+            cp, next_i = utf8_decode_multibyte(text, i, tlen)
+            ch = cp as i32
+            i = next_i
+            gid = font_glyph_id(r.font, cp)
         if has_kern && prev_gid != 0 && gid != 0:
             kern = if prev_ch >= 0 && prev_ch < 128 && ch < 128:
                 r.ascii_kern[(prev_ch << 7) | ch]

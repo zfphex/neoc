@@ -1998,9 +1998,18 @@ fn raster_text_fb(
     clip_x0_f = tvx0 as f32
     clip_x1_f = tvx1 as f32
 
-    loop ci in 0..tlen:
-        ch = txt[ci] as i32
-        gid = unsafe: if ch < 128: r.ascii_gid.get_unchecked(ch) else: font_glyph_id(r.font, ch as u32)
+    mut ci: i32 = 0
+    loop ci < tlen:
+        mut ch = txt[ci] as i32
+        mut gid: u32 = 0
+        if ch < 128:
+            gid = unsafe: r.ascii_gid.get_unchecked(ch)
+            ci = ci +% 1
+        else:
+            cp, next_ci = utf8_decode_multibyte(txt, ci, tlen)
+            ch = cp as i32
+            ci = next_ci
+            gid = font_glyph_id(r.font, cp)
         if has_kern && prev_gid != 0 && gid != 0:
             kern = unsafe: if prev_ch >= 0 && prev_ch < 128 && ch < 128: r.ascii_kern.get_unchecked((prev_ch << 7) | ch) else: font_kerning(r.font, prev_gid, gid)
             if kern != 0:
