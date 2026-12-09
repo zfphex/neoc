@@ -207,7 +207,22 @@ struct RawSong:
     year: i32 = 0
     duration: i32 = 0
 
+fn str_cmp_ci(a: str, b: str) -> i32:
+    n = if a.len < b.len: a.len as i32 else: b.len as i32
+    loop i in 0..n:
+        mut ca = a[i]
+        mut cb = b[i]
+        if ca >= 'A' && ca <= 'Z':
+            ca += 32
+        if cb >= 'A' && cb <= 'Z':
+            cb += 32
+        if ca != cb:
+            return (ca as i32) - (cb as i32)
+    return (a.len as i32) - (b.len as i32)
+
 fn song_less(a: RawSong, b: RawSong) -> bool:
+    ac = str_cmp_ci(a.artist, b.artist)
+    if ac != 0: return ac < 0
     if a.artist != b.artist: return a.artist < b.artist
     if a.album != b.album: return a.album < b.album
     if a.disc != b.disc: return a.disc < b.disc
@@ -261,7 +276,7 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
             alb_songs = songs.count as i32
             bg = bgs[alb_idx & 7]
             acc = accs[alb_idx & 7]
-            aa = arena.format("% - %", artist_name, album_title)
+            aa = arena.format("% · %", artist_name, album_title)
             mut year = 0
 
             mut k = j
@@ -269,18 +284,23 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
                 rs = raw[k]
                 if year == 0 && rs.year != 0:
                     year = rs.year
+                hrs = rs.duration / 3600
+                mins = (rs.duration % 3600) / 60
+                secs = rs.duration % 60
+                dstr = if hrs > 0: arena.format("%02:%02:%02", hrs, mins, secs) else: arena.format("%02:%02", mins, secs)
                 songs.push(Song(
                     artist_idx: a_idx, album_idx: alb_idx,
                     track_str: arena.format("%02", rs.track),
                     title: rs.title, artist_album: aa,
                     duration: rs.duration as f32,
-                    dur_str: arena.format("%02:%02", rs.duration / 60, rs.duration % 60),
+                    dur_str: dstr,
                     art_color: bg, art_accent: acc,
                 ))
                 k += 1
 
             sc = (songs.count as i32) - alb_songs
-            meta = if year > 0: arena.format("% - % tracks", year, sc) else: arena.format("% tracks", sc)
+            tword = if sc > 1: "tracks" else: "track"
+            meta = if year > 0: arena.format("% · % %", year, sc, tword) else: arena.format("% %", sc, tword)
             albums.push(Album(title: album_title, meta: meta, art_color: bg, art_accent: acc, song_start: alb_songs, song_count: sc))
             j = k
 
@@ -290,7 +310,7 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
             name: artist_name, letter: artist_letter(artist_name),
             album_start: alb_start, album_count: ac,
             song_start: art_songs, song_count: asc,
-            summary: arena.format("% ALBUMS - % TRACKS", ac, asc),
+            summary: arena.format("% ALBUMS · % TRACKS", ac, asc),
         ))
         i = j
 
@@ -394,21 +414,24 @@ fn draw_rail(mut ui: Ui, mut app: AppState, bounds: Rect):
 fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: Rect):
     nav_row = flow_style()
         .fillw()
-        .h(32)
         .padlr(12)
+        .padtb(8)
         .rad(6)
         .hover(ROW_HOVER)
         .selected(ROW_SELECTED)
         .children_center()
     artist_row = text_style()
-        .h(32)
         .padlr(12)
+        .padtb(8)
         .rad(6)
         .fillw()
         .hover(ROW_HOVER)
         .selected(ROW_SELECTED)
-        .fg(TEXT_SECONDARY)
+        .fg(TEXT)
         .selected_fg(TEXT)
+        .font_size(16.0)
+    ltr_h = round_i32(measure_text_height(ui, 12.0)) + 16
+    art_h = round_i32(measure_text_height(ui, 16.0)) + 16
 
     with ui.flow_down()
         .bounds(bounds)
@@ -422,7 +445,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
             .h(48)
             .fillw()
             .children_center():
-            ui.text("mu").fg(TEXT).font_scale(2)
+            ui.text("mu").fg(TEXT).font_size(16.0)
             ui.rect().w(-30).h(1)
             if icon(ui, Icon.Panel as i32)
                 .wh(30)
@@ -448,8 +471,8 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                     Mode.Playlist: "3"
                     Mode.Settings: "4"
                 with ui.flow_right().style(nav_row).is_selected(sel):
-                    ui.text(label).fg(if sel: TEXT else: TEXT_TERTIARY)
-                    ui.text(num).fg(if sel: TEXT_MUTED else: TEXT_FAINT).fillw().content_right()
+                    ui.text(label).font_size(16.0).fg(if sel: TEXT else: TEXT_TERTIARY)
+                    ui.text(num).font_size(16.0).fg(if sel: TEXT_MUTED else: TEXT_FAINT).fillw().content_right()
                 if ui.last.clicked:
                     app.selected_mode = m
             ui.gap(8)
@@ -457,6 +480,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
         ui.rect().h(1).fillw().bg(BORDER_DIM)
 
         artist_r, alpha_r = ui.split_h(-30)
+        mut cur_letter_b: u8 = 0
 
         with ui.scroll(app.artist_scroll).bounds(artist_r).padlr(8):
             view_y0 = artist_r.y
@@ -467,12 +491,14 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                 ltr = artists.letter[i]
                 if ltr != last_letter:
                     last_letter = ltr
-                    if cur_y + 28 > view_y0 && cur_y < view_y1:
-                        ui.text(ltr).h(28).padlr(12).fg(TEXT_MUTED)
+                    if cur_letter_b == 0 || cur_y <= view_y0:
+                        cur_letter_b = ltr[0]
+                    if cur_y + ltr_h > view_y0 && cur_y < view_y1:
+                        ui.text(ltr).padlr(12).padtb(8).font_size(12.0).fg(TEXT_MUTED)
                     else:
-                        ui.gap(28)
-                    cur_y += 28
-                if cur_y + 32 > view_y0 && cur_y < view_y1:
+                        ui.gap(ltr_h)
+                    cur_y += ltr_h
+                if cur_y + art_h > view_y0 && cur_y < view_y1:
                     if ui.text(artists.name[i])
                         .style(artist_row)
                         .is_selected(app.selected_artist == i)
@@ -481,8 +507,8 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                         app.selected_mode = Mode.Library
                         scroll_jump(app.library_scroll, 0.0)
                 else:
-                    ui.gap(32)
-                cur_y += 32
+                    ui.gap(art_h)
+                cur_y += art_h
 
         max_artist_scroll = ui.last_scroll.max_scroll
         paint_rect(ui, alpha_r).border(BORDER_DIM).border_sides(BorderSide.Left)
@@ -504,37 +530,34 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                 paint_gradient_v3(ui, Rect(alpha_r.x, my - 70, 1, 140), g0, 0.0, e1, 0.5, g0, 1.0)
 
         with ui.flow_down().bounds(alpha_r).children_center():
-            step: i32 = 13
+            step = round_i32(measure_text_height(ui, 10.0)).max(1)
             top_pad = ((alpha_r.h - step * 26) / 2).max(8)
             ui.gap(top_pad)
-            sel_b: u8 = if app.selected_artist >= 0 && app.selected_artist < (artists.count as i32):
-                artists.letter[app.selected_artist][0]
-            else:
-                0
             alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
             loop k in 0..26:
                 ch_b = alphabet[k]
-                col = if ch_b == sel_b: ACCENT else: TEXT_TERTIARY
+                col = if ch_b == cur_letter_b: ACCENT else: TEXT_TERTIARY
                 ltr_s = alphabet[(k as u64)..((k + 1) as u64)]
-                ui.text(ltr_s).h(step).fg(col)
+                ui.text(ltr_s).h(step).font_size(10.0).fg(col)
 
 fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], albums: Table[Album], songs: Table[Song], bounds: Rect):
     a_idx = app.selected_artist
     if a_idx < 0 || a_idx >= (artists.count as i32):
         with ui.flow_down().bounds(bounds).padtb(12).padlr(36):
-            ui.text("Library").fg(TEXT).font_scale(3)
-            ui.gap(6)
-            ui.text("NO DATABASE FOUND").fg(TEXT_MUTED)
+            ui.text("Library").fg(TEXT).font_size(42.0)
+            ui.gap(4)
+            ui.text("NO DATABASE FOUND").font_size(12.0).fg(TEXT_MUTED)
         return
     with ui.flow_down().bounds(bounds).padtb(12).padlr(36):
-        ui.text(artists.name[a_idx]).fg(TEXT).font_scale(3)
-        ui.gap(6)
-        ui.text(artists.summary[a_idx]).fg(TEXT_MUTED)
+        ui.text(artists.name[a_idx]).fg(TEXT).font_size(42.0)
+        ui.gap(4)
+        ui.text(artists.summary[a_idx]).font_size(12.0).fg(TEXT_MUTED)
         ui.gap(12)
         ui.rect().fillw().h(1).bg(BORDER_DIM)
         ui.gap(12)
 
         lib_r = ui.current_frame_bounds()
+        title_h = round_i32(measure_text_height(ui, 24.0))
         with ui.scroll(app.library_scroll):
             lib_y0 = lib_r.y
             lib_y1 = rect_bottom(lib_r)
@@ -545,7 +568,7 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                 alb_id = alb_start + ai
                 s_start = albums.song_start[alb_id]
                 s_cnt = albums.song_count[alb_id]
-                rows_h = 34 + s_cnt * 38
+                rows_h = title_h + 12 + s_cnt * 36 + (s_cnt - 1).max(0) * 2
                 block_h = rows_h.max(148)
 
                 if cur_y + block_h <= lib_y0 || cur_y >= lib_y1:
@@ -556,10 +579,10 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                         ui.gap(24)
 
                         with ui.flow_down().fillw():
-                            with ui.flow_right().gap(12).h(24).children_center():
-                                ui.text(albums.title[alb_id]).fg(TEXT).font_scale(2)
-                                ui.text(albums.meta[alb_id]).fg(TEXT_MUTED)
-                            ui.gap(10)
+                            with ui.flow_right().gap(12).h(title_h).children_align(Align.End):
+                                ui.text(albums.title[alb_id]).fg(TEXT).font_size(24.0)
+                                ui.text(albums.meta[alb_id]).fg(TEXT_MUTED).font_size(16.0).padb(2)
+                            ui.gap(12)
 
                             loop si in 0..s_cnt:
                                 sid = s_start + si
@@ -576,9 +599,9 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                                     .bg(rbg)
                                     .hover(ROW_HOVER)
                                     .children_center():
-                                    ui.text(songs.track_str[sid]).fg(if is_play: ACCENT else: TEXT_MUTED)
-                                    ui.text(songs.title[sid]).fg(if is_play: TEXT else: TEXT_SECONDARY)
-                                    ui.text(songs.dur_str[sid]).fg(TEXT_MUTED).fillw().content_right()
+                                    ui.text(songs.track_str[sid]).font_size(16.0).fg(if is_play: ACCENT else: TEXT_MUTED)
+                                    ui.text(songs.title[sid]).font_size(16.0).fg(if is_play: TEXT else: TEXT_SECONDARY)
+                                    ui.text(songs.dur_str[sid]).font_size(16.0).fg(TEXT_MUTED).fillw().content_right()
                                 if ui.last.double_clicked:
                                     play_song(app, queue, artists, songs, sid)
                                 else if ui.last.clicked:
@@ -603,9 +626,8 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
 
 fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], songs: Table[Song], bounds: Rect):
     with ui.flow_down().bounds(bounds).padlr(36).padtb(12):
-        ui.text("Queue").fg(TEXT).font_scale(3)
-        ui.gap(6)
-        ui.text("UP NEXT").fg(TEXT_MUTED)
+        ui.text("Queue").fg(TEXT).font_size(42.0)
+        ui.text(format("% tracks", app.queue_len)).font_size(14.0).fg(TEXT_MUTED)
         ui.gap(12)
         ui.rect().fillw().h(1).bg(BORDER_DIM)
         ui.gap(12)
@@ -741,9 +763,9 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
             .children_center()
             .clip():
             artwork(ui, 48, 6, songs.art_color[sid], songs.art_accent[sid])
-            with ui.flow_down().h(36).gap(6):
-                ui.text(songs.title[sid]).fg(TEXT)
-                ui.text(songs.artist_album[sid]).fg(TEXT_MUTED)
+            with ui.flow_down().h(40):
+                ui.text(songs.title[sid]).font_size(16.0).fg(TEXT)
+                ui.text(songs.artist_album[sid]).font_size(14.0).fg(TEXT_MUTED)
 
     with ui.flow_down()
         .bounds(center_r)
@@ -767,7 +789,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
                 .hover(PLAY_HOVER)
                 .fg(SIDEBAR)
                 .rad(16)
-                .pad(6)
+                .pad(4)
                 .clicked:
                 app.playing = !app.playing
             if icon(ui, Icon.Forward as i32).clicked:
@@ -778,18 +800,20 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
         with ui.flow_right()
             .fillw()
             .h(20)
-            .padlr(16)
             .gap(10)
             .children_center()
             .clip():
-            ui.text("00:00").w(42).fg(TEXT_MUTED).content_right()
-            track = ui.rect().w(-52).h(4).bg(TRACK_EMPTY).rad(2)
+            el_s = app.elapsed.max(0.0) as i32
+            ui.text(format("%02:%02", el_s / 60, el_s % 60)).w(36).font_size(13.0).fg(TEXT_MUTED).content_right()
+            track = ui.rect().w(-46).h(4).bg(TRACK_EMPTY).rad(2)
             outset = rect_outer(track.bounds, 0, 12)
             seek_pct = ui.drag_percentage_x(outset)
             if seek_pct >= 0.0:
                 app.elapsed = app.duration * seek_pct
             if app.has_playing_song && app.playing_song >= 0 && app.playing_song < (songs.count as i32):
-                ui.text(songs.dur_str[app.playing_song]).w(42).fg(TEXT_MUTED)
+                ui.text(songs.dur_str[app.playing_song]).w(36).font_size(13.0).fg(TEXT_MUTED)
+            else:
+                ui.text("00:00").w(36).font_size(13.0).fg(TEXT_MUTED)
             ratio = if app.duration > 0.0: (app.elapsed / app.duration).clamp(0.0, 1.0) else: 0.0
             if ratio > 0.0:
                 paint_rect(ui, rect_with_w(track.bounds, ((track.bounds.w as f32) * ratio) as i32)).bg(ACCENT).rad(2)
@@ -800,6 +824,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
         .gap(10)
         .children_center()
         .clip():
+        ui.text(format("%", app.volume)).w(24).font_size(13.0).fg(TEXT_MUTED)
         slider = ui.rect().w(96).h(4).rad(2).bg(TRACK_EMPTY)
         vol_ratio = (app.volume as f32) / 100.0
         if vol_ratio > 0.0:
@@ -812,7 +837,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
 
 fn draw_placeholder_page(mut ui: Ui, title: str, bounds: Rect):
     with ui.flow_down().bounds(bounds).padlr(36).padtb(12):
-        ui.text(title).fg(TEXT).font_scale(3)
+        ui.text(title).fg(TEXT).font_size(42.0)
         ui.gap(12)
         ui.rect().fillw().h(1).bg(BORDER_DIM)
 
@@ -830,7 +855,7 @@ fn draw_settings_page(mut ui: Ui, bounds: Rect):
         .selected_fg(TEXT)
 
     with ui.flow_down().bounds(bounds).padlr(36).padtb(12).gap(14):
-        ui.text("Settings").fg(TEXT).font_scale(3)
+        ui.text("Settings").fg(TEXT).font_size(42.0)
         ui.rect().fillw().h(1).bg(BORDER_DIM)
 
         ui.text("FONT RENDERING").fg(TEXT_MUTED).font_size(11.0)
@@ -877,8 +902,14 @@ fn draw_settings_page(mut ui: Ui, bounds: Rect):
         ui.text("Sphinx of black quartz, judge my vow! []{}()").fg(TEXT_SECONDARY).font_size(18.0)
 
 fn load_mu_font(mut ui: Ui):
-    # Prefer Aptos directly if installed, otherwise closest neo-grotesque / UI sans (SF Pro, Inter, Helvetica Neue, Segoe UI)
-    paths: [str, 8] = [
+    # Prefer NeoGrotesque-Regular (matching mu_gui2 / Rust neoui)
+    loaded_local = match env_var("LOCALAPPDATA"):
+        Option.Some(d): ui.load_font(format("%/Microsoft/Windows/Fonts/NeoGrotesque-Regular.ttf", d))
+        Option.None: false
+    if loaded_local:
+        return
+    paths: [str, 9] = [
+        "/Users/bay/Library/Fonts/NeoGrotesque-Regular.ttf",
         "/Users/bay/Library/Fonts/Aptos.ttf",
         "/Library/Fonts/Aptos.ttf",
         "C:/Windows/Fonts/aptos.ttf",
@@ -918,6 +949,7 @@ fn main():
             app.duration = songs.duration[app.playing_song]
 
     mut ui = ui_create("mu", 1200, 780)
+    ui.set_base_font_size(16.0)
     load_mu_font(ui)
 
     loop ui.window.is_open():

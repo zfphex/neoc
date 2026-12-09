@@ -1583,7 +1583,7 @@ fn text(mut ui: Ui, txt: str) -> State:
     sh = if need_tw && ui.has_font && (txt.len as i32) > 0: hash_str_64(txt) else: 0 as u64
     tw = if need_tw: measure_text_width_h(ui, txt, eff_px, sh) else: 0.0
     th = measure_text_height(ui, eff_px)
-    b = if has_bounds: style.bounds else: place_item(ui, req_w, req_h, ceil_i32(tw) + pl + pr, ceil_i32(th) + pt + pb, style.x, style.y, style.has_align, style.align, true)
+    b = if has_bounds: style.bounds else: place_item(ui, req_w, req_h, ceil_i32(tw) + pl + pr, round_i32(th) + pt + pb, style.x, style.y, style.has_align, style.align, true)
     inner_b = rect_inset(b, pl, pt, pr, pb)
     st = rect_state_inner(ui, b, inner_b)
 
@@ -2027,24 +2027,47 @@ fn raster_rect_fb(mut fb: mut [u32], fb_w: i32, dx0: i32, dy0: i32, dx1: i32, dy
     b_thick = rects.pborder[idx]
     b_col = rects.border_color[idx]
     if b_thick > 0.0 && color_alpha(b_col) > 0:
-        pt = max(1, b_thick as i32)
         sides = rects.border_sides[idx]
-        if (sides & (BorderSide.Top as u8)) != 0:
-            by1 = min(vy1, py0 + pt)
-            loop sy in vy0..by1:
-                fb_fill_span(fb, sy * fb_w, vx0, vx1, b_col)
-        if (sides & (BorderSide.Bottom as u8)) != 0:
-            by0 = max(vy0, py1 - pt)
-            loop sy in by0..vy1:
-                fb_fill_span(fb, sy * fb_w, vx0, vx1, b_col)
-        if (sides & (BorderSide.Left as u8)) != 0:
-            bx1 = min(vx1, px0 + pt)
+        br_f = rects.pradius[idx]
+        if br_f > 1.0 && sides == (BorderSide.All as u8):
+            b_a = (color_alpha(b_col) as f32) / 255.0
+            hw = ((px1 - px0) as f32) * 0.5
+            hh = ((py1 - py0) as f32) * 0.5
+            cx = (px0 as f32) + hw
+            cy = (py0 as f32) + hh
+            r_out = min(br_f, min(hw, hh))
+            bx_inner = hw - r_out
+            by_inner = hh - r_out
             loop sy in vy0..vy1:
-                fb_fill_span(fb, sy * fb_w, vx0, bx1, b_col)
-        if (sides & (BorderSide.Right as u8)) != 0:
-            bx0 = max(vx0, px1 - pt)
-            loop sy in vy0..vy1:
-                fb_fill_span(fb, sy * fb_w, bx0, vx1, b_col)
+                row_off = sy * fb_w
+                qy = abs(((sy as f32) + 0.5) - cy) - by_inner
+                qy_pos = max(qy, 0.0)
+                qy_pos2 = qy_pos * qy_pos
+                loop sx in vx0..vx1:
+                    qx = abs(((sx as f32) + 0.5) - cx) - bx_inner
+                    qx_pos = max(qx, 0.0)
+                    d_out = sqrt(qx_pos * qx_pos + qy_pos2) + min(max(qx, qy), 0.0) - r_out
+                    cov = min(0.5 - d_out, d_out + b_thick + 0.5).clamp(0.0, 1.0) * b_a
+                    if cov > 0.0:
+                        fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], (cov * 256.0) as u32)
+        else:
+            pt = max(1, b_thick as i32)
+            if (sides & (BorderSide.Top as u8)) != 0:
+                by1 = min(vy1, py0 + pt)
+                loop sy in vy0..by1:
+                    fb_fill_span(fb, sy * fb_w, vx0, vx1, b_col)
+            if (sides & (BorderSide.Bottom as u8)) != 0:
+                by0 = max(vy0, py1 - pt)
+                loop sy in by0..vy1:
+                    fb_fill_span(fb, sy * fb_w, vx0, vx1, b_col)
+            if (sides & (BorderSide.Left as u8)) != 0:
+                bx1 = min(vx1, px0 + pt)
+                loop sy in vy0..vy1:
+                    fb_fill_span(fb, sy * fb_w, vx0, bx1, b_col)
+            if (sides & (BorderSide.Right as u8)) != 0:
+                bx0 = max(vx0, px1 - pt)
+                loop sy in vy0..vy1:
+                    fb_fill_span(fb, sy * fb_w, bx0, vx1, b_col)
 
 fn raster_circle_fb(mut fb: mut [u32], fb_w: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, circles: Table[CircleCmd], idx: i32):
     vx0 = max(circles.vx0[idx], dx0)
@@ -2172,7 +2195,8 @@ fn raster_text_fb(
     phys_size = px_size * win_scale
     size_q = ((phys_size * 4.0) + 0.5) as u32
     scale_units = phys_size / (r.metrics.units_per_em as f32)
-    base_y = floor_i32((texts.y[idx] + font_ascender(r, px_size)) * win_scale + 0.5)
+    base_off = ((r.metrics.ascender as f32) + (r.metrics.line_gap as f32) * 0.5) * (px_size / (r.metrics.units_per_em as f32))
+    base_y = floor_i32((texts.y[idx] + base_off) * win_scale + 0.5)
     has_kern = r.has_kern
     txt = texts.txt[idx]
     tlen = txt.len as i32
