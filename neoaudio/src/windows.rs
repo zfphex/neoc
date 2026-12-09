@@ -439,17 +439,30 @@ impl WasapiStream {
         let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        let hr = unsafe {
+        let mut hr = unsafe {
             (vtbl::<IAudioClientVtbl>(client).initialize)(
                 client,
                 AUDCLNT_SHAREMODE_SHARED,
                 flags,
-                default_period,
+                0,
                 0,
                 &wfx,
                 std::ptr::null(),
             )
         };
+        if hr < 0 {
+            hr = unsafe {
+                (vtbl::<IAudioClientVtbl>(client).initialize)(
+                    client,
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags,
+                    default_period,
+                    0,
+                    &wfx,
+                    std::ptr::null(),
+                )
+            };
+        }
         if hr < 0 {
             unsafe { com_release(client) };
             return None;
