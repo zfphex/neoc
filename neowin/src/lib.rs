@@ -6,7 +6,8 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -35,6 +36,31 @@ pub struct Rect {
     pub h: i32,
 }
 
+/// Gesture phase of a scroll event (matches macOS NSEventPhase / Win32 discrete wheel).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScrollPhase {
+    #[default]
+    None = 0,
+    Began = 1,
+    Changed = 2,
+    Ended = 3,
+    MomentumBegan = 4,
+    MomentumChanged = 5,
+    MomentumEnded = 6,
+}
+
+/// Structured scroll event carrying fractional deltas, gesture phase, precision, and OS timestamp.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScrollEvent {
+    pub delta_x: f32,
+    pub delta_y: f32,
+    pub phase: ScrollPhase,
+    pub precise: i32,
+    pub timestamp: f64,
+}
+
 /// Per-frame window and pointer snapshot written by `Window::poll`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,6 +79,58 @@ pub struct FrameState {
     pub scroll_dy: i32,
 }
 
+const SCROLL_RING_CAP: usize = 128;
+const SCROLL_RING_MASK: usize = SCROLL_RING_CAP - 1;
+
+/// Lock-free SPSC ring buffer for scroll events (Thread 0 produces, app thread drains).
+/// Reserves the final slot for terminal (`Ended`/`MomentumEnded`) events so a gesture end
+/// is never dropped even if the app stalls.
+pub(crate) struct ScrollRing {
+    buf: [UnsafeCell<ScrollEvent>; SCROLL_RING_CAP],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+unsafe impl Sync for ScrollRing {}
+
+impl ScrollRing {
+    pub fn new() -> Self {
+        Self {
+            buf: std::array::from_fn(|_| UnsafeCell::new(ScrollEvent::default())),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn push(&self, ev: ScrollEvent) {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let len = tail.wrapping_sub(head);
+        let is_ended = matches!(ev.phase, ScrollPhase::Ended | ScrollPhase::MomentumEnded);
+        let limit = if is_ended { SCROLL_RING_CAP } else { SCROLL_RING_CAP - 1 };
+        if len >= limit {
+            return;
+        }
+        unsafe {
+            *self.buf[tail & SCROLL_RING_MASK].get() = ev;
+        }
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn drain(&self, out: &mut Vec<ScrollEvent>) {
+        let mut head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        while head != tail {
+            let ev = unsafe { *self.buf[head & SCROLL_RING_MASK].get() };
+            out.push(ev);
+            head = head.wrapping_add(1);
+        }
+        self.head.store(head, Ordering::Release);
+    }
+}
+
 /// Lock-free shared state written by Thread 0 and drained by the app thread.
 pub(crate) struct SharedState {
     pub open: AtomicBool,
@@ -66,6 +144,7 @@ pub(crate) struct SharedState {
     pub mouse_pressed: AtomicU32,
     pub scroll_dx: AtomicI32,
     pub scroll_dy: AtomicI32,
+    pub scroll_events: ScrollRing,
     pub key_down: [AtomicU64; 4],
     pub key_pressed: [AtomicU64; 4],
     pub key_released: [AtomicU64; 4],
@@ -89,6 +168,7 @@ impl SharedState {
             mouse_pressed: AtomicU32::new(0),
             scroll_dx: AtomicI32::new(0),
             scroll_dy: AtomicI32::new(0),
+            scroll_events: ScrollRing::new(),
             key_down: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -154,13 +234,16 @@ impl SharedState {
     }
 
     #[inline]
-    pub fn add_scroll(&self, dx: i32, dy: i32) {
+    pub fn push_scroll_event(&self, ev: ScrollEvent) {
+        let dx = ev.delta_x.round() as i32;
+        let dy = ev.delta_y.round() as i32;
         if dx != 0 {
             self.scroll_dx.fetch_add(dx, Ordering::Relaxed);
         }
         if dy != 0 {
             self.scroll_dy.fetch_add(dy, Ordering::Relaxed);
         }
+        self.scroll_events.push(ev);
         self.bump_event();
     }
 
@@ -226,6 +309,7 @@ pub struct Window {
     key_pressed: [u64; 4],
     key_released: [u64; 4],
     pressed_list: Vec<i32>,
+    scroll_events: Vec<ScrollEvent>,
     last_event_seq: u32,
 }
 
@@ -258,6 +342,7 @@ impl Window {
             key_pressed: [0; 4],
             key_released: [0; 4],
             pressed_list: Vec::new(),
+            scroll_events: Vec::new(),
             last_event_seq: 0,
         }
     }
@@ -278,6 +363,8 @@ impl Window {
         let mouse_pressed = shared.mouse_pressed.swap(0, Ordering::Relaxed) as i32;
         let scroll_dx = shared.scroll_dx.swap(0, Ordering::Relaxed);
         let scroll_dy = shared.scroll_dy.swap(0, Ordering::Relaxed);
+        self.scroll_events.clear();
+        shared.scroll_events.drain(&mut self.scroll_events);
 
         self.pressed_list.clear();
         for i in 0..4 {
@@ -359,9 +446,65 @@ impl Window {
     }
 
     #[inline]
+    pub fn scroll_events(&self) -> &[ScrollEvent] {
+        &self.scroll_events
+    }
+
+    #[inline]
     pub fn close(&mut self) {
         self.inner.shared().open.store(false, Ordering::Relaxed);
         self.state.open = 0;
         self.inner.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_ring_wrap_and_reserved_end_slot() {
+        let ring = ScrollRing::new();
+        let mut out = Vec::new();
+
+        // Fill past capacity with non-terminal events; last slot stays reserved.
+        for i in 0..200 {
+            ring.push(ScrollEvent {
+                delta_x: 0.0,
+                delta_y: i as f32,
+                phase: ScrollPhase::Changed,
+                precise: 1,
+                timestamp: i as f64,
+            });
+        }
+        // Terminal event still fits in the reserved 128th slot.
+        ring.push(ScrollEvent {
+            delta_x: 0.0,
+            delta_y: 0.0,
+            phase: ScrollPhase::Ended,
+            precise: 1,
+            timestamp: 999.0,
+        });
+
+        ring.drain(&mut out);
+        assert_eq!(out.len(), SCROLL_RING_CAP);
+        assert_eq!(out[0].delta_y, 0.0);
+        assert_eq!(out[SCROLL_RING_CAP - 2].delta_y, (SCROLL_RING_CAP - 2) as f32);
+        assert_eq!(out[SCROLL_RING_CAP - 1].phase, ScrollPhase::Ended);
+
+        // Drain again after wrap-around.
+        out.clear();
+        for i in 0..10 {
+            ring.push(ScrollEvent {
+                delta_x: 0.0,
+                delta_y: (i + 1) as f32,
+                phase: ScrollPhase::None,
+                precise: 0,
+                timestamp: i as f64,
+            });
+        }
+        ring.drain(&mut out);
+        assert_eq!(out.len(), 10);
+        assert_eq!(out[9].delta_y, 10.0);
     }
 }

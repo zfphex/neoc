@@ -4,7 +4,7 @@
 
 #[cfg(feature = "window")]
 mod imp {
-    use neowin::{FrameState, Rect, Window};
+    use neowin::{FrameState, Rect, ScrollEvent, Window};
 
     #[inline(always)]
     fn as_win<'a>(handle: i64) -> Option<&'a mut Window> {
@@ -70,6 +70,21 @@ mod imp {
                     unsafe { out_len.write(keys.len() as i64); }
                 }
                 keys.as_ptr()
+            } else {
+                if !out_len.is_null() {
+                    unsafe { out_len.write(0); }
+                }
+                std::ptr::null()
+            }
+        }
+
+        fn neowin_scroll_events(handle: i64, out_len: *mut i64) -> *const ScrollEvent {
+            if let Some(w) = as_win(handle) {
+                let evs = w.scroll_events();
+                if !out_len.is_null() {
+                    unsafe { out_len.write(evs.len() as i64); }
+                }
+                evs.as_ptr()
             } else {
                 if !out_len.is_null() {
                     unsafe { out_len.write(0); }

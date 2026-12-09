@@ -12,6 +12,23 @@ struct DamageRect:
     w: i32 = 0
     h: i32 = 0
 
+enum ScrollPhase: i32:
+    None = 0
+    Began = 1
+    Changed = 2
+    Ended = 3
+    MomentumBegan = 4
+    MomentumChanged = 5
+    MomentumEnded = 6
+
+@repr(c)
+struct ScrollEvent:
+    delta_x: f32 = 0.0
+    delta_y: f32 = 0.0
+    phase: ScrollPhase = ScrollPhase.None
+    precise: i32 = 0
+    timestamp: f64 = 0.0
+
 @repr(c)
 struct FrameInput:
     open: i32 = 0
@@ -125,6 +142,7 @@ extern:
     fn neowin_poll(handle: i64, out: Ptr[FrameInput])
     fn neowin_key_state(handle: i64, key: i32, kind: i32) -> i32
     fn neowin_pressed_keys(handle: i64, out_len: Ptr[i64]) -> Ptr[KeyCode]
+    fn neowin_scroll_events(handle: i64, out_len: Ptr[i64]) -> Ptr[ScrollEvent]
     fn neowin_framebuffer(handle: i64) -> Ptr[u32]
     fn neowin_present(handle: i64, rects_ptr: Ptr[DamageRect], count: i64)
     fn neowin_wait(handle: i64, mode: i32, timeout_ms: i32)
@@ -317,6 +335,14 @@ fn pressed_keys(win: Window) -> [KeyCode] from win:
     mut len_buf: [i64, 1] = [0]
     unsafe:
         ptr = neowin_pressed_keys(win.handle, len_buf.as_slice().as_ptr())
+        len = len_buf[0]
+        count: u64 = if len > 0: len as u64 else: 0
+        return slice_from_raw_parts(ptr, count)
+
+fn scroll_events(win: Window) -> [ScrollEvent] from win:
+    mut len_buf: [i64, 1] = [0]
+    unsafe:
+        ptr = neowin_scroll_events(win.handle, len_buf.as_slice().as_ptr())
         len = len_buf[0]
         count: u64 = if len > 0: len as u64 else: 0
         return slice_from_raw_parts(ptr, count)

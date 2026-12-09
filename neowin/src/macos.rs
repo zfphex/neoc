@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crate::{Rect, SharedState};
+use crate::{Rect, ScrollEvent, ScrollPhase, SharedState};
 
 type Id = *mut c_void;
 type Sel = *mut c_void;
@@ -167,6 +167,18 @@ unsafe fn msg0_f64(obj: Id, s: Sel) -> f64 {
 unsafe fn msg0_u16(obj: Id, s: Sel) -> u16 {
     let f: unsafe extern "C" fn(Id, Sel) -> u16 = std::mem::transmute(objc_msgSend as *const c_void);
     f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_usize(obj: Id, s: Sel) -> usize {
+    let f: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg0_bool(obj: Id, s: Sel) -> bool {
+    let f: unsafe extern "C" fn(Id, Sel) -> Bool = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s) != 0
 }
 
 #[inline]
@@ -351,12 +363,39 @@ extern "C" fn on_mmb_up(this: Id, _cmd: Sel, ev: Id) {
     unsafe { if let Some(s) = view_shared(this) { s.set_mouse_button(2, false); } }
 }
 
+const NS_EVENT_PHASE_BEGAN: usize = 1 << 0;
+const NS_EVENT_PHASE_STATIONARY: usize = 1 << 1;
+const NS_EVENT_PHASE_CHANGED: usize = 1 << 2;
+const NS_EVENT_PHASE_ENDED: usize = 1 << 3;
+const NS_EVENT_PHASE_CANCELLED: usize = 1 << 4;
+const NS_EVENT_PHASE_MAY_BEGIN: usize = 1 << 5;
+
 extern "C" fn on_scroll(this: Id, _cmd: Sel, ev: Id) {
+    on_mouse_move(this, _cmd, ev);
     unsafe {
         if let Some(s) = view_shared(this) {
-            let dx = msg0_f64(ev, sel(b"scrollingDeltaX\0")).round() as i32;
-            let dy = msg0_f64(ev, sel(b"scrollingDeltaY\0")).round() as i32;
-            s.add_scroll(dx, dy);
+            let dx = msg0_f64(ev, sel(b"scrollingDeltaX\0")) as f32;
+            let dy = msg0_f64(ev, sel(b"scrollingDeltaY\0")) as f32;
+            let raw_phase = msg0_usize(ev, sel(b"phase\0"));
+            let raw_momentum = msg0_usize(ev, sel(b"momentumPhase\0"));
+            let precise = msg0_bool(ev, sel(b"hasPreciseScrollingDeltas\0"));
+            let timestamp = msg0_f64(ev, sel(b"timestamp\0"));
+            let phase = match (raw_phase, raw_momentum) {
+                (_, NS_EVENT_PHASE_BEGAN) => ScrollPhase::MomentumBegan,
+                (_, NS_EVENT_PHASE_CHANGED) => ScrollPhase::MomentumChanged,
+                (_, NS_EVENT_PHASE_ENDED) | (_, NS_EVENT_PHASE_CANCELLED) => ScrollPhase::MomentumEnded,
+                (NS_EVENT_PHASE_BEGAN, _) | (NS_EVENT_PHASE_MAY_BEGIN, _) => ScrollPhase::Began,
+                (NS_EVENT_PHASE_CHANGED, _) | (NS_EVENT_PHASE_STATIONARY, _) => ScrollPhase::Changed,
+                (NS_EVENT_PHASE_ENDED, _) | (NS_EVENT_PHASE_CANCELLED, _) => ScrollPhase::Ended,
+                _ => ScrollPhase::None,
+            };
+            s.push_scroll_event(ScrollEvent {
+                delta_x: dx,
+                delta_y: dy,
+                phase,
+                precise: i32::from(precise),
+                timestamp,
+            });
         }
     }
 }

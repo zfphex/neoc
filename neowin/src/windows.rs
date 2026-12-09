@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
-use crate::{Rect, SharedState};
+use crate::{Rect, ScrollEvent, ScrollPhase, SharedState};
 
 type Hwnd = *mut c_void;
 type Hdc = *mut c_void;
@@ -158,6 +158,7 @@ unsafe extern "system" {
     fn GetClientRect(hwnd: Hwnd, rect: *mut WinRect) -> i32;
     fn AdjustWindowRectEx(rect: *mut WinRect, style: u32, menu: i32, ex_style: u32) -> i32;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    fn GetMessageTime() -> i32;
     fn GetDC(hwnd: Hwnd) -> Hdc;
     fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
     fn ValidateRect(hwnd: Hwnd, rect: *const WinRect) -> i32;
@@ -414,13 +415,27 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
             1
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
-            shared.add_scroll(0, delta / 120);
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+            let ts = unsafe { GetMessageTime() } as u32 as f64 / 1000.0;
+            shared.push_scroll_event(ScrollEvent {
+                delta_x: 0.0,
+                delta_y: delta,
+                phase: ScrollPhase::None,
+                precise: 0,
+                timestamp: ts,
+            });
             0
         }
         WM_MOUSEHWHEEL => {
-            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
-            shared.add_scroll(delta / 120, 0);
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+            let ts = unsafe { GetMessageTime() } as u32 as f64 / 1000.0;
+            shared.push_scroll_event(ScrollEvent {
+                delta_x: delta,
+                delta_y: 0.0,
+                phase: ScrollPhase::None,
+                precise: 0,
+                timestamp: ts,
+            });
             0
         }
         WM_KILLFOCUS => {

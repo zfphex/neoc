@@ -39,6 +39,17 @@ const MAX_DEPTH: i32 = 16
 const MAX_SCROLL_SLOTS: i32 = 32
 const MAX_ANIM_SLOTS: i32 = 256
 
+const SCROLL_E: f64 = 2.718281828459045
+const RUBBER_BAND_STIFFNESS: f32 = 20.0
+const RELEASE_AMPLITUDE: f32 = 0.31
+const RELEASE_PERIOD: f32 = 1.6
+const SCROLL_ENGAGE: f32 = 10.0
+const VELOCITY_TIMEOUT: f32 = 0.1
+const WHEEL_DURATION: f32 = 0.18
+const AUTOSCROLL_DEAD_ZONE: f32 = 15.0
+const AUTOSCROLL_EXPONENT: f64 = 1.5
+const AUTOSCROLL_SPEED: f32 = 1.44
+
 enum FlowDirection:
     Down
     Right
@@ -155,18 +166,43 @@ struct State:
     bounds: Rect = Rect(..default)
     inner: Rect = Rect(..default)
 
+enum ScrollGesture:
+    Idle
+    Active
+    Momentum
+    Bouncing
+
+@inline
+fn scroll_phase_is_momentum(p: ScrollPhase) -> bool:
+    return p == ScrollPhase.MomentumBegan || p == ScrollPhase.MomentumChanged || p == ScrollPhase.MomentumEnded
+
+@inline
+fn scroll_phase_is_ended(p: ScrollPhase) -> bool:
+    return p == ScrollPhase.Ended || p == ScrollPhase.MomentumEnded
+
 struct ScrollState:
     max_scroll: f32 = 0.0
     content_height: f32 = 0.0
     scrolled: bool = false
+    direction: i32 = 0
 
 struct Scroll:
     offset: f32 = 0.0
     stretch: f32 = 0.0
+    velocity: f32 = 0.0
+    gesture: ScrollGesture = ScrollGesture.Idle
+    accumulated: f32 = 0.0
+    pending: f32 = 0.0
+    elapsed: f32 = 0.0
+    initial_stretch: f32 = 0.0
+    initial_velocity: f32 = 0.0
     wheel_start: f32 = 0.0
     wheel_target: f32 = 0.0
     wheel_elapsed: f32 = 1000.0
     wheel_step: f32 = 120.0
+    last_timestamp: f64 = -1.0
+    has_anchor: bool = false
+    anchor_y: f32 = 0.0
     max_scroll: f32 = 0.0
     content_height: f32 = 0.0
     slot: i32 = -1
@@ -174,8 +210,13 @@ struct Scroll:
 fn scroll_jump(mut s: Scroll, offset: f32):
     s.offset = offset.clamp(0.0, max(0.0, s.max_scroll))
     s.stretch = 0.0
+    s.velocity = 0.0
+    s.gesture = ScrollGesture.Idle
+    s.accumulated = 0.0
+    s.pending = 0.0
     s.wheel_target = s.offset
     s.wheel_elapsed = 1000.0
+    s.has_anchor = false
 
 struct BoxProps:
     x: i32 = 0
@@ -203,6 +244,7 @@ struct BoxProps:
     content_align: Align = Align.Start
     content_right: bool = false
     clip: bool = false
+    elastic: bool = true
     depth: u8 = 0
     bg: u32 = 0
     fg: u32 = 0
@@ -455,6 +497,8 @@ struct Ui:
     prev_mouse_down: bool = false
     mouse_pressed: bool = false
     mouse_released: bool = false
+    middle_down: bool = false
+    middle_pressed: bool = false
     drag_start_x: f32 = -10000.0
     drag_start_y: f32 = -10000.0
     has_drag_start: bool = false
@@ -463,6 +507,7 @@ struct Ui:
     last_click_y: f32 = -10000.0
     double_click_active: bool = false
     scroll_dy: i32 = 0
+    scroll_events: Vec[ScrollEvent]
     last: State = State(..default)
     last_scroll: ScrollState = ScrollState(..default)
     scroll_max: [f32, 32]
@@ -510,6 +555,7 @@ fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         win_fb_h: win_h,
         win_scale: 1,
         last_time: now,
+        scroll_events: Vec[ScrollEvent](),
         scroll_max: scroll_max,
         scroll_content_h: scroll_content_h,
         anims: anims,
@@ -683,7 +729,12 @@ fn ui_begin(mut ui: Ui, win_w: i32, win_h: i32, mx: f32, my: f32, m_down: bool, 
     ui.mouse_y = my
     ui.mouse_down = m_down
     ui.mouse_pressed = m_pressed
+    ui.middle_down = false
+    ui.middle_pressed = false
     ui.scroll_dy = s_dy
+    ui.scroll_events.clear()
+    if ui.window.handle == 0 && s_dy != 0:
+        ui.scroll_events.push(ScrollEvent(delta_x: 0.0, delta_y: s_dy as f32, phase: ScrollPhase.None, precise: 0, timestamp: now))
 
     if m_pressed:
         ui.drag_start_x = mx
@@ -716,6 +767,15 @@ fn begin_frame_from_window(mut ui: Ui):
     if fi.scaled_w != ui.cache.width || fi.scaled_h != ui.cache.height:
         ui.cache.force_full = true
     ui_begin(ui, fi.width, fi.height, fi.mouse_x as f32, fi.mouse_y as f32, (fi.mouse_down & 1) != 0, (fi.mouse_pressed & 1) != 0, fi.scroll_dy, dt, now)
+    ui.middle_down = (fi.mouse_down & 4) != 0
+    ui.middle_pressed = (fi.mouse_pressed & 4) != 0
+    evs = ui.window.scroll_events()
+    ev_len = evs.len as i32
+    loop i in 0..ev_len:
+        ui.scroll_events.push(evs[i])
+    if ev_len > 0 || ui.middle_down || ui.middle_pressed:
+        ui.input_dirty = true
+        ui.prev_had_action = true
     ui.frame_begun = true
 
 @inline
@@ -1141,7 +1201,15 @@ fn pop(mut ui: Ui):
         if s_slot >= 0 && s_slot < MAX_SCROLL_SLOTS:
             ui.scroll_max[s_slot] = max_s
             ui.scroll_content_h[s_slot] = fitted_hf
-        ui.last_scroll = ScrollState(max_scroll: max_s, content_height: fitted_hf, scrolled: ui.scroll_dy != 0 && st.hovered)
+        ev_cnt = ui.scroll_events.len as i32
+        mut dir: i32 = 0
+        if st.hovered && ev_cnt > 0:
+            last_dy = ui.scroll_events[ev_cnt - 1].delta_y
+            if last_dy > 0.0:
+                dir = 1
+            else if last_dy < 0.0:
+                dir = -1
+        ui.last_scroll = ScrollState(max_scroll: max_s, content_height: fitted_hf, scrolled: ev_cnt > 0 && st.hovered, direction: dir)
 
     if ui.depth > 0 && ui.frames[d].advances_parent:
         parent_gap = ui.frames[ui.depth - 1].gap
@@ -1294,7 +1362,7 @@ fn clipped(mut ui: Ui, r: Rect) -> i32:
     ui.depth += 1
     return -1
 
-fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect):
+fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
     if s.slot < 0 && ui.scroll_slot_count < MAX_SCROLL_SLOTS:
         s.slot = ui.scroll_slot_count
         ui.scroll_slot_count += 1
@@ -1303,36 +1371,153 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect):
         s.content_height = ui.scroll_content_h[s.slot]
 
     max_s = max(0.0, s.max_scroll)
-    if ui.scroll_dy != 0 && point_in_clipped(ui, ui.mouse_x, ui.mouse_y, bounds):
-        delta = -(ui.scroll_dy as f32) * s.wheel_step
-        base = if s.wheel_elapsed < 0.15: s.wheel_target else: s.offset
-        s.wheel_target = (base + delta).clamp(0.0, max_s)
-        s.wheel_start = s.offset
-        s.wheel_elapsed = 0.0
+    if bounds.w <= 0 || bounds.h <= 0:
+        return
 
-    if s.wheel_elapsed < 0.15:
-        s.wheel_elapsed += min(ui.dt, 0.05)
-        t = (s.wheel_elapsed / 0.15).clamp(0.0, 1.0)
-        inv = t - 1.0
-        ease = 1.0 + inv * inv * inv
-        s.offset = s.wheel_start + (s.wheel_target - s.wheel_start) * ease
-        if s.wheel_elapsed < 0.15:
-            ui.animating = true
+    dt = min(ui.dt, 1.0 / 30.0)
+    is_hovered = point_in_clipped(ui, ui.mouse_x, ui.mouse_y, bounds)
+
+    # Middle-click drag autoscroll
+    if is_hovered && ui.middle_pressed:
+        s.has_anchor = true
+        s.anchor_y = ui.mouse_y
+    if !ui.middle_down:
+        s.has_anchor = false
+    else if s.has_anchor:
+        dist = ui.mouse_y - s.anchor_y
+        adist = abs(dist)
+        if adist > AUTOSCROLL_DEAD_ZONE:
+            speed = (pow(adist as f64, AUTOSCROLL_EXPONENT) as f32) * AUTOSCROLL_SPEED
+            dir: f32 = if dist > 0.0: 1.0 else: -1.0
+            s.offset = (s.offset + speed * dir * dt).clamp(0.0, max_s)
+            s.wheel_target = s.offset
+            s.wheel_elapsed = 1000.0
+        ui.animating = true
+
+    ev_len = ui.scroll_events.len as i32
+    if !elastic:
+        if is_hovered:
+            loop i in 0..ev_len:
+                ev = ui.scroll_events[i]
+                step = if ev.precise != 0: 1.0 else: s.wheel_step
+                s.offset -= ev.delta_y * step
+        s.offset = s.offset.clamp(0.0, max_s)
+        s.stretch = 0.0
+        return
+
+    loop i in 0..ev_len:
+        ev = ui.scroll_events[i]
+        if !is_hovered:
+            if (s.gesture == ScrollGesture.Active || s.gesture == ScrollGesture.Momentum) && scroll_phase_is_ended(ev.phase):
+                if s.stretch == 0.0:
+                    s.gesture = ScrollGesture.Idle
+                    s.accumulated = 0.0
+                    s.pending = 0.0
+                else:
+                    s.gesture = ScrollGesture.Bouncing
+                    s.elapsed = 0.0
+                    s.initial_stretch = s.stretch
+                    s.initial_velocity = s.velocity
+            continue
+
+        # Fingers back on the trackpad take over immediately; drop stale momentum.
+        if s.gesture == ScrollGesture.Active && scroll_phase_is_momentum(ev.phase):
+            continue
+
+        mut delta = -ev.delta_y
+        if ev.precise == 0:
+            delta *= s.wheel_step
+
+        if !scroll_phase_is_ended(ev.phase):
+            gap = if s.last_timestamp >= 0.0: (ev.timestamp - s.last_timestamp) as f32 else: 1000.0
+            s.velocity = if gap > 0.0 && gap < VELOCITY_TIMEOUT: delta / gap else: 0.0
+            s.last_timestamp = ev.timestamp
+
+        if ev.phase == ScrollPhase.Began:
+            s.gesture = ScrollGesture.Active
+            s.velocity = 0.0
+            s.pending = 0.0
+        else if ev.phase == ScrollPhase.MomentumBegan:
+            if s.gesture != ScrollGesture.Bouncing:
+                s.gesture = ScrollGesture.Momentum
+
+        # Discrete wheel notch: Chrome impulse ease-out smooth scroll (no rubber-band).
+        if ev.phase == ScrollPhase.None:
+            base = if s.wheel_elapsed < WHEEL_DURATION: s.wheel_target else: s.offset
+            s.wheel_target = (base + delta).clamp(0.0, max_s)
+            s.wheel_start = s.offset
+            s.wheel_elapsed = 0.0
+            continue
+
+        # Scrolling back toward content closes rubber-band stretch 1:1 with the finger.
+        if s.stretch != 0.0 && ((delta > 0.0 && s.stretch < 0.0) || (delta < 0.0 && s.stretch > 0.0)):
+            d_sign: f32 = if delta > 0.0: 1.0 else: -1.0
+            closed = min(abs(delta), abs(s.stretch)) * d_sign
+            s.stretch += closed
+            s.accumulated = s.stretch * RUBBER_BAND_STIFFNESS
+            delta -= closed
+
+        want = s.offset + delta
+        s.offset = want.clamp(0.0, max_s)
+        s.wheel_target = s.offset
+        s.wheel_elapsed = 1000.0
+        unused = want - s.offset
+
+        stretching = s.gesture == ScrollGesture.Active || s.gesture == ScrollGesture.Momentum
+        if unused != 0.0 && stretching:
+            if s.stretch != 0.0 || abs(unused + s.pending) >= SCROLL_ENGAGE:
+                s.accumulated += unused + s.pending
+                s.pending = 0.0
+                s.stretch = s.accumulated / RUBBER_BAND_STIFFNESS
+            else:
+                s.pending += unused
+
+        ended = stretching && (scroll_phase_is_ended(ev.phase) || (s.gesture == ScrollGesture.Momentum && s.stretch != 0.0))
+        if ended:
+            if s.stretch == 0.0:
+                s.gesture = ScrollGesture.Idle
+                s.accumulated = 0.0
+                s.pending = 0.0
+            else:
+                s.gesture = ScrollGesture.Bouncing
+                s.elapsed = 0.0
+                s.initial_stretch = s.stretch
+                s.initial_velocity = s.velocity
+
+    if s.gesture == ScrollGesture.Bouncing:
+        s.elapsed += dt
+        decay = pow(SCROLL_E, ((-s.elapsed * RUBBER_BAND_STIFFNESS / RELEASE_PERIOD) as f64)) as f32
+        s.stretch = (s.initial_stretch + s.initial_velocity * s.elapsed * RELEASE_AMPLITUDE) * decay
+        if abs(s.stretch) < 1.0:
+            s.stretch = 0.0
+            s.accumulated = 0.0
+            s.gesture = ScrollGesture.Idle
+        else:
+            s.accumulated = s.stretch * RUBBER_BAND_STIFFNESS
+
+    if s.wheel_elapsed < WHEEL_DURATION:
+        s.wheel_elapsed += dt
+        t = min(s.wheel_elapsed / WHEEL_DURATION, 1.0)
+        inv = 1.0 - t
+        progress = 1.0 - inv * inv * inv * inv
+        s.offset = s.wheel_start + (s.wheel_target - s.wheel_start) * progress
 
     s.offset = s.offset.clamp(0.0, max_s)
+    if s.gesture != ScrollGesture.Idle || s.wheel_elapsed < WHEEL_DURATION:
+        ui.animating = true
 
 fn scroll(mut ui: Ui, mut s: Scroll) -> i32:
     set ..BoxProps as style
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
     view_b = if has_bounds: style.bounds else: current_frame_bounds(ui)
-    scroll_step(ui, s, view_b)
+    scroll_step(ui, s, view_b, style.elastic)
     return push_container(ui, FlowDirection.Down, style, true, true, round_i32(s.offset + s.stretch), s.slot)
 
 fn flow_scroll(mut ui: Ui, mut s: Scroll) -> i32:
     set ..BoxProps as style
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
     view_b = if has_bounds: style.bounds else: current_frame_bounds(ui)
-    scroll_step(ui, s, view_b)
+    scroll_step(ui, s, view_b, style.elastic)
     return push_container(ui, FlowDirection.Down, style, true, true, round_i32(s.offset + s.stretch), s.slot)
 
 fn gap(mut ui: Ui, size: i32):
