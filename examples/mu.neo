@@ -548,6 +548,7 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
             ui.gap(4)
             ui.text("NO DATABASE FOUND").font_size(12.0).fg(TEXT_MUTED)
         return
+    mut track_clicked = false
     with ui.flow_down().bounds(bounds).padtb(12).padlr(36):
         ui.text(artists.name[a_idx]).fg(TEXT).font_size(42.0)
         ui.gap(4)
@@ -588,7 +589,6 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                                 sid = s_start + si
                                 is_play = app.has_playing_song && app.playing_song == sid
                                 is_sel = app.has_selected_song && app.selected_song == sid
-                                rbg = if is_play || is_sel: ROW_SELECTED else: 0
 
                                 with ui.flow_right()
                                     .fillw()
@@ -596,15 +596,18 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                                     .rad(12)
                                     .padlr(12)
                                     .gap(12)
-                                    .bg(rbg)
                                     .hover(ROW_HOVER)
+                                    .selected(ROW_SELECTED)
+                                    .is_selected(is_play || is_sel)
                                     .children_center():
                                     ui.text(songs.track_str[sid]).font_size(16.0).fg(if is_play: ACCENT else: TEXT_MUTED)
                                     ui.text(songs.title[sid]).font_size(16.0).fg(if is_play: TEXT else: TEXT_SECONDARY)
                                     ui.text(songs.dur_str[sid]).font_size(16.0).fg(TEXT_MUTED).fillw().content_right()
                                 if ui.last.double_clicked:
+                                    track_clicked = true
                                     play_song(app, queue, artists, songs, sid)
                                 else if ui.last.clicked:
+                                    track_clicked = true
                                     if app.has_selected_song && app.selected_song == sid:
                                         play_song(app, queue, artists, songs, sid)
                                     else:
@@ -623,6 +626,8 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                     else:
                         ui.gap(49)
                     cur_y += 49
+    if ui.mouse_pressed && !track_clicked:
+        app.has_selected_song = false
 
 fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], songs: Table[Song], bounds: Rect):
     with ui.flow_down().bounds(bounds).padlr(36).padtb(12):
@@ -989,6 +994,8 @@ fn main():
 
                 body_r, con_r = right_r.split_v(-84)
 
+                if app.selected_mode != Mode.Library:
+                    app.has_selected_song = false
                 match app.selected_mode:
                     Mode.Library: draw_library(ui, app, queue, artists, albums, songs, body_r)
                     Mode.Queue: draw_queue(ui, app, queue, artists, songs, body_r)
