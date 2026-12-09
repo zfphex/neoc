@@ -5,6 +5,20 @@
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
+
+static PROGRAM_ARGS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Sets the program's CLI arguments (used by `neoc run` before invoking JIT `main`).
+/// In standalone AOT binaries this is never called and `std::env::args()` is used directly.
+pub fn set_program_args(args: Vec<String>) {
+    let _ = PROGRAM_ARGS.set(args);
+}
+
+#[inline]
+fn program_args() -> &'static [String] {
+    PROGRAM_ARGS.get_or_init(|| std::env::args().collect())
+}
 
 const ERR_NOT_FOUND: i64 = -1;
 const ERR_PERMISSION: i64 = -2;
@@ -115,6 +129,25 @@ crate::export_rt! {
             return -1;
         };
         let bytes = val.as_bytes();
+        if !dst_ptr.is_null() && dst_cap > 0 {
+            let n = bytes.len().min(dst_cap as usize);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, n);
+            }
+        }
+        bytes.len() as i64
+    }
+
+    fn neolang_args_count() -> i64 {
+        program_args().len() as i64
+    }
+
+    fn neolang_args_get(idx: i64, dst_ptr: *mut u8, dst_cap: u64) -> i64 {
+        let args = program_args();
+        if idx < 0 || (idx as usize) >= args.len() {
+            return -1;
+        }
+        let bytes = args[idx as usize].as_bytes();
         if !dst_ptr.is_null() && dst_cap > 0 {
             let n = bytes.len().min(dst_cap as usize);
             unsafe {

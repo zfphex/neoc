@@ -582,3 +582,200 @@ impl Drop for PlatformStream {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// AudioToolbox (ExtAudioFile) audio file decoder
+// ---------------------------------------------------------------------------
+
+const K_EXT_AUDIO_FILE_PROPERTY_FILE_DATA_FORMAT: u32 = four_cc(b"ffmt");
+const K_EXT_AUDIO_FILE_PROPERTY_CLIENT_DATA_FORMAT: u32 = four_cc(b"cfmt");
+const K_EXT_AUDIO_FILE_PROPERTY_FILE_LENGTH_FRAMES: u32 = four_cc(b"#frm");
+
+#[link(name = "AudioToolbox", kind = "framework")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFURLCreateFromFileSystemRepresentation(
+        allocator: *const c_void,
+        buffer: *const u8,
+        buf_len: isize,
+        is_directory: u8,
+    ) -> *const c_void;
+    fn ExtAudioFileOpenURL(
+        in_file_url: *const c_void,
+        out_ext_audio_file: *mut *mut c_void,
+    ) -> OSStatus;
+    fn ExtAudioFileGetProperty(
+        in_ext_audio_file: *mut c_void,
+        in_property_id: u32,
+        io_property_data_size: *mut u32,
+        out_property_data: *mut c_void,
+    ) -> OSStatus;
+    fn ExtAudioFileSetProperty(
+        in_ext_audio_file: *mut c_void,
+        in_property_id: u32,
+        in_property_data_size: u32,
+        in_property_data: *const c_void,
+    ) -> OSStatus;
+    fn ExtAudioFileRead(
+        in_ext_audio_file: *mut c_void,
+        io_number_frames: *mut u32,
+        io_data: *mut AudioBufferList,
+    ) -> OSStatus;
+    fn ExtAudioFileSeek(in_ext_audio_file: *mut c_void, in_frame_offset: i64) -> OSStatus;
+    fn ExtAudioFileDispose(in_ext_audio_file: *mut c_void) -> OSStatus;
+}
+
+pub(crate) struct PlatformDecoder {
+    file: *mut c_void,
+    sample_rate: u32,
+    channels: u32,
+    duration_secs: Option<f64>,
+}
+
+unsafe impl Send for PlatformDecoder {}
+
+impl PlatformDecoder {
+    pub fn open(path: &std::path::Path) -> Result<Self, String> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return Err("Empty path".into());
+        }
+
+        unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                0,
+            );
+            if url.is_null() {
+                return Err("CFURLCreateFromFileSystemRepresentation failed".into());
+            }
+
+            let mut file: *mut c_void = std::ptr::null_mut();
+            let status = ExtAudioFileOpenURL(url, &mut file);
+            CFRelease(url);
+            if status != 0 || file.is_null() {
+                return Err(format!("ExtAudioFileOpenURL failed: {}", status));
+            }
+
+            let mut file_asbd: AudioStreamBasicDescription = std::mem::zeroed();
+            let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+            let status = ExtAudioFileGetProperty(
+                file,
+                K_EXT_AUDIO_FILE_PROPERTY_FILE_DATA_FORMAT,
+                &mut size,
+                &mut file_asbd as *mut _ as *mut c_void,
+            );
+            if status != 0 || file_asbd.sample_rate <= 0.0 || file_asbd.channels_per_frame == 0 {
+                ExtAudioFileDispose(file);
+                return Err(format!("ExtAudioFileGetProperty(ffmt) failed: {}", status));
+            }
+
+            let sample_rate = file_asbd.sample_rate.round().max(1.0) as u32;
+            let channels = file_asbd.channels_per_frame.max(1);
+
+            let mut total_frames: i64 = 0;
+            let mut frames_size = std::mem::size_of::<i64>() as u32;
+            let duration_secs = if ExtAudioFileGetProperty(
+                file,
+                K_EXT_AUDIO_FILE_PROPERTY_FILE_LENGTH_FRAMES,
+                &mut frames_size,
+                &mut total_frames as *mut _ as *mut c_void,
+            ) == 0
+                && total_frames > 0
+            {
+                Some(total_frames as f64 / file_asbd.sample_rate)
+            } else {
+                None
+            };
+
+            let bytes_per_frame = channels * 4;
+            let client_asbd = AudioStreamBasicDescription {
+                sample_rate: sample_rate as f64,
+                format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+                format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                bytes_per_packet: bytes_per_frame,
+                frames_per_packet: 1,
+                bytes_per_frame,
+                channels_per_frame: channels,
+                bits_per_channel: 32,
+                reserved: 0,
+            };
+            let status = ExtAudioFileSetProperty(
+                file,
+                K_EXT_AUDIO_FILE_PROPERTY_CLIENT_DATA_FORMAT,
+                std::mem::size_of::<AudioStreamBasicDescription>() as u32,
+                &client_asbd as *const _ as *const c_void,
+            );
+            if status != 0 {
+                ExtAudioFileDispose(file);
+                return Err(format!("ExtAudioFileSetProperty(cfmt) failed: {}", status));
+            }
+
+            Ok(Self {
+                file,
+                sample_rate,
+                channels,
+                duration_secs,
+            })
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.duration_secs
+    }
+
+    pub fn read(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels as usize;
+        let max_frames = out.len() / ch;
+        if max_frames == 0 {
+            return 0;
+        }
+
+        let mut total_frames = 0usize;
+        unsafe {
+            while total_frames < max_frames {
+                let rem_frames = max_frames - total_frames;
+                let mut io_frames = rem_frames as u32;
+                let mut abl = AudioBufferList {
+                    number_buffers: 1,
+                    buffers: [AudioBuffer {
+                        number_channels: self.channels,
+                        data_byte_size: (rem_frames * ch * 4) as u32,
+                        data: out.as_mut_ptr().add(total_frames * ch) as *mut c_void,
+                    }],
+                };
+                let status = ExtAudioFileRead(self.file, &mut io_frames, &mut abl);
+                if status != 0 || io_frames == 0 {
+                    break;
+                }
+                total_frames += io_frames as usize;
+            }
+        }
+        total_frames * ch
+    }
+
+    pub fn seek(&mut self, seconds: f64) -> bool {
+        let frame = (seconds.max(0.0) * self.sample_rate as f64).round() as i64;
+        unsafe { ExtAudioFileSeek(self.file, frame) == 0 }
+    }
+}
+
+impl Drop for PlatformDecoder {
+    fn drop(&mut self) {
+        unsafe {
+            ExtAudioFileDispose(self.file);
+        }
+    }
+}

@@ -32,6 +32,7 @@ fn main() {
         return;
     }
     let mut file_path: Option<String> = None;
+    let mut prog_args: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
     let mut format_override: Option<String> = None;
     let mut runtime_lib_override: Option<String> = None;
@@ -88,11 +89,16 @@ fn main() {
             runtime_lib_override = Some(rt.to_string());
         } else if let Some(f) = a.strip_prefix("--fn=") {
             fn_filter = Some(f.to_string());
+        } else if a == "--" {
+            prog_args.extend(args[i + 1..].iter().cloned());
+            break;
         } else if a == "-o" && i + 1 < args.len() {
             i += 1;
             out_path = Some(args[i].clone());
         } else if file_path.is_none() {
             file_path = Some(a.to_string());
+        } else {
+            prog_args.push(a.to_string());
         }
         i += 1;
     }
@@ -129,6 +135,10 @@ fn main() {
                 eprintln!("error: no `fn main` found");
                 process::exit(1);
             });
+            let mut full_args = Vec::with_capacity(1 + prog_args.len());
+            full_args.push(path.clone());
+            full_args.extend(prog_args);
+            neort::file::set_program_args(full_args);
             let jit = JitMemory::from_code(&prog.linked.code).unwrap_or_else(|e| {
                 eprintln!("jit error: {e}");
                 process::exit(1);

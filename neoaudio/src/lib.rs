@@ -479,6 +479,51 @@ impl Drop for AudioOutput {
     }
 }
 
+/// Streaming OS-native audio file decoder producing interleaved `f32` PCM samples.
+///
+/// Uses Windows Media Foundation (`IMFSourceReader`) on Windows and AudioToolbox
+/// (`ExtAudioFile`) on macOS. Supports MP3, AAC/M4A, FLAC, and WAV natively on both.
+pub struct AudioDecoder {
+    inner: platform::PlatformDecoder,
+}
+
+impl AudioDecoder {
+    /// Opens an audio file for streaming decode to interleaved `f32` samples.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let inner = platform::PlatformDecoder::open(path.as_ref())?;
+        Ok(Self { inner })
+    }
+
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    #[inline]
+    pub fn channels(&self) -> u32 {
+        self.inner.channels()
+    }
+
+    /// Total duration in seconds, if reported by the container/codec.
+    #[inline]
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.inner.duration_secs()
+    }
+
+    /// Decodes interleaved `f32` samples into `out`, returning the number of samples written.
+    /// Returns `0` at end of stream.
+    #[inline]
+    pub fn read(&mut self, out: &mut [f32]) -> usize {
+        self.inner.read(out)
+    }
+
+    /// Seeks to `seconds` from the start of the stream.
+    #[inline]
+    pub fn seek(&mut self, seconds: f64) -> bool {
+        self.inner.seek(seconds)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +558,76 @@ mod tests {
         assert_eq!(ring.read_scaled(&mut out, 1.0), 4);
         assert_eq!(&out[..4], &[42.0, 43.0, 44.0, 45.0]);
         assert_eq!(&out[4..], &[0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn decode_and_seek_wav() {
+        let sr = 48_000u32;
+        let ch = 2u16;
+        let frames = sr / 2; // 0.5s
+        let data_bytes = frames * (ch as u32) * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&ch.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * (ch as u32) * 2).to_le_bytes());
+        wav.extend_from_slice(&(ch * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = ((i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 16000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let path = std::env::temp_dir().join("neoaudio_decode_test.wav");
+        std::fs::write(&path, &wav).expect("write temp wav");
+
+        let mut dec = AudioDecoder::open(&path).expect("open temp wav");
+        assert_eq!(dec.sample_rate(), sr);
+        assert_eq!(dec.channels(), ch as u32);
+        let dur = dec.duration_secs().expect("duration");
+        assert!((dur - 0.5).abs() < 0.02, "unexpected duration: {dur}");
+
+        let mut total = 0usize;
+        let mut peak = 0.0f32;
+        let mut buf = vec![0.0f32; 4096];
+        loop {
+            let n = dec.read(&mut buf);
+            if n == 0 {
+                break;
+            }
+            for &v in &buf[..n] {
+                peak = peak.max(v.abs());
+            }
+            total += n;
+        }
+        assert_eq!(total, (frames as usize) * (ch as usize));
+        assert!(peak > 0.4 && peak < 0.6, "unexpected peak: {peak}");
+
+        assert!(dec.seek(0.25));
+        let mut after_seek = 0usize;
+        loop {
+            let n = dec.read(&mut buf);
+            if n == 0 {
+                break;
+            }
+            after_seek += n;
+        }
+        let expected = (frames as usize / 2) * (ch as usize);
+        assert!(
+            after_seek.abs_diff(expected) < 2048,
+            "unexpected post-seek sample count: {after_seek} vs {expected}"
+        );
+
+        drop(dec);
+        let _ = std::fs::remove_file(&path);
     }
 }

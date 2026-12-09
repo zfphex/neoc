@@ -10,6 +10,11 @@ struct AudioDeviceList:
 struct AudioOutput:
     handle: i64
 
+@repr(c)
+@drop(audio_decoder_destroy)
+struct AudioDecoder:
+    handle: i64
+
 extern:
     fn neoaudio_device_list_create() -> i64
     fn neoaudio_device_list_destroy(handle: i64)
@@ -34,6 +39,13 @@ extern:
     fn neoaudio_channels(handle: i64) -> u32
     fn neoaudio_played_frames(handle: i64) -> u64
     fn neoaudio_reset_played_frames(handle: i64)
+    fn neoaudio_decoder_open(path_ptr: Ptr[u8], path_len: i64) -> i64
+    fn neoaudio_decoder_destroy(handle: i64)
+    fn neoaudio_decoder_sample_rate(handle: i64) -> u32
+    fn neoaudio_decoder_channels(handle: i64) -> u32
+    fn neoaudio_decoder_duration_secs(handle: i64) -> f64
+    fn neoaudio_decoder_read(handle: i64, ptr: Ptr[f32], len: u64) -> u64
+    fn neoaudio_decoder_seek(handle: i64, seconds: f64) -> i32
 
 fn audio_list_devices() -> AudioDeviceList:
     mut h: i64 = 0
@@ -173,3 +185,42 @@ fn audio_destroy(mut out: AudioOutput):
         unsafe:
             neoaudio_destroy(out.handle)
         out.handle = 0
+
+# Opens an audio file (MP3, AAC/M4A, FLAC, WAV) for streaming decode to interleaved f32 PCM.
+fn AudioDecoder.open(path: str) -> Option[AudioDecoder]:
+    mut h: i64 = 0
+    unsafe:
+        h = neoaudio_decoder_open(path.as_ptr(), path.len as i64)
+    if h == 0:
+        return Option.None
+    return Option.Some(AudioDecoder(handle: h))
+
+fn AudioDecoder.sample_rate(dec: AudioDecoder) -> u32:
+    unsafe:
+        return neoaudio_decoder_sample_rate(dec.handle)
+
+fn AudioDecoder.channels(dec: AudioDecoder) -> u32:
+    unsafe:
+        return neoaudio_decoder_channels(dec.handle)
+
+# Duration in seconds, or -1.0 if unknown.
+fn AudioDecoder.duration_secs(dec: AudioDecoder) -> f64:
+    unsafe:
+        return neoaudio_decoder_duration_secs(dec.handle)
+
+# Decodes interleaved f32 samples into `out`, returning sample count written (0 at EOF).
+fn AudioDecoder.read(mut dec: AudioDecoder, mut out: mut [f32]) -> u64:
+    if out.len == 0:
+        return 0
+    unsafe:
+        return neoaudio_decoder_read(dec.handle, out.as_ptr(), out.len)
+
+fn AudioDecoder.seek(mut dec: AudioDecoder, seconds: f64) -> bool:
+    unsafe:
+        return neoaudio_decoder_seek(dec.handle, seconds) != 0
+
+fn audio_decoder_destroy(mut dec: AudioDecoder):
+    if dec.handle != 0:
+        unsafe:
+            neoaudio_decoder_destroy(dec.handle)
+        dec.handle = 0

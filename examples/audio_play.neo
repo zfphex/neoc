@@ -1,0 +1,107 @@
+# Audio File Decode & Playback Example (std/audio, backed by neoaudio)
+# Run with a file (MP3, AAC/M4A, FLAC, WAV):
+#   neoc run examples/audio_play.neo --profile=native -- path/to/track.flac
+# Or with no argument to play a 1s A-major chord from memory:
+#   neoc run examples/audio_play.neo --profile=native
+
+use audio
+use file
+use math
+
+fn drain(out: AudioOutput):
+    loop out.buffered() > 0:
+        out.wait_writable(16384, 50)
+        if out.buffered() == 0:
+            break
+
+fn play_chord() -> i32:
+    sr: u32 = 48000
+    ch: u32 = 2
+    out = match audio_open_default(sr, ch):
+        Option.Some(o): o
+        Option.None:
+            print("No audio output device available")
+            return 1
+
+    out.set_volume(0.25)
+    print("No file arg provided; playing 1s chord (% Hz, % ch) on %", sr, ch, out.device_name())
+
+    total_frames: u64 = sr as u64
+    chunk_frames: u64 = 1024
+    two_pi: f64 = 6.283185307179586
+    sr_f: f64 = sr as f64
+
+    mut buf = Vec[f32]()
+    buf.resize(chunk_frames * (ch as u64), 0.0)
+
+    mut frame: u64 = 0
+    loop frame < total_frames:
+        rem = total_frames - frame
+        n_frames = if rem < chunk_frames: rem else: chunk_frames
+        n_samples = n_frames * (ch as u64)
+
+        mut dst = buf.as_mut_slice()
+        mut f: u64 = 0
+        loop f < n_frames:
+            cur = frame + f
+            t = (cur as f64) / sr_f
+            fade_in = ((cur as f64) / 1200.0).min(1.0)
+            fade_out = (((total_frames - 1 - cur) as f64) / 2400.0).min(1.0)
+            env = fade_in.min(fade_out)
+            s = ((sin(two_pi * 440.0 * t) + sin(two_pi * 554.37 * t) + sin(two_pi * 659.25 * t)) * (0.25 * env)) as f32
+            idx = f * 2
+            dst[idx] = s
+            dst[idx + 1] = s
+            f += 1
+
+        mut pos: u64 = 0
+        loop pos < n_samples:
+            if out.wait_writable(n_samples - pos, 200):
+                pos += out.write(dst[pos..n_samples])
+
+        frame += n_frames
+
+    drain(out)
+    print("Done. Played % frames.", out.played_frames())
+    return 0
+
+fn main() -> i32:
+    path = match arg(1):
+        Option.Some(p): p
+        Option.None: return play_chord()
+
+    mut dec = match AudioDecoder.open(path.as_str()):
+        Option.Some(d): d
+        Option.None:
+            print("Failed to open audio file: %", path)
+            return 1
+
+    sr = dec.sample_rate()
+    ch = dec.channels()
+    dur = dec.duration_secs()
+
+    out = match audio_open_default(sr, ch):
+        Option.Some(o): o
+        Option.None:
+            print("No audio output device available")
+            return 1
+
+    out.set_volume(0.10)
+    print("Playing % (% Hz, % ch, % s) on %", path, sr, ch, dur, out.device_name())
+
+    mut buf = Vec[f32]()
+    buf.resize((ch as u64) * 2048, 0.0)
+
+    loop true:
+        mut dst = buf.as_mut_slice()
+        n = dec.read(dst)
+        if n == 0:
+            break
+        mut pos: u64 = 0
+        loop pos < n:
+            if out.wait_writable(n - pos, 200):
+                pos += out.write(dst[pos..n])
+
+    drain(out)
+    print("Done. Played % frames.", out.played_frames())
+    return 0

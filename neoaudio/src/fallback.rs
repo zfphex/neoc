@@ -24,3 +24,31 @@ impl PlatformStream {
         None
     }
 }
+
+pub(crate) struct PlatformDecoder;
+
+impl PlatformDecoder {
+    pub fn open(_path: &std::path::Path) -> Result<Self, String> {
+        Err("OS audio decoding is not supported on this platform".into())
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        0
+    }
+
+    pub fn channels(&self) -> u32 {
+        0
+    }
+
+    pub fn duration_secs(&self) -> Option<f64> {
+        None
+    }
+
+    pub fn read(&mut self, _out: &mut [f32]) -> usize {
+        0
+    }
+
+    pub fn seek(&mut self, _seconds: f64) -> bool {
+        false
+    }
+}

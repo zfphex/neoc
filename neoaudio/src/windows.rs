@@ -730,3 +730,341 @@ impl Drop for PlatformStream {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Media Foundation (IMFSourceReader) audio file decoder
+// ---------------------------------------------------------------------------
+
+const MF_VERSION: u32 = (0x0002 << 16) | 0x0070;
+const MFSTARTUP_LITE: u32 = 0x1;
+const MF_SOURCE_READER_ALL_STREAMS: u32 = 0xffff_fffe;
+const MF_SOURCE_READER_FIRST_AUDIO_STREAM: u32 = 0xffff_fffd;
+const MF_SOURCE_READER_MEDIASOURCE: u32 = 0xffff_ffff;
+const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
+const VT_I8: u16 = 20;
+const VT_UI8: u16 = 21;
+
+const GUID_NULL: Guid = Guid::from_u128(0);
+const MF_MT_MAJOR_TYPE: Guid = Guid::from_u128(0x48eba18e_f8c9_4687_bf11_0a74c9f96a8f);
+const MF_MT_SUBTYPE: Guid = Guid::from_u128(0xf7e34c9a_42e8_4714_b74b_cb29d72c35e5);
+const MF_MT_AUDIO_NUM_CHANNELS: Guid = Guid::from_u128(0x37e48bf5_645e_4c5b_89de_ada9e29b696a);
+const MF_MT_AUDIO_SAMPLES_PER_SECOND: Guid =
+    Guid::from_u128(0x5faeeae7_0290_4c31_9e8a_c534f68d9dba);
+const MF_MEDIA_TYPE_AUDIO: Guid = Guid::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
+const MF_AUDIO_FORMAT_FLOAT: Guid = Guid::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const MF_PD_DURATION: Guid = Guid::from_u128(0x6c990d33_bb8e_477a_8598_0d5d96fcd88a);
+
+#[repr(C)]
+struct MfPropVariant {
+    vt: u16,
+    _r1: u16,
+    _r2: u16,
+    _r3: u16,
+    val: u64,
+    #[cfg(target_pointer_width = "64")]
+    _pad: u64,
+}
+
+#[link(name = "mfplat")]
+#[link(name = "mfreadwrite")]
+unsafe extern "system" {
+    fn MFStartup(version: u32, flags: u32) -> i32;
+    fn MFShutdown() -> i32;
+    fn MFCreateMediaType(out_type: *mut *mut c_void) -> i32;
+    fn MFCreateSourceReaderFromURL(
+        url: *const u16,
+        attrs: *mut c_void,
+        out_reader: *mut *mut c_void,
+    ) -> i32;
+}
+
+#[inline]
+unsafe fn com_slot(obj: *mut c_void, slot: usize) -> *const c_void {
+    unsafe { *(*(obj as *const *const *const c_void)).add(slot) }
+}
+
+pub(crate) struct PlatformDecoder {
+    reader: *mut c_void,
+    sample_rate: u32,
+    channels: u32,
+    duration_secs: Option<f64>,
+    pending: Vec<f32>,
+    pending_pos: usize,
+    eof: bool,
+}
+
+unsafe impl Send for PlatformDecoder {}
+
+impl PlatformDecoder {
+    pub fn open(path: &std::path::Path) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStrExt;
+        init_com();
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+            if hr < 0 {
+                return Err(format!("MFStartup failed: 0x{:08x}", hr as u32));
+            }
+
+            let mut reader: *mut c_void = std::ptr::null_mut();
+            let hr = MFCreateSourceReaderFromURL(wide.as_ptr(), std::ptr::null_mut(), &mut reader);
+            if hr < 0 || reader.is_null() {
+                MFShutdown();
+                return Err(format!(
+                    "MFCreateSourceReaderFromURL failed: 0x{:08x}",
+                    hr as u32
+                ));
+            }
+
+            let set_sel: unsafe extern "system" fn(*mut c_void, u32, i32) -> i32 =
+                std::mem::transmute(com_slot(reader, 4));
+            let _ = set_sel(reader, MF_SOURCE_READER_ALL_STREAMS, 0);
+            let hr = set_sel(reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 1);
+            if hr < 0 {
+                com_release(reader);
+                MFShutdown();
+                return Err(format!("No audio stream found: 0x{:08x}", hr as u32));
+            }
+
+            // Request decoded IEEE float PCM output.
+            let mut partial: *mut c_void = std::ptr::null_mut();
+            let hr = MFCreateMediaType(&mut partial);
+            if hr < 0 || partial.is_null() {
+                com_release(reader);
+                MFShutdown();
+                return Err(format!("MFCreateMediaType failed: 0x{:08x}", hr as u32));
+            }
+            let set_guid: unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid) -> i32 =
+                std::mem::transmute(com_slot(partial, 24));
+            let hr1 = set_guid(partial, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO);
+            let hr2 = set_guid(partial, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_FLOAT);
+            let set_mt: unsafe extern "system" fn(*mut c_void, u32, *mut u32, *mut c_void) -> i32 =
+                std::mem::transmute(com_slot(reader, 7));
+            let hr3 = if hr1 >= 0 && hr2 >= 0 {
+                set_mt(
+                    reader,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    std::ptr::null_mut(),
+                    partial,
+                )
+            } else {
+                hr1.min(hr2)
+            };
+            com_release(partial);
+            if hr3 < 0 {
+                com_release(reader);
+                MFShutdown();
+                return Err(format!("SetCurrentMediaType failed: 0x{:08x}", hr3 as u32));
+            }
+
+            // Read back the actual decoded sample rate and channel count.
+            let mut actual: *mut c_void = std::ptr::null_mut();
+            let get_mt: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(com_slot(reader, 6));
+            let hr = get_mt(reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &mut actual);
+            if hr < 0 || actual.is_null() {
+                com_release(reader);
+                MFShutdown();
+                return Err(format!("GetCurrentMediaType failed: 0x{:08x}", hr as u32));
+            }
+            let get_u32: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u32) -> i32 =
+                std::mem::transmute(com_slot(actual, 7));
+            let mut sample_rate = 0u32;
+            let mut channels = 0u32;
+            let hr_sr = get_u32(actual, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &mut sample_rate);
+            let hr_ch = get_u32(actual, &MF_MT_AUDIO_NUM_CHANNELS, &mut channels);
+            com_release(actual);
+            if hr_sr < 0 || hr_ch < 0 || sample_rate == 0 || channels == 0 {
+                com_release(reader);
+                MFShutdown();
+                return Err("Failed to query decoded audio format".into());
+            }
+
+            // Query duration in 100ns units if available.
+            let mut pv: MfPropVariant = std::mem::zeroed();
+            let get_attr: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *const Guid,
+                *mut MfPropVariant,
+            ) -> i32 = std::mem::transmute(com_slot(reader, 12));
+            let duration_secs = if get_attr(
+                reader,
+                MF_SOURCE_READER_MEDIASOURCE,
+                &MF_PD_DURATION,
+                &mut pv,
+            ) >= 0
+            {
+                let d = match pv.vt {
+                    VT_UI8 => Some(pv.val as f64 / 10_000_000.0),
+                    VT_I8 if (pv.val as i64) >= 0 => Some((pv.val as i64) as f64 / 10_000_000.0),
+                    _ => None,
+                };
+                PropVariantClear(&mut pv as *mut MfPropVariant as *mut PropVariant);
+                d
+            } else {
+                None
+            };
+
+            Ok(Self {
+                reader,
+                sample_rate,
+                channels,
+                duration_secs,
+                pending: Vec::new(),
+                pending_pos: 0,
+                eof: false,
+            })
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.duration_secs
+    }
+
+    pub fn read(&mut self, out: &mut [f32]) -> usize {
+        let mut written = 0usize;
+
+        if self.pending_pos < self.pending.len() {
+            let avail = self.pending.len() - self.pending_pos;
+            let n = avail.min(out.len());
+            out[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+            self.pending_pos += n;
+            written += n;
+            if self.pending_pos == self.pending.len() {
+                self.pending.clear();
+                self.pending_pos = 0;
+            }
+        }
+
+        if written == out.len() || self.eof {
+            return written;
+        }
+
+        unsafe {
+            let read_sample: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *mut u32,
+                *mut u32,
+                *mut i64,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(com_slot(self.reader, 9));
+
+            while written < out.len() {
+                let mut flags = 0u32;
+                let mut sample: *mut c_void = std::ptr::null_mut();
+                let hr = read_sample(
+                    self.reader,
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut flags,
+                    std::ptr::null_mut(),
+                    &mut sample,
+                );
+                if hr < 0 {
+                    self.eof = true;
+                    break;
+                }
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
+                    if !sample.is_null() {
+                        com_release(sample);
+                    }
+                    self.eof = true;
+                    break;
+                }
+                if sample.is_null() {
+                    continue;
+                }
+
+                let mut buf: *mut c_void = std::ptr::null_mut();
+                let to_buf: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(com_slot(sample, 41));
+                let hr = to_buf(sample, &mut buf);
+                com_release(sample);
+                if hr < 0 || buf.is_null() {
+                    continue;
+                }
+
+                let lock: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut *mut u8,
+                    *mut u32,
+                    *mut u32,
+                ) -> i32 = std::mem::transmute(com_slot(buf, 3));
+                let unlock: unsafe extern "system" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(com_slot(buf, 4));
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                let mut byte_len = 0u32;
+                if lock(buf, &mut ptr, std::ptr::null_mut(), &mut byte_len) >= 0
+                    && !ptr.is_null()
+                    && byte_len >= 4
+                {
+                    let count = (byte_len as usize) / 4;
+                    let space = out.len() - written;
+                    let direct = count.min(space);
+                    std::ptr::copy_nonoverlapping(
+                        ptr as *const f32,
+                        out.as_mut_ptr().add(written),
+                        direct,
+                    );
+                    written += direct;
+                    if count > direct {
+                        let extra = count - direct;
+                        self.pending.clear();
+                        self.pending.reserve(extra);
+                        std::ptr::copy_nonoverlapping(
+                            (ptr as *const f32).add(direct),
+                            self.pending.as_mut_ptr(),
+                            extra,
+                        );
+                        self.pending.set_len(extra);
+                        self.pending_pos = 0;
+                    }
+                    let _ = unlock(buf);
+                }
+                com_release(buf);
+            }
+        }
+
+        written
+    }
+
+    pub fn seek(&mut self, seconds: f64) -> bool {
+        self.pending.clear();
+        self.pending_pos = 0;
+        self.eof = false;
+        let hns = (seconds.max(0.0) * 10_000_000.0).round() as i64;
+        unsafe {
+            let mut pv: MfPropVariant = std::mem::zeroed();
+            pv.vt = VT_I8;
+            pv.val = hns as u64;
+            let set_pos: unsafe extern "system" fn(
+                *mut c_void,
+                *const Guid,
+                *const MfPropVariant,
+            ) -> i32 = std::mem::transmute(com_slot(self.reader, 8));
+            set_pos(self.reader, &GUID_NULL, &pv) >= 0
+        }
+    }
+}
+
+impl Drop for PlatformDecoder {
+    fn drop(&mut self) {
+        unsafe {
+            com_release(self.reader);
+            MFShutdown();
+        }
+    }
+}

@@ -4,7 +4,7 @@
 
 #[cfg(feature = "audio")]
 mod imp {
-    use neoaudio::{AudioOutput, DeviceInfo};
+    use neoaudio::{AudioDecoder, AudioOutput, DeviceInfo};
 
     #[inline(always)]
     fn as_out<'a>(handle: i64) -> Option<&'a AudioOutput> {
@@ -12,6 +12,24 @@ mod imp {
             None
         } else {
             Some(unsafe { &*(handle as usize as *const AudioOutput) })
+        }
+    }
+
+    #[inline(always)]
+    fn as_dec<'a>(handle: i64) -> Option<&'a AudioDecoder> {
+        if handle == 0 {
+            None
+        } else {
+            Some(unsafe { &*(handle as usize as *const AudioDecoder) })
+        }
+    }
+
+    #[inline(always)]
+    fn as_dec_mut<'a>(handle: i64) -> Option<&'a mut AudioDecoder> {
+        if handle == 0 {
+            None
+        } else {
+            Some(unsafe { &mut *(handle as usize as *mut AudioDecoder) })
         }
     }
 
@@ -184,6 +202,49 @@ mod imp {
             if let Some(out) = as_out(handle) {
                 out.reset_played_frames();
             }
+        }
+
+        fn neoaudio_decoder_open(path_ptr: *const u8, path_len: i64) -> i64 {
+            let Some(path) = (unsafe { opt_str(path_ptr, path_len) }) else {
+                return 0;
+            };
+            match AudioDecoder::open(path) {
+                Ok(dec) => Box::into_raw(Box::new(dec)) as usize as i64,
+                Err(_) => 0,
+            }
+        }
+
+        fn neoaudio_decoder_destroy(handle: i64) {
+            if handle != 0 {
+                drop(unsafe { Box::from_raw(handle as usize as *mut AudioDecoder) });
+            }
+        }
+
+        fn neoaudio_decoder_sample_rate(handle: i64) -> u32 {
+            as_dec(handle).map_or(0, |d| d.sample_rate())
+        }
+
+        fn neoaudio_decoder_channels(handle: i64) -> u32 {
+            as_dec(handle).map_or(0, |d| d.channels())
+        }
+
+        fn neoaudio_decoder_duration_secs(handle: i64) -> f64 {
+            as_dec(handle).and_then(|d| d.duration_secs()).unwrap_or(-1.0)
+        }
+
+        fn neoaudio_decoder_read(handle: i64, ptr: *mut f32, len: u64) -> u64 {
+            let Some(dec) = as_dec_mut(handle) else {
+                return 0;
+            };
+            if ptr.is_null() || len == 0 {
+                return 0;
+            }
+            let out = unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) };
+            dec.read(out) as u64
+        }
+
+        fn neoaudio_decoder_seek(handle: i64, seconds: f64) -> i32 {
+            as_dec_mut(handle).map_or(0, |d| i32::from(d.seek(seconds)))
         }
     }
 }

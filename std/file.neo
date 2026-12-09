@@ -24,6 +24,8 @@ extern:
     fn neolang_file_write(handle: i64, src_ptr: Ptr[u8], src_len: u64) -> i64
     fn neolang_file_exists(path_ptr: Ptr[u8], path_len: i64) -> i32
     fn neolang_env_get(name_ptr: Ptr[u8], name_len: i64, dst_ptr: Ptr[u8], dst_cap: u64) -> i64
+    fn neolang_args_count() -> i64
+    fn neolang_args_get(idx: i64, dst_ptr: Ptr[u8], dst_cap: u64) -> i64
 
 fn file_err(code: i64) -> FileError:
     return match code:
@@ -140,6 +142,26 @@ fn env_var(name: str) -> Option[String]:
         buf.resize(n as u64, 0)
         unsafe:
             neolang_env_get(name.as_ptr(), name.len as i64, buf.as_mut_slice().as_ptr(), n as u64)
+    return match String.from_utf8(buf):
+        Result.Ok(s): Option.Some(s)
+        Result.Err(_): Option.None
+
+fn arg_count() -> i64:
+    unsafe:
+        return neolang_args_count()
+
+fn arg(idx: i64) -> Option[String]:
+    mut dummy: [u8, 1] = [0]
+    mut n: i64 = 0
+    unsafe:
+        n = neolang_args_get(idx, dummy.as_mut_slice().as_ptr(), 0)
+    if n < 0:
+        return Option.None
+    mut buf = Vec[u8]()
+    if n > 0:
+        buf.resize(n as u64, 0)
+        unsafe:
+            neolang_args_get(idx, buf.as_mut_slice().as_ptr(), n as u64)
     return match String.from_utf8(buf):
         Result.Ok(s): Option.Some(s)
         Result.Err(_): Option.None

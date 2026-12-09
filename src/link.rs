@@ -2379,6 +2379,7 @@ pub fn link_macho_static(
         if needs_audio {
             cmd.args(["-framework", "CoreAudio"])
                 .args(["-framework", "AudioUnit"])
+                .args(["-framework", "AudioToolbox"])
                 .args(["-framework", "CoreFoundation"]);
         }
         if needs_gpu {
