@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "neort", "neowin"]
-default-members = [".", "neort", "neowin"]
+members = [".", "neort", "neowin", "neoaudio"]
+default-members = [".", "neort", "neowin", "neoaudio"]
 
 [package]
 name = "neoc"
@@ -18,10 +18,11 @@ jzon = "0.12"
 neort = { path = "neort", default-features = false }
 
 [features]
-default = ["window", "gpu", "font"]
+default = ["window", "gpu", "font", "audio"]
 window = ["neort/window"]
 gpu = ["neort/gpu"]
 font = ["neort/font"]
+audio = ["neort/audio"]
 
 [[bin]]
 name = "ab_bench"

@@ -1369,7 +1369,9 @@ fn interp_call(
         }
 
         let mut vals = vec![0i64; func.value_types.len()];
-        let mut vecs = vec![[0u32; 4]; func.value_types.len()];
+        let mut vecs = vec![[0u32; 8]; func.value_types.len()];
+        let mut next_vals: Vec<i64> = Vec::new();
+        let mut next_vecs: Vec<[u32; 8]> = Vec::new();
         let mut last_rets: Vec<i64> = Vec::new();
         let entry = &func.blocks[0];
         for (i, &p) in func.block_params[entry.params_range()].iter().enumerate() {
@@ -1389,7 +1391,10 @@ fn interp_call(
                     Op::Nop => 0,
                     Op::ConstInt(v) => mask_int(v, inst.ty),
                     Op::ConstFloat(bits) => bits as i64,
-                    Op::Copy(a) => vals[a.0 as usize],
+                    Op::Copy(a) => {
+                        vecs[inst.dst.0 as usize] = vecs[a.0 as usize];
+                        vals[a.0 as usize]
+                    }
                     Op::Add(a, b) => {
                         mask_int(vals[a.0 as usize].wrapping_add(vals[b.0 as usize]), inst.ty)
                     }
@@ -1737,10 +1742,11 @@ fn interp_call(
                     }
                     Op::VLoad { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
-                        let mut lanes = [0u32; 4];
-                        for (k, lane) in lanes.iter_mut().enumerate() {
+                        let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                        let mut lanes = [0u32; 8];
+                        for k in 0..n {
                             let off = addr + k * 4;
-                            *lane = u32::from_le_bytes(mem[off..off + 4].try_into().unwrap());
+                            lanes[k] = u32::from_le_bytes(mem[off..off + 4].try_into().unwrap());
                         }
                         vecs[inst.dst.0 as usize] = lanes;
                         0
@@ -1750,10 +1756,11 @@ fn interp_call(
                         ptr, offset, val, ..
                     } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let n = if matches!(func.val_ty(val), IrType::V256(_)) { 8 } else { 4 };
                         let lanes = vecs[val.0 as usize];
-                        for (k, &lane) in lanes.iter().enumerate() {
+                        for k in 0..n {
                             let off = addr + k * 4;
-                            mem[off..off + 4].copy_from_slice(&lane.to_le_bytes());
+                            mem[off..off + 4].copy_from_slice(&lanes[k].to_le_bytes());
                         }
                         0
                     }
@@ -1772,7 +1779,7 @@ fn interp_call(
                             let k = ib[i] as usize;
                             out[i] = if k < 16 { lb[k] } else { 0 };
                         }
-                        let mut ov = [0u32; 4];
+                        let mut ov = [0u32; 8];
                         for k in 0..4 {
                             ov[k] = u32::from_le_bytes([
                                 out[k * 4],
@@ -1817,9 +1824,16 @@ fn interp_call(
                                     mask |= 2;
                                 }
                             }
+                            IrType::V256(_) => {
+                                for k in 0..8 {
+                                    if (la[k] & 0x8000_0000) != 0 {
+                                        mask |= 1u32 << k;
+                                    }
+                                }
+                            }
                             _ => {
-                                for (k, &w) in la.iter().enumerate() {
-                                    if (w & 0x8000_0000) != 0 {
+                                for k in 0..4 {
+                                    if (la[k] & 0x8000_0000) != 0 {
                                         mask |= 1u32 << k;
                                     }
                                 }
@@ -1833,19 +1847,23 @@ fn interp_call(
                             IrType::V128(V128Lane::I8x16) => {
                                 let b = raw as u8;
                                 let w = u32::from_le_bytes([b, b, b, b]);
-                                [w; 4]
+                                [w, w, w, w, 0, 0, 0, 0]
                             }
                             IrType::V128(V128Lane::I16x8) => {
                                 let h = (raw as u16).to_le_bytes();
                                 let w = u32::from_le_bytes([h[0], h[1], h[0], h[1]]);
-                                [w; 4]
+                                [w, w, w, w, 0, 0, 0, 0]
                             }
                             IrType::V128(V128Lane::I64x2 | V128Lane::F64x2) => {
                                 let lo = raw as u32;
                                 let hi = (raw >> 32) as u32;
-                                [lo, hi, lo, hi]
+                                [lo, hi, lo, hi, 0, 0, 0, 0]
                             }
-                            _ => [raw as u32; 4],
+                            IrType::V256(_) => [raw as u32; 8],
+                            _ => {
+                                let w = raw as u32;
+                                [w, w, w, w, 0, 0, 0, 0]
+                            }
                         };
                         vecs[inst.dst.0 as usize] = out;
                         0
@@ -1860,10 +1878,11 @@ fn interp_call(
                     | Op::VSSubSat(a, b) => {
                         let la = vecs[a.0 as usize];
                         let lb = vecs[b.0 as usize];
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match inst.ty {
-                            IrType::V128(V128Lane::F32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::F32x4) | IrType::V256(V256Lane::F32x8) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     let x = f32::from_bits(la[k]);
                                     let y = f32::from_bits(lb[k]);
                                     let r = match inst.op {
@@ -1968,7 +1987,8 @@ fn interp_call(
                                 }
                             }
                             _ => {
-                                for k in 0..4 {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     let x = la[k] as i32;
                                     let y = lb[k] as i32;
                                     let r = match inst.op {
@@ -1989,14 +2009,18 @@ fn interp_call(
                         vecs[inst.dst.0 as usize] = out;
                         0
                     }
-                    Op::VEq(a, b) => (vecs[a.0 as usize] == vecs[b.0 as usize]) as i64,
+                    Op::VEq(a, b) => {
+                        let n = if matches!(func.val_ty(a), IrType::V256(_)) { 8 } else { 4 };
+                        (vecs[a.0 as usize][..n] == vecs[b.0 as usize][..n]) as i64
+                    }
                     Op::VCmp(cc, a, b) => {
                         let la = vecs[a.0 as usize];
                         let lb = vecs[b.0 as usize];
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match func.val_ty(a) {
-                            IrType::V128(V128Lane::F32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::F32x4) | IrType::V256(V256Lane::F32x8) => {
+                                let n = if matches!(func.val_ty(a), IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     let x = f32::from_bits(la[k]);
                                     let y = f32::from_bits(lb[k]);
                                     let ok = match cc {
@@ -2105,7 +2129,8 @@ fn interp_call(
                                 }
                             }
                             _ => {
-                                for k in 0..4 {
+                                let n = if matches!(func.val_ty(a), IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     let x = la[k];
                                     let y = lb[k];
                                     let ok = match cc {
@@ -2138,8 +2163,9 @@ fn interp_call(
                         let lm = vecs[mask.0 as usize];
                         let la = vecs[a.0 as usize];
                         let lb = vecs[b.0 as usize];
-                        let mut out = [0u32; 4];
-                        for k in 0..4 {
+                        let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                        let mut out = [0u32; 8];
+                        for k in 0..n {
                             out[k] = (la[k] & lm[k]) | (lb[k] & !lm[k]);
                         }
                         vecs[inst.dst.0 as usize] = out;
@@ -2147,10 +2173,11 @@ fn interp_call(
                     }
                     Op::VNeg(a) => {
                         let la = vecs[a.0 as usize];
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match inst.ty {
-                            IrType::V128(V128Lane::F32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::F32x4) | IrType::V256(V256Lane::F32x8) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     out[k] = (-f32::from_bits(la[k])).to_bits();
                                 }
                             }
@@ -2196,7 +2223,8 @@ fn interp_call(
                                 }
                             }
                             _ => {
-                                for k in 0..4 {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     out[k] = (la[k] as i32).wrapping_neg() as u32;
                                 }
                             }
@@ -2206,43 +2234,45 @@ fn interp_call(
                     }
                     Op::VAnd(a, b) => {
                         let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
-                        vecs[inst.dst.0 as usize] = [
-                            la[0] & lb[0],
-                            la[1] & lb[1],
-                            la[2] & lb[2],
-                            la[3] & lb[3],
-                        ];
+                        let mut out = [0u32; 8];
+                        for k in 0..8 {
+                            out[k] = la[k] & lb[k];
+                        }
+                        vecs[inst.dst.0 as usize] = out;
                         0
                     }
                     Op::VOr(a, b) => {
                         let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
-                        vecs[inst.dst.0 as usize] = [
-                            la[0] | lb[0],
-                            la[1] | lb[1],
-                            la[2] | lb[2],
-                            la[3] | lb[3],
-                        ];
+                        let mut out = [0u32; 8];
+                        for k in 0..8 {
+                            out[k] = la[k] | lb[k];
+                        }
+                        vecs[inst.dst.0 as usize] = out;
                         0
                     }
                     Op::VXor(a, b) => {
                         let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
-                        vecs[inst.dst.0 as usize] = [
-                            la[0] ^ lb[0],
-                            la[1] ^ lb[1],
-                            la[2] ^ lb[2],
-                            la[3] ^ lb[3],
-                        ];
+                        let mut out = [0u32; 8];
+                        for k in 0..8 {
+                            out[k] = la[k] ^ lb[k];
+                        }
+                        vecs[inst.dst.0 as usize] = out;
                         0
                     }
                     Op::VNot(a) => {
                         let la = vecs[a.0 as usize];
-                        vecs[inst.dst.0 as usize] = [!la[0], !la[1], !la[2], !la[3]];
+                        let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                        let mut out = [0u32; 8];
+                        for k in 0..n {
+                            out[k] = !la[k];
+                        }
+                        vecs[inst.dst.0 as usize] = out;
                         0
                     }
                     Op::VShlImm(a, imm) | Op::VLShrImm(a, imm) | Op::VAShrImm(a, imm) => {
                         let la = vecs[a.0 as usize];
                         let s = imm as u32;
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match inst.ty {
                             IrType::V128(V128Lane::I64x2) => {
                                 for k in 0..2 {
@@ -2256,8 +2286,9 @@ fn interp_call(
                                     out[k * 2 + 1] = (r >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I32x4) | IrType::V256(V256Lane::I32x8) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     out[k] = match inst.op {
                                         Op::VShlImm(..) => la[k].wrapping_shl(s),
                                         Op::VLShrImm(..) => la[k].wrapping_shr(s),
@@ -2287,7 +2318,7 @@ fn interp_call(
                     }
                     Op::VShl(a, b) | Op::VLShr(a, b) | Op::VAShr(a, b) => {
                         let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match inst.ty {
                             IrType::V128(V128Lane::I64x2) => {
                                 for k in 0..2 {
@@ -2302,8 +2333,9 @@ fn interp_call(
                                     out[k * 2 + 1] = (r >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I32x4) | IrType::V256(V256Lane::I32x8) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     let s = lb[k] & 31;
                                     out[k] = match inst.op {
                                         Op::VShl(..) => la[k].wrapping_shl(s),
@@ -2351,10 +2383,11 @@ fn interp_call(
                     }
                     Op::VFma(a, b, c) => {
                         let (la, lb, lc) = (vecs[a.0 as usize], vecs[b.0 as usize], vecs[c.0 as usize]);
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match inst.ty {
-                            IrType::V128(V128Lane::F32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::F32x4) | IrType::V256(V256Lane::F32x8) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     out[k] = f32::from_bits(la[k])
                                         .mul_add(f32::from_bits(lb[k]), f32::from_bits(lc[k]))
                                         .to_bits();
@@ -2377,10 +2410,11 @@ fn interp_call(
                     }
                     Op::VSqrt(a) => {
                         let la = vecs[a.0 as usize];
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match inst.ty {
-                            IrType::V128(V128Lane::F32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::F32x4) | IrType::V256(V256Lane::F32x8) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     out[k] = f32::from_bits(la[k]).sqrt().to_bits();
                                 }
                             }
@@ -2399,10 +2433,11 @@ fn interp_call(
                     }
                     Op::VAbs(a) => {
                         let la = vecs[a.0 as usize];
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match inst.ty {
-                            IrType::V128(V128Lane::F32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::F32x4) | IrType::V256(V256Lane::F32x8) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     out[k] = f32::from_bits(la[k]).abs().to_bits();
                                 }
                             }
@@ -2422,8 +2457,9 @@ fn interp_call(
                                     out[k * 2 + 1] = (r >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I32x4) | IrType::V256(V256Lane::I32x8) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     out[k] = (la[k] as i32).wrapping_abs() as u32;
                                 }
                             }
@@ -2452,10 +2488,11 @@ fn interp_call(
                     Op::VMin(a, b, unsigned) | Op::VMax(a, b, unsigned) => {
                         let is_min = matches!(inst.op, Op::VMin(..));
                         let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match inst.ty {
-                            IrType::V128(V128Lane::F32x4) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::F32x4) | IrType::V256(V256Lane::F32x8) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     let (x, y) = (f32::from_bits(la[k]), f32::from_bits(lb[k]));
                                     out[k] = (if is_min { x.min(y) } else { x.max(y) }).to_bits();
                                 }
@@ -2524,7 +2561,8 @@ fn interp_call(
                                 }
                             }
                             _ => {
-                                for k in 0..4 {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     let (x, y) = (la[k], lb[k]);
                                     out[k] = match (is_min, unsigned) {
                                         (true, true) => x.min(y),
@@ -2540,7 +2578,7 @@ fn interp_call(
                     }
                     Op::VStep(base) => {
                         let b = vals[base.0 as usize] as u64;
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match inst.ty {
                             IrType::V128(V128Lane::I64x2) => {
                                 for k in 0..2 {
@@ -2574,7 +2612,8 @@ fn interp_call(
                                 }
                             }
                             _ => {
-                                for k in 0..4 {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     out[k] = (b as u32).wrapping_add(k as u32);
                                 }
                             }
@@ -2589,13 +2628,13 @@ fn interp_call(
                         signed,
                     } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
-                        let IrType::V128(lane) = inst.ty else {
-                            return Err("VLoadExtend requires V128 result".into());
+                        let (n, db, words) = match inst.ty {
+                            IrType::V128(lane) => (lane.lanes(), lane.elem_bytes(), 4),
+                            IrType::V256(_) => (8, 4, 8),
+                            _ => return Err("VLoadExtend requires vector result".into()),
                         };
-                        let n = lane.lanes();
                         let sb = src_bytes as usize;
-                        let mut bytes = [0u8; 16];
-                        let db = lane.elem_bytes();
+                        let mut bytes = [0u8; 32];
                         for k in 0..n {
                             let off = addr + k * sb;
                             let v64: u64 = match (sb, signed) {
@@ -2616,8 +2655,8 @@ fn interp_call(
                             };
                             bytes[k * db..k * db + db].copy_from_slice(&v64.to_le_bytes()[..db]);
                         }
-                        let mut out = [0u32; 4];
-                        for k in 0..4 {
+                        let mut out = [0u32; 8];
+                        for k in 0..words {
                             out[k] = u32::from_le_bytes(bytes[k * 4..k * 4 + 4].try_into().unwrap());
                         }
                         vecs[inst.dst.0 as usize] = out;
@@ -2630,15 +2669,15 @@ fn interp_call(
                         dst_bytes,
                     } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
-                        let IrType::V128(lane) = func.val_ty(val) else {
-                            return Err("VTruncStore requires V128 value".into());
+                        let (n, sb, words) = match func.val_ty(val) {
+                            IrType::V128(lane) => (lane.lanes(), lane.elem_bytes(), 4),
+                            IrType::V256(_) => (8, 4, 8),
+                            _ => return Err("VTruncStore requires vector value".into()),
                         };
-                        let n = lane.lanes();
-                        let sb = lane.elem_bytes();
                         let db = dst_bytes as usize;
                         let lv = vecs[val.0 as usize];
-                        let mut src = [0u8; 16];
-                        for k in 0..4 {
+                        let mut src = [0u8; 32];
+                        for k in 0..words {
                             src[k * 4..k * 4 + 4].copy_from_slice(&lv[k].to_le_bytes());
                         }
                         for k in 0..n {
@@ -2649,10 +2688,12 @@ fn interp_call(
                     }
                     Op::VCast { val, signed } => {
                         let lv = vecs[val.0 as usize];
-                        let mut out = [0u32; 4];
+                        let mut out = [0u32; 8];
                         match (func.val_ty(val), inst.ty) {
-                            (IrType::V128(V128Lane::I32x4), IrType::V128(V128Lane::F32x4)) => {
-                                for k in 0..4 {
+                            (IrType::V128(V128Lane::I32x4), IrType::V128(V128Lane::F32x4))
+                            | (IrType::V256(V256Lane::I32x8), IrType::V256(V256Lane::F32x8)) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     let f = if signed {
                                         (lv[k] as i32) as f32
                                     } else {
@@ -2661,8 +2702,10 @@ fn interp_call(
                                     out[k] = f.to_bits();
                                 }
                             }
-                            (IrType::V128(V128Lane::F32x4), IrType::V128(V128Lane::I32x4)) => {
-                                for k in 0..4 {
+                            (IrType::V128(V128Lane::F32x4), IrType::V128(V128Lane::I32x4))
+                            | (IrType::V256(V256Lane::F32x8), IrType::V256(V256Lane::I32x8)) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..n {
                                     let f = f32::from_bits(lv[k]);
                                     out[k] = if signed {
                                         (f as i32) as u32
@@ -2705,21 +2748,44 @@ fn interp_call(
                     }
                     Op::VReduceAdd(a) => {
                         let la = vecs[a.0 as usize];
+                        let is_v256 = matches!(func.val_ty(a), IrType::V256(_));
                         if inst.ty == IrType::F32 {
-                            // Deterministic pairwise tree reduction: (l0 + l1) + (l2 + l3)
-                            let s01 = f32::from_bits(la[0]) + f32::from_bits(la[1]);
-                            let s23 = f32::from_bits(la[2]) + f32::from_bits(la[3]);
-                            (s01 + s23).to_bits() as u64 as i64
+                            // Deterministic pairwise tree reduction
+                            let mut w = [
+                                f32::from_bits(la[0]),
+                                f32::from_bits(la[1]),
+                                f32::from_bits(la[2]),
+                                f32::from_bits(la[3]),
+                            ];
+                            if is_v256 {
+                                for k in 0..4 {
+                                    w[k] += f32::from_bits(la[k + 4]);
+                                }
+                            }
+                            let res = if is_v256 {
+                                (w[0] + w[2]) + (w[1] + w[3])
+                            } else {
+                                (w[0] + w[1]) + (w[2] + w[3])
+                            };
+                            res.to_bits() as u64 as i64
                         } else {
                             let s01 = (la[0] as i32).wrapping_add(la[1] as i32);
                             let s23 = (la[2] as i32).wrapping_add(la[3] as i32);
-                            s01.wrapping_add(s23) as u32 as i64
+                            let lo = s01.wrapping_add(s23);
+                            let res = if is_v256 {
+                                let s45 = (la[4] as i32).wrapping_add(la[5] as i32);
+                                let s67 = (la[6] as i32).wrapping_add(la[7] as i32);
+                                lo.wrapping_add(s45.wrapping_add(s67))
+                            } else {
+                                lo
+                            };
+                            res as u32 as i64
                         }
                     }
                     Op::VReduce { op, val, unsigned } => {
                         let la = vecs[val.0 as usize];
                         match func.val_ty(val) {
-                            IrType::V128(V128Lane::F32x4) => {
+                            IrType::V128(V128Lane::F32x4) | IrType::V256(V256Lane::F32x8) => {
                                 let combine = |x: f32, y: f32| match op {
                                     VReduceOp::Sum => x + y,
                                     VReduceOp::Prod => x * y,
@@ -2727,9 +2793,24 @@ fn interp_call(
                                     VReduceOp::Max => x.max(y),
                                     _ => x,
                                 };
-                                let a01 = combine(f32::from_bits(la[0]), f32::from_bits(la[1]));
-                                let a23 = combine(f32::from_bits(la[2]), f32::from_bits(la[3]));
-                                combine(a01, a23).to_bits() as u64 as i64
+                                let is_v256 = matches!(func.val_ty(val), IrType::V256(_));
+                                let mut w = [
+                                    f32::from_bits(la[0]),
+                                    f32::from_bits(la[1]),
+                                    f32::from_bits(la[2]),
+                                    f32::from_bits(la[3]),
+                                ];
+                                if is_v256 {
+                                    for k in 0..4 {
+                                        w[k] = combine(w[k], f32::from_bits(la[k + 4]));
+                                    }
+                                }
+                                let res = if is_v256 {
+                                    combine(combine(w[0], w[2]), combine(w[1], w[3]))
+                                } else {
+                                    combine(combine(w[0], w[1]), combine(w[2], w[3]))
+                                };
+                                res.to_bits() as u64 as i64
                             }
                             IrType::V128(V128Lane::F64x2) => {
                                 let x = f64::from_bits((la[0] as u64) | ((la[1] as u64) << 32));
@@ -2856,7 +2937,15 @@ fn interp_call(
                                 };
                                 let a01 = combine(la[0], la[1]);
                                 let a23 = combine(la[2], la[3]);
-                                combine(a01, a23) as i64
+                                let lo = combine(a01, a23);
+                                let res = if matches!(func.val_ty(val), IrType::V256(_)) {
+                                    let a45 = combine(la[4], la[5]);
+                                    let a67 = combine(la[6], la[7]);
+                                    combine(lo, combine(a45, a67))
+                                } else {
+                                    lo
+                                };
+                                res as i64
                             }
                         }
                     }
@@ -2987,13 +3076,16 @@ fn interp_call(
 
             match block.term {
                 Term::Br { target, args } => {
-                    let next_vals: Vec<i64> = func.args[args.as_usize()]
-                        .iter()
-                        .map(|a| vals[a.0 as usize])
-                        .collect();
+                    next_vals.clear();
+                    next_vecs.clear();
+                    for &a in &func.args[args.as_usize()] {
+                        next_vals.push(vals[a.0 as usize]);
+                        next_vecs.push(vecs[a.0 as usize]);
+                    }
                     let tb = &func.blocks[target.0 as usize];
                     for (i, &p) in func.block_params[tb.params_range()].iter().enumerate() {
                         vals[p.0 as usize] = next_vals[i];
+                        vecs[p.0 as usize] = next_vecs[i];
                     }
                     bb = target;
                 }
@@ -3009,13 +3101,16 @@ fn interp_call(
                     } else {
                         (else_bb, else_args)
                     };
-                    let next_vals: Vec<i64> = func.args[args.as_usize()]
-                        .iter()
-                        .map(|a| vals[a.0 as usize])
-                        .collect();
+                    next_vals.clear();
+                    next_vecs.clear();
+                    for &a in &func.args[args.as_usize()] {
+                        next_vals.push(vals[a.0 as usize]);
+                        next_vecs.push(vecs[a.0 as usize]);
+                    }
                     let tb = &func.blocks[target.0 as usize];
                     for (i, &p) in func.block_params[tb.params_range()].iter().enumerate() {
                         vals[p.0 as usize] = next_vals[i];
+                        vecs[p.0 as usize] = next_vecs[i];
                     }
                     bb = target;
                 }

@@ -1,0 +1,197 @@
+//! Minimal C-ABI host bindings to `neoaudio` for `std/audio.neo`.
+
+#![allow(unsafe_code)]
+
+#[cfg(feature = "audio")]
+mod imp {
+    use neoaudio::{AudioOutput, DeviceInfo};
+
+    #[inline(always)]
+    fn as_out<'a>(handle: i64) -> Option<&'a AudioOutput> {
+        if handle == 0 {
+            None
+        } else {
+            Some(unsafe { &*(handle as usize as *const AudioOutput) })
+        }
+    }
+
+    #[inline(always)]
+    fn as_list<'a>(handle: i64) -> Option<&'a Vec<DeviceInfo>> {
+        if handle == 0 {
+            None
+        } else {
+            Some(unsafe { &*(handle as usize as *const Vec<DeviceInfo>) })
+        }
+    }
+
+    #[inline]
+    unsafe fn opt_str<'a>(ptr: *const u8, len: i64) -> Option<&'a str> {
+        if ptr.is_null() || len <= 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        std::str::from_utf8(bytes).ok().filter(|s| !s.is_empty())
+    }
+
+    crate::export_rt! {
+        resolve_audio_symbol;
+
+        fn neoaudio_device_list_create() -> i64 {
+            Box::into_raw(Box::new(neoaudio::list_devices())) as usize as i64
+        }
+
+        fn neoaudio_device_list_destroy(handle: i64) {
+            if handle != 0 {
+                drop(unsafe { Box::from_raw(handle as usize as *mut Vec<DeviceInfo>) });
+            }
+        }
+
+        fn neoaudio_device_list_count(handle: i64) -> i64 {
+            as_list(handle).map_or(0, |v| v.len() as i64)
+        }
+
+        fn neoaudio_device_list_name(handle: i64, idx: i64, out_len: *mut i64) -> *const u8 {
+            if let Some(list) = as_list(handle) {
+                if idx >= 0 && (idx as usize) < list.len() {
+                    let s = list[idx as usize].name.as_bytes();
+                    if !out_len.is_null() {
+                        unsafe { out_len.write(s.len() as i64) };
+                    }
+                    return s.as_ptr();
+                }
+            }
+            if !out_len.is_null() {
+                unsafe { out_len.write(0) };
+            }
+            std::ptr::null()
+        }
+
+        fn neoaudio_device_list_is_default(handle: i64, idx: i64) -> i32 {
+            if let Some(list) = as_list(handle) {
+                if idx >= 0 && (idx as usize) < list.len() {
+                    return i32::from(list[idx as usize].is_default);
+                }
+            }
+            0
+        }
+
+        fn neoaudio_open(
+            dev_ptr: *const u8,
+            dev_len: i64,
+            sample_rate: u32,
+            channels: u32,
+            buffer_frames: u32,
+        ) -> i64 {
+            let dev = unsafe { opt_str(dev_ptr, dev_len) };
+            match AudioOutput::open(dev, sample_rate, channels, buffer_frames) {
+                Some(out) => Box::into_raw(Box::new(out)) as usize as i64,
+                None => 0,
+            }
+        }
+
+        fn neoaudio_destroy(handle: i64) {
+            if handle != 0 {
+                drop(unsafe { Box::from_raw(handle as usize as *mut AudioOutput) });
+            }
+        }
+
+        fn neoaudio_write(handle: i64, ptr: *const f32, len: u64) -> u64 {
+            let Some(out) = as_out(handle) else {
+                return 0;
+            };
+            if ptr.is_null() || len == 0 {
+                return 0;
+            }
+            let samples = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            out.write(samples) as u64
+        }
+
+        fn neoaudio_writable(handle: i64) -> u64 {
+            as_out(handle).map_or(0, |o| o.writable_samples() as u64)
+        }
+
+        fn neoaudio_buffered(handle: i64) -> u64 {
+            as_out(handle).map_or(0, |o| o.buffered_samples() as u64)
+        }
+
+        fn neoaudio_wait_writable(handle: i64, min_samples: u64, timeout_ms: i32) -> i32 {
+            as_out(handle).map_or(0, |o| i32::from(o.wait_writable(min_samples as usize, timeout_ms)))
+        }
+
+        fn neoaudio_flush(handle: i64) {
+            if let Some(out) = as_out(handle) {
+                out.flush();
+            }
+        }
+
+        fn neoaudio_set_paused(handle: i64, paused: i32) {
+            if let Some(out) = as_out(handle) {
+                out.set_paused(paused != 0);
+            }
+        }
+
+        fn neoaudio_is_paused(handle: i64) -> i32 {
+            as_out(handle).map_or(1, |o| i32::from(o.is_paused()))
+        }
+
+        fn neoaudio_set_volume(handle: i64, volume: f32) {
+            if let Some(out) = as_out(handle) {
+                out.set_volume(volume);
+            }
+        }
+
+        fn neoaudio_volume(handle: i64) -> f32 {
+            as_out(handle).map_or(0.0, |o| o.volume())
+        }
+
+        fn neoaudio_select_device(handle: i64, dev_ptr: *const u8, dev_len: i64) {
+            if let Some(out) = as_out(handle) {
+                let dev = unsafe { opt_str(dev_ptr, dev_len) };
+                out.select_device(dev);
+            }
+        }
+
+        fn neoaudio_device_name(handle: i64, dst_ptr: *mut u8, dst_cap: u64) -> i64 {
+            let Some(out) = as_out(handle) else {
+                return 0;
+            };
+            let name = out.device_name();
+            let bytes = name.as_bytes();
+            if !dst_ptr.is_null() && dst_cap > 0 {
+                let n = bytes.len().min(dst_cap as usize);
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, n) };
+            }
+            bytes.len() as i64
+        }
+
+        fn neoaudio_follow_default(handle: i64) -> i32 {
+            as_out(handle).map_or(0, |o| i32::from(o.follow_default()))
+        }
+
+        fn neoaudio_sample_rate(handle: i64) -> u32 {
+            as_out(handle).map_or(0, |o| o.sample_rate())
+        }
+
+        fn neoaudio_channels(handle: i64) -> u32 {
+            as_out(handle).map_or(0, |o| o.channels())
+        }
+
+        fn neoaudio_played_frames(handle: i64) -> u64 {
+            as_out(handle).map_or(0, |o| o.played_frames())
+        }
+
+        fn neoaudio_reset_played_frames(handle: i64) {
+            if let Some(out) = as_out(handle) {
+                out.reset_played_frames();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+pub use imp::*;
+
+#[cfg(not(feature = "audio"))]
+pub fn resolve_audio_symbol(_name: &str) -> Option<usize> {
+    None
+}

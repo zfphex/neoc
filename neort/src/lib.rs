@@ -31,6 +31,7 @@ macro_rules! export_rt {
     };
 }
 
+pub mod audio;
 pub mod core;
 pub mod file;
 pub mod font;
@@ -244,6 +245,9 @@ define_runtime_fns! {
 /// Checks built-in `neort` bindings (`window`, `font`, `gpu`, `core`) and OS dynamic libraries (`dlsym`).
 pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
     if let Some(addr) = window::resolve_window_symbol(name) {
+        return Some(addr);
+    }
+    if let Some(addr) = audio::resolve_audio_symbol(name) {
         return Some(addr);
     }
     if let Some(addr) = file::resolve_file_symbol(name) {

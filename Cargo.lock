@@ -39,6 +39,10 @@ version = "0.1.0"
 source = "git+https://github.com/zfphex/minmetal.git#0010c51be7e218d030a6993b1f3ea571b4f56c5f"
 
 [[package]]
+name = "neoaudio"
+version = "0.1.0"
+
+[[package]]
 name = "neoc"
 version = "0.1.0"
 dependencies = [
@@ -51,6 +55,7 @@ dependencies = [
 name = "neort"
 version = "0.1.0"
 dependencies = [
+ "neoaudio",
  "neowin",
  "noapi",
  "rustc-hash",

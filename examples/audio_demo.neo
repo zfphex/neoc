@@ -1,0 +1,99 @@
+# Audio Output Playback Demo (std/audio, backed by neoaudio)
+# Run with: neoc run examples/audio_demo.neo --profile=native
+
+use audio
+use math
+
+const SAMPLE_RATE: u32 = 48000
+const CHANNELS: u32 = 2
+const CHUNK_FRAMES: u64 = 512
+
+fn main() -> i32:
+    # Enumerate active output devices
+    devs = audio_list_devices()
+    print("Output devices (%):", devs.count())
+    mut i: i64 = 0
+    loop i < devs.count():
+        marker = if devs.is_default(i): "*" else: " "
+        print("  % %", marker, devs.name(i))
+        i += 1
+
+    # Open default output device (follows OS default changes automatically)
+    out = match audio_open_default(SAMPLE_RATE, CHANNELS):
+        Option.Some(o): o
+        Option.None:
+            print("No audio output device available")
+            return 1
+
+    print("Playing on: % (% Hz, % ch)", out.device_name(), out.sample_rate(), out.channels())
+    out.set_volume(0.1)
+
+    # Play a short C-major arpeggio (C4, E4, G4, C5), 0.35s per note
+    notes: [f64, 4] = [261.63, 329.63, 392.00, 523.25]
+    note_frames: u64 = ((SAMPLE_RATE as f64) * 0.35) as u64
+    total_frames: u64 = note_frames * 4
+    two_pi: f64 = 6.283185307179586
+    sr: f64 = SAMPLE_RATE as f64
+
+    mut chunk = Vec[f32]()
+    chunk.resize(CHUNK_FRAMES * (CHANNELS as u64), 0.0)
+
+    mut frame: u64 = 0
+    mut phase: f64 = 0.0
+    loop frame < total_frames:
+        rem = total_frames - frame
+        n_frames = if rem < CHUNK_FRAMES: rem else: CHUNK_FRAMES
+        n_samples = n_frames * (CHANNELS as u64)
+
+        mut dst = chunk.as_mut_slice()
+        mut f: u64 = 0
+        loop f < n_frames:
+            cur = frame + f
+            note_idx = (cur / note_frames) as u64
+            local = cur - note_idx * note_frames
+            freq = notes[note_idx]
+
+            # Smooth 15ms fade-in / fade-out envelope to avoid clicks
+            fade: f64 = 720.0
+            t_in = ((local as f64) / fade).min(1.0)
+            t_out = (((note_frames - 1 - local) as f64) / fade).min(1.0)
+            env = t_in.min(t_out)
+
+            sample = (sin(phase) * env) as f32
+            phase += two_pi * freq / sr
+            if phase >= two_pi:
+                phase -= two_pi
+
+            idx = f * 2
+            dst[idx] = sample
+            dst[idx + 1] = sample
+            f += 1
+
+        # Push interleaved stereo samples, waiting if the ring buffer is full
+        mut written: u64 = 0
+        loop written < n_samples:
+            if out.wait_writable(n_samples - written, 200):
+                written += out.write(dst[written..n_samples])
+
+        frame += n_frames
+
+    # Push ~60ms of trailing silence so the fade-out clears the OS/hardware buffer before stop
+    mut dst = chunk.as_mut_slice()
+    mut s: u64 = 0
+    loop s < dst.len:
+        dst[s] = 0.0
+        s += 1
+    mut tail: u64 = 0
+    loop tail < 6:
+        if out.wait_writable(dst.len, 200):
+            out.write(dst)
+            tail += 1
+
+    # Wait for remaining buffered samples to drain into the hardware buffer
+    loop out.buffered() > 0:
+        out.wait_writable(16384, 50)
+        if out.buffered() == 0:
+            break
+
+    print("Done. Played % frames.", out.played_frames())
+    return 0

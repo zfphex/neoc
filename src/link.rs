@@ -2345,7 +2345,11 @@ pub fn link_macho_static(
     let needs_window = prog
         .imports
         .iter()
-        .any(|i| i.name.starts_with("neolang_window_"));
+        .any(|i| i.name.starts_with("neolang_window_") || i.name.starts_with("neowin_"));
+    let needs_audio = prog
+        .imports
+        .iter()
+        .any(|i| i.name.starts_with("neoaudio_"));
     let needs_gpu = prog
         .imports
         .iter()
@@ -2370,6 +2374,11 @@ pub fn link_macho_static(
             cmd.args(["-framework", "AppKit"])
                 .args(["-framework", "CoreGraphics"])
                 .args(["-framework", "CoreVideo"])
+                .args(["-framework", "CoreFoundation"]);
+        }
+        if needs_audio {
+            cmd.args(["-framework", "CoreAudio"])
+                .args(["-framework", "AudioUnit"])
                 .args(["-framework", "CoreFoundation"]);
         }
         if needs_gpu {

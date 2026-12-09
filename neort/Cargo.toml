@@ -9,11 +9,13 @@ crate-type = ["rlib", "staticlib"]
 [dependencies]
 rustc-hash = "2.1.3"
 neowin = { path = "../neowin", optional = true }
+neoaudio = { path = "../neoaudio", optional = true }
 noapi = { path = "../../noapi", optional = true }
 ttf-parser = { version = "0.25", optional = true }
 
 [features]
-default = ["window", "gpu", "font"]
+default = ["window", "gpu", "font", "audio"]
 window = ["dep:neowin"]
+audio = ["dep:neoaudio"]
 gpu = ["dep:noapi"]
 font = ["dep:ttf-parser"]

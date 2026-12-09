@@ -1,0 +1,175 @@
+# Standard Audio Output Host Bindings (`--profile=native`, backed by `neoaudio`)
+
+@repr(c)
+@drop(audio_device_list_destroy)
+struct AudioDeviceList:
+    handle: i64
+
+@repr(c)
+@drop(audio_destroy)
+struct AudioOutput:
+    handle: i64
+
+extern:
+    fn neoaudio_device_list_create() -> i64
+    fn neoaudio_device_list_destroy(handle: i64)
+    fn neoaudio_device_list_count(handle: i64) -> i64
+    fn neoaudio_device_list_name(handle: i64, idx: i64, out_len: Ptr[i64]) -> Ptr[u8]
+    fn neoaudio_device_list_is_default(handle: i64, idx: i64) -> i32
+    fn neoaudio_open(dev_ptr: Ptr[u8], dev_len: i64, sample_rate: u32, channels: u32, buffer_frames: u32) -> i64
+    fn neoaudio_destroy(handle: i64)
+    fn neoaudio_write(handle: i64, ptr: Ptr[f32], len: u64) -> u64
+    fn neoaudio_writable(handle: i64) -> u64
+    fn neoaudio_buffered(handle: i64) -> u64
+    fn neoaudio_wait_writable(handle: i64, min_samples: u64, timeout_ms: i32) -> i32
+    fn neoaudio_flush(handle: i64)
+    fn neoaudio_set_paused(handle: i64, paused: i32)
+    fn neoaudio_is_paused(handle: i64) -> i32
+    fn neoaudio_set_volume(handle: i64, volume: f32)
+    fn neoaudio_volume(handle: i64) -> f32
+    fn neoaudio_select_device(handle: i64, dev_ptr: Ptr[u8], dev_len: i64)
+    fn neoaudio_device_name(handle: i64, dst_ptr: Ptr[u8], dst_cap: u64) -> i64
+    fn neoaudio_follow_default(handle: i64) -> i32
+    fn neoaudio_sample_rate(handle: i64) -> u32
+    fn neoaudio_channels(handle: i64) -> u32
+    fn neoaudio_played_frames(handle: i64) -> u64
+    fn neoaudio_reset_played_frames(handle: i64)
+
+fn audio_list_devices() -> AudioDeviceList:
+    mut h: i64 = 0
+    unsafe:
+        h = neoaudio_device_list_create()
+    return AudioDeviceList(handle: h)
+
+fn count(list: AudioDeviceList) -> i64:
+    unsafe:
+        return neoaudio_device_list_count(list.handle)
+
+fn is_default(list: AudioDeviceList, idx: i64) -> bool:
+    unsafe:
+        return neoaudio_device_list_is_default(list.handle, idx) != 0
+
+fn name(list: AudioDeviceList, idx: i64) -> String:
+    mut len_buf: [i64, 1] = [0]
+    mut ptr: Ptr[u8] = 0 as Ptr[u8]
+    unsafe:
+        ptr = neoaudio_device_list_name(list.handle, idx, len_buf.as_mut_slice().as_ptr())
+    n = len_buf[0]
+    if n <= 0 || (ptr as i64) == 0:
+        return String.from("")
+    mut buf = Vec[u8]()
+    buf.resize(n as u64, 0)
+    unsafe:
+        src = slice_from_raw_parts(ptr, n as u64)
+        mut dst = buf.as_mut_slice()
+        mut i: u64 = 0
+        loop i < (n as u64):
+            dst[i] = src[i]
+            i += 1
+    return match String.from_utf8(buf):
+        Result.Ok(s): s
+        Result.Err(_): String.from("")
+
+fn audio_device_list_destroy(mut list: AudioDeviceList):
+    if list.handle != 0:
+        unsafe:
+            neoaudio_device_list_destroy(list.handle)
+        list.handle = 0
+
+# Opens an audio output stream. Pass `""` for `device` to follow the system default
+# device with automatic hot switching. `sample_rate`, `channels`, and `buffer_frames`
+# default to 48000, 2, and 8192 when passed as 0.
+fn audio_open(device: str, sample_rate: u32, channels: u32, buffer_frames: u32) -> Option[AudioOutput]:
+    mut h: i64 = 0
+    unsafe:
+        h = neoaudio_open(device.as_ptr(), device.len as i64, sample_rate, channels, buffer_frames)
+    if h == 0:
+        return Option.None
+    return Option.Some(AudioOutput(handle: h))
+
+fn audio_open_default(sample_rate: u32, channels: u32) -> Option[AudioOutput]:
+    return audio_open("", sample_rate, channels, 0)
+
+fn write(out: AudioOutput, samples: [f32]) -> u64:
+    if samples.len == 0:
+        return 0
+    unsafe:
+        return neoaudio_write(out.handle, samples.as_ptr(), samples.len)
+
+fn writable(out: AudioOutput) -> u64:
+    unsafe:
+        return neoaudio_writable(out.handle)
+
+fn buffered(out: AudioOutput) -> u64:
+    unsafe:
+        return neoaudio_buffered(out.handle)
+
+fn wait_writable(out: AudioOutput, min_samples: u64, timeout_ms: i32) -> bool:
+    unsafe:
+        return neoaudio_wait_writable(out.handle, min_samples, timeout_ms) != 0
+
+fn flush(out: AudioOutput):
+    unsafe:
+        neoaudio_flush(out.handle)
+
+fn set_paused(out: AudioOutput, paused: bool):
+    unsafe:
+        neoaudio_set_paused(out.handle, if paused: 1 else: 0)
+
+fn is_paused(out: AudioOutput) -> bool:
+    unsafe:
+        return neoaudio_is_paused(out.handle) != 0
+
+fn set_volume(out: AudioOutput, volume: f32):
+    unsafe:
+        neoaudio_set_volume(out.handle, volume)
+
+fn volume(out: AudioOutput) -> f32:
+    unsafe:
+        return neoaudio_volume(out.handle)
+
+# Hot-switches to `device` by name, or back to automatic default-device following if `""`.
+fn select_device(out: AudioOutput, device: str):
+    unsafe:
+        neoaudio_select_device(out.handle, device.as_ptr(), device.len as i64)
+
+fn device_name(out: AudioOutput) -> String:
+    mut dummy: [u8, 1] = [0]
+    mut n: i64 = 0
+    unsafe:
+        n = neoaudio_device_name(out.handle, dummy.as_mut_slice().as_ptr(), 0)
+    if n <= 0:
+        return String.from("")
+    mut buf = Vec[u8]()
+    buf.resize(n as u64, 0)
+    unsafe:
+        neoaudio_device_name(out.handle, buf.as_mut_slice().as_ptr(), n as u64)
+    return match String.from_utf8(buf):
+        Result.Ok(s): s
+        Result.Err(_): String.from("")
+
+fn follow_default(out: AudioOutput) -> bool:
+    unsafe:
+        return neoaudio_follow_default(out.handle) != 0
+
+fn sample_rate(out: AudioOutput) -> u32:
+    unsafe:
+        return neoaudio_sample_rate(out.handle)
+
+fn channels(out: AudioOutput) -> u32:
+    unsafe:
+        return neoaudio_channels(out.handle)
+
+fn played_frames(out: AudioOutput) -> u64:
+    unsafe:
+        return neoaudio_played_frames(out.handle)
+
+fn reset_played_frames(out: AudioOutput):
+    unsafe:
+        neoaudio_reset_played_frames(out.handle)
+
+fn audio_destroy(mut out: AudioOutput):
+    if out.handle != 0:
+        unsafe:
+            neoaudio_destroy(out.handle)
+        out.handle = 0

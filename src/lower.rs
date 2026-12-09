@@ -3312,10 +3312,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let vty = self.simd_vty(ety, step);
         match self.ast.expr(eid).kind {
             ExprKind::Int(n) => {
-                let s_ir = match vlane {
-                    V128Lane::I64x2 => IrType::I64,
-                    V128Lane::I16x8 => IrType::I16,
-                    V128Lane::I8x16 => IrType::I8,
+                let s_ir = match vty {
+                    IrType::V128(V128Lane::I64x2) => IrType::I64,
+                    IrType::V128(V128Lane::I16x8) => IrType::I16,
+                    IrType::V128(V128Lane::I8x16) => IrType::I8,
                     _ => IrType::I32,
                 };
                 let c = self.ir.push_inst(self.cur_bb, s_ir, Op::ConstInt(n as i64));
@@ -3797,10 +3797,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let vty = self.simd_vty(hint_ty, step);
         match iast.expr(eid).kind {
             ExprKind::Int(n) => {
-                let s_ir = match vlane {
-                    V128Lane::I64x2 => IrType::I64,
-                    V128Lane::I16x8 => IrType::I16,
-                    V128Lane::I8x16 => IrType::I8,
+                let s_ir = match vty {
+                    IrType::V128(V128Lane::I64x2) => IrType::I64,
+                    IrType::V128(V128Lane::I16x8) => IrType::I16,
+                    IrType::V128(V128Lane::I8x16) => IrType::I8,
                     _ => IrType::I32,
                 };
                 let c = self.ir.push_inst(self.cur_bb, s_ir, Op::ConstInt(n as i64));
