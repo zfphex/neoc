@@ -96,7 +96,8 @@ const MOD_READONLY: u32 = 1 << 0;
 const MOD_STATIC: u32 = 1 << 1;
 
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let stripped = uri.strip_prefix("file://").unwrap_or(uri);
+    let stripped = uri.strip_prefix("file://")?;
+    let stripped = stripped.split(['?', '#']).next().unwrap_or(stripped);
     let mut decoded = String::with_capacity(stripped.len());
     let mut chars = stripped.chars();
     while let Some(c) = chars.next() {
@@ -5182,6 +5183,9 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
     }
 
     fn publish_diagnostics(&mut self, uri: &str) -> io::Result<()> {
+        if !uri.starts_with("file://") {
+            return Ok(());
+        }
         let diags = self
             .ensure_analysis(uri)
             .map(get_diagnostics)
@@ -6129,5 +6133,24 @@ fn main() -> i32:
         assert!(renamed_fn.contains("fn Rect.split_h(r: Rect) -> i32:"), "renamed_fn:\n{renamed_fn}");
         assert!(renamed_fn.contains("a = Rect.split_h(r)"), "renamed_fn:\n{renamed_fn}");
         assert!(renamed_fn.contains("b = r.split_h()"), "renamed_fn:\n{renamed_fn}");
+    }
+
+    #[test]
+    fn lsp_ignores_git_scheme_uris() {
+        let git_uri = "git:/d%3A/Desktop/neolang2/examples/mu.neo?%7B%22ref%22%3A%22~%22%7D";
+        assert_eq!(uri_to_path(git_uri), None);
+        assert!(uri_to_path("file:///tmp/demo.neo?foo=bar").is_some());
+
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: git_uri, text: "fn main() -> i32:\n    return missing_fn()\n" } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+        // Only the initialize response should be sent, no publishDiagnostics for `git:` URIs.
+        assert_eq!(responses.len(), 1, "unexpected responses: {responses:?}");
     }
 }

@@ -4,9 +4,9 @@ use crate::{DeviceInfo, RawCallback, SharedAudio};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,10 +28,13 @@ impl Guid {
     }
 }
 
+const IID_IUNKNOWN: Guid = Guid::from_u128(0x00000000_0000_0000_c000_000000000046);
 const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
 const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
+const IID_IMM_NOTIFICATION_CLIENT: Guid = Guid::from_u128(0x7991eec9_7e89_4d85_8390_6c703cec60c0);
 const IID_IAUDIO_CLIENT: Guid = Guid::from_u128(0x1cb9ad4c_dbfa_4c32_b178_c2f568a703b2);
 const IID_IAUDIO_RENDER_CLIENT: Guid = Guid::from_u128(0xf294acfc_3146_4483_a7bf_addca7c260e2);
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 
 #[repr(C)]
 struct PropertyKey {
@@ -93,7 +96,106 @@ struct IMMDeviceEnumeratorVtbl {
     get_default_audio_endpoint:
         unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32,
     get_device: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
+    register_endpoint_notification_callback:
+        unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    unregister_endpoint_notification_callback:
+        unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
 }
+
+#[repr(C)]
+struct IMMNotificationClientVtbl {
+    base: IUnknownVtbl,
+    on_device_state_changed: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32,
+    on_device_added: unsafe extern "system" fn(*mut c_void, *const u16) -> i32,
+    on_device_removed: unsafe extern "system" fn(*mut c_void, *const u16) -> i32,
+    on_default_device_changed: unsafe extern "system" fn(*mut c_void, u32, u32, *const u16) -> i32,
+    on_property_value_changed:
+        unsafe extern "system" fn(*mut c_void, *const u16, PropertyKey) -> i32,
+}
+
+#[repr(C)]
+struct DefaultDeviceNotifier {
+    vtbl: *const IMMNotificationClientVtbl,
+    refs: AtomicU32,
+    changed: Arc<AtomicBool>,
+}
+
+unsafe extern "system" fn notifier_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() || riid.is_null() {
+        return E_NOINTERFACE;
+    }
+    let id = unsafe { *riid };
+    if id == IID_IUNKNOWN || id == IID_IMM_NOTIFICATION_CLIENT {
+        unsafe {
+            (*(this as *const DefaultDeviceNotifier)).refs.fetch_add(1, Ordering::Relaxed);
+            *out = this;
+        }
+        0
+    } else {
+        unsafe { *out = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn notifier_add_ref(this: *mut c_void) -> u32 {
+    unsafe { (*(this as *const DefaultDeviceNotifier)).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn notifier_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut DefaultDeviceNotifier;
+    let prev = unsafe { (*obj).refs.fetch_sub(1, Ordering::AcqRel) };
+    if prev == 1 {
+        drop(unsafe { Box::from_raw(obj) });
+    }
+    prev.saturating_sub(1)
+}
+
+unsafe extern "system" fn notifier_noop_u32(_: *mut c_void, _: *const u16, _: u32) -> i32 {
+    0
+}
+
+unsafe extern "system" fn notifier_noop_str(_: *mut c_void, _: *const u16) -> i32 {
+    0
+}
+
+unsafe extern "system" fn notifier_on_default_changed(
+    this: *mut c_void,
+    flow: u32,
+    role: u32,
+    _dev_id: *const u16,
+) -> i32 {
+    if flow == E_RENDER && role == E_CONSOLE {
+        unsafe {
+            (*(this as *const DefaultDeviceNotifier)).changed.store(true, Ordering::Release);
+        }
+    }
+    0
+}
+
+unsafe extern "system" fn notifier_noop_prop(
+    _: *mut c_void,
+    _: *const u16,
+    _: PropertyKey,
+) -> i32 {
+    0
+}
+
+static NOTIFIER_VTBL: IMMNotificationClientVtbl = IMMNotificationClientVtbl {
+    base: IUnknownVtbl {
+        query_interface: notifier_qi,
+        add_ref: notifier_add_ref,
+        release: notifier_release,
+    },
+    on_device_state_changed: notifier_noop_u32,
+    on_device_added: notifier_noop_str,
+    on_device_removed: notifier_noop_str,
+    on_default_device_changed: notifier_on_default_changed,
+    on_property_value_changed: notifier_noop_prop,
+};
 
 #[repr(C)]
 struct IMMDeviceCollectionVtbl {
@@ -439,12 +541,14 @@ impl WasapiStream {
         let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        // Request a 50ms shared-mode buffer (in 100ns units) for jitter headroom.
+        let buffer_hns = 500_000i64.max(default_period * 4);
         let mut hr = unsafe {
             (vtbl::<IAudioClientVtbl>(client).initialize)(
                 client,
                 AUDCLNT_SHAREMODE_SHARED,
                 flags,
-                0,
+                buffer_hns,
                 0,
                 &wfx,
                 std::ptr::null(),
@@ -621,8 +725,18 @@ impl PlatformStream {
                     return;
                 }
 
+                let default_changed = Arc::new(AtomicBool::new(false));
+                let notifier = Box::into_raw(Box::new(DefaultDeviceNotifier {
+                    vtbl: &NOTIFIER_VTBL,
+                    refs: AtomicU32::new(1),
+                    changed: Arc::clone(&default_changed),
+                })) as *mut c_void;
+                let notifier_registered = (vtbl::<IMMDeviceEnumeratorVtbl>(enumerator)
+                    .register_endpoint_notification_callback)(
+                    enumerator, notifier
+                ) >= 0;
+
                 let mut switch_seq = shared_t.switch_seq.load(Ordering::Acquire);
-                let mut last_default_check = Instant::now();
                 let ctx_ptr = ctx_addr as *mut c_void;
 
                 while !shared_t.shutdown.load(Ordering::Relaxed) {
@@ -640,11 +754,10 @@ impl PlatformStream {
                         }
                     }
 
-                    // Poll default device changes every 250ms when following system default.
+                    // React to OS default-device change notifications without polling COM on the RT thread.
                     if shared_t.follow_default.load(Ordering::Relaxed)
-                        && last_default_check.elapsed() >= Duration::from_millis(250)
+                        && default_changed.swap(false, Ordering::AcqRel)
                     {
-                        last_default_check = Instant::now();
                         if let Some(def) = get_default_endpoint(enumerator) {
                             let def_id = device_id(def);
                             com_release(def);
@@ -710,6 +823,13 @@ impl PlatformStream {
                 }
 
                 drop(stream);
+                if notifier_registered {
+                    let _ = (vtbl::<IMMDeviceEnumeratorVtbl>(enumerator)
+                        .unregister_endpoint_notification_callback)(
+                        enumerator, notifier
+                    );
+                }
+                com_release(notifier);
                 com_release(enumerator);
                 if !avrt.is_null() {
                     AvRevertMmThreadCharacteristics(avrt);

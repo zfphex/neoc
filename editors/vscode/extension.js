@@ -108,9 +108,11 @@ function activate(context) {
 
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
+  const docSelector = { language: 'neolang', scheme: 'file' };
+
   // Helper to sync an open document
   function syncDocument(doc) {
-    if (doc.languageId === 'neolang' && rpc) {
+    if (doc.languageId === 'neolang' && doc.uri.scheme === 'file' && rpc) {
       rpc.notify('textDocument/didOpen', {
         textDocument: { uri: doc.uri.toString(), text: doc.getText(), version: doc.version }
       });
@@ -230,7 +232,7 @@ function activate(context) {
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument(doc => syncDocument(doc)),
     vscode.workspace.onDidChangeTextDocument(event => {
-      if (event.document.languageId === 'neolang') {
+      if (event.document.languageId === 'neolang' && event.document.uri.scheme === 'file' && rpc) {
         rpc.notify('textDocument/didChange', {
           textDocument: { uri: event.document.uri.toString(), version: event.document.version },
           contentChanges: [{ text: event.document.getText() }]
@@ -238,18 +240,20 @@ function activate(context) {
       }
     }),
     vscode.workspace.onDidCloseTextDocument(doc => {
-      if (doc.languageId === 'neolang') {
+      if (doc.languageId === 'neolang' && doc.uri.scheme === 'file') {
         diagnosticCollection.delete(doc.uri);
-        rpc.notify('textDocument/didClose', {
-          textDocument: { uri: doc.uri.toString() }
-        });
+        if (rpc) {
+          rpc.notify('textDocument/didClose', {
+            textDocument: { uri: doc.uri.toString() }
+          });
+        }
       }
     })
   );
 
   // Definition Provider (Cross-File)
   context.subscriptions.push(
-    vscode.languages.registerDefinitionProvider('neolang', {
+    vscode.languages.registerDefinitionProvider(docSelector, {
       async provideDefinition(doc, pos) {
         syncDocument(doc);
         const res = await rpc.request('textDocument/definition', {
@@ -270,7 +274,7 @@ function activate(context) {
 
   // Completion Provider
   context.subscriptions.push(
-    vscode.languages.registerCompletionItemProvider('neolang', {
+    vscode.languages.registerCompletionItemProvider(docSelector, {
       async provideCompletionItems(doc, pos) {
         syncDocument(doc);
         const items = await rpc.request('textDocument/completion', {
@@ -289,7 +293,7 @@ function activate(context) {
 
   // Hover Provider
   context.subscriptions.push(
-    vscode.languages.registerHoverProvider('neolang', {
+    vscode.languages.registerHoverProvider(docSelector, {
       async provideHover(doc, pos) {
         syncDocument(doc);
         const res = await rpc.request('textDocument/hover', {
@@ -316,7 +320,7 @@ function activate(context) {
   }
 
   context.subscriptions.push(
-    vscode.languages.registerDocumentSymbolProvider('neolang', {
+    vscode.languages.registerDocumentSymbolProvider(docSelector, {
       async provideDocumentSymbols(doc) {
         syncDocument(doc);
         const syms = await rpc.request('textDocument/documentSymbol', {
@@ -330,7 +334,7 @@ function activate(context) {
 
   // Rename Provider (F2)
   context.subscriptions.push(
-    vscode.languages.registerRenameProvider('neolang', {
+    vscode.languages.registerRenameProvider(docSelector, {
       async prepareRename(doc, pos) {
         if (!rpc) throw new Error('NeoLang LSP is not running.');
         syncDocument(doc);
@@ -383,7 +387,7 @@ function activate(context) {
   ], ['readonly', 'static']);
 
   context.subscriptions.push(
-    vscode.languages.registerDocumentSemanticTokensProvider('neolang', {
+    vscode.languages.registerDocumentSemanticTokensProvider(docSelector, {
       async provideDocumentSemanticTokens(doc) {
         syncDocument(doc);
         const res = await rpc.request('textDocument/semanticTokens/full', {

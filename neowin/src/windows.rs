@@ -38,6 +38,7 @@ const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_XBUTTONUP: u32 = 0x020C;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP_CMD: u32 = 0x8001;
 const WM_APP_EXIT: u32 = 0x8002;
@@ -162,6 +163,8 @@ unsafe extern "system" {
     fn GetDC(hwnd: Hwnd) -> Hdc;
     fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
     fn ValidateRect(hwnd: Hwnd, rect: *const WinRect) -> i32;
+    fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    fn ReleaseCapture() -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -398,21 +401,35 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
             shared.set_mouse_pos(px / scale, py / scale);
             0
         }
-        WM_LBUTTONDOWN => { shared.set_mouse_button(0, true); 0 }
-        WM_LBUTTONUP => { shared.set_mouse_button(0, false); 0 }
-        WM_RBUTTONDOWN => { shared.set_mouse_button(1, true); 0 }
-        WM_RBUTTONUP => { shared.set_mouse_button(1, false); 0 }
-        WM_MBUTTONDOWN => { shared.set_mouse_button(2, true); 0 }
-        WM_MBUTTONUP => { shared.set_mouse_button(2, false); 0 }
-        WM_XBUTTONDOWN => {
-            let btn = if ((wparam >> 16) & 0xFFFF) == 1 { 3 } else { 4 };
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            let (btn, res) = match msg {
+                WM_LBUTTONDOWN => (0, 0),
+                WM_RBUTTONDOWN => (1, 0),
+                WM_MBUTTONDOWN => (2, 0),
+                _ => (if ((wparam >> 16) & 0xFFFF) == 1 { 3 } else { 4 }, 1),
+            };
             shared.set_mouse_button(btn, true);
-            1
+            unsafe { SetCapture(hwnd) };
+            res
         }
-        WM_XBUTTONUP => {
-            let btn = if ((wparam >> 16) & 0xFFFF) == 1 { 3 } else { 4 };
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+            let (btn, res) = match msg {
+                WM_LBUTTONUP => (0, 0),
+                WM_RBUTTONUP => (1, 0),
+                WM_MBUTTONUP => (2, 0),
+                _ => (if ((wparam >> 16) & 0xFFFF) == 1 { 3 } else { 4 }, 1),
+            };
             shared.set_mouse_button(btn, false);
-            1
+            if shared.mouse_down.load(Ordering::Relaxed) == 0 {
+                unsafe { ReleaseCapture() };
+            }
+            res
+        }
+        WM_CAPTURECHANGED => {
+            if lparam as Hwnd != hwnd && shared.mouse_down.swap(0, Ordering::Relaxed) != 0 {
+                shared.bump_event();
+            }
+            0
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) & 0xFFFF) as i16 as f32 / 120.0;
@@ -443,6 +460,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
                 w.store(0, Ordering::Relaxed);
             }
             shared.mouse_down.store(0, Ordering::Relaxed);
+            shared.bump_event();
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

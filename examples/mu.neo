@@ -356,7 +356,7 @@ fn pump_audio(mut app: AppState, max_chunks: i32, force: bool):
     chunk = app.pcm.len
     if chunk == 0:
         return
-    target = ((app.out_sr as u64) * (app.out_ch as u64)) / 2
+    target = (app.out_sr as u64) * (app.out_ch as u64)
     mut chunks = 0
     loop !app.eof && chunks < max_chunks && (force || app.out.buffered() < target) && app.out.writable() >= chunk:
         mut dst = app.pcm.as_mut_slice()
@@ -406,7 +406,7 @@ fn start_song(mut app: AppState, songs: Table[Song], song_id: i32):
                 app.loaded_song = song_id
                 app.has_loaded_song = true
                 app.playing = true
-                pump_audio(app, 4, true)
+                pump_audio(app, 12, true)
             else:
                 app.has_loaded_song = false
                 app.playing = false
@@ -458,7 +458,7 @@ fn seek_to(mut app: AppState, secs: f32):
             app.seek_base = target as f64
             app.eof = false
             if app.playing:
-                pump_audio(app, 4, true)
+                pump_audio(app, 12, true)
 
 fn queue_next(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
     if app.queue_len <= 0:
@@ -481,7 +481,7 @@ fn queue_prev(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
 fn tick_playback(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
     if !app.playing || app.dec.handle == 0 || app.out.handle == 0:
         return
-    pump_audio(app, 8, false)
+    pump_audio(app, 12, false)
     if !app.is_seeking && app.out_sr > 0:
         app.elapsed = (app.seek_base + (app.out.played_frames() as f64) / (app.out_sr as f64)) as f32
     if app.eof && app.out.buffered() == 0:
@@ -746,6 +746,7 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
         app.has_selected_song = false
 
 fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], songs: Table[Song], bounds: Rect):
+    mut row_clicked = false
     with ui.flow_down().bounds(bounds).padlr(36).padtb(12):
         ui.text("Queue").fg(TEXT).font_size(42.0)
         ui.text(format("% tracks", app.queue_len)).font_size(14.0).fg(TEXT_MUTED)
@@ -809,6 +810,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
             loop i in 0..app.queue_len:
                 sid = queue[i]
                 is_play = app.queue_playing_idx == i && app.has_playing_song && app.playing_song == sid
+                is_sel = app.has_selected_song && app.selected_song == sid
                 is_drag = app.is_dragging && app.drag_idx == i
                 slot = ui.animate_f32(ANIM_QUEUE_BASE + (sid as u64), if is_drag: carried else: (i as f32), if is_drag: 0.0 else: 0.18, Ease.OutCubic)
                 ry_f = list_y + slot * row_step_f - scroll_off
@@ -834,8 +836,8 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                     .h(ROW_HEIGHT)
                     .depth(row_depth)
                     .children_center():
-                    row_bg: u32 = if is_drag: GRAY_850 else if is_play: ROW_SELECTED else: 0
-                    row_hov: u32 = if app.is_dragging: 0 else: ROW_SELECTED
+                    row_bg: u32 = if is_drag: GRAY_850 else: 0
+                    row_hov: u32 = if app.is_dragging: 0 else: ROW_HOVER
                     with ui.flow_right()
                         .rad(8)
                         .gap(12)
@@ -844,6 +846,8 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                         .padlr(12)
                         .bg(row_bg)
                         .hover(row_hov)
+                        .selected(ROW_SELECTED)
+                        .is_selected(!is_drag && (is_play || is_sel))
                         .children_center():
                         ui.text(songs.track_str[sid]).w(20).fg(if is_play: ACCENT else: TEXT_FAINT)
                         artwork(ui, 36, 4, songs.art_color[sid], songs.art_accent[sid])
@@ -867,9 +871,16 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                         app.is_dragging = true
                         app.drag_idx = i
                         app.drag_grab = ui.drag_start_y - ry_f
-                    else if !app.is_dragging && (row_st.double_clicked || row_st.clicked):
+                    else if !app.is_dragging && row_st.double_clicked:
+                        row_clicked = true
                         app.queue_playing_idx = i
                         start_song(app, songs, sid)
+                    else if !app.is_dragging && row_st.clicked:
+                        row_clicked = true
+                        app.selected_song = sid
+                        app.has_selected_song = true
+    if ui.mouse_pressed && !row_clicked && !app.is_dragging:
+        app.has_selected_song = false
 
 fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[Song], bounds: Rect):
     paint_rect(ui, bounds).bg(SIDEBAR).border(BORDER_DIM).border_sides(BorderSide.Top)
@@ -1118,7 +1129,7 @@ fn main():
 
                 body_r, con_r = right_r.split_v(-84)
 
-                if app.selected_mode != Mode.Library:
+                if app.selected_mode != Mode.Library && app.selected_mode != Mode.Queue:
                     app.has_selected_song = false
                 match app.selected_mode:
                     Mode.Library: draw_library(ui, app, queue, artists, albums, songs, body_r)
@@ -1141,7 +1152,7 @@ fn main():
             cur_px = ((app.elapsed / dur) * bar_px) as i32
             next_px_dt = (((cur_px + 1) as f32) * (dur / bar_px)) - app.elapsed
             rem_dt = (app.duration - app.elapsed).max(0.05)
-            wait_ms = ((next_px_dt.min(rem_dt) * 1000.0) as i32).clamp(16, 200)
+            wait_ms = ((next_px_dt.min(rem_dt) * 1000.0) as i32).clamp(16, 100)
             ui.wait().timeout_ms(wait_ms)
         else:
             ui.wait()
