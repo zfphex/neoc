@@ -1294,9 +1294,41 @@ impl ProgramIndex {
             match item {
                 TopItem::Callable(hdr) => {
                     let fid = FnId(self.fns.len() as u32);
-                    let owner_type = hdr
-                        .owner_type
-                        .and_then(|sym| self.resolve_type_in_file(hdr.header_span.file, sym));
+                    let owner_type = match hdr.owner_type {
+                        Some(sym) => match self.resolve_type_in_file(hdr.header_span.file, sym) {
+                            Some(tid) => Some(tid),
+                            None => {
+                                let tname = self.interner.resolve(sym).to_string();
+                                let mut diag = Diagnostic::error(
+                                    hdr.header_span,
+                                    format!("unknown type `{tname}` in method declaration"),
+                                )
+                                .with_rule("types.resolve")
+                                .with_primary_label(format!("type `{tname}` not found in this scope"));
+                                let mut cands: Vec<&str> = Vec::new();
+                                if self.multi_package {
+                                    let pkg = self.file_pkg(hdr.header_span.file);
+                                    for (&(p, s), _) in &self.pkg_types {
+                                        if p == pkg {
+                                            cands.push(self.interner.resolve(s));
+                                        }
+                                    }
+                                } else {
+                                    for &s in self.type_by_name.keys() {
+                                        cands.push(self.interner.resolve(s));
+                                    }
+                                }
+                                if let Some(best) = find_best_match(&tname, cands) {
+                                    diag = diag.with_help(format!(
+                                        "a type with a similar name exists: `{best}`"
+                                    ));
+                                }
+                                diags.emit(diag);
+                                Some(TypeId::ERROR)
+                            }
+                        },
+                        None => None,
+                    };
                     let mut params = Vec::with_capacity(hdr.params.len());
                     for p in &hdr.params {
                         let pty = self.resolve_type_ref(&p.ty, diags);
@@ -1542,29 +1574,31 @@ impl ProgramIndex {
                     });
 
                     if let Some(ot) = owner_type {
-                        // `types.struct.swizzle`: reject method names colliding with valid same-arity swizzles.
-                        if let TypeKind::Struct(sm) = &self.types[ot.0 as usize].kind {
-                            if sm.is_swizzle && sm.simd_lanes >= 2 {
-                                let mname = self.interner.resolve(hdr.name);
-                                if mname.len() == sm.simd_lanes as usize
-                                    && mname.bytes().all(|b| {
-                                        sm.fields.iter().any(|f| {
-                                            let fnm = self.interner.resolve(f.name);
-                                            fnm.len() == 1 && fnm.as_bytes()[0] == b
+                        if ot != TypeId::ERROR {
+                            // `types.struct.swizzle`: reject method names colliding with valid same-arity swizzles.
+                            if let TypeKind::Struct(sm) = &self.types[ot.0 as usize].kind {
+                                if sm.is_swizzle && sm.simd_lanes >= 2 {
+                                    let mname = self.interner.resolve(hdr.name);
+                                    if mname.len() == sm.simd_lanes as usize
+                                        && mname.bytes().all(|b| {
+                                            sm.fields.iter().any(|f| {
+                                                let fnm = self.interner.resolve(f.name);
+                                                fnm.len() == 1 && fnm.as_bytes()[0] == b
+                                            })
                                         })
-                                    })
-                                {
-                                    diags.error(
-                                        hdr.header_span,
-                                        "types.struct.swizzle",
-                                        format!(
-                                            "method `{mname}` collides with a valid swizzle on `@swizzle` struct"
-                                        ),
-                                    );
+                                    {
+                                        diags.error(
+                                            hdr.header_span,
+                                            "types.struct.swizzle",
+                                            format!(
+                                                "method `{mname}` collides with a valid swizzle on `@swizzle` struct"
+                                            ),
+                                        );
+                                    }
                                 }
                             }
+                            self.method_by_key.insert((ot, hdr.name), fid);
                         }
-                        self.method_by_key.insert((ot, hdr.name), fid);
                     } else {
                         let pkg = self.file_pkg(hdr.header_span.file);
                         if self.multi_package {

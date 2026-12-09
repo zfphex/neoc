@@ -118,27 +118,27 @@ struct Rect:
     h: i32 = 0
 
 @inline
-fn rect_right(r: Rect) -> i32:
+fn Rect.right(r: Rect) -> i32:
     return r.x + r.w
 
 @inline
-fn rect_bottom(r: Rect) -> i32:
+fn Rect.bottom(r: Rect) -> i32:
     return r.y + r.h
 
 @inline
-fn rect_outer(r: Rect, dx: i32, dy: i32) -> Rect:
+fn Rect.outer(r: Rect, dx: i32, dy: i32) -> Rect:
     return Rect(r.x - dx, r.y - dy, r.w + dx * 2, r.h + dy * 2)
 
 @inline
-fn rect_with_w(r: Rect, w: i32) -> Rect:
+fn Rect.with_w(r: Rect, w: i32) -> Rect:
     return Rect(r.x, r.y, max(0, w), r.h)
 
 @inline
-fn rect_with_h(r: Rect, h: i32) -> Rect:
+fn Rect.with_h(r: Rect, h: i32) -> Rect:
     return Rect(r.x, r.y, r.w, max(0, h))
 
 @inline
-fn rect_inset(r: Rect, pl: i32, pt: i32, pr: i32, pb: i32) -> Rect:
+fn Rect.inset(r: Rect, pl: i32, pt: i32, pr: i32, pb: i32) -> Rect:
     return Rect(r.x + pl, r.y + pt, max(0, r.w - pl - pr), max(0, r.h - pt - pb))
 
 # Packed SIMD MinMax: (x0, y0, -x1, -y1) -> scissor intersection is 1 SIMD max()
@@ -150,11 +150,11 @@ struct Box4:
     ny1: f32 = -10000.0
 
 @inline
-fn box_from_rect(x: f32, y: f32, w: f32, h: f32) -> Box4:
+fn Box4.from_rect(x: f32, y: f32, w: f32, h: f32) -> Box4:
     return Box4(x, y, -(x + w), -(y + h))
 
 @inline
-fn box_intersect(a: Box4, b: Box4) -> Box4:
+fn Box4.intersect(a: Box4, b: Box4) -> Box4:
     return max(a, b)
 
 struct State:
@@ -1164,7 +1164,7 @@ fn pop(mut ui: Ui):
 
     # Clipped interaction on finalized bounds (in parent clip space)
     outer_b = Rect(paint_x0, paint_y0, max(0, paint_x1 - paint_x0), max(0, paint_y1 - paint_y0))
-    inner_b = rect_inset(Rect(f_x, f_y, final_w, final_h), f_pl, f_pt, f_pr, f_pb)
+    inner_b = Rect(f_x, f_y, final_w, final_h).inset(f_pl, f_pt, f_pr, f_pb)
     st = rect_state_inner(ui, outer_b, inner_b)
     ui.last = st
 
@@ -1265,7 +1265,7 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
     if is_scroll || props.clip:
         cw = if rw > 0: rw as f32 else: max(0.0, (-p_clip.nx1) - (rx as f32))
         ch = if rh > 0: rh as f32 else: max(0.0, (-p_clip.ny1) - (ry as f32))
-        clip = box_intersect(box_from_rect(rx as f32, ry as f32, cw, ch), p_clip)
+        clip = Box4.from_rect(rx as f32, ry as f32, cw, ch).intersect(p_clip)
 
     z = if props.depth > 0: props.depth else: current_depth(ui)
     has_border = color_alpha(props.border) > 0 || color_alpha(props.hover_border) > 0 || color_alpha(props.selected_border) > 0
@@ -1348,7 +1348,7 @@ fn place_left(mut ui: Ui) -> i32:
 
 fn clipped(mut ui: Ui, r: Rect) -> i32:
     p_clip = current_clip(ui)
-    clip = box_intersect(box_from_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32), p_clip)
+    clip = Box4.from_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32).intersect(p_clip)
     z = current_depth(ui)
     ui.frames[ui.depth] = Frame(
         rect_idx: -1,
@@ -1545,7 +1545,7 @@ fn rect(mut ui: Ui) -> State:
     b = if has_bounds: style.bounds else: place_item(ui, req_w, req_h, pl + pr, pt + pb, style.x, style.y, style.has_align, style.align, true)
 
     paint_b = Rect(b.x - ml, b.y - mt, b.w + ml + mr, b.h + mt + mb)
-    inner_b = rect_inset(b, pl, pt, pr, pb)
+    inner_b = b.inset(pl, pt, pr, pb)
     st = rect_state_inner(ui, paint_b, inner_b)
 
     mut col = style.bg
@@ -1584,7 +1584,7 @@ fn text(mut ui: Ui, txt: str) -> State:
     tw = if need_tw: measure_text_width_h(ui, txt, eff_px, sh) else: 0.0
     th = measure_text_height(ui, eff_px)
     b = if has_bounds: style.bounds else: place_item(ui, req_w, req_h, ceil_i32(tw) + pl + pr, round_i32(th) + pt + pb, style.x, style.y, style.has_align, style.align, true)
-    inner_b = rect_inset(b, pl, pt, pr, pb)
+    inner_b = b.inset(pl, pt, pr, pb)
     st = rect_state_inner(ui, b, inner_b)
 
     mut col = style.bg

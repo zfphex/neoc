@@ -3,6 +3,7 @@ use window
 use neoui
 use file
 use str
+use audio
 
 # Palette (strict 0xAARRGGBB, matching mu_gui2)
 const GRAY_100: u32 = 0xFFEDE9E5
@@ -83,6 +84,8 @@ struct Song:
     track_str: str = "01"
     title: str = ""
     artist_album: str = ""
+    path: str = ""
+    gain: f32 = 1.0
     duration: f32 = 180.0
     dur_str: str = "03:00"
     art_color: u32 = 0xFF2A2929
@@ -97,20 +100,33 @@ struct AppState:
     queue_scroll: Scroll = Scroll(..default)
     playing_song: i32 = 0
     has_playing_song: bool = false
+    loaded_song: i32 = -1
+    has_loaded_song: bool = false
     selected_song: i32 = 0
     has_selected_song: bool = false
     playing_artist: i32 = -1
     playing: bool = false
     shuffle: bool = false
     repeat: bool = false
+    is_seeking: bool = false
     elapsed: f32 = 0.0
     duration: f32 = 0.0
     volume: i32 = 72
+    unmute_volume: i32 = 72
+    rng_state: u32 = 0x12345678
     queue_len: i32 = 0
     queue_playing_idx: i32 = 0
     is_dragging: bool = false
     drag_idx: i32 = 0
     drag_grab: f32 = 0.0
+    out: AudioOutput = AudioOutput(handle: 0)
+    dec: AudioDecoder = AudioDecoder(handle: 0)
+    pcm: Vec[f32] = Vec[f32]()
+    out_sr: u32 = 0
+    out_ch: u32 = 0
+    eof: bool = false
+    seek_base: f64 = 0.0
+    track_gain: f32 = 1.0
 
 # ------------------------------------------------------------------------------
 # Custom fallback widgets (primitive rendering strictly inside laid-out boxes)
@@ -204,8 +220,10 @@ struct RawSong:
     artist: str = ""
     disc: i32 = 1
     track: i32 = 1
+    path: str = ""
+    gain: f32 = 1.0
     year: i32 = 0
-    duration: i32 = 0
+    duration: f32 = 0.0
 
 fn str_cmp_ci(a: str, b: str) -> i32:
     n = if a.len < b.len: a.len as i32 else: b.len as i32
@@ -248,13 +266,16 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
         artist, r3 = r2.split_once("\t") or_else: continue
         disc, r4 = r3.split_once("\t") or_else: continue
         track, r5 = r4.split_once("\t") or_else: continue
-        _, r6 = r5.split_once("\t") or_else: continue
-        _, r7 = r6.split_once("\t") or_else ("", "")
+        path, r6 = r5.split_once("\t") or_else: continue
+        gain_s, r7 = r6.split_once("\t") or_else ("", "")
         year, dur = r7.split_once("\t") or_else (r7, "")
+        parsed_gain = parse_f32(gain_s) or_else 1.0
+        gain = if parsed_gain > 0.0: parsed_gain else: 1.0
         raw.push(RawSong(
             title: title, album: album, artist: artist,
             disc: parse_i32(disc) or_else 0, track: parse_i32(track) or_else 0,
-            year: parse_i32(year) or_else 0, duration: (parse_f32(dur) or_else 0.0) as i32,
+            path: path, gain: gain,
+            year: parse_i32(year) or_else 0, duration: parse_f32(dur) or_else 0.0,
         ))
 
     raw.sort_by(song_less)
@@ -284,15 +305,17 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
                 rs = raw[k]
                 if year == 0 && rs.year != 0:
                     year = rs.year
-                hrs = rs.duration / 3600
-                mins = (rs.duration % 3600) / 60
-                secs = rs.duration % 60
+                dur_s = rs.duration as i32
+                hrs = dur_s / 3600
+                mins = (dur_s % 3600) / 60
+                secs = dur_s % 60
                 dstr = if hrs > 0: arena.format("%02:%02:%02", hrs, mins, secs) else: arena.format("%02:%02", mins, secs)
                 songs.push(Song(
                     artist_idx: a_idx, album_idx: alb_idx,
                     track_str: arena.format("%02", rs.track),
                     title: rs.title, artist_album: aa,
-                    duration: rs.duration as f32,
+                    path: rs.path, gain: rs.gain,
+                    duration: rs.duration,
                     dur_str: dstr,
                     art_color: bg, art_accent: acc,
                 ))
@@ -327,12 +350,56 @@ fn load_artist_queue(mut app: AppState, mut queue: Vec[i32], artists: Table[Arti
     app.queue_len = cnt
     app.playing_artist = artist_idx
 
-fn play_song(mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], songs: Table[Song], song_id: i32):
+fn start_song(mut app: AppState, songs: Table[Song], song_id: i32):
     app.playing_song = song_id
     app.has_playing_song = true
-    app.playing = true
+    app.is_seeking = false
     app.elapsed = 0.0
     app.duration = songs.duration[song_id]
+    app.seek_base = 0.0
+    app.eof = false
+    app.track_gain = songs.gain[song_id]
+
+    audio_decoder_destroy(app.dec)
+    match AudioDecoder.open(songs.path[song_id]):
+        Option.Some(new_dec):
+            app.dec = new_dec
+            sr = app.dec.sample_rate()
+            ch = app.dec.channels()
+            d = app.dec.duration_secs()
+            if d > 0.0:
+                app.duration = d as f32
+            if app.out.handle == 0 || app.out_sr != sr || app.out_ch != ch:
+                audio_destroy(app.out)
+                match audio_open("", sr, ch, 65536):
+                    Option.Some(new_out):
+                        app.out = new_out
+                        app.out_sr = sr
+                        app.out_ch = ch
+                    Option.None:
+                        app.out = AudioOutput(handle: 0)
+                        app.out_sr = 0
+                        app.out_ch = 0
+            if app.out.handle != 0:
+                app.out.flush()
+                app.out.reset_played_frames()
+                app.out.set_volume(((app.volume as f32) / 100.0) * app.track_gain)
+                app.out.set_paused(false)
+                app.pcm.resize((ch as u64) * 2048, 0.0)
+                app.loaded_song = song_id
+                app.has_loaded_song = true
+                app.playing = true
+            else:
+                app.has_loaded_song = false
+                app.playing = false
+        Option.None:
+            app.has_loaded_song = false
+            app.playing = false
+            if app.out.handle != 0:
+                app.out.flush()
+                app.out.set_paused(true)
+
+fn play_song(mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], songs: Table[Song], song_id: i32):
     a_idx = songs.artist_idx[song_id]
     if app.playing_artist != a_idx:
         load_artist_queue(app, queue, artists, a_idx)
@@ -340,39 +407,77 @@ fn play_song(mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], son
         if queue[i] == song_id:
             app.queue_playing_idx = i
             break
+    start_song(app, songs, song_id)
+
+fn toggle_playback(mut app: AppState, songs: Table[Song]):
+    if !app.has_playing_song:
+        return
+    if app.playing:
+        app.playing = false
+        if app.out.handle != 0:
+            app.out.set_paused(true)
+    else if !app.has_loaded_song || app.loaded_song != app.playing_song:
+        start_song(app, songs, app.playing_song)
+    else if app.out.handle != 0:
+        app.out.set_paused(false)
+        app.playing = true
+
+fn set_app_volume(mut app: AppState, vol: i32):
+    v = vol.clamp(0, 100)
+    if v == app.volume:
+        return
+    app.volume = v
+    if app.out.handle != 0:
+        app.out.set_volume(((v as f32) / 100.0) * app.track_gain)
+
+fn seek_to(mut app: AppState, secs: f32):
+    target = secs.clamp(0.0, app.duration.max(0.0))
+    app.elapsed = target
+    if app.dec.handle != 0 && app.out.handle != 0:
+        if app.dec.seek(target as f64):
+            app.out.flush()
+            app.out.reset_played_frames()
+            app.seek_base = target as f64
+            app.eof = false
 
 fn queue_next(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
     if app.queue_len <= 0:
         return
-    next_idx = (app.queue_playing_idx + 1) % app.queue_len
+    mut next_idx = (app.queue_playing_idx + 1) % app.queue_len
+    if app.shuffle && app.queue_len > 1:
+        app.rng_state = app.rng_state * 1664525 + 1013904223
+        pick = ((app.rng_state >> 8) as i32).abs() % (app.queue_len - 1)
+        next_idx = if pick >= app.queue_playing_idx: pick + 1 else: pick
     app.queue_playing_idx = next_idx
-    sid = queue[next_idx]
-    app.playing_song = sid
-    app.has_playing_song = true
-    app.elapsed = 0.0
-    app.duration = songs.duration[sid]
-    app.playing = true
+    start_song(app, songs, queue[next_idx])
 
 fn queue_prev(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
     if app.queue_len <= 0:
         return
     prev_idx = (app.queue_playing_idx + app.queue_len - 1) % app.queue_len
     app.queue_playing_idx = prev_idx
-    sid = queue[prev_idx]
-    app.playing_song = sid
-    app.has_playing_song = true
-    app.elapsed = 0.0
-    app.duration = songs.duration[sid]
-    app.playing = true
+    start_song(app, songs, queue[prev_idx])
 
-fn tick_playback(mut app: AppState, queue: Vec[i32], songs: Table[Song], dt: f32):
-    if !app.playing: return
-    app.elapsed += dt
-    if app.elapsed < app.duration: return
-    if app.repeat:
-        app.elapsed = 0.0
-    else:
-        queue_next(app, queue, songs)
+fn tick_playback(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
+    if !app.playing || app.dec.handle == 0 || app.out.handle == 0:
+        return
+    chunk = app.pcm.len
+    mut chunks = 0
+    loop !app.eof && chunks < 8 && app.out.writable() >= chunk:
+        mut dst = app.pcm.as_mut_slice()
+        n = app.dec.read(dst)
+        if n == 0:
+            app.eof = true
+        else:
+            app.out.write(dst[0..n])
+        chunks += 1
+    if !app.is_seeking && app.out_sr > 0:
+        app.elapsed = (app.seek_base + (app.out.played_frames() as f64) / (app.out_sr as f64)) as f32
+    if app.eof && app.out.buffered() == 0:
+        if app.repeat:
+            seek_to(app, 0.0)
+        else:
+            queue_next(app, queue, songs)
 
 # ------------------------------------------------------------------------------
 # Views (Declarative flow_* / scroll / rect / text / circle)
@@ -484,7 +589,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
 
         with ui.scroll(app.artist_scroll).bounds(artist_r).padlr(8):
             view_y0 = artist_r.y
-            view_y1 = rect_bottom(artist_r)
+            view_y1 = artist_r.bottom()
             mut cur_y = view_y0 - round_i32(app.artist_scroll.offset + app.artist_scroll.stretch)
             mut last_letter = ""
             loop i in 0..(artists.count as i32):
@@ -561,7 +666,7 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
         title_h = round_i32(measure_text_height(ui, 24.0))
         with ui.scroll(app.library_scroll):
             lib_y0 = lib_r.y
-            lib_y1 = rect_bottom(lib_r)
+            lib_y1 = lib_r.bottom()
             mut cur_y = lib_y0 - round_i32(app.library_scroll.offset + app.library_scroll.stretch)
             alb_start = artists.album_start[a_idx]
             alb_cnt = artists.album_count[a_idx]
@@ -639,7 +744,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
 
         list_r = ui.current_frame_bounds()
         list_y = list_r.y as f32
-        list_bot = rect_bottom(list_r) as f32
+        list_bot = list_r.bottom() as f32
         row_h_f = ROW_HEIGHT as f32
         row_step_f = ROW_STEP as f32
         mut carried: f32 = 0.0
@@ -688,7 +793,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
 
         scroll_off = app.queue_scroll.offset + app.queue_scroll.stretch
         list_y0_i = list_r.y
-        list_y1_i = rect_bottom(list_r)
+        list_y1_i = list_r.bottom()
         with ui.flow_scroll(app.queue_scroll).gap(ROW_GAP):
             loop i in 0..app.queue_len:
                 sid = queue[i]
@@ -753,7 +858,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                         app.drag_grab = ui.drag_start_y - ry_f
                     else if !app.is_dragging && (row_st.double_clicked || row_st.clicked):
                         app.queue_playing_idx = i
-                        play_song(app, queue, artists, songs, sid)
+                        start_song(app, songs, sid)
 
 fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[Song], bounds: Rect):
     paint_rect(ui, bounds).bg(SIDEBAR).border(BORDER_DIM).border_sides(BorderSide.Top)
@@ -796,7 +901,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
                 .rad(16)
                 .pad(4)
                 .clicked:
-                app.playing = !app.playing
+                toggle_playback(app, songs)
             if icon(ui, Icon.Forward as i32).clicked:
                 queue_next(app, queue, songs)
             if icon(ui, Icon.Repeat as i32).fg(if app.repeat: ACCENT else: TEXT_TERTIARY).clicked:
@@ -811,17 +916,21 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
             el_s = app.elapsed.max(0.0) as i32
             ui.text(format("%02:%02", el_s / 60, el_s % 60)).w(36).font_size(13.0).fg(TEXT_MUTED).content_right()
             track = ui.rect().w(-46).h(4).bg(TRACK_EMPTY).rad(2)
-            outset = rect_outer(track.bounds, 0, 12)
+            outset = track.bounds.outer(0, 12)
             seek_pct = ui.drag_percentage_x(outset)
             if seek_pct >= 0.0:
+                app.is_seeking = true
                 app.elapsed = app.duration * seek_pct
+            else if app.is_seeking && !ui.mouse_down:
+                app.is_seeking = false
+                seek_to(app, app.elapsed)
             if app.has_playing_song && app.playing_song >= 0 && app.playing_song < (songs.count as i32):
                 ui.text(songs.dur_str[app.playing_song]).w(36).font_size(13.0).fg(TEXT_MUTED)
             else:
                 ui.text("00:00").w(36).font_size(13.0).fg(TEXT_MUTED)
             ratio = if app.duration > 0.0: (app.elapsed / app.duration).clamp(0.0, 1.0) else: 0.0
             if ratio > 0.0:
-                paint_rect(ui, rect_with_w(track.bounds, ((track.bounds.w as f32) * ratio) as i32)).bg(ACCENT).rad(2)
+                paint_rect(ui, track.bounds.with_w(((track.bounds.w as f32) * ratio) as i32)).bg(ACCENT).rad(2)
 
     with ui.flow_left()
         .bounds(extras_r)
@@ -833,12 +942,16 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
         slider = ui.rect().w(96).h(4).rad(2).bg(TRACK_EMPTY)
         vol_ratio = (app.volume as f32) / 100.0
         if vol_ratio > 0.0:
-            paint_rect(ui, rect_with_w(slider.bounds, ((slider.bounds.w as f32) * vol_ratio) as i32)).bg(ACCENT).rad(2)
-        vol_pct = ui.drag_percentage_x(rect_outer(slider.bounds, 0, 12))
+            paint_rect(ui, slider.bounds.with_w(((slider.bounds.w as f32) * vol_ratio) as i32)).bg(ACCENT).rad(2)
+        vol_pct = ui.drag_percentage_x(slider.bounds.outer(0, 12))
         if vol_pct >= 0.0:
-            app.volume = (vol_pct * 100.0) as i32
+            set_app_volume(app, (vol_pct * 100.0) as i32)
         if icon(ui, Icon.Volume as i32).clicked:
-            app.volume = if app.volume > 0: 0 else: 72
+            if app.volume > 0:
+                app.unmute_volume = app.volume
+                set_app_volume(app, 0)
+            else:
+                set_app_volume(app, if app.unmute_volume > 0: app.unmute_volume else: 72)
 
 fn draw_placeholder_page(mut ui: Ui, title: str, bounds: Rect):
     with ui.flow_down().bounds(bounds).padlr(36).padtb(12):
@@ -945,7 +1058,7 @@ fn main():
     load_mu_db(db_text, str_arena, artists, albums, songs)
 
     mut queue = Vec[i32]()
-    mut app = AppState()
+    mut app = AppState(out: AudioOutput(handle: 0), dec: AudioDecoder(handle: 0), pcm: Vec[f32](), ..default)
     if artists.count > 0:
         load_artist_queue(app, queue, artists, app.selected_artist)
         if app.queue_len > 0:
@@ -958,7 +1071,7 @@ fn main():
     load_mu_font(ui)
 
     loop ui.window.is_open():
-        tick_playback(app, queue, songs, ui.dt)
+        tick_playback(app, queue, songs)
 
         mut any_key = false
         loop key in ui.window.pressed_keys():
@@ -970,13 +1083,13 @@ fn main():
                 KeyCode.Num2: app.selected_mode = Mode.Queue
                 KeyCode.Num3: app.selected_mode = Mode.Playlist
                 KeyCode.Num4: app.selected_mode = Mode.Settings
-                KeyCode.Space: app.playing = !app.playing
-                KeyCode.W: app.volume = (app.volume + 5).min(100)
-                KeyCode.S: app.volume = (app.volume - 5).max(0)
+                KeyCode.Space: toggle_playback(app, songs)
+                KeyCode.W: set_app_volume(app, app.volume + 5)
+                KeyCode.S: set_app_volume(app, app.volume - 5)
                 KeyCode.A: queue_prev(app, queue, songs)
                 KeyCode.D: queue_next(app, queue, songs)
-                KeyCode.Q: app.elapsed = (app.elapsed - 10.0).max(0.0)
-                KeyCode.E: app.elapsed = (app.elapsed + 10.0).min(app.duration)
+                KeyCode.Q: seek_to(app, app.elapsed - 10.0)
+                KeyCode.E: seek_to(app, app.elapsed + 10.0)
                 _: continue
 
         if !ui.window.is_open():
@@ -1016,8 +1129,8 @@ fn main():
             dur = app.duration.max(0.001)
             cur_px = ((app.elapsed / dur) * bar_px) as i32
             next_px_dt = (((cur_px + 1) as f32) * (dur / bar_px)) - app.elapsed
-            rem_dt = app.duration - app.elapsed
-            wait_ms = ((next_px_dt.min(rem_dt) * 1000.0) as i32).max(1)
+            rem_dt = (app.duration - app.elapsed).max(0.05)
+            wait_ms = ((next_px_dt.min(rem_dt) * 1000.0) as i32).clamp(16, 200)
             ui.wait().timeout_ms(wait_ms)
         else:
             ui.wait()
