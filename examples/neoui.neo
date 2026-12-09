@@ -2038,18 +2038,58 @@ fn raster_rect_fb(mut fb: mut [u32], fb_w: i32, dx0: i32, dy0: i32, dx1: i32, dy
             r_out = min(br_f, min(hw, hh))
             bx_inner = hw - r_out
             by_inner = hh - r_out
+            band = (max(r_out, b_thick + 0.5) as i32) + 1
+            b_pad = (b_thick as i32) + 1
+            top_end = min(vy1, max(vy0, py0 + band))
+            bot_start = max(top_end, min(vy1, py1 - band))
+            left_end = min(vx1, max(vx0, px0 + band))
+            right_start = max(left_end, min(vx1, px1 - band))
+            mid_l_end = min(vx1, max(vx0, px0 + b_pad))
+            mid_r_start = max(mid_l_end, min(vx1, px1 - b_pad))
             loop sy in vy0..vy1:
                 row_off = sy * fb_w
-                qy = abs(((sy as f32) + 0.5) - cy) - by_inner
-                qy_pos = max(qy, 0.0)
-                qy_pos2 = qy_pos * qy_pos
-                loop sx in vx0..vx1:
-                    qx = abs(((sx as f32) + 0.5) - cx) - bx_inner
-                    qx_pos = max(qx, 0.0)
-                    d_out = sqrt(qx_pos * qx_pos + qy_pos2) + min(max(qx, qy), 0.0) - r_out
-                    cov = min(0.5 - d_out, d_out + b_thick + 0.5).clamp(0.0, 1.0) * b_a
-                    if cov > 0.0:
-                        fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], (cov * 256.0) as u32)
+                if sy >= top_end && sy < bot_start:
+                    loop sx in vx0..mid_l_end:
+                        d_out = abs(((sx as f32) + 0.5) - cx) - hw
+                        cov = min(0.5 - d_out, d_out + b_thick + 0.5).clamp(0.0, 1.0) * b_a
+                        if cov > 0.0:
+                            fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], (cov * 256.0) as u32)
+                    loop sx in mid_r_start..vx1:
+                        d_out = abs(((sx as f32) + 0.5) - cx) - hw
+                        cov = min(0.5 - d_out, d_out + b_thick + 0.5).clamp(0.0, 1.0) * b_a
+                        if cov > 0.0:
+                            fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], (cov * 256.0) as u32)
+                else:
+                    qy = abs(((sy as f32) + 0.5) - cy) - by_inner
+                    qy_pos = max(qy, 0.0)
+                    qy_pos2 = qy_pos * qy_pos
+                    loop sx in vx0..left_end:
+                        qx = abs(((sx as f32) + 0.5) - cx) - bx_inner
+                        qx_pos = max(qx, 0.0)
+                        d_out = sqrt(qx_pos * qx_pos + qy_pos2) + min(max(qx, qy), 0.0) - r_out
+                        cov = min(0.5 - d_out, d_out + b_thick + 0.5).clamp(0.0, 1.0) * b_a
+                        if cov > 0.0:
+                            fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], (cov * 256.0) as u32)
+                    if right_start > left_end:
+                        d_mid = qy - r_out
+                        cov_mid = min(0.5 - d_mid, d_mid + b_thick + 0.5).clamp(0.0, 1.0) * b_a
+                        if cov_mid > 0.0:
+                            a256 = (cov_mid * 256.0) as u32
+                            span_len = right_start - left_end
+                            base = row_off + left_end
+                            if a256 >= 256:
+                                simd loop x in (0 as i32)..span_len:
+                                    fb[base + x] = b_col
+                            else:
+                                simd loop x in (0 as i32)..span_len:
+                                    fb[base + x] = blend_u32_fast(b_col, fb[base + x], a256)
+                    loop sx in right_start..vx1:
+                        qx = abs(((sx as f32) + 0.5) - cx) - bx_inner
+                        qx_pos = max(qx, 0.0)
+                        d_out = sqrt(qx_pos * qx_pos + qy_pos2) + min(max(qx, qy), 0.0) - r_out
+                        cov = min(0.5 - d_out, d_out + b_thick + 0.5).clamp(0.0, 1.0) * b_a
+                        if cov > 0.0:
+                            fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], (cov * 256.0) as u32)
         else:
             pt = max(1, b_thick as i32)
             if (sides & (BorderSide.Top as u8)) != 0:
