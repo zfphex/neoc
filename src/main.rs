@@ -3,7 +3,10 @@
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
 use neoc::diag::{format_cli_error, render_diagnostics};
 use neoc::driver::{compile_file, run_compiled_tests};
-use neoc::link::{emit_macho_64, emit_macho_object, emit_pe_64, jit::JitMemory, link_macho_static};
+use neoc::link::{
+    PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_WINDOWS, emit_macho_64, emit_macho_object, emit_pe_64,
+    emit_stub_bundle, jit::JitMemory, link_macho_static, patch_pe_subsystem,
+};
 use neoc::lsp::LspServer;
 use std::env;
 use std::fs;
@@ -15,7 +18,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc [run|build|check|test|asm|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|obj|pe] [--runtime-lib=PATH] [--fn=NAME] [-o OUT]"
+            "Usage: neoc [run|build|check|test|asm|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--fn=NAME] [-o OUT]"
         );
         process::exit(1);
     }
@@ -35,6 +38,7 @@ fn main() {
     let mut prog_args: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
     let mut format_override: Option<String> = None;
+    let mut subsystem_override: Option<u16> = None;
     let mut runtime_lib_override: Option<String> = None;
     let mut fn_filter: Option<String> = None;
     let mut opts = CompileOptions::default();
@@ -85,6 +89,15 @@ fn main() {
             };
         } else if let Some(fmt) = a.strip_prefix("--format=") {
             format_override = Some(fmt.to_string());
+        } else if let Some(sub) = a.strip_prefix("--subsystem=") {
+            subsystem_override = Some(match sub {
+                "console" => PE_SUBSYSTEM_CONSOLE,
+                "windows" | "gui" => PE_SUBSYSTEM_WINDOWS,
+                other => {
+                    eprintln!("error: unknown subsystem `{other}` (expected `console` or `windows`)");
+                    process::exit(1);
+                }
+            });
         } else if let Some(rt) = a.strip_prefix("--runtime-lib=") {
             runtime_lib_override = Some(rt.to_string());
         } else if let Some(f) = a.strip_prefix("--fn=") {
@@ -285,17 +298,67 @@ fn main() {
                     }
                 }
                 BuildFmt::Pe => {
-                    let bin = emit_pe_64(&prog.linked);
-                    fs::write(&out_file, &bin).unwrap_or_else(|e| {
-                        eprintln!("error writing `{out_file}`: {e}");
-                        process::exit(1);
+                    let subsystem = subsystem_override.unwrap_or_else(|| {
+                        if prog.linked.imports.iter().any(|i| {
+                            i.name.starts_with("neolang_window_") || i.name.starts_with("neowin_")
+                        }) {
+                            PE_SUBSYSTEM_WINDOWS
+                        } else {
+                            PE_SUBSYSTEM_CONSOLE
+                        }
                     });
-                    println!(
-                        "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes)",
-                        prog.linked.code.len(),
-                        prog.linked.imports.len(),
-                        bin.len()
-                    );
+                    if prog.linked.imports.is_empty() && runtime_lib_override.is_none() {
+                        let mut bin = emit_pe_64(&prog.linked);
+                        patch_pe_subsystem(&mut bin, subsystem);
+                        fs::write(&out_file, &bin).unwrap_or_else(|e| {
+                            eprintln!("error writing `{out_file}`: {e}");
+                            process::exit(1);
+                        });
+                        println!(
+                            "wrote `{out_file}` ({} code bytes, 0 imports, {} total bytes, direct)",
+                            prog.linked.code.len(),
+                            bin.len()
+                        );
+                    } else {
+                        let stub_path = runtime_lib_override
+                            .map(std::path::PathBuf::from)
+                            .or_else(|| {
+                                env::current_exe().ok().and_then(|exe| {
+                                    let dir = exe.parent()?;
+                                    let cand = dir.join("neort_stub.exe");
+                                    if cand.is_file() {
+                                        return Some(cand);
+                                    }
+                                    let parent_cand = dir.parent()?.join("neort_stub.exe");
+                                    if parent_cand.is_file() {
+                                        return Some(parent_cand);
+                                    }
+                                    None
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                eprintln!(
+                                    "error: could not locate `neort_stub.exe` next to `neoc` (build with `cargo build --release` or pass `--runtime-lib=PATH`)"
+                                );
+                                process::exit(1);
+                            });
+                        let total_bytes = emit_stub_bundle(
+                            &prog.linked,
+                            &stub_path,
+                            Path::new(&out_file),
+                            subsystem,
+                        )
+                        .unwrap_or_else(|e| {
+                            eprintln!("error: {e}");
+                            process::exit(1);
+                        });
+                        println!(
+                            "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes, standalone)",
+                            prog.linked.code.len(),
+                            prog.linked.imports.len(),
+                            total_bytes
+                        );
+                    }
                 }
             }
         }

@@ -2640,6 +2640,62 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
     out
 }
 
+pub const PE_SUBSYSTEM_WINDOWS: u16 = 2;
+pub const PE_SUBSYSTEM_CONSOLE: u16 = 3;
+
+/// Patches the PE32+ Optional Header `Subsystem` field (`2` = GUI, `3` = Console).
+pub fn patch_pe_subsystem(pe: &mut [u8], subsystem: u16) {
+    if pe.len() >= 0x40 && &pe[0..2] == b"MZ" {
+        let pe_off = u32::from_le_bytes([pe[0x3C], pe[0x3D], pe[0x3E], pe[0x3F]]) as usize;
+        let subsys_off = pe_off + 24 + 68;
+        if subsys_off + 2 <= pe.len() && &pe[pe_off..pe_off + 4] == b"PE\0\0" {
+            pe[subsys_off..subsys_off + 2].copy_from_slice(&subsystem.to_le_bytes());
+        }
+    }
+}
+
+/// Bundles a compiled `LinkedProgram` onto a pre-built `neort_stub` executable
+/// with zero external linker invocation.
+pub fn emit_stub_bundle(
+    prog: &LinkedProgram,
+    stub_path: &std::path::Path,
+    out_path: &std::path::Path,
+    subsystem: u16,
+) -> Result<usize, String> {
+    let mut out = std::fs::read(stub_path)
+        .map_err(|e| format!("failed to read runtime stub `{}`: {e}", stub_path.display()))?;
+    patch_pe_subsystem(&mut out, subsystem);
+    let payload_off = out.len() as u64;
+    let code_len = u32::try_from(prog.code.len())
+        .map_err(|_| "compiled code exceeds 4 GiB".to_string())?;
+    let entry_off = u32::try_from(prog.entry_offset.unwrap_or(0))
+        .map_err(|_| "entry offset exceeds 4 GiB".to_string())?;
+    let import_count = u32::try_from(prog.imports.len())
+        .map_err(|_| "import count exceeds u32".to_string())?;
+
+    out.extend_from_slice(&prog.code);
+    for imp in &prog.imports {
+        let stub_off = u32::try_from(imp.stub_offset)
+            .map_err(|_| "import stub offset exceeds 4 GiB".to_string())?;
+        let name_bytes = imp.name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| format!("import symbol name too long: `{}`", imp.name))?;
+        out.extend_from_slice(&stub_off.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+    }
+
+    out.extend_from_slice(&payload_off.to_le_bytes());
+    out.extend_from_slice(&code_len.to_le_bytes());
+    out.extend_from_slice(&entry_off.to_le_bytes());
+    out.extend_from_slice(&import_count.to_le_bytes());
+    out.extend_from_slice(b"NEO1");
+
+    std::fs::write(out_path, &out)
+        .map_err(|e| format!("error writing `{}`: {e}", out_path.display()))?;
+    Ok(out.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
