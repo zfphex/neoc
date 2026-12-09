@@ -1,0 +1,325 @@
+# "Temple of Time" (Breath of the Wild)
+# Run with: neoc run examples/sheet_music_play.neo --profile=native
+
+use audio
+use math
+
+const SAMPLE_RATE: u32 = 48000
+const CHANNELS: u32 = 2
+const MAX_VOICES: u64 = 32
+const TWO_PI: f64 = 6.283185307179586
+
+struct Voice:
+    active: bool
+    freq: f64
+    phase: f64
+    phase_det: f64
+    amp: f64
+    age: f64
+    env: f64
+    decay_mul: f64
+    h2_env: f64
+    h3_env: f64
+    pan_l: f64
+    pan_r: f64
+
+fn midi_to_hz(midi: i32) -> f64:
+    return 440.0 * pow(2.0, ((midi - 69) as f64) / 12.0)
+
+fn decay_to_mul(decay_rate: f64) -> f64:
+    return 1.0 - decay_rate / (SAMPLE_RATE as f64)
+
+struct Synth:
+    voices: Vec[Voice]
+
+fn Synth.new() -> Synth:
+    mut voices = Vec[Voice]()
+    mut i: u64 = 0
+    loop i < MAX_VOICES:
+        voices.push(Voice(
+            active: false,
+            freq: 0.0,
+            phase: 0.0,
+            phase_det: 0.0,
+            amp: 0.0,
+            age: 0.0,
+            env: 0.0,
+            decay_mul: 1.0,
+            h2_env: 0.0,
+            h3_env: 0.0,
+            pan_l: 0.7,
+            pan_r: 0.7,
+        ))
+        i += 1
+    return Synth(voices: voices)
+
+fn Synth.note_on(mut s: Synth, midi: i32, vel: f64, decay: f64):
+    mut vs = s.voices.as_mut_slice()
+    mut slot: u64 = 0
+    mut quietest: f64 = 1000000.0
+    mut i: u64 = 0
+    loop i < MAX_VOICES:
+        if !vs[i].active:
+            slot = i
+            break
+        if vs[i].env < quietest:
+            quietest = vs[i].env
+            slot = i
+        i += 1
+
+    norm = (((midi - 48) as f64) / 36.0).clamp(0.0, 1.0)
+    pan_l = 0.78 - norm * 0.22
+    pan_r = 0.56 + norm * 0.22
+
+    vs[slot] = Voice(
+        active: true,
+        freq: midi_to_hz(midi),
+        phase: 0.0,
+        phase_det: 0.0,
+        amp: vel,
+        age: 0.0,
+        env: 1.0,
+        decay_mul: decay_to_mul(decay),
+        h2_env: 0.22,
+        h3_env: 0.06,
+        pan_l: pan_l,
+        pan_r: pan_r,
+    )
+
+# Smoothly increases decay rate from current amplitude (continuous, zero clicks).
+fn Synth.release_pedal(mut s: Synth, release_rate: f64):
+    target_mul = decay_to_mul(release_rate)
+    mut vs = s.voices.as_mut_slice()
+    mut i: u64 = 0
+    loop i < MAX_VOICES:
+        if vs[i].active && vs[i].decay_mul > target_mul:
+            vs[i].decay_mul = target_mul
+        i += 1
+
+fn Synth.render(mut s: Synth, out: AudioOutput, secs: f64):
+    total_frames = (secs * (SAMPLE_RATE as f64) + 0.5) as u64
+    if total_frames == 0:
+        return
+    dt = 1.0 / (SAMPLE_RATE as f64)
+    h2_mul = decay_to_mul(2.4)
+    h3_mul = decay_to_mul(5.0)
+    chunk_frames: u64 = 512
+
+    mut buf = Vec[f32]()
+    buf.resize(chunk_frames * (CHANNELS as u64), 0.0)
+    mut vs = s.voices.as_mut_slice()
+
+    mut done: u64 = 0
+    loop done < total_frames:
+        rem = total_frames - done
+        n_frames = if rem < chunk_frames: rem else: chunk_frames
+        n_samples = n_frames * (CHANNELS as u64)
+        mut dst = buf.as_mut_slice()
+
+        mut f: u64 = 0
+        loop f < n_frames:
+            mut left: f64 = 0.0
+            mut right: f64 = 0.0
+            mut v: u64 = 0
+            loop v < MAX_VOICES:
+                if vs[v].active:
+                    age = vs[v].age
+                    att = (age / 0.015).min(1.0)
+                    cur_env = vs[v].env
+                    gain = att * cur_env * vs[v].amp
+                    if cur_env < 0.0002 && age > 0.10:
+                        vs[v].active = false
+                    else:
+                        p = vs[v].phase
+                        pd = vs[v].phase_det
+                        # Two softly detuned unison strings + decaying 2nd/3rd harmonics
+                        body = 0.55 * sin(p) + 0.45 * sin(pd) + vs[v].h2_env * sin(2.0 * p) + vs[v].h3_env * sin(3.0 * p)
+                        sample = body * gain
+                        left += sample * vs[v].pan_l
+                        right += sample * vs[v].pan_r
+
+                        dp = TWO_PI * vs[v].freq * dt
+                        mut next_p = p + dp
+                        if next_p >= TWO_PI:
+                            next_p -= TWO_PI
+                        mut next_pd = pd + dp * 1.00045
+                        if next_pd >= TWO_PI:
+                            next_pd -= TWO_PI
+
+                        vs[v].phase = next_p
+                        vs[v].phase_det = next_pd
+                        vs[v].env = cur_env * vs[v].decay_mul
+                        vs[v].h2_env = vs[v].h2_env * h2_mul
+                        vs[v].h3_env = vs[v].h3_env * h3_mul
+                        vs[v].age = age + dt
+                v += 1
+
+            l_out = (left / (1.0 + left.abs())) as f32
+            r_out = (right / (1.0 + right.abs())) as f32
+            idx = f * 2
+            dst[idx] = l_out
+            dst[idx + 1] = r_out
+            f += 1
+
+        mut pos: u64 = 0
+        loop pos < n_samples:
+            if out.wait_writable(n_samples - pos, 200):
+                pos += out.write(dst[pos..n_samples])
+
+        done += n_frames
+
+fn main() -> i32:
+    out = match audio_open_default(SAMPLE_RATE, CHANNELS):
+        Option.Some(o): o
+        Option.None:
+            print("No audio output device available")
+            return 1
+
+    out.set_volume(0.70)
+    print("Playing \"Temple of Time\" (90 BPM) on %", out.device_name())
+
+    beat = 60.0 / 90.0
+    s16 = beat * 0.25
+    trip = beat / 3.0
+    roll = 0.036
+
+    mut synth = Synth.new()
+
+    # M1-M3 (4/4, p, pedal held across all 3 bars): opening arpeggio
+    synth.note_on(58, 0.12, 0.20) # Bb3
+    synth.render(out, trip)
+    synth.note_on(53, 0.13, 0.20) # F3
+    synth.render(out, trip)
+    synth.note_on(60, 0.12, 0.20) # C4
+    synth.render(out, trip * 0.5)
+    synth.note_on(67, 0.12, 0.20) # G4
+    synth.render(out, s16)
+    synth.note_on(74, 0.13, 0.20) # D5
+    synth.render(out, s16)
+    synth.note_on(79, 0.13, 0.20) # G5
+    synth.render(out, beat * 3.0 + beat * 8.0)
+
+    # M4-M5: gentle pedal lift + 2 bars rest (lets resonance bloom and fade)
+    synth.release_pedal(1.8)
+    synth.render(out, beat * 6.0)
+
+    # M6-M8 (4/4, mp, pedal held M6 -> M8 beat 2): Gm9
+    synth.note_on(79, 0.14, 0.24) # G5
+    synth.render(out, s16)
+    synth.note_on(55, 0.13, 0.22) # G3
+    synth.render(out, s16)
+    synth.note_on(70, 0.13, 0.22) # Bb4
+    synth.render(out, s16)
+    synth.note_on(50, 0.14, 0.22) # D3
+    synth.render(out, s16)
+    synth.note_on(81, 0.14, 0.20) # A5
+    synth.render(out, beat * 1.0)
+    synth.note_on(62, 0.13, 0.20) # D4
+    synth.render(out, beat * 2.0)
+    # M7: D5 joins tied D4 + A5 (no pedal lift!)
+    synth.note_on(74, 0.13, 0.22) # D5
+    synth.render(out, beat * 4.0)
+    # M8: beat 1-2 sustain, beat 3 gentle pedal lift
+    synth.render(out, beat * 2.0)
+    synth.release_pedal(1.8)
+    synth.render(out, beat * 2.0)
+
+    # M9 (4/4) + M10 (2/4): rest
+    synth.render(out, beat * 4.5)
+
+    # M11 (5/4, p, pedal): beat 1.5 G5 ringing into M12
+    synth.render(out, beat * 0.5)
+    synth.note_on(79, 0.14, 0.26) # G5
+    synth.render(out, beat * 4.5)
+
+    # M12 (5/4, pedal): Bbmaj9 (Bb3, F4, D5, A5 -> C6 on beat 3, all ringing together)
+    synth.release_pedal(2.2)
+    synth.note_on(58, 0.13, 0.22) # Bb3
+    synth.render(out, roll)
+    synth.note_on(65, 0.12, 0.22) # F4
+    synth.render(out, roll)
+    synth.note_on(74, 0.13, 0.22) # D5
+    synth.render(out, roll)
+    synth.note_on(81, 0.13, 0.22) # A5
+    synth.render(out, beat * 2.0 - roll * 3.0)
+    synth.note_on(84, 0.14, 0.24) # C6
+    synth.render(out, beat * 3.0)
+
+    # M13 (5/4, mp -> p): beats 1-3 Cmaj9 (omit 3,5)
+    synth.release_pedal(2.5)
+    synth.note_on(60, 0.14, 0.26) # C4
+    synth.note_on(71, 0.12, 0.26) # B4
+    synth.note_on(74, 0.13, 0.26) # D5
+    synth.note_on(83, 0.13, 0.26) # B5
+    synth.render(out, beat * 3.0)
+
+    # Beat 4 of M13 -> M14 (4/4): Ab9 sustained across both bars
+    synth.release_pedal(2.5)
+    synth.note_on(56, 0.13, 0.20) # Ab3
+    synth.note_on(63, 0.12, 0.20) # Eb4
+    synth.note_on(70, 0.12, 0.20) # Bb4
+    synth.note_on(72, 0.12, 0.20) # C5
+    synth.note_on(79, 0.13, 0.20) # G5
+    synth.render(out, beat * 2.0 + beat * 4.0)
+
+    # M15-M16: gentle pedal lift + 2 bars rest
+    synth.release_pedal(1.8)
+    synth.render(out, beat * 6.0)
+
+    # M17 (2/4, mp, pedal): E5 -> F5 ringing into M18
+    synth.note_on(76, 0.14, 0.35) # E5
+    synth.render(out, beat)
+    synth.note_on(77, 0.15, 0.35) # F5
+    synth.render(out, beat)
+
+    # M18 (4/4): beats 1-3 B7sus4
+    synth.release_pedal(2.5)
+    synth.note_on(66, 0.13, 0.26) # F#4
+    synth.note_on(71, 0.12, 0.26) # B4
+    synth.note_on(76, 0.13, 0.26) # E5
+    synth.note_on(81, 0.14, 0.26) # A5
+    synth.render(out, beat * 3.0)
+
+    # Beat 4 of M18 -> M19 (4/4): A7sus4 sustained across M19
+    synth.release_pedal(2.5)
+    synth.note_on(64, 0.13, 0.22) # E4
+    synth.note_on(67, 0.12, 0.22) # G4
+    synth.note_on(69, 0.12, 0.22) # A4
+    synth.note_on(74, 0.13, 0.22) # D5
+    synth.render(out, beat * 1.0 + beat * 4.0)
+
+    # M20 (2/4, p, pedal): rolled D4+G4 half note, C5 -> E5 quarters
+    synth.release_pedal(2.5)
+    synth.note_on(62, 0.13, 0.30) # D4
+    synth.render(out, roll)
+    synth.note_on(67, 0.12, 0.30) # G4
+    synth.render(out, roll)
+    synth.note_on(72, 0.13, 0.45) # C5
+    synth.render(out, beat - roll * 2.0)
+    synth.note_on(76, 0.14, 0.45) # E5
+    synth.render(out, beat)
+
+    # M21-M22 (4/4, pedal held across both bars): rolled C+7 ringing out
+    synth.release_pedal(2.8)
+    synth.note_on(60, 0.13, 0.18) # C4
+    synth.render(out, roll)
+    synth.note_on(64, 0.12, 0.18) # E4
+    synth.render(out, roll)
+    synth.note_on(68, 0.12, 0.18) # G#4
+    synth.render(out, roll)
+    synth.note_on(70, 0.12, 0.18) # Bb4
+    synth.render(out, roll)
+    synth.note_on(74, 0.13, 0.18) # D5
+    synth.render(out, beat * 8.0 - roll * 4.0)
+
+    # Natural fade out
+    synth.release_pedal(1.0)
+    synth.render(out, 2.5)
+
+    loop out.buffered() > 0:
+        out.wait_writable(16384, 50)
+        if out.buffered() == 0:
+            break
+
+    print("Done.")
+    return 0
