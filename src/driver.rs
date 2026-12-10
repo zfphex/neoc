@@ -54,6 +54,7 @@ fn precompile_inline_irs(
             || sig.is_extern
             || sig.gpu_stage.is_some()
             || (sig.test_name.is_some() && !opts.test_mode)
+            || (sig.bench_name.is_some() && !opts.bench_mode)
         {
             continue;
         }
@@ -250,6 +251,8 @@ pub struct CompiledProgram {
     pub rodata: Vec<Vec<u8>>,
     /// Per-function assembly listings `(fn_name, asm_text)` populated when `CompileOptions::emit_asm` is `true`.
     pub asm_funcs: Vec<(String, String)>,
+    pub inspect_reports: Vec<crate::inspect::FnLoweringReport>,
+    pub fn_stats: Vec<(u32, u16)>,
     pub total_spills: usize,
     pub timings: CompileTimings,
     pub diags: DiagBag,
@@ -282,13 +285,23 @@ fn resolve_asm_fn_refs(raw: &str, index: &ProgramIndex) -> String {
     out
 }
 
-fn strip_unreachable_fns(index: &ProgramIndex, fn_bufs: &mut [CodeBuf], test_mode: bool) {
+fn strip_unreachable_fns(
+    index: &ProgramIndex,
+    fn_bufs: &mut [CodeBuf],
+    test_mode: bool,
+    bench_mode: bool,
+) {
     let mut roots: Vec<usize> = Vec::new();
     if let Some(entry) = index.entry_fn {
         roots.push(entry.0 as usize);
     }
     if test_mode {
         for &(fid, _) in &index.test_fns {
+            roots.push(fid.0 as usize);
+        }
+    }
+    if bench_mode {
+        for &(fid, _) in &index.bench_fns {
             roots.push(fid.0 as usize);
         }
     }
@@ -413,7 +426,7 @@ pub fn compile_source(
     src: &str,
     opts: CompileOptions,
 ) -> Result<CompiledProgram, CompileError> {
-    if !opts.aot && !opts.emit_asm && src.len() >= 128 * 1024 {
+    if !opts.aot && !opts.emit_asm && !opts.inspect && !opts.bench_mode && src.len() >= 128 * 1024 {
         compile_source_parallel(name, src, opts)
     } else {
         let (prog, _) = compile_source_single(name, src, opts, false)?;
@@ -510,6 +523,8 @@ pub fn compile_source_parallel(
         linked,
         rodata: Vec::new(),
         asm_funcs: Vec::new(),
+        inspect_reports: Vec::new(),
+        fn_stats: Vec::new(),
         total_spills,
         timings: CompileTimings {
             pass1_scan,
@@ -655,6 +670,7 @@ fn compile_parallel_chunks(
                             let fid = FnId(fi as u32);
                             let sig = &index_ref.fns[fi];
                             if (sig.test_name.is_some() && !opts.test_mode)
+                                || (sig.bench_name.is_some() && !opts.bench_mode)
                                 || sig.gpu_stage.is_some()
                             {
                                 continue;
@@ -733,6 +749,7 @@ fn compile_parallel_chunks(
                             let thunk_base_id =
                                 WORKER_THUNK_TAG | (chunk.thunk_offsets.len() as u32);
                             scratch.lower.enable_avx2 = opts.use_avx2();
+                            scratch.ir.record_meta = sig.contracts.needs_meta();
                             lower_fn_with_outlining(
                                 src,
                                 index_ref,
@@ -817,6 +834,16 @@ fn compile_parallel_chunks(
                             if let Err(e) = emit_res {
                                 w_diags.error(sig.header_span, "codegen.emit", e);
                                 continue;
+                            }
+                            if sig.contracts.needs_inspect() {
+                                crate::inspect::check_codegen_contracts_fast(
+                                    sig,
+                                    index_ref.interner.resolve(sig.name),
+                                    &scratch.ir,
+                                    &scratch.alloc,
+                                    scratch.code.len() as u32,
+                                    &mut w_diags,
+                                );
                             }
 
                             // Append function bytes into worker's single contiguous code chunk (16B aligned).
@@ -982,6 +1009,8 @@ fn compile_source_single(
     let mut scratch = WorkerScratch::new();
     let mut local_interner = LocalInterner::new(&index.interner);
     let mut fn_bufs = Vec::with_capacity(index.fns.len());
+    let mut inspect_reports = Vec::new();
+    let mut fn_stats = vec![(0u32, 0u16); index.fns.len()];
     let mut rodata: Vec<Vec<u8>> = Vec::new();
     let mut ir_funcs = if keep_ir {
         Vec::with_capacity(index.fns.len())
@@ -997,6 +1026,7 @@ fn compile_source_single(
         let fid = FnId(fi as u32);
         let body_span = index.fns[fi].body_span;
         if (index.fns[fi].test_name.is_some() && !opts.test_mode)
+            || (index.fns[fi].bench_name.is_some() && !opts.bench_mode)
             || index.fns[fi].gpu_stage.is_some()
         {
             fn_bufs.push(CodeBuf::new());
@@ -1056,7 +1086,9 @@ fn compile_source_single(
             diags.extend(std::mem::take(&mut scratch.diags));
         }
 
+        let contracts = index.fns[fi].contracts;
         scratch.lower.enable_avx2 = opts.use_avx2();
+        scratch.ir.record_meta = opts.inspect || contracts.needs_meta();
         lower_fn_with_outlining(
             src,
             &index,
@@ -1111,6 +1143,9 @@ fn compile_source_single(
         if opts.emit_asm {
             scratch.code.enable_asm();
         }
+        if opts.inspect {
+            scratch.code.enable_inspect();
+        }
         let emit_res = match opts.target {
             TargetArch::AArch64 => emit_arm64_with_mode(
                 &scratch.ir,
@@ -1135,6 +1170,31 @@ fn compile_source_single(
         if let Err(e) = emit_res {
             diags.error(index.fns[fi].header_span, "codegen.emit", e);
             continue;
+        }
+        fn_stats[fi] = (scratch.code.len() as u32, scratch.alloc.num_spills);
+        if opts.inspect {
+            let fname = index.interner.resolve(index.fns[fi].name).to_string();
+            let rep = crate::inspect::build_fn_report(
+                fname,
+                fi as u32,
+                index.fns[fi].header_span,
+                &scratch.ir,
+                &target,
+                &scratch.alloc,
+                &scratch.frame,
+                &mut scratch.code,
+            );
+            crate::inspect::check_codegen_contracts(&index.fns[fi], &rep, &mut diags);
+            inspect_reports.push(rep);
+        } else if contracts.needs_inspect() {
+            crate::inspect::check_codegen_contracts_fast(
+                &index.fns[fi],
+                index.interner.resolve(index.fns[fi].name),
+                &scratch.ir,
+                &scratch.alloc,
+                scratch.code.len() as u32,
+                &mut diags,
+            );
         }
         fn_bufs.push(std::mem::take(&mut scratch.code));
     }
@@ -1204,7 +1264,7 @@ fn compile_source_single(
     }
 
     let t_link = Instant::now();
-    strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode);
+    strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode, opts.bench_mode);
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
     let extern_fn_names: Vec<Option<String>> = index
         .fns
@@ -1254,6 +1314,9 @@ fn compile_source_single(
     } else {
         Vec::new()
     };
+    if opts.inspect {
+        crate::inspect::resolve_report_fn_refs(&mut inspect_reports, &index);
+    }
     let link = t_link.elapsed();
 
     Ok((
@@ -1263,6 +1326,8 @@ fn compile_source_single(
             linked,
             rodata,
             asm_funcs,
+            inspect_reports,
+            fn_stats,
             total_spills,
             timings: CompileTimings {
                 pass1_scan,
@@ -1327,8 +1392,14 @@ impl TestSuiteReport {
     }
 }
 
-/// Executes all `@test` functions in an already-compiled program via the JIT.
 pub fn run_compiled_tests(prog: &CompiledProgram) -> Result<TestSuiteReport, String> {
+    run_compiled_tests_filtered(prog, None)
+}
+
+pub fn run_compiled_tests_filtered(
+    prog: &CompiledProgram,
+    fn_filter: Option<&str>,
+) -> Result<TestSuiteReport, String> {
     let compile_time = prog.timings.pass1_scan
         + prog.timings.pass1_sema
         + prog.timings.pass15_codegen
@@ -1342,6 +1413,12 @@ pub fn run_compiled_tests(prog: &CompiledProgram) -> Result<TestSuiteReport, Str
     let jit = JitMemory::from_code(&prog.linked.code)?;
     let mut results = Vec::with_capacity(prog.index.test_fns.len());
     for (fid, tname) in &prog.index.test_fns {
+        if let Some(f) = fn_filter {
+            let fn_name = prog.index.interner.resolve(prog.index.fns[fid.0 as usize].name);
+            if f != tname && f != fn_name {
+                continue;
+            }
+        }
         let off = prog
             .linked
             .fn_offsets
@@ -1379,11 +1456,142 @@ pub fn run_compiled_tests(prog: &CompiledProgram) -> Result<TestSuiteReport, Str
     })
 }
 
-/// Compiles `src` in `test_mode` and executes all `@test` functions in-process via JIT.
 pub fn run_jit_tests(src: &str, mut opts: CompileOptions) -> Result<TestSuiteReport, String> {
     opts.test_mode = true;
     let compiled = compile_source("<test>", src, opts).map_err(|e| e.to_string())?;
     run_compiled_tests(&compiled)
+}
+
+pub fn run_jit_tests_filtered(
+    src: &str,
+    mut opts: CompileOptions,
+    fn_filter: Option<&str>,
+) -> Result<TestSuiteReport, String> {
+    opts.test_mode = true;
+    let compiled = compile_source("<test>", src, opts).map_err(|e| e.to_string())?;
+    run_compiled_tests_filtered(&compiled, fn_filter)
+}
+
+#[derive(Clone, Debug)]
+pub struct BenchRunResult {
+    pub name: String,
+    pub fn_name: String,
+    pub iters: u64,
+    pub ns_per_iter: f64,
+    pub cyc_per_iter: f64,
+    pub code_bytes: u32,
+    pub num_spills: u16,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BenchSuiteReport {
+    pub compile_time: Duration,
+    pub results: Vec<BenchRunResult>,
+}
+
+/// Executes all `@bench` functions in an already-compiled program via the JIT,
+/// measuring wall time and calibrated hardware `clock_cycles()`.
+pub fn run_compiled_benches(
+    prog: &CompiledProgram,
+    fn_filter: Option<&str>,
+) -> Result<BenchSuiteReport, String> {
+    let compile_time = prog.timings.pass1_scan
+        + prog.timings.pass1_sema
+        + prog.timings.pass15_codegen
+        + prog.timings.link;
+    if prog.index.bench_fns.is_empty() {
+        return Ok(BenchSuiteReport {
+            compile_time,
+            results: Vec::new(),
+        });
+    }
+    let jit = JitMemory::from_code(&prog.linked.code)?;
+    let mut results = Vec::with_capacity(prog.index.bench_fns.len());
+    for (fid, bname) in &prog.index.bench_fns {
+        let fn_name = prog
+            .index
+            .interner
+            .resolve(prog.index.fns[fid.0 as usize].name)
+            .to_string();
+        if let Some(f) = fn_filter {
+            if f != bname && f != fn_name {
+                continue;
+            }
+        }
+        let off = prog
+            .linked
+            .fn_offsets
+            .get(fid.0 as usize)
+            .copied()
+            .ok_or_else(|| format!("missing linked code offset for `@bench` `{bname}`"))?;
+        let (code_bytes, num_spills) = prog.fn_stats.get(fid.0 as usize).copied().unwrap_or((0, 0));
+
+        let fn_ptr = jit.fn_ptr(off);
+        if let Err(msg) = crate::runtime::run_jit_test_catching(fn_ptr, None) {
+            results.push(BenchRunResult {
+                name: bname.clone(),
+                fn_name,
+                iters: 0,
+                ns_per_iter: 0.0,
+                cyc_per_iter: 0.0,
+                code_bytes,
+                num_spills,
+                error: Some(msg),
+            });
+            continue;
+        }
+
+        let iters = if let Some(n) = prog.index.fns[fid.0 as usize].bench_iters {
+            n
+        } else {
+            // Warmup + calibration to span ~15ms.
+            let cal_t0 = Instant::now();
+            let _ = jit.call_i64(off);
+            let _ = jit.call_i64(off);
+            let _ = jit.call_i64(off);
+            let cal_ns = cal_t0.elapsed().as_nanos().max(1) as u64;
+            let single_ns = (cal_ns / 3).max(1);
+            (15_000_000u64 / single_ns).clamp(10, 500_000)
+        };
+
+        let c0 = crate::runtime::core::rt_clock_cycles();
+        let t0 = Instant::now();
+        let mut sink = 0i64;
+        for _ in 0..iters {
+            sink = sink.wrapping_add(jit.call_i64(off));
+        }
+        let elapsed = t0.elapsed();
+        let c1 = crate::runtime::core::rt_clock_cycles();
+        std::hint::black_box(sink);
+
+        let ns_per_iter = (elapsed.as_nanos() as f64) / (iters as f64);
+        let cyc_per_iter = (c1.saturating_sub(c0) as f64) / (iters as f64);
+        results.push(BenchRunResult {
+            name: bname.clone(),
+            fn_name,
+            iters,
+            ns_per_iter,
+            cyc_per_iter,
+            code_bytes,
+            num_spills,
+            error: None,
+        });
+    }
+    Ok(BenchSuiteReport {
+        compile_time,
+        results,
+    })
+}
+
+pub fn run_jit_benches(
+    src: &str,
+    mut opts: CompileOptions,
+    fn_filter: Option<&str>,
+) -> Result<BenchSuiteReport, String> {
+    opts.bench_mode = true;
+    let compiled = compile_source("<bench>", src, opts).map_err(|e| e.to_string())?;
+    run_compiled_benches(&compiled, fn_filter)
 }
 
 /// Directory-as-package compiler with Go-style imports (`items.use.package`, `items.use.forms`):
@@ -1581,6 +1789,9 @@ fn emit_scratch_ir(
     if opts.emit_asm {
         scratch.code.enable_asm();
     }
+    if opts.inspect {
+        scratch.code.enable_inspect();
+    }
     let emit_res = match opts.target {
         TargetArch::AArch64 => emit_arm64_with_mode(
             &scratch.ir,
@@ -1632,6 +1843,8 @@ fn compile_multi_files(
     let mut scratch = WorkerScratch::new();
     let mut local_interner = LocalInterner::new(&index.interner);
     let mut fn_bufs = Vec::with_capacity(index.fns.len());
+    let mut inspect_reports = Vec::new();
+    let mut fn_stats = vec![(0u32, 0u16); index.fns.len()];
     let mut rodata: Vec<Vec<u8>> = Vec::new();
     let mut total_spills = 0usize;
     let num_user_fns = index.fns.len() as u32;
@@ -1646,6 +1859,7 @@ fn compile_multi_files(
             .copied()
             .unwrap_or("");
         if (index.fns[fi].test_name.is_some() && !opts.test_mode)
+            || (index.fns[fi].bench_name.is_some() && !opts.bench_mode)
             || index.fns[fi].gpu_stage.is_some()
         {
             fn_bufs.push(CodeBuf::new());
@@ -1699,7 +1913,9 @@ fn compile_multi_files(
             continue;
         }
 
+        let contracts = index.fns[fi].contracts;
         scratch.lower.enable_avx2 = opts.use_avx2();
+        scratch.ir.record_meta = opts.inspect || contracts.needs_meta();
         lower_fn_with_outlining(
             fsrc,
             &index,
@@ -1721,8 +1937,33 @@ fn compile_multi_files(
             pass_inline(&mut scratch.ir, &inline_irs);
         }
         match emit_scratch_ir(&target, &opts, &mut scratch) {
-            Ok((buf, spills)) => {
+            Ok((mut buf, spills)) => {
                 total_spills += spills;
+                fn_stats[fi] = (buf.len() as u32, scratch.alloc.num_spills);
+                if opts.inspect {
+                    let fname = index.interner.resolve(index.fns[fi].name).to_string();
+                    let rep = crate::inspect::build_fn_report(
+                        fname,
+                        fi as u32,
+                        index.fns[fi].header_span,
+                        &scratch.ir,
+                        &target,
+                        &scratch.alloc,
+                        &scratch.frame,
+                        &mut buf,
+                    );
+                    crate::inspect::check_codegen_contracts(&index.fns[fi], &rep, &mut diags);
+                    inspect_reports.push(rep);
+                } else if contracts.needs_inspect() {
+                    crate::inspect::check_codegen_contracts_fast(
+                        &index.fns[fi],
+                        index.interner.resolve(index.fns[fi].name),
+                        &scratch.ir,
+                        &scratch.alloc,
+                        buf.len() as u32,
+                        &mut diags,
+                    );
+                }
                 fn_bufs.push(buf);
             }
             Err(e) => diags.error(index.fns[fi].header_span, "codegen.emit", e),
@@ -1748,7 +1989,7 @@ fn compile_multi_files(
     }
 
     let t_link = Instant::now();
-    strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode);
+    strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode, opts.bench_mode);
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
     let extern_fn_names: Vec<Option<String>> = index
         .fns
@@ -1800,6 +2041,9 @@ fn compile_multi_files(
     } else {
         Vec::new()
     };
+    if opts.inspect {
+        crate::inspect::resolve_report_fn_refs(&mut inspect_reports, &index);
+    }
     let link = t_link.elapsed();
 
     Ok(CompiledProgram {
@@ -1808,6 +2052,8 @@ fn compile_multi_files(
         linked,
         rodata,
         asm_funcs,
+        inspect_reports,
+        fn_stats,
         total_spills,
         timings: CompileTimings {
             pass1_scan,

@@ -1670,6 +1670,14 @@ pub fn emit_x64_with_mode(
             if fused_skip[ii] {
                 continue;
             }
+            if buf.inspect_enabled() {
+                let (sp, orig) = func
+                    .inst_meta
+                    .get(ii)
+                    .copied()
+                    .unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork));
+                buf.set_inspect_ctx(ii as u32, sp, orig);
+            }
             if let Some((cc, ca, cb)) = fused_select_cmp[ii] {
                 if let Op::Select { a: sa, b: sb, .. } = func.insts[ii].op {
                     let dst_loc = cur_alloc.loc(func.insts[ii].dst);
@@ -1918,6 +1926,7 @@ pub fn emit_x64_with_mode(
 }
 
 fn emit_x64_prologue(frame: &FramePlan, sp_sub: u32, buf: &mut CodeBuf) {
+    let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
     let mut e = X64Enc::new(buf);
     for &r in &frame.saved_gp {
         e.push(Gpr(r.0));
@@ -1941,9 +1950,11 @@ fn emit_x64_prologue(frame: &FramePlan, sp_sub: u32, buf: &mut CodeBuf) {
             Xmm(r.0),
         );
     }
+    buf.pop_origin(prev);
 }
 
 fn emit_x64_epilogue(frame: &FramePlan, sp_sub: u32, buf: &mut CodeBuf) {
+    let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
     let mut e = X64Enc::new(buf);
     for (i, &r) in frame.saved_fp.iter().enumerate() {
         e.movups_load(
@@ -1957,6 +1968,7 @@ fn emit_x64_epilogue(frame: &FramePlan, sp_sub: u32, buf: &mut CodeBuf) {
     for &r in frame.saved_gp.iter().rev() {
         e.pop(Gpr(r.0));
     }
+    buf.pop_origin(prev);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4569,11 +4581,13 @@ fn x64_load_gp(loc: Loc, scratch: Gpr, _is_64: bool, frame: &FramePlan, buf: &mu
     match loc {
         Loc::Reg(r) => Gpr(r.0),
         Loc::Spill(slot) => {
+            let prev = buf.push_origin(crate::link::OriginTag::SpillReload, slot);
             X64Enc::new(buf).load(
                 true,
                 scratch,
                 Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
             );
+            buf.pop_origin(prev);
             scratch
         }
         Loc::None => scratch,
@@ -4591,11 +4605,13 @@ fn x64_dst_gp(loc: Loc, scratch: Gpr) -> Gpr {
 #[inline]
 fn x64_store_if_spilled_gp(loc: Loc, r: Gpr, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
+        let prev = buf.push_origin(crate::link::OriginTag::SpillStore, slot);
         X64Enc::new(buf).store(
             true,
             Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
             r,
         );
+        buf.pop_origin(prev);
     }
 }
 
@@ -4604,11 +4620,13 @@ fn x64_load_fp(loc: Loc, scratch: Xmm, is_f64: bool, frame: &FramePlan, buf: &mu
     match loc {
         Loc::Reg(r) => Xmm(r.0),
         Loc::Spill(slot) => {
+            let prev = buf.push_origin(crate::link::OriginTag::SpillReload, slot);
             X64Enc::new(buf).load_fp(
                 is_f64,
                 scratch,
                 Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
             );
+            buf.pop_origin(prev);
             scratch
         }
         Loc::None => scratch,
@@ -4620,10 +4638,12 @@ fn x64_load_v128(loc: Loc, scratch: Xmm, frame: &FramePlan, buf: &mut CodeBuf) -
     match loc {
         Loc::Reg(r) => Xmm(r.0),
         Loc::Spill(slot) => {
+            let prev = buf.push_origin(crate::link::OriginTag::SpillReload, slot);
             X64Enc::new(buf).movups_load(
                 scratch,
                 Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
             );
+            buf.pop_origin(prev);
             scratch
         }
         Loc::None => scratch,
@@ -4635,10 +4655,12 @@ fn x64_load_v256(loc: Loc, scratch: Xmm, frame: &FramePlan, buf: &mut CodeBuf) -
     match loc {
         Loc::Reg(r) => Xmm(r.0),
         Loc::Spill(slot) => {
+            let prev = buf.push_origin(crate::link::OriginTag::SpillReload, slot);
             X64Enc::new(buf).vmovups256_load(
                 scratch,
                 Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
             );
+            buf.pop_origin(prev);
             scratch
         }
         Loc::None => scratch,
@@ -4656,25 +4678,31 @@ fn x64_dst_fp(loc: Loc, scratch: Xmm) -> Xmm {
 #[inline]
 fn x64_store_if_spilled_fp(loc: Loc, r: Xmm, is_f64: bool, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
+        let prev = buf.push_origin(crate::link::OriginTag::SpillStore, slot);
         X64Enc::new(buf).store_fp(
             is_f64,
             Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
             r,
         );
+        buf.pop_origin(prev);
     }
 }
 
 #[inline]
 fn x64_store_if_spilled_v128(loc: Loc, r: Xmm, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
+        let prev = buf.push_origin(crate::link::OriginTag::SpillStore, slot);
         X64Enc::new(buf).movups_store(Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)), r);
+        buf.pop_origin(prev);
     }
 }
 
 #[inline]
 fn x64_store_if_spilled_v256(loc: Loc, r: Xmm, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
+        let prev = buf.push_origin(crate::link::OriginTag::SpillStore, slot);
         X64Enc::new(buf).vmovups256_store(Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)), r);
+        buf.pop_origin(prev);
     }
 }
 

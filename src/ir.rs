@@ -7,6 +7,8 @@
 //! - Basic-block parameters instead of phi nodes.
 //! - Direct support for 128-bit vector types (`V128`) for Phase 4 `@simd` and `sys`.
 
+use crate::link::OriginTag;
+use crate::span::Span;
 use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -491,6 +493,12 @@ pub struct IrFunc {
     pub args: Vec<ValueId>,
     pub blocks: Vec<Block>,
     pub slots: Vec<StackSlot>,
+    pub record_meta: bool,
+    pub cur_span: Span,
+    pub cur_origin: OriginTag,
+    pub inst_meta: Vec<(Span, OriginTag)>,
+    pub val_name_spans: Vec<(u32, u16)>,
+    pub val_name_buf: String,
 }
 
 impl IrFunc {
@@ -508,6 +516,35 @@ impl IrFunc {
         self.args.clear();
         self.blocks.clear();
         self.slots.clear();
+        self.cur_span = Span::DUMMY;
+        self.cur_origin = OriginTag::UserWork;
+        self.inst_meta.clear();
+        self.val_name_spans.clear();
+        self.val_name_buf.clear();
+    }
+
+    #[inline]
+    pub fn set_val_name(&mut self, v: ValueId, name: &str) {
+        if !self.record_meta || v == ValueId::NONE || name.is_empty() {
+            return;
+        }
+        let idx = v.0 as usize;
+        if self.val_name_spans.len() <= idx {
+            self.val_name_spans.resize(idx + 1, (0, 0));
+        }
+        let off = self.val_name_buf.len() as u32;
+        let len = name.len().min(u16::MAX as usize) as u16;
+        self.val_name_buf.push_str(&name[..len as usize]);
+        self.val_name_spans[idx] = (off, len);
+    }
+
+    #[inline]
+    pub fn val_name(&self, v: ValueId) -> Option<&str> {
+        let &(off, len) = self.val_name_spans.get(v.0 as usize)?;
+        if len == 0 {
+            return None;
+        }
+        Some(&self.val_name_buf[off as usize..off as usize + len as usize])
     }
 
     #[inline]
@@ -580,6 +617,26 @@ impl IrFunc {
             "blocks must be populated contiguously"
         );
         self.insts.push(Inst { dst, ty, op });
+        if self.record_meta {
+            let origin = match op {
+                Op::SAddTrap(..)
+                | Op::UAddTrap(..)
+                | Op::SSubTrap(..)
+                | Op::USubTrap(..)
+                | Op::SMulTrap(..)
+                | Op::UMulTrap(..) => OriginTag::OverflowTrap,
+                Op::CallRuntime {
+                    func: crate::runtime::RuntimeFn::TrapBounds,
+                    ..
+                } => OriginTag::BoundsCheck,
+                Op::CallRuntime {
+                    func: crate::runtime::RuntimeFn::TrapOverflow,
+                    ..
+                } => OriginTag::OverflowTrap,
+                _ => self.cur_origin,
+            };
+            self.inst_meta.push((self.cur_span, origin));
+        }
         self.blocks[bb.0 as usize].insts_len += 1;
         dst
     }

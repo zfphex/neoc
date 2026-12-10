@@ -255,7 +255,11 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     scratch.drop_flag_slots.resize(typed.locals.len(), None);
     for i in 0..sig.params.len() {
         if i < scratch.local_vals.len() {
-            scratch.local_vals[i] = out.block_param(entry_bb, i + param_offset);
+            let pv = out.block_param(entry_bb, i + param_offset);
+            scratch.local_vals[i] = pv;
+            if out.record_meta {
+                out.set_val_name(pv, index.interner.resolve(sig.params[i].name));
+            }
         }
     }
     let mut alias_idx = sig.params.len() + set_param_count;
@@ -705,6 +709,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let needs_flag =
             info.needs_drop_flag || matches!(self.tmeta(info.ty).kind, TypeKind::Task(_));
         if needs_flag && self.drop_flag_slots[lid.0 as usize].is_none() {
+            let prev_orig = self.ir.cur_origin;
+            if self.ir.record_meta {
+                self.ir.cur_origin = crate::link::OriginTag::DropFlag;
+            }
             let slot = self.ir.new_slot(1, 1);
             let fptr = self
                 .ir
@@ -719,6 +727,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     val: one,
                 },
             );
+            self.ir.cur_origin = prev_orig;
             self.drop_flag_slots[lid.0 as usize] = Some(slot);
         }
         self.cleanups.push(CleanupEntry::DropValue { lid });
@@ -733,7 +742,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         if self.tmeta(ty).is_copy {
             return;
         }
+        let prev_orig = self.ir.cur_origin;
         if let Some(flag_slot) = self.drop_flag_slots[lid.0 as usize] {
+            if self.ir.record_meta {
+                self.ir.cur_origin = crate::link::OriginTag::DropFlag;
+            }
             let fptr = self
                 .ir
                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(flag_slot));
@@ -759,6 +772,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             );
             self.cur_bb = run_bb;
             self.ir.begin_block(run_bb);
+            if self.ir.record_meta {
+                self.ir.cur_origin = crate::link::OriginTag::DropCleanup;
+            }
             self.emit_drop_value(val, ty);
             self.ir.set_term(
                 self.cur_bb,
@@ -770,8 +786,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.cur_bb = skip_bb;
             self.ir.begin_block(skip_bb);
         } else if self.local_live[lid.0 as usize] {
+            if self.ir.record_meta {
+                self.ir.cur_origin = crate::link::OriginTag::DropCleanup;
+            }
             self.emit_drop_value(val, ty);
         }
+        self.ir.cur_origin = prev_orig;
     }
 
     #[inline]
@@ -1239,6 +1259,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn lower_stmt(&mut self, sid: StmtId) -> Option<ValueId> {
         let stmt = self.ast.stmt(sid);
+        if self.ir.record_meta {
+            self.ir.cur_span = stmt.span;
+        }
         match &stmt.kind {
             StmtKind::VarDecl { init, align, .. } => {
                 let lid = self.typed.stmt_locals[sid.0 as usize].expect("var local");
@@ -1306,6 +1329,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     v
                 };
                 self.local_vals[lid.0 as usize] = v;
+                if self.ir.record_meta {
+                    let sym = self.typed.locals[lid.0 as usize].name;
+                    let name = self.interner.resolve_sym(sym);
+                    self.ir.set_val_name(v, name);
+                }
                 self.register_local_drop(lid);
                 None
             }
@@ -4983,9 +5011,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.cur_bb = run_bb;
             }
             let prev_simd_tail = self.in_validated_simd_tail;
+            let prev_orig = self.ir.cur_origin;
             self.in_validated_simd_tail = true;
+            if self.ir.record_meta {
+                self.ir.cur_origin = crate::link::OriginTag::SimdTail;
+            }
             self.lower_block(body, false);
             self.in_validated_simd_tail = prev_simd_tail;
+            self.ir.cur_origin = prev_orig;
             if !self.terminated {
                 emit_tail_back(self, ti);
             }
@@ -6239,6 +6272,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     fn lower_expr(&mut self, eid: ExprId) -> ValueId {
         let dest = self.pending_dest.take();
         let expr = self.ast.expr(eid);
+        if self.ir.record_meta {
+            self.ir.cur_span = expr.span;
+        }
         let ty = self.typed.expr_types[eid.0 as usize];
         let ir_ty = self.scalar_ty(ty);
 
@@ -7248,6 +7284,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             },
         );
         if !self.in_validated_simd_tail {
+            let prev_orig = self.ir.cur_origin;
+            if self.ir.record_meta {
+                self.ir.cur_origin = crate::link::OriginTag::BoundsCheck;
+            }
             let len = self.ir.push_inst(
                 self.cur_bb,
                 IrType::I64,
@@ -7261,6 +7301,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 IrType::I8,
                 Op::ICmp(ICmpCond::Ult, idx_u64, len),
             );
+            self.ir.cur_origin = prev_orig;
             let ok_bb = self.ir.create_block(&[]);
             let trap_bb = self.get_bounds_trap_bb();
             self.ir.set_term(
@@ -14132,7 +14173,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 // order (`items.fn.set.lowering`), passing plain `set` fields directly and each
                 // `set ..Struct as alias` spread group as a single `Ptr` parameter.
                 let n_set = target_sig.set_fields.len();
+                let prev_set_orig = self.ir.cur_origin;
                 if n_set > 0 {
+                    if self.ir.record_meta {
+                        self.ir.cur_origin = crate::link::OriginTag::SetMarshal;
+                    }
                     #[derive(Clone, Copy)]
                     enum EvalOv {
                         Field(u16, ValueId),
@@ -14449,6 +14494,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                     }
                 }
+
+                self.ir.cur_origin = prev_set_orig;
 
                 let call_ret_ty = if target_sig.ret_ty == TypeId::VOID
                     || target_sig.ret_ty == TypeId::ERROR

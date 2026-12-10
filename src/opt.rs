@@ -53,9 +53,10 @@ pub struct OptScratch {
     licm_max_pred: Vec<u32>,
     licm_in_loop: Vec<u32>,
     licm_gen: u32,
-    licm_hoisted: Vec<(u32, Inst)>,
+    licm_hoisted: Vec<(u32, Inst, crate::span::Span, crate::link::OriginTag)>,
     licm_pre_has_hoist: Vec<bool>,
     licm_new_insts: Vec<Inst>,
+    licm_new_meta: Vec<(crate::span::Span, crate::link::OriginTag)>,
     ebb_loads: Vec<(u32, i32, u8, ValueId)>,
     ebb_known: Vec<(ValueId, u8)>,
 }
@@ -81,6 +82,7 @@ impl Default for OptScratch {
             licm_hoisted: Vec::new(),
             licm_pre_has_hoist: Vec::new(),
             licm_new_insts: Vec::new(),
+            licm_new_meta: Vec::new(),
             ebb_loads: Vec::new(),
             ebb_known: Vec::new(),
         }
@@ -828,7 +830,12 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                         hoisted_splats += 1;
                     }
                     scratch.licm_in_loop[inst.dst.0 as usize] = 0;
-                    scratch.licm_hoisted.push((pre as u32, inst));
+                    let meta = func
+                        .inst_meta
+                        .get(ii)
+                        .copied()
+                        .unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork));
+                    scratch.licm_hoisted.push((pre as u32, inst, meta.0, meta.1));
                     scratch.licm_pre_has_hoist[pre] = true;
                     func.insts[ii].dst = ValueId::NONE;
                     func.insts[ii].op = Op::Nop;
@@ -837,23 +844,37 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
         }
     }
 
-    // Single batched O(N) splice across all loops in the function (reusing `licm_new_insts`).
     if !scratch.licm_hoisted.is_empty() {
+        let has_meta = !func.inst_meta.is_empty();
         scratch.licm_new_insts.clear();
         scratch
             .licm_new_insts
             .reserve(func.insts.len() + scratch.licm_hoisted.len());
+        if has_meta {
+            scratch.licm_new_meta.clear();
+            scratch
+                .licm_new_meta
+                .reserve(func.inst_meta.len() + scratch.licm_hoisted.len());
+        }
         for (bidx, blk) in func.blocks.iter_mut().enumerate() {
             let start = scratch.licm_new_insts.len() as u32;
             let old_range = blk.insts_range();
             scratch
                 .licm_new_insts
-                .extend_from_slice(&func.insts[old_range]);
+                .extend_from_slice(&func.insts[old_range.clone()]);
+            if has_meta {
+                scratch
+                    .licm_new_meta
+                    .extend_from_slice(&func.inst_meta[old_range]);
+            }
             if scratch.licm_pre_has_hoist[bidx] {
                 let target_pre = bidx as u32;
-                for &(p, inst) in &scratch.licm_hoisted {
+                for &(p, inst, sp, orig) in &scratch.licm_hoisted {
                     if p == target_pre {
                         scratch.licm_new_insts.push(inst);
+                        if has_meta {
+                            scratch.licm_new_meta.push((sp, orig));
+                        }
                     }
                 }
             }
@@ -861,6 +882,9 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
             blk.insts_len = (scratch.licm_new_insts.len() as u32) - start;
         }
         std::mem::swap(&mut func.insts, &mut scratch.licm_new_insts);
+        if has_meta {
+            std::mem::swap(&mut func.inst_meta, &mut scratch.licm_new_meta);
+        }
     }
 }
 
@@ -2542,6 +2566,13 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
         }
 
         // Fast path: single-block callee ending in `Term::Ret` splices directly into `bi`.
+        let call_meta = if !func.inst_meta.is_empty() {
+            func.inst_meta.get(ii).copied().unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork))
+        } else {
+            (crate::span::Span::DUMMY, crate::link::OriginTag::UserWork)
+        };
+        let has_meta = !func.inst_meta.is_empty();
+
         if callee.blocks.len() == 1 {
             if let Term::Ret(ret_args) = callee.blocks[0].term {
                 let bi_range = func.blocks[bi].insts_range();
@@ -2550,9 +2581,13 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                 for idx in bi_range.start..ii {
                     let ci = func.insts[idx];
                     func.insts.push(ci);
+                    if has_meta {
+                        let m = func.inst_meta[idx];
+                        func.inst_meta.push(m);
+                    }
                 }
                 // Append cloned callee instructions.
-                for &ci in &callee.insts[callee.blocks[0].insts_range()] {
+                for (ci_idx, &ci) in callee.insts[callee.blocks[0].insts_range()].iter().enumerate() {
                     if matches!(ci.op, Op::Nop) {
                         continue;
                     }
@@ -2568,6 +2603,11 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                         ty: ci.ty,
                         op: new_op,
                     });
+                    if has_meta {
+                        let abs_ci = callee.blocks[0].insts_start as usize + ci_idx;
+                        let m = callee.inst_meta.get(abs_ci).copied().unwrap_or(call_meta);
+                        func.inst_meta.push((call_meta.0, m.1));
+                    }
                 }
                 if call_inst.dst != ValueId::NONE && ret_args.len > 0 {
                     let rv = val_map[callee.args[ret_args.start as usize].0 as usize];
@@ -2576,11 +2616,18 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                         ty: call_inst.ty,
                         op: Op::Copy(rv),
                     });
+                    if has_meta {
+                        func.inst_meta.push(call_meta);
+                    }
                 }
                 // Copy caller instructions after the call.
                 for idx in (ii + 1)..bi_range.end {
                     let ci = func.insts[idx];
                     func.insts.push(ci);
+                    if has_meta {
+                        let m = func.inst_meta[idx];
+                        func.inst_meta.push(m);
+                    }
                 }
                 func.blocks[bi].insts_start = new_start;
                 func.blocks[bi].insts_len = func.insts.len() as u32 - new_start;
@@ -2642,7 +2689,7 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                 cblk.params_len
             };
             let insts_start = func.insts.len() as u32;
-            for &ci in &callee.insts[cblk.insts_range()] {
+            for (ci_idx, &ci) in callee.insts[cblk.insts_range()].iter().enumerate() {
                 if matches!(ci.op, Op::Nop) {
                     continue;
                 }
@@ -2658,6 +2705,11 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                     ty: ci.ty,
                     op: new_op,
                 });
+                if has_meta {
+                    let abs_ci = cblk.insts_start as usize + ci_idx;
+                    let m = callee.inst_meta.get(abs_ci).copied().unwrap_or(call_meta);
+                    func.inst_meta.push((call_meta.0, m.1));
+                }
             }
             let insts_len = func.insts.len() as u32 - insts_start;
             let copy_args = |range: ArgRange, dst_args: &mut Vec<ValueId>| -> ArgRange {
@@ -2743,13 +2795,26 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
 
     // Compact `func.insts` in block order if we spliced multi-block callees.
     if inlined > 0 {
+        let has_meta = !func.inst_meta.is_empty();
         let mut compacted = Vec::with_capacity(func.insts.len());
+        let mut compacted_meta = if has_meta {
+            Vec::with_capacity(func.inst_meta.len())
+        } else {
+            Vec::new()
+        };
         for b in &mut func.blocks {
             let start = compacted.len() as u32;
-            compacted.extend_from_slice(&func.insts[b.insts_range()]);
+            let range = b.insts_range();
+            compacted.extend_from_slice(&func.insts[range.clone()]);
+            if has_meta {
+                compacted_meta.extend_from_slice(&func.inst_meta[range]);
+            }
             b.insts_start = start;
             b.insts_len = compacted.len() as u32 - start;
         }
         func.insts = compacted;
+        if has_meta {
+            func.inst_meta = compacted_meta;
+        }
     }
 }

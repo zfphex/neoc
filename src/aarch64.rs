@@ -1616,6 +1616,14 @@ pub fn emit_arm64_with_mode(
             if matches!(inst.op, Op::Nop) {
                 continue;
             }
+            if buf.inspect_enabled() {
+                let (sp, orig) = func
+                    .inst_meta
+                    .get(ii)
+                    .copied()
+                    .unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork));
+                buf.set_inspect_ctx(ii as u32, sp, orig);
+            }
             emit_arm64_inst(
                 func,
                 target,
@@ -2007,6 +2015,7 @@ fn emit_arm64_prologue(
     sp_adjust: u32,
     buf: &mut CodeBuf,
 ) {
+    let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
     let mut e = Arm64Enc::new(buf);
     if alloc.has_calls {
         if sp_adjust <= 504 {
@@ -2041,6 +2050,7 @@ fn emit_arm64_prologue(
         emit_arm64_str_fp_sp(&mut e, true, Fpr(fr.0), off, S0);
         off += 8;
     }
+    buf.pop_origin(prev);
 }
 
 fn emit_arm64_epilogue(
@@ -2049,6 +2059,7 @@ fn emit_arm64_epilogue(
     sp_adjust: u32,
     buf: &mut CodeBuf,
 ) {
+    let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
     let mut e = Arm64Enc::new(buf);
     let mut off = arm64_callee_save_base(alloc, frame);
     let mut i = 0;
@@ -2081,6 +2092,7 @@ fn emit_arm64_epilogue(
     } else if sp_adjust > 0 {
         emit_arm64_sp_add(&mut e, sp_adjust);
     }
+    buf.pop_origin(prev);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4248,7 +4260,9 @@ fn load_gp_reg(loc: Loc, scratch: Gpr, _is_64: bool, frame: &FramePlan, buf: &mu
     match loc {
         Loc::Reg(r) => Gpr(r.0),
         Loc::Spill(slot) => {
+            let prev = buf.push_origin(crate::link::OriginTag::SpillReload, slot);
             emit_arm64_ldr_sp(&mut Arm64Enc::new(buf), scratch, arm64_spill_off(frame, slot));
+            buf.pop_origin(prev);
             scratch
         }
         Loc::None => Gpr::XZR,
@@ -4266,8 +4280,10 @@ fn dst_gp_reg(loc: Loc, scratch: Gpr) -> Gpr {
 #[inline]
 fn store_if_spilled_gp(loc: Loc, r: Gpr, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
+        let prev = buf.push_origin(crate::link::OriginTag::SpillStore, slot);
         let scratch = if r == S1 { S0 } else { S1 };
         emit_arm64_str_sp(&mut Arm64Enc::new(buf), r, arm64_spill_off(frame, slot), scratch);
+        buf.pop_origin(prev);
     }
 }
 
@@ -4276,6 +4292,7 @@ fn load_fp_reg(loc: Loc, scratch: Fpr, is_f64: bool, frame: &FramePlan, buf: &mu
     match loc {
         Loc::Reg(r) => Fpr(r.0),
         Loc::Spill(slot) => {
+            let prev = buf.push_origin(crate::link::OriginTag::SpillReload, slot);
             emit_arm64_ldr_fp_sp(
                 &mut Arm64Enc::new(buf),
                 is_f64,
@@ -4283,6 +4300,7 @@ fn load_fp_reg(loc: Loc, scratch: Fpr, is_f64: bool, frame: &FramePlan, buf: &mu
                 arm64_spill_off(frame, slot),
                 S1,
             );
+            buf.pop_origin(prev);
             scratch
         }
         Loc::None => scratch,
@@ -4294,7 +4312,9 @@ fn load_v128_reg(loc: Loc, scratch: Fpr, frame: &FramePlan, buf: &mut CodeBuf) -
     match loc {
         Loc::Reg(r) => Fpr(r.0),
         Loc::Spill(slot) => {
+            let prev = buf.push_origin(crate::link::OriginTag::SpillReload, slot);
             emit_arm64_ldr_q_sp(&mut Arm64Enc::new(buf), scratch, arm64_spill_off(frame, slot), S1);
+            buf.pop_origin(prev);
             scratch
         }
         Loc::None => scratch,
@@ -4312,6 +4332,7 @@ fn dst_fp_reg(loc: Loc, scratch: Fpr) -> Fpr {
 #[inline]
 fn store_if_spilled_fp(loc: Loc, r: Fpr, is_f64: bool, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
+        let prev = buf.push_origin(crate::link::OriginTag::SpillStore, slot);
         emit_arm64_str_fp_sp(
             &mut Arm64Enc::new(buf),
             is_f64,
@@ -4319,13 +4340,16 @@ fn store_if_spilled_fp(loc: Loc, r: Fpr, is_f64: bool, frame: &FramePlan, buf: &
             arm64_spill_off(frame, slot),
             S1,
         );
+        buf.pop_origin(prev);
     }
 }
 
 #[inline]
 fn store_if_spilled_v128(loc: Loc, r: Fpr, frame: &FramePlan, buf: &mut CodeBuf) {
     if let Loc::Spill(slot) = loc {
+        let prev = buf.push_origin(crate::link::OriginTag::SpillStore, slot);
         emit_arm64_str_q_sp(&mut Arm64Enc::new(buf), r, arm64_spill_off(frame, slot), S1);
+        buf.pop_origin(prev);
     }
 }
 

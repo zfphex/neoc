@@ -295,6 +295,30 @@ pub struct InlineBody {
     pub body: IdRange,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodegenContracts {
+    pub assert_no_spills: bool,
+    pub assert_no_checks: bool,
+    pub assert_no_tail: bool,
+    pub max_bytes: Option<u32>,
+    pub is_cold: bool,
+}
+
+impl CodegenContracts {
+    #[inline]
+    pub const fn needs_inspect(self) -> bool {
+        self.assert_no_spills
+            || self.assert_no_checks
+            || self.assert_no_tail
+            || self.max_bytes.is_some()
+    }
+
+    #[inline]
+    pub const fn needs_meta(self) -> bool {
+        self.assert_no_spills || self.assert_no_checks || self.assert_no_tail
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub id: FnId,
@@ -312,6 +336,9 @@ pub struct FnSig {
     pub inline_body: Option<std::sync::Arc<InlineBody>>,
     pub profile_tag: Option<String>,
     pub test_name: Option<String>,
+    pub bench_name: Option<String>,
+    pub bench_iters: Option<u64>,
+    pub contracts: CodegenContracts,
     pub gpu_stage: Option<GpuStage>,
     pub allow_set_collision: bool,
     pub header_span: Span,
@@ -349,6 +376,7 @@ pub struct ProgramIndex {
     fn_by_sym: Vec<u32>,
     pub entry_fn: Option<FnId>,
     pub test_fns: Vec<(FnId, String)>,
+    pub bench_fns: Vec<(FnId, String)>,
     pub has_gpu_fns: bool,
     pub gpu_shaders: Vec<(FnId, CompiledShader)>,
     pub profile: CompileProfile,
@@ -450,6 +478,7 @@ impl ProgramIndex {
             fn_by_sym: Vec::new(),
             entry_fn: None,
             test_fns: Vec::new(),
+            bench_fns: Vec::new(),
             has_gpu_fns: false,
             gpu_shaders: Vec::new(),
             profile,
@@ -661,7 +690,7 @@ impl ProgramIndex {
         &self.types[id.0 as usize]
     }
 
-    /// Formats a `TypeId` as a human-readable NeoLang type name (e.g. `i32`, `mut [f32]`, `Option[Player]`).
+    /// Formats a `TypeId` as a human-readable Neolang type name (e.g. `i32`, `mut [f32]`, `Option[Player]`).
     pub fn format_type(&self, typed: Option<&TypedBody>, tid: TypeId) -> String {
         let meta = match typed {
             Some(tb) => tb.type_meta(self, tid),
@@ -1494,6 +1523,31 @@ impl ProgramIndex {
                         }
                         self.test_fns.push((fid, tname.clone()));
                     }
+                    let bench_spec =
+                        extract_bench_spec(&hdr.attrs, &self.interner, hdr.name, diags);
+                    let (bench_name, bench_iters) = match bench_spec {
+                        Some((name, iters)) => (Some(name), iters),
+                        None => (None, None),
+                    };
+                    if let Some(ref bname) = bench_name {
+                        if owner_type.is_some() || !params.is_empty() {
+                            diags.error(
+                                hdr.header_span,
+                                "bench.attr",
+                                "`@bench` function must be a top-level zero-parameter function",
+                            );
+                        }
+                        if ret_ty != TypeId::VOID && ret_ty != TypeId::I32 && ret_ty != TypeId::I64 {
+                            diags.error(
+                                hdr.header_span,
+                                "bench.attr",
+                                "`@bench` function must return `void`, `i32`, or `i64`",
+                            );
+                        }
+                        self.bench_fns.push((fid, bname.clone()));
+                    }
+                    let contracts =
+                        extract_codegen_contracts(&hdr.attrs, &self.interner, diags);
                     let gpu_stage =
                         extract_gpu_stage(&hdr.attrs, &self.interner, hdr.header_span, diags);
                     if gpu_stage.is_some() {
@@ -1634,6 +1688,9 @@ impl ProgramIndex {
                         inline_body,
                         profile_tag,
                         test_name,
+                        bench_name,
+                        bench_iters,
+                        contracts,
                         gpu_stage,
                         allow_set_collision,
                         header_span: hdr.header_span,
@@ -1743,6 +1800,9 @@ impl ProgramIndex {
                             inline_body: None,
                             profile_tag: None,
                             test_name: None,
+                            bench_name: None,
+                            bench_iters: None,
+                            contracts: CodegenContracts::default(),
                             gpu_stage: None,
                             allow_set_collision: false,
                             header_span: ef.span,
@@ -4304,7 +4364,9 @@ fn has_attr_arg(attrs: &[Attr], interner: &Interner, name: &str, arg: Option<&st
             Some(expected) => a.args.iter().any(|aa| match aa {
                 AttrArg::Ident(id) => interner.resolve(*id) == expected,
                 AttrArg::Str(s) => s == expected,
-                AttrArg::Path(_) | AttrArg::Op(_) | AttrArg::Int(_) => false,
+                AttrArg::Path(_) | AttrArg::Op(_) | AttrArg::Int(_) | AttrArg::KeyInt(_, _) => {
+                    false
+                }
             }),
         }
     })
@@ -4349,6 +4411,129 @@ fn extract_test_name(attrs: &[Attr], interner: &Interner, fn_name: SymId) -> Opt
         }
     }
     None
+}
+
+fn extract_bench_spec(
+    attrs: &[Attr],
+    interner: &Interner,
+    fn_name: SymId,
+    diags: &mut DiagBag,
+) -> Option<(String, Option<u64>)> {
+    for a in attrs {
+        if interner.resolve(a.name) == "bench" {
+            let mut name: Option<String> = None;
+            let mut iters: Option<u64> = None;
+            for aa in &a.args {
+                match aa {
+                    AttrArg::Str(s) => name = Some(s.clone()),
+                    AttrArg::Int(v) => {
+                        if *v <= 0 {
+                            diags.error(
+                                a.span,
+                                "bench.attr",
+                                "`@bench` iteration count must be positive",
+                            );
+                        } else {
+                            iters = Some(*v as u64);
+                        }
+                    }
+                    AttrArg::KeyInt(k, v) => match interner.resolve(*k) {
+                        "iters" | "iterations" => {
+                            if *v <= 0 {
+                                diags.error(
+                                    a.span,
+                                    "bench.attr",
+                                    "`@bench` iteration count must be positive",
+                                );
+                            } else {
+                                iters = Some(*v as u64);
+                            }
+                        }
+                        other => {
+                            diags.error(
+                                a.span,
+                                "bench.attr",
+                                format!("unknown `@bench` option `{other}`; expected `iters`"),
+                            );
+                        }
+                    },
+                    _ => {
+                        diags.error(
+                            a.span,
+                            "bench.attr",
+                            "unsupported `@bench` argument; expected a string name or `iters: N`",
+                        );
+                    }
+                }
+            }
+            return Some((
+                name.unwrap_or_else(|| interner.resolve(fn_name).to_string()),
+                iters,
+            ));
+        }
+    }
+    None
+}
+
+fn extract_codegen_contracts(
+    attrs: &[Attr],
+    interner: &Interner,
+    diags: &mut DiagBag,
+) -> CodegenContracts {
+    let mut c = CodegenContracts::default();
+    for a in attrs {
+        match interner.resolve(a.name) {
+            "cold" => c.is_cold = true,
+            "requires" => {
+                for arg in &a.args {
+                    match arg {
+                        AttrArg::Ident(sym) => match interner.resolve(*sym) {
+                            "no_spills" => c.assert_no_spills = true,
+                            "no_checks" => c.assert_no_checks = true,
+                            "no_tail" => c.assert_no_tail = true,
+                            "offthread" => {}
+                            other => {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    format!("unknown `@requires` contract `{other}`"),
+                                );
+                            }
+                        },
+                        AttrArg::KeyInt(sym, n) => match interner.resolve(*sym) {
+                            "max_bytes" => {
+                                if *n >= 0 && *n <= u32::MAX as i64 {
+                                    c.max_bytes = Some(*n as u32);
+                                } else {
+                                    diags.error(
+                                        a.span,
+                                        "codegen.contract",
+                                        "`@requires(max_bytes: N)` requires a non-negative byte limit",
+                                    );
+                                }
+                            }
+                            other => {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    format!("unknown `@requires` contract `{other}`"),
+                                );
+                            }
+                        },
+                        _ => {
+                            diags.error(
+                                a.span,
+                                "codegen.contract",
+                                "invalid argument inside `@requires(...)`",
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    c
 }
 
 fn extract_gpu_stage(

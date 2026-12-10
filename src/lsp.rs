@@ -13,7 +13,15 @@
 //! - Semantic highlighting (`textDocument/semanticTokens/full`)
 
 use crate::ast::*;
-use crate::config::CompileProfile;
+use crate::config::{CompileOptions, CompileProfile, TargetArch};
+use crate::inspect::{
+    FnLoweringReport, InspectScratch, check_typed_fn_contracts, format_hover_call_site,
+    format_hover_expr_insns, format_hover_fn_budget, format_hover_local_reg,
+    format_hover_simd_loop, inspect_typed_fn, origin_badge, profile_label, struct_padding_bytes,
+    target_label, view_rw_masks,
+};
+use crate::ir::IrFunc;
+use crate::link::{IsaClass, OriginTag};
 use crate::lexer::{TokKind, Tokens, lex_slice};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::runtime::RuntimeFn;
@@ -242,6 +250,15 @@ impl IndexedFile {
         }
     }
 
+    fn offset_to_line(&self, global_offset: u32) -> u32 {
+        let local_len = self.end_offset - self.base_offset;
+        let local = global_offset.saturating_sub(self.base_offset).min(local_len);
+        match self.line_starts.binary_search(&local) {
+            Ok(i) => i as u32,
+            Err(i) => i.saturating_sub(1) as u32,
+        }
+    }
+
     /// Converts a byte offset relative to `combined_src` into 0-based LSP `(line, utf16_col)`.
     fn offset_to_lsp(&self, combined_src: &str, global_offset: u32) -> (u32, u32) {
         let local_len = self.end_offset - self.base_offset;
@@ -305,10 +322,29 @@ impl IndexedFile {
 
 struct FnAnalysis {
     fid: FnId,
+    parsed: ParsedBody,
+    has_errors: bool,
     ast: AstArena,
     typed: TypedBody,
-    /// Local-only `SymId`s (those `>= index.interner.len()`) captured from `LocalInterner`.
     local_syms: FxHashMap<SymId, String>,
+}
+
+struct FnSymView<'a> {
+    index: &'a ProgramIndex,
+    local_syms: &'a FxHashMap<SymId, String>,
+}
+
+impl crate::span::SymInterner for FnSymView<'_> {
+    fn intern_sym(&mut self, _s: &str) -> SymId {
+        SymId(0)
+    }
+    fn resolve_sym(&self, id: SymId) -> &str {
+        if (id.0 as usize) < self.index.interner.len() {
+            self.index.interner.resolve(id)
+        } else {
+            self.local_syms.get(&id).map(String::as_str).unwrap_or("")
+        }
+    }
 }
 
 impl FnAnalysis {
@@ -327,8 +363,8 @@ struct DocAnalysis {
     items: Vec<TopItem>,
     index: ProgramIndex,
     diags: DiagBag,
-    /// Per-function body analyses for functions defined in `FileId(0)`.
     fn_analyses: Vec<FnAnalysis>,
+    inline_irs: Vec<Option<IrFunc>>,
     /// Declaration spans for go-to-definition across all loaded files.
     type_spans: FxHashMap<TypeId, Span>,
     struct_field_spans: FxHashMap<(TypeId, SymId), Span>,
@@ -555,6 +591,7 @@ fn analyze_document(
     text: &str,
     open_docs: &FxHashMap<String, String>,
     workspace_root: Option<&Path>,
+    opts: CompileOptions,
 ) -> DocAnalysis {
     let mut combined_src = String::with_capacity(text.len() + 256);
     combined_src.push_str(text);
@@ -679,9 +716,7 @@ fn analyze_document(
     }
     items.extend(active_items);
 
-    let profile = CompileProfile::default();
-
-    let mut index = ProgramIndex::new(interner, profile, crate::config::TargetArch::host().default_simd_bytes());
+    let mut index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
     index.register_items(&combined_src, &items, &mut diags);
 
     // Record declaration spans for go-to-definition.
@@ -742,6 +777,8 @@ fn analyze_document(
     let mut s_scratch = SemaScratch::default();
     let base_len = index.interner.len() as u32;
 
+    let mut inline_irs: Vec<Option<IrFunc>> = Vec::new();
+    let mut inspect_scratch: Option<InspectScratch> = None;
     for (fi, sig) in index.fns.iter().enumerate() {
         if sig.is_extern || sig.header_span.file != FileId(0) {
             continue;
@@ -775,16 +812,37 @@ fn analyze_document(
             &mut typed,
             &mut sema_diags,
         );
+        let had_fn_err = fn_diags.has_errors() || sema_diags.has_errors();
         if fn_diags.has_errors() {
             diags.extend(fn_diags);
         } else {
             diags.extend(fn_diags);
             diags.extend(sema_diags);
         }
+        if !had_fn_err && sig.contracts.needs_inspect() {
+            let mut c_opts = opts;
+            c_opts.aot = true;
+            let sc = inspect_scratch.get_or_insert_with(InspectScratch::default);
+            check_typed_fn_contracts(
+                &combined_src,
+                &index,
+                &local_interner,
+                fid,
+                &ast,
+                parsed,
+                &mut typed,
+                c_opts,
+                &mut inline_irs,
+                sc,
+                &mut diags,
+            );
+        }
 
         let local_syms = collect_local_syms(&ast, &typed, base_len, &local_interner);
         fn_analyses.push(FnAnalysis {
             fid,
+            parsed,
+            has_errors: had_fn_err,
             ast,
             typed,
             local_syms,
@@ -798,6 +856,7 @@ fn analyze_document(
         index,
         diags,
         fn_analyses,
+        inline_irs,
         type_spans,
         struct_field_spans,
         enum_variant_spans,
@@ -919,13 +978,27 @@ fn format_type_hover(index: &ProgramIndex, tid: TypeId) -> String {
                 lines.push(line);
             }
             let copy_tag = if meta.is_copy { "Copy" } else { "Affine (non-Copy)" };
-            format!(
-                "```neolang\n{}\n```\n*Size: {} bytes, Align: {} bytes ({})*",
+            let total_pad = struct_padding_bytes(index, sm, meta.size);
+            let cache_lines = (meta.size as f64) / 64.0;
+            let mut md = format!(
+                "```neolang\n{}\n```\n*Size: {} bytes ({:.2} cache lines), Align: {} bytes, Padding: {} bytes ({})*",
                 lines.join("\n"),
                 meta.size,
+                cache_lines,
                 meta.align,
+                total_pad,
                 copy_tag
-            )
+            );
+            if sm.is_simd {
+                let sse = (meta.size + 15) / 16;
+                let avx2 = (meta.size + 31) / 32;
+                let avx512 = (meta.size + 63) / 64;
+                md.push_str(&format!(
+                    "\n*`@simd` ({} lanes): SSE/NEON {sse} reg, AVX2 {avx2} reg, AVX-512 {avx512} reg*",
+                    sm.simd_lanes
+                ));
+            }
+            md
         }
         TypeKind::Enum(em) => {
             let repr = format_type(index, None, em.repr_ty);
@@ -965,6 +1038,7 @@ fn format_type_hover(index: &ProgramIndex, tid: TypeId) -> String {
         }
         TypeKind::View(vm) => {
             let mut lines = vec![format!("view {name}:")];
+            let (read_mask, write_mask) = view_rw_masks(vm);
             for c in &vm.columns {
                 let m = if c.is_mut { "mut " } else { "" };
                 let path: Vec<&str> = c
@@ -978,7 +1052,39 @@ fn format_type_hover(index: &ProgramIndex, tid: TypeId) -> String {
                     format_type(index, None, c.ty)
                 ));
             }
-            format!("```neolang\n{}\n```", lines.join("\n"))
+            let abi_bytes = 8 + vm.columns.len() * 8;
+            format!(
+                "```neolang\n{}\n```\n*ABI: {} bytes (`{{ count: u32, ptrs: [*void; {}] }}`) · `read=0x{:016x}` `write=0x{:016x}`*",
+                lines.join("\n"),
+                abi_bytes,
+                vm.columns.len(),
+                read_mask,
+                write_mask
+            )
+        }
+        TypeKind::Table(tm) => {
+            let mut bytes_per_row = 0u32;
+            let mut lines = vec![format!("Table[{}]:", format_type(index, None, tm.row_ty))];
+            for (ci, c) in tm.cols.iter().enumerate() {
+                bytes_per_row += c.elem_size;
+                let path: Vec<&str> = c
+                    .path
+                    .iter()
+                    .map(|&s| index.interner.resolve(s))
+                    .collect();
+                lines.push(format!(
+                    "    bit {ci:<2} {}: {}  # {} B",
+                    path.join("."),
+                    format_type(index, None, c.ty),
+                    c.elem_size
+                ));
+            }
+            format!(
+                "```neolang\n{}\n```\n*Columns: {}/64 bits · {} B/row · 64 B SIMD-padded*",
+                lines.join("\n"),
+                tm.cols.len(),
+                bytes_per_row
+            )
         }
         _ => format!(
             "```neolang\n{}\n```\n*Size: {} bytes, Align: {} bytes*",
@@ -1570,7 +1676,55 @@ fn make_hover_json(doc: &DocAnalysis, markdown: String, span: Option<Span>) -> J
     }
 }
 
-fn get_hover(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
+fn find_simd_loop_at_header(
+    src: &str,
+    ast: &AstArena,
+    offset: u32,
+) -> Option<(Span, bool, bool, u8, u8)> {
+    let mut best: Option<(Span, bool, bool, u8, u8)> = None;
+    for st in &ast.stmts {
+        if !span_contains(st.span, offset) {
+            continue;
+        }
+        let line_end = src[st.span.start as usize..]
+            .find('\n')
+            .map(|n| st.span.start + n as u32)
+            .unwrap_or(st.span.end);
+        if offset > line_end {
+            continue;
+        }
+        match st.kind {
+            StmtKind::LoopFor {
+                is_simd: true,
+                is_stream,
+                simd_width,
+                simd_unroll,
+                ..
+            } => {
+                best = Some((st.span, false, is_stream, simd_width, simd_unroll));
+            }
+            StmtKind::ParLoop {
+                is_simd: true,
+                is_stream,
+                simd_width,
+                simd_unroll,
+                ..
+            } => {
+                best = Some((st.span, true, is_stream, simd_width, simd_unroll));
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+fn get_hover(
+    doc: &DocAnalysis,
+    report: Option<&FnLoweringReport>,
+    opts: CompileOptions,
+    line: u32,
+    character: u32,
+) -> JsonValue {
     let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, character);
 
     // 1. Inside a function body?
@@ -1584,11 +1738,16 @@ fn get_hover(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
                     if let Some((word, ws, we)) = word_at_offset(doc.active_src(), offset) {
                         let pname = doc.index.interner.resolve(p.name);
                         if word == pname {
-                            let md = format!(
+                            let mut md = format!(
                                 "```neolang\n(parameter) {}{pname}: {}\n```",
                                 format_param_mode(p.mode),
                                 format_type(&doc.index, None, p.ty)
                             );
+                            if let Some(r) = report {
+                                if let Some(sp) = format_hover_local_reg(r, pname) {
+                                    md.push_str(&sp);
+                                }
+                            }
                             return make_hover_json(doc, md, Some(Span::new(FileId(0), ws, we)));
                         }
                     }
@@ -1596,9 +1755,13 @@ fn get_hover(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
             }
             if let Some((word, ws, we)) = word_at_offset(doc.active_src(), offset) {
                 if word == doc.index.interner.resolve(sig.name) {
+                    let mut md = format_fn_hover(&doc.index, sig);
+                    if let Some(r) = report {
+                        md.push_str(&format_hover_fn_budget(r, opts));
+                    }
                     return make_hover_json(
                         doc,
-                        format_fn_hover(&doc.index, sig),
+                        md,
                         Some(Span::new(FileId(0), ws, we)),
                     );
                 }
@@ -1621,15 +1784,37 @@ fn get_hover(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
             }
         }
 
+        // Check if hovering over `simd` / `loop` / `par` header of a SIMD loop.
+        if let Some(r) = report {
+            if let Some((word, ws, we)) = word_at_offset(doc.active_src(), offset) {
+                if matches!(word, "simd" | "loop" | "par") {
+                    if let Some((lspan, is_par, is_stream, simd_w, simd_u)) =
+                        find_simd_loop_at_header(doc.active_src(), &fa.ast, offset)
+                    {
+                        let md = format_hover_simd_loop(
+                            r, lspan, is_par, is_stream, simd_w, simd_u, opts,
+                        );
+                        return make_hover_json(doc, md, Some(Span::new(FileId(0), ws, we)));
+                    }
+                }
+            }
+        }
+
         // Check if hovering over a local variable declaration name.
         for l in &fa.typed.locals {
             if span_contains(l.span, offset) {
                 let lname = fa.resolve_sym(&doc.index, l.name);
                 if let Some((word, ws, we)) = word_at_offset(doc.active_src(), offset) {
                     if word == lname {
+                        let mut md = format_local_hover(doc, fa, l);
+                        if let Some(r) = report {
+                            if let Some(sp) = format_hover_local_reg(r, lname) {
+                                md.push_str(&sp);
+                            }
+                        }
                         return make_hover_json(
                             doc,
-                            format_local_hover(doc, fa, l),
+                            md,
                             Some(Span::new(FileId(0), ws, we)),
                         );
                     }
@@ -1678,7 +1863,21 @@ fn get_hover(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
                         _ => false,
                     };
                     if on_callee {
-                        if let Some(md) = hover_from_resolved_call(doc, fa, rc) {
+                        if let Some(mut md) = hover_from_resolved_call(doc, fa, rc) {
+                            if let Some(r) = report {
+                                if let ResolvedCall::DirectFn(cfid)
+                                | ResolvedCall::UfcsFn { fid: cfid, .. } = rc
+                                {
+                                    let call_span = fa.ast.exprs[call_eid.0 as usize].span;
+                                    if let Some(extra) = format_hover_call_site(
+                                        r,
+                                        call_span,
+                                        &doc.index.fns[cfid.0 as usize],
+                                    ) {
+                                        md.push_str(&extra);
+                                    }
+                                }
+                            }
                             return make_hover_json(doc, md, Some(expr.span));
                         }
                     }
@@ -1703,6 +1902,12 @@ fn get_hover(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
                             if let Some(Some(cv)) = fa.typed.expr_consts.get(eid.0 as usize) {
                                 md.push_str(&format!("\n*Const value: `{}`*", format_const_val(*cv)));
                             }
+                            if let Some(r) = report {
+                                let lname = fa.resolve_sym(&doc.index, local.name);
+                                if let Some(sp) = format_hover_local_reg(r, lname) {
+                                    md.push_str(&sp);
+                                }
+                            }
                             return make_hover_json(doc, md, Some(expr.span));
                         }
                     }
@@ -1713,7 +1918,20 @@ fn get_hover(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
                 }
                 ExprKind::Call { .. } => {
                     if let Some(&rc) = fa.typed.call_targets.get(eid.0 as usize) {
-                        if let Some(md) = hover_from_resolved_call(doc, fa, rc) {
+                        if let Some(mut md) = hover_from_resolved_call(doc, fa, rc) {
+                            if let Some(r) = report {
+                                if let ResolvedCall::DirectFn(cfid)
+                                | ResolvedCall::UfcsFn { fid: cfid, .. } = rc
+                                {
+                                    if let Some(extra) = format_hover_call_site(
+                                        r,
+                                        expr.span,
+                                        &doc.index.fns[cfid.0 as usize],
+                                    ) {
+                                        md.push_str(&extra);
+                                    }
+                                }
+                            }
                             return make_hover_json(doc, md, Some(expr.span));
                         }
                     }
@@ -1732,10 +1950,15 @@ fn get_hover(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
                 _ => {
                     if let Some(&ty) = fa.typed.expr_types.get(eid.0 as usize) {
                         if ty != TypeId::ERROR && ty != TypeId::VOID {
-                            let md = format!(
+                            let mut md = format!(
                                 "```neolang\n{}\n```",
                                 format_type(&doc.index, Some(&fa.typed), ty)
                             );
+                            if let Some(r) = report {
+                                if let Some(asm_md) = format_hover_expr_insns(r, expr.span) {
+                                    md.push_str(&asm_md);
+                                }
+                            }
                             return make_hover_json(doc, md, Some(expr.span));
                         }
                     }
@@ -4248,6 +4471,8 @@ fn analyze_file_bodies(doc: &DocAnalysis, file_id: FileId, filter_name: &str) ->
         let local_syms = collect_local_syms(&ast, &typed, base_len, &local_interner);
         out.push(FnAnalysis {
             fid,
+            parsed,
+            has_errors: fn_diags.has_errors() || sema_diags.has_errors(),
             ast,
             typed,
             local_syms,
@@ -4843,7 +5068,17 @@ pub struct LspServer<R = io::BufReader<io::Stdin>, W = io::Stdout> {
     transport: Transport<R, W>,
     documents: FxHashMap<String, String>,
     cache: FxHashMap<String, DocAnalysis>,
+    fn_reports: FxHashMap<(String, u32), Option<FnLoweringReport>>,
+    inspect_opts: CompileOptions,
+    inspect_scratch: InspectScratch,
     workspace_root: Option<PathBuf>,
+}
+
+fn default_lsp_inspect_opts() -> CompileOptions {
+    let mut opts = CompileOptions::default();
+    opts.aot = true;
+    opts.inspect = true;
+    opts
 }
 
 impl LspServer<io::BufReader<io::Stdin>, io::Stdout> {
@@ -4852,6 +5087,9 @@ impl LspServer<io::BufReader<io::Stdin>, io::Stdout> {
             transport: Transport::new(),
             documents: FxHashMap::default(),
             cache: FxHashMap::default(),
+            fn_reports: FxHashMap::default(),
+            inspect_opts: default_lsp_inspect_opts(),
+            inspect_scratch: InspectScratch::default(),
             workspace_root: None,
         }
     }
@@ -4869,6 +5107,9 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             transport: Transport::with_io(reader, writer),
             documents: FxHashMap::default(),
             cache: FxHashMap::default(),
+            fn_reports: FxHashMap::default(),
+            inspect_opts: default_lsp_inspect_opts(),
+            inspect_scratch: InspectScratch::default(),
             workspace_root: None,
         }
     }
@@ -4877,10 +5118,14 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         self.workspace_root.as_deref()
     }
 
-    fn set_document(&mut self, uri: &str, text: String) {
+    fn set_document(&mut self, uri: &str, text: String) -> bool {
+        if self.documents.get(uri).map(String::as_str) == Some(text.as_str()) {
+            return false;
+        }
         self.documents.insert(uri.to_string(), text);
-        // Invalidate cache for all open docs so cross-file edits stay fresh.
         self.cache.clear();
+        self.fn_reports.clear();
+        true
     }
 
     fn ensure_analysis(&mut self, uri: &str) -> Option<&DocAnalysis> {
@@ -4891,10 +5136,401 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                 &text,
                 &self.documents,
                 self.workspace_root.as_deref(),
+                self.inspect_opts,
             );
             self.cache.insert(uri.to_string(), analysis);
         }
         self.cache.get(uri)
+    }
+
+    fn ensure_fn_report(&mut self, uri: &str, fid: FnId) {
+        let key = (uri.to_string(), fid.0);
+        if self.fn_reports.contains_key(&key) {
+            return;
+        }
+        let opts = self.inspect_opts;
+        let rep = if let Some(doc) = self.cache.get_mut(uri) {
+            let fa_idx = doc.fn_analyses.iter().position(|fa| fa.fid == fid);
+            if let Some(idx) = fa_idx {
+                let fa = &mut doc.fn_analyses[idx];
+                if fa.has_errors {
+                    None
+                } else {
+                    let sym_view = FnSymView {
+                        index: &doc.index,
+                        local_syms: &fa.local_syms,
+                    };
+                    inspect_typed_fn(
+                        &doc.combined_src,
+                        &doc.index,
+                        &sym_view,
+                        fid,
+                        &fa.ast,
+                        fa.parsed,
+                        &mut fa.typed,
+                        opts,
+                        &mut doc.inline_irs,
+                        &mut self.inspect_scratch,
+                    )
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.fn_reports.insert(key, rep);
+    }
+
+    fn handle_hover(&mut self, uri: &str, line: u32, ch: u32) -> JsonValue {
+        let opts = self.inspect_opts;
+        let fid_opt = {
+            let Some(doc) = self.ensure_analysis(uri) else {
+                return JsonValue::Null;
+            };
+            let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, ch);
+            doc.enclosing_fn(offset).map(|fa| fa.fid)
+        };
+        if let Some(fid) = fid_opt {
+            self.ensure_fn_report(uri, fid);
+            let Some(doc) = self.cache.get(uri) else {
+                return JsonValue::Null;
+            };
+            let key = (uri.to_string(), fid.0);
+            let rep = self.fn_reports.get(&key).and_then(|o| o.as_ref());
+            get_hover(doc, rep, opts, line, ch)
+        } else {
+            let Some(doc) = self.cache.get(uri) else {
+                return JsonValue::Null;
+            };
+            get_hover(doc, None, opts, line, ch)
+        }
+    }
+
+    fn handle_inspect_function(
+        &mut self,
+        uri: &str,
+        line: Option<u32>,
+        ch: Option<u32>,
+        fn_name: Option<&str>,
+    ) -> JsonValue {
+        let opts = self.inspect_opts;
+        let fid_opt = {
+            let Some(doc) = self.ensure_analysis(uri) else {
+                return JsonValue::Null;
+            };
+            if let Some(name) = fn_name {
+                doc.fn_analyses
+                    .iter()
+                    .find(|fa| doc.index.interner.resolve(doc.index.fns[fa.fid.0 as usize].name) == name)
+                    .map(|fa| fa.fid)
+            } else {
+                let offset = doc
+                    .active_file()
+                    .lsp_to_offset(&doc.combined_src, line.unwrap_or(0), ch.unwrap_or(0));
+                doc.enclosing_fn(offset).map(|fa| fa.fid)
+            }
+        };
+        let Some(fid) = fid_opt else {
+            return JsonValue::Null;
+        };
+        self.ensure_fn_report(uri, fid);
+        let Some(doc) = self.cache.get(uri) else {
+            return JsonValue::Null;
+        };
+        let key = (uri.to_string(), fid.0);
+        let Some(r) = self.fn_reports.get(&key).and_then(|o| o.as_ref()) else {
+            return JsonValue::Null;
+        };
+
+        let vec_width = match opts.target {
+            TargetArch::AArch64 => 32u32,
+            TargetArch::X86_64 => 16u32,
+        };
+        let active = doc.active_file();
+        let mut insns_json = JsonValue::new_array();
+        for insn in &r.insns {
+            let isa_str = match insn.isa_class {
+                IsaClass::ScalarAlu => "alu",
+                IsaClass::Branch => "branch",
+                IsaClass::Mem => "mem",
+                IsaClass::Sse => "sse",
+                IsaClass::Avx2 => "avx2",
+                IsaClass::Avx512 => "avx512",
+                IsaClass::NeonVec => "neon",
+                IsaClass::Call => "call",
+                IsaClass::Fence => "fence",
+                IsaClass::Label => "label",
+            };
+            let origin_str = match insn.origin {
+                OriginTag::UserWork => "user",
+                OriginTag::SpillStore => "spill_store",
+                OriginTag::SpillReload => "spill_reload",
+                OriginTag::BoundsCheck => "bounds",
+                OriginTag::OverflowTrap => "overflow",
+                OriginTag::SetMarshal => "set",
+                OriginTag::PrologueEpilogue => "frame",
+                OriginTag::DropCleanup => "drop",
+                OriginTag::DropFlag => "drop_flag",
+                OriginTag::SimdTail => "simd_tail",
+            };
+            let badge = origin_badge(insn.origin, insn.spill_slot, &r.spilled_vars);
+            let src_line: i64 = if insn.span != Span::DUMMY && insn.span.file == FileId(0) {
+                active.offset_to_line(insn.span.start) as i64
+            } else {
+                -1
+            };
+            let _ = insns_json.push(object! {
+                off: insn.byte_off,
+                len: insn.byte_len,
+                isa: isa_str,
+                origin: origin_str,
+                badge: badge.as_ref(),
+                line: src_line,
+                liveFp: insn.live_fp,
+                liveGp: insn.live_gp,
+                text: insn.text.as_str(),
+            });
+        }
+
+        let mut spilled_json = JsonValue::new_array();
+        for (_, vname) in &r.spilled_vars {
+            let _ = spilled_json.push(vname.as_str());
+        }
+        let header_line = if r.span.file == FileId(0) {
+            active.offset_to_line(r.span.start)
+        } else {
+            0
+        };
+
+        object! {
+            name: r.name.as_str(),
+            headerLine: header_line,
+            target: target_label(opts.target, opts.target_simd_bytes),
+            profile: profile_label(opts),
+            vecWidth: vec_width,
+            codeBytes: r.code_bytes,
+            stackBytes: r.stack_bytes,
+            numSpills: r.num_spills,
+            spillOps: r.spill_insns(),
+            totalInsns: r.total_insns(),
+            simdInsns: r.simd_insns(),
+            boundsOps: r.origin_counts[OriginTag::BoundsCheck.idx()],
+            overflowOps: r.origin_counts[OriginTag::OverflowTrap.idx()],
+            setOps: r.set_insns(),
+            dropOps: r.origin_counts[OriginTag::DropCleanup.idx()]
+                + r.origin_counts[OriginTag::DropFlag.idx()],
+            tailOps: r.origin_counts[OriginTag::SimdTail.idx()],
+            peakGp: r.peak_gp,
+            availGp: r.avail_gp,
+            peakFp: r.peak_fp,
+            availFp: r.avail_fp,
+            spilledVars: spilled_json,
+            insns: insns_json,
+        }
+    }
+
+    fn handle_perf_markers(&mut self, uri: &str) -> JsonValue {
+        let fids: Vec<FnId> = {
+            let Some(doc) = self.ensure_analysis(uri) else {
+                return object! { markers: [], lenses: [] };
+            };
+            doc.fn_analyses.iter().map(|fa| fa.fid).collect()
+        };
+        for &fid in &fids {
+            self.ensure_fn_report(uri, fid);
+        }
+        let Some(doc) = self.cache.get(uri) else {
+            return object! { markers: [], lenses: [] };
+        };
+        let active = doc.active_file();
+
+        let mut lenses_json = JsonValue::new_array();
+        let mut line_kind: FxHashMap<u32, (u8, std::borrow::Cow<'static, str>)> = FxHashMap::default();
+
+        for fid in &fids {
+            let key = (uri.to_string(), fid.0);
+            let Some(r) = self.fn_reports.get(&key).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+            let header_line = if r.span.file == FileId(0) {
+                active.offset_to_line(r.span.start)
+            } else {
+                0
+            };
+            let lens_text = if r.num_spills > 0 {
+                format!(
+                    "{} insns · {} SIMD · {} spills ({} ops) · {} B",
+                    r.total_insns(),
+                    r.simd_insns(),
+                    r.num_spills,
+                    r.spill_insns(),
+                    r.code_bytes
+                )
+            } else {
+                format!(
+                    "{} insns · {} SIMD · 0 spills · {} B",
+                    r.total_insns(),
+                    r.simd_insns(),
+                    r.code_bytes
+                )
+            };
+            let _ = lenses_json.push(object! {
+                line: header_line,
+                fnName: r.name.as_str(),
+                text: lens_text.as_str(),
+                kind: "inspect",
+            });
+
+            for insn in &r.insns {
+                if insn.isa_class == IsaClass::Label
+                    || insn.span == Span::DUMMY
+                    || insn.span.file != FileId(0)
+                {
+                    continue;
+                }
+                let (prio, detail) = match insn.origin {
+                    OriginTag::SpillStore | OriginTag::SpillReload => (
+                        3u8,
+                        origin_badge(insn.origin, insn.spill_slot, &r.spilled_vars),
+                    ),
+                    OriginTag::BoundsCheck => (2u8, std::borrow::Cow::Borrowed("Bounds check")),
+                    OriginTag::OverflowTrap => (2u8, std::borrow::Cow::Borrowed("Overflow trap")),
+                    _ if matches!(
+                        insn.isa_class,
+                        IsaClass::Sse | IsaClass::Avx2 | IsaClass::Avx512 | IsaClass::NeonVec
+                    ) =>
+                    {
+                        (1u8, std::borrow::Cow::Borrowed("SIMD vectorized"))
+                    }
+                    _ => continue,
+                };
+                let ln = active.offset_to_line(insn.span.start);
+                match line_kind.get(&ln) {
+                    Some((prev, _)) if *prev >= prio => {}
+                    _ => {
+                        line_kind.insert(ln, (prio, detail));
+                    }
+                }
+            }
+        }
+
+        let mut sorted_lines: Vec<(u32, u8, std::borrow::Cow<'static, str>)> = line_kind
+            .into_iter()
+            .map(|(ln, (p, d))| (ln, p, d))
+            .collect();
+        sorted_lines.sort_unstable_by_key(|(ln, _, _)| *ln);
+
+        let mut markers_json = JsonValue::new_array();
+        for (ln, prio, detail) in sorted_lines {
+            let kind = match prio {
+                3 => "spill",
+                2 => "check",
+                _ => "simd",
+            };
+            let _ = markers_json.push(object! {
+                line: ln,
+                kind: kind,
+                detail: detail.as_ref(),
+            });
+        }
+
+        object! {
+            markers: markers_json,
+            lenses: lenses_json,
+        }
+    }
+
+    fn handle_runnables(&mut self, uri: &str) -> JsonValue {
+        let Some(doc) = self.ensure_analysis(uri) else {
+            return object! { runnables: [] };
+        };
+        let active = doc.active_file();
+        let mut out = JsonValue::new_array();
+        for sig in &doc.index.fns {
+            if sig.header_span.file != FileId(0) {
+                continue;
+            }
+            let fn_name = doc.index.interner.resolve(sig.name);
+            let line = active.offset_to_line(sig.header_span.start);
+            if let Some(ref bname) = sig.bench_name {
+                let _ = out.push(object! {
+                    line: line,
+                    fnName: fn_name,
+                    label: bname.as_str(),
+                    kind: "bench",
+                });
+            }
+            if let Some(ref tname) = sig.test_name {
+                let _ = out.push(object! {
+                    line: line,
+                    fnName: fn_name,
+                    label: tname.as_str(),
+                    kind: "test",
+                });
+            }
+        }
+        object! { runnables: out }
+    }
+
+    fn handle_run_test(&mut self, uri: &str, fn_name: Option<&str>) -> JsonValue {
+        let combined = {
+            let Some(doc) = self.ensure_analysis(uri) else {
+                return JsonValue::Null;
+            };
+            doc.combined_src.clone()
+        };
+        let mut opts = CompileOptions::default();
+        opts.profile = self.inspect_opts.profile;
+        opts.check_overflow = self.inspect_opts.check_overflow;
+        opts.test_mode = true;
+        match crate::driver::run_jit_tests_filtered(&combined, opts, fn_name) {
+            Ok(suite) => {
+                if let Some(r) = suite.results.first() {
+                    object! {
+                        name: r.name.as_str(),
+                        passed: r.passed,
+                        elapsedMs: r.elapsed.as_secs_f64() * 1000.0,
+                        error: r.error.as_deref(),
+                    }
+                } else {
+                    object! { error: "no matching @test function found" }
+                }
+            }
+            Err(e) => object! { error: e.as_str() },
+        }
+    }
+
+    fn handle_run_bench(&mut self, uri: &str, fn_name: Option<&str>) -> JsonValue {
+        let combined = {
+            let Some(doc) = self.ensure_analysis(uri) else {
+                return JsonValue::Null;
+            };
+            doc.combined_src.clone()
+        };
+        let mut opts = CompileOptions::default();
+        opts.profile = self.inspect_opts.profile;
+        opts.check_overflow = self.inspect_opts.check_overflow;
+        opts.bench_mode = true;
+        match crate::driver::run_jit_benches(&combined, opts, fn_name) {
+            Ok(suite) => {
+                if let Some(r) = suite.results.first() {
+                    object! {
+                        name: r.name.as_str(),
+                        fnName: r.fn_name.as_str(),
+                        iters: r.iters,
+                        nsPerIter: r.ns_per_iter,
+                        cycPerIter: r.cyc_per_iter,
+                        codeBytes: r.code_bytes,
+                        numSpills: r.num_spills,
+                        error: r.error.as_deref(),
+                    }
+                } else {
+                    object! { error: "no matching @bench function found" }
+                }
+            }
+            Err(e) => object! { error: e.as_str() },
+        }
     }
 
     pub fn run(&mut self) -> io::Result<()> {
@@ -4960,8 +5596,9 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                         msg["params"]["textDocument"]["uri"].as_str(),
                         msg["params"]["textDocument"]["text"].as_str(),
                     ) {
-                        self.set_document(uri, text.to_string());
-                        self.publish_diagnostics(uri)?;
+                        if self.set_document(uri, text.to_string()) || !self.cache.contains_key(uri) {
+                            self.publish_diagnostics(uri)?;
+                        }
                     }
                 }
                 "textDocument/didChange" => {
@@ -4988,6 +5625,79 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                         self.transport.send(&clear)?;
                     }
                 }
+                "neolang/setInspectTarget" => {
+                    if let Some(tgt) = msg["params"]["target"].as_str() {
+                        if let Some((arch, simd_bytes)) = TargetArch::parse_spec(tgt) {
+                            self.inspect_opts.target = arch;
+                            self.inspect_opts.target_simd_bytes = simd_bytes;
+                        }
+                    }
+                    if let Some(prof) = msg["params"]["profile"].as_str() {
+                        match prof {
+                            "sandbox" => {
+                                self.inspect_opts.profile = CompileProfile::Sandbox;
+                                self.inspect_opts.check_overflow = true;
+                            }
+                            "native-release" => {
+                                self.inspect_opts.profile = CompileProfile::Native;
+                                self.inspect_opts.check_overflow = false;
+                            }
+                            "native-debug" | "native" => {
+                                self.inspect_opts.profile = CompileProfile::Native;
+                                self.inspect_opts.check_overflow = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.fn_reports.clear();
+                    self.cache.clear();
+                }
+                "neolang/inspectFunction" => {
+                    let result = match msg["params"]["textDocument"]["uri"].as_str() {
+                        Some(uri) => {
+                            let line = msg["params"]["position"]["line"].as_u32();
+                            let ch = msg["params"]["position"]["character"].as_u32();
+                            let fn_name = msg["params"]["fnName"].as_str();
+                            self.handle_inspect_function(uri, line, ch, fn_name)
+                        }
+                        None => JsonValue::Null,
+                    };
+                    self.send_response(id, result)?;
+                }
+                "neolang/perfMarkers" => {
+                    let result = match msg["params"]["textDocument"]["uri"].as_str() {
+                        Some(uri) => self.handle_perf_markers(uri),
+                        None => object! { markers: [], lenses: [] },
+                    };
+                    self.send_response(id, result)?;
+                }
+                "neolang/runnables" => {
+                    let result = match msg["params"]["textDocument"]["uri"].as_str() {
+                        Some(uri) => self.handle_runnables(uri),
+                        None => object! { runnables: [] },
+                    };
+                    self.send_response(id, result)?;
+                }
+                "neolang/runBench" => {
+                    let result = match msg["params"]["textDocument"]["uri"].as_str() {
+                        Some(uri) => {
+                            let fn_name = msg["params"]["fnName"].as_str();
+                            self.handle_run_bench(uri, fn_name)
+                        }
+                        None => JsonValue::Null,
+                    };
+                    self.send_response(id, result)?;
+                }
+                "neolang/runTest" => {
+                    let result = match msg["params"]["textDocument"]["uri"].as_str() {
+                        Some(uri) => {
+                            let fn_name = msg["params"]["fnName"].as_str();
+                            self.handle_run_test(uri, fn_name)
+                        }
+                        None => JsonValue::Null,
+                    };
+                    self.send_response(id, result)?;
+                }
                 "textDocument/hover" => {
                     let result = match msg["params"]["textDocument"]["uri"].as_str() {
                         Some(uri) => {
@@ -4995,9 +5705,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                             let ch = msg["params"]["position"]["character"]
                                 .as_u32()
                                 .unwrap_or(0);
-                            self.ensure_analysis(uri)
-                                .map(|doc| get_hover(doc, line, ch))
-                                .unwrap_or(JsonValue::Null)
+                            self.handle_hover(uri, line, ch)
                         }
                         None => JsonValue::Null,
                     };
@@ -5205,6 +5913,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                         &content,
                         &self.documents,
                         self.workspace_root.as_deref(),
+                        self.inspect_opts,
                     );
                     let spans = collect_rename_spans_in_file(
                         &cand_doc,
@@ -6219,5 +6928,239 @@ fn main() -> i32:
         ]);
         // Only the initialize response should be sent, no publishDiagnostics for `git:` URIs.
         assert_eq!(responses.len(), 1, "unexpected responses: {responses:?}");
+    }
+
+    #[test]
+    fn lsp_glass_box_hover_and_target_switcher() {
+        let src = "\
+struct Item:
+    x: f32
+    y: f32
+
+view ItemView:
+    mut x: f32
+    y: f32
+
+fn scale_items(mut dst: mut [f32], src: [f32], k: f32):
+    n = dst.len
+    simd loop i in 0..n:
+        dst[i] = src[i] * k
+";
+        let uri = "file:///tmp/glass_box_hover.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src } },
+            },
+            // Hover `scale_items` on default host target (line 8, col 4)
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "textDocument/hover",
+                params: { textDocument: { uri: uri }, position: { line: 8, character: 4 } },
+            },
+            // Switch target to x86_64-avx2 + native-release
+            object! {
+                jsonrpc: "2.0",
+                method: "neolang/setInspectTarget",
+                params: { target: "x86_64-avx2", profile: "native-release" },
+            },
+            // Hover `scale_items` again -> should report x86-64 avx2, native release
+            object! {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "textDocument/hover",
+                params: { textDocument: { uri: uri }, position: { line: 8, character: 4 } },
+            },
+            // Hover `simd` keyword of `simd loop` (line 10, col 5)
+            object! {
+                jsonrpc: "2.0",
+                id: 4,
+                method: "textDocument/hover",
+                params: { textDocument: { uri: uri }, position: { line: 10, character: 5 } },
+            },
+            // Hover `ItemView` (line 4, col 6)
+            object! {
+                jsonrpc: "2.0",
+                id: 5,
+                method: "textDocument/hover",
+                params: { textDocument: { uri: uri }, position: { line: 4, character: 6 } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let hover_by_id = |id: i32| -> String {
+            responses
+                .iter()
+                .find(|r| r["id"].as_i32() == Some(id))
+                .and_then(|r| r["result"]["contents"]["value"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+
+        let h2 = hover_by_id(2);
+        assert!(h2.contains("**Codegen**"), "expected Codegen header, got:\n{h2}");
+        assert!(h2.contains("Regs:"), "expected Regs line, got:\n{h2}");
+
+        let h3 = hover_by_id(3);
+        assert!(
+            h3.contains("x86-64 avx2") && h3.contains("native release"),
+            "expected x86-64 avx2 / native release after switch, got:\n{h3}"
+        );
+
+        let h4 = hover_by_id(4);
+        assert!(
+            h4.contains("simd loop") && h4.contains("Shape:") && h4.contains("Checks:"),
+            "expected simd loop hover, got:\n{h4}"
+        );
+
+        let h5 = hover_by_id(5);
+        assert!(
+            h5.contains("ABI:") && h5.contains("read=0x") && h5.contains("write=0x"),
+            "expected view ABI & bitmasks, got:\n{h5}"
+        );
+    }
+
+    #[test]
+    fn lsp_inspect_function_and_perf_markers() {
+        let src = "\
+fn scale_items(mut dst: mut [f32], src: [f32], k: f32):
+    n = dst.len
+    simd loop i in 0..n:
+        dst[i] = src[i] * k
+";
+        let uri = "file:///tmp/inspect_pane_test.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                method: "neolang/setInspectTarget",
+                params: { target: "x86_64-avx2", profile: "native-release" },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "neolang/inspectFunction",
+                params: { textDocument: { uri: uri }, position: { line: 2, character: 4 } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "neolang/perfMarkers",
+                params: { textDocument: { uri: uri } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let by_id = |id: i32| -> &JsonValue {
+            responses
+                .iter()
+                .find(|r| r["id"].as_i32() == Some(id))
+                .expect("response")
+        };
+
+        let r2 = &by_id(2)["result"];
+        assert_eq!(r2["name"].as_str(), Some("scale_items"));
+        assert_eq!(r2["target"].as_str(), Some("x86-64 avx2"));
+        assert_eq!(r2["vecWidth"].as_u32(), Some(16));
+        assert!(r2["totalInsns"].as_u32().unwrap_or(0) > 0);
+        assert!(r2["simdInsns"].as_u32().unwrap_or(0) > 0);
+        assert!(r2["insns"].len() > 0);
+
+        let r3 = &by_id(3)["result"];
+        assert_eq!(r3["lenses"].len(), 1);
+        assert_eq!(r3["lenses"][0]["fnName"].as_str(), Some("scale_items"));
+        assert!(r3["markers"].len() > 0);
+    }
+
+    #[test]
+    fn lsp_codegen_contracts_and_jit_bench() {
+        let src = "\
+@requires(no_spills, no_checks)
+fn ok_add(a: i32, b: i32) -> i32:
+    return a +% b
+
+@requires(max_bytes: 4)
+fn too_big(a: i32, b: i32) -> i32:
+    return a +% b +% 1 +% 2
+
+@bench(\"add_loop\")
+fn bench_add() -> i64:
+    mut s: i64 = 0
+    loop i in 0..64:
+        s = s +% (i as i64)
+    return s
+";
+        let uri = "file:///tmp/contracts_and_bench.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "neolang/runBench",
+                params: { textDocument: { uri: uri }, fnName: "bench_add" },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        // Verify `@requires(max_bytes: 4)` triggered a live `codegen.contract` diagnostic.
+        let diags = responses
+            .iter()
+            .find(|r| r["method"].as_str() == Some("textDocument/publishDiagnostics"))
+            .expect("publishDiagnostics");
+        let has_contract_err = diags["params"]["diagnostics"].members().any(|d| {
+            d["code"].as_str() == Some("codegen.contract")
+                && d["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("@requires(max_bytes: 4)")
+        });
+        assert!(has_contract_err, "expected codegen.contract diag, got: {diags}");
+
+        // Verify `neolang/runBench` executed `@bench` via JIT.
+        let bench_src = "\
+@bench(\"add_loop\")
+fn bench_add() -> i64:
+    mut s: i64 = 0
+    loop i in 0..64:
+        s = s +% (i as i64)
+    return s
+";
+        let bench_uri = "file:///tmp/bench_only.neo";
+        let b_res = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: bench_uri, languageId: "neolang", version: 1, text: bench_src } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "neolang/runBench",
+                params: { textDocument: { uri: bench_uri }, fnName: "bench_add" },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+        let r2 = &b_res
+            .iter()
+            .find(|r| r["id"].as_i32() == Some(2))
+            .expect("bench response")["result"];
+        assert!(r2["error"].is_null(), "bench error: {r2}");
+        assert_eq!(r2["name"].as_str(), Some("add_loop"));
+        assert!(r2["iters"].as_u64().unwrap_or(0) >= 10);
+        assert!(r2["codeBytes"].as_u32().unwrap_or(0) > 0);
     }
 }

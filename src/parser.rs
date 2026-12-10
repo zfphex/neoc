@@ -41,7 +41,7 @@ fn emit_expected_tok(
     if expected == TokKind::Colon
         && matches!(found_kind, TokKind::Newline | TokKind::Indent | TokKind::LBrace)
     {
-        diag = diag.with_help("blocks in NeoLang start with `:`");
+        diag = diag.with_help("blocks in Neolang start with `:`");
     }
     diags.emit(diag);
 }
@@ -612,6 +612,20 @@ impl<'a> TokCursor<'a> {
                                 }
                             }
                             args.push(AttrArg::Path(segs));
+                        } else if self.eat(TokKind::Colon) {
+                            if self.peek() == TokKind::IntLit {
+                                let itxt = self.cur_text();
+                                self.bump();
+                                let val = parse_int_literal(itxt).unwrap_or(0) as i64;
+                                args.push(AttrArg::KeyInt(first_sym, val));
+                            } else {
+                                let sp = self.cur_span();
+                                self.diags.error(
+                                    sp,
+                                    "items.attr",
+                                    "expected integer value after `:` in attribute argument",
+                                );
+                            }
                         } else {
                             args.push(AttrArg::Ident(first_sym));
                         }

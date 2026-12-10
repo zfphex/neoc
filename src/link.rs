@@ -52,6 +52,121 @@ struct Fixup {
     kind: FixupKind,
 }
 
+use crate::span::Span;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OriginTag {
+    #[default]
+    UserWork,
+    SpillStore,
+    SpillReload,
+    BoundsCheck,
+    OverflowTrap,
+    SetMarshal,
+    PrologueEpilogue,
+    DropCleanup,
+    DropFlag,
+    SimdTail,
+}
+
+impl OriginTag {
+    pub const COUNT: usize = 10;
+
+    #[inline]
+    pub const fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum IsaClass {
+    #[default]
+    ScalarAlu,
+    Branch,
+    Mem,
+    Sse,
+    Avx2,
+    Avx512,
+    NeonVec,
+    Call,
+    Fence,
+    Label,
+}
+
+impl IsaClass {
+    pub const COUNT: usize = 9;
+
+    #[inline]
+    pub const fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AsmInsn {
+    pub byte_off: u32,
+    pub byte_len: u16,
+    pub isa_class: IsaClass,
+    pub origin: OriginTag,
+    pub span: Span,
+    pub ir_inst: u32,
+    pub spill_slot: u16,
+    pub text: String,
+}
+
+#[derive(Debug, Default)]
+struct InspectBuf {
+    insns: Vec<AsmInsn>,
+    cur_origin: OriginTag,
+    cur_span: Span,
+    cur_ir_inst: u32,
+    cur_spill_slot: u16,
+    last_byte_off: u32,
+}
+
+fn classify_asm_insn(text: &str) -> IsaClass {
+    let trimmed = text.trim_start();
+    let end = trimmed
+        .bytes()
+        .position(|b| b == b' ' || b == b'\t')
+        .unwrap_or(trimmed.len());
+    let mn = &trimmed[..end];
+    let rest = &trimmed[end..];
+    if mn == "call" || mn == "bl" || mn == "blr" {
+        return IsaClass::Call;
+    }
+    if mn == "dmb" || mn == "dsb" || mn == "isb" || mn == "mfence" || mn == "sfence" || mn == "lfence" || mn.starts_with("lock") {
+        return IsaClass::Fence;
+    }
+    if mn == "b" || mn == "br" || mn == "ret" || mn == "cbz" || mn == "cbnz" || mn == "tbz" || mn == "tbnz"
+        || mn.starts_with("b.") || mn.starts_with('j')
+    {
+        return IsaClass::Branch;
+    }
+    if mn.starts_with('v') && !matches!(mn, "v") {
+        if rest.contains("zmm") {
+            return IsaClass::Avx512;
+        }
+        return IsaClass::Avx2;
+    }
+    if rest.contains("xmm") {
+        return IsaClass::Sse;
+    }
+    if rest.contains(".16b") || rest.contains(".8h") || rest.contains(".4s") || rest.contains(".2d")
+        || rest.contains(".4h") || rest.contains(".8b") || rest.contains(".2s")
+        || mn.starts_with("ld1") || mn.starts_with("st1")
+    {
+        return IsaClass::NeonVec;
+    }
+    if mn == "ldr" || mn == "str" || mn == "ldp" || mn == "stp" || mn == "ldur" || mn == "stur"
+        || mn == "ldrb" || mn == "strb" || mn == "ldrh" || mn == "strh" || mn == "ldrsw"
+        || mn == "push" || mn == "pop" || rest.contains('[')
+    {
+        return IsaClass::Mem;
+    }
+    IsaClass::ScalarAlu
+}
+
 /// Reusable machine-code emission buffer (lives inside `WorkerScratch`).
 #[derive(Debug, Default)]
 pub struct CodeBuf {
@@ -60,6 +175,7 @@ pub struct CodeBuf {
     fixups: Vec<Fixup>,
     relocs: Vec<Reloc>,
     asm: Option<String>,
+    inspect: Option<Box<InspectBuf>>,
 }
 
 impl CodeBuf {
@@ -75,6 +191,14 @@ impl CodeBuf {
         if let Some(s) = &mut self.asm {
             s.clear();
         }
+        if let Some(ins) = &mut self.inspect {
+            ins.insns.clear();
+            ins.cur_origin = OriginTag::UserWork;
+            ins.cur_span = Span::DUMMY;
+            ins.cur_ir_inst = u32::MAX;
+            ins.cur_spill_slot = u16::MAX;
+            ins.last_byte_off = 0;
+        }
     }
 
     /// Enables assembly text recording on this buffer (retained across `clear()`).
@@ -84,9 +208,65 @@ impl CodeBuf {
         }
     }
 
+    pub fn enable_inspect(&mut self) {
+        if self.inspect.is_none() {
+            self.inspect = Some(Box::new(InspectBuf {
+                insns: Vec::with_capacity(128),
+                cur_origin: OriginTag::UserWork,
+                cur_span: Span::DUMMY,
+                cur_ir_inst: u32::MAX,
+                cur_spill_slot: u16::MAX,
+                last_byte_off: 0,
+            }));
+        }
+    }
+
     #[inline(always)]
     pub fn asm_enabled(&self) -> bool {
-        self.asm.is_some()
+        self.asm.is_some() || self.inspect.is_some()
+    }
+
+    #[inline(always)]
+    pub fn inspect_enabled(&self) -> bool {
+        self.inspect.is_some()
+    }
+
+    #[inline]
+    pub fn set_inspect_ctx(&mut self, ir_inst: u32, span: Span, origin: OriginTag) {
+        if let Some(ins) = &mut self.inspect {
+            ins.cur_ir_inst = ir_inst;
+            ins.cur_span = span;
+            ins.cur_origin = origin;
+            ins.cur_spill_slot = u16::MAX;
+        }
+    }
+
+    #[inline]
+    pub fn push_origin(&mut self, origin: OriginTag, spill_slot: u16) -> (OriginTag, u16) {
+        if let Some(ins) = &mut self.inspect {
+            let prev = (ins.cur_origin, ins.cur_spill_slot);
+            ins.cur_origin = origin;
+            ins.cur_spill_slot = spill_slot;
+            prev
+        } else {
+            (OriginTag::UserWork, u16::MAX)
+        }
+    }
+
+    #[inline]
+    pub fn pop_origin(&mut self, prev: (OriginTag, u16)) {
+        if let Some(ins) = &mut self.inspect {
+            ins.cur_origin = prev.0;
+            ins.cur_spill_slot = prev.1;
+        }
+    }
+
+    pub fn take_inspect_insns(&mut self) -> Vec<AsmInsn> {
+        if let Some(ins) = &mut self.inspect {
+            std::mem::take(&mut ins.insns)
+        } else {
+            Vec::new()
+        }
     }
 
     #[inline]
@@ -97,8 +277,31 @@ impl CodeBuf {
     #[cold]
     #[inline(never)]
     pub fn push_asm(&mut self, args: std::fmt::Arguments<'_>) {
-        if let Some(s) = &mut self.asm {
-            use std::fmt::Write;
+        use std::fmt::Write;
+        if let Some(ins) = &mut self.inspect {
+            let mut text = String::new();
+            let _ = text.write_fmt(args);
+            let cur_off = self.bytes.len() as u32;
+            let byte_off = ins.last_byte_off;
+            let byte_len = cur_off.saturating_sub(byte_off) as u16;
+            ins.last_byte_off = cur_off;
+            let isa_class = classify_asm_insn(&text);
+            if let Some(s) = &mut self.asm {
+                s.push_str("    ");
+                s.push_str(&text);
+                s.push('\n');
+            }
+            ins.insns.push(AsmInsn {
+                byte_off,
+                byte_len,
+                isa_class,
+                origin: ins.cur_origin,
+                span: ins.cur_span,
+                ir_inst: ins.cur_ir_inst,
+                spill_slot: ins.cur_spill_slot,
+                text,
+            });
+        } else if let Some(s) = &mut self.asm {
             let _ = s.write_str("    ");
             let _ = s.write_fmt(args);
             s.push('\n');
@@ -108,9 +311,23 @@ impl CodeBuf {
     #[cold]
     #[inline(never)]
     pub fn push_asm_label(&mut self, label: Label) {
+        use std::fmt::Write;
         if let Some(s) = &mut self.asm {
-            use std::fmt::Write;
             let _ = writeln!(s, ".L{}:", label.0);
+        }
+        if let Some(ins) = &mut self.inspect {
+            let cur_off = self.bytes.len() as u32;
+            ins.last_byte_off = cur_off;
+            ins.insns.push(AsmInsn {
+                byte_off: cur_off,
+                byte_len: 0,
+                isa_class: IsaClass::Label,
+                origin: OriginTag::UserWork,
+                span: Span::DUMMY,
+                ir_inst: u32::MAX,
+                spill_slot: u16::MAX,
+                text: format!(".L{}:", label.0),
+            });
         }
     }
 

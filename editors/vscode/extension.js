@@ -6,8 +6,24 @@ const os = require('node:os');
 
 let lspProcess = null;
 let rpc = null;
+let serverReady = Promise.resolve();
 let diagnosticCollection = null;
 let outputChannel = null;
+let runnerChannel = null;
+let runnerResults = new Map();
+let syncedVersions = new Map();
+let perfMarkersCache = new Map();
+let statusBarItem = null;
+let inspectTarget = process.arch === 'arm64' ? 'aarch64-neon' : 'x86_64-avx2';
+let inspectProfile = 'native-debug';
+let inspectPanel = null;
+let inspectState = { uri: null, fnName: null, line: 0, ch: 0 };
+let inspectFollowCursor = true;
+let perfLensEnabled = false;
+let perfLensEmitter = null;
+let decoSpill = null;
+let decoCheck = null;
+let decoSimd = null;
 
 class RpcClient {
   constructor(proc) {
@@ -100,26 +116,31 @@ function resolveBinary(workspaceRoot) {
 }
 
 function activate(context) {
-  outputChannel = vscode.window.createOutputChannel('NeoLang LSP');
-  outputChannel.appendLine('[NeoLang] Activating extension...');
+  outputChannel = vscode.window.createOutputChannel('Neolang LSP');
+  runnerChannel = vscode.window.createOutputChannel('Neolang Runner');
+  outputChannel.appendLine('[Neolang] Activating extension...');
 
   diagnosticCollection = vscode.languages.createDiagnosticCollection('neolang');
-  context.subscriptions.push(diagnosticCollection, outputChannel);
+  context.subscriptions.push(diagnosticCollection, outputChannel, runnerChannel);
 
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
   const docSelector = { language: 'neolang', scheme: 'file' };
 
-  // Helper to sync an open document
   function syncDocument(doc) {
     if (doc.languageId === 'neolang' && doc.uri.scheme === 'file' && rpc) {
+      const uri = doc.uri.toString();
+      if (syncedVersions.get(uri) === doc.version) return;
+      syncedVersions.set(uri, doc.version);
       rpc.notify('textDocument/didOpen', {
-        textDocument: { uri: doc.uri.toString(), text: doc.getText(), version: doc.version }
+        textDocument: { uri, text: doc.getText(), version: doc.version }
       });
     }
   }
 
   function startServer() {
+    syncedVersions.clear();
+    perfMarkersCache.clear();
     if (lspProcess) {
       try {
         rpc?.notify('shutdown', {});
@@ -137,10 +158,10 @@ function activate(context) {
         fs.copyFileSync(binaryPath, copyPath);
         spawnPath = copyPath;
       } catch (err) {
-        outputChannel.appendLine(`[NeoLang] Failed to shadow copy binary: ${err.message}`);
+        outputChannel.appendLine(`[Neolang] Failed to shadow copy binary: ${err.message}`);
       }
     }
-    outputChannel.appendLine(`[NeoLang] Spawning binary: ${spawnPath}`);
+    outputChannel.appendLine(`[Neolang] Spawning binary: ${spawnPath}`);
 
     try {
       lspProcess = cp.spawn(spawnPath, ['lsp'], {
@@ -151,21 +172,21 @@ function activate(context) {
       if (spawnPath !== binaryPath) {
         try { fs.unlinkSync(spawnPath); } catch (_) {}
       }
-      vscode.window.showErrorMessage(`NeoLang LSP could not start: ${err.message}`);
-      outputChannel.appendLine(`[NeoLang] Spawn failed: ${err.message}`);
+      vscode.window.showErrorMessage(`Neolang LSP could not start: ${err.message}`);
+      outputChannel.appendLine(`[Neolang] Spawn failed: ${err.message}`);
       return;
     }
 
     lspProcess.on('error', err => {
-      vscode.window.showErrorMessage(`NeoLang LSP process error (${spawnPath}): ${err.message}`);
-      outputChannel.appendLine(`[NeoLang] Process error: ${err.message}`);
+      vscode.window.showErrorMessage(`Neolang LSP process error (${spawnPath}): ${err.message}`);
+      outputChannel.appendLine(`[Neolang] Process error: ${err.message}`);
     });
 
     lspProcess.on('exit', (code, signal) => {
       if (spawnPath !== binaryPath) {
         try { fs.unlinkSync(spawnPath); } catch (_) {}
       }
-      outputChannel.appendLine(`[NeoLang] Process exited with code ${code}, signal ${signal}`);
+      outputChannel.appendLine(`[Neolang] Process exited with code ${code}, signal ${signal}`);
     });
 
     rpc = new RpcClient(lspProcess);
@@ -202,29 +223,597 @@ function activate(context) {
     });
 
     // Initialize handshake
-    rpc.request('initialize', {
+    serverReady = rpc.request('initialize', {
       rootUri: vscode.workspace.workspaceFolders?.[0]?.uri.toString() || null,
       capabilities: {}
     }).then(initRes => {
-      outputChannel.appendLine('[NeoLang] Initialize handshake completed successfully.');
+      outputChannel.appendLine('[Neolang] Initialize handshake completed successfully.');
       rpc.notify('initialized', {});
+      rpc.notify('neolang/setInspectTarget', {
+        target: inspectTarget,
+        profile: inspectProfile
+      });
 
       // Sync all currently opened documents immediately
       for (const doc of vscode.workspace.textDocuments) {
         syncDocument(doc);
       }
+      if (perfLensEmitter) perfLensEmitter.fire();
     }).catch(err => {
-      outputChannel.appendLine(`[NeoLang] Initialize handshake failed: ${JSON.stringify(err)}`);
+      outputChannel.appendLine(`[Neolang] Initialize handshake failed: ${JSON.stringify(err)}`);
     });
   }
 
   startServer();
 
-  // Register Restart Server command
+  statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusBarItem.command = 'neolang.selectTarget';
+  statusBarItem.tooltip = 'Click to switch Neolang inspect ISA target & profile';
+  function updateStatusBar() {
+    statusBarItem.text = `$(cpu) ${inspectTarget} · ${inspectProfile}`;
+  }
+  updateStatusBar();
+  statusBarItem.show();
+  context.subscriptions.push(statusBarItem);
+
+  // Register Restart Server & Target Switcher commands
   context.subscriptions.push(
     vscode.commands.registerCommand('neolang.restartServer', () => {
       startServer();
-      vscode.window.showInformationMessage('NeoLang Language Server restarted.');
+      vscode.window.showInformationMessage('Neolang Language Server restarted.');
+    }),
+    vscode.commands.registerCommand('neolang.selectTarget', async () => {
+      const targetPick = await vscode.window.showQuickPick(
+        [
+          { label: 'aarch64-neon', description: 'AArch64 NEON (128-bit, 32 VEC regs)' },
+          { label: 'x86_64-avx2', description: 'x86-64 AVX2 (256-bit, 16 VEC regs)' },
+          { label: 'x86_64-sse', description: 'x86-64 SSE (128-bit, 16 VEC regs)' },
+          { label: 'x86_64-avx512', description: 'x86-64 AVX-512 (512-bit)' }
+        ],
+        { placeHolder: `Select ISA target (current: ${inspectTarget})` }
+      );
+      if (!targetPick) return;
+      const profilePick = await vscode.window.showQuickPick(
+        [
+          { label: 'native-release', description: 'Native profile, overflow checks off' },
+          { label: 'native-debug', description: 'Native profile, overflow checks on' },
+          { label: 'sandbox', description: 'Sandbox profile, overflow checks on' }
+        ],
+        { placeHolder: `Select build profile (current: ${inspectProfile})` }
+      );
+      if (!profilePick) return;
+      inspectTarget = targetPick.label;
+      inspectProfile = profilePick.label;
+      updateStatusBar();
+      if (rpc) {
+        rpc.notify('neolang/setInspectTarget', {
+          target: inspectTarget,
+          profile: inspectProfile
+        });
+      }
+      refreshInspectPanel();
+      refreshPerfMarkers();
+    })
+  );
+
+  function svgDotUri(color) {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><circle cx="6" cy="6" r="3.5" fill="${color}"/></svg>`;
+    return vscode.Uri.parse(`data:image/svg+xml;utf8,${encodeURIComponent(svg)}`);
+  }
+
+  decoSpill = vscode.window.createTextEditorDecorationType({
+    gutterIconPath: svgDotUri('#f97316'),
+    gutterIconSize: 'contain'
+  });
+  decoCheck = vscode.window.createTextEditorDecorationType({
+    gutterIconPath: svgDotUri('#eab308'),
+    gutterIconSize: 'contain'
+  });
+  decoSimd = vscode.window.createTextEditorDecorationType({
+    gutterIconPath: svgDotUri('#38bdf8'),
+    gutterIconSize: 'contain'
+  });
+  context.subscriptions.push(decoSpill, decoCheck, decoSimd);
+
+  perfLensEmitter = new vscode.EventEmitter();
+  context.subscriptions.push(perfLensEmitter);
+
+  async function fetchPerfMarkers(doc) {
+    if (!rpc) return null;
+    syncDocument(doc);
+    const uri = doc.uri.toString();
+    const key = `${uri}|${doc.version}|${inspectTarget}|${inspectProfile}`;
+    if (perfMarkersCache.has(key)) return perfMarkersCache.get(key);
+    const p = rpc.request('neolang/perfMarkers', {
+      textDocument: { uri }
+    }).catch(() => null);
+    perfMarkersCache.clear();
+    perfMarkersCache.set(key, p);
+    return p;
+  }
+
+  async function refreshPerfMarkers() {
+    perfLensEmitter.fire();
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.languageId !== 'neolang' || !perfLensEnabled || !rpc) {
+      if (editor) {
+        editor.setDecorations(decoSpill, []);
+        editor.setDecorations(decoCheck, []);
+        editor.setDecorations(decoSimd, []);
+      }
+      return;
+    }
+    try {
+      const res = await fetchPerfMarkers(editor.document);
+      const spills = [];
+      const checks = [];
+      const simds = [];
+      for (const m of (res?.markers || [])) {
+        const range = new vscode.Range(m.line, 0, m.line, 0);
+        const item = { range, hoverMessage: m.detail };
+        if (m.kind === 'spill') spills.push(item);
+        else if (m.kind === 'check') checks.push(item);
+        else simds.push(item);
+      }
+      editor.setDecorations(decoSpill, spills);
+      editor.setDecorations(decoCheck, checks);
+      editor.setDecorations(decoSimd, simds);
+    } catch (_) {}
+  }
+
+  context.subscriptions.push(
+    vscode.languages.registerCodeLensProvider(docSelector, {
+      onDidChangeCodeLenses: perfLensEmitter.event,
+      async provideCodeLenses(doc) {
+        await serverReady;
+        if (!rpc) return [];
+        syncDocument(doc);
+        const uri = doc.uri.toString();
+        const lenses = [];
+
+        try {
+          const runRes = await rpc.request('neolang/runnables', {
+            textDocument: { uri }
+          });
+          for (const r of (runRes?.runnables || [])) {
+            const key = `${uri}::${r.kind}::${r.fnName}`;
+            const cached = runnerResults.get(key);
+            const range = new vscode.Range(r.line, 0, r.line, 0);
+            if (r.kind === 'bench') {
+              const title = cached ? `▶ Run Bench  (${cached})` : '▶ Run Bench';
+              lenses.push(new vscode.CodeLens(range, {
+                title,
+                command: 'neolang.runBench',
+                arguments: [uri, r.fnName]
+              }));
+            } else if (r.kind === 'test') {
+              const title = cached ? `▶ Run Test  (${cached})` : '▶ Run Test';
+              lenses.push(new vscode.CodeLens(range, {
+                title,
+                command: 'neolang.runTest',
+                arguments: [uri, r.label, r.fnName]
+              }));
+            }
+          }
+        } catch (err) {
+          outputChannel?.appendLine(`[Neolang] runnables error: ${JSON.stringify(err)}`);
+        }
+
+        if (perfLensEnabled) {
+          try {
+            const res = await fetchPerfMarkers(doc);
+            for (const l of (res?.lenses || [])) {
+              lenses.push(new vscode.CodeLens(
+                new vscode.Range(l.line, 0, l.line, 0),
+                {
+                  title: l.text,
+                  command: 'neolang.inspectAssembly',
+                  arguments: [uri, l.fnName]
+                }
+              ));
+            }
+          } catch (_) {}
+        }
+
+        return lenses;
+      }
+    }),
+    vscode.commands.registerCommand('neolang.togglePerfLens', () => {
+      perfLensEnabled = !perfLensEnabled;
+      refreshPerfMarkers();
+    }),
+    vscode.commands.registerCommand('neolang.runBench', async (uriArg, fnNameArg) => {
+      const editor = vscode.window.activeTextEditor;
+      const uri = uriArg || editor?.document?.uri?.toString();
+      if (!uri || !rpc) return;
+      if (editor && editor.document.languageId === 'neolang') {
+        syncDocument(editor.document);
+      }
+      runnerChannel.show(true);
+      runnerChannel.appendLine(`[bench] running ${fnNameArg || 'first @bench'}...`);
+      const res = await rpc.request('neolang/runBench', {
+        textDocument: { uri },
+        fnName: fnNameArg || undefined
+      });
+      if (!res || res.error) {
+        runnerChannel.appendLine(`  FAIL  ${res?.error || 'unknown error'}`);
+        if (fnNameArg) {
+          runnerResults.set(`${uri}::bench::${fnNameArg}`, 'FAIL');
+          perfLensEmitter.fire();
+        }
+        return;
+      }
+      const summary = `${res.nsPerIter.toFixed(1)} ns/iter · ${res.cycPerIter.toFixed(1)} cyc · ${res.numSpills} spills · ${res.codeBytes} B`;
+      runnerChannel.appendLine(`  ok    ${res.name.padEnd(28)} ${summary} (${res.iters} iters)`);
+      runnerResults.set(`${uri}::bench::${res.fnName || fnNameArg}`, summary);
+      perfLensEmitter.fire();
+    }),
+    vscode.commands.registerCommand('neolang.runTest', async (uriArg, testNameArg, fnNameArg) => {
+      const editor = vscode.window.activeTextEditor;
+      const uri = uriArg || editor?.document?.uri?.toString();
+      if (!uri || !rpc) return;
+      if (editor && editor.document.languageId === 'neolang') {
+        syncDocument(editor.document);
+      }
+      const cacheKey = fnNameArg ? `${uri}::test::${fnNameArg}` : null;
+      runnerChannel.show(true);
+      runnerChannel.appendLine(`[test] running ${testNameArg || 'first @test'}...`);
+      const res = await rpc.request('neolang/runTest', {
+        textDocument: { uri },
+        fnName: testNameArg || undefined
+      });
+      if (!res || res.error) {
+        runnerChannel.appendLine(`  FAIL  ${res?.error || 'unknown error'}`);
+        if (cacheKey) {
+          runnerResults.set(cacheKey, 'FAIL');
+          perfLensEmitter.fire();
+        }
+        return;
+      }
+      const summary = res.passed
+        ? `ok · ${res.elapsedMs.toFixed(2)} ms`
+        : 'FAIL';
+      runnerChannel.appendLine(`  ${res.passed ? 'ok  ' : 'FAIL'}  ${res.name.padEnd(28)} ${res.elapsedMs.toFixed(2)} ms`);
+      if (cacheKey) {
+        runnerResults.set(cacheKey, summary);
+        perfLensEmitter.fire();
+      }
+    })
+  );
+
+  function buildInspectHtml() {
+    return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: var(--vscode-editor-font-family, monospace); font-size: 12px; color: var(--vscode-editor-foreground); background: var(--vscode-editor-background); margin: 0; padding: 10px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+  button { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: none; padding: 4px 8px; cursor: pointer; font-size: 11px; border-radius: 3px; }
+  button:hover { background: var(--vscode-button-secondaryHoverBackground); }
+  button.active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+  .hdr { background: var(--vscode-editorWidget-background); border: 1px solid var(--vscode-editorWidget-border); padding: 8px 10px; border-radius: 4px; margin-bottom: 8px; line-height: 1.5; }
+  .delta { background: var(--vscode-diffEditor-insertedTextBackground, rgba(35,134,54,0.18)); padding: 5px 8px; border-radius: 3px; margin-bottom: 8px; font-weight: 600; }
+  .delta.worse { background: var(--vscode-diffEditor-removedTextBackground, rgba(248,81,73,0.18)); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  tr { cursor: pointer; }
+  tr:hover { background: var(--vscode-list-hoverBackground); }
+  tr.hl { background: var(--vscode-editor-selectionBackground); }
+  tr.diff-add { background: rgba(46, 160, 67, 0.22); }
+  tr.diff-del { background: rgba(248, 81, 73, 0.22); text-decoration: line-through; opacity: 0.75; }
+  td { padding: 1px 6px; white-space: pre; vertical-align: top; }
+  .off { color: var(--vscode-descriptionForeground); width: 42px; }
+  .roll { color: #38bdf8; letter-spacing: 0.5px; }
+  .lbl { color: #a78bfa; font-weight: 600; }
+  .isa-vec { color: #38bdf8; }
+  .orig-spill { color: #fb923c; font-weight: 600; }
+  .orig-check { color: #facc15; }
+  .orig-set { color: #c084fc; }
+  .orig-frame { color: var(--vscode-descriptionForeground); }
+  .badge { font-size: 11px; opacity: 0.85; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <button id="btnFollow" class="active">Follow Cursor</button>
+    <button id="btnPin">Pin Baseline</button>
+    <button id="btnDiff" style="display:none">Toggle Diff</button>
+    <button id="btnRoll" class="active">Piano Roll</button>
+    <button id="btnTarget">Switch Target</button>
+  </div>
+  <div id="hdr" class="hdr">Place cursor inside a Neolang function...</div>
+  <div id="delta" class="delta" style="display:none"></div>
+  <table id="tbl"></table>
+<script>
+  const vscode = acquireVsCodeApi();
+  let cur = null;
+  let baseline = null;
+  let showDiff = false;
+  let showRoll = true;
+  let followCursor = true;
+  let hlLine = -1;
+
+  document.getElementById('btnFollow').onclick = () => {
+    followCursor = !followCursor;
+    document.getElementById('btnFollow').classList.toggle('active', followCursor);
+    vscode.postMessage({ type: 'toggleFollow', enabled: followCursor });
+  };
+
+  document.getElementById('btnPin').onclick = () => {
+    if (!cur) return;
+    if (baseline && baseline.name === cur.name) {
+      baseline = null;
+      showDiff = false;
+    } else {
+      baseline = JSON.parse(JSON.stringify(cur));
+    }
+    render();
+  };
+  document.getElementById('btnDiff').onclick = () => {
+    showDiff = !showDiff;
+    render();
+  };
+  document.getElementById('btnRoll').onclick = () => {
+    showRoll = !showRoll;
+    document.getElementById('btnRoll').classList.toggle('active', showRoll);
+    render();
+  };
+  document.getElementById('btnTarget').onclick = () => vscode.postMessage({ type: 'selectTarget' });
+
+  function fmtDelta(label, a, b, suffix) {
+    const d = b - a;
+    const sign = d > 0 ? '+' : '';
+    return label + ': ' + a + ' -> ' + b + ' (' + sign + d + (suffix || '') + ')';
+  }
+  function rollStr(mask, w) {
+    let s = '';
+    for (let i = 0; i < w; i++) s += ((mask >>> i) & 1) ? '|' : '.';
+    return s;
+  }
+  function esc(s) {
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+
+  function render() {
+    const btnPin = document.getElementById('btnPin');
+    const btnDiff = document.getElementById('btnDiff');
+    const hdr = document.getElementById('hdr');
+    const deltaEl = document.getElementById('delta');
+    const tbl = document.getElementById('tbl');
+    if (!cur) {
+      hdr.textContent = 'No compiled function at cursor.';
+      tbl.innerHTML = '';
+      return;
+    }
+    const hasBase = baseline && baseline.name === cur.name;
+    btnPin.textContent = hasBase ? 'Clear Baseline' : 'Pin Baseline';
+    btnPin.classList.toggle('active', hasBase);
+    btnDiff.style.display = hasBase ? '' : 'none';
+    btnDiff.classList.toggle('active', showDiff);
+
+    const cl = (cur.codeBytes / 64).toFixed(1);
+    const spills = cur.numSpills > 0
+      ? cur.numSpills + ' slots (' + cur.spillOps + ' ops: ' + cur.spilledVars.slice(0, 6).join(', ') + ')'
+      : '0';
+    hdr.innerHTML =
+      '<b>fn ' + esc(cur.name) + '</b> (' + esc(cur.target) + ' · ' + esc(cur.profile) + ')<br>' +
+      'Code: ' + cur.codeBytes + ' B (' + cl + ' cache lines) · ' + cur.totalInsns + ' insns (' + cur.simdInsns + ' SIMD)<br>' +
+      'Regs: GPR ' + cur.peakGp + '/' + cur.availGp + ' · VEC ' + cur.peakFp + '/' + cur.availFp + ' · Stack: ' + cur.stackBytes + ' B · Spills: ' + esc(spills) + '<br>' +
+      'Tags: ' + cur.boundsOps + ' bounds · ' + cur.overflowOps + ' overflow · ' + cur.setOps + ' set · ' + cur.dropOps + ' drop · ' + cur.tailOps + ' tail';
+
+    if (hasBase) {
+      deltaEl.style.display = '';
+      const worse = cur.spillOps > baseline.spillOps ||
+        cur.boundsOps > baseline.boundsOps ||
+        (cur.simdInsns <= baseline.simdInsns && (cur.simdInsns < baseline.simdInsns || cur.totalInsns > baseline.totalInsns));
+      deltaEl.classList.toggle('worse', worse);
+      deltaEl.textContent =
+        fmtDelta('Insns', baseline.totalInsns, cur.totalInsns) + '  |  ' +
+        fmtDelta('SIMD', baseline.simdInsns, cur.simdInsns) + '  |  ' +
+        fmtDelta('Bounds', baseline.boundsOps, cur.boundsOps) + '  |  ' +
+        fmtDelta('Spills', baseline.numSpills, cur.numSpills) + '  |  ' +
+        fmtDelta('Bytes', baseline.codeBytes, cur.codeBytes, ' B') + '  |  ' +
+        fmtDelta('Stack', baseline.stackBytes, cur.stackBytes, ' B');
+    } else {
+      deltaEl.style.display = 'none';
+    }
+
+    let html = '';
+    if (showRoll) {
+      const hdrRoll = cur.vecWidth === 16 ? '0123456789ABCDEF' : '0123456789ABCDEF0123456789ABCDEF';
+      html += '<tr><td class="off">off</td><td class="off">vec(' + hdrRoll + ')</td><td class="off">insn</td><td class="off">tag</td></tr>';
+    }
+    const baseSet = (hasBase && showDiff) ? new Set(baseline.insns.map(i => i.text)) : null;
+    for (const insn of cur.insns) {
+      const off = insn.off.toString(16).padStart(4, '0');
+      const isHl = hlLine >= 0 && insn.line === hlLine;
+      let cls = '';
+      if (insn.isa === 'label') cls = 'lbl';
+      else if (insn.origin === 'spill_store' || insn.origin === 'spill_reload') cls = 'orig-spill';
+      else if (insn.origin === 'bounds' || insn.origin === 'overflow') cls = 'orig-check';
+      else if (insn.origin === 'set') cls = 'orig-set';
+      else if (insn.origin === 'frame') cls = 'orig-frame';
+      else if (insn.isa === 'avx2' || insn.isa === 'avx512' || insn.isa === 'sse' || insn.isa === 'neon') cls = 'isa-vec';
+      const diffCls = (baseSet && insn.isa !== 'label' && !baseSet.has(insn.text)) ? ' diff-add' : '';
+      const rowCls = (isHl ? 'hl' : '') + diffCls;
+      const rollTd = showRoll
+        ? '<td class="roll">' + (insn.isa === 'label' ? '' : rollStr(insn.liveFp, cur.vecWidth)) + '</td>'
+        : '';
+      const lineStr = insn.line >= 0 ? ('L' + (insn.line + 1)) : '';
+      const tagStr = [insn.badge ? '[' + insn.badge + ']' : '', lineStr].filter(Boolean).join(' ');
+      html += '<tr class="' + rowCls + '" data-line="' + insn.line + '">' +
+        '<td class="off">' + off + '</td>' +
+        rollTd +
+        '<td class="' + cls + '">' + esc(insn.text) + '</td>' +
+        '<td class="badge ' + cls + '">' + esc(tagStr) + '</td>' +
+        '</tr>';
+    }
+    tbl.innerHTML = html;
+    applyHighlight();
+  }
+
+  function applyHighlight() {
+    const tbl = document.getElementById('tbl');
+    let firstHl = null;
+    for (const tr of tbl.rows) {
+      const lnAttr = tr.getAttribute('data-line');
+      const isHl = hlLine >= 0 && lnAttr !== null && parseInt(lnAttr, 10) === hlLine;
+      tr.classList.toggle('hl', isHl);
+      if (isHl && !firstHl) firstHl = tr;
+    }
+    if (firstHl) firstHl.scrollIntoView({ block: 'nearest' });
+  }
+
+  document.getElementById('tbl').onclick = ev => {
+    const tr = ev.target.closest('tr[data-line]');
+    if (!tr) return;
+    const ln = parseInt(tr.getAttribute('data-line'), 10);
+    if (ln >= 0) vscode.postMessage({ type: 'jumpLine', line: ln });
+  };
+
+  window.addEventListener('message', ev => {
+    const msg = ev.data;
+    if (msg.type === 'report') {
+      cur = msg.report;
+      render();
+    } else if (msg.type === 'highlightLine') {
+      if (hlLine !== msg.line) {
+        hlLine = msg.line;
+        applyHighlight();
+      }
+    }
+  });
+</script>
+</body>
+</html>`;
+  }
+
+  async function refreshInspectPanel() {
+    if (!inspectPanel || !rpc || !inspectState.uri) return;
+    const params = { textDocument: { uri: inspectState.uri } };
+    if (inspectState.fnName) {
+      params.fnName = inspectState.fnName;
+    } else {
+      params.position = { line: inspectState.line, character: inspectState.ch };
+    }
+    try {
+      const report = await rpc.request('neolang/inspectFunction', params);
+      if (report && report.name) {
+        inspectState.fnName = report.name;
+        inspectPanel.title = `Asm: ${report.name}`;
+      }
+      inspectPanel.webview.postMessage({ type: 'report', report });
+    } catch (_) {}
+  }
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('neolang.inspectAssembly', async (uriArg, fnNameArg) => {
+      const editor = vscode.window.activeTextEditor;
+      const uri = uriArg || editor?.document?.uri?.toString();
+      if (!uri) return;
+      if (editor && editor.document.languageId === 'neolang') {
+        syncDocument(editor.document);
+      }
+      inspectState = {
+        uri,
+        fnName: fnNameArg || null,
+        line: editor?.selection?.active?.line || 0,
+        ch: editor?.selection?.active?.character || 0
+      };
+      if (!inspectPanel) {
+        inspectFollowCursor = true;
+        inspectPanel = vscode.window.createWebviewPanel(
+          'neolangInspect',
+          'Neolang Assembly',
+          vscode.ViewColumn.Beside,
+          { enableScripts: true, retainContextWhenHidden: true }
+        );
+        inspectPanel.webview.html = buildInspectHtml();
+        inspectPanel.onDidDispose(() => { inspectPanel = null; });
+        inspectPanel.webview.onDidReceiveMessage(msg => {
+          if (msg.type === 'selectTarget') {
+            vscode.commands.executeCommand('neolang.selectTarget');
+          } else if (msg.type === 'toggleFollow') {
+            inspectFollowCursor = !!msg.enabled;
+            if (inspectFollowCursor) {
+              const ed = vscode.window.activeTextEditor;
+              if (ed && ed.document.languageId === 'neolang') {
+                followEditorCursor(ed);
+              }
+            }
+          } else if (msg.type === 'jumpLine' && inspectState.uri) {
+            const targetUri = vscode.Uri.parse(inspectState.uri);
+            vscode.window.showTextDocument(targetUri, {
+              viewColumn: vscode.ViewColumn.One,
+              preserveFocus: false,
+              selection: new vscode.Range(msg.line, 0, msg.line, 0)
+            });
+          }
+        });
+      } else {
+        inspectPanel.reveal(vscode.ViewColumn.Beside, true);
+      }
+      await refreshInspectPanel();
+    })
+  );
+
+  let editDebounce = null;
+  let followDebounce = null;
+
+  async function followEditorCursor(editor) {
+    if (!inspectPanel || !rpc || !inspectFollowCursor) return;
+    if (!editor || editor.document.languageId !== 'neolang') return;
+    const uri = editor.document.uri.toString();
+    const pos = editor.selection.active;
+    syncDocument(editor.document);
+    try {
+      const report = await rpc.request('neolang/inspectFunction', {
+        textDocument: { uri },
+        position: { line: pos.line, character: pos.character }
+      });
+      if (!inspectPanel || !inspectFollowCursor) return;
+      if (report && report.name) {
+        const changed = inspectState.uri !== uri || inspectState.fnName !== report.name;
+        inspectState = { uri, fnName: report.name, line: pos.line, ch: pos.character };
+        if (changed) {
+          inspectPanel.title = `Asm: ${report.name}`;
+          inspectPanel.webview.postMessage({ type: 'report', report });
+        }
+        inspectPanel.webview.postMessage({ type: 'highlightLine', line: pos.line });
+      }
+    } catch (_) {}
+  }
+
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeTextDocument(event => {
+      if (event.document.languageId !== 'neolang') return;
+      if (editDebounce) clearTimeout(editDebounce);
+      editDebounce = setTimeout(() => {
+        if (inspectPanel && inspectState.uri === event.document.uri.toString()) {
+          refreshInspectPanel();
+        }
+        if (perfLensEnabled) {
+          refreshPerfMarkers();
+        } else {
+          perfLensEmitter.fire();
+        }
+      }, 50);
+    }),
+    vscode.window.onDidChangeTextEditorSelection(event => {
+      if (!inspectPanel || !inspectFollowCursor || event.textEditor.document.languageId !== 'neolang') return;
+      const uri = event.textEditor.document.uri.toString();
+      const line = event.selections[0]?.active?.line ?? -1;
+      if (inspectState.uri === uri) {
+        inspectPanel.webview.postMessage({ type: 'highlightLine', line });
+      }
+      if (followDebounce) clearTimeout(followDebounce);
+      followDebounce = setTimeout(() => followEditorCursor(event.textEditor), 60);
+    }),
+    vscode.window.onDidChangeActiveTextEditor(editor => {
+      if (perfLensEnabled) refreshPerfMarkers();
+      if (inspectPanel && inspectFollowCursor && editor && editor.document.languageId === 'neolang') {
+        followEditorCursor(editor);
+      }
     })
   );
 
@@ -233,18 +822,22 @@ function activate(context) {
     vscode.workspace.onDidOpenTextDocument(doc => syncDocument(doc)),
     vscode.workspace.onDidChangeTextDocument(event => {
       if (event.document.languageId === 'neolang' && event.document.uri.scheme === 'file' && rpc) {
+        const uri = event.document.uri.toString();
+        syncedVersions.set(uri, event.document.version);
         rpc.notify('textDocument/didChange', {
-          textDocument: { uri: event.document.uri.toString(), version: event.document.version },
+          textDocument: { uri, version: event.document.version },
           contentChanges: [{ text: event.document.getText() }]
         });
       }
     }),
     vscode.workspace.onDidCloseTextDocument(doc => {
       if (doc.languageId === 'neolang' && doc.uri.scheme === 'file') {
+        const uri = doc.uri.toString();
+        syncedVersions.delete(uri);
         diagnosticCollection.delete(doc.uri);
         if (rpc) {
           rpc.notify('textDocument/didClose', {
-            textDocument: { uri: doc.uri.toString() }
+            textDocument: { uri }
           });
         }
       }
@@ -336,7 +929,7 @@ function activate(context) {
   context.subscriptions.push(
     vscode.languages.registerRenameProvider(docSelector, {
       async prepareRename(doc, pos) {
-        if (!rpc) throw new Error('NeoLang LSP is not running.');
+        if (!rpc) throw new Error('Neolang LSP is not running.');
         syncDocument(doc);
         const res = await rpc.request('textDocument/prepareRename', {
           textDocument: { uri: doc.uri.toString() },

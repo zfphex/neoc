@@ -13,6 +13,7 @@ pub mod diag;
 pub mod driver;
 pub mod gpu_msl;
 pub mod gpu_spirv;
+pub mod inspect;
 pub mod ir;
 pub mod lexer;
 pub mod link;

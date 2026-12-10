@@ -2,7 +2,8 @@
 
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
 use neoc::diag::{format_cli_error, render_diagnostics};
-use neoc::driver::{compile_file, run_compiled_tests};
+use neoc::driver::{compile_file, run_compiled_benches, run_compiled_tests};
+use neoc::inspect::{format_audit, format_fn_inspect, format_layout_inspect};
 use neoc::link::{
     PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_WINDOWS, emit_macho_64, emit_macho_object, emit_pe_64,
     emit_stub_bundle, jit::JitMemory, link_macho_static, patch_pe_subsystem,
@@ -18,13 +19,15 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc [run|build|check|test|asm|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|x86_64] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--fn=NAME] [-o OUT]"
+            "Usage: neoc [run|build|check|test|bench|asm|inspect|audit|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]"
         );
         process::exit(1);
     }
 
     let (cmd, mut i) = match args[0].as_str() {
-        c @ ("run" | "build" | "check" | "test" | "asm" | "lsp") => (c, 1),
+        c @ ("run" | "build" | "check" | "test" | "bench" | "asm" | "inspect" | "audit" | "lsp") => {
+            (c, 1)
+        }
         _ => ("run", 0),
     };
     if cmd == "lsp" {
@@ -41,14 +44,23 @@ fn main() {
     let mut subsystem_override: Option<u16> = None;
     let mut runtime_lib_override: Option<String> = None;
     let mut fn_filter: Option<String> = None;
+    let mut layout_filter: Option<String> = None;
+    let mut show_regs = false;
+    let mut sort_by = String::from("spills");
+    let mut top_n: Option<usize> = None;
     let mut opts = CompileOptions::default();
     if cmd == "build" {
         opts.aot = true;
     } else if cmd == "test" {
         opts.test_mode = true;
+    } else if cmd == "bench" {
+        opts.bench_mode = true;
     } else if cmd == "asm" {
         opts.aot = true;
         opts.emit_asm = true;
+    } else if cmd == "inspect" || cmd == "audit" {
+        opts.aot = true;
+        opts.inspect = true;
     }
 
     while i < args.len() {
@@ -78,15 +90,20 @@ fn main() {
                     process::exit(1);
                 }
             };
-        } else if let Some(tgt) = a.strip_prefix("--target=") {
-            opts.target = match tgt {
-                "aarch64" | "arm64" => TargetArch::AArch64,
-                "x86_64" | "x64" => TargetArch::X86_64,
-                other => {
-                    eprintln!("error: unknown target `{other}`");
+        } else if let Some(tgt) = a
+            .strip_prefix("--target=")
+            .or_else(|| (a == "--target" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            match TargetArch::parse_spec(tgt) {
+                Some((arch, simd_bytes)) => {
+                    opts.target = arch;
+                    opts.target_simd_bytes = simd_bytes;
+                }
+                None => {
+                    eprintln!("error: unknown target `{tgt}`");
                     process::exit(1);
                 }
-            };
+            }
         } else if let Some(fmt) = a.strip_prefix("--format=") {
             format_override = Some(fmt.to_string());
         } else if let Some(sub) = a.strip_prefix("--subsystem=") {
@@ -100,8 +117,28 @@ fn main() {
             });
         } else if let Some(rt) = a.strip_prefix("--runtime-lib=") {
             runtime_lib_override = Some(rt.to_string());
-        } else if let Some(f) = a.strip_prefix("--fn=") {
+        } else if let Some(f) = a
+            .strip_prefix("--fn=")
+            .or_else(|| (a == "--fn" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
             fn_filter = Some(f.to_string());
+        } else if let Some(l) = a
+            .strip_prefix("--layout=")
+            .or_else(|| (a == "--layout" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            layout_filter = Some(l.to_string());
+        } else if a == "--regs" {
+            show_regs = true;
+        } else if let Some(s) = a
+            .strip_prefix("--sort=")
+            .or_else(|| (a == "--sort" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            sort_by = s.to_string();
+        } else if let Some(t) = a
+            .strip_prefix("--top=")
+            .or_else(|| (a == "--top" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            top_n = t.parse::<usize>().ok();
         } else if a == "--" {
             prog_args.extend(args[i + 1..].iter().cloned());
             break;
@@ -194,6 +231,34 @@ fn main() {
                 total_ms + run_ms
             );
             if !report.all_passed() {
+                process::exit(1);
+            }
+        }
+        "bench" => {
+            let report = run_compiled_benches(&prog, fn_filter.as_deref()).unwrap_or_else(|e| {
+                eprintln!("bench runner error: {e}");
+                process::exit(1);
+            });
+            let total_ms = report.compile_time.as_secs_f64() * 1000.0;
+            println!(
+                "running {} bench{} (JIT compiled in {:.2}ms)",
+                report.results.len(),
+                if report.results.len() == 1 { "" } else { "es" },
+                total_ms
+            );
+            let mut failed = false;
+            for r in &report.results {
+                if let Some(err) = &r.error {
+                    failed = true;
+                    println!("  FAIL {:<32} {err}", r.name);
+                } else {
+                    println!(
+                        "  bench {:<30} {:>9.1} ns/iter  |  {:>8.1} cyc  |  {:>2} spills  |  {:>5} B  ({} iters)",
+                        r.name, r.ns_per_iter, r.cyc_per_iter, r.num_spills, r.code_bytes, r.iters
+                    );
+                }
+            }
+            if failed {
                 process::exit(1);
             }
         }
@@ -404,8 +469,60 @@ fn main() {
                 }
             }
         }
+        "inspect" => {
+            if let Some(layout_q) = layout_filter.as_deref() {
+                match format_layout_inspect(&prog.index, layout_q) {
+                    Ok(text) => print!("{text}"),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                let mut matched = false;
+                for r in &prog.inspect_reports {
+                    if let Some(filter) = fn_filter.as_deref() {
+                        if r.name != filter {
+                            continue;
+                        }
+                    }
+                    if matched {
+                        println!();
+                    }
+                    print!(
+                        "{}",
+                        format_fn_inspect(
+                            r,
+                            opts.target,
+                            opts.target_simd_bytes,
+                            show_regs,
+                            &prog.sources,
+                        )
+                    );
+                    matched = true;
+                }
+                if !matched {
+                    if let Some(filter) = fn_filter.as_deref() {
+                        eprintln!("error: no function named `{filter}`");
+                        process::exit(1);
+                    }
+                }
+            }
+        }
+        "audit" => {
+            print!(
+                "{}",
+                format_audit(
+                    &prog.inspect_reports,
+                    opts.target,
+                    opts.target_simd_bytes,
+                    &sort_by,
+                    top_n,
+                )
+            );
+        }
         other => {
-            eprintln!("error: unknown command `{other}` (expected `run`, `build`, `check`, `test`, `asm`, or `lsp`)");
+            eprintln!("error: unknown command `{other}` (expected `run`, `build`, `check`, `test`, `asm`, `inspect`, `audit`, or `lsp`)");
             process::exit(1);
         }
     }

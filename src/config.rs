@@ -43,6 +43,17 @@ impl TargetArch {
         }
         16
     }
+
+    pub fn parse_spec(spec: &str) -> Option<(Self, u32)> {
+        match spec {
+            "aarch64" | "arm64" | "aarch64-neon" | "arm64-neon" => Some((Self::AArch64, 16)),
+            "x86_64" | "x64" => Some((Self::X86_64, Self::X86_64.default_simd_bytes())),
+            "x86_64-sse" | "x64-sse" => Some((Self::X86_64, 16)),
+            "x86_64-avx2" | "x64-avx2" => Some((Self::X86_64, 32)),
+            "x86_64-avx512" | "x64-avx512" => Some((Self::X86_64, 64)),
+            _ => None,
+        }
+    }
 }
 
 /// Swappable register allocation strategies operating directly on `IrFunc`
@@ -234,8 +245,13 @@ pub struct CompileOptions {
     /// When `true`, compiles `@test` functions for execution under `neoc test`.
     /// When `false`, `@test` bodies are skipped during Pass 1.5 (zero codegen cost).
     pub test_mode: bool,
+    /// When `true`, compiles `@bench` functions for execution under `neoc bench`.
+    /// When `false`, `@bench` bodies are skipped during Pass 1.5 (zero codegen cost).
+    pub bench_mode: bool,
     /// When `true`, records human-readable assembly text during codegen (`neoc asm`).
     pub emit_asm: bool,
+    /// When `true`, records tagged lowering telemetry (`FnLoweringReport`) during codegen.
+    pub inspect: bool,
     /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
     /// Drives `TARGET_SIMD_BYTES`, `simd_registers(T)`, and AVX2/NEON vector lowering.
     pub target_simd_bytes: u32,
@@ -264,7 +280,9 @@ impl Default for CompileOptions {
             check_overflow: true,
             aot: false,
             test_mode: false,
+            bench_mode: false,
             emit_asm: false,
+            inspect: false,
             target_simd_bytes: target.default_simd_bytes(),
         }
     }

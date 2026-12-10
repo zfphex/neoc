@@ -88,6 +88,7 @@ pub enum AttrArg {
     Str(String),
     Op(AttrOp),
     Int(i64),
+    KeyInt(SymId, i64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,7 +300,7 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
             r(&mut a.name);
             for arg in &mut a.args {
                 match arg {
-                    AttrArg::Ident(id) => r(id),
+                    AttrArg::Ident(id) | AttrArg::KeyInt(id, _) => r(id),
                     AttrArg::Path(segs) => {
                         for s in segs {
                             r(s);

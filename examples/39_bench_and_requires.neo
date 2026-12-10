@@ -1,0 +1,46 @@
+# JIT Microbenchmarking with @bench and Codegen Contracts with @requires
+
+const N: i32 = 1024
+
+@requires(no_spills, no_checks)
+fn add_wrap(a: i32, b: i32) -> i32:
+    return a +% b
+
+@requires(no_spills, max_bytes: 512)
+fn saxpy_simd(mut dst: mut [f32], src: [f32], a: f32):
+    n = dst.len
+    simd loop i in 0..n:
+        dst[i] = dst[i] + src[i] * a
+
+fn saxpy_scalar(mut dst: mut [f32], src: [f32], a: f32):
+    n = dst.len
+    loop i in 0..n:
+        dst[i] = dst[i] + src[i] * a
+
+@bench("saxpy_simd_1024")
+fn bench_saxpy_simd() -> i32:
+    mut dst: [f32, N] = splat(1.0)
+    src: [f32, N] = splat(2.0)
+    saxpy_simd(dst, src, 0.5)
+    return dst[0] as i32
+
+@bench("saxpy_scalar_1024")
+fn bench_saxpy_scalar() -> i32:
+    mut dst: [f32, N] = splat(1.0)
+    src: [f32, N] = splat(2.0)
+    saxpy_scalar(dst, src, 0.5)
+    return dst[0] as i32
+
+@bench
+fn bench_add_wrap_loop() -> i32:
+    mut acc: i32 = 0
+    loop i in 0..N:
+        acc = add_wrap(acc, i)
+    return acc
+
+fn main() -> i32:
+    mut dst: [f32, N] = splat(1.0)
+    src: [f32, N] = splat(2.0)
+    saxpy_simd(dst, src, 0.5)
+    assert(dst[0] == 2.0 && dst[N - 1] == 2.0)
+    return 0

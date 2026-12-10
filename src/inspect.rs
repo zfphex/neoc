@@ -1,0 +1,1558 @@
+use crate::aarch64::{Arm64EmitScratch, emit_arm64_with_mode};
+use crate::ast::{AstArena, ParsedBody};
+use crate::config::{CompileOptions, CompileProfile, TargetArch};
+use crate::ir::{IrFunc, Op};
+use crate::lexer::Tokens;
+use crate::link::{AsmInsn, CodeBuf, IsaClass, OriginTag};
+use crate::lower::{LowerScratch, lower_fn_with_outlining};
+use crate::opt::{OptScratch, pass_inline, run_ir_opts};
+use crate::parser::{ParserScratch, parse_body_with_scratch};
+use crate::regalloc::{
+    FramePlan, Loc, RegAllocScratch, RegAllocation, RegClass, TargetDesc, allocate_regs,
+    plan_frame_into,
+};
+use crate::sema::{
+    FnId, FnSig, ProgramIndex, ResolvedCall, SemaScratch, StructMeta, TypeId, TypeKind, TypedBody,
+    ViewMeta, check_body_with_scratch,
+};
+use crate::span::{DiagBag, LocalInterner, SourceMap, Span, SymInterner};
+use crate::x86_64::emit_x64_with_mode;
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
+#[derive(Clone, Debug)]
+pub struct ReportInsn {
+    pub byte_off: u32,
+    pub byte_len: u16,
+    pub isa_class: IsaClass,
+    pub origin: OriginTag,
+    pub span: Span,
+    pub live_gp: u32,
+    pub live_fp: u32,
+    pub spill_slot: u16,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnLoweringReport {
+    pub name: String,
+    pub fn_id: u32,
+    pub span: Span,
+    pub code_bytes: u32,
+    pub stack_bytes: u32,
+    pub num_spills: u16,
+    pub peak_gp: u8,
+    pub avail_gp: u8,
+    pub peak_fp: u8,
+    pub avail_fp: u8,
+    pub callee_saved_gp: Vec<u8>,
+    pub callee_saved_fp: Vec<u8>,
+    pub spilled_vars: Vec<(u16, String)>,
+    pub isa_counts: [u32; IsaClass::COUNT],
+    pub origin_counts: [u32; OriginTag::COUNT],
+    pub insns: Vec<ReportInsn>,
+}
+
+impl FnLoweringReport {
+    pub fn total_insns(&self) -> u32 {
+        let mut n = 0u32;
+        for c in self.isa_counts {
+            n += c;
+        }
+        n
+    }
+
+    pub fn simd_insns(&self) -> u32 {
+        self.isa_counts[IsaClass::Sse.idx()]
+            + self.isa_counts[IsaClass::Avx2.idx()]
+            + self.isa_counts[IsaClass::Avx512.idx()]
+            + self.isa_counts[IsaClass::NeonVec.idx()]
+    }
+
+    pub fn spill_insns(&self) -> u32 {
+        self.origin_counts[OriginTag::SpillStore.idx()]
+            + self.origin_counts[OriginTag::SpillReload.idx()]
+    }
+
+    pub fn check_insns(&self) -> u32 {
+        self.origin_counts[OriginTag::BoundsCheck.idx()]
+            + self.origin_counts[OriginTag::OverflowTrap.idx()]
+    }
+
+    pub fn set_insns(&self) -> u32 {
+        self.origin_counts[OriginTag::SetMarshal.idx()]
+    }
+}
+
+pub fn build_fn_report(
+    name: String,
+    fn_id: u32,
+    span: Span,
+    func: &IrFunc,
+    target: &TargetDesc,
+    alloc: &RegAllocation,
+    frame: &FramePlan,
+    buf: &mut CodeBuf,
+) -> FnLoweringReport {
+    let raw_insns = buf.take_inspect_insns();
+    let code_bytes = buf.len() as u32;
+
+    let mut inst_pos = vec![0u32; func.insts.len()];
+    let mut pos = 0u32;
+    for b in &func.blocks {
+        pos += 2;
+        for ii in b.insts_range() {
+            if matches!(func.insts[ii].op, Op::Nop) {
+                inst_pos[ii] = pos;
+                continue;
+            }
+            inst_pos[ii] = pos;
+            pos += 2;
+        }
+        pos += 2;
+    }
+    let max_pos = pos as usize + 2;
+
+    let mut pos_live_gp = vec![0u32; max_pos];
+    let mut pos_live_fp = vec![0u32; max_pos];
+    let mut spill_names: Vec<Option<String>> = vec![None; alloc.num_spills as usize];
+
+    for iv in &alloc.intervals {
+        match alloc.loc(iv.val) {
+            Loc::Reg(preg) => {
+                let bit = 1u32 << (preg.0 & 31);
+                let s = (iv.start as usize).min(max_pos.saturating_sub(1));
+                let e = (iv.end as usize).min(max_pos.saturating_sub(1));
+                let dst = match iv.cls {
+                    RegClass::Gp => &mut pos_live_gp,
+                    RegClass::Fp => &mut pos_live_fp,
+                };
+                for m in &mut dst[s..=e] {
+                    *m |= bit;
+                }
+            }
+            Loc::Spill(slot) => {
+                let si = slot as usize;
+                if si < spill_names.len() && spill_names[si].is_none() {
+                    spill_names[si] = Some(match func.val_name(iv.val) {
+                        Some(s) => s.to_string(),
+                        None => format!("v{}", iv.val.0),
+                    });
+                }
+            }
+            Loc::None => {}
+        }
+    }
+    let mut spilled_vars: Vec<(u16, String)> = Vec::with_capacity(alloc.num_spills as usize);
+    for (si, name) in spill_names.into_iter().enumerate() {
+        if let Some(n) = name {
+            spilled_vars.push((si as u16, n));
+        }
+    }
+
+    let mut peak_gp = 0u8;
+    for &m in &pos_live_gp {
+        let c = m.count_ones() as u8;
+        if c > peak_gp {
+            peak_gp = c;
+        }
+    }
+    let mut peak_fp = 0u8;
+    for &m in &pos_live_fp {
+        let c = m.count_ones() as u8;
+        if c > peak_fp {
+            peak_fp = c;
+        }
+    }
+
+    let mut isa_counts = [0u32; IsaClass::COUNT];
+    let mut origin_counts = [0u32; OriginTag::COUNT];
+    let mut insns = Vec::with_capacity(raw_insns.len());
+    for AsmInsn {
+        byte_off,
+        byte_len,
+        isa_class,
+        origin,
+        span: ispan,
+        ir_inst,
+        spill_slot,
+        text,
+    } in raw_insns
+    {
+        if isa_class != IsaClass::Label {
+            isa_counts[isa_class.idx()] += 1;
+            origin_counts[origin.idx()] += 1;
+        }
+        let (live_gp, live_fp) = if (ir_inst as usize) < inst_pos.len() {
+            let p = inst_pos[ir_inst as usize] as usize;
+            if p < max_pos {
+                (pos_live_gp[p], pos_live_fp[p])
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        insns.push(ReportInsn {
+            byte_off,
+            byte_len,
+            isa_class,
+            origin,
+            span: ispan,
+            live_gp,
+            live_fp,
+            spill_slot,
+            text,
+        });
+    }
+
+    let mut callee_saved_gp = Vec::with_capacity(frame.saved_gp.len());
+    for &r in &frame.saved_gp {
+        callee_saved_gp.push(r.0);
+    }
+    let mut callee_saved_fp = Vec::with_capacity(frame.saved_fp.len());
+    for &r in &frame.saved_fp {
+        callee_saved_fp.push(r.0);
+    }
+
+    FnLoweringReport {
+        name,
+        fn_id,
+        span,
+        code_bytes,
+        stack_bytes: frame.stack_size,
+        num_spills: alloc.num_spills,
+        peak_gp,
+        avail_gp: (target.gp_caller.len() + target.gp_callee.len()) as u8,
+        peak_fp,
+        avail_fp: (target.fp_caller.len() + target.fp_callee.len()) as u8,
+        callee_saved_gp,
+        callee_saved_fp,
+        spilled_vars,
+        isa_counts,
+        origin_counts,
+        insns,
+    }
+}
+
+pub fn resolve_report_fn_refs(reports: &mut [FnLoweringReport], index: &ProgramIndex) {
+    for r in reports.iter_mut() {
+        for insn in &mut r.insns {
+            if !insn.text.contains("@fn#") {
+                continue;
+            }
+            let mut out = String::with_capacity(insn.text.len());
+            let mut rest = insn.text.as_str();
+            while let Some(pos) = rest.find("@fn#") {
+                out.push_str(&rest[..pos]);
+                let after = &rest[pos + 4..];
+                let mut dlen = 0usize;
+                for b in after.bytes() {
+                    if b.is_ascii_digit() {
+                        dlen += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if dlen > 0 {
+                    if let Ok(id) = after[..dlen].parse::<usize>() {
+                        if let Some(sig) = index.fns.get(id) {
+                            out.push_str(index.interner.resolve(sig.name));
+                        } else {
+                            let _ = write!(out, "__thunk_{}", id.saturating_sub(index.fns.len()));
+                        }
+                        rest = &after[dlen..];
+                        continue;
+                    }
+                }
+                out.push_str("@fn#");
+                rest = after;
+            }
+            out.push_str(rest);
+            insn.text = out;
+        }
+    }
+}
+
+pub(crate) fn target_label(target: TargetArch, simd_bytes: u32) -> &'static str {
+    match target {
+        TargetArch::AArch64 => "aarch64 neon",
+        TargetArch::X86_64 => {
+            if simd_bytes >= 64 {
+                "x86-64 avx512"
+            } else if simd_bytes >= 32 {
+                "x86-64 avx2"
+            } else {
+                "x86-64 sse"
+            }
+        }
+    }
+}
+
+pub(crate) fn origin_badge(
+    origin: OriginTag,
+    spill_slot: u16,
+    spilled_vars: &[(u16, String)],
+) -> Cow<'static, str> {
+    match origin {
+        OriginTag::UserWork => Cow::Borrowed(""),
+        OriginTag::SpillStore => {
+            if let Ok(idx) = spilled_vars.binary_search_by_key(&spill_slot, |(s, _)| *s) {
+                Cow::Owned(format!("SPILL {}", spilled_vars[idx].1))
+            } else {
+                Cow::Owned(format!("SPILL slot#{spill_slot}"))
+            }
+        }
+        OriginTag::SpillReload => {
+            if let Ok(idx) = spilled_vars.binary_search_by_key(&spill_slot, |(s, _)| *s) {
+                Cow::Owned(format!("RELOAD {}", spilled_vars[idx].1))
+            } else {
+                Cow::Owned(format!("RELOAD slot#{spill_slot}"))
+            }
+        }
+        OriginTag::BoundsCheck => Cow::Borrowed("BOUNDS"),
+        OriginTag::OverflowTrap => Cow::Borrowed("OVERFLOW"),
+        OriginTag::SetMarshal => Cow::Borrowed("SET"),
+        OriginTag::PrologueEpilogue => Cow::Borrowed("FRAME"),
+        OriginTag::DropCleanup => Cow::Borrowed("DROP"),
+        OriginTag::DropFlag => Cow::Borrowed("DROP_FLAG"),
+        OriginTag::SimdTail => Cow::Borrowed("SIMD_TAIL"),
+    }
+}
+
+fn write_isa_counts(out: &mut String, r: &FnLoweringReport, include_fence: bool) {
+    let isa_parts = [
+        ("AVX512", r.isa_counts[IsaClass::Avx512.idx()]),
+        ("AVX2", r.isa_counts[IsaClass::Avx2.idx()]),
+        ("SSE", r.isa_counts[IsaClass::Sse.idx()]),
+        ("NEON", r.isa_counts[IsaClass::NeonVec.idx()]),
+        ("mem", r.isa_counts[IsaClass::Mem.idx()]),
+        ("ALU", r.isa_counts[IsaClass::ScalarAlu.idx()]),
+        ("br", r.isa_counts[IsaClass::Branch.idx()]),
+        ("call", r.isa_counts[IsaClass::Call.idx()]),
+        (
+            "fence",
+            if include_fence {
+                r.isa_counts[IsaClass::Fence.idx()]
+            } else {
+                0
+            },
+        ),
+    ];
+    let mut first = true;
+    for (lbl, cnt) in isa_parts {
+        if cnt == 0 {
+            continue;
+        }
+        if !first {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{cnt} {lbl}");
+        first = false;
+    }
+}
+
+fn write_spills_summary(out: &mut String, r: &FnLoweringReport, label: &str, max_names: usize) {
+    if r.num_spills == 0 {
+        let _ = write!(out, "  |  {label}: 0");
+        return;
+    }
+    let _ = write!(out, "  |  {label}: {} ({} ops", r.num_spills, r.spill_insns());
+    for (i, (_, vname)) in r.spilled_vars.iter().take(max_names).enumerate() {
+        out.push_str(if i == 0 { ": " } else { ", " });
+        out.push_str(vname);
+    }
+    if r.spilled_vars.len() > max_names {
+        let _ = write!(out, ", +{}", r.spilled_vars.len() - max_names);
+    }
+    out.push(')');
+}
+
+pub(crate) fn struct_padding_bytes(index: &ProgramIndex, sm: &StructMeta, size: u32) -> u32 {
+    let mut sorted: Vec<usize> = (0..sm.fields.len()).collect();
+    sorted.sort_unstable_by_key(|&i| sm.fields[i].offset);
+    let mut cursor = 0u32;
+    let mut total_pad = 0u32;
+    for &fi in &sorted {
+        let f = &sm.fields[fi];
+        if f.offset > cursor {
+            total_pad += f.offset - cursor;
+        }
+        cursor = f.offset + index.type_meta(f.ty).size;
+    }
+    if size > cursor {
+        total_pad += size - cursor;
+    }
+    total_pad
+}
+
+pub(crate) fn view_rw_masks(vm: &ViewMeta) -> (u64, u64) {
+    let mut read_mask = 0u64;
+    let mut write_mask = 0u64;
+    for (ci, col) in vm.columns.iter().enumerate() {
+        if ci < 64 {
+            if col.is_mut {
+                write_mask |= 1u64 << ci;
+            } else {
+                read_mask |= 1u64 << ci;
+            }
+        }
+    }
+    (read_mask, write_mask)
+}
+
+pub fn format_fn_inspect(
+    r: &FnLoweringReport,
+    target: TargetArch,
+    simd_bytes: u32,
+    show_regs: bool,
+    sources: &SourceMap,
+) -> String {
+    let mut out = String::new();
+    let total = r.total_insns();
+    let cache_lines = (r.code_bytes as f64) / 64.0;
+    let _ = writeln!(out, "fn {} ({})", r.name, target_label(target, simd_bytes));
+    let _ = write!(
+        out,
+        "  code:   {} B ({:.1} cache lines)  |  {} insns (",
+        r.code_bytes, cache_lines, total
+    );
+    write_isa_counts(&mut out, r, true);
+    out.push_str(")\n");
+
+    let _ = write!(
+        out,
+        "  regs:   GPR {}/{}  |  VEC {}/{}  |  stack: {} B",
+        r.peak_gp, r.avail_gp, r.peak_fp, r.avail_fp, r.stack_bytes
+    );
+    write_spills_summary(&mut out, r, "spills", usize::MAX);
+    out.push('\n');
+
+    let _ = writeln!(
+        out,
+        "  tags:   bounds {}  |  overflow {}  |  set {}  |  drop {}  |  drop_flag {}  |  simd_tail {}  |  frame {}",
+        r.origin_counts[OriginTag::BoundsCheck.idx()],
+        r.origin_counts[OriginTag::OverflowTrap.idx()],
+        r.origin_counts[OriginTag::SetMarshal.idx()],
+        r.origin_counts[OriginTag::DropCleanup.idx()],
+        r.origin_counts[OriginTag::DropFlag.idx()],
+        r.origin_counts[OriginTag::SimdTail.idx()],
+        r.origin_counts[OriginTag::PrologueEpilogue.idx()],
+    );
+
+    let vec_w = match target {
+        TargetArch::AArch64 => 32usize,
+        TargetArch::X86_64 => 16usize,
+    };
+    if show_regs {
+        if vec_w == 16 {
+            let _ = writeln!(out, "\n  off   vec(0123456789ABCDEF)  insn");
+        } else {
+            let _ = writeln!(
+                out,
+                "\n  off   vec(0123456789ABCDEF0123456789ABCDEF)  insn"
+            );
+        }
+    } else {
+        out.push('\n');
+    }
+
+    let mut last_line = 0u32;
+    let mut roll = String::with_capacity(vec_w);
+    for insn in &r.insns {
+        if insn.isa_class == IsaClass::Label {
+            if show_regs {
+                let _ = writeln!(out, "  {:04x}  {:width$}  {}", insn.byte_off, "", insn.text, width = vec_w);
+            } else {
+                let _ = writeln!(out, "  {:04x}  {}", insn.byte_off, insn.text);
+            }
+            continue;
+        }
+        let badge = origin_badge(insn.origin, insn.spill_slot, &r.spilled_vars);
+        let new_line = if insn.span != Span::DUMMY {
+            sources.line_col(insn.span).and_then(|(_, lc)| {
+                if lc.line != last_line {
+                    last_line = lc.line;
+                    Some(lc.line)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let _ = write!(out, "  {:04x}  ", insn.byte_off);
+        if show_regs {
+            roll.clear();
+            for bit in 0..vec_w {
+                roll.push(if (insn.live_fp & (1u32 << bit)) != 0 { '|' } else { '.' });
+            }
+            out.push_str(&roll);
+            out.push_str("    ");
+        } else {
+            out.push_str("  ");
+        }
+        if !badge.is_empty() || new_line.is_some() {
+            let pad_w = if show_regs { 38 } else { 40 };
+            let _ = write!(out, "{:<pad_w$} ;", insn.text);
+            if !badge.is_empty() {
+                let _ = write!(out, " [{badge}]");
+            }
+            if let Some(ln) = new_line {
+                let _ = write!(out, " L{ln}");
+            }
+            out.push('\n');
+        } else {
+            let _ = writeln!(out, "{}", insn.text);
+        }
+    }
+    out
+}
+
+pub fn format_audit(
+    reports: &[FnLoweringReport],
+    target: TargetArch,
+    simd_bytes: u32,
+    sort_by: &str,
+    top_n: Option<usize>,
+) -> String {
+    let mut order: Vec<usize> = (0..reports.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ra = &reports[a];
+        let rb = &reports[b];
+        let ord = match sort_by {
+            "size" | "bytes" => rb.code_bytes.cmp(&ra.code_bytes),
+            "stack" => rb.stack_bytes.cmp(&ra.stack_bytes),
+            "checks" => rb.check_insns().cmp(&ra.check_insns()),
+            "insns" => rb.total_insns().cmp(&ra.total_insns()),
+            "set" => rb.set_insns().cmp(&ra.set_insns()),
+            "simd" => rb.simd_insns().cmp(&ra.simd_insns()),
+            _ => rb
+                .num_spills
+                .cmp(&ra.num_spills)
+                .then_with(|| rb.spill_insns().cmp(&ra.spill_insns()))
+                .then_with(|| rb.code_bytes.cmp(&ra.code_bytes)),
+        };
+        ord.then_with(|| ra.name.cmp(&rb.name))
+    });
+    if let Some(n) = top_n {
+        if order.len() > n {
+            order.truncate(n);
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "audit ({}, sorted by {sort_by}, {} fns)\n",
+        target_label(target, simd_bytes),
+        reports.len()
+    );
+    let _ = writeln!(
+        out,
+        "{:<34} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>6} {:>5}",
+        "function", "bytes", "insns", "simd", "spills", "stack", "checks", "set", "vec"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(92));
+
+    let mut tot_bytes = 0u64;
+    let mut tot_insns = 0u64;
+    let mut tot_simd = 0u64;
+    let mut tot_spills = 0u64;
+    let mut tot_checks = 0u64;
+    let mut tot_set = 0u64;
+
+    for &idx in &order {
+        let r = &reports[idx];
+        let insns = r.total_insns();
+        let simd = r.simd_insns();
+        let checks = r.check_insns();
+        let set_ops = r.set_insns();
+        tot_bytes += r.code_bytes as u64;
+        tot_insns += insns as u64;
+        tot_simd += simd as u64;
+        tot_spills += r.num_spills as u64;
+        tot_checks += checks as u64;
+        tot_set += set_ops as u64;
+
+        let name = if r.name.len() > 34 {
+            &r.name[..34]
+        } else {
+            &r.name
+        };
+        let _ = writeln!(
+            out,
+            "{:<34} {:>6} {:>6} {:>6} {:>3}/{:<3} {:>6} {:>6} {:>6} {:>2}/{:<2}",
+            name,
+            r.code_bytes,
+            insns,
+            simd,
+            r.num_spills,
+            r.spill_insns(),
+            r.stack_bytes,
+            checks,
+            set_ops,
+            r.peak_fp,
+            r.avail_fp,
+        );
+    }
+    let _ = writeln!(out, "{}", "-".repeat(92));
+    let _ = writeln!(
+        out,
+        "{:<34} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>6}",
+        "total (shown)", tot_bytes, tot_insns, tot_simd, tot_spills, "", tot_checks, tot_set
+    );
+    out
+}
+
+pub fn format_layout_inspect(index: &ProgramIndex, query: &str) -> Result<String, String> {
+    let mut found: Option<TypeId> = None;
+    if let Some(sym) = index.interner.lookup(query) {
+        if let Some(&tid) = index.type_by_name.get(&sym) {
+            found = Some(tid);
+        }
+    }
+    if found.is_none() {
+        for idx in 0..index.types.len() {
+            let tid = TypeId(idx as u32);
+            if index.format_type(None, tid) == query {
+                found = Some(tid);
+                break;
+            }
+        }
+    }
+    let tid = found.ok_or_else(|| format!("unknown type `{query}`"))?;
+    let meta = index.type_meta(tid);
+    let mut out = String::new();
+    let copy_str = if meta.is_copy { "Copy" } else { "Affine" };
+    let cache_lines = (meta.size as f64) / 64.0;
+    let _ = writeln!(
+        out,
+        "layout {} ({copy_str}, size {} B, align {} B, {:.2} cache lines)",
+        index.format_type(None, tid),
+        meta.size,
+        meta.align,
+        cache_lines
+    );
+
+    match &meta.kind {
+        TypeKind::Struct(sm) => {
+            if sm.is_simd {
+                let sse = (meta.size + 15) / 16;
+                let avx2 = (meta.size + 31) / 32;
+                let avx512 = (meta.size + 63) / 64;
+                let _ = writeln!(
+                    out,
+                    "  @simd: {} lanes  |  regs: SSE/NEON {sse}, AVX2 {avx2}, AVX-512 {avx512}",
+                    sm.simd_lanes
+                );
+            }
+            let mut sorted: Vec<usize> = (0..sm.fields.len()).collect();
+            sorted.sort_unstable_by_key(|&i| sm.fields[i].offset);
+            let mut cursor = 0u32;
+            let mut total_pad = 0u32;
+            for &fi in &sorted {
+                let f = &sm.fields[fi];
+                let fmeta = index.type_meta(f.ty);
+                if f.offset > cursor {
+                    let pad = f.offset - cursor;
+                    total_pad += pad;
+                    let _ = writeln!(out, "  +{:<4}  ({pad} B padding)", cursor);
+                }
+                let fname = index.interner.resolve(f.name);
+                let fty = index.format_type(None, f.ty);
+                let packed = if f.is_packed { " @packed" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "  +{:<4}  {:<24} {:<20} ({} B, align {}){packed}",
+                    f.offset, fname, fty, fmeta.size, fmeta.align
+                );
+                cursor = f.offset + fmeta.size;
+            }
+            if meta.size > cursor {
+                let pad = meta.size - cursor;
+                total_pad += pad;
+                let _ = writeln!(out, "  +{:<4}  ({pad} B tail padding)", cursor);
+            }
+            let _ = writeln!(out, "  total padding: {total_pad} B");
+        }
+        TypeKind::Table(tm) => {
+            let mut bytes_per_row = 0u32;
+            for c in &tm.cols {
+                bytes_per_row += c.elem_size;
+            }
+            let _ = writeln!(
+                out,
+                "  row: {}  |  columns: {}/64 bits  |  {} B/row  |  64 B SIMD-padded",
+                index.format_type(None, tm.row_ty),
+                tm.cols.len(),
+                bytes_per_row
+            );
+            for (ci, col) in tm.cols.iter().enumerate() {
+                let mut path_str = String::new();
+                for (pi, &sym) in col.path.iter().enumerate() {
+                    if pi > 0 {
+                        path_str.push('.');
+                    }
+                    path_str.push_str(index.interner.resolve(sym));
+                }
+                let _ = writeln!(
+                    out,
+                    "  bit {:<2}  {:<28} {:<16} ({} B, row +{})",
+                    ci,
+                    path_str,
+                    index.format_type(None, col.ty),
+                    col.elem_size,
+                    col.struct_offset
+                );
+            }
+        }
+        TypeKind::View(vm) => {
+            let (read_mask, write_mask) = view_rw_masks(vm);
+            let abi_bytes = 8 + vm.columns.len() * 8;
+            let _ = writeln!(
+                out,
+                "  ABI: {{ count: u32, ptrs: [*void; {}] }} ({abi_bytes} B)  |  read=0x{read_mask:016x}  write=0x{write_mask:016x}",
+                vm.columns.len()
+            );
+            for (ci, col) in vm.columns.iter().enumerate() {
+                let mut path_str = String::new();
+                for (pi, &sym) in col.path.iter().enumerate() {
+                    if pi > 0 {
+                        path_str.push('.');
+                    }
+                    path_str.push_str(index.interner.resolve(sym));
+                }
+                let mode = if col.is_mut { "mut" } else { "ref" };
+                let _ = writeln!(
+                    out,
+                    "  col {:<2}  {mode} {:<24} {}",
+                    ci,
+                    path_str,
+                    index.format_type(None, col.ty)
+                );
+            }
+        }
+        TypeKind::Enum(em) => {
+            let _ = writeln!(
+                out,
+                "  repr: {}  |  variants: {}  |  payload_offset: {}",
+                index.format_type(None, em.repr_ty),
+                em.variants.len(),
+                em.payload_offset
+            );
+            for v in &em.variants {
+                let _ = writeln!(
+                    out,
+                    "  tag {:<4} {}",
+                    v.tag,
+                    index.interner.resolve(v.name)
+                );
+            }
+        }
+        TypeKind::Flags(fm) => {
+            let _ = writeln!(
+                out,
+                "  repr: {}  |  bits: {}",
+                index.format_type(None, fm.repr_ty),
+                fm.variants.len()
+            );
+            for &(sym, val) in &fm.variants {
+                let _ = writeln!(out, "  0x{val:<8x} {}", index.interner.resolve(sym));
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+pub struct InspectScratch {
+    toks: Tokens,
+    parser: ParserScratch,
+    sema: SemaScratch,
+    ast: AstArena,
+    typed: TypedBody,
+    lower: LowerScratch,
+    opt: OptScratch,
+    ra: RegAllocScratch,
+    alloc: RegAllocation,
+    frame: FramePlan,
+    arm_emit: Arm64EmitScratch,
+    code: CodeBuf,
+    ir: IrFunc,
+    rodata: Vec<Vec<u8>>,
+    extra_funcs: Vec<IrFunc>,
+}
+
+impl Default for InspectScratch {
+    fn default() -> Self {
+        Self {
+            toks: Tokens::new(),
+            parser: ParserScratch::default(),
+            sema: SemaScratch::default(),
+            ast: AstArena::new(),
+            typed: TypedBody::new(),
+            lower: LowerScratch::new(),
+            opt: OptScratch::default(),
+            ra: RegAllocScratch::default(),
+            alloc: RegAllocation::default(),
+            frame: FramePlan::default(),
+            arm_emit: Arm64EmitScratch::default(),
+            code: CodeBuf::new(),
+            ir: IrFunc::new(),
+            rodata: Vec::new(),
+            extra_funcs: Vec::new(),
+        }
+    }
+}
+
+fn ensure_inline_callees(
+    combined_src: &str,
+    index: &ProgramIndex,
+    fi: usize,
+    call_targets: &[ResolvedCall],
+    opts: CompileOptions,
+    inline_irs: &mut Vec<Option<IrFunc>>,
+    sc: &mut InspectScratch,
+) {
+    if !opts.opt.inline {
+        return;
+    }
+    if inline_irs.len() < index.fns.len() {
+        inline_irs.resize_with(index.fns.len(), || None);
+    }
+    for rc in call_targets {
+        let cfid = match *rc {
+            ResolvedCall::DirectFn(f) | ResolvedCall::UfcsFn { fid: f, .. } => f,
+            _ => continue,
+        };
+        let cfi = cfid.0 as usize;
+        if cfi == fi || inline_irs[cfi].is_some() {
+            continue;
+        }
+        let csig = match index.fns.get(cfi) {
+            Some(s) if s.is_inline_always && !s.is_extern && s.gpu_stage.is_none() => s,
+            _ => continue,
+        };
+        sc.ast.clear();
+        sc.typed.clear();
+        let mut c_interner = LocalInterner::new(&index.interner);
+        let mut c_diags = DiagBag::new();
+        let c_parsed = parse_body_with_scratch(
+            combined_src,
+            csig.body_span,
+            &mut sc.toks,
+            &mut sc.ast,
+            &mut sc.parser,
+            &mut c_interner,
+            &mut c_diags,
+        );
+        if c_diags.has_errors() {
+            continue;
+        }
+        check_body_with_scratch(
+            combined_src,
+            index,
+            &c_interner,
+            cfid,
+            &sc.ast,
+            c_parsed,
+            &mut sc.sema,
+            &mut sc.typed,
+            &mut c_diags,
+        );
+        if c_diags.has_errors() {
+            continue;
+        }
+        let mut c_ir = IrFunc::new();
+        c_ir.record_meta = true;
+        sc.lower.enable_avx2 = opts.use_avx2();
+        sc.rodata.clear();
+        sc.extra_funcs.clear();
+        lower_fn_with_outlining(
+            combined_src,
+            index,
+            &c_interner,
+            cfid,
+            &sc.ast,
+            c_parsed,
+            &mut sc.typed,
+            &mut sc.lower,
+            opts.enable_profiling,
+            opts.overflow_checks_enabled(),
+            &mut sc.rodata,
+            index.fns.len() as u32,
+            &mut sc.extra_funcs,
+            false,
+            &mut c_ir,
+        );
+        run_ir_opts(&mut c_ir, &opts.opt, &mut sc.opt);
+        inline_irs[cfi] = Some(c_ir);
+    }
+}
+
+pub fn inspect_typed_fn<I: SymInterner>(
+    combined_src: &str,
+    index: &ProgramIndex,
+    interner: &I,
+    fid: FnId,
+    ast: &AstArena,
+    parsed: ParsedBody,
+    typed: &mut TypedBody,
+    opts: CompileOptions,
+    inline_irs: &mut Vec<Option<IrFunc>>,
+    sc: &mut InspectScratch,
+) -> Option<FnLoweringReport> {
+    let fi = fid.0 as usize;
+    let sig = index.fns.get(fi)?;
+    if sig.is_extern || sig.gpu_stage.is_some() || sig.body_span.start == sig.body_span.end {
+        return None;
+    }
+
+    ensure_inline_callees(combined_src, index, fi, &typed.call_targets, opts, inline_irs, sc);
+
+    sc.ir.clear();
+    sc.ir.record_meta = true;
+    sc.lower.enable_avx2 = opts.use_avx2();
+    sc.rodata.clear();
+    sc.extra_funcs.clear();
+    lower_fn_with_outlining(
+        combined_src,
+        index,
+        interner,
+        fid,
+        ast,
+        parsed,
+        typed,
+        &mut sc.lower,
+        opts.enable_profiling,
+        opts.overflow_checks_enabled(),
+        &mut sc.rodata,
+        index.fns.len() as u32,
+        &mut sc.extra_funcs,
+        true,
+        &mut sc.ir,
+    );
+
+    if opts.opt.inline {
+        pass_inline(&mut sc.ir, inline_irs);
+    }
+    run_ir_opts(&mut sc.ir, &opts.opt, &mut sc.opt);
+
+    let target = TargetDesc::for_arch(opts.target);
+    allocate_regs(&sc.ir, &target, &opts.opt, &mut sc.ra, &mut sc.alloc);
+    plan_frame_into(&sc.ir, &target, &sc.alloc, &opts.opt, &mut sc.frame);
+
+    sc.code.clear();
+    sc.code.enable_inspect();
+    let emit_res = match opts.target {
+        TargetArch::AArch64 => emit_arm64_with_mode(
+            &sc.ir,
+            &target,
+            &sc.alloc,
+            &sc.frame,
+            &opts.opt,
+            true,
+            &mut sc.arm_emit,
+            &mut sc.code,
+        ),
+        TargetArch::X86_64 => {
+            emit_x64_with_mode(&sc.ir, &target, &sc.alloc, &sc.frame, &opts.opt, true, &mut sc.code)
+        }
+    };
+    if emit_res.is_err() {
+        return None;
+    }
+
+    let fname = index.interner.resolve(sig.name).to_string();
+    let mut rep = build_fn_report(
+        fname,
+        fid.0,
+        sig.header_span,
+        &sc.ir,
+        &target,
+        &sc.alloc,
+        &sc.frame,
+        &mut sc.code,
+    );
+    resolve_report_fn_refs(std::slice::from_mut(&mut rep), index);
+    Some(rep)
+}
+
+pub fn check_typed_fn_contracts<I: SymInterner>(
+    combined_src: &str,
+    index: &ProgramIndex,
+    interner: &I,
+    fid: FnId,
+    ast: &AstArena,
+    parsed: ParsedBody,
+    typed: &mut TypedBody,
+    opts: CompileOptions,
+    inline_irs: &mut Vec<Option<IrFunc>>,
+    sc: &mut InspectScratch,
+    diags: &mut DiagBag,
+) {
+    let fi = fid.0 as usize;
+    let Some(sig) = index.fns.get(fi) else {
+        return;
+    };
+    if !sig.contracts.needs_inspect()
+        || sig.is_extern
+        || sig.gpu_stage.is_some()
+        || sig.body_span.start == sig.body_span.end
+    {
+        return;
+    }
+
+    ensure_inline_callees(combined_src, index, fi, &typed.call_targets, opts, inline_irs, sc);
+
+    sc.ir.clear();
+    sc.ir.record_meta = sig.contracts.needs_meta();
+    sc.lower.enable_avx2 = opts.use_avx2();
+    sc.rodata.clear();
+    sc.extra_funcs.clear();
+    lower_fn_with_outlining(
+        combined_src,
+        index,
+        interner,
+        fid,
+        ast,
+        parsed,
+        typed,
+        &mut sc.lower,
+        opts.enable_profiling,
+        opts.overflow_checks_enabled(),
+        &mut sc.rodata,
+        index.fns.len() as u32,
+        &mut sc.extra_funcs,
+        true,
+        &mut sc.ir,
+    );
+
+    if opts.opt.inline {
+        pass_inline(&mut sc.ir, inline_irs);
+    }
+    run_ir_opts(&mut sc.ir, &opts.opt, &mut sc.opt);
+
+    let target = TargetDesc::for_arch(opts.target);
+    allocate_regs(&sc.ir, &target, &opts.opt, &mut sc.ra, &mut sc.alloc);
+    plan_frame_into(&sc.ir, &target, &sc.alloc, &opts.opt, &mut sc.frame);
+
+    let code_bytes = if sig.contracts.max_bytes.is_some() {
+        sc.code.clear();
+        let emit_res = match opts.target {
+            TargetArch::AArch64 => emit_arm64_with_mode(
+                &sc.ir,
+                &target,
+                &sc.alloc,
+                &sc.frame,
+                &opts.opt,
+                true,
+                &mut sc.arm_emit,
+                &mut sc.code,
+            ),
+            TargetArch::X86_64 => emit_x64_with_mode(
+                &sc.ir,
+                &target,
+                &sc.alloc,
+                &sc.frame,
+                &opts.opt,
+                true,
+                &mut sc.code,
+            ),
+        };
+        if emit_res.is_err() {
+            return;
+        }
+        sc.code.len() as u32
+    } else {
+        0
+    };
+
+    check_codegen_contracts_fast(
+        sig,
+        index.interner.resolve(sig.name),
+        &sc.ir,
+        &sc.alloc,
+        code_bytes,
+        diags,
+    );
+}
+
+pub fn inspect_single_fn(
+    combined_src: &str,
+    index: &ProgramIndex,
+    fid: FnId,
+    opts: CompileOptions,
+) -> Option<FnLoweringReport> {
+    let fi = fid.0 as usize;
+    let sig = index.fns.get(fi)?;
+    if sig.is_extern || sig.gpu_stage.is_some() || sig.body_span.start == sig.body_span.end {
+        return None;
+    }
+
+    let mut sc = InspectScratch::default();
+    let mut ast = AstArena::new();
+    let mut typed = TypedBody::new();
+    let mut local_interner = LocalInterner::new(&index.interner);
+    let mut diags = DiagBag::new();
+
+    let parsed = parse_body_with_scratch(
+        combined_src,
+        sig.body_span,
+        &mut sc.toks,
+        &mut ast,
+        &mut sc.parser,
+        &mut local_interner,
+        &mut diags,
+    );
+    if diags.has_errors() {
+        return None;
+    }
+    check_body_with_scratch(
+        combined_src,
+        index,
+        &local_interner,
+        fid,
+        &ast,
+        parsed,
+        &mut sc.sema,
+        &mut typed,
+        &mut diags,
+    );
+    if diags.has_errors() {
+        return None;
+    }
+
+    let mut inline_irs = Vec::new();
+    inspect_typed_fn(
+        combined_src,
+        index,
+        &local_interner,
+        fid,
+        &ast,
+        parsed,
+        &mut typed,
+        opts,
+        &mut inline_irs,
+        &mut sc,
+    )
+}
+
+pub(crate) fn profile_label(opts: CompileOptions) -> &'static str {
+    match (opts.profile, opts.overflow_checks_enabled()) {
+        (CompileProfile::Sandbox, _) => "sandbox",
+        (CompileProfile::Native, true) => "native debug",
+        (CompileProfile::Native, false) => "native release",
+    }
+}
+
+pub fn format_hover_fn_budget(r: &FnLoweringReport, opts: CompileOptions) -> String {
+    let mut out = String::new();
+    let total = r.total_insns();
+    let cache_lines = (r.code_bytes as f64) / 64.0;
+    let _ = writeln!(
+        out,
+        "\n---\n**Codegen** (`{}`, `{}`)\n```text",
+        target_label(opts.target, opts.target_simd_bytes),
+        profile_label(opts)
+    );
+    let _ = write!(
+        out,
+        "Code:   {} B ({:.1} cache lines)  |  {} insns (",
+        r.code_bytes, cache_lines, total
+    );
+    write_isa_counts(&mut out, r, false);
+    out.push_str(")\n");
+    let _ = write!(
+        out,
+        "Regs:   GPR {}/{}  |  VEC {}/{}  |  Stack: {} B",
+        r.peak_gp, r.avail_gp, r.peak_fp, r.avail_fp, r.stack_bytes
+    );
+    write_spills_summary(&mut out, r, "Spills", 6);
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "Safety: {} bounds  |  {} overflow  |  {} set  |  {} drop  |  {} tail",
+        r.origin_counts[OriginTag::BoundsCheck.idx()],
+        r.origin_counts[OriginTag::OverflowTrap.idx()],
+        r.origin_counts[OriginTag::SetMarshal.idx()],
+        r.origin_counts[OriginTag::DropCleanup.idx()]
+            + r.origin_counts[OriginTag::DropFlag.idx()],
+        r.origin_counts[OriginTag::SimdTail.idx()],
+    );
+    out.push_str("```");
+    out
+}
+
+pub fn format_hover_simd_loop(
+    r: &FnLoweringReport,
+    loop_span: Span,
+    is_par: bool,
+    is_stream: bool,
+    simd_width: u8,
+    simd_unroll: u8,
+    opts: CompileOptions,
+) -> String {
+    let mut isa_counts = [0u32; IsaClass::COUNT];
+    let mut origin_counts = [0u32; OriginTag::COUNT];
+    let mut peak_gp = 0u8;
+    let mut peak_fp = 0u8;
+    let mut total_bytes = 0u32;
+    let mut matched: Vec<&ReportInsn> = Vec::new();
+    for insn in &r.insns {
+        if insn.span.file == loop_span.file
+            && insn.span.start >= loop_span.start
+            && insn.span.end <= loop_span.end
+        {
+            matched.push(insn);
+            if insn.isa_class != IsaClass::Label {
+                isa_counts[insn.isa_class.idx()] += 1;
+                origin_counts[insn.origin.idx()] += 1;
+                total_bytes += insn.byte_len as u32;
+                let gp = insn.live_gp.count_ones() as u8;
+                let fp = insn.live_fp.count_ones() as u8;
+                if gp > peak_gp {
+                    peak_gp = gp;
+                }
+                if fp > peak_fp {
+                    peak_fp = fp;
+                }
+            }
+        }
+    }
+    let total_insns: u32 = isa_counts.iter().sum();
+    let vec_insns = isa_counts[IsaClass::Sse.idx()]
+        + isa_counts[IsaClass::Avx2.idx()]
+        + isa_counts[IsaClass::Avx512.idx()]
+        + isa_counts[IsaClass::NeonVec.idx()];
+    let spills = origin_counts[OriginTag::SpillStore.idx()]
+        + origin_counts[OriginTag::SpillReload.idx()];
+    let bounds = origin_counts[OriginTag::BoundsCheck.idx()];
+    let overflow = origin_counts[OriginTag::OverflowTrap.idx()];
+    let tail = origin_counts[OriginTag::SimdTail.idx()];
+
+    let kind = if is_par { "par simd loop" } else { "simd loop" };
+    let unroll = if simd_unroll > 0 { simd_unroll } else { 1 };
+    let lanes = if simd_width > 0 {
+        format!("@lanes({simd_width})")
+    } else {
+        format!("{} B vec", opts.target_simd_bytes)
+    };
+    let stores = if is_stream { "non-temporal (@stream)" } else { "cached" };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "**`{kind}`** (`{}`, `{}`)\n```text",
+        target_label(opts.target, opts.target_simd_bytes),
+        profile_label(opts)
+    );
+    let _ = writeln!(
+        out,
+        "Shape:   {lanes}  |  @unroll({unroll})  |  {total_insns} insns ({vec_insns} vec, {total_bytes} B)"
+    );
+    let _ = writeln!(
+        out,
+        "Regs:    VEC {peak_fp}/{} peak  |  GPR {peak_gp}/{}  |  Spills: {spills} ops",
+        r.avail_fp, r.avail_gp
+    );
+    let _ = writeln!(
+        out,
+        "Checks:  {bounds} bounds  |  {overflow} overflow  |  Tail: {tail} insns  |  Stores: {stores}"
+    );
+    out.push_str("```");
+
+    if !matched.is_empty() {
+        out.push_str("\n```asm\n");
+        let mut shown = 0usize;
+        for insn in &matched {
+            if insn.isa_class == IsaClass::Label {
+                continue;
+            }
+            let badge = origin_badge(insn.origin, insn.spill_slot, &r.spilled_vars);
+            if badge.is_empty() {
+                let _ = writeln!(out, "{:04x}  {}", insn.byte_off, insn.text);
+            } else {
+                let _ = writeln!(out, "{:04x}  {:<36} ; [{badge}]", insn.byte_off, insn.text);
+            }
+            shown += 1;
+            if shown >= 14 {
+                if total_insns as usize > shown {
+                    let _ = writeln!(out, "... ({} more insns)", total_insns as usize - shown);
+                }
+                break;
+            }
+        }
+        out.push_str("```");
+    }
+    out
+}
+
+pub fn format_hover_call_site(
+    r: &FnLoweringReport,
+    call_span: Span,
+    callee_sig: &FnSig,
+) -> Option<String> {
+    let mut total = 0u32;
+    let mut vec = 0u32;
+    let mut spills = 0u32;
+    let mut set_ops = 0u32;
+    let mut call_live_gp = 0u8;
+    let mut call_live_fp = 0u8;
+    let mut saw_call = false;
+    for insn in &r.insns {
+        if insn.isa_class == IsaClass::Label {
+            continue;
+        }
+        if insn.span.file == call_span.file
+            && insn.span.start >= call_span.start
+            && insn.span.end <= call_span.end
+        {
+            total += 1;
+            if matches!(
+                insn.isa_class,
+                IsaClass::Sse | IsaClass::Avx2 | IsaClass::Avx512 | IsaClass::NeonVec
+            ) {
+                vec += 1;
+            }
+            if matches!(insn.origin, OriginTag::SpillStore | OriginTag::SpillReload) {
+                spills += 1;
+            }
+            if insn.origin == OriginTag::SetMarshal {
+                set_ops += 1;
+            }
+            if insn.isa_class == IsaClass::Call {
+                saw_call = true;
+                call_live_gp = insn.live_gp.count_ones() as u8;
+                call_live_fp = insn.live_fp.count_ones() as u8;
+            }
+        }
+    }
+    if total == 0 && !callee_sig.is_inline_always && callee_sig.set_fields.is_empty() {
+        return None;
+    }
+    let mut out = String::from("\n---\n**Call site**");
+    if callee_sig.is_inline_always {
+        let _ = write!(
+            out,
+            " · Mandatory `@inline` (+{total} insns, {vec} vec, {spills} spill ops)"
+        );
+    } else if !callee_sig.set_fields.is_empty() {
+        let _ = write!(
+            out,
+            " · `set` builder ({} fields, {set_ops} marshal insns, {total} total insns)",
+            callee_sig.set_fields.len()
+        );
+    } else if saw_call {
+        let _ = write!(
+            out,
+            " · Direct `call` (live at site: {call_live_gp} GPR, {call_live_fp} VEC, {spills} spill ops)"
+        );
+    } else {
+        let _ = write!(out, " · {total} insns ({vec} vec, {spills} spill ops)");
+    }
+    Some(out)
+}
+
+pub fn format_hover_local_reg(r: &FnLoweringReport, local_name: &str) -> Option<String> {
+    let mut slot_found: Option<u16> = None;
+    for (slot, vname) in &r.spilled_vars {
+        if vname == local_name {
+            slot_found = Some(*slot);
+            break;
+        }
+    }
+    let slot = slot_found?;
+    let mut ops = 0u32;
+    for insn in &r.insns {
+        if matches!(insn.origin, OriginTag::SpillStore | OriginTag::SpillReload)
+            && insn.spill_slot == slot
+        {
+            ops += 1;
+        }
+    }
+    Some(format!(
+        "\n*Spilled: stack slot #{slot} ({ops} spill/reload ops)*"
+    ))
+}
+
+pub fn format_hover_expr_insns(r: &FnLoweringReport, expr_span: Span) -> Option<String> {
+    let mut matched: Vec<&ReportInsn> = Vec::new();
+    for insn in &r.insns {
+        if insn.isa_class == IsaClass::Label {
+            continue;
+        }
+        if insn.span.file == expr_span.file
+            && insn.span.start >= expr_span.start
+            && insn.span.end <= expr_span.end
+        {
+            matched.push(insn);
+        }
+    }
+    if matched.is_empty() || matched.len() > 10 {
+        return None;
+    }
+    let mut out = String::from("\n```asm\n");
+    for insn in matched {
+        let badge = origin_badge(insn.origin, insn.spill_slot, &r.spilled_vars);
+        if badge.is_empty() {
+            let _ = writeln!(out, "{:04x}  {}", insn.byte_off, insn.text);
+        } else {
+            let _ = writeln!(out, "{:04x}  {:<36} ; [{badge}]", insn.byte_off, insn.text);
+        }
+    }
+    out.push_str("```");
+    Some(out)
+}
+
+pub fn check_codegen_contracts_fast(
+    sig: &FnSig,
+    fn_name: &str,
+    func: &IrFunc,
+    alloc: &RegAllocation,
+    code_bytes: u32,
+    diags: &mut DiagBag,
+) {
+    let c = sig.contracts;
+    if c.assert_no_spills && alloc.num_spills > 0 {
+        let mut seen = vec![false; alloc.num_spills as usize];
+        let mut names = String::new();
+        let mut count = 0usize;
+        for iv in &alloc.intervals {
+            if let Loc::Spill(slot) = alloc.loc(iv.val) {
+                let si = slot as usize;
+                if si < seen.len() && !seen[si] {
+                    seen[si] = true;
+                    if count < 6 {
+                        if count > 0 {
+                            names.push_str(", ");
+                        }
+                        match func.val_name(iv.val) {
+                            Some(s) => names.push_str(s),
+                            None => {
+                                let _ = write!(names, "v{}", iv.val.0);
+                            }
+                        }
+                    }
+                    count += 1;
+                }
+            }
+        }
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!(
+                "`@requires(no_spills)` violated in `{fn_name}`: {} register spill slot{} ({names})",
+                alloc.num_spills,
+                if alloc.num_spills == 1 { "" } else { "s" },
+            ),
+        );
+    }
+    if (c.assert_no_checks || c.assert_no_tail) && !func.inst_meta.is_empty() {
+        let mut bounds = 0u32;
+        let mut overflow = 0u32;
+        let mut tail = 0u32;
+        for (ii, inst) in func.insts.iter().enumerate() {
+            if matches!(inst.op, Op::Nop) {
+                continue;
+            }
+            if let Some(&(_, orig)) = func.inst_meta.get(ii) {
+                match orig {
+                    OriginTag::BoundsCheck => bounds += 1,
+                    OriginTag::OverflowTrap => overflow += 1,
+                    OriginTag::SimdTail => tail += 1,
+                    _ => {}
+                }
+            }
+        }
+        if c.assert_no_checks && (bounds > 0 || overflow > 0) {
+            diags.error(
+                sig.header_span,
+                "codegen.contract",
+                format!(
+                    "`@requires(no_checks)` violated in `{fn_name}`: {bounds} bounds check ops, {overflow} overflow trap ops survived"
+                ),
+            );
+        }
+        if c.assert_no_tail && tail > 0 {
+            diags.error(
+                sig.header_span,
+                "codegen.contract",
+                format!(
+                    "`@requires(no_tail)` violated in `{fn_name}`: scalar SIMD tail emitted ({tail} ops)"
+                ),
+            );
+        }
+    }
+    if let Some(limit) = c.max_bytes {
+        if code_bytes > limit {
+            diags.error(
+                sig.header_span,
+                "codegen.contract",
+                format!(
+                    "`@requires(max_bytes: {limit})` violated in `{fn_name}`: emitted {code_bytes} bytes"
+                ),
+            );
+        }
+    }
+}
+
+pub fn check_codegen_contracts(sig: &FnSig, r: &FnLoweringReport, diags: &mut DiagBag) {
+    let c = sig.contracts;
+    if c.assert_no_spills && r.num_spills > 0 {
+        let mut names = String::new();
+        for (i, (_, vname)) in r.spilled_vars.iter().take(6).enumerate() {
+            if i > 0 {
+                names.push_str(", ");
+            }
+            names.push_str(vname);
+        }
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!(
+                "`@requires(no_spills)` violated in `{}`: {} register spill slot{} ({} ops: {names})",
+                r.name,
+                r.num_spills,
+                if r.num_spills == 1 { "" } else { "s" },
+                r.spill_insns()
+            ),
+        );
+    }
+    if c.assert_no_checks && r.check_insns() > 0 {
+        let bounds = r.origin_counts[OriginTag::BoundsCheck.idx()];
+        let overflow = r.origin_counts[OriginTag::OverflowTrap.idx()];
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!(
+                "`@requires(no_checks)` violated in `{}`: {bounds} bounds check insns, {overflow} overflow trap insns survived",
+                r.name
+            ),
+        );
+    }
+    if c.assert_no_tail && r.origin_counts[OriginTag::SimdTail.idx()] > 0 {
+        let tail = r.origin_counts[OriginTag::SimdTail.idx()];
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!(
+                "`@requires(no_tail)` violated in `{}`: scalar SIMD tail emitted ({tail} insns)",
+                r.name
+            ),
+        );
+    }
+    if let Some(limit) = c.max_bytes {
+        if r.code_bytes > limit {
+            diags.error(
+                sig.header_span,
+                "codegen.contract",
+                format!(
+                    "`@requires(max_bytes: {limit})` violated in `{}`: emitted {} bytes",
+                    r.name, r.code_bytes
+                ),
+            );
+        }
+    }
+}

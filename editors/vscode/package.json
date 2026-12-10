@@ -1,7 +1,7 @@
 {
   "name": "neolang",
-  "displayName": "NeoLang Support",
-  "description": "Zero-dependency Language Support for NeoLang",
+  "displayName": "Neolang Support",
+  "description": "Zero-dependency Language Support for Neolang",
   "version": "0.1.0",
   "publisher": "neolang",
   "engines": {
@@ -19,7 +19,7 @@
       {
         "id": "neolang",
         "aliases": [
-          "NeoLang",
+          "Neolang",
           "neo"
         ],
         "extensions": [
@@ -38,7 +38,27 @@
     "commands": [
       {
         "command": "neolang.restartServer",
-        "title": "NeoLang: Restart Language Server"
+        "title": "Neolang: Restart Language Server"
+      },
+      {
+        "command": "neolang.selectTarget",
+        "title": "Neolang: Select Inspect Target & Profile"
+      },
+      {
+        "command": "neolang.inspectAssembly",
+        "title": "Neolang: Inspect Function Assembly"
+      },
+      {
+        "command": "neolang.togglePerfLens",
+        "title": "Neolang: Toggle Perf Lens & Gutter Markers"
+      },
+      {
+        "command": "neolang.runBench",
+        "title": "Neolang: Run @bench (JIT)"
+      },
+      {
+        "command": "neolang.runTest",
+        "title": "Neolang: Run @test (JIT)"
       }
     ],
     "semanticTokenScopes": [
@@ -52,7 +72,7 @@
       }
     ],
     "configuration": {
-      "title": "NeoLang",
+      "title": "Neolang",
       "properties": {
         "neolang.lspPath": {
           "type": "string",
