@@ -277,9 +277,10 @@ SetSpreadArgs :
 #rule("items.generics.builtins")[
   Type parameterization `[T]` is restricted to the compiler's built-in generic types:
   `[T]`, `Vec[T]`, `Table[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]`, `Handle[T]`,
-  `Task[T]`, and `Channel[T]`. Common polymorphic operations (`min`, `max`, `clamp`,
-  `splat`, slice `.fill`, `.copy_from`, `.split_at`, and table column reductions) are
-  provided as compiler built-in intrinsics.
+  `Task[T]`, `Atomic[T]`, `RingBuffer[T]` (`RingTx[T]` / `RingRx[T]`), and
+  `TripleBuffer[C]` (`TripleWriter[C]` / `TripleReader[C]`). Common polymorphic operations
+  (`min`, `max`, `clamp`, `splat`, slice `.fill`, `.copy_from`, `.split_at`, and table
+  column reductions) are provided as compiler built-in intrinsics.
 ]
 
 #rule("items.generics.replacements")[

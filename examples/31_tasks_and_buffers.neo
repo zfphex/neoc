@@ -1,0 +1,49 @@
+# Background Tasks, RingBuffer, TripleBuffer, and Atomics (spec/08)
+
+fn compute(seed: i32) -> i32:
+    return seed * 10
+
+fn produce_ring(own tx: RingTx[i32]):
+    with tx.write_slice(2) as mut dst:
+        dst[0] = 7
+        dst[1] = 9
+
+fn produce_frame(own writer: TripleWriter[Vec[i32]], own ready: Atomic[u32]):
+    with writer.back() as mut buf:
+        buf.clear()
+        buf.push(10)
+        buf.push(20)
+        buf.push(30)
+    writer.publish()
+    ready.store(1, Ordering.Release)
+    ready.notify_one()
+
+fn main() -> i32:
+    t1 = spawn compute(2)
+    t2 = spawn compute(3)
+    assert(t1.join() + t2.join() == 50)
+
+    (tx, rx) = RingBuffer[i32](cap: 8)
+    tp = spawn produce_ring(own tx)
+    tp.join()
+
+    mut total: i32 = 0
+    with rx.read_slice(8) as src:
+        loop i in 0..src.len:
+            total += src[i]
+    assert(total == 16)
+
+    (writer, reader) = TripleBuffer[Vec[i32]]()
+    ready = Atomic[u32](0)
+    ready_bg = ready.share()
+    tf = spawn produce_frame(own writer, own ready_bg)
+    ready.wait(0)
+    assert(reader.swap())
+
+    mut frame_sum: i32 = 0
+    with reader.front() as buf:
+        loop i in 0..buf.len:
+            frame_sum += buf[i]
+    tf.join()
+    assert(frame_sum == 60)
+    return 0

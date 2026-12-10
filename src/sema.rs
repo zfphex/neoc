@@ -43,6 +43,7 @@ impl TypeId {
     pub const ERROR: Self = Self(14);
     pub const NEVER: Self = Self(15);
     pub const STRING: Self = Self(16);
+    pub const ORDERING: Self = Self(17);
 
     #[inline]
     pub const fn is_signed_int(self) -> bool {
@@ -132,7 +133,12 @@ pub enum TypeKind {
     Result(TypeId, TypeId),
     Handle(TypeId),
     Task(TypeId),
-    Channel(TypeId),
+    Atomic(TypeId),
+    RingTx(TypeId),
+    RingRx(TypeId),
+    TripleWriter(TypeId),
+    TripleReader(TypeId),
+    Ordering,
     Ptr(TypeId),
     GpuPtr { elem: TypeId, is_rw: bool },
     GpuSlice { elem: TypeId, is_rw: bool },
@@ -363,7 +369,11 @@ enum CompositeKey {
     Result(TypeId, TypeId),
     Handle(TypeId),
     Task(TypeId),
-    Channel(TypeId),
+    Atomic(TypeId),
+    RingTx(TypeId),
+    RingRx(TypeId),
+    TripleWriter(TypeId),
+    TripleReader(TypeId),
     FnPtr(FnPtrMeta),
     Ptr(TypeId),
     GpuPtr(TypeId, bool),
@@ -380,7 +390,7 @@ impl ProgramIndex {
         let mut type_by_name = FxHashMap::default();
         let target_simd_bytes = target_simd_bytes.max(16);
 
-        let builtins: [(&str, u32, u32, bool, TypeKind); 17] = [
+        let builtins: [(&str, u32, u32, bool, TypeKind); 18] = [
             ("void", 0, 1, true, TypeKind::Primitive),
             ("bool", 1, 1, true, TypeKind::Primitive),
             ("i8", 1, 1, true, TypeKind::Primitive),
@@ -398,6 +408,7 @@ impl ProgramIndex {
             ("<error>", 0, 1, true, TypeKind::Error),
             ("<never>", 0, 1, true, TypeKind::Never),
             ("String", 24, 8, false, TypeKind::String),
+            ("Ordering", 1, 1, true, TypeKind::Ordering),
         ];
 
         for (i, (name, size, align, is_copy, kind)) in builtins.into_iter().enumerate() {
@@ -409,7 +420,7 @@ impl ProgramIndex {
                 is_copy,
                 kind,
             });
-            if i < 14 || i == 16 {
+            if i < 14 || i == 16 || i == 17 {
                 type_by_name.insert(sym, TypeId(i as u32));
             }
         }
@@ -431,7 +442,7 @@ impl ProgramIndex {
             file_pkgs: Vec::new(),
             file_import_entries: Vec::new(),
             file_import_ranges: Vec::new(),
-            type_pkgs: vec![PackageId::GLOBAL; 17],
+            type_pkgs: vec![PackageId::GLOBAL; 18],
             pkg_types: FxHashMap::default(),
             pkg_fns: FxHashMap::default(),
             pkg_consts: FxHashMap::default(),
@@ -538,7 +549,7 @@ impl ProgramIndex {
         self.type_by_name
             .get(&sym)
             .copied()
-            .filter(|t| t.0 <= TypeId::STRING.0)
+            .filter(|t| t.0 <= TypeId::ORDERING.0)
     }
 
     pub fn resolve_qualified_type(
@@ -666,6 +677,7 @@ impl ProgramIndex {
             TypeKind::Primitive
             | TypeKind::Region
             | TypeKind::String
+            | TypeKind::Ordering
             | TypeKind::Struct(_)
             | TypeKind::Enum(_)
             | TypeKind::Flags(_)
@@ -703,7 +715,11 @@ impl ProgramIndex {
                 format!("Soa[{}, {len}]", self.format_type(typed, *elem))
             }
             TypeKind::Task(e) => format!("Task[{}]", self.format_type(typed, *e)),
-            TypeKind::Channel(e) => format!("Channel[{}]", self.format_type(typed, *e)),
+            TypeKind::Atomic(e) => format!("Atomic[{}]", self.format_type(typed, *e)),
+            TypeKind::RingTx(e) => format!("RingTx[{}]", self.format_type(typed, *e)),
+            TypeKind::RingRx(e) => format!("RingRx[{}]", self.format_type(typed, *e)),
+            TypeKind::TripleWriter(c) => format!("TripleWriter[{}]", self.format_type(typed, *c)),
+            TypeKind::TripleReader(c) => format!("TripleReader[{}]", self.format_type(typed, *c)),
             TypeKind::Ptr(e) => format!("Ptr[{}]", self.format_type(typed, *e)),
             TypeKind::GpuPtr { elem, is_rw } => {
                 if *is_rw {
@@ -899,12 +915,54 @@ impl ProgramIndex {
                     TableOp::Count => format!("fn Table[{row}].count(self) -> u32"),
                 })
             }
-            ResolvedCall::ChannelMethod { elem_ty, op, .. } => {
+            ResolvedCall::AtomicMethod { elem_ty, op, .. } => {
                 let t = fmt(elem_ty);
                 Some(match op {
-                    ChanOp::Send => format!("fn Channel[{t}].send(self, val: {t})"),
-                    ChanOp::Recv => format!("fn Channel[{t}].recv(self) -> {t}"),
-                    ChanOp::TryRecv => format!("fn Channel[{t}].try_recv(self) -> Option[{t}]"),
+                    AtomicOp::Load => format!("fn Atomic[{t}].load(self, ord: Ordering) -> {t}"),
+                    AtomicOp::Store => format!("fn Atomic[{t}].store(self, val: {t}, ord: Ordering)"),
+                    AtomicOp::Swap => format!("fn Atomic[{t}].swap(self, val: {t}, ord: Ordering) -> {t}"),
+                    AtomicOp::FetchAdd => format!("fn Atomic[{t}].fetch_add(self, delta: {t}, ord: Ordering) -> {t}"),
+                    AtomicOp::FetchSub => format!("fn Atomic[{t}].fetch_sub(self, delta: {t}, ord: Ordering) -> {t}"),
+                    AtomicOp::CompareExchange => format!(
+                        "fn Atomic[{t}].compare_exchange(self, expected: {t}, new: {t}, success: Ordering, failure: Ordering) -> bool"
+                    ),
+                    AtomicOp::Share => format!("fn Atomic[{t}].share(self) -> Atomic[{t}]"),
+                    AtomicOp::Wait => "fn Atomic[u32].wait(self, expected: u32)".to_string(),
+                    AtomicOp::NotifyOne => "fn Atomic[u32].notify_one(self)".to_string(),
+                    AtomicOp::NotifyAll => "fn Atomic[u32].notify_all(self)".to_string(),
+                })
+            }
+            ResolvedCall::RingBufferInit { elem_ty, .. } => {
+                let t = fmt(elem_ty);
+                Some(format!("fn RingBuffer[{t}](cap: u64) -> (RingTx[{t}], RingRx[{t}])"))
+            }
+            ResolvedCall::RingMethod { elem_ty, op, .. } => {
+                let t = fmt(elem_ty);
+                Some(match op {
+                    RingOp::WriteSlice => format!("fn RingTx[{t}].write_slice(self, max: u64) -> mut [{t}]"),
+                    RingOp::Commit => format!("fn RingTx[{t}].commit(self, count: u64)"),
+                    RingOp::AvailableWrite => format!("fn RingTx[{t}].available_write(self) -> u64"),
+                    RingOp::ReadSlice => format!("fn RingRx[{t}].read_slice(self, max: u64) -> [{t}]"),
+                    RingOp::Consume => format!("fn RingRx[{t}].consume(self, count: u64)"),
+                    RingOp::AvailableRead => format!("fn RingRx[{t}].available_read(self) -> u64"),
+                    RingOp::Capacity => format!("fn Ring[{t}].capacity(self) -> u64"),
+                })
+            }
+            ResolvedCall::TripleBufferInit { container_ty, .. } => {
+                let c = fmt(container_ty);
+                Some(format!(
+                    "fn TripleBuffer[{c}]() -> (TripleWriter[{c}], TripleReader[{c}])"
+                ))
+            }
+            ResolvedCall::TripleMethod {
+                container_ty, op, ..
+            } => {
+                let c = fmt(container_ty);
+                Some(match op {
+                    TripleOp::Back => format!("fn TripleWriter[{c}].back(self) -> mut {c}"),
+                    TripleOp::Publish => format!("fn TripleWriter[{c}].publish(self)"),
+                    TripleOp::Front => format!("fn TripleReader[{c}].front(self) -> {c}"),
+                    TripleOp::Swap => format!("fn TripleReader[{c}].swap(self) -> bool"),
                 })
             }
             ResolvedCall::TaskJoin(recv)
@@ -957,7 +1015,12 @@ impl ProgramIndex {
     /// True if `ty` lives in a single scalar SSA register (no `StackSlot` needed).
     pub fn is_scalar_ir(&self, ty: TypeId) -> bool {
         let ty = self.peel_distinct(ty);
-        if ty.is_numeric() || ty == TypeId::BOOL || ty == TypeId::VOID || ty == TypeId::REGION {
+        if ty.is_numeric()
+            || ty == TypeId::BOOL
+            || ty == TypeId::VOID
+            || ty == TypeId::REGION
+            || ty == TypeId::ORDERING
+        {
             return true;
         }
         match &self.type_meta(ty).kind {
@@ -971,7 +1034,11 @@ impl ProgramIndex {
             | TypeKind::Table(_)
             | TypeKind::Map(..)
             | TypeKind::Task(_)
-            | TypeKind::Channel(_)
+            | TypeKind::Atomic(_)
+            | TypeKind::RingTx(_)
+            | TypeKind::RingRx(_)
+            | TypeKind::TripleWriter(_)
+            | TypeKind::TripleReader(_)
             | TypeKind::Region => true,
             _ => false,
         }
@@ -3213,12 +3280,71 @@ impl ProgramIndex {
                         self.composite_cache.insert(k, t);
                         t
                     }
-                    "Channel" if arg_tids.len() == 1 => {
-                        let k = CompositeKey::Channel(arg_tids[0]);
+                    "Atomic" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        if elem != TypeId::ERROR
+                            && !matches!(
+                                elem,
+                                TypeId::I32
+                                    | TypeId::I64
+                                    | TypeId::U32
+                                    | TypeId::U64
+                                    | TypeId::F32
+                                    | TypeId::F64
+                                    | TypeId::BOOL
+                            )
+                        {
+                            diags.error(
+                                tr.span,
+                                "conc.atomic.type",
+                                "`Atomic[T]` only supports `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, and `bool`",
+                            );
+                        }
+                        let k = CompositeKey::Atomic(elem);
                         if let Some(&t) = self.composite_cache.get(&k) {
                             return t;
                         }
-                        let t = self.intern_composite(TypeKind::Channel(arg_tids[0]), 8, 8, false);
+                        let t = self.intern_composite(TypeKind::Atomic(elem), 8, 8, false);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "RingTx" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        let k = CompositeKey::RingTx(elem);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::RingTx(elem), 8, 8, false);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "RingRx" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        let k = CompositeKey::RingRx(elem);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::RingRx(elem), 8, 8, false);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "TripleWriter" if arg_tids.len() == 1 => {
+                        let c = arg_tids[0];
+                        let k = CompositeKey::TripleWriter(c);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::TripleWriter(c), 8, 8, false);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
+                    "TripleReader" if arg_tids.len() == 1 => {
+                        let c = arg_tids[0];
+                        let k = CompositeKey::TripleReader(c);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let t = self.intern_composite(TypeKind::TripleReader(c), 8, 8, false);
                         self.composite_cache.insert(k, t);
                         t
                     }
@@ -4393,10 +4519,36 @@ pub enum TableOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChanOp {
-    Send,
-    Recv,
-    TryRecv,
+pub enum AtomicOp {
+    Load,
+    Store,
+    Swap,
+    FetchAdd,
+    FetchSub,
+    CompareExchange,
+    Share,
+    Wait,
+    NotifyOne,
+    NotifyAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingOp {
+    WriteSlice,
+    Commit,
+    AvailableWrite,
+    ReadSlice,
+    Consume,
+    AvailableRead,
+    Capacity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TripleOp {
+    Back,
+    Publish,
+    Front,
+    Swap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4442,7 +4594,7 @@ pub enum ResolvedCall {
         spread_struct: TypeId,
         base_expr: ExprId,
     },
-    /// Built-in container constructor (`Vec[T]()`, `Map[K, V]()`, `Table[T]()`, `Channel[T]()`, `Region(cap)`).
+    /// Built-in container constructor (`Vec[T]()`, `Map[K, V]()`, `Table[T]()`, `Atomic[T](init)`, `RingBuffer[T](cap)`, `TripleBuffer[C]()`, `Region(cap)`).
     ContainerInit(TypeId),
     VecMethod {
         recv: ExprId,
@@ -4469,10 +4621,28 @@ pub enum ResolvedCall {
         tbl_ty: TypeId,
         op: TableOp,
     },
-    ChannelMethod {
+    AtomicMethod {
         recv: ExprId,
         elem_ty: TypeId,
-        op: ChanOp,
+        op: AtomicOp,
+    },
+    RingBufferInit {
+        elem_ty: TypeId,
+        tuple_ty: TypeId,
+    },
+    RingMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: RingOp,
+    },
+    TripleBufferInit {
+        container_ty: TypeId,
+        tuple_ty: TypeId,
+    },
+    TripleMethod {
+        recv: ExprId,
+        container_ty: TypeId,
+        op: TripleOp,
     },
     GpuPtrMethod {
         recv: ExprId,
@@ -4751,6 +4921,7 @@ pub enum ResolvedField {
         value: i64,
     },
     OptionNone(TypeId),
+    OrderingConst(u8),
     SliceLen,
     ArrayLen(u64),
     TableCount,
@@ -5011,7 +5182,11 @@ impl TypedBody {
                     | TypeKind::Table(_)
                     | TypeKind::Map(..)
                     | TypeKind::Task(_)
-                    | TypeKind::Channel(_)
+            | TypeKind::Atomic(_)
+            | TypeKind::RingTx(_)
+            | TypeKind::RingRx(_)
+            | TypeKind::TripleWriter(_)
+            | TypeKind::TripleReader(_)
                     | TypeKind::Ptr(_)
                     | TypeKind::FnPtr(_)
                     | TypeKind::GpuPtr { .. }
@@ -5375,8 +5550,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (TypeKind::FnPtr(_), TypeKind::FnPtr(_)) => self.types_exact_eq(src, dst),
             (TypeKind::Handle(a), TypeKind::Handle(b)) => a == b,
             (TypeKind::Table(t1), TypeKind::Table(t2)) => t1.row_ty == t2.row_ty,
-            (TypeKind::Channel(a), TypeKind::Channel(b)) => a == b,
             (TypeKind::Task(a), TypeKind::Task(b)) => a == b,
+            (TypeKind::Atomic(a), TypeKind::Atomic(b)) => a == b,
+            (TypeKind::RingTx(a), TypeKind::RingTx(b)) => a == b,
+            (TypeKind::RingRx(a), TypeKind::RingRx(b)) => a == b,
+            (TypeKind::TripleWriter(a), TypeKind::TripleWriter(b)) => a == b,
+            (TypeKind::TripleReader(a), TypeKind::TripleReader(b)) => a == b,
             (TypeKind::Ptr(a), TypeKind::Ptr(b)) => a == b || *b == TypeId::VOID,
             (TypeKind::Tuple(a), TypeKind::Tuple(b)) => {
                 a.len() == b.len()
@@ -6183,8 +6362,69 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     "Task" if arg_tids.len() == 1 => {
                         self.intern_local_type(TypeKind::Task(arg_tids[0]), 8, 8, false)
                     }
-                    "Channel" if arg_tids.len() == 1 => {
-                        self.intern_local_type(TypeKind::Channel(arg_tids[0]), 8, 8, false)
+                    "Atomic" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        if elem != TypeId::ERROR
+                            && !matches!(
+                                elem,
+                                TypeId::I32
+                                    | TypeId::I64
+                                    | TypeId::U32
+                                    | TypeId::U64
+                                    | TypeId::F32
+                                    | TypeId::F64
+                                    | TypeId::BOOL
+                            )
+                        {
+                            self.diags.error(
+                                tr.span,
+                                "conc.atomic.type",
+                                "`Atomic[T]` only supports `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, and `bool`",
+                            );
+                        }
+                        self.intern_local_type(TypeKind::Atomic(elem), 8, 8, false)
+                    }
+                    "RingTx" if arg_tids.len() == 1 => {
+                        self.intern_local_type(TypeKind::RingTx(arg_tids[0]), 8, 8, false)
+                    }
+                    "RingRx" if arg_tids.len() == 1 => {
+                        self.intern_local_type(TypeKind::RingRx(arg_tids[0]), 8, 8, false)
+                    }
+                    "RingBuffer" if arg_tids.len() == 1 => {
+                        let elem = arg_tids[0];
+                        if elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
+                            let es = self.fmt_ty(elem);
+                            self.diags.error(
+                                tr.span,
+                                "conc.ring.copy",
+                                format!("`RingBuffer[{es}]` requires a `Copy` element type; use `TripleBuffer[Vec[{es}]]` or recyclable `Task` for owned types"),
+                            );
+                        }
+                        let tx = self.intern_local_type(TypeKind::RingTx(elem), 8, 8, false);
+                        let rx = self.intern_local_type(TypeKind::RingRx(elem), 8, 8, false);
+                        self.intern_local_type(TypeKind::Tuple(vec![tx, rx]), 16, 8, false)
+                    }
+                    "TripleWriter" if arg_tids.len() == 1 => {
+                        self.intern_local_type(TypeKind::TripleWriter(arg_tids[0]), 8, 8, false)
+                    }
+                    "TripleReader" if arg_tids.len() == 1 => {
+                        self.intern_local_type(TypeKind::TripleReader(arg_tids[0]), 8, 8, false)
+                    }
+                    "TripleBuffer" if arg_tids.len() == 1 => {
+                        let c = arg_tids[0];
+                        if c != TypeId::ERROR
+                            && !matches!(self.tmeta(c).kind, TypeKind::Vec(_) | TypeKind::Table(_))
+                        {
+                            let cs = self.fmt_ty(c);
+                            self.diags.error(
+                                tr.span,
+                                "conc.triple.type",
+                                format!("`TripleBuffer[{cs}]` only supports `Vec[T]` or `Table[T]`"),
+                            );
+                        }
+                        let w = self.intern_local_type(TypeKind::TripleWriter(c), 8, 8, false);
+                        let r = self.intern_local_type(TypeKind::TripleReader(c), 8, 8, false);
+                        self.intern_local_type(TypeKind::Tuple(vec![w, r]), 16, 8, false)
                     }
                     "Ptr" if arg_tids.len() == 1 => {
                         if self.index.profile == CompileProfile::Sandbox {
@@ -7666,20 +7906,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 } else {
                     // Form 2: Scoped container / `@scope_exit` call
-                    if *is_mut {
+                    let ret_ty = self.check_expr(*expr, None);
+                    let allows_mut_alias = matches!(
+                        self.tmeta(ret_ty).kind,
+                        TypeKind::Slice { is_mut: true, .. }
+                    ) || matches!(
+                        self.out.call_targets[expr.0 as usize],
+                        ResolvedCall::RingMethod {
+                            op: RingOp::WriteSlice,
+                            ..
+                        } | ResolvedCall::TripleMethod {
+                            op: TripleOp::Back,
+                            ..
+                        }
+                    );
+                    if *is_mut && !allows_mut_alias {
                         self.diags.error(
                             span,
                             "stmt.with.modes",
-                            "`mut` is not permitted before a scoped container call in `with`",
+                            "`mut` is not permitted on this scoped `with` expression",
                         );
                     }
-                    let ret_ty = self.check_expr(*expr, None);
                     if let Some(a) = alias {
                         let alid = LocalId(self.out.locals.len() as u32);
                         self.out.locals.push(LocalInfo {
                             name: *a,
                             ty: ret_ty,
-                            is_mut: false,
+                            is_mut: *is_mut || allows_mut_alias,
                             is_param: false,
                             needs_drop_flag: false,
                             slice_origin: None,
@@ -8559,10 +8812,87 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let astart = args.start as usize;
                 let alen = args.len as usize;
+                let atomic_elem = if let TypeKind::Atomic(elem) = self.tmeta(tid).kind {
+                    Some(elem)
+                } else {
+                    None
+                };
                 let mut arg_tys = Vec::with_capacity(alen);
                 for i in 0..alen {
                     let a = self.ast.call_args[astart + i];
-                    arg_tys.push(self.check_expr(a.expr, None));
+                    let exp = if i == 0 { atomic_elem } else { None };
+                    arg_tys.push(self.check_expr(a.expr, exp));
+                }
+                if let TypeKind::Tuple(ref elems) = self.tmeta(tid).kind.clone() {
+                    if elems.len() == 2 {
+                        if let TypeKind::RingTx(elem_ty) = self.tmeta(elems[0]).kind {
+                            if alen != 1 {
+                                self.diags.error(
+                                    span,
+                                    "conc.ring.init",
+                                    "`RingBuffer[T](cap: N)` expects exactly 1 capacity argument",
+                                );
+                            } else if arg_tys[0] != TypeId::ERROR && !arg_tys[0].is_int() {
+                                let gs = self.fmt_ty(arg_tys[0]);
+                                self.diags.error(
+                                    self.ast.call_args[astart].span,
+                                    "conc.ring.init",
+                                    format!("`RingBuffer` capacity must be an integer, got `{gs}`"),
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::RingBufferInit {
+                                elem_ty,
+                                tuple_ty: tid,
+                            };
+                            self.out.expr_types[eid.0 as usize] = tid;
+                            return tid;
+                        }
+                        if let TypeKind::TripleWriter(container_ty) = self.tmeta(elems[0]).kind {
+                            if alen > 1 {
+                                self.diags.error(
+                                    span,
+                                    "conc.triple.init",
+                                    "`TripleBuffer[C]()` takes 0 arguments (or 1 optional initial capacity for `Table[T]`)",
+                                );
+                            } else if alen == 1 && arg_tys[0] != TypeId::ERROR && !arg_tys[0].is_int() {
+                                let gs = self.fmt_ty(arg_tys[0]);
+                                self.diags.error(
+                                    self.ast.call_args[astart].span,
+                                    "conc.triple.init",
+                                    format!("`TripleBuffer` capacity must be an integer, got `{gs}`"),
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TripleBufferInit {
+                                container_ty,
+                                tuple_ty: tid,
+                            };
+                            self.out.expr_types[eid.0 as usize] = tid;
+                            return tid;
+                        }
+                    }
+                }
+                if let TypeKind::Atomic(elem) = self.tmeta(tid).kind {
+                    if alen != 1 {
+                        self.diags.error(
+                            span,
+                            "conc.atomic.init",
+                            "`Atomic[T](init)` expects exactly 1 initial value argument",
+                        );
+                    } else {
+                        let init_ty = arg_tys[0];
+                        if init_ty != TypeId::ERROR
+                            && elem != TypeId::ERROR
+                            && !self.types_compatible(init_ty, elem)
+                        {
+                            let es = self.fmt_ty(elem);
+                            let gs = self.fmt_ty(init_ty);
+                            self.diags.error(
+                                self.ast.call_args[astart].span,
+                                "conc.atomic.init",
+                                format!("`Atomic[{es}]` initial value expects `{es}`, got `{gs}`"),
+                            );
+                        }
+                    }
                 }
                 if let TypeKind::GpuBuffer(elem) = self.tmeta(tid).kind.clone() {
                     if alen != 2 {
@@ -8962,9 +9292,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             TypeKind::Slice { .. } | TypeKind::View(_)
                         ) || ((at.0 as usize) < self.index.types.len()
                             && self.index.type_contains_slice(at));
-                        let is_non_owned_non_copy = if !self.tmeta(at).is_copy
-                            && !matches!(self.tmeta(at).kind, TypeKind::Channel(_))
-                        {
+                        let is_non_owned_non_copy = if !self.tmeta(at).is_copy {
                             target_fid
                                 .and_then(|fid| self.index.fns[fid.0 as usize].params.get(ai))
                                 .is_some_and(|p| p.mode != ParamMode::Own)
@@ -9584,6 +9912,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let ty = expected.unwrap_or(TypeId::ERROR);
                 self.out.field_targets[eid.0 as usize] = ResolvedField::OptionNone(ty);
                 return ty;
+            }
+            if self.interner.resolve_sym(bsym) == "Ordering" {
+                let ord_val = match field_name {
+                    "Relaxed" => Some(0u8),
+                    "Acquire" => Some(1u8),
+                    "Release" => Some(2u8),
+                    "AcqRel" => Some(3u8),
+                    "SeqCst" => Some(4u8),
+                    _ => None,
+                };
+                if let Some(v) = ord_val {
+                    self.out.field_targets[eid.0 as usize] = ResolvedField::OrderingConst(v);
+                    return TypeId::ORDERING;
+                }
+                self.diags.error(
+                    span,
+                    "conc.atomic.ordering",
+                    format!(
+                        "unknown `Ordering` variant `.{field_name}`; expected `Relaxed`, `Acquire`, `Release`, `AcqRel`, or `SeqCst`"
+                    ),
+                );
+                return TypeId::ERROR;
             }
             if let Some((cty, cval)) =
                 self.index.resolve_qualified_const(cur_file, bsym, field_sym)
@@ -11721,27 +12071,408 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::ERROR;
                     }
                 }
-                TypeKind::Channel(elem_ty) => match mname {
-                    "send" => {
-                        let call = ResolvedCall::ChannelMethod { recv: base, elem_ty, op: ChanOp::Send };
+                TypeKind::Atomic(elem_ty) => {
+                    let check_ord = |this: &mut Self, arg_expr: ExprId, arg_span: Span, kind: &str| {
+                        let ot = this.check_expr(arg_expr, Some(TypeId::ORDERING));
+                        if ot != TypeId::ERROR && ot != TypeId::ORDERING {
+                            let gs = this.fmt_ty(ot);
+                            this.diags.error(
+                                arg_span,
+                                "conc.atomic.ordering",
+                                format!("expected `Ordering`, got `{gs}`"),
+                            );
+                            return;
+                        }
+                        if let ResolvedField::OrderingConst(v) =
+                            this.out.field_targets[arg_expr.0 as usize]
+                        {
+                            let invalid = match kind {
+                                "load" | "cas_fail" => v == 2 || v == 3, // Release or AcqRel
+                                "store" => v == 1 || v == 3,             // Acquire or AcqRel
+                                _ => false,
+                            };
+                            if invalid {
+                                this.diags.error(
+                                    arg_span,
+                                    "conc.atomic.ordering",
+                                    format!("invalid memory ordering for atomic `{kind}`"),
+                                );
+                            }
+                        }
+                    };
+                    match mname {
+                        "load" => {
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op: AtomicOp::Load,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "load", 1, arg_list.len(), call) {
+                                check_ord(self, arg_list[0].expr, arg_list[0].span, "load");
+                            }
+                            return elem_ty;
+                        }
+                        "store" => {
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op: AtomicOp::Store,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "store", 2, arg_list.len(), call) {
+                                let vt = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                                if vt != TypeId::ERROR && elem_ty != TypeId::ERROR && !self.types_compatible(vt, elem_ty) {
+                                    let es = self.fmt_ty(elem_ty);
+                                    let gs = self.fmt_ty(vt);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "conc.atomic.type",
+                                        format!("`Atomic[{es}].store` expects `{es}`, got `{gs}`"),
+                                    );
+                                }
+                                check_ord(self, arg_list[1].expr, arg_list[1].span, "store");
+                            }
+                            return TypeId::VOID;
+                        }
+                        "swap" => {
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op: AtomicOp::Swap,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "swap", 2, arg_list.len(), call) {
+                                let vt = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                                if vt != TypeId::ERROR && elem_ty != TypeId::ERROR && !self.types_compatible(vt, elem_ty) {
+                                    let es = self.fmt_ty(elem_ty);
+                                    let gs = self.fmt_ty(vt);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "conc.atomic.type",
+                                        format!("`Atomic[{es}].swap` expects `{es}`, got `{gs}`"),
+                                    );
+                                }
+                                check_ord(self, arg_list[1].expr, arg_list[1].span, "rmw");
+                            }
+                            return elem_ty;
+                        }
+                        "fetch_add" | "fetch_sub" => {
+                            let op = if mname == "fetch_add" {
+                                AtomicOp::FetchAdd
+                            } else {
+                                AtomicOp::FetchSub
+                            };
+                            if elem_ty == TypeId::BOOL {
+                                self.diags.error(
+                                    span,
+                                    "conc.atomic.type",
+                                    format!("`Atomic[bool]` does not support `.{mname}`"),
+                                );
+                            }
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, mname, 2, arg_list.len(), call) {
+                                let vt = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                                if vt != TypeId::ERROR && elem_ty != TypeId::ERROR && !self.types_compatible(vt, elem_ty) {
+                                    let es = self.fmt_ty(elem_ty);
+                                    let gs = self.fmt_ty(vt);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "conc.atomic.type",
+                                        format!("`Atomic[{es}].{mname}` expects `{es}`, got `{gs}`"),
+                                    );
+                                }
+                                check_ord(self, arg_list[1].expr, arg_list[1].span, "rmw");
+                            }
+                            return elem_ty;
+                        }
+                        "compare_exchange" => {
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op: AtomicOp::CompareExchange,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(
+                                span,
+                                recv_ty,
+                                "compare_exchange",
+                                4,
+                                arg_list.len(),
+                                call,
+                            ) {
+                                let e0 = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                                let e1 = self.check_expr(arg_list[1].expr, Some(elem_ty));
+                                for (vt, sp) in [(e0, arg_list[0].span), (e1, arg_list[1].span)] {
+                                    if vt != TypeId::ERROR && elem_ty != TypeId::ERROR && !self.types_compatible(vt, elem_ty) {
+                                        let es = self.fmt_ty(elem_ty);
+                                        let gs = self.fmt_ty(vt);
+                                        self.diags.error(
+                                            sp,
+                                            "conc.atomic.type",
+                                            format!("`Atomic[{es}].compare_exchange` expects `{es}`, got `{gs}`"),
+                                        );
+                                    }
+                                }
+                                check_ord(self, arg_list[2].expr, arg_list[2].span, "rmw");
+                                check_ord(self, arg_list[3].expr, arg_list[3].span, "cas_fail");
+                            }
+                            return TypeId::BOOL;
+                        }
+                        "share" => {
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op: AtomicOp::Share,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "share", 0, arg_list.len(), call);
+                            return recv_ty;
+                        }
+                        "wait" => {
+                            if elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
+                                let es = self.fmt_ty(elem_ty);
+                                self.diags.error(
+                                    span,
+                                    "conc.atomic.wait",
+                                    format!("`.wait(...)` is only supported on `Atomic[u32]`, got `Atomic[{es}]`"),
+                                );
+                            }
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op: AtomicOp::Wait,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "wait", 1, arg_list.len(), call) {
+                                let vt = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                                if vt != TypeId::ERROR && !self.types_compatible(vt, TypeId::U32) {
+                                    let gs = self.fmt_ty(vt);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "conc.atomic.wait",
+                                        format!("`Atomic[u32].wait` expects `u32`, got `{gs}`"),
+                                    );
+                                }
+                            }
+                            return TypeId::VOID;
+                        }
+                        "notify_one" | "notify_all" => {
+                            if elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
+                                let es = self.fmt_ty(elem_ty);
+                                self.diags.error(
+                                    span,
+                                    "conc.atomic.wait",
+                                    format!("`.{mname}()` is only supported on `Atomic[u32]`, got `Atomic[{es}]`"),
+                                );
+                            }
+                            let op = if mname == "notify_one" {
+                                AtomicOp::NotifyOne
+                            } else {
+                                AtomicOp::NotifyAll
+                            };
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                            return TypeId::VOID;
+                        }
+                        _ => {}
+                    }
+                }
+                TypeKind::RingTx(elem_ty) => match mname {
+                    "write_slice" => {
+                        let call = ResolvedCall::RingMethod {
+                            recv: base,
+                            elem_ty,
+                            op: RingOp::WriteSlice,
+                        };
                         self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "send", 1, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, Some(elem_ty));
-                            self.consume_expr(arg_list[0].expr);
+                        if self.check_builtin_arity(span, recv_ty, "write_slice", 1, arg_list.len(), call) {
+                            let mt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            if mt != TypeId::ERROR && !mt.is_int() {
+                                let gs = self.fmt_ty(mt);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "conc.ring.slice",
+                                    format!("`write_slice(max)` expects an integer, got `{gs}`"),
+                                );
+                            }
+                        }
+                        return self.intern_local_type(
+                            TypeKind::Slice {
+                                elem: elem_ty,
+                                is_mut: true,
+                            },
+                            16,
+                            8,
+                            true,
+                        );
+                    }
+                    "commit" => {
+                        let call = ResolvedCall::RingMethod {
+                            recv: base,
+                            elem_ty,
+                            op: RingOp::Commit,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "commit", 1, arg_list.len(), call) {
+                            let ct = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            if ct != TypeId::ERROR && !ct.is_int() {
+                                let gs = self.fmt_ty(ct);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "conc.ring.slice",
+                                    format!("`commit(count)` expects an integer, got `{gs}`"),
+                                );
+                            }
                         }
                         return TypeId::VOID;
                     }
-                    "recv" => {
-                        let call = ResolvedCall::ChannelMethod { recv: base, elem_ty, op: ChanOp::Recv };
+                    "available_write" => {
+                        let call = ResolvedCall::RingMethod {
+                            recv: base,
+                            elem_ty,
+                            op: RingOp::AvailableWrite,
+                        };
                         self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "recv", 0, arg_list.len(), call);
-                        return elem_ty;
+                        self.check_builtin_arity(span, recv_ty, "available_write", 0, arg_list.len(), call);
+                        return TypeId::U64;
                     }
-                    "try_recv" => {
-                        let call = ResolvedCall::ChannelMethod { recv: base, elem_ty, op: ChanOp::TryRecv };
+                    "capacity" => {
+                        let call = ResolvedCall::RingMethod {
+                            recv: base,
+                            elem_ty,
+                            op: RingOp::Capacity,
+                        };
                         self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "try_recv", 0, arg_list.len(), call);
-                        return self.intern_local_option(elem_ty);
+                        self.check_builtin_arity(span, recv_ty, "capacity", 0, arg_list.len(), call);
+                        return TypeId::U64;
+                    }
+                    _ => {}
+                },
+                TypeKind::RingRx(elem_ty) => match mname {
+                    "read_slice" => {
+                        let call = ResolvedCall::RingMethod {
+                            recv: base,
+                            elem_ty,
+                            op: RingOp::ReadSlice,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "read_slice", 1, arg_list.len(), call) {
+                            let mt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            if mt != TypeId::ERROR && !mt.is_int() {
+                                let gs = self.fmt_ty(mt);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "conc.ring.slice",
+                                    format!("`read_slice(max)` expects an integer, got `{gs}`"),
+                                );
+                            }
+                        }
+                        return self.intern_local_type(
+                            TypeKind::Slice {
+                                elem: elem_ty,
+                                is_mut: false,
+                            },
+                            16,
+                            8,
+                            true,
+                        );
+                    }
+                    "consume" => {
+                        let call = ResolvedCall::RingMethod {
+                            recv: base,
+                            elem_ty,
+                            op: RingOp::Consume,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "consume", 1, arg_list.len(), call) {
+                            let ct = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            if ct != TypeId::ERROR && !ct.is_int() {
+                                let gs = self.fmt_ty(ct);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "conc.ring.slice",
+                                    format!("`consume(count)` expects an integer, got `{gs}`"),
+                                );
+                            }
+                        }
+                        return TypeId::VOID;
+                    }
+                    "available_read" => {
+                        let call = ResolvedCall::RingMethod {
+                            recv: base,
+                            elem_ty,
+                            op: RingOp::AvailableRead,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "available_read", 0, arg_list.len(), call);
+                        return TypeId::U64;
+                    }
+                    "capacity" => {
+                        let call = ResolvedCall::RingMethod {
+                            recv: base,
+                            elem_ty,
+                            op: RingOp::Capacity,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "capacity", 0, arg_list.len(), call);
+                        return TypeId::U64;
+                    }
+                    _ => {}
+                },
+                TypeKind::TripleWriter(container_ty) => match mname {
+                    "back" => {
+                        let call = ResolvedCall::TripleMethod {
+                            recv: base,
+                            container_ty,
+                            op: TripleOp::Back,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "back", 0, arg_list.len(), call);
+                        return container_ty;
+                    }
+                    "publish" => {
+                        let call = ResolvedCall::TripleMethod {
+                            recv: base,
+                            container_ty,
+                            op: TripleOp::Publish,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "publish", 0, arg_list.len(), call);
+                        return TypeId::VOID;
+                    }
+                    _ => {}
+                },
+                TypeKind::TripleReader(container_ty) => match mname {
+                    "front" => {
+                        let call = ResolvedCall::TripleMethod {
+                            recv: base,
+                            container_ty,
+                            op: TripleOp::Front,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "front", 0, arg_list.len(), call);
+                        return container_ty;
+                    }
+                    "swap" => {
+                        let call = ResolvedCall::TripleMethod {
+                            recv: base,
+                            container_ty,
+                            op: TripleOp::Swap,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "swap", 0, arg_list.len(), call);
+                        return TypeId::BOOL;
                     }
                     _ => {}
                 },

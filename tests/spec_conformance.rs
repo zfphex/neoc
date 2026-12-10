@@ -630,16 +630,19 @@ fn main() -> i32:
     par loop i in t.rows with sum(total):
         total += t.px[i]
 
-    ch = Channel[i32]()
-    ch.send(77)
-    got_ch = ch.recv()
+    (tx, rx) = RingBuffer[i32](cap: 8)
+    with tx.write_slice(1) as mut dst:
+        dst[0] = 77
+    mut got_rb: i32 = 0
+    with rx.read_slice(1) as src:
+        got_rb = src[0]
 
-    return found + stale + total + got_ch
+    return found + stale + total + got_rb
 "#;
     // row 0: px = 10 + 2*3 + 1 = 17; row 1 (h): px = 100 + 5*3 + 1 = 116 -> found = 116
-    // destroy(h) -> stale = 0; remaining row 0 has px = 17 -> total = 17; got_ch = 77 => 210
+    // destroy(h) -> stale = 0; remaining row 0 has px = 17 -> total = 17; got_rb = 77 => 210
     let data_res = run_jit_i32(data_src, CompileOptions::default())
-        .expect("JIT Table/view/simd loop/Channel");
+        .expect("JIT Table/view/simd loop/RingBuffer");
     assert_eq!(data_res, 210);
 
     // 3. `conc.parallel.safety`: conflicting `view` signatures in `parallel:` MUST FAIL!
@@ -1613,23 +1616,30 @@ fn main() -> i32:
     // heavy(100): 12*28 + (0+1+2+3) = 336 + 6 = 342 -> 700 + 1400 + 342 = 2442
     verify_differential_i32(par_blk_src, 2442);
 
-    // 2. Real cross-thread `spawn` + `Channel[T]` + `try_take` + `cancel` + unjoined drop
-    //    Main thread blocks on `ch.recv()` until the spawned background worker calls `ch.send()`,
-    //    proving genuine multi-threaded OS worker execution!
-    let spawn_chan_src = r#"
-fn worker(ch: Channel[i32], base: i32) -> i32:
-    ch.send(base + 1)
-    ch.send(base + 2)
+    // 2. Real cross-thread `spawn` + `RingBuffer[T]` + `Atomic[u32].wait/notify_one` + `try_take` + `cancel` + unjoined drop
+    let spawn_ring_src = r#"
+fn worker(own tx: RingTx[i32], own sig: Atomic[u32], base: i32) -> i32:
+    with tx.write_slice(2) as mut dst:
+        dst[0] = base + 1
+        dst[1] = base + 2
+    sig.store(1, Ordering.Release)
+    sig.notify_one()
     return base * 2
 
 fn quick(x: i32) -> i32:
     return x + 5
 
 fn main() -> i32:
-    mut ch = Channel[i32](8)
-    t_bg = spawn worker(ch, 100)
-    v1 = ch.recv()
-    v2 = ch.recv()
+    (tx, rx) = RingBuffer[i32](cap: 8)
+    sig = Atomic[u32](0)
+    sig_bg = sig.share()
+    t_bg = spawn worker(own tx, own sig_bg, 100)
+    sig.wait(0)
+    mut v1: i32 = 0
+    mut v2: i32 = 0
+    with rx.read_slice(2) as src:
+        v1 = src[0]
+        v2 = src[1]
     r_bg = t_bg.join()
 
     # Poll with `try_take()` until ready
@@ -1650,7 +1660,7 @@ fn main() -> i32:
     # 101 + 102 + 200 + 42 = 445
     return v1 + v2 + r_bg + polled
 "#;
-    let res = run_jit_i32(spawn_chan_src, CompileOptions::default()).expect("JIT spawn+channel");
+    let res = run_jit_i32(spawn_ring_src, CompileOptions::default()).expect("JIT spawn+ringbuffer");
     assert_eq!(res, 445);
 }
 
@@ -2912,17 +2922,20 @@ fn main() -> i32:
 
     // `Task.join_all` on `Vec[Task[void]]` returns `void` cleanly.
     let void_join_src = r#"
-fn send_val(ch: Channel[i32], v: i32):
-    ch.send(v)
+fn add_val(own acc: Atomic[i32], v: i32):
+    acc.fetch_add(v, Ordering.AcqRel)
 
 fn main() -> i32:
-    ch = Channel[i32](8)
+    acc = Atomic[i32](0)
     mut tasks = Vec[Task[void]]()
-    tasks.push(spawn send_val(ch, 10))
-    tasks.push(spawn send_val(ch, 20))
-    tasks.push(spawn send_val(ch, 30))
+    a1 = acc.share()
+    a2 = acc.share()
+    a3 = acc.share()
+    tasks.push(spawn add_val(own a1, 10))
+    tasks.push(spawn add_val(own a2, 20))
+    tasks.push(spawn add_val(own a3, 30))
     Task.join_all(tasks)
-    return ch.recv() + ch.recv() + ch.recv()
+    return acc.load(Ordering.Acquire)
 "#;
     assert_eq!(
         run_jit_i32(void_join_src, CompileOptions::default()).unwrap(),
@@ -2933,21 +2946,26 @@ fn main() -> i32:
 #[test]
 fn test_task_is_cancelled() {
     let src = r#"
-fn wait_for_cancel(ready: Channel[i32], done: Channel[i32]):
+fn wait_for_cancel(own ready: Atomic[u32], own done: Atomic[u32]):
     assert(!Task.is_cancelled())
-    ready.send(1)
+    ready.store(1, Ordering.Release)
+    ready.notify_one()
     loop !Task.is_cancelled():
         continue
-    done.send(42)
+    done.store(42, Ordering.Release)
+    done.notify_one()
 
 fn main() -> i32:
     assert(!Task.is_cancelled())
-    ready = Channel[i32](2)
-    done = Channel[i32](2)
-    t = spawn wait_for_cancel(ready, done)
-    assert(ready.recv() == 1)
+    ready = Atomic[u32](0)
+    done = Atomic[u32](0)
+    r_bg = ready.share()
+    d_bg = done.share()
+    t = spawn wait_for_cancel(own r_bg, own d_bg)
+    ready.wait(0)
     t.cancel()
-    got = done.recv()
+    done.wait(0)
+    got = done.load(Ordering.Acquire) as i32
     t.join()
     return got
 "#;
@@ -5843,5 +5861,223 @@ fn main() -> i32:
     return 0
 "#,
         "conc.parallel.safety",
+    );
+}
+
+#[test]
+fn test_concurrency_ring_triple_atomic_and_recyclable_tasks() {
+    // 1. Atomic[T] across i32, i64, u32, u64, f32, f64, bool + CAS + parallel: + wait/notify
+    let atomic_src = r#"
+fn main() -> i32:
+    ai = Atomic[i32](10)
+    prev = ai.fetch_add(5, Ordering.AcqRel)
+    assert(prev == 10)
+    assert(ai.load(Ordering.Acquire) == 15)
+    assert(ai.compare_exchange(15, 20, Ordering.AcqRel, Ordering.Acquire))
+    assert(!ai.compare_exchange(15, 99, Ordering.AcqRel, Ordering.Acquire))
+    assert(ai.fetch_sub(3, Ordering.SeqCst) == 20)
+    assert(ai.load(Ordering.Relaxed) == 17)
+
+    a64 = Atomic[i64](100)
+    a64.fetch_add(25, Ordering.AcqRel)
+    assert(a64.swap(200, Ordering.AcqRel) == 125)
+    assert(a64.load(Ordering.Acquire) == 200)
+
+    ab = Atomic[bool](false)
+    assert(!ab.swap(true, Ordering.AcqRel))
+    assert(ab.load(Ordering.Acquire))
+
+    af32 = Atomic[f32](1.5)
+    af32.fetch_add(2.25, Ordering.AcqRel)
+    af32.fetch_sub(0.75, Ordering.AcqRel)
+    assert(af32.load(Ordering.Acquire) == 3.0)
+
+    af64 = Atomic[f64](10.0)
+    af64.fetch_add(5.5, Ordering.AcqRel)
+    assert(af64.compare_exchange(15.5, 20.0, Ordering.AcqRel, Ordering.Acquire))
+    assert(af64.load(Ordering.Acquire) == 20.0)
+
+    # Shared immutable borrow of Atomic[i32] inside `parallel:`
+    pc = Atomic[i32](0)
+    parallel:
+        pc.fetch_add(10, Ordering.AcqRel)
+        pc.fetch_add(20, Ordering.AcqRel)
+        pc.fetch_add(30, Ordering.AcqRel)
+    assert(pc.load(Ordering.Acquire) == 60)
+
+    return ai.load(Ordering.Acquire) + pc.load(Ordering.Acquire)
+"#;
+    assert_eq!(run_jit_i32(atomic_src, CompileOptions::default()).unwrap(), 77);
+
+    // 2. RingBuffer[f32] SPSC wrap-around + partial commit + SIMD loop inside `with` slice
+    let ring_src = r#"
+fn ring_producer(own tx: RingTx[f32], own done: Atomic[u32]):
+    mut sent: u64 = 0
+    loop sent < 100:
+        with tx.write_slice(16) as mut dst:
+            if dst.len > 0:
+                mut n: u64 = dst.len
+                if sent + n > 100:
+                    n = 100 - sent
+                    tx.commit(n)
+                loop i in 0..n:
+                    dst[i] = (sent + (i as u64) + 1) as f32
+                simd loop i in 0..dst.len:
+                    dst[i] = dst[i] * 2.0
+                sent += n
+    done.store(1, Ordering.Release)
+
+fn main() -> i32:
+    (tx, rx) = RingBuffer[f32](cap: 16)
+    done = Atomic[u32](0)
+    done_bg = done.share()
+    t = spawn ring_producer(own tx, own done_bg)
+
+    mut total: f32 = 0.0
+    mut got: u64 = 0
+    loop got < 100:
+        with rx.read_slice(16) as src:
+            if src.len > 0:
+                loop i in 0..src.len:
+                    total += src[i]
+                got += src.len
+    t.join()
+    # Sum 2 * (1..=100) = 10100
+    return total as i32
+"#;
+    assert_eq!(run_jit_i32(ring_src, CompileOptions::default()).unwrap(), 10100);
+
+    // 3. TripleBuffer[Vec[i32]] and TripleBuffer[Table[Item]] concurrent wait-free swap
+    let triple_src = r#"
+struct Item:
+    val: i32
+
+fn vec_producer(own w: TripleWriter[Vec[i32]], own sig: Atomic[u32]):
+    with w.back() as mut buf:
+        buf.clear()
+        buf.push(10)
+        buf.push(20)
+        buf.push(30)
+    w.publish()
+    sig.store(1, Ordering.Release)
+    sig.notify_one()
+
+fn table_producer(own w: TripleWriter[Table[Item]], own sig: Atomic[u32]):
+    with w.back() as mut tbl:
+        tbl.clear()
+        tbl.push(Item(val: 100))
+        tbl.push(Item(val: 200))
+    w.publish()
+    sig.store(1, Ordering.Release)
+    sig.notify_one()
+
+fn main() -> i32:
+    (vw, vr) = TripleBuffer[Vec[i32]]()
+    vsig = Atomic[u32](0)
+    vsig_bg = vsig.share()
+    tv = spawn vec_producer(own vw, own vsig_bg)
+    vsig.wait(0)
+    assert(vr.swap())
+    mut vsum: i32 = 0
+    with vr.front() as vbuf:
+        loop i in 0..vbuf.len:
+            vsum += vbuf[i]
+    tv.join()
+
+    (tw, tr) = TripleBuffer[Table[Item]]()
+    tsig = Atomic[u32](0)
+    tsig_bg = tsig.share()
+    tt = spawn table_producer(own tw, own tsig_bg)
+    tsig.wait(0)
+    assert(tr.swap())
+    mut tsum: i32 = 0
+    with tr.front() as tbuf:
+        loop i in tbuf.rows:
+            tsum += tbuf.val[i]
+    tt.join()
+
+    return vsum + tsum
+"#;
+    assert_eq!(run_jit_i32(triple_src, CompileOptions::default()).unwrap(), 360);
+
+    // 4. Recyclable batch ownership: circulate owned Table[Item] & Vec[i32] through spawn + try_take + clear
+    let recycle_src = r#"
+struct Sample:
+    v: i32
+
+fn fill_table(own tbl: Table[Sample], batch: i32) -> Table[Sample]:
+    mut t = tbl
+    t.push(Sample(v: batch * 10 + 1))
+    t.push(Sample(v: batch * 10 + 2))
+    return t
+
+fn fill_vec(own v: Vec[i32], batch: i32) -> Vec[i32]:
+    mut out = v
+    out.push(batch)
+    out.push(batch + 1)
+    return out
+
+fn main() -> i32:
+    mut pool = Vec[Table[Sample]]()
+    pool.push(Table[Sample](16))
+    mut vec = Vec[i32]()
+    mut total: i32 = 0
+
+    loop b in 1..4:
+        match pool.pop():
+            Some(buf):
+                tt = spawn fill_table(own buf, b)
+                loop:
+                    match tt.try_take():
+                        Some(done_tbl):
+                            mut recycled = done_tbl
+                            loop i in recycled.rows:
+                                total += recycled.v[i]
+                            recycled.clear()
+                            pool.push(recycled)
+                            break
+                        None:
+                            _ = 0
+            None:
+                _ = 0
+
+        tv = spawn fill_vec(own vec, b)
+        vec = tv.join()
+        loop i in 0..vec.len:
+            total += vec[i]
+        vec.clear()
+
+    # Table: (11+12) + (21+22) + (31+32) = 23 + 43 + 63 = 129
+    # Vec: (1+2) + (2+3) + (3+4) = 3 + 5 + 7 = 15
+    # Total = 144
+    return total
+"#;
+    assert_eq!(run_jit_i32(recycle_src, CompileOptions::default()).unwrap(), 144);
+
+    // 5. Negative compile-time diagnostics:
+    // - RingBuffer rejects non-Copy types
+    expect_error_rule(
+        "fn main():\n    (tx, rx) = RingBuffer[String](cap: 8)\n",
+        "conc.ring.copy",
+    );
+    // - Atomic rejects invalid element types
+    expect_error_rule(
+        "fn main():\n    a = Atomic[str](\"\")\n",
+        "conc.atomic.type",
+    );
+    // - Atomic.load rejects Release ordering
+    expect_error_rule(
+        "fn main():\n    a = Atomic[i32](0)\n    _ = a.load(Ordering.Release)\n",
+        "conc.atomic.ordering",
+    );
+    // - Atomic.wait rejected on non-u32
+    expect_error_rule(
+        "fn main():\n    a = Atomic[i32](0)\n    a.wait(0)\n",
+        "conc.atomic.wait",
+    );
+    // - TripleBuffer rejects non-Vec/Table container
+    expect_error_rule(
+        "fn main():\n    (w, r) = TripleBuffer[i32]()\n",
+        "conc.triple.type",
     );
 }

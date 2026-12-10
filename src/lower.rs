@@ -19,7 +19,7 @@ use crate::span::{Span, SymId, SymInterner};
 pub fn lower_scalar_type(index: &ProgramIndex, ty: TypeId) -> IrType {
     match ty {
         TypeId::VOID | TypeId::NEVER | TypeId::ERROR => IrType::Void,
-        TypeId::BOOL | TypeId::I8 | TypeId::U8 => IrType::I8,
+        TypeId::BOOL | TypeId::I8 | TypeId::U8 | TypeId::ORDERING => IrType::I8,
         TypeId::I16 | TypeId::U16 => IrType::I16,
         TypeId::I32 | TypeId::U32 => IrType::I32,
         TypeId::I64 | TypeId::U64 => IrType::I64,
@@ -413,6 +413,12 @@ enum CleanupEntry {
         region_val: ValueId,
         cp_val: ValueId,
     },
+    RingWriteEnd {
+        ring_val: ValueId,
+    },
+    RingReadEnd {
+        ring_val: ValueId,
+    },
     ProfileExit {
         tag_ptr: ValueId,
         tag_len: ValueId,
@@ -574,6 +580,28 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         IrType::Void,
                         Op::CallRuntime {
                             func: RuntimeFn::RegionRestore,
+                            args,
+                        },
+                    );
+                }
+                CleanupEntry::RingWriteEnd { ring_val } => {
+                    let args = self.ir.push_args(&[ring_val]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::RingWriteEnd,
+                            args,
+                        },
+                    );
+                }
+                CleanupEntry::RingReadEnd { ring_val } => {
+                    let args = self.ir.push_args(&[ring_val]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::RingReadEnd,
                             args,
                         },
                     );
@@ -868,8 +896,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             TypeKind::Map(..) => DropAction::Runtime(RuntimeFn::MapDrop),
             TypeKind::Region => DropAction::Runtime(RuntimeFn::RegionDrop),
             TypeKind::Table(_) => DropAction::Runtime(RuntimeFn::TableDrop),
-            TypeKind::Channel(_) => DropAction::Runtime(RuntimeFn::ChannelDrop),
+            TypeKind::RingTx(_) | TypeKind::RingRx(_) => DropAction::Runtime(RuntimeFn::RingDrop),
+            TypeKind::TripleWriter(_) | TypeKind::TripleReader(_) => {
+                DropAction::Runtime(RuntimeFn::TripleDrop)
+            }
             TypeKind::Task(_) => DropAction::Runtime(RuntimeFn::TaskDrop),
+            TypeKind::Atomic(elem) => {
+                if matches!(*elem, TypeId::I64 | TypeId::U64 | TypeId::F64) {
+                    DropAction::Runtime(RuntimeFn::AtomicDrop64)
+                } else {
+                    DropAction::Runtime(RuntimeFn::AtomicDrop32)
+                }
+            }
             _ => DropAction::None,
         };
         match action {
@@ -1796,7 +1834,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             let sret_tuple = elems.len() > 4
                                 || !elems
                                     .iter()
-                                    .all(|&e| self.typed.is_scalar_ir(self.index, e));
+                                    .all(|&e| self.typed.is_scalar_ir(self.index, e))
+                                || matches!(
+                                    self.typed.call_targets[vlist[0].0 as usize],
+                                    ResolvedCall::RingBufferInit { .. }
+                                        | ResolvedCall::TripleBufferInit { .. }
+                                );
                             if sret_tuple {
                                 // Callee returned a pointer to the `sret` tuple buffer: unpack each element!
                                 let mut off = 0u32;
@@ -2043,7 +2086,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let mut orig_scalar_place: Option<(ValueId, i32)> = None;
                 let val = if *is_mut
                     && alias.is_some()
-                    && self.index.is_scalar_ir(ety)
+                    && self.typed.is_scalar_ir(self.index, ety)
                     && self.typed.expr_locals[expr.0 as usize].is_none()
                 {
                     match self.ast.expr(*expr).kind {
@@ -2109,7 +2152,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     None
                 };
                 let orig_scalar_lid = if *is_mut && alias_lid.is_some() {
-                    if self.index.is_scalar_ir(ety) {
+                    if self.typed.is_scalar_ir(self.index, ety) {
                         self.typed.expr_locals[expr.0 as usize]
                     } else {
                         None
@@ -2128,6 +2171,23 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         region_val: rval,
                         cp_val: val,
                     });
+                }
+                if let ResolvedCall::RingMethod { recv, op, .. } =
+                    self.typed.call_targets[expr.0 as usize]
+                {
+                    match op {
+                        RingOp::WriteSlice => {
+                            let rval = self.lower_expr(recv);
+                            self.cleanups
+                                .push(CleanupEntry::RingWriteEnd { ring_val: rval });
+                        }
+                        RingOp::ReadSlice => {
+                            let rval = self.lower_expr(recv);
+                            self.cleanups
+                                .push(CleanupEntry::RingReadEnd { ring_val: rval });
+                        }
+                        _ => {}
+                    }
                 }
                 // Check `@scope_exit(fn_name)` hook on receiver of `with r.enter():` (walking `set` chains)!
                 let mut scope_root = *expr;
@@ -6870,6 +6930,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let ir_ty = lower_scalar_type(self.index, flag_ty);
                 self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(value))
             }
+            ResolvedField::OrderingConst(v) => {
+                self.ir
+                    .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(v as i64))
+            }
             ResolvedField::OptionNone(opt_ty) => {
                 let m = self.index.type_meta(opt_ty);
                 let slot = self.ir.new_slot(m.size.max(1), m.align);
@@ -9122,6 +9186,80 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     val: cv,
                 },
             );
+        }
+    }
+
+    fn atomic_pack_val(&mut self, val: ValueId, elem_ty: TypeId) -> ValueId {
+        match elem_ty {
+            TypeId::BOOL => self.ir.push_inst(self.cur_bb, IrType::I32, Op::ZExt(val)),
+            TypeId::F32 => {
+                let slot = self.ir.new_slot(4, 4);
+                let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sp,
+                        offset: 0,
+                        val,
+                    },
+                );
+                self.ir
+                    .push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: sp, offset: 0 })
+            }
+            TypeId::F64 => {
+                let slot = self.ir.new_slot(8, 8);
+                let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sp,
+                        offset: 0,
+                        val,
+                    },
+                );
+                self.ir
+                    .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: sp, offset: 0 })
+            }
+            _ => val,
+        }
+    }
+
+    fn atomic_unpack_val(&mut self, raw: ValueId, elem_ty: TypeId) -> ValueId {
+        match elem_ty {
+            TypeId::BOOL => self.ir.push_inst(self.cur_bb, IrType::I8, Op::Trunc(raw)),
+            TypeId::F32 => {
+                let slot = self.ir.new_slot(4, 4);
+                let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sp,
+                        offset: 0,
+                        val: raw,
+                    },
+                );
+                self.ir
+                    .push_inst(self.cur_bb, IrType::F32, Op::Load { ptr: sp, offset: 0 })
+            }
+            TypeId::F64 => {
+                let slot = self.ir.new_slot(8, 8);
+                let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sp,
+                        offset: 0,
+                        val: raw,
+                    },
+                );
+                self.ir
+                    .push_inst(self.cur_bb, IrType::F64, Op::Load { ptr: sp, offset: 0 })
+            }
+            _ => raw,
         }
     }
 
@@ -11634,18 +11772,21 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         },
                     )
                 }
-                TypeKind::Channel(elem_ty) => {
-                    let esz = self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::I64,
-                        Op::ConstInt(self.tmeta(elem_ty).size.max(1) as i64),
-                    );
-                    let r = self.ir.push_args(&[esz]);
+                TypeKind::Atomic(elem_ty) => {
+                    let is_64 = matches!(elem_ty, TypeId::I64 | TypeId::U64 | TypeId::F64);
+                    let init_v = self.lower_expr(call_args[0].expr);
+                    let init_v = self.coerce_value(init_v, elem_ty);
+                    let packed = self.atomic_pack_val(init_v, elem_ty);
+                    let r = self.ir.push_args(&[packed]);
                     self.ir.push_inst(
                         self.cur_bb,
                         IrType::Ptr,
                         Op::CallRuntime {
-                            func: RuntimeFn::ChannelNew,
+                            func: if is_64 {
+                                RuntimeFn::AtomicNew64
+                            } else {
+                                RuntimeFn::AtomicNew32
+                            },
                             args: r,
                         },
                     )
@@ -13276,85 +13417,442 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
             }
-            ResolvedCall::ChannelMethod { recv, elem_ty, op } => {
-                let cp = self.lower_expr(recv);
+            ResolvedCall::AtomicMethod { recv, elem_ty, op } => {
+                let ap = self.lower_expr(recv);
+                let is_64 = matches!(elem_ty, TypeId::I64 | TypeId::U64 | TypeId::F64);
+                let raw_ir_ty = if is_64 { IrType::I64 } else { IrType::I32 };
                 match op {
-                    ChanOp::Send => {
-                        let ev = self.lower_expr(call_args[0].expr);
-                        let ev = self.coerce_value(ev, elem_ty);
-                        let ep = self.spill_scalar_to_temp(ev, elem_ty);
-                        let r = self.ir.push_args(&[cp, ep]);
+                    AtomicOp::Load => {
+                        let ord = self.lower_expr(call_args[0].expr);
+                        let r = self.ir.push_args(&[ap, ord]);
+                        let raw = self.ir.push_inst(
+                            self.cur_bb,
+                            raw_ir_ty,
+                            Op::CallRuntime {
+                                func: if is_64 {
+                                    RuntimeFn::AtomicLoad64
+                                } else {
+                                    RuntimeFn::AtomicLoad32
+                                },
+                                args: r,
+                            },
+                        );
+                        self.atomic_unpack_val(raw, elem_ty)
+                    }
+                    AtomicOp::Store => {
+                        let val = self.lower_expr(call_args[0].expr);
+                        let val = self.coerce_value(val, elem_ty);
+                        let packed = self.atomic_pack_val(val, elem_ty);
+                        let ord = self.lower_expr(call_args[1].expr);
+                        let r = self.ir.push_args(&[ap, packed, ord]);
                         self.ir.push_inst(
                             self.cur_bb,
                             IrType::Void,
                             Op::CallRuntime {
-                                func: RuntimeFn::ChannelSend,
+                                func: if is_64 {
+                                    RuntimeFn::AtomicStore64
+                                } else {
+                                    RuntimeFn::AtomicStore32
+                                },
                                 args: r,
                             },
                         );
                         ValueId::NONE
                     }
-                    ChanOp::Recv => {
-                        let em = self.tmeta(elem_ty).clone();
-                        let slot = self.ir.new_slot(em.size.max(1), em.align);
-                        let out_p = self
-                            .ir
-                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                        let r = self.ir.push_args(&[cp, out_p]);
-                        self.ir.push_inst(
+                    AtomicOp::Swap => {
+                        let val = self.lower_expr(call_args[0].expr);
+                        let val = self.coerce_value(val, elem_ty);
+                        let packed = self.atomic_pack_val(val, elem_ty);
+                        let ord = self.lower_expr(call_args[1].expr);
+                        let r = self.ir.push_args(&[ap, packed, ord]);
+                        let raw = self.ir.push_inst(
                             self.cur_bb,
-                            IrType::Void,
+                            raw_ir_ty,
                             Op::CallRuntime {
-                                func: RuntimeFn::ChannelRecv,
+                                func: if is_64 {
+                                    RuntimeFn::AtomicSwap64
+                                } else {
+                                    RuntimeFn::AtomicSwap32
+                                },
                                 args: r,
                             },
                         );
-                        if self.typed.is_scalar_ir(self.index, elem_ty) {
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                self.scalar_ty(elem_ty),
-                                Op::Load {
-                                    ptr: out_p,
-                                    offset: 0,
-                                },
-                            )
-                        } else {
-                            out_p
-                        }
+                        self.atomic_unpack_val(raw, elem_ty)
                     }
-                    ChanOp::TryRecv => {
-                        let om = self.tmeta(ty).clone();
-                        let slot = self.ir.new_slot(om.size.max(1), om.align);
-                        let opt_ptr =
-                            self.ir
-                                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                        let p_off = align_up(1, om.align) as i64;
-                        let off_v =
-                            self.ir
-                                .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(p_off));
-                        let out_p =
-                            self.ir
-                                .push_inst(self.cur_bb, IrType::Ptr, Op::Add(opt_ptr, off_v));
-                        let r = self.ir.push_args(&[cp, out_p]);
-                        let tag = self.ir.push_inst(
+                    AtomicOp::FetchAdd | AtomicOp::FetchSub => {
+                        let delta = self.lower_expr(call_args[0].expr);
+                        let delta = self.coerce_value(delta, elem_ty);
+                        let packed = self.atomic_pack_val(delta, elem_ty);
+                        let ord = self.lower_expr(call_args[1].expr);
+                        let r = self.ir.push_args(&[ap, packed, ord]);
+                        let func = match (op, elem_ty) {
+                            (AtomicOp::FetchAdd, TypeId::F32) => RuntimeFn::AtomicFetchAddF32,
+                            (AtomicOp::FetchSub, TypeId::F32) => RuntimeFn::AtomicFetchSubF32,
+                            (AtomicOp::FetchAdd, TypeId::F64) => RuntimeFn::AtomicFetchAddF64,
+                            (AtomicOp::FetchSub, TypeId::F64) => RuntimeFn::AtomicFetchSubF64,
+                            (AtomicOp::FetchAdd, _) if is_64 => RuntimeFn::AtomicFetchAdd64,
+                            (AtomicOp::FetchSub, _) if is_64 => RuntimeFn::AtomicFetchSub64,
+                            (AtomicOp::FetchAdd, _) => RuntimeFn::AtomicFetchAdd32,
+                            _ => RuntimeFn::AtomicFetchSub32,
+                        };
+                        let raw = self.ir.push_inst(
+                            self.cur_bb,
+                            raw_ir_ty,
+                            Op::CallRuntime { func, args: r },
+                        );
+                        self.atomic_unpack_val(raw, elem_ty)
+                    }
+                    AtomicOp::CompareExchange => {
+                        let exp = self.lower_expr(call_args[0].expr);
+                        let exp = self.coerce_value(exp, elem_ty);
+                        let exp_p = self.atomic_pack_val(exp, elem_ty);
+                        let newv = self.lower_expr(call_args[1].expr);
+                        let newv = self.coerce_value(newv, elem_ty);
+                        let new_p = self.atomic_pack_val(newv, elem_ty);
+                        let succ = self.lower_expr(call_args[2].expr);
+                        let fail = self.lower_expr(call_args[3].expr);
+                        let r = self.ir.push_args(&[ap, exp_p, new_p, succ, fail]);
+                        self.ir.push_inst(
                             self.cur_bb,
                             IrType::I8,
                             Op::CallRuntime {
-                                func: RuntimeFn::ChannelTryRecv,
+                                func: if is_64 {
+                                    RuntimeFn::AtomicCas64
+                                } else {
+                                    RuntimeFn::AtomicCas32
+                                },
                                 args: r,
                             },
-                        );
+                        )
+                    }
+                    AtomicOp::Share => {
+                        let r = self.ir.push_args(&[ap]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::CallRuntime {
+                                func: if is_64 {
+                                    RuntimeFn::AtomicShare64
+                                } else {
+                                    RuntimeFn::AtomicShare32
+                                },
+                                args: r,
+                            },
+                        )
+                    }
+                    AtomicOp::Wait => {
+                        let exp = self.lower_expr(call_args[0].expr);
+                        let exp = self.coerce_value(exp, TypeId::U32);
+                        let r = self.ir.push_args(&[ap, exp]);
                         self.ir.push_inst(
                             self.cur_bb,
                             IrType::Void,
-                            Op::Store {
-                                ptr: opt_ptr,
-                                offset: 0,
-                                val: tag,
+                            Op::CallRuntime {
+                                func: RuntimeFn::AtomicWait32,
+                                args: r,
                             },
                         );
-                        opt_ptr
+                        ValueId::NONE
                     }
+                    AtomicOp::NotifyOne => {
+                        let r = self.ir.push_args(&[ap]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::AtomicNotifyOne32,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    AtomicOp::NotifyAll => {
+                        let r = self.ir.push_args(&[ap]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::AtomicNotifyAll32,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                }
+            }
+            ResolvedCall::RingBufferInit { elem_ty, .. } => {
+                let (em_size, em_align) = {
+                    let em = self.tmeta(elem_ty);
+                    (em.size.max(1) as i64, em.align.max(1) as i64)
+                };
+                let esz = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(em_size));
+                let ealign = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(em_align));
+                let cap_v = self.lower_expr(call_args[0].expr);
+                let cap_v = self.coerce_value(cap_v, TypeId::U64);
+                let r = self.ir.push_args(&[esz, ealign, cap_v]);
+                let rb_ptr = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Ptr,
+                    Op::CallRuntime {
+                        func: RuntimeFn::RingNew,
+                        args: r,
+                    },
+                );
+                let tup_ptr = dest.map(|(p, _)| p).unwrap_or_else(|| {
+                    let slot = self.ir.new_slot(16, 8);
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+                });
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: tup_ptr,
+                        offset: 0,
+                        val: rb_ptr,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: tup_ptr,
+                        offset: 8,
+                        val: rb_ptr,
+                    },
+                );
+                tup_ptr
+            }
+            ResolvedCall::RingMethod { recv, op, .. } => {
+                let rp = self.lower_expr(recv);
+                match op {
+                    RingOp::WriteSlice => {
+                        let max_v = self.lower_expr(call_args[0].expr);
+                        let max_v = self.coerce_value(max_v, TypeId::U64);
+                        let slot = self.ir.new_slot(16, 8);
+                        let sp = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let r = self.ir.push_args(&[rp, max_v, sp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::RingWriteBegin,
+                                args: r,
+                            },
+                        );
+                        sp
+                    }
+                    RingOp::ReadSlice => {
+                        let max_v = self.lower_expr(call_args[0].expr);
+                        let max_v = self.coerce_value(max_v, TypeId::U64);
+                        let slot = self.ir.new_slot(16, 8);
+                        let sp = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let r = self.ir.push_args(&[rp, max_v, sp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::RingReadBegin,
+                                args: r,
+                            },
+                        );
+                        sp
+                    }
+                    RingOp::Commit => {
+                        let n_v = self.lower_expr(call_args[0].expr);
+                        let n_v = self.coerce_value(n_v, TypeId::U64);
+                        let r = self.ir.push_args(&[rp, n_v]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::RingWriteCommitSet,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    RingOp::Consume => {
+                        let n_v = self.lower_expr(call_args[0].expr);
+                        let n_v = self.coerce_value(n_v, TypeId::U64);
+                        let r = self.ir.push_args(&[rp, n_v]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::RingReadConsumeSet,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    RingOp::AvailableWrite => {
+                        let r = self.ir.push_args(&[rp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::CallRuntime {
+                                func: RuntimeFn::RingAvailableWrite,
+                                args: r,
+                            },
+                        )
+                    }
+                    RingOp::AvailableRead => {
+                        let r = self.ir.push_args(&[rp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::CallRuntime {
+                                func: RuntimeFn::RingAvailableRead,
+                                args: r,
+                            },
+                        )
+                    }
+                    RingOp::Capacity => {
+                        let r = self.ir.push_args(&[rp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::CallRuntime {
+                                func: RuntimeFn::RingCapacity,
+                                args: r,
+                            },
+                        )
+                    }
+                }
+            }
+            ResolvedCall::TripleBufferInit { container_ty, .. } => {
+                let tb_ptr = match self.tmeta(container_ty).kind.clone() {
+                    TypeKind::Vec(elem_ty) => {
+                        let esz = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::ConstInt(self.tmeta(elem_ty).size.max(1) as i64),
+                        );
+                        let r = self.ir.push_args(&[esz]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::CallRuntime {
+                                func: RuntimeFn::TripleNewVec,
+                                args: r,
+                            },
+                        )
+                    }
+                    TypeKind::Table(tm) => {
+                        let mut sizes_bytes = Vec::with_capacity(tm.cols.len() * 4);
+                        for c in &tm.cols {
+                            sizes_bytes.extend_from_slice(&c.elem_size.max(1).to_le_bytes());
+                        }
+                        let data_id = DataId(self.rodata.len() as u32);
+                        self.rodata.push(sizes_bytes);
+                        let n = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I32,
+                            Op::ConstInt(tm.cols.len() as i64),
+                        );
+                        let sp = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(data_id));
+                        let cap = if let Some(a) = call_args.first() {
+                            let v = self.lower_expr(a.expr);
+                            self.coerce_value(v, TypeId::U32)
+                        } else {
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(16))
+                        };
+                        let mut tables = [ValueId::NONE; 3];
+                        for slot in &mut tables {
+                            let r = self.ir.push_args(&[n, sp, cap]);
+                            *slot = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Ptr,
+                                Op::CallRuntime {
+                                    func: RuntimeFn::TableNew,
+                                    args: r,
+                                },
+                            );
+                        }
+                        let r = self.ir.push_args(&tables);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::CallRuntime {
+                                func: RuntimeFn::TripleNewTable,
+                                args: r,
+                            },
+                        )
+                    }
+                    _ => self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(0)),
+                };
+                let tup_ptr = dest.map(|(p, _)| p).unwrap_or_else(|| {
+                    let slot = self.ir.new_slot(16, 8);
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+                });
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: tup_ptr,
+                        offset: 0,
+                        val: tb_ptr,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: tup_ptr,
+                        offset: 8,
+                        val: tb_ptr,
+                    },
+                );
+                tup_ptr
+            }
+            ResolvedCall::TripleMethod { recv, op, .. } => {
+                let tp = self.lower_expr(recv);
+                let r = self.ir.push_args(&[tp]);
+                match op {
+                    TripleOp::Back => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Ptr,
+                        Op::CallRuntime {
+                            func: RuntimeFn::TripleBackPtr,
+                            args: r,
+                        },
+                    ),
+                    TripleOp::Front => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Ptr,
+                        Op::CallRuntime {
+                            func: RuntimeFn::TripleFrontPtr,
+                            args: r,
+                        },
+                    ),
+                    TripleOp::Publish => {
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::TriplePublish,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    TripleOp::Swap => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I8,
+                        Op::CallRuntime {
+                            func: RuntimeFn::TripleSwap,
+                            args: r,
+                        },
+                    ),
                 }
             }
             ResolvedCall::SliceFromRawParts { .. } => {
@@ -15097,10 +15595,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn load_field_val(&mut self, base_ptr: ValueId, offset: i32, ty: TypeId) -> ValueId {
-        if self.index.is_scalar_ir(ty) {
+        if self.typed.is_scalar_ir(self.index, ty) {
             self.ir.push_inst(
                 self.cur_bb,
-                lower_scalar_type(self.index, ty),
+                self.scalar_ty(ty),
                 Op::Load {
                     ptr: base_ptr,
                     offset,
@@ -16196,9 +16694,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 );
             }
-            // Disarm caller drop flag if an owned non-Copy value was moved into the spawned task.
+            // Disarm caller drop (both runtime drop flag and static liveness) when an owned
+            // non-Copy value is moved into the spawned task.
             let lty = self.typed.locals[lid.0 as usize].ty;
             if !self.tmeta(lty).is_copy {
+                self.local_live[lid.0 as usize] = false;
                 if let Some(df_slot) = self.drop_flag_slots[lid.0 as usize] {
                     let fptr = self
                         .ir

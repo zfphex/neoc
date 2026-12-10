@@ -1003,8 +1003,15 @@ fn builtin_hover(name: &str) -> Option<&'static str> {
         "Option" => "```neolang\nOption[T]\n```\nOptional value: `Option.Some(val)` or `Option.None`.",
         "Result" => "```neolang\nResult[T, E]\n```\nFallible result: `Result.Ok(val)` or `Result.Err(err)`. Supports `?`, `or_return`, and `or_else`.",
         "Handle" => "```neolang\nHandle[T]\n```\nGenerational slot-map handle referencing a row inside a `Table[T]`.",
-        "Task" => "```neolang\nTask[T]\n```\nAsynchronous task returned by `spawn`; await result with `.join()` or `.await()`.",
-        "Channel" => "```neolang\nChannel[T]\n```\nThread-safe FIFO channel (`send`, `recv`, `try_recv`).",
+        "Task" => "```neolang\nTask[T]\n```\nAsynchronous task returned by `spawn`; await result with `.join()` or poll with `.try_take()`.",
+        "Atomic" => "```neolang\nAtomic[T](init)\n```\nLock-free scalar atomic (`i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`) with explicit `Ordering`, `.share()`, and `wait`/`notify_*` on `Atomic[u32]`.",
+        "Ordering" => "```neolang\nOrdering.{Relaxed | Acquire | Release | AcqRel | SeqCst}\n```\nExplicit atomic memory ordering.",
+        "RingBuffer" => "```neolang\n(tx, rx) = RingBuffer[T](cap: N)\n```\nCache-line-padded bounded SPSC ring buffer for `Copy` types returning `(RingTx[T], RingRx[T])` with contiguous `with ... as mut dst:` / `as src:` slice access.",
+        "RingTx" => "```neolang\nRingTx[T]\n```\nAffine producer endpoint of a `RingBuffer[T]` (`write_slice`, `commit`, `available_write`, `capacity`).",
+        "RingRx" => "```neolang\nRingRx[T]\n```\nAffine consumer endpoint of a `RingBuffer[T]` (`read_slice`, `consume`, `available_read`, `capacity`).",
+        "TripleBuffer" => "```neolang\n(writer, reader) = TripleBuffer[Vec[T] | Table[T]]()\n```\nWait-free triple-buffered container swap returning `(TripleWriter[C], TripleReader[C])`.",
+        "TripleWriter" => "```neolang\nTripleWriter[C]\n```\nAffine producer endpoint of a `TripleBuffer[C]` (`back`, `publish`).",
+        "TripleReader" => "```neolang\nTripleReader[C]\n```\nAffine consumer endpoint of a `TripleBuffer[C]` (`front`, `swap`).",
         "Ptr" => "```neolang\nPtr[T]\n```\nRaw pointer type for C-ABI FFI (`--profile=native` + `unsafe:` blocks).",
         "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sqrt" | "floor" | "ceil" | "round"
         | "exp" | "ln" | "log2" | "log10" | "abs" => {
@@ -1271,7 +1278,11 @@ fn hover_from_resolved_call(
         | ResolvedCall::GpuSliceMethod { .. }
         | ResolvedCall::GpuBufferMethod { .. }
         | ResolvedCall::TableMethod { .. }
-        | ResolvedCall::ChannelMethod { .. }
+        | ResolvedCall::AtomicMethod { .. }
+        | ResolvedCall::RingBufferInit { .. }
+        | ResolvedCall::RingMethod { .. }
+        | ResolvedCall::TripleBufferInit { .. }
+        | ResolvedCall::TripleMethod { .. }
         | ResolvedCall::TaskJoin(_)
         | ResolvedCall::TaskTryTake(_)
         | ResolvedCall::TaskCancel(_)
@@ -1518,6 +1529,16 @@ fn hover_from_resolved_field(
         ResolvedField::MaskIndices { lanes, .. } => Some(format!(
             "```neolang\nfn Mask[{lanes}].indices(self) -> iter u32\n```"
         )),
+        ResolvedField::OrderingConst(v) => {
+            let name = match v {
+                0 => "Relaxed",
+                1 => "Acquire",
+                2 => "Release",
+                3 => "AcqRel",
+                _ => "SeqCst",
+            };
+            Some(format!("```neolang\nOrdering.{name}\n```\nAtomic memory ordering."))
+        }
     }
 }
 
@@ -2476,15 +2497,46 @@ fn push_dot_completions(
                     );
                     out.push("cancel", completion_item_kind::METHOD, "fn()");
                 }
-                TypeKind::Channel(inner) => {
+                TypeKind::Atomic(inner) => {
                     let t = format_type(index, typed, *inner);
-                    out.push("send", completion_item_kind::METHOD, format!("fn(val: {t})"));
-                    out.push("recv", completion_item_kind::METHOD, format!("fn() -> {t}"));
-                    out.push(
-                        "try_recv",
-                        completion_item_kind::METHOD,
-                        format!("fn() -> Option[{t}]"),
-                    );
+                    out.push("load", completion_item_kind::METHOD, format!("fn(ord: Ordering) -> {t}"));
+                    out.push("store", completion_item_kind::METHOD, format!("fn(val: {t}, ord: Ordering)"));
+                    out.push("swap", completion_item_kind::METHOD, format!("fn(val: {t}, ord: Ordering) -> {t}"));
+                    if *inner != TypeId::BOOL {
+                        out.push("fetch_add", completion_item_kind::METHOD, format!("fn(delta: {t}, ord: Ordering) -> {t}"));
+                        out.push("fetch_sub", completion_item_kind::METHOD, format!("fn(delta: {t}, ord: Ordering) -> {t}"));
+                    }
+                    out.push("compare_exchange", completion_item_kind::METHOD, format!("fn(expected: {t}, new: {t}, success: Ordering, failure: Ordering) -> bool"));
+                    out.push("share", completion_item_kind::METHOD, format!("fn() -> Atomic[{t}]"));
+                    if *inner == TypeId::U32 {
+                        out.push("wait", completion_item_kind::METHOD, "fn(expected: u32)");
+                        out.push("notify_one", completion_item_kind::METHOD, "fn()");
+                        out.push("notify_all", completion_item_kind::METHOD, "fn()");
+                    }
+                }
+                TypeKind::RingTx(inner) => {
+                    let t = format_type(index, typed, *inner);
+                    out.push("write_slice", completion_item_kind::METHOD, format!("fn(max: u64) -> mut [{t}]"));
+                    out.push("commit", completion_item_kind::METHOD, "fn(count: u64)");
+                    out.push("available_write", completion_item_kind::METHOD, "fn() -> u64");
+                    out.push("capacity", completion_item_kind::METHOD, "fn() -> u64");
+                }
+                TypeKind::RingRx(inner) => {
+                    let t = format_type(index, typed, *inner);
+                    out.push("read_slice", completion_item_kind::METHOD, format!("fn(max: u64) -> [{t}]"));
+                    out.push("consume", completion_item_kind::METHOD, "fn(count: u64)");
+                    out.push("available_read", completion_item_kind::METHOD, "fn() -> u64");
+                    out.push("capacity", completion_item_kind::METHOD, "fn() -> u64");
+                }
+                TypeKind::TripleWriter(inner) => {
+                    let c = format_type(index, typed, *inner);
+                    out.push("back", completion_item_kind::METHOD, format!("fn() -> mut {c}"));
+                    out.push("publish", completion_item_kind::METHOD, "fn()");
+                }
+                TypeKind::TripleReader(inner) => {
+                    let c = format_type(index, typed, *inner);
+                    out.push("front", completion_item_kind::METHOD, format!("fn() -> {c}"));
+                    out.push("swap", completion_item_kind::METHOD, "fn() -> bool");
                 }
                 _ => {}
             }
@@ -2565,7 +2617,14 @@ fn push_type_completions(doc: &DocAnalysis, out: &mut CompletionCollector) {
         ("Result", "Result[T, E]"),
         ("Handle", "Handle[T]"),
         ("Task", "Task[T]"),
-        ("Channel", "Channel[T]"),
+        ("Atomic", "Atomic[T]"),
+        ("Ordering", "Ordering"),
+        ("RingBuffer", "RingBuffer[T]"),
+        ("RingTx", "RingTx[T]"),
+        ("RingRx", "RingRx[T]"),
+        ("TripleBuffer", "TripleBuffer[C]"),
+        ("TripleWriter", "TripleWriter[C]"),
+        ("TripleReader", "TripleReader[C]"),
         ("Ptr", "Ptr[T]"),
     ];
     for &(g, detail) in GENERICS {
@@ -3113,7 +3172,14 @@ fn classify_ident_token(
             | "Result"
             | "Handle"
             | "Task"
-            | "Channel"
+            | "Atomic"
+            | "Ordering"
+            | "RingBuffer"
+            | "RingTx"
+            | "RingRx"
+            | "TripleBuffer"
+            | "TripleWriter"
+            | "TripleReader"
             | "Ptr"
             | "Gpu"
             | "GpuRw"

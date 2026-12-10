@@ -6,9 +6,10 @@ Neolang divides concurrent execution into two clean, orthogonal mechanisms with 
 `async`/`await` function coloring:
 - *Structured fork-join (`parallel:`, `par loop`):* All concurrent work
   completes before the enclosing block exits, so lexical borrows remain statically safe.
-- *Non-blocking background tasks (`spawn` → `Task[T]`, `Channel[T]`):* Work that outlives
-  a single frame (asset loading, library scanning, parallel web fetches) captures owned
-  data only and is polled, joined, or cancelled explicitly.
+- *Non-blocking background tasks (`spawn` → `Task[T]`), `RingBuffer[T]`, `TripleBuffer[C]`,
+  and `Atomic[T]`:* Work that outlives a single frame (asset loading, audio streaming,
+  background indexing) captures owned data only and communicates via lock-free/wait-free
+  primitives or recyclable `Task[T]` batch buffers.
 
 == Parallel Blocks (`parallel:`) #status("Core v1")
 
@@ -37,7 +38,7 @@ ParallelStmt :
     inline table loops (`conflict(A, B) == 0`).
 ]
 
-== Background Tasks (`spawn`, `Task[T]`, `Channel[T]`) #status("Core v1")
+== Background Tasks & Lock-Free Primitives (`spawn`, `Task[T]`, `RingBuffer[T]`, `TripleBuffer[C]`, `Atomic[T]`) #status("Core v1")
 
 #syntax[
 ```
@@ -65,9 +66,46 @@ SpawnExpr :
     `tasks` completes, consumes the handles, and returns the results in the original
     order (or returns `void` when `T` is `void`, complementing `parallel:` when the task
     count is dynamic).
-  Dropping an unconsumed `Task[T]` automatically cancels/cleans it up. Streaming results
-  between background tasks and the UI thread use typed `Channel[T]` endpoints
-  (`tx.send(own val)` / `rx.try_recv()`).
+  Dropping an unconsumed `Task[T]` automatically cancels/cleans it up. Pre-allocated
+  `Table[T]` and `Vec[T]` buffers MAY be moved into `spawn` by value (`own buf`) and
+  returned inside `Task[T]` upon completion; combined with `try_take()` and `.clear()`,
+  multi-frame streaming pipelines circulate a fixed pool of heap buffers with zero
+  per-batch allocations.
+]
+
+#rule("conc.ring.spsc")[
+  `(tx, rx) = RingBuffer[T](cap: N)` allocates a cache-line-padded bounded SPSC ring
+  buffer (capacity rounded up to a power of two) and returns two affine endpoints
+  `(RingTx[T], RingRx[T])`, statically enforcing single-producer/single-consumer access
+  across `spawn`. `T` MUST be `Copy`.
+  - Producer: `with tx.write_slice(max) as mut dst:` yields a contiguous mutable `Slice[T]`
+    (directly usable with `simd loop`) and atomically commits `dst.len` elements on block
+    exit (`Release`), with an optional `tx.commit(n)` override for partial writes.
+  - Consumer: `with rx.read_slice(max) as src:` yields a contiguous immutable `Slice[T]`
+    and atomically advances the read cursor on block exit (`Release`), with an optional
+    `rx.consume(n)` override.
+]
+
+#rule("conc.triple.swap")[
+  `(writer, reader) = TripleBuffer[C]()` allocates a wait-free triple-buffered container
+  swap for `C = Vec[T]` or `C = Table[T]` and returns `(TripleWriter[C], TripleReader[C])`.
+  - Producer mutates the back buffer in place via `with writer.back() as mut buf:` (reusing
+    capacity via `.clear()`) and publishes snapshots with `writer.publish()`.
+  - Consumer atomically exchanges the front buffer at frame boundaries via `reader.swap() -> bool`
+    and reads it via `with reader.front() as buf:`.
+]
+
+#rule("conc.atomic.ops")[
+  `Atomic[T](init)` provides lock-free scalar atomics for `T ∈ {i32, i64, u32, u64, f32, f64, bool}`
+  across both `sandbox` and `native` profiles. All memory-ordering arguments are explicit
+  (`Ordering.Relaxed`, `Ordering.Acquire`, `Ordering.Release`, `Ordering.AcqRel`,
+  `Ordering.SeqCst`):
+  - `load(ord)`, `store(val, ord)`, `swap(val, ord)`, `compare_exchange(expected, new, succ, fail) -> bool`,
+    and `share() -> Atomic[T]` (refcounted handle for `spawn`).
+  - Numeric `Atomic[T]` additionally supports `fetch_add(delta, ord)` and `fetch_sub(delta, ord)`
+    (via lock-free CAS loop for `f32`/`f64`).
+  - `Atomic[u32]` additionally supports `wait(expected: u32)`, `notify_one()`, and
+    `notify_all()` for sleeping/waking background workers without spin-polling.
 ]
 
 #note[

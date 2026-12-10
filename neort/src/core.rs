@@ -2,7 +2,7 @@
 //!
 //! Houses runtime backing operations for `Vec[T]`, `Map[K, V]`, `Region`,
 //! 64B-aligned SIMD-padded `Table[T]`, work-stealing `ThreadPool`, `Task[T]`,
-//! `Channel[T]`, `Profiler`, formatted `print`/`write`/`debug`, and math intrinsics.
+//! `Atomic[T]`, `RingBuffer[T]`, `TripleBuffer[T]`, `Profiler`, formatted `print`/`write`/`debug`, and math intrinsics.
 //!
 //! Safety: all raw memory management is quarantined strictly inside this module.
 
@@ -10,7 +10,7 @@
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -786,99 +786,650 @@ pub extern "C" fn rt_table_drop(tbl: *mut u8) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Typed Channel[T] & Background Task[T] (`spec/08`)
+// 5. Concurrency Primitives: Atomic[T], RingBuffer[T], TripleBuffer[T] (`spec/08`)
 // ---------------------------------------------------------------------------
 
-pub struct NeoChannel<T> {
-    state: Arc<(Mutex<VecDeque<T>>, Condvar)>,
-}
-
-impl<T> NeoChannel<T> {
-    pub fn new() -> Self {
-        Self {
-            state: Arc::new((Mutex::new(VecDeque::new()), Condvar::new())),
-        }
-    }
-
-    pub fn send(&self, val: T) {
-        let (lock, cvar) = &*self.state;
-        let mut q = lock.lock().unwrap();
-        q.push_back(val);
-        cvar.notify_one();
-    }
-
-    pub fn try_recv(&self) -> Option<T> {
-        let (lock, _) = &*self.state;
-        lock.lock().unwrap().pop_front()
+#[inline]
+fn decode_ordering(ord: u8) -> Ordering {
+    match ord {
+        0 => Ordering::Relaxed,
+        1 => Ordering::Acquire,
+        2 => Ordering::Release,
+        3 => Ordering::AcqRel,
+        _ => Ordering::SeqCst,
     }
 }
 
-impl<T> Default for NeoChannel<T> {
-    fn default() -> Self {
-        Self::new()
+#[inline]
+fn decode_load_ordering(ord: u8) -> Ordering {
+    match ord {
+        0 => Ordering::Relaxed,
+        1 => Ordering::Acquire,
+        _ => Ordering::SeqCst,
     }
 }
 
-struct NeoByteChannel {
-    elem_size: usize,
-    queue: Mutex<VecDeque<Vec<u8>>>,
-    cvar: Condvar,
+#[inline]
+fn decode_store_ordering(ord: u8) -> Ordering {
+    match ord {
+        0 => Ordering::Relaxed,
+        2 => Ordering::Release,
+        _ => Ordering::SeqCst,
+    }
+}
+
+struct NeoAtomic32 {
+    val: AtomicU32,
+    refcount: AtomicU32,
+    waiters: AtomicU32,
+    wait_lock: Mutex<()>,
+    wait_cvar: Condvar,
+}
+
+struct NeoAtomic64 {
+    val: AtomicU64,
+    refcount: AtomicU32,
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_channel_new(elem_size: u64) -> *mut u8 {
-    let ch = Box::new(NeoByteChannel {
-        elem_size: (elem_size as usize).max(1),
-        queue: Mutex::new(VecDeque::new()),
-        cvar: Condvar::new(),
+pub extern "C" fn rt_atomic_new_32(init: u32) -> *mut u8 {
+    let cell = Box::new(NeoAtomic32 {
+        val: AtomicU32::new(init),
+        refcount: AtomicU32::new(1),
+        waiters: AtomicU32::new(0),
+        wait_lock: Mutex::new(()),
+        wait_cvar: Condvar::new(),
     });
-    Box::into_raw(ch) as *mut u8
+    Box::into_raw(cell) as *mut u8
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_channel_send(ch: *mut u8, val_ptr: *const u8) {
-    unsafe {
-        let c = &*(ch as *const NeoByteChannel);
-        let bytes = std::slice::from_raw_parts(val_ptr, c.elem_size).to_vec();
-        let mut q = c.queue.lock().unwrap();
-        q.push_back(bytes);
-        c.cvar.notify_one();
-    }
+pub extern "C" fn rt_atomic_new_64(init: u64) -> *mut u8 {
+    let cell = Box::new(NeoAtomic64 {
+        val: AtomicU64::new(init),
+        refcount: AtomicU32::new(1),
+    });
+    Box::into_raw(cell) as *mut u8
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_channel_recv(ch: *mut u8, out_ptr: *mut u8) {
-    unsafe {
-        let c = &*(ch as *const NeoByteChannel);
-        let mut q = c.queue.lock().unwrap();
-        while q.is_empty() {
-            q = c.cvar.wait(q).unwrap();
-        }
-        let item = q.pop_front().unwrap();
-        std::ptr::copy_nonoverlapping(item.as_ptr(), out_ptr, c.elem_size);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_channel_try_recv(ch: *mut u8, out_ptr: *mut u8) -> u8 {
-    unsafe {
-        let c = &*(ch as *const NeoByteChannel);
-        let mut q = c.queue.lock().unwrap();
-        if let Some(item) = q.pop_front() {
-            std::ptr::copy_nonoverlapping(item.as_ptr(), out_ptr, c.elem_size);
-            1
-        } else {
-            0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_channel_drop(ch: *mut u8) {
-    if !ch.is_null() {
+pub extern "C" fn rt_atomic_share_32(ptr: *mut u8) -> *mut u8 {
+    if !ptr.is_null() {
         unsafe {
-            drop(Box::from_raw(ch as *mut NeoByteChannel));
+            (*(ptr as *const NeoAtomic32))
+                .refcount
+                .fetch_add(1, Ordering::Relaxed);
         }
+    }
+    ptr
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_share_64(ptr: *mut u8) -> *mut u8 {
+    if !ptr.is_null() {
+        unsafe {
+            (*(ptr as *const NeoAtomic64))
+                .refcount
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    ptr
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_drop_32(ptr: *mut u8) {
+    if !ptr.is_null() {
+        unsafe {
+            let cell = &*(ptr as *const NeoAtomic32);
+            if cell.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
+                drop(Box::from_raw(ptr as *mut NeoAtomic32));
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_drop_64(ptr: *mut u8) {
+    if !ptr.is_null() {
+        unsafe {
+            let cell = &*(ptr as *const NeoAtomic64);
+            if cell.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
+                drop(Box::from_raw(ptr as *mut NeoAtomic64));
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_load_32(ptr: *mut u8, ord: u8) -> u32 {
+    unsafe { (*(ptr as *const NeoAtomic32)).val.load(decode_load_ordering(ord)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_load_64(ptr: *mut u8, ord: u8) -> u64 {
+    unsafe { (*(ptr as *const NeoAtomic64)).val.load(decode_load_ordering(ord)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_store_32(ptr: *mut u8, val: u32, ord: u8) {
+    unsafe {
+        (*(ptr as *const NeoAtomic32))
+            .val
+            .store(val, decode_store_ordering(ord));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_store_64(ptr: *mut u8, val: u64, ord: u8) {
+    unsafe {
+        (*(ptr as *const NeoAtomic64))
+            .val
+            .store(val, decode_store_ordering(ord));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_swap_32(ptr: *mut u8, val: u32, ord: u8) -> u32 {
+    unsafe { (*(ptr as *const NeoAtomic32)).val.swap(val, decode_ordering(ord)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_swap_64(ptr: *mut u8, val: u64, ord: u8) -> u64 {
+    unsafe { (*(ptr as *const NeoAtomic64)).val.swap(val, decode_ordering(ord)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_add_32(ptr: *mut u8, delta: u32, ord: u8) -> u32 {
+    unsafe {
+        (*(ptr as *const NeoAtomic32))
+            .val
+            .fetch_add(delta, decode_ordering(ord))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_add_64(ptr: *mut u8, delta: u64, ord: u8) -> u64 {
+    unsafe {
+        (*(ptr as *const NeoAtomic64))
+            .val
+            .fetch_add(delta, decode_ordering(ord))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_sub_32(ptr: *mut u8, delta: u32, ord: u8) -> u32 {
+    unsafe {
+        (*(ptr as *const NeoAtomic32))
+            .val
+            .fetch_sub(delta, decode_ordering(ord))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_sub_64(ptr: *mut u8, delta: u64, ord: u8) -> u64 {
+    unsafe {
+        (*(ptr as *const NeoAtomic64))
+            .val
+            .fetch_sub(delta, decode_ordering(ord))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_add_f32(ptr: *mut u8, delta_bits: u32, ord: u8) -> u32 {
+    let delta = f32::from_bits(delta_bits);
+    let o = decode_ordering(ord);
+    let fail = decode_load_ordering(ord);
+    unsafe {
+        let cell = &(*(ptr as *const NeoAtomic32)).val;
+        let mut cur = cell.load(Ordering::Relaxed);
+        loop {
+            let next = (f32::from_bits(cur) + delta).to_bits();
+            match cell.compare_exchange_weak(cur, next, o, fail) {
+                Ok(prev) => return prev,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_sub_f32(ptr: *mut u8, delta_bits: u32, ord: u8) -> u32 {
+    let delta = f32::from_bits(delta_bits);
+    let o = decode_ordering(ord);
+    let fail = decode_load_ordering(ord);
+    unsafe {
+        let cell = &(*(ptr as *const NeoAtomic32)).val;
+        let mut cur = cell.load(Ordering::Relaxed);
+        loop {
+            let next = (f32::from_bits(cur) - delta).to_bits();
+            match cell.compare_exchange_weak(cur, next, o, fail) {
+                Ok(prev) => return prev,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_add_f64(ptr: *mut u8, delta_bits: u64, ord: u8) -> u64 {
+    let delta = f64::from_bits(delta_bits);
+    let o = decode_ordering(ord);
+    let fail = decode_load_ordering(ord);
+    unsafe {
+        let cell = &(*(ptr as *const NeoAtomic64)).val;
+        let mut cur = cell.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(cur) + delta).to_bits();
+            match cell.compare_exchange_weak(cur, next, o, fail) {
+                Ok(prev) => return prev,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_sub_f64(ptr: *mut u8, delta_bits: u64, ord: u8) -> u64 {
+    let delta = f64::from_bits(delta_bits);
+    let o = decode_ordering(ord);
+    let fail = decode_load_ordering(ord);
+    unsafe {
+        let cell = &(*(ptr as *const NeoAtomic64)).val;
+        let mut cur = cell.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(cur) - delta).to_bits();
+            match cell.compare_exchange_weak(cur, next, o, fail) {
+                Ok(prev) => return prev,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_cas_32(
+    ptr: *mut u8,
+    expected: u32,
+    new_val: u32,
+    succ: u8,
+    fail: u8,
+) -> u8 {
+    unsafe {
+        let cell = &(*(ptr as *const NeoAtomic32)).val;
+        cell.compare_exchange(
+            expected,
+            new_val,
+            decode_ordering(succ),
+            decode_load_ordering(fail),
+        )
+        .is_ok() as u8
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_cas_64(
+    ptr: *mut u8,
+    expected: u64,
+    new_val: u64,
+    succ: u8,
+    fail: u8,
+) -> u8 {
+    unsafe {
+        let cell = &(*(ptr as *const NeoAtomic64)).val;
+        cell.compare_exchange(
+            expected,
+            new_val,
+            decode_ordering(succ),
+            decode_load_ordering(fail),
+        )
+        .is_ok() as u8
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_wait_32(ptr: *mut u8, expected: u32) {
+    unsafe {
+        let cell = &*(ptr as *const NeoAtomic32);
+        if cell.val.load(Ordering::Acquire) != expected {
+            return;
+        }
+        let mut g = cell.wait_lock.lock().unwrap();
+        cell.waiters.fetch_add(1, Ordering::SeqCst);
+        while cell.val.load(Ordering::Acquire) == expected {
+            g = cell.wait_cvar.wait(g).unwrap();
+        }
+        cell.waiters.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_notify_one_32(ptr: *mut u8) {
+    unsafe {
+        let cell = &*(ptr as *const NeoAtomic32);
+        if cell.waiters.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let _g = cell.wait_lock.lock().unwrap();
+        cell.wait_cvar.notify_one();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_notify_all_32(ptr: *mut u8) {
+    unsafe {
+        let cell = &*(ptr as *const NeoAtomic32);
+        if cell.waiters.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let _g = cell.wait_lock.lock().unwrap();
+        cell.wait_cvar.notify_all();
+    }
+}
+
+// --- Bounded Cache-Line-Padded SPSC RingBuffer[T] ---
+
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+struct NeoRingBuffer {
+    buf: *mut u8,
+    layout: Layout,
+    cap: usize,
+    mask: usize,
+    elem_size: usize,
+    refcount: AtomicU32,
+    // Producer-owned cache line
+    tail: CachePadded<AtomicUsize>,
+    cached_head: Cell<usize>,
+    pending_write: Cell<usize>,
+    // Consumer-owned cache line
+    head: CachePadded<AtomicUsize>,
+    cached_tail: Cell<usize>,
+    pending_read: Cell<usize>,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_new(elem_size: u64, elem_align: u64, cap: u64) -> *mut u8 {
+    let cap = (cap as usize).max(2).next_power_of_two();
+    let elem_size = (elem_size as usize).max(1);
+    let align = (elem_align as usize).max(64).next_power_of_two();
+    let total_bytes = cap.checked_mul(elem_size).expect("RingBuffer byte size overflow");
+    let layout = Layout::from_size_align(total_bytes, align).expect("RingBuffer layout");
+    let buf = unsafe { alloc_zeroed(layout) };
+    assert!(!buf.is_null(), "RingBuffer allocation failed");
+    let rb = Box::new(NeoRingBuffer {
+        buf,
+        layout,
+        cap,
+        mask: cap - 1,
+        elem_size,
+        refcount: AtomicU32::new(2), // 1 for RingTx, 1 for RingRx
+        tail: CachePadded(AtomicUsize::new(0)),
+        cached_head: Cell::new(0),
+        pending_write: Cell::new(0),
+        head: CachePadded(AtomicUsize::new(0)),
+        cached_tail: Cell::new(0),
+        pending_read: Cell::new(0),
+    });
+    Box::into_raw(rb) as *mut u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_drop(ptr: *mut u8) {
+    if !ptr.is_null() {
+        unsafe {
+            let rb = &*(ptr as *const NeoRingBuffer);
+            if rb.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let boxed = Box::from_raw(ptr as *mut NeoRingBuffer);
+                if !boxed.buf.is_null() {
+                    dealloc(boxed.buf, boxed.layout);
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_capacity(ptr: *mut u8) -> u64 {
+    unsafe { (*(ptr as *const NeoRingBuffer)).cap as u64 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_available_write(ptr: *mut u8) -> u64 {
+    unsafe {
+        let rb = &*(ptr as *const NeoRingBuffer);
+        let tail = rb.tail.0.load(Ordering::Relaxed);
+        let head = rb.head.0.load(Ordering::Acquire);
+        rb.cached_head.set(head);
+        rb.cap.saturating_sub(tail.wrapping_sub(head)) as u64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_available_read(ptr: *mut u8) -> u64 {
+    unsafe {
+        let rb = &*(ptr as *const NeoRingBuffer);
+        let head = rb.head.0.load(Ordering::Relaxed);
+        let tail = rb.tail.0.load(Ordering::Acquire);
+        rb.cached_tail.set(tail);
+        tail.wrapping_sub(head) as u64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_write_begin(ptr: *mut u8, max_elems: u64, out_slice_ptr: *mut u8) {
+    unsafe {
+        let rb = &*(ptr as *const NeoRingBuffer);
+        let max_n = max_elems as usize;
+        let tail = rb.tail.0.load(Ordering::Relaxed);
+        let mut head = rb.cached_head.get();
+        let mut free = rb.cap.saturating_sub(tail.wrapping_sub(head));
+        if free < max_n {
+            head = rb.head.0.load(Ordering::Acquire);
+            rb.cached_head.set(head);
+            free = rb.cap.saturating_sub(tail.wrapping_sub(head));
+        }
+        let idx = tail & rb.mask;
+        let to_end = rb.cap - idx;
+        let count = max_n.min(free).min(to_end);
+        let data_ptr = rb.buf.add(idx * rb.elem_size);
+        rb.pending_write.set(count);
+        // Write 16-byte Slice[T] = { ptr: *mut u8, len: u64 }
+        *(out_slice_ptr as *mut *mut u8) = data_ptr;
+        *(out_slice_ptr.add(8) as *mut u64) = count as u64;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_write_commit_set(ptr: *mut u8, count: u64) {
+    unsafe {
+        let rb = &*(ptr as *const NeoRingBuffer);
+        let cur = rb.pending_write.get();
+        rb.pending_write.set((count as usize).min(cur));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_write_end(ptr: *mut u8) {
+    unsafe {
+        let rb = &*(ptr as *const NeoRingBuffer);
+        let n = rb.pending_write.replace(0);
+        if n > 0 {
+            let tail = rb.tail.0.load(Ordering::Relaxed);
+            rb.tail.0.store(tail.wrapping_add(n), Ordering::Release);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_read_begin(ptr: *mut u8, max_elems: u64, out_slice_ptr: *mut u8) {
+    unsafe {
+        let rb = &*(ptr as *const NeoRingBuffer);
+        let max_n = max_elems as usize;
+        let head = rb.head.0.load(Ordering::Relaxed);
+        let mut tail = rb.cached_tail.get();
+        let mut avail = tail.wrapping_sub(head);
+        if avail < max_n {
+            tail = rb.tail.0.load(Ordering::Acquire);
+            rb.cached_tail.set(tail);
+            avail = tail.wrapping_sub(head);
+        }
+        let idx = head & rb.mask;
+        let to_end = rb.cap - idx;
+        let count = max_n.min(avail).min(to_end);
+        let data_ptr = rb.buf.add(idx * rb.elem_size);
+        rb.pending_read.set(count);
+        *(out_slice_ptr as *mut *mut u8) = data_ptr;
+        *(out_slice_ptr.add(8) as *mut u64) = count as u64;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_read_consume_set(ptr: *mut u8, count: u64) {
+    unsafe {
+        let rb = &*(ptr as *const NeoRingBuffer);
+        let cur = rb.pending_read.get();
+        rb.pending_read.set((count as usize).min(cur));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ring_read_end(ptr: *mut u8) {
+    unsafe {
+        let rb = &*(ptr as *const NeoRingBuffer);
+        let n = rb.pending_read.replace(0);
+        if n > 0 {
+            let head = rb.head.0.load(Ordering::Relaxed);
+            rb.head.0.store(head.wrapping_add(n), Ordering::Release);
+        }
+    }
+}
+
+// --- Wait-Free TripleBuffer[Vec[T]] / TripleBuffer[Table[T]] ---
+
+struct NeoTripleBuffer {
+    is_table: bool,
+    elem_size: u64,
+    slots: [NeoVec; 3],
+    refcount: AtomicU32,
+    back_idx: CachePadded<Cell<u8>>,
+    staging: CachePadded<AtomicU8>, // bits 0..2 = slot index (0..3), bit 2 (0x4) = dirty
+    front_idx: CachePadded<Cell<u8>>,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_triple_new_vec(elem_size: u64) -> *mut u8 {
+    let empty = NeoVec {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+        cap: 0,
+    };
+    let tb = Box::new(NeoTripleBuffer {
+        is_table: false,
+        elem_size,
+        slots: [
+            NeoVec { ..empty },
+            NeoVec { ..empty },
+            NeoVec { ..empty },
+        ],
+        refcount: AtomicU32::new(2), // 1 for TripleWriter, 1 for TripleReader
+        back_idx: CachePadded(Cell::new(0)),
+        staging: CachePadded(AtomicU8::new(1)),
+        front_idx: CachePadded(Cell::new(2)),
+    });
+    Box::into_raw(tb) as *mut u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_triple_new_table(t0: *mut u8, t1: *mut u8, t2: *mut u8) -> *mut u8 {
+    let tb = Box::new(NeoTripleBuffer {
+        is_table: true,
+        elem_size: 0,
+        slots: [
+            NeoVec { ptr: t0, len: 0, cap: 0 },
+            NeoVec { ptr: t1, len: 0, cap: 0 },
+            NeoVec { ptr: t2, len: 0, cap: 0 },
+        ],
+        refcount: AtomicU32::new(2),
+        back_idx: CachePadded(Cell::new(0)),
+        staging: CachePadded(AtomicU8::new(1)),
+        front_idx: CachePadded(Cell::new(2)),
+    });
+    Box::into_raw(tb) as *mut u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_triple_drop(ptr: *mut u8) {
+    if !ptr.is_null() {
+        unsafe {
+            let tb = &*(ptr as *const NeoTripleBuffer);
+            if tb.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let mut boxed = Box::from_raw(ptr as *mut NeoTripleBuffer);
+                if boxed.is_table {
+                    for slot in &mut boxed.slots {
+                        if !slot.ptr.is_null() {
+                            rt_table_drop(slot.ptr);
+                            slot.ptr = std::ptr::null_mut();
+                        }
+                    }
+                } else {
+                    let esz = boxed.elem_size;
+                    for slot in &mut boxed.slots {
+                        rt_vec_drop(slot as *mut NeoVec, esz);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_triple_back_ptr(ptr: *mut u8) -> *mut u8 {
+    unsafe {
+        let tb = &mut *(ptr as *mut NeoTripleBuffer);
+        let idx = tb.back_idx.0.get() as usize;
+        if tb.is_table {
+            tb.slots[idx].ptr
+        } else {
+            &mut tb.slots[idx] as *mut NeoVec as *mut u8
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_triple_front_ptr(ptr: *mut u8) -> *mut u8 {
+    unsafe {
+        let tb = &*(ptr as *const NeoTripleBuffer);
+        let idx = tb.front_idx.0.get() as usize;
+        if tb.is_table {
+            tb.slots[idx].ptr
+        } else {
+            &tb.slots[idx] as *const NeoVec as *mut u8
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_triple_publish(ptr: *mut u8) {
+    unsafe {
+        let tb = &*(ptr as *const NeoTripleBuffer);
+        let cur_back = tb.back_idx.0.get();
+        let prev = tb.staging.0.swap(cur_back | 0x4, Ordering::AcqRel);
+        tb.back_idx.0.set(prev & 0x3);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_triple_swap(ptr: *mut u8) -> u8 {
+    unsafe {
+        let tb = &*(ptr as *const NeoTripleBuffer);
+        if (tb.staging.0.load(Ordering::Relaxed) & 0x4) == 0 {
+            return 0;
+        }
+        let cur_front = tb.front_idx.0.get();
+        let prev = tb.staging.0.swap(cur_front, Ordering::AcqRel);
+        tb.front_idx.0.set(prev & 0x3);
+        1
     }
 }
 

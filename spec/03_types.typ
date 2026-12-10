@@ -502,7 +502,7 @@ FnParamType :
     are defined via `type Name = fn(...)`.
   - *Non-null & `Copy`:* Function pointers are `Copy`, support `==` and `!=`, and MAY be
     stored in `struct` fields, `Vec[T]`, `Map[K, V]`, `[T, N]`, `Option[T]`, and passed to
-    `spawn` or `Channel[T]`. Nullable function pointers are represented as `Option[fn(...)]`.
+    `spawn` or `RingBuffer[T]`. Nullable function pointers are represented as `Option[fn(...)]`.
   - *Obtaining & calling:* Referring to a top-level function (`f`, `pkg.f`, or `Type.method`)
     in expression position without an immediate `(` yields its function pointer value.
     Invoking a function-pointer-typed expression uses standard call syntax `cb(args...)` and

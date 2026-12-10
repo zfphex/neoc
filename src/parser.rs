@@ -2628,7 +2628,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 break;
             }
             let item_start = self.cur_span();
-            let is_mut = self.eat(TokKind::KwMut);
+            let mut is_mut = self.eat(TokKind::KwMut);
             let Some(mut expr) = self.parse_expr(0) else {
                 self.scratch.with_buf.truncate(with_mark);
                 return None;
@@ -2643,6 +2643,9 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 }
             }
             if alias.is_none() && self.eat(TokKind::KwAs) {
+                if self.eat(TokKind::KwMut) {
+                    is_mut = true;
+                }
                 let Some((a, _)) = self.expect_ident("stmt.with.modes") else {
                     self.scratch.with_buf.truncate(with_mark);
                     return None;
@@ -2757,7 +2760,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     lhs = self.arena.alloc_expr(ExprKind::Try(lhs), sp);
                     continue;
                 }
-                TokKind::KwAs => {
+                TokKind::KwAs if self.peek_at(1) != TokKind::KwMut => {
                     self.bump();
                     let kind = if self.eat(TokKind::Percent) {
                         CastKind::Wrap
@@ -2910,7 +2913,17 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             TokKind::Ident => {
                 let txt = self.cur_text();
                 if self.peek_at(1) == TokKind::LBracket
-                    && matches!(txt, "Vec" | "Map" | "Table" | "Channel" | "GpuBuffer" | "Soa")
+                    && matches!(
+                        txt,
+                        "Vec"
+                            | "Map"
+                            | "Table"
+                            | "Atomic"
+                            | "RingBuffer"
+                            | "TripleBuffer"
+                            | "GpuBuffer"
+                            | "Soa"
+                    )
                 {
                     let is_soa = txt == "Soa";
                     let tr = self.parse_type_ref()?;
