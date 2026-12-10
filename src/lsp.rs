@@ -2692,7 +2692,7 @@ fn get_completions(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
 
     const KEYWORDS: &[&str] = &[
         "fn", "struct", "enum", "flags", "view", "const", "use", "extern", "mut",
-        "own", "if", "else", "match", "loop", "in", "where", "return", "break", "continue",
+        "own", "if", "then", "else", "match", "loop", "in", "where", "return", "break", "continue",
         "defer", "with", "set", "simd", "par", "parallel", "spawn", "profile", "unsafe",
         "or_return", "or_else", "as", "from", "true", "false",
     ];
@@ -2881,6 +2881,7 @@ fn is_keyword_tok(kind: TokKind) -> bool {
             | TokKind::KwType
             | TokKind::KwExtern
             | TokKind::KwIf
+            | TokKind::KwThen
             | TokKind::KwElse
             | TokKind::KwMatch
             | TokKind::KwLoop

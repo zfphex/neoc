@@ -14,7 +14,7 @@ fn main() -> i32:
     print("Output devices (%):", devs.count())
     mut i: i64 = 0
     loop i < devs.count():
-        marker = if devs.is_default(i): "*" else: " "
+        marker = if devs.is_default(i) then "*" else " "
         print("  % %", marker, devs.name(i))
         i += 1
 
@@ -42,7 +42,7 @@ fn main() -> i32:
     mut phase: f64 = 0.0
     loop frame < total_frames:
         rem = total_frames - frame
-        n_frames = if rem < CHUNK_FRAMES: rem else: CHUNK_FRAMES
+        n_frames = if rem < CHUNK_FRAMES then rem else CHUNK_FRAMES
         n_samples = n_frames * (CHANNELS as u64)
 
         mut dst = chunk.as_mut_slice()

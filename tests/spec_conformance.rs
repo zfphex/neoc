@@ -308,9 +308,9 @@ flags Perm: u16:
 
 fn main() -> i32:
     p = Perm.Read | Perm.Exec
-    has_r = if p.has(Perm.Read): 10 else: 0
-    has_w = if p.has(Perm.Write): 100 else: 0
-    nz = if (p & Perm.Exec) != 0: 5 else: 0
+    has_r = if p.has(Perm.Read) then 10 else 0
+    has_w = if p.has(Perm.Write) then 100 else 0
+    nz = if (p & Perm.Exec) != 0 then 5 else 0
     return (p.bits() as i32) + (Perm.ReadWrite as i32) + has_r + has_w + nz
 "#;
     // p = 1 | 4 = 5; ReadWrite = 3; has_r = 10; has_w = 0; nz = 5 -> 23
@@ -545,7 +545,7 @@ fn main() -> i32:
     with r.checkpoint():
         sum += 1
 
-    bonus = if has8: 5 else: 0
+    bonus = if has8 then 5 else 0
     return sum + popped + got + mlen + bonus
 "#;
     // sub = [20, 30] -> sum = 50; popped = 40; got = 100; mlen = 1; Region +1 -> sum=51; bonus=5 => 197
@@ -583,7 +583,7 @@ fn main() -> i32:
     c = (a + b) * 2.0
     same = (c == Vec4(22.0, 44.0, 66.0, 88.0)).all()
     diff = (c != a).any()
-    ok = if same && diff: 1 else: 0
+    ok = if same && diff then 1 else 0
     return (c.x + c.y + c.z + c.w) as i32 + ok
 "#;
     // 22+44+66+88 = 220 + 1 = 221
@@ -999,7 +999,7 @@ fn phase6_reflection_profiling_ffi_packages_and_aot() {
 fn main() -> i32:
     s, c = sincos(0.0)
     t = clock_cycles()
-    ok = if t > 0: 1 else: 0
+    ok = if t > 0 then 1 else 0
     return (s * 100.0 + c * 100.0) as i32 + ok
 "#;
     assert_eq!(run_jit_i32(sc_src, CompileOptions::default()).unwrap(), 101);
@@ -1461,7 +1461,7 @@ fn main() -> i32:
         h = neowin_native_handle(0)
         k = neowin_key_state(0, 0x1B, 0)
         t = neowin_clock_us()
-    return (h as i32) + k + (if t >= 0: 11 else: 0)
+    return (h as i32) + k + (if t >= 0 then 11 else 0)
 "#;
         let res = run_jit_i32(
             null_handle_src,
@@ -2464,7 +2464,7 @@ fn main() -> i32:
     # c2 = (3, 2, 1, 4)
     c.bgra = c
     # c is now (3, 2, 1, 4)
-    swiz_ok = if (c == c2).all() && (c.rrrr == Color(3.0)).all(): 10 else: 0
+    swiz_ok = if (c == c2).all() && (c.rrrr == Color(3.0)).all() then 10 else 0
 
     # Integer @simd saturating & wrapping arithmetic (`Rgba8`)
     p1 = Rgba8(200, 10, 50, 255)
@@ -2475,7 +2475,7 @@ fn main() -> i32:
     # (100, 0, 0, 245)
     pwrap = p1 +% p2
     # (44, 30, 150, 9)
-    rgba_ok = if (psat == Rgba8(255, 30, 150, 255)).all() && (psub == Rgba8(100, 0, 0, 245)).all() && pwrap.r == 44: 100 else: 0
+    rgba_ok = if (psat == Rgba8(255, 30, 150, 255)).all() && (psub == Rgba8(100, 0, 0, 245)).all() && pwrap.r == 44 then 100 else 0
 
     # `@op` overloading: Mat4 * Color, Mat4 * Mat4, Duration + Duration, -Duration, +=
     id = Mat4(
@@ -2578,7 +2578,7 @@ fn test_scalars() -> i32:
     mut scw = Score(250)
     scw +=% Score(20)
 
-    return if w8 == 14 && s8 == 255 && sub8 == 0 && (sc as u8) == 255 && (scw as u8) == 14: 1 else: 0
+    return if w8 == 14 && s8 == 255 && sub8 == 0 && (sc as u8) == 255 && (scw as u8) == 14 then 1 else 0
 
 fn test_simd_loops() -> i32:
     # Vectorized `simd loop` over `[u8]` (19 elements = 16-lane NEON/SSE2 + 3 scalar tail)
@@ -2598,9 +2598,9 @@ fn test_simd_loops() -> i32:
     s_px: [Rgba8, 5] = [p_s, p_s, p_s, p_s, p_s]
     blend_rgba(d_px.as_slice(), s_px.as_slice())
 
-    ok_b = if d_bytes[0] == 255 && d_bytes[18] == 255: 10 else: 0
-    ok_a = if d_audio[0] == 32767 && d_audio[9] == 32767: 100 else: 0
-    ok_p = if (d_px[0] == Rgba8(255, 30, 255, 255)).all() && (d_px[4] == Rgba8(255, 30, 255, 255)).all(): 1000 else: 0
+    ok_b = if d_bytes[0] == 255 && d_bytes[18] == 255 then 10 else 0
+    ok_a = if d_audio[0] == 32767 && d_audio[9] == 32767 then 100 else 0
+    ok_p = if (d_px[0] == Rgba8(255, 30, 255, 255)).all() && (d_px[4] == Rgba8(255, 30, 255, 255)).all() then 1000 else 0
     return ok_b + ok_a + ok_p
 
 fn main() -> i32:
@@ -2708,14 +2708,14 @@ fn main() -> i32:
     # Negative upper bound `0..-5` must be a no-op (not trap!)
     mut arr: [i32, 4] = [1, 2, 3, 4]
     neg_range_noop(arr.as_slice(), -5)
-    neg_ok = if arr[0] == 1 && arr[3] == 4: 10 else: 0
+    neg_ok = if arr[0] == 1 && arr[3] == 4 then 10 else 0
 
     # High V128 register pressure (exercises V128 spilling/reloading on AArch64 & x86-64)
     mut hp_a: [f32, 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
     hp_b: [f32, 5] = [1.0, 1.0, 1.0, 1.0, 1.0]
     high_pressure(hp_a.as_slice(), hp_b.as_slice())
     # For a=1,b=1: v18 - v17 = v11 = 37; + v0(2) + v1(3) = 42!
-    hp_ok = if (hp_a[0] as i32) == 42: 100 else: 0
+    hp_ok = if (hp_a[0] as i32) == 42 then 100 else 0
 
     # 39 + 15 + 10 + 100 = 164
     return sum64 + sum_cast + neg_ok + hp_ok
@@ -2738,7 +2738,7 @@ view SimView:
 fn step_physics(v: SimView, dt: f32, limit: f32):
     simd loop i in v.rows where v.active[i] && v.vx[i] > 0.0:
         dx = v.vx[i] * dt
-        clamped = if dx > limit: limit else: dx
+        clamped = if dx > limit then limit else dx
         v.x[i] += clamped
 
 fn main() -> i32:
@@ -3618,7 +3618,7 @@ fn main() -> i32:
     x: f32 = 4.0
     a = 8.0 / x
     b = max(1.0, x)
-    c = if x > 0.0: 3.0 else: x
+    c = if x > 0.0 then 3.0 else x
     d = sqrt(x)
     s, co = x.sincos()
     total_f: f32 = a + b + c + d + (s * s + co * co)
@@ -5137,17 +5137,19 @@ fn test_unsafe_expr_and_uninit() {
     let mut native_opts = CompileOptions::default();
     native_opts.profile = CompileProfile::Native;
 
-    // 1. `unsafe: uninit()` for fixed-size array and Copy struct (zero-cost stack slot).
+    // 1. `unsafe:` block with `uninit()` for fixed-size array and Copy struct (zero-cost stack slot).
     let src = r#"
 struct Pair:
     a: i32
     b: i32
 
 fn main() -> i32:
-    mut buf: [i32, 8] = unsafe: uninit()
+    mut buf: [i32, 8] = unsafe:
+        uninit()
     loop i in 0..8:
         buf[i] = i * 3
-    mut p: Pair = unsafe: uninit()
+    mut p: Pair = unsafe:
+        uninit()
     p.a = buf[4]
     p.b = buf[7]
     # Also test multi-line `unsafe:` block expression
@@ -5166,16 +5168,29 @@ fn main() -> i32:
         CompileProfile::Native,
     );
 
+    // 2b. Inline `unsafe:` is rejected (must be an indented block).
+    expect_error_rule_with_profile(
+        "fn main() -> i32:\n    mut buf: [i32, 4] = unsafe: uninit()\n    return 0\n",
+        "ffi.ptr.quarantine",
+        CompileProfile::Native,
+    );
+
+    // 2c. Old inline `if cond: a else: b` is rejected in favor of `if cond then a else b`.
+    expect_error_rule(
+        "fn main() -> i32:\n    x = if true: 1 else: 2\n    return x\n",
+        "expr.control.value",
+    );
+
     // 3. `uninit()` on non-Copy / affine type is rejected.
     expect_error_rule_with_profile(
-        "fn main() -> i32:\n    mut v: Vec[i32] = unsafe: uninit()\n    return 0\n",
+        "fn main() -> i32:\n    mut v: Vec[i32] = unsafe:\n        uninit()\n    return 0\n",
         "ffi.ptr.quarantine",
         CompileProfile::Native,
     );
 
     // 4. `unsafe:` expression is forbidden in `sandbox` profile.
     expect_error_rule_with_profile(
-        "fn main() -> i32:\n    mut buf: [i32, 4] = unsafe: uninit()\n    return 0\n",
+        "fn main() -> i32:\n    mut buf: [i32, 4] = unsafe:\n        uninit()\n    return 0\n",
         "ffi.profiles",
         CompileProfile::Sandbox,
     );
@@ -5261,7 +5276,7 @@ fn calc(x: i32) -> i32:
     set:
         double: bool = false
         add_ten: bool = false
-    mut v = if double: x * 2 else: x
+    mut v = if double then x * 2 else x
     if add_ten:
         v += 10
     return v
@@ -5599,7 +5614,7 @@ fn main() -> i32:
 
     (packed, pcnt) = chunk.compact(is_star)
     # packed[0] = 42, packed[3] = 42, pcnt = 4
-    any_ok = if is_star.any() && !is_star.all(): 1 else: 0
+    any_ok = if is_star.any() && !is_star.all() then 1 else 0
     return cnt + idx_sum + (blended[0] as i32) + (blended[1] as i32) + (packed[0] as i32) + (pcnt as i32) + any_ok
 "#;
     // 4 + 25 + 10 + 99 + 42 + 4 + 1 = 185

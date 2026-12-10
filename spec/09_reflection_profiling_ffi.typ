@@ -188,10 +188,10 @@ UnsafeStmt :
     `str.as_ptr()`, bridging a raw FFI buffer into a lexically scoped, bounds-checked
     slice via `slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]` /
     `slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]`, or allocating
-    uninitialized `Copy` storage via the target-typed `uninit()` intrinsic (e.g.,
-    `mut buf: [i32, 64] = unsafe: uninit()`) MUST occur inside an `unsafe:` block or
-    expression. `uninit()` is restricted to `Copy` types (rejected on affine or `@drop`
-    types) and emits no zero-initialization writes for stack aggregates.
+    uninitialized `Copy` storage via the target-typed `uninit()` intrinsic MUST occur
+    inside an indented `unsafe:` block. `uninit()` is restricted to `Copy` types (rejected
+    on affine or `@drop` types) and emits no zero-initialization writes for stack
+    aggregates.
   - Idiomatic native libraries quarantine all `extern:` and `unsafe:` code inside a small
     wrapper module exposing safe `@drop` structs and bounded slices so application and UI
     code remains 100% safe and portable to the `sandbox` profile.

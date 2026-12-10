@@ -37,7 +37,7 @@ fn play_chord() -> i32:
     mut frame: u64 = 0
     loop frame < total_frames:
         rem = total_frames - frame
-        n_frames = if rem < chunk_frames: rem else: chunk_frames
+        n_frames = if rem < chunk_frames then rem else chunk_frames
         n_samples = n_frames * (ch as u64)
 
         mut dst = buf.as_mut_slice()

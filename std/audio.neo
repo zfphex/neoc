@@ -126,7 +126,7 @@ fn flush(out: AudioOutput):
 
 fn set_paused(out: AudioOutput, paused: bool):
     unsafe:
-        neoaudio_set_paused(out.handle, if paused: 1 else: 0)
+        neoaudio_set_paused(out.handle, if paused then 1 else 0)
 
 fn is_paused(out: AudioOutput) -> bool:
     unsafe:

@@ -25,7 +25,7 @@ fn parse_i32(s: str) -> Result[i32, ParseError]:
         i = 1
     if i == s.len:
         return Result.Err(ParseError.Invalid)
-    limit: i64 = if neg: 2147483648 else: 2147483647
+    limit: i64 = if neg then 2147483648 else 2147483647
     mut v: i64 = 0
     loop i < s.len:
         c = s[i]
@@ -35,7 +35,7 @@ fn parse_i32(s: str) -> Result[i32, ParseError]:
         if v > limit:
             return Result.Err(ParseError.Overflow)
         i += 1
-    return Result.Ok((if neg: -v else: v) as i32)
+    return Result.Ok((if neg then -v else v) as i32)
 
 fn parse_f32(s: str) -> Result[f32, ParseError]:
     if s.len == 0:
@@ -65,4 +65,4 @@ fn parse_f32(s: str) -> Result[f32, ParseError]:
     if digits == 0 || i != s.len:
         return Result.Err(ParseError.Invalid)
     res = whole + frac / div
-    return Result.Ok((if neg: -res else: res) as f32)
+    return Result.Ok((if neg then -res else res) as f32)

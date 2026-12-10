@@ -1842,7 +1842,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         Some(range)
     }
 
-    fn parse_inline_or_block(&mut self) -> Option<IdRange> {
+    fn parse_if_block_or_diverge(&mut self) -> Option<IdRange> {
         if self.peek() == TokKind::Newline {
             self.parse_block()
         } else if matches!(
@@ -1852,10 +1852,12 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             let st = self.parse_stmt()?;
             Some(self.arena.push_stmt_ids(&[st]))
         } else {
-            let expr = self.parse_expr(0)?;
-            let sp = self.arena.expr(expr).span;
-            let st = self.arena.alloc_stmt(StmtKind::Expr(expr), sp);
-            Some(self.arena.push_stmt_ids(&[st]))
+            self.diags.error(
+                self.cur_span(),
+                "expr.control.value",
+                "inline `if` expressions use `if cond then a else b`; `:` starts an indented block",
+            );
+            None
         }
     }
 
@@ -1929,7 +1931,15 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             TokKind::KwUnsafe => {
                 self.bump();
                 self.expect(TokKind::Colon, "ffi.ptr.quarantine")?;
-                let body = self.parse_match_arm_body()?;
+                if self.peek() != TokKind::Newline {
+                    self.diags.error(
+                        self.cur_span(),
+                        "ffi.ptr.quarantine",
+                        "inline `unsafe:` is not supported; use an indented `unsafe:` block",
+                    );
+                    return None;
+                }
+                let body = self.parse_block()?;
                 let end = self.cur_span();
                 Some(
                     self.arena
@@ -3149,14 +3159,19 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
 
     fn parse_if_expr(&mut self) -> Option<ExprId> {
         let start = self.expect(TokKind::KwIf, "expr.control.value")?;
-        // Detect `if Pattern in Expr:` vs `if Cond:`
+        // Detect `if Pattern in Expr:` / `if Pattern in Expr then ... else ...`
         if self.looks_like_if_let() {
             let pat = self.parse_pat()?;
             self.expect(TokKind::KwIn, "expr.if-let.handles")?;
             let scrutinee = self.parse_expr(0)?;
-            self.expect(TokKind::Colon, "expr.control.value")?;
-            let then_stmts = self.parse_inline_or_block()?;
-            let else_stmts = self.parse_optional_else()?;
+            let (then_stmts, else_stmts) = if self.eat(TokKind::KwThen) {
+                self.parse_inline_if_branches()?
+            } else {
+                self.expect(TokKind::Colon, "expr.control.value")?;
+                let then_stmts = self.parse_if_block_or_diverge()?;
+                let else_stmts = self.parse_optional_else()?;
+                (then_stmts, else_stmts)
+            };
             let end = self.cur_span();
             return Some(self.arena.alloc_expr(
                 ExprKind::IfLet {
@@ -3170,9 +3185,14 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         }
 
         let cond = self.parse_expr(0)?;
-        self.expect(TokKind::Colon, "expr.control.value")?;
-        let then_stmts = self.parse_inline_or_block()?;
-        let else_stmts = self.parse_optional_else()?;
+        let (then_stmts, else_stmts) = if self.eat(TokKind::KwThen) {
+            self.parse_inline_if_branches()?
+        } else {
+            self.expect(TokKind::Colon, "expr.control.value")?;
+            let then_stmts = self.parse_if_block_or_diverge()?;
+            let else_stmts = self.parse_optional_else()?;
+            (then_stmts, else_stmts)
+        };
         let end = self.cur_span();
         Some(self.arena.alloc_expr(
             ExprKind::If {
@@ -3182,6 +3202,27 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             },
             start.merge(end),
         ))
+    }
+
+    fn parse_inline_if_branches(&mut self) -> Option<(IdRange, IdRange)> {
+        let then_expr = self.parse_expr(0)?;
+        let then_sp = self.arena.expr(then_expr).span;
+        let then_st = self.arena.alloc_stmt(StmtKind::Expr(then_expr), then_sp);
+        let then_stmts = self.arena.push_stmt_ids(&[then_st]);
+
+        self.expect(TokKind::KwElse, "expr.control.value")?;
+        let else_stmts = if self.peek() == TokKind::KwIf {
+            let nested = self.parse_if_expr()?;
+            let sp = self.arena.expr(nested).span;
+            let st = self.arena.alloc_stmt(StmtKind::Expr(nested), sp);
+            self.arena.push_stmt_ids(&[st])
+        } else {
+            let else_expr = self.parse_expr(0)?;
+            let sp = self.arena.expr(else_expr).span;
+            let st = self.arena.alloc_stmt(StmtKind::Expr(else_expr), sp);
+            self.arena.push_stmt_ids(&[st])
+        };
+        Some((then_stmts, else_stmts))
     }
 
     fn parse_optional_else(&mut self) -> Option<IdRange> {
@@ -3195,7 +3236,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 return Some(self.arena.push_stmt_ids(&[st]));
             }
             self.expect(TokKind::Colon, "expr.control.value")?;
-            return self.parse_inline_or_block();
+            return self.parse_block();
         }
         self.pos = saved;
         Some(IdRange::EMPTY)
@@ -3209,7 +3250,11 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 TokKind::LParen | TokKind::LBracket => depth += 1,
                 TokKind::RParen | TokKind::RBracket => depth -= 1,
                 TokKind::KwIn if depth == 0 => return true,
-                TokKind::Colon | TokKind::Newline | TokKind::Eof if depth == 0 => return false,
+                TokKind::Colon | TokKind::KwThen | TokKind::Newline | TokKind::Eof
+                    if depth == 0 =>
+                {
+                    return false
+                }
                 _ => {}
             }
             i += 1;
@@ -3220,7 +3265,15 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     fn parse_unsafe_expr(&mut self) -> Option<ExprId> {
         let start = self.expect(TokKind::KwUnsafe, "ffi.ptr.quarantine")?;
         self.expect(TokKind::Colon, "ffi.ptr.quarantine")?;
-        let body = self.parse_inline_or_block()?;
+        if self.peek() != TokKind::Newline {
+            self.diags.error(
+                self.cur_span(),
+                "ffi.ptr.quarantine",
+                "inline `unsafe:` is not supported; use an indented `unsafe:` block",
+            );
+            return None;
+        }
+        let body = self.parse_block()?;
         let end = self.cur_span();
         Some(
             self.arena

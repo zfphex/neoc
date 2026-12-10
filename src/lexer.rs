@@ -37,6 +37,7 @@ pub enum TokKind {
 
     // Keywords: Control Flow
     KwIf,
+    KwThen,
     KwElse,
     KwMatch,
     KwLoop,
@@ -154,6 +155,7 @@ impl TokKind {
             TokKind::KwView => "keyword `view`",
             TokKind::KwExtern => "keyword `extern`",
             TokKind::KwIf => "keyword `if`",
+            TokKind::KwThen => "keyword `then`",
             TokKind::KwElse => "keyword `else`",
             TokKind::KwMatch => "keyword `match`",
             TokKind::KwLoop => "keyword `loop`",
@@ -898,6 +900,7 @@ fn classify_ident(w: &[u8]) -> TokKind {
             _ => TokKind::Ident,
         },
         4 => match w {
+            b"then" => TokKind::KwThen,
             b"else" => TokKind::KwElse,
             b"loop" => TokKind::KwLoop,
             b"simd" => TokKind::KwSimd,

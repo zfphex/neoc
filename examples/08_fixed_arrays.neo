@@ -19,7 +19,8 @@ fn main() -> i32:
     assert(sum(a[1..4]) == 9)       # sub-slicing
 
     # Uninitialized stack array (native profile, zero-cost before fill)
-    mut buf: [i32, 4] = unsafe: uninit()
+    mut buf: [i32, 4] = unsafe:
+        uninit()
     loop i in 0..buf.len:
         buf[i] = (i + 1) as i32
     assert(sum(buf) == 10)

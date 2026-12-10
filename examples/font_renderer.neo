@@ -97,12 +97,12 @@ struct FontRenderer:
 @inline
 fn floor_i32(x: f32) -> i32:
     i = x as i32
-    return if (i as f32) > x: i - 1 else: i
+    return if (i as f32) > x then i - 1 else i
 
 @inline
 fn ceil_i32(x: f32) -> i32:
     i = x as i32
-    return if (i as f32) < x: i + 1 else: i
+    return if (i as f32) < x then i + 1 else i
 
 # ------------------------------------------------------------------------------
 # 1. SIMD Utility & Rasterization Kernels
@@ -575,11 +575,12 @@ fn glyph_cache_key(gid: u32, size_q: u32, phase: i32) -> u64:
 fn cache_lookup(r: FontRenderer, key: u64) -> i32:
     mut slot = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 52) & CACHE_MASK
     loop step in 0..CACHE_CAP:
-        k = unsafe: r.cache_keys.get_unchecked(slot as i32)
-        if k == key:
-            return unsafe: r.cache_vals.get_unchecked(slot as i32)
-        if k == 0:
-            return -1
+        unsafe:
+            k = r.cache_keys.get_unchecked(slot as i32)
+            if k == key:
+                return r.cache_vals.get_unchecked(slot as i32)
+            if k == 0:
+                return -1
         slot = (slot + 1) & CACHE_MASK
     return -1
 
@@ -777,16 +778,16 @@ fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, pha
         dx_dy = (x1 - x0) / (y1 - y0)
         loop row in row0..(row1 + 1):
             rf = row as f32
-            sy0 = if y0 > rf: y0 else: rf
-            sy1 = if y1 < rf + 1.0: y1 else: rf + 1.0
+            sy0 = if y0 > rf then y0 else rf
+            sy1 = if y1 < rf + 1.0 then y1 else rf + 1.0
             dy = sy1 - sy0
             if dy <= 0.0:
                 continue
             sdy = dy * dir
             ex0 = x0 + (sy0 - y0) * dx_dy
             ex1 = x0 + (sy1 - y0) * dx_dy
-            lx = if ex0 < ex1: ex0 else: ex1
-            rx = if ex0 > ex1: ex0 else: ex1
+            lx = if ex0 < ex1 then ex0 else ex1
+            rx = if ex0 > ex1 then ex0 else ex1
             c0 = floor_i32(lx)
             c1 = floor_i32(rx)
             r_base = row * row_stride + SUBPIXEL_PAD
@@ -803,8 +804,8 @@ fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, pha
                 inv_span = 1.0 / (rx - lx)
                 loop c in c0..(c1 + 1):
                     cf = c as f32
-                    cx0 = if lx > cf: lx else: cf
-                    cx1 = if rx < cf + 1.0: rx else: cf + 1.0
+                    cx0 = if lx > cf then lx else cf
+                    cx1 = if rx < cf + 1.0 then rx else cf + 1.0
                     sub_sdy = sdy * ((cx1 - cx0) * inv_span)
                     if c < 0:
                         r.deltas[r_base] = r.deltas[r_base] + sub_sdy
@@ -918,7 +919,8 @@ fn font_measure_width(r: FontRenderer, text: str, px_size: f32) -> f32:
         mut ch = text[i] as i32
         mut gid: u32 = 0
         if ch < 128:
-            gid = unsafe: r.ascii_gid.get_unchecked(ch)
+            unsafe:
+                gid = r.ascii_gid.get_unchecked(ch)
             i = i +% 1
         else:
             cp, next_i = utf8_decode_multibyte(text, i, tlen)
@@ -926,14 +928,16 @@ fn font_measure_width(r: FontRenderer, text: str, px_size: f32) -> f32:
             i = next_i
             gid = font_glyph_id(r.font, cp)
         if has_kern && prev_gid != 0 && gid != 0:
-            kern = unsafe: if prev_ch >= 0 && prev_ch < 128 && ch < 128:
-                r.ascii_kern.get_unchecked((prev_ch << 7) | ch)
+            kern = if prev_ch >= 0 && prev_ch < 128 && ch < 128:
+                unsafe:
+                    r.ascii_kern.get_unchecked((prev_ch << 7) | ch)
             else:
                 font_kerning(r.font, prev_gid, gid)
             if kern != 0:
                 pen_x += (kern as f32) * scale
-        adv = unsafe: if ch < 128:
-            r.ascii_adv.get_unchecked(ch)
+        adv = if ch < 128:
+            unsafe:
+                r.ascii_adv.get_unchecked(ch)
         else:
             font_glyph_metrics(r.font, gid).advance
         pen_x += (adv as f32) * scale
@@ -956,7 +960,8 @@ fn font_push_text(mut r: FontRenderer, text: str, x: f32, baseline_y: f32, px_si
         mut ch = text[i] as i32
         mut gid: u32 = 0
         if ch < 128:
-            gid = unsafe: r.ascii_gid.get_unchecked(ch)
+            unsafe:
+                gid = r.ascii_gid.get_unchecked(ch)
             i = i +% 1
         else:
             cp, next_i = utf8_decode_multibyte(text, i, tlen)

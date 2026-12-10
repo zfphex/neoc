@@ -7723,13 +7723,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 self.unsafe_depth += 1;
-                let block_ty = self.check_block(*body, None);
+                let block_ty = self.check_block(*body, expected_tail);
                 self.unsafe_depth -= 1;
-                if block_ty == TypeId::NEVER {
-                    TypeId::NEVER
-                } else {
-                    TypeId::VOID
-                }
+                block_ty
             }
             StmtKind::Profile { body, .. } => {
                 let block_ty = self.check_block(*body, None);

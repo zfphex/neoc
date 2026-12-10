@@ -197,7 +197,7 @@ fn draw_icon_in(mut ui: Ui, kind: i32, r: Rect, fill: u32):
 fn icon(mut ui: Ui, kind: i32) -> State:
     set ..BoxProps(wh: 32, pad: 4, rad: 8, hover: ROW_HOVER, fg: TEXT_TERTIARY, ..default) as style
     st = ui.rect().style(style)
-    fg = if style.is_selected && color_alpha(style.selected_fg) > 0: style.selected_fg else: style.fg
+    fg = if style.is_selected && color_alpha(style.selected_fg) > 0 then style.selected_fg else style.fg
     draw_icon_in(ui, kind, st.inner, fg)
     return st
 
@@ -226,7 +226,7 @@ struct RawSong:
     duration: f32 = 0.0
 
 fn str_cmp_ci(a: str, b: str) -> i32:
-    n = if a.len < b.len: a.len as i32 else: b.len as i32
+    n = if a.len < b.len then a.len as i32 else b.len as i32
     loop i in 0..n:
         mut ca = a[i]
         mut cb = b[i]
@@ -270,7 +270,7 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
         gain_s, r7 = r6.split_once("\t") or_else ("", "")
         year, dur = r7.split_once("\t") or_else (r7, "")
         parsed_gain = parse_f32(gain_s) or_else 1.0
-        gain = if parsed_gain > 0.0: parsed_gain else: 1.0
+        gain = if parsed_gain > 0.0 then parsed_gain else 1.0
         raw.push(RawSong(
             title: title, album: album, artist: artist,
             disc: parse_i32(disc) or_else 0, track: parse_i32(track) or_else 0,
@@ -309,7 +309,7 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
                 hrs = dur_s / 3600
                 mins = (dur_s % 3600) / 60
                 secs = dur_s % 60
-                dstr = if hrs > 0: arena.format("%02:%02:%02", hrs, mins, secs) else: arena.format("%02:%02", mins, secs)
+                dstr = if hrs > 0 then arena.format("%02:%02:%02", hrs, mins, secs) else arena.format("%02:%02", mins, secs)
                 songs.push(Song(
                     artist_idx: a_idx, album_idx: alb_idx,
                     track_str: arena.format("%02", rs.track),
@@ -322,8 +322,8 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
                 k += 1
 
             sc = (songs.count as i32) - alb_songs
-            tword = if sc > 1: "tracks" else: "track"
-            meta = if year > 0: arena.format("% · % %", year, sc, tword) else: arena.format("% %", sc, tword)
+            tword = if sc > 1 then "tracks" else "track"
+            meta = if year > 0 then arena.format("% · % %", year, sc, tword) else arena.format("% %", sc, tword)
             albums.push(Album(title: album_title, meta: meta, art_color: bg, art_accent: acc, song_start: alb_songs, song_count: sc))
             j = k
 
@@ -467,7 +467,7 @@ fn queue_next(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
     if app.shuffle && app.queue_len > 1:
         app.rng_state = app.rng_state * 1664525 + 1013904223
         pick = ((app.rng_state >> 8) as i32).abs() % (app.queue_len - 1)
-        next_idx = if pick >= app.queue_playing_idx: pick + 1 else: pick
+        next_idx = if pick >= app.queue_playing_idx then pick + 1 else pick
     app.queue_playing_idx = next_idx
     start_song(app, songs, queue[next_idx])
 
@@ -587,8 +587,8 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                     Mode.Playlist: "3"
                     Mode.Settings: "4"
                 with ui.flow_right().style(nav_row).is_selected(sel):
-                    ui.text(label).font_size(16.0).fg(if sel: TEXT else: TEXT_TERTIARY)
-                    ui.text(num).font_size(16.0).fg(if sel: TEXT_MUTED else: TEXT_FAINT).fillw().content_right()
+                    ui.text(label).font_size(16.0).fg(if sel then TEXT else TEXT_TERTIARY)
+                    ui.text(num).font_size(16.0).fg(if sel then TEXT_MUTED else TEXT_FAINT).fillw().content_right()
                 if ui.last.clicked:
                     app.selected_mode = m
             ui.gap(8)
@@ -634,7 +634,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
             pct = ((raw_pct - 0.03) / 0.90).clamp(0.0, 1.0)
             scroll_jump(app.artist_scroll, pct * max_artist_scroll)
 
-        fade = ui.animate_f32(ANIM_ALPHA_FADE, if ui.hovered(alpha_r): 1.0 else: 0.0, 0.15, Ease.InOutSine)
+        fade = ui.animate_f32(ANIM_ALPHA_FADE, if ui.hovered(alpha_r) then 1.0 else 0.0, 0.15, Ease.InOutSine)
         if fade > 0.005:
             my = ui.mouse_y as i32
             g0 = rgba(155, 132, 217, 0)
@@ -652,7 +652,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
             alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
             loop k in 0..26:
                 ch_b = alphabet[k]
-                col = if ch_b == cur_letter_b: ACCENT else: TEXT_TERTIARY
+                col = if ch_b == cur_letter_b then ACCENT else TEXT_TERTIARY
                 ltr_s = alphabet[(k as u64)..((k + 1) as u64)]
                 ui.text(ltr_s).h(step).font_size(10.0).fg(col)
 
@@ -716,8 +716,8 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                                     .selected(ROW_SELECTED)
                                     .is_selected(is_play || is_sel)
                                     .children_center():
-                                    ui.text(songs.track_str[sid]).font_size(16.0).fg(if is_play: ACCENT else: TEXT_MUTED)
-                                    ui.text(songs.title[sid]).font_size(16.0).fg(if is_play: TEXT else: TEXT_SECONDARY)
+                                    ui.text(songs.track_str[sid]).font_size(16.0).fg(if is_play then ACCENT else TEXT_MUTED)
+                                    ui.text(songs.title[sid]).font_size(16.0).fg(if is_play then TEXT else TEXT_SECONDARY)
                                     ui.text(songs.dur_str[sid]).font_size(16.0).fg(TEXT_MUTED).fillw().content_right()
                                 if ui.last.double_clicked:
                                     track_clicked = true
@@ -812,7 +812,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                 is_play = app.queue_playing_idx == i && app.has_playing_song && app.playing_song == sid
                 is_sel = app.has_selected_song && app.selected_song == sid
                 is_drag = app.is_dragging && app.drag_idx == i
-                slot = ui.animate_f32(ANIM_QUEUE_BASE + (sid as u64), if is_drag: carried else: (i as f32), if is_drag: 0.0 else: 0.18, Ease.OutCubic)
+                slot = ui.animate_f32(ANIM_QUEUE_BASE + (sid as u64), if is_drag then carried else (i as f32), if is_drag then 0.0 else 0.18, Ease.OutCubic)
                 ry_f = list_y + slot * row_step_f - scroll_off
                 ry = round_i32(ry_f)
                 if !is_drag && (ry + ROW_HEIGHT <= list_y0_i || ry >= list_y1_i):
@@ -829,15 +829,15 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                         .bg(GRAY_900):
                         ui.gap(0)
 
-                row_depth: u8 = if is_drag: 1 else: 0
+                row_depth: u8 = if is_drag then 1 else 0
                 with ui.flow_right()
                     .y(ry)
                     .fillw()
                     .h(ROW_HEIGHT)
                     .depth(row_depth)
                     .children_center():
-                    row_bg: u32 = if is_drag: GRAY_850 else: 0
-                    row_hov: u32 = if app.is_dragging: 0 else: ROW_HOVER
+                    row_bg: u32 = if is_drag then GRAY_850 else 0
+                    row_hov: u32 = if app.is_dragging then 0 else ROW_HOVER
                     with ui.flow_right()
                         .rad(8)
                         .gap(12)
@@ -849,7 +849,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                         .selected(ROW_SELECTED)
                         .is_selected(!is_drag && (is_play || is_sel))
                         .children_center():
-                        ui.text(songs.track_str[sid]).w(20).fg(if is_play: ACCENT else: TEXT_FAINT)
+                        ui.text(songs.track_str[sid]).w(20).fg(if is_play then ACCENT else TEXT_FAINT)
                         artwork(ui, 36, 4, songs.art_color[sid], songs.art_accent[sid])
                         title_r, meta_r, _ = split_hs3(ui.current_frame_bounds(), 0.48, 0.38, 0.14)
                         ui.text(songs.title[sid]).w(title_r.w).fg(TEXT).clip()
@@ -911,11 +911,11 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
             .gap(10)
             .children_center()
             .clip():
-            if icon(ui, Icon.Shuffle as i32).fg(if app.shuffle: ACCENT else: TEXT_TERTIARY).clicked:
+            if icon(ui, Icon.Shuffle as i32).fg(if app.shuffle then ACCENT else TEXT_TERTIARY).clicked:
                 app.shuffle = !app.shuffle
             if icon(ui, Icon.Rewind as i32).clicked:
                 queue_prev(app, queue, songs)
-            play_kind = if app.playing: Icon.Pause as i32 else: Icon.Play as i32
+            play_kind = if app.playing then Icon.Pause as i32 else Icon.Play as i32
             if icon(ui, play_kind)
                 .bg(TEXT)
                 .hover(PLAY_HOVER)
@@ -926,7 +926,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
                 toggle_playback(app, songs)
             if icon(ui, Icon.Forward as i32).clicked:
                 queue_next(app, queue, songs)
-            if icon(ui, Icon.Repeat as i32).fg(if app.repeat: ACCENT else: TEXT_TERTIARY).clicked:
+            if icon(ui, Icon.Repeat as i32).fg(if app.repeat then ACCENT else TEXT_TERTIARY).clicked:
                 app.repeat = !app.repeat
 
         with ui.flow_right()
@@ -950,7 +950,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
                 ui.text(songs.dur_str[app.playing_song]).w(36).font_size(13.0).fg(TEXT_MUTED)
             else:
                 ui.text("00:00").w(36).font_size(13.0).fg(TEXT_MUTED)
-            ratio = if app.duration > 0.0: (app.elapsed / app.duration).clamp(0.0, 1.0) else: 0.0
+            ratio = if app.duration > 0.0 then (app.elapsed / app.duration).clamp(0.0, 1.0) else 0.0
             if ratio > 0.0:
                 paint_rect(ui, track.bounds.with_w(((track.bounds.w as f32) * ratio) as i32)).bg(ACCENT).rad(2)
 
@@ -973,7 +973,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
                 app.unmute_volume = app.volume
                 set_app_volume(app, 0)
             else:
-                set_app_volume(app, if app.unmute_volume > 0: app.unmute_volume else: 72)
+                set_app_volume(app, if app.unmute_volume > 0 then app.unmute_volume else 72)
 
 fn draw_placeholder_page(mut ui: Ui, title: str, bounds: Rect):
     with ui.flow_down().bounds(bounds).padlr(36).padtb(12):
@@ -1022,17 +1022,17 @@ fn draw_settings_page(mut ui: Ui, bounds: Rect):
         ui.text("Blending & Contrast").fg(TEXT_SECONDARY)
         with ui.flow_right().gap(8):
             g_on = ui.font_config.gamma_correct
-            if ui.text(if g_on: "Gamma: Linear 2.0" else: "Gamma: Naive sRGB")
+            if ui.text(if g_on then "Gamma: Linear 2.0" else "Gamma: Naive sRGB")
                 .style(pill)
                 .is_selected(g_on)
                 .clicked:
                 ui.set_gamma_correct(!g_on)
             c_on = ui.font_config.contrast > 0.05
-            if ui.text(if c_on: "Stem Contrast: On" else: "Stem Contrast: Off")
+            if ui.text(if c_on then "Stem Contrast: On" else "Stem Contrast: Off")
                 .style(pill)
                 .is_selected(c_on)
                 .clicked:
-                ui.set_font_contrast(if c_on: 0.0 else: 0.18)
+                ui.set_font_contrast(if c_on then 0.0 else 0.18)
 
         ui.gap(8)
         ui.rect().fillw().h(1).bg(BORDER_DIM)
@@ -1119,7 +1119,7 @@ fn main():
 
         if ui.input_changed() || app.playing || any_key:
             with ui.flow_down():
-                sb_w = ui.animate_i32(ANIM_SIDEBAR, if app.sidebar_active: 280 else: 56, 0.15, Ease.OutCubic)
+                sb_w = ui.animate_i32(ANIM_SIDEBAR, if app.sidebar_active then 280 else 56, 0.15, Ease.OutCubic)
                 sb_r, right_r = ui.split_h(sb_w)
 
                 if sb_w > 168:

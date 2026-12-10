@@ -237,12 +237,14 @@ From highest to lowest precedence:
 #syntax[
 ```
 IfExpr :
-    "if" Expr ":" ( Expr | Block )
-    ( "else" ( IfExpr | ":" ( Expr | Block ) ) )?
+      "if" Expr "then" Expr "else" ( IfExpr | Expr )
+    | "if" Expr ":" ( DivergeStmt NEWLINE | Block )
+      ( "else" ( IfExpr | ":" Block ) )?
 
 IfLetExpr :
-    "if" Pattern "in" Expr ":" ( Expr | Block )
-    ( "else" ":" ( Expr | Block ) )?
+      "if" Pattern "in" Expr "then" Expr "else" ( IfExpr | Expr )
+    | "if" Pattern "in" Expr ":" ( DivergeStmt NEWLINE | Block )
+      ( "else" ":" Block )?
 
 MatchExpr :
     "match" Expr ":" NEWLINE
@@ -252,18 +254,19 @@ MatchArm :
     Pattern ( "if" Expr )? ":" ( Stmt NEWLINE | Block )
 
 UnsafeExpr :
-    "unsafe" ":" ( Expr | Block )
+    "unsafe" ":" Block
 ```
 ]
 
 #rule("expr.control.value")[
-  `if`, `if let`, `match`, and `unsafe:` MAY be used in expression position with either
-  indented blocks or concise single-line forms (e.g., `if a < b: a else: b`,
-  `Status.Pending: 100`, `_: continue`, or `unsafe: uninit()`). Single-line `match`
-  arms accept any single-line statement (expression, assignment, `return`, `break`, or
-  `continue`). When used as an expression, every branch MUST evaluate to a compatible
-  type (or diverge via `return`, `break`, `continue`), and the final expression of each
-  branch is its yielded value.
+  `if`, `if let`, `match`, and `unsafe:` MAY be used in expression position. Indented
+  blocks are introduced by `:` (`if cond: ...`, `unsafe: ...`), while inline conditional
+  expressions use `if cond then a else b` (and `if pat in expr then a else b`) without
+  colons. `unsafe:` is restricted to indented blocks (inline `unsafe: expr` is a syntax
+  error). Single-line `match` arms accept any single-line statement (expression,
+  assignment, `return`, `break`, or `continue`). When used as an expression, every branch
+  MUST evaluate to a compatible type (or diverge via `return`, `break`, `continue`), and
+  the final expression of each branch is its yielded value.
 ]
 
 #rule("expr.if-let.handles")[

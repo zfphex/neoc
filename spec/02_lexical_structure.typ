@@ -104,7 +104,7 @@ Identifier :
   stroke: 0.5pt + luma(210),
   [*Category*], [*Keywords*],
   [Declarations], [`use`, `fn`, `const`, `type`, `struct`, `enum`, `flags`, `view`, `extern`],
-  [Control Flow], [`if`, `else`, `match`, `loop`, `in`, `break`, `continue`, `return`, `defer`, `with`, `unsafe`],
+  [Control Flow], [`if`, `then`, `else`, `match`, `loop`, `in`, `break`, `continue`, `return`, `defer`, `with`, `unsafe`],
   [Error Handling], [`or_return`, `or_else`],
   [Ownership & Views], [`mut`, `own`, `from`, `as`, `set`],
   [Data & Concurrency], [`where`, `simd`, `spawn`, `parallel`, `par`],
