@@ -504,6 +504,9 @@ function activate(context) {
   td { padding: 1px 6px; white-space: pre; vertical-align: top; }
   .off { color: var(--vscode-descriptionForeground); width: 42px; }
   .roll { color: #38bdf8; letter-spacing: 0.5px; }
+  .roll-def { color: #fde047; font-weight: 700; }
+  .roll-spill { color: #f87171; font-weight: 700; }
+  .stale { color: #fbbf24; font-weight: 600; }
   .lbl { color: #a78bfa; font-weight: 600; }
   .isa-vec { color: #38bdf8; }
   .orig-spill { color: #fb923c; font-weight: 600; }
@@ -518,7 +521,7 @@ function activate(context) {
     <button id="btnFollow" class="active">Follow Cursor</button>
     <button id="btnPin">Pin Baseline</button>
     <button id="btnDiff" style="display:none">Toggle Diff</button>
-    <button id="btnRoll" class="active">Piano Roll</button>
+    <button id="btnRoll" class="active">Roll: VEC</button>
     <button id="btnTarget">Switch Target</button>
   </div>
   <div id="hdr" class="hdr">Place cursor inside a Neolang function...</div>
@@ -527,9 +530,10 @@ function activate(context) {
 <script>
   const vscode = acquireVsCodeApi();
   let cur = null;
+  let isStale = false;
   let baseline = null;
   let showDiff = false;
-  let showRoll = true;
+  let rollMode = 'vec';
   let followCursor = true;
   let hlLine = -1;
 
@@ -554,8 +558,10 @@ function activate(context) {
     render();
   };
   document.getElementById('btnRoll').onclick = () => {
-    showRoll = !showRoll;
-    document.getElementById('btnRoll').classList.toggle('active', showRoll);
+    rollMode = rollMode === 'vec' ? 'gpr' : (rollMode === 'gpr' ? 'off' : 'vec');
+    const btn = document.getElementById('btnRoll');
+    btn.textContent = rollMode === 'vec' ? 'Roll: VEC' : (rollMode === 'gpr' ? 'Roll: GPR' : 'Roll: Off');
+    btn.classList.toggle('active', rollMode !== 'off');
     render();
   };
   document.getElementById('btnTarget').onclick = () => vscode.postMessage({ type: 'selectTarget' });
@@ -565,9 +571,63 @@ function activate(context) {
     const sign = d > 0 ? '+' : '';
     return label + ': ' + a + ' -> ' + b + ' (' + sign + d + (suffix || '') + ')';
   }
-  function rollStr(mask, w) {
+  function parseVecReg(text) {
+    const t = text.trim();
+    const sp = t.search(/\s/);
+    if (sp < 0) return { defReg: -1, anyReg: -1, isStore: false };
+    const mnem = t.slice(0, sp).toLowerCase();
+    const ops = t.slice(sp + 1).trim();
+    const isStore = /^(str|st1|st2|st3|st4|stp|stur|vmov\w*|mov\w*)$/.test(mnem) && (mnem.startsWith('st') || ops.startsWith('['));
+    const firstOp = ops.split(',')[0] || '';
+    const firstMatch = firstOp.match(/\b(?:[vsdq]|xmm|ymm|zmm)(\d+)\b/i);
+    const anyMatch = ops.match(/\b(?:[vsdq]|xmm|ymm|zmm)(\d+)\b/i);
+    return {
+      defReg: (!isStore && firstMatch) ? parseInt(firstMatch[1], 10) : -1,
+      anyReg: anyMatch ? parseInt(anyMatch[1], 10) : -1,
+      isStore
+    };
+  }
+  const X64_GPR = {
+    rax:0, eax:0, ax:0, al:0, rcx:1, ecx:1, cx:1, cl:1,
+    rdx:2, edx:2, dx:2, dl:2, rbx:3, ebx:3, bx:3, bl:3,
+    rsp:4, esp:4, rbp:5, ebp:5, rsi:6, esi:6, rdi:7, edi:7
+  };
+  function parseGpReg(text, isArm) {
+    const t = text.trim();
+    const sp = t.search(/\s/);
+    if (sp < 0) return { defReg: -1, anyReg: -1 };
+    const mnem = t.slice(0, sp).toLowerCase();
+    const ops = t.slice(sp + 1).trim();
+    const isStore = mnem.startsWith('st') || ops.startsWith('[');
+    const re = isArm ? /\b[xw](\d+)\b/i : /\b(r(?:1[0-5]|[89])[dwb]?|r[abcd]x|e[abcd]x|[abcd][xl]|r[sb]p|e[sb]p|r[sd]i|e[sd]i)\b/i;
+    const toNum = m => {
+      if (!m) return -1;
+      if (isArm) { const n = parseInt(m[1], 10); return n <= 28 ? n : -1; }
+      const k = m[1].toLowerCase();
+      if (k in X64_GPR) return X64_GPR[k];
+      const rm = k.match(/^r(\d+)/);
+      return rm ? parseInt(rm[1], 10) : -1;
+    };
+    const firstOp = ops.split(',')[0] || '';
+    const firstReg = toNum(firstOp.match(re));
+    const anyReg = toNum(ops.match(re));
+    return { defReg: isStore ? -1 : firstReg, anyReg };
+  }
+  function rollHtml(insn, vecW) {
+    const isGpr = rollMode === 'gpr';
+    const isArm = vecW === 32;
+    const w = isGpr ? (isArm ? 29 : 16) : vecW;
+    const mask = isGpr ? insn.liveGp : insn.liveFp;
+    const isSpill = insn.origin === 'spill_store' || insn.origin === 'spill_reload';
+    const { defReg, anyReg } = isGpr ? parseGpReg(insn.text, isArm) : parseVecReg(insn.text);
+    const spillReg = isSpill ? anyReg : -1;
     let s = '';
-    for (let i = 0; i < w; i++) s += ((mask >>> i) & 1) ? '|' : '.';
+    for (let i = 0; i < w; i++) {
+      if (isSpill && i === spillReg) s += '<span class="roll-spill">!</span>';
+      else if (i === defReg) s += '<span class="roll-def">*</span>';
+      else s += ((mask >>> i) & 1) ? '|' : '.';
+    }
+    if (isSpill && spillReg < 0) s += '<span class="roll-spill">!</span>';
     return s;
   }
   function esc(s) {
@@ -595,11 +655,16 @@ function activate(context) {
     const spills = cur.numSpills > 0
       ? cur.numSpills + ' slots (' + cur.spillOps + ' ops: ' + cur.spilledVars.slice(0, 6).join(', ') + ')'
       : '0';
+    const staleHtml = isStale ? ' <span class="stale">· compile error (showing last valid)</span>' : '';
     hdr.innerHTML =
-      '<b>fn ' + esc(cur.name) + '</b> (' + esc(cur.target) + ' · ' + esc(cur.profile) + ')<br>' +
+      '<b>fn ' + esc(cur.name) + '</b> (' + esc(cur.target) + ' · ' + esc(cur.profile) + ')' + staleHtml + '<br>' +
       'Code: ' + cur.codeBytes + ' B (' + cl + ' cache lines) · ' + cur.totalInsns + ' insns (' + cur.simdInsns + ' SIMD)<br>' +
       'Regs: GPR ' + cur.peakGp + '/' + cur.availGp + ' · VEC ' + cur.peakFp + '/' + cur.availFp + ' · Stack: ' + cur.stackBytes + ' B · Spills: ' + esc(spills) + '<br>' +
       'Tags: ' + cur.boundsOps + ' bounds · ' + cur.overflowOps + ' overflow · ' + cur.setOps + ' set · ' + cur.dropOps + ' drop · ' + cur.tailOps + ' tail';
+
+    if (isStale && tbl.rows.length > 0) {
+      return;
+    }
 
     if (hasBase) {
       deltaEl.style.display = '';
@@ -618,10 +683,14 @@ function activate(context) {
       deltaEl.style.display = 'none';
     }
 
+    const savedScroll = window.scrollY;
     let html = '';
-    if (showRoll) {
-      const hdrRoll = cur.vecWidth === 16 ? '0123456789ABCDEF' : '0123456789ABCDEF0123456789ABCDEF';
-      html += '<tr><td class="off">off</td><td class="off">vec(' + hdrRoll + ')</td><td class="off">insn</td><td class="off">tag</td></tr>';
+    if (rollMode !== 'off') {
+      const isArm = cur.vecWidth === 32;
+      const hdrLabel = rollMode === 'gpr'
+        ? ('gpr(' + (isArm ? '0123456789ABCDEF0123456789ABC' : '0123456789ABCDEF') + ')')
+        : ('vec(' + (isArm ? '0123456789ABCDEF0123456789ABCDEF' : '0123456789ABCDEF') + ')');
+      html += '<tr><td class="off">off</td><td class="off" title=". free  | live  * written  ! spill">' + hdrLabel + '</td><td class="off">insn</td><td class="off">tag</td></tr>';
     }
     const baseSet = (hasBase && showDiff) ? new Set(baseline.insns.map(i => i.text)) : null;
     for (const insn of cur.insns) {
@@ -636,8 +705,8 @@ function activate(context) {
       else if (insn.isa === 'avx2' || insn.isa === 'avx512' || insn.isa === 'sse' || insn.isa === 'neon') cls = 'isa-vec';
       const diffCls = (baseSet && insn.isa !== 'label' && !baseSet.has(insn.text)) ? ' diff-add' : '';
       const rowCls = (isHl ? 'hl' : '') + diffCls;
-      const rollTd = showRoll
-        ? '<td class="roll">' + (insn.isa === 'label' ? '' : rollStr(insn.liveFp, cur.vecWidth)) + '</td>'
+      const rollTd = rollMode !== 'off'
+        ? '<td class="roll">' + (insn.isa === 'label' ? '' : rollHtml(insn, cur.vecWidth)) + '</td>'
         : '';
       const lineStr = insn.line >= 0 ? ('L' + (insn.line + 1)) : '';
       const tagStr = [insn.badge ? '[' + insn.badge + ']' : '', lineStr].filter(Boolean).join(' ');
@@ -650,6 +719,9 @@ function activate(context) {
     }
     tbl.innerHTML = html;
     applyHighlight();
+    if (!followCursor) {
+      window.scrollTo(0, savedScroll);
+    }
   }
 
   function applyHighlight() {
@@ -661,7 +733,7 @@ function activate(context) {
       tr.classList.toggle('hl', isHl);
       if (isHl && !firstHl) firstHl = tr;
     }
-    if (firstHl) firstHl.scrollIntoView({ block: 'nearest' });
+    if (followCursor && firstHl) firstHl.scrollIntoView({ block: 'nearest' });
   }
 
   document.getElementById('tbl').onclick = ev => {
@@ -674,7 +746,15 @@ function activate(context) {
   window.addEventListener('message', ev => {
     const msg = ev.data;
     if (msg.type === 'report') {
-      cur = msg.report;
+      if (msg.report) {
+        cur = msg.report;
+        isStale = false;
+      } else if (cur) {
+        isStale = true;
+      } else {
+        cur = null;
+        isStale = false;
+      }
       render();
     } else if (msg.type === 'highlightLine') {
       if (hlLine !== msg.line) {

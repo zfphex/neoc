@@ -401,6 +401,55 @@ pub(crate) fn view_rw_masks(vm: &ViewMeta) -> (u64, u64) {
     (read_mask, write_mask)
 }
 
+fn parse_vec_reg_num(tok: &str) -> Option<usize> {
+    let b = tok.as_bytes();
+    let rest = if b.len() >= 4
+        && (b[0] == b'x' || b[0] == b'y' || b[0] == b'z')
+        && b[1] == b'm'
+        && b[2] == b'm'
+    {
+        &tok[3..]
+    } else if b.len() >= 2 && matches!(b[0], b'v' | b's' | b'd' | b'q') {
+        &tok[1..]
+    } else {
+        return None;
+    };
+    let digits_end = rest
+        .bytes()
+        .position(|c| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return None;
+    }
+    rest[..digits_end].parse::<usize>().ok()
+}
+
+fn parse_vec_reg_operands(text: &str) -> (Option<usize>, Option<usize>) {
+    let t = text.trim();
+    let Some(sp) = t.find(char::is_whitespace) else {
+        return (None, None);
+    };
+    let mnem = &t[..sp];
+    let ops = t[sp..].trim_start();
+    let is_store = mnem.starts_with("st") || ops.starts_with('[');
+    let mut first_reg = None;
+    let mut any_reg = None;
+    for (idx, part) in ops.split(',').enumerate() {
+        for word in part.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if let Some(r) = parse_vec_reg_num(word) {
+                if idx == 0 && first_reg.is_none() {
+                    first_reg = Some(r);
+                }
+                if any_reg.is_none() {
+                    any_reg = Some(r);
+                }
+                break;
+            }
+        }
+    }
+    (if is_store { None } else { first_reg }, any_reg)
+}
+
 pub fn format_fn_inspect(
     r: &FnLoweringReport,
     target: TargetArch,
@@ -483,12 +532,28 @@ pub fn format_fn_inspect(
         };
         let _ = write!(out, "  {:04x}  ", insn.byte_off);
         if show_regs {
+            let is_spill = matches!(insn.origin, OriginTag::SpillStore | OriginTag::SpillReload);
+            let (def_reg, any_reg) = parse_vec_reg_operands(&insn.text);
+            let spill_reg = if is_spill { any_reg } else { None };
             roll.clear();
             for bit in 0..vec_w {
-                roll.push(if (insn.live_fp & (1u32 << bit)) != 0 { '|' } else { '.' });
+                let ch = if spill_reg == Some(bit) {
+                    '!'
+                } else if def_reg == Some(bit) {
+                    '*'
+                } else if (insn.live_fp & (1u32 << bit)) != 0 {
+                    '|'
+                } else {
+                    '.'
+                };
+                roll.push(ch);
             }
             out.push_str(&roll);
-            out.push_str("    ");
+            if is_spill && spill_reg.is_none() {
+                out.push_str("!   ");
+            } else {
+                out.push_str("    ");
+            }
         } else {
             out.push_str("  ");
         }
