@@ -800,6 +800,7 @@ fn compile_parallel_chunks(
                                 &target,
                                 &scratch.alloc,
                                 &opts.opt,
+                                &mut scratch.ra_scratch,
                                 &mut scratch.frame,
                             );
                             if let Some(t) = t4 {
@@ -892,6 +893,7 @@ fn compile_parallel_chunks(
                                     &target,
                                     &scratch.alloc,
                                     &opts.opt,
+                                    &mut scratch.ra_scratch,
                                     &mut scratch.frame,
                                 );
                                 scratch.code.clear();
@@ -1138,6 +1140,7 @@ fn compile_source_single(
             &target,
             &scratch.alloc,
             &opts.opt,
+            &mut scratch.ra_scratch,
             &mut scratch.frame,
         );
         if opts.emit_asm {
@@ -1225,6 +1228,7 @@ fn compile_source_single(
             &target,
             &scratch.alloc,
             &opts.opt,
+            &mut scratch.ra_scratch,
             &mut scratch.frame,
         );
         if opts.emit_asm {
@@ -1783,6 +1787,7 @@ fn emit_scratch_ir(
         target,
         &scratch.alloc,
         &opts.opt,
+        &mut scratch.ra_scratch,
         &mut scratch.frame,
     );
     scratch.code.clear();

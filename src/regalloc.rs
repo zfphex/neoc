@@ -15,11 +15,22 @@ pub enum RegClass {
     Fp,
 }
 
+/// Cheap zero-side-effect value that can be rematerialized on demand instead of
+/// occupying a spill slot or callee-saved register under register pressure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RematOp {
+    ConstInt(i64),
+    ConstFloatZero(bool), // true = f64, false = f32
+    SlotAddr(SlotId, i32),
+    DataAddr(DataId),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Loc {
     None,
     Reg(PReg),
     Spill(u16), // 8-byte aligned spill slot index
+    Remat(u16), // index into `RegAllocation::remats`
 }
 
 /// Architecture register & ABI descriptor shared across all allocators.
@@ -191,6 +202,7 @@ pub struct LiveInterval {
 #[derive(Debug, Default)]
 pub struct RegAllocation {
     pub locs: Vec<Loc>,
+    pub remats: Vec<RematOp>,
     pub intervals: Vec<LiveInterval>,
     pub num_spills: u16,
     pub used_callee_gp: Vec<PReg>,
@@ -204,6 +216,7 @@ pub struct RegAllocation {
 impl RegAllocation {
     pub fn clear(&mut self) {
         self.locs.clear();
+        self.remats.clear();
         self.intervals.clear();
         self.num_spills = 0;
         self.used_callee_gp.clear();
@@ -241,6 +254,18 @@ pub struct RegAllocScratch {
     active: Vec<(u32, u32, PReg, ValueId)>, // (start, end, preg, val)
     has_gp: bool,
     has_fp: bool,
+    /// Bitmask of `SlotId(0..64)` seen via `Op::SlotAddr` during `compute_liveness`.
+    slot_used_mask: u64,
+    slot_used_valid: bool,
+    // Reusable scratch buffers for `layout_stack_slots` & lazy remat (zero per-function heap allocs).
+    slot_val: Vec<u32>,
+    slot_start: Vec<u32>,
+    slot_end: Vec<u32>,
+    slot_escaping: Vec<bool>,
+    slot_backedges: Vec<(u32, u32)>,
+    slot_live: Vec<usize>,
+    slot_active: Vec<(u32, u32, u32)>, // (end_pos, byte_start, byte_end)
+    slot_conflicts: Vec<(u32, u32)>,
 }
 
 impl RegAllocScratch {
@@ -262,6 +287,16 @@ impl RegAllocScratch {
         self.active.clear();
         self.has_gp = false;
         self.has_fp = false;
+        self.slot_used_mask = 0;
+        self.slot_used_valid = false;
+        self.slot_val.clear();
+        self.slot_start.clear();
+        self.slot_end.clear();
+        self.slot_escaping.clear();
+        self.slot_backedges.clear();
+        self.slot_live.clear();
+        self.slot_active.clear();
+        self.slot_conflicts.clear();
     }
 }
 
@@ -281,8 +316,8 @@ pub fn allocate_regs(
     compute_liveness(func, target, cfg, scratch, out);
 
     let (used_gp_mask, used_fp_mask) = match cfg.regalloc {
-        RegAllocKind::LinearScan => run_linear_scan(target, cfg, scratch, out),
-        RegAllocKind::ReverseSweep => run_reverse_sweep(target, cfg, scratch, out),
+        RegAllocKind::LinearScan => run_linear_scan(func, target, cfg, scratch, out),
+        RegAllocKind::ReverseSweep => run_reverse_sweep(func, target, cfg, scratch, out),
     };
 
     // Record sorted callee-saved regs actually used (O(1) bitmask check, zero value scan!).
@@ -351,6 +386,8 @@ fn compute_liveness(
     scratch.val_hint.resize(nvals, None);
     scratch.val_peer.clear();
     scratch.val_peer.resize(nvals, None);
+    scratch.slot_used_mask = 0;
+    scratch.slot_used_valid = func.slots.len() <= 64;
 
     let multi_block = nblocks > 1;
     if multi_block {
@@ -481,6 +518,11 @@ fn compute_liveness(
                     scratch.val_start[inst.dst.0 as usize].min(dpos);
                 scratch.val_end[inst.dst.0 as usize] =
                     scratch.val_end[inst.dst.0 as usize].max(dpos);
+                if let Op::SlotAddr(sid) = inst.op {
+                    if sid.0 < 64 {
+                        scratch.slot_used_mask |= 1u64 << sid.0;
+                    }
+                }
                 if cfg.reg_hints
                     && matches!(
                         inst.op,
@@ -729,12 +771,62 @@ fn compute_liveness(
 // Strategy 1: Hinted Linear-Scan Allocator
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn ensure_val_def(func: &IrFunc, val_def: &mut Vec<u32>, ready: &mut bool) {
+    if *ready {
+        return;
+    }
+    let nvals = func.value_types.len();
+    val_def.clear();
+    val_def.resize(nvals, u32::MAX);
+    for (ii, inst) in func.insts.iter().enumerate() {
+        if inst.dst != ValueId::NONE {
+            val_def[inst.dst.0 as usize] = ii as u32;
+        }
+    }
+    *ready = true;
+}
+
+fn remat_op_for(func: &IrFunc, val_def: &[u32], v: ValueId) -> Option<RematOp> {
+    let ii = val_def[v.0 as usize];
+    if ii == u32::MAX {
+        return None;
+    }
+    let inst = func.insts[ii as usize];
+    match inst.op {
+        Op::ConstInt(c) if (-65536..=65535).contains(&c) => Some(RematOp::ConstInt(c)),
+        Op::ConstFloat(0) if matches!(inst.ty, IrType::F32 | IrType::F64) => {
+            Some(RematOp::ConstFloatZero(inst.ty == IrType::F64))
+        }
+        Op::SlotAddr(sid) => Some(RematOp::SlotAddr(sid, 0)),
+        Op::DataAddr(did) => Some(RematOp::DataAddr(did)),
+        Op::Add(a, b) if matches!(inst.ty, IrType::Ptr | IrType::I64) => {
+            let ai = val_def[a.0 as usize];
+            let bi = val_def[b.0 as usize];
+            if ai == u32::MAX || bi == u32::MAX {
+                return None;
+            }
+            match (func.insts[ai as usize].op, func.insts[bi as usize].op) {
+                (Op::SlotAddr(sid), Op::ConstInt(c)) | (Op::ConstInt(c), Op::SlotAddr(sid))
+                    if c >= 0 && c <= i32::MAX as i64 =>
+                {
+                    Some(RematOp::SlotAddr(sid, c as i32))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn run_linear_scan(
+    func: &IrFunc,
     target: &TargetDesc,
     cfg: &OptConfig,
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) -> (u64, u64) {
+    let mut val_def_ready = false;
     // Linear scan only requires intervals sorted by `start` (O(N) fast path for SSA;
     // falls back to driftsort `sort_unstable_by_key` when out-of-order blocks pull starts earlier).
     let already_sorted = out.intervals.windows(2).all(|w| w[0].start <= w[1].start);
@@ -863,6 +955,15 @@ fn run_linear_scan(
                 } else {
                     (iv.val, iv.start, iv.end)
                 };
+                if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
+                    ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
+                    if let Some(rop) = remat_op_for(func, &scratch.slot_val, spill_val) {
+                        let idx = out.remats.len() as u16;
+                        out.remats.push(rop);
+                        out.locs[spill_val.0 as usize] = Loc::Remat(idx);
+                        continue;
+                    }
+                }
                 let mut slot = u16::MAX;
                 for (si, se) in scratch.spill_ends.iter_mut().enumerate() {
                     if *se <= sp_start {
@@ -892,11 +993,13 @@ fn run_linear_scan(
 // ---------------------------------------------------------------------------
 
 fn run_reverse_sweep(
+    func: &IrFunc,
     target: &TargetDesc,
-    _cfg: &OptConfig,
+    cfg: &OptConfig,
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) -> (u64, u64) {
+    let mut val_def_ready = false;
     // Sweep backward from highest `end` to lowest `end`.
     out.intervals
         .sort_unstable_by(|a, b| b.end.cmp(&a.end).then(b.start.cmp(&a.start)));
@@ -959,23 +1062,29 @@ fn run_reverse_sweep(
                     .filter(|(_, (_, _, r, _))| !iv.crosses_call || target.is_callee_saved(cls, *r))
                     .min_by_key(|(_, (start, _, _, _))| *start);
 
-                if let Some((ai, &(astart, _, areg, aval))) = spill_candidate {
+                let spill_val = if let Some((ai, &(astart, _, areg, aval))) = spill_candidate {
                     if astart < iv.start {
-                        let slot = out.num_spills;
-                        out.num_spills += 1;
-                        out.locs[aval.0 as usize] = Loc::Spill(slot);
                         scratch.active[ai] = (iv.start, iv.end, areg, iv.val);
                         out.locs[iv.val.0 as usize] = Loc::Reg(areg);
+                        aval
                     } else {
-                        let slot = out.num_spills;
-                        out.num_spills += 1;
-                        out.locs[iv.val.0 as usize] = Loc::Spill(slot);
+                        iv.val
                     }
                 } else {
-                    let slot = out.num_spills;
-                    out.num_spills += 1;
-                    out.locs[iv.val.0 as usize] = Loc::Spill(slot);
+                    iv.val
+                };
+                if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
+                    ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
+                    if let Some(rop) = remat_op_for(func, &scratch.slot_val, spill_val) {
+                        let idx = out.remats.len() as u16;
+                        out.remats.push(rop);
+                        out.locs[spill_val.0 as usize] = Loc::Remat(idx);
+                        continue;
+                    }
                 }
+                let slot = out.num_spills;
+                out.num_spills += 1;
+                out.locs[spill_val.0 as usize] = Loc::Spill(slot);
             }
         }
         match cls {
@@ -1044,6 +1153,15 @@ pub fn verify_regalloc(
                     return Err(format!("v{} spill slot {s} >= num_spills", iv.val.0));
                 }
             }
+            Loc::Remat(idx) => {
+                if (idx as usize) >= alloc.remats.len() {
+                    return Err(format!(
+                        "v{} remat idx {idx} >= remats.len() ({})",
+                        iv.val.0,
+                        alloc.remats.len()
+                    ));
+                }
+            }
         }
     }
 
@@ -1096,6 +1214,8 @@ pub struct FramePlan {
     pub saved_gp: Vec<PReg>,
     /// Callee-saved FP registers to save/restore.
     pub saved_fp: Vec<PReg>,
+    /// Rematerialization table copied from `RegAllocation::remats` (empty when nothing remats).
+    pub remats: Vec<RematOp>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1111,8 +1231,9 @@ pub fn plan_frame(
     alloc: &RegAllocation,
     cfg: &OptConfig,
 ) -> FramePlan {
+    let mut scratch = RegAllocScratch::default();
     let mut out = FramePlan::default();
-    plan_frame_into(func, target, alloc, cfg, &mut out);
+    plan_frame_into(func, target, alloc, cfg, &mut scratch, &mut out);
     out
 }
 
@@ -1122,6 +1243,7 @@ pub fn plan_frame_into(
     target: &TargetDesc,
     alloc: &RegAllocation,
     cfg: &OptConfig,
+    scratch: &mut RegAllocScratch,
     out: &mut FramePlan,
 ) {
     // 1. Outgoing call stack arguments at [SP + 0 .. max_out_bytes].
@@ -1149,6 +1271,10 @@ pub fn plan_frame_into(
     out.saved_gp.extend_from_slice(&alloc.used_callee_gp);
     out.saved_fp.clear();
     out.saved_fp.extend_from_slice(&alloc.used_callee_fp);
+    out.remats.clear();
+    if !alloc.remats.is_empty() {
+        out.remats.extend_from_slice(&alloc.remats);
+    }
 
     // 3. Space for callee-saved saves (paired on ARM64; GP pushed and FP saved on stack on x86-64).
     // Placed right after spill slots so STP/LDP (ARM64) and disp8 (x86-64) stay in range.
@@ -1172,13 +1298,10 @@ pub fn plan_frame_into(
     }
 
     // 4. Local IR StackSlots (arrays/structs) above spills & callee-saves.
-    out.slot_offsets.clear();
-    for s in &func.slots {
-        let a = s.align.max(1);
-        off = (off + a - 1) & !(a - 1);
-        out.slot_offsets.push(off);
-        off += s.size;
-    }
+    // Use lifetime-based interval coloring when enabled (`cfg.sroa`) and the function
+    // has blocks so non-overlapping temporaries (e.g. per-callsite `set` props / sret)
+    // share stack space and dead SROA'd slots consume 0 bytes.
+    off = layout_stack_slots(func, off, cfg.sroa, scratch, &mut out.slot_offsets);
 
     let stack_size = (off + 15) & !15;
 
@@ -1199,6 +1322,342 @@ pub fn plan_frame_into(
     out.spill_base = spill_base;
     out.spill_stride = spill_stride;
     out.fp_save_base = fp_save_base;
+}
+
+/// Lifetime-based stack slot coloring (zero per-function heap allocations).
+/// Dead slots (no remaining `Op::SlotAddr`) get 0 bytes; non-overlapping live
+/// slots reuse the same stack offsets; escaping slots stay live across the
+/// entire function. Falls back to sequential layout when disabled or for empty synthetic funcs.
+fn layout_stack_slots(
+    func: &IrFunc,
+    base_off: u32,
+    enable_coloring: bool,
+    scratch: &mut RegAllocScratch,
+    slot_offsets: &mut Vec<u32>,
+) -> u32 {
+    let nslots = func.slots.len();
+    slot_offsets.clear();
+    if nslots == 0 {
+        return base_off;
+    }
+    if !enable_coloring || func.blocks.is_empty() {
+        let mut off = base_off;
+        for s in &func.slots {
+            let a = s.align.max(1);
+            off = (off + a - 1) & !(a - 1);
+            slot_offsets.push(off);
+            off += s.size;
+        }
+        return off;
+    }
+    // O(1) fast path using `slot_used_mask` from `compute_liveness`:
+    // dead slots get 0 bytes; if <= 1 live slot or total live bytes <= 128, skip coloring IR scan!
+    if scratch.slot_used_valid && nslots <= 64 {
+        let mask = scratch.slot_used_mask;
+        let mut live_count = 0u32;
+        let mut total_live_bytes = 0u32;
+        for (si, s) in func.slots.iter().enumerate() {
+            if (mask & (1u64 << si)) != 0 {
+                live_count += 1;
+                total_live_bytes = total_live_bytes.saturating_add(s.size);
+            }
+        }
+        if live_count <= 1 || total_live_bytes <= 128 {
+            let mut off = base_off;
+            for (si, s) in func.slots.iter().enumerate() {
+                if (mask & (1u64 << si)) == 0 {
+                    slot_offsets.push(0);
+                } else {
+                    let a = s.align.max(1);
+                    off = (off + a - 1) & !(a - 1);
+                    slot_offsets.push(off);
+                    off += s.size;
+                }
+            }
+            return off;
+        }
+    } else if nslots == 1 {
+        let live = func.blocks.iter().any(|b| {
+            func.insts[b.insts_range()]
+                .iter()
+                .any(|inst| matches!(inst.op, Op::SlotAddr(SlotId(0))))
+        });
+        if !live {
+            slot_offsets.push(0);
+            return base_off;
+        }
+        let s = func.slots[0];
+        let a = s.align.max(1);
+        let off = (base_off + a - 1) & !(a - 1);
+        slot_offsets.push(off);
+        return off + s.size;
+    }
+
+    let nvals = func.value_types.len();
+    let nblocks = func.blocks.len();
+    const NO_SLOT: u32 = u32::MAX;
+    scratch.slot_val.clear();
+    scratch.slot_val.resize(nvals, NO_SLOT);
+    scratch.slot_start.clear();
+    scratch.slot_start.resize(nslots, u32::MAX);
+    scratch.slot_end.clear();
+    scratch.slot_end.resize(nslots, 0);
+    scratch.slot_escaping.clear();
+    scratch.slot_escaping.resize(nslots, false);
+    scratch.block_start.clear();
+    scratch.block_start.resize(nblocks, 0);
+    scratch.block_end.clear();
+    scratch.block_end.resize(nblocks, 0);
+
+    let val_slot = &mut scratch.slot_val;
+    let slot_start = &mut scratch.slot_start;
+    let slot_end = &mut scratch.slot_end;
+    let slot_escaping = &mut scratch.slot_escaping;
+    let block_start = &mut scratch.block_start;
+    let block_end = &mut scratch.block_end;
+
+    let mut pos = 0u32;
+    for (bi, b) in func.blocks.iter().enumerate() {
+        block_start[bi] = pos;
+        for inst in &func.insts[b.insts_range()] {
+            if matches!(inst.op, Op::Nop) {
+                continue;
+            }
+            let p = pos;
+            pos += 1;
+            // Propagate slot provenance through known address-deriving ops.
+            let mut op_escapes_uses = false;
+            match inst.op {
+                Op::SlotAddr(sid) => {
+                    if inst.dst != ValueId::NONE {
+                        let s = sid.0 as usize;
+                        val_slot[inst.dst.0 as usize] = sid.0;
+                        if p < slot_start[s] {
+                            slot_start[s] = p;
+                        }
+                        if p > slot_end[s] {
+                            slot_end[s] = p;
+                        }
+                    }
+                }
+                Op::Copy(a) => {
+                    if inst.dst != ValueId::NONE {
+                        val_slot[inst.dst.0 as usize] = val_slot[a.0 as usize];
+                    }
+                }
+                Op::Add(a, b) | Op::Sub(a, b) => {
+                    let sa = val_slot[a.0 as usize];
+                    let sb = val_slot[b.0 as usize];
+                    if sa != NO_SLOT && sb == NO_SLOT {
+                        if inst.dst != ValueId::NONE {
+                            val_slot[inst.dst.0 as usize] = sa;
+                        }
+                    } else if sb != NO_SLOT && sa == NO_SLOT {
+                        if inst.dst != ValueId::NONE {
+                            val_slot[inst.dst.0 as usize] = sb;
+                        }
+                    } else if sa != NO_SLOT && sb != NO_SLOT {
+                        if sa == sb {
+                            if inst.dst != ValueId::NONE {
+                                val_slot[inst.dst.0 as usize] = sa;
+                            }
+                        } else {
+                            slot_escaping[sa as usize] = true;
+                            slot_escaping[sb as usize] = true;
+                        }
+                    }
+                }
+                Op::Select { a, b, .. } => {
+                    let sa = val_slot[a.0 as usize];
+                    let sb = val_slot[b.0 as usize];
+                    if sa != NO_SLOT && sb == sa {
+                        if inst.dst != ValueId::NONE {
+                            val_slot[inst.dst.0 as usize] = sa;
+                        }
+                    } else {
+                        if sa != NO_SLOT {
+                            slot_escaping[sa as usize] = true;
+                        }
+                        if sb != NO_SLOT {
+                            slot_escaping[sb as usize] = true;
+                        }
+                    }
+                }
+                Op::Store { val, .. }
+                | Op::VStore { val, .. }
+                | Op::VStreamStore { val, .. }
+                | Op::VTruncStore { val, .. } => {
+                    // Writing through `ptr` does not escape `ptr`, but storing a slot pointer
+                    // as `val` into memory DOES escape `val`.
+                    let vs = val_slot[val.0 as usize];
+                    if vs != NO_SLOT {
+                        slot_escaping[vs as usize] = true;
+                    }
+                }
+                Op::Load { .. }
+                | Op::VLoad { .. }
+                | Op::Memcpy { .. }
+                | Op::MemZero { .. }
+                | Op::ICmp(_, _, _) => {}
+                Op::Call { .. } => {
+                    // A direct call that returns a pointer may return a pointer derived from
+                    // a stack slot argument; conservatively mark such slot args escaping.
+                    if matches!(inst.ty, IrType::Ptr | IrType::I64) {
+                        op_escapes_uses = inst.ty == IrType::Ptr;
+                    }
+                }
+                // Any other op (Bitcast, PtrToInt, IntToPtr, CallIndirect, CallRuntime,
+                // bitwise ops on pointers, etc.) conservatively marks slot-derived uses escaping.
+                _ => {
+                    op_escapes_uses = true;
+                }
+            }
+            func.for_each_op_use(inst.op, |u| {
+                let s = val_slot[u.0 as usize];
+                if s != NO_SLOT {
+                    let si = s as usize;
+                    if op_escapes_uses {
+                        slot_escaping[si] = true;
+                    }
+                    if p < slot_start[si] {
+                        slot_start[si] = p;
+                    }
+                    if p > slot_end[si] {
+                        slot_end[si] = p;
+                    }
+                }
+            });
+        }
+        let tp = pos;
+        pos += 1;
+        block_end[bi] = tp;
+        // Any slot address passed through a terminator (block arg or return) is conservatively escaping.
+        func.for_each_term_use(b.term, |u| {
+            let s = val_slot[u.0 as usize];
+            if s != NO_SLOT {
+                let si = s as usize;
+                slot_escaping[si] = true;
+                if tp < slot_start[si] {
+                    slot_start[si] = tp;
+                }
+                if tp > slot_end[si] {
+                    slot_end[si] = tp;
+                }
+            }
+        });
+    }
+    let total_pos = pos;
+
+    // Collect loop backedges `(hdr_start_pos, backedge_end_pos)` and extend slots live across headers.
+    scratch.slot_backedges.clear();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let mut check = |t: BlockId| {
+            let ti = t.0 as usize;
+            if ti <= bi && ti < nblocks {
+                scratch.slot_backedges.push((block_start[ti], block_end[bi]));
+            }
+        };
+        match b.term {
+            Term::Br { target, .. } => check(target),
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                check(then_bb);
+                check(else_bb);
+            }
+            _ => {}
+        }
+    }
+    if !scratch.slot_backedges.is_empty() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for s in 0..nslots {
+                if slot_start[s] == u32::MAX || slot_escaping[s] {
+                    continue;
+                }
+                for &(hdr_p, back_p) in &scratch.slot_backedges {
+                    if slot_start[s] < hdr_p && slot_end[s] >= hdr_p && slot_end[s] < back_p {
+                        slot_end[s] = back_p;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for s in 0..nslots {
+        if slot_escaping[s] && slot_start[s] != u32::MAX {
+            slot_start[s] = 0;
+            slot_end[s] = total_pos;
+        }
+    }
+
+    slot_offsets.resize(nslots, 0);
+    scratch.slot_live.clear();
+    for s in 0..nslots {
+        if slot_start[s] != u32::MAX {
+            scratch.slot_live.push(s);
+        }
+    }
+    if scratch.slot_live.is_empty() {
+        return base_off;
+    }
+
+    // Active-list interval coloring sorted by start asc, size desc, align desc:
+    // O(S log S + S * A log A) where A is max simultaneously live slots.
+    scratch.slot_live.sort_unstable_by(|&a, &b| {
+        slot_start[a]
+            .cmp(&slot_start[b])
+            .then_with(|| func.slots[b].size.cmp(&func.slots[a].size))
+            .then_with(|| func.slots[b].align.cmp(&func.slots[a].align))
+            .then_with(|| a.cmp(&b))
+    });
+
+    scratch.slot_active.clear();
+    let mut max_off = base_off;
+
+    for i in 0..scratch.slot_live.len() {
+        let s = scratch.slot_live[i];
+        let sz = func.slots[s].size;
+        let al = func.slots[s].align.max(1);
+        let s_lo = slot_start[s];
+        let s_hi = slot_end[s];
+
+        // Expire slots that died strictly before `s` starts.
+        let mut ai = 0;
+        while ai < scratch.slot_active.len() {
+            if scratch.slot_active[ai].0 < s_lo {
+                scratch.slot_active.swap_remove(ai);
+            } else {
+                ai += 1;
+            }
+        }
+
+        scratch.slot_conflicts.clear();
+        for &(_, t_off, t_end) in &scratch.slot_active {
+            scratch.slot_conflicts.push((t_off, t_end));
+        }
+        scratch.slot_conflicts.sort_unstable_by_key(|&(o, _)| o);
+
+        let mut cand = (base_off + al - 1) & !(al - 1);
+        for &(co, ce) in &scratch.slot_conflicts {
+            if cand + sz <= co {
+                break;
+            }
+            if cand < ce {
+                cand = (ce + al - 1) & !(al - 1);
+            }
+        }
+        slot_offsets[s] = cand;
+        let end = cand + sz;
+        if end > max_off {
+            max_off = end;
+        }
+        scratch.slot_active.push((s_hi, cand, end));
+    }
+
+    max_off
 }
 
 fn detect_shrink_wrap(
@@ -1360,7 +1819,7 @@ fn block_is_shrink_wrap_safe(
                 }
                 None => true,
             },
-            Loc::Spill(_) => false,
+            Loc::Spill(_) | Loc::Remat(_) => false,
             Loc::None => true,
         }
     };

@@ -6439,19 +6439,7 @@ fn step(v: PosView):
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
-                let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-                    return false;
-                };
-                (name.len() >= 3
-                    && name.as_bytes()[0].is_ascii_digit()
-                    && name.as_bytes()[1].is_ascii_digit()
-                    && name.ends_with(".neo"))
-                    || name == "data_oriented.neo"
-                    || name == "table_struct_views.neo"
-                    || name == "enum_field.neo"
-                    || name == "error.neo"
-                    || name == "window_demo.neo"
-                    || name == "window_interactive.neo"
+                p.extension().and_then(|s| s.to_str()) == Some("neo")
             })
             .collect();
         files.sort();

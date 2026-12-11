@@ -1210,7 +1210,8 @@ impl<'a> X64Enc<'a> {
 use crate::config::OptConfig;
 use crate::ir::*;
 use crate::regalloc::{
-    CopyMove, FramePlan, Loc, PReg, RegAllocation, RegClass, TargetDesc, resolve_parallel_copies,
+    CopyMove, FramePlan, Loc, PReg, RegAllocation, RegClass, RematOp, TargetDesc,
+    resolve_parallel_copies,
 };
 
 const XS0: Gpr = Gpr::R10;
@@ -1653,6 +1654,7 @@ pub fn emit_x64_with_mode(
             } else {
                 Vec::new()
             },
+            remats: Vec::new(),
             intervals: Vec::new(),
             num_spills: alloc.num_spills,
             used_callee_gp: Vec::new(),
@@ -1994,7 +1996,7 @@ fn emit_x64_inst(
         alloc.loc(inst.dst)
     };
     if inst.dst != ValueId::NONE
-        && dst_loc == Loc::None
+        && matches!(dst_loc, Loc::None | Loc::Remat(_))
         && !matches!(
             inst.op,
             Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. }
@@ -2969,6 +2971,10 @@ fn emit_x64_inst(
                             xd,
                             Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
                         ),
+                        Loc::Remat(_) => {
+                            let xa = x64_load_fp(alloc.loc(a), XFS1, false, frame, buf);
+                            X64Enc::new(buf).vbroadcastss256(xd, xa);
+                        }
                         Loc::None => {}
                     }
                 } else {
@@ -4539,6 +4545,21 @@ fn emit_x64_move(
                     XFS1,
                 );
             }
+            (Loc::Reg(d), Loc::Remat(idx)) => {
+                if let RematOp::ConstFloatZero(_) = frame.remats[idx as usize] {
+                    e.xorps(Xmm(d.0), Xmm(d.0));
+                }
+            }
+            (Loc::Spill(slot), Loc::Remat(idx)) => {
+                if let RematOp::ConstFloatZero(_) = frame.remats[idx as usize] {
+                    e.xorps(XFS1, XFS1);
+                    e.store_fp(
+                        f64,
+                        Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
+                        XFS1,
+                    );
+                }
+            }
             _ => {}
         }
     } else {
@@ -4552,11 +4573,22 @@ fn emit_x64_move(
                     Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
                 );
             }
+            (Loc::Reg(d), Loc::Remat(idx)) => {
+                emit_x64_remat_gp(&mut e, Gpr(d.0), frame.remats[idx as usize], frame);
+            }
             (Loc::Spill(slot), Loc::Reg(s)) => {
                 e.store(
                     true,
                     Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
                     Gpr(s.0),
+                );
+            }
+            (Loc::Spill(slot), Loc::Remat(idx)) => {
+                emit_x64_remat_gp(&mut e, XS1, frame.remats[idx as usize], frame);
+                e.store(
+                    true,
+                    Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
+                    XS1,
                 );
             }
             (Loc::Spill(ds), Loc::Spill(ss)) => {
@@ -4577,6 +4609,19 @@ fn emit_x64_move(
 }
 
 #[inline]
+fn emit_x64_remat_gp(e: &mut X64Enc<'_>, rd: Gpr, rop: RematOp, frame: &FramePlan) {
+    match rop {
+        RematOp::ConstInt(c) => e.mov_imm64(rd, c as u64),
+        RematOp::SlotAddr(slot, add_off) => {
+            let off = frame.slot_offsets[slot.0 as usize] as i32 + add_off;
+            e.lea(rd, Mem::base_disp(Gpr::RSP, off));
+        }
+        RematOp::DataAddr(did) => e.lea_rip_data(rd, did.0),
+        RematOp::ConstFloatZero(_) => e.mov_imm64(rd, 0),
+    }
+}
+
+#[inline]
 fn x64_load_gp(loc: Loc, scratch: Gpr, _is_64: bool, frame: &FramePlan, buf: &mut CodeBuf) -> Gpr {
     match loc {
         Loc::Reg(r) => Gpr(r.0),
@@ -4588,6 +4633,10 @@ fn x64_load_gp(loc: Loc, scratch: Gpr, _is_64: bool, frame: &FramePlan, buf: &mu
                 Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
             );
             buf.pop_origin(prev);
+            scratch
+        }
+        Loc::Remat(idx) => {
+            emit_x64_remat_gp(&mut X64Enc::new(buf), scratch, frame.remats[idx as usize], frame);
             scratch
         }
         Loc::None => scratch,
@@ -4629,6 +4678,12 @@ fn x64_load_fp(loc: Loc, scratch: Xmm, is_f64: bool, frame: &FramePlan, buf: &mu
             buf.pop_origin(prev);
             scratch
         }
+        Loc::Remat(idx) => {
+            if let RematOp::ConstFloatZero(_) = frame.remats[idx as usize] {
+                X64Enc::new(buf).xorps(scratch, scratch);
+            }
+            scratch
+        }
         Loc::None => scratch,
     }
 }
@@ -4646,7 +4701,7 @@ fn x64_load_v128(loc: Loc, scratch: Xmm, frame: &FramePlan, buf: &mut CodeBuf) -
             buf.pop_origin(prev);
             scratch
         }
-        Loc::None => scratch,
+        Loc::None | Loc::Remat(_) => scratch,
     }
 }
 
@@ -4663,7 +4718,7 @@ fn x64_load_v256(loc: Loc, scratch: Xmm, frame: &FramePlan, buf: &mut CodeBuf) -
             buf.pop_origin(prev);
             scratch
         }
-        Loc::None => scratch,
+        Loc::None | Loc::Remat(_) => scratch,
     }
 }
 

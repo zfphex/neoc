@@ -32,6 +32,13 @@ const CK_NONE: u8 = 0;
 const CK_INT: u8 = 1;
 const CK_FLOAT: u8 = 2;
 const CK_VSPLAT_INT: u8 = 3;
+const CK_ZEXT_I8: u8 = 4;
+const CK_ZEXT_I16: u8 = 5;
+const CK_ZEXT_I32: u8 = 6;
+const CK_SEXT_I8: u8 = 7;
+const CK_SEXT_I16: u8 = 8;
+const CK_SEXT_I32: u8 = 9;
+const CK_AND_MASK: u8 = 10;
 
 #[derive(Debug)]
 pub struct OptScratch {
@@ -46,9 +53,10 @@ pub struct OptScratch {
     // Reusable SROA & LICM scratch buffers (zero per-function heap allocations!)
     val_slot: Vec<u32>,
     slot_block: Vec<u32>,
-    slot_ty: Vec<IrType>,
     slot_eligible: Vec<bool>,
-    cur_slot_val: Vec<ValueId>,
+    sroa_fields: Vec<[(i32, IrType, bool); 4]>,
+    sroa_nfields: Vec<u8>,
+    sroa_cur_val: Vec<[ValueId; 4]>,
     licm_min_pred: Vec<u32>,
     licm_max_pred: Vec<u32>,
     licm_in_loop: Vec<u32>,
@@ -72,9 +80,10 @@ impl Default for OptScratch {
             cse_gen: 1,
             val_slot: Vec::new(),
             slot_block: Vec::new(),
-            slot_ty: Vec::new(),
             slot_eligible: Vec::new(),
-            cur_slot_val: Vec::new(),
+            sroa_fields: Vec::new(),
+            sroa_nfields: Vec::new(),
+            sroa_cur_val: Vec::new(),
             licm_min_pred: Vec::new(),
             licm_max_pred: Vec::new(),
             licm_in_loop: Vec::new(),
@@ -114,17 +123,18 @@ impl OptScratch {
 
 /// Runs all enabled IR passes according to `cfg`.
 pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
+    let mut cfg_simplified = false;
     if cfg.sroa && !func.slots.is_empty() {
         pass_sroa(func, scratch);
         debug_verify(func, "sroa");
     }
     if cfg.const_fold && cfg.cse {
         // Single fused forward pass doing both constant folding + algebraic simplification + local CSE!
-        pass_const_fold_impl::<true>(func, scratch);
+        cfg_simplified |= pass_const_fold_impl::<true>(func, scratch);
         debug_verify(func, "const_fold+cse");
     } else {
         if cfg.const_fold {
-            pass_const_fold_impl::<false>(func, scratch);
+            cfg_simplified |= pass_const_fold_impl::<false>(func, scratch);
             debug_verify(func, "const_fold");
         }
         if cfg.cse {
@@ -133,7 +143,7 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
         }
     }
     if cfg.licm && func.blocks.len() >= 3 {
-        pass_loop_bce(func, scratch);
+        cfg_simplified |= pass_loop_bce(func, scratch);
         debug_verify(func, "loop_bce");
         pass_licm(func, scratch);
         debug_verify(func, "licm");
@@ -143,7 +153,7 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
         debug_verify(func, "tail_call");
     }
     if cfg.dce {
-        pass_dce(func, scratch);
+        pass_dce(func, scratch, cfg_simplified);
         debug_verify(func, "dce");
     }
     if cfg.peephole && func.blocks.len() > 2 {
@@ -155,12 +165,13 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
 /// Semantics-preserving loop induction-variable bounds-check elimination (O(N)).
 /// For canonical `loop iv in c..end` (c >= 0, step +1), elides `ICmp(Ult, iv, bound)`
 /// when `bound` is provably >= `end`.
-fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) {
+fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
     let nblocks = func.blocks.len();
     let nvals = func.value_types.len();
     if nblocks < 3 || nvals == 0 {
-        return;
+        return false;
     }
+    let mut cfg_simplified = false;
 
     // Map each ValueId -> instruction index in func.insts (u32::MAX if block param).
     scratch.val_slot.clear();
@@ -309,9 +320,13 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) {
             continue;
         }
 
-        // Single-entry loop region check: every block in body_start..=max_back must only be entered from hdr..=max_back.
+        // Single-entry loop region check: every non-trap block in body_start..=max_back must only be entered from hdr..=max_back.
+        // Shared `Term::Unreachable` trap blocks (e.g. `bounds_trap_bb`) cannot jump back into the loop, so ignore them.
         let mut single_entry = true;
         for bi in body_start..=max_back {
+            if matches!(func.blocks[bi].term, Term::Unreachable) {
+                continue;
+            }
             if scratch.licm_min_pred[bi] != u32::MAX
                 && ((scratch.licm_min_pred[bi] as usize) < hdr
                     || (scratch.licm_max_pred[bi] as usize) > max_back)
@@ -324,14 +339,6 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) {
             continue;
         }
 
-        let end_const = match op_of(end_v, &scratch.val_slot, &func.insts) {
-            Some(Op::ConstInt(c)) if c >= 0 => Some(c),
-            _ => None,
-        };
-        let end_trunc_src = match op_of(end_v, &scratch.val_slot, &func.insts) {
-            Some(Op::Trunc(src)) => Some(src),
-            _ => None,
-        };
         // Normalize `Load { ptr, offset }` through up to 4 nested `Add(base, ConstInt(c))` field GEPs.
         let norm_addr = |mut p: ValueId, mut off: i64, val_def: &[u32], insts: &[Inst]| -> (ValueId, i64) {
             for _ in 0..4 {
@@ -352,50 +359,236 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) {
             }
             (p, off)
         };
-        let raw_end_load = match op_of(end_v, &scratch.val_slot, &func.insts) {
-            Some(Op::Load { ptr, offset }) => Some(norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts)),
-            Some(Op::Trunc(src)) => match op_of(src, &scratch.val_slot, &func.insts) {
-                Some(Op::Load { ptr, offset }) => Some(norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts)),
-                _ => None,
-            },
-            _ => None,
-        };
-        let end_load = if let Some((lp, lo)) = raw_end_load {
-            let mut safe = true;
-            for bi in hdr..=max_back {
-                for inst in &func.insts[func.blocks[bi].insts_range()] {
-                    match inst.op {
+
+        // Collect all values `u` provably >= `end_v` (unsigned) when `0 <= iv < end_v`:
+        // looks through `Trunc(src)` and `min(x, y)` `Select`s (fixed stack arrays: 0 allocs).
+        let mut upper_bounds = [ValueId::NONE; 12];
+        let mut ub_len = 1usize;
+        upper_bounds[0] = end_v;
+        let mut ui = 0usize;
+        while ui < ub_len && ub_len < upper_bounds.len() {
+            let cur = upper_bounds[ui];
+            ui += 1;
+            match op_of(cur, &scratch.val_slot, &func.insts) {
+                Some(Op::Trunc(src)) => {
+                    if !upper_bounds[..ub_len].contains(&src) && ub_len < upper_bounds.len() {
+                        upper_bounds[ub_len] = src;
+                        ub_len += 1;
+                    }
+                }
+                Some(Op::Select {
+                    cond: scond,
+                    a: then_val,
+                    b: else_val,
+                }) => {
+                    if let Some(Op::ICmp(sc, x, y)) =
+                        op_of(scond, &scratch.val_slot, &func.insts)
+                    {
+                        let is_min = match sc {
+                            ICmpCond::Ult | ICmpCond::Ule => then_val == x && else_val == y,
+                            ICmpCond::Ugt | ICmpCond::Uge => then_val == y && else_val == x,
+                            ICmpCond::Slt | ICmpCond::Sle => {
+                                cmp_cond == ICmpCond::Slt && then_val == x && else_val == y
+                            }
+                            ICmpCond::Sgt | ICmpCond::Sge => {
+                                cmp_cond == ICmpCond::Slt && then_val == y && else_val == x
+                            }
+                            _ => false,
+                        };
+                        if is_min {
+                            if !upper_bounds[..ub_len].contains(&x) && ub_len < upper_bounds.len() {
+                                upper_bounds[ub_len] = x;
+                                ub_len += 1;
+                            }
+                            if !upper_bounds[..ub_len].contains(&y) && ub_len < upper_bounds.len() {
+                                upper_bounds[ub_len] = y;
+                                ub_len += 1;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ubs = &upper_bounds[..ub_len];
+
+        let mut end_const: Option<i64> = None;
+        let mut raw_end_loads = [(ValueId::NONE, 0i64); 8];
+        let mut raw_loads_len = 0usize;
+        for &ub in ubs {
+            match op_of(ub, &scratch.val_slot, &func.insts) {
+                Some(Op::ConstInt(c)) if c >= 0 => {
+                    end_const = Some(match end_const {
+                        Some(prev) => prev.min(c),
+                        None => c,
+                    });
+                }
+                Some(Op::Load { ptr, offset }) => {
+                    let addr = norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts);
+                    if !raw_end_loads[..raw_loads_len].contains(&addr)
+                        && raw_loads_len < raw_end_loads.len()
+                    {
+                        raw_end_loads[raw_loads_len] = addr;
+                        raw_loads_len += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Single fused scan over `hdr..=max_back`:
+        // - checks call/store invariance for all candidate `raw_end_loads` simultaneously via bitmask
+        // - elides `SAddTrap(iv, 1)` / `UAddTrap(iv, 1)` in `body_start..=max_back` (since `0 <= iv < end_v`)
+        let mut alive_loads: u8 = ((1u16 << raw_loads_len) - 1) as u8;
+        for bi in hdr..=max_back {
+            if matches!(func.blocks[bi].term, Term::Unreachable) {
+                continue;
+            }
+            let in_body = bi >= body_start;
+            let range = func.blocks[bi].insts_range();
+            for ii in range {
+                let op = func.insts[ii].op;
+                if alive_loads != 0 {
+                    match op {
                         Op::Call { .. }
                         | Op::CallIndirect { .. }
                         | Op::CallRuntime { .. }
                         | Op::Memcpy { .. }
                         | Op::MemZero { .. } => {
-                            safe = false;
-                            break;
+                            alive_loads = 0;
                         }
                         Op::Store { ptr, offset, .. }
                         | Op::VStore { ptr, offset, .. }
                         | Op::VStreamStore { ptr, offset, .. }
                         | Op::VTruncStore { ptr, offset, .. } => {
-                            let (sp, so) = norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts);
-                            if sp == lp && (so - lo).abs() < 16 {
-                                safe = false;
-                                break;
+                            let (sp, so) = norm_addr(
+                                ptr,
+                                offset as i64,
+                                &scratch.val_slot,
+                                &func.insts,
+                            );
+                            let mut m = alive_loads;
+                            while m != 0 {
+                                let li = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let (lp, lo) = raw_end_loads[li];
+                                if sp == lp && (so - lo).abs() < 16 {
+                                    alive_loads &= !(1u8 << li);
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
-                if !safe {
-                    break;
+                if in_body {
+                    let can_untrap = match op {
+                        Op::SAddTrap(a, b) if cmp_cond == ICmpCond::Slt => {
+                            (a == iv
+                                && matches!(
+                                    op_of(b, &scratch.val_slot, &func.insts),
+                                    Some(Op::ConstInt(1))
+                                ))
+                                || (b == iv
+                                    && matches!(
+                                        op_of(a, &scratch.val_slot, &func.insts),
+                                        Some(Op::ConstInt(1))
+                                    ))
+                        }
+                        Op::UAddTrap(a, b) if cmp_cond == ICmpCond::Ult => {
+                            (a == iv
+                                && matches!(
+                                    op_of(b, &scratch.val_slot, &func.insts),
+                                    Some(Op::ConstInt(1))
+                                ))
+                                || (b == iv
+                                    && matches!(
+                                        op_of(a, &scratch.val_slot, &func.insts),
+                                        Some(Op::ConstInt(1))
+                                    ))
+                        }
+                        _ => false,
+                    };
+                    if can_untrap {
+                        if let Op::SAddTrap(a, b) | Op::UAddTrap(a, b) = op {
+                            func.insts[ii].op = Op::Add(a, b);
+                            if ii < func.inst_meta.len()
+                                && func.inst_meta[ii].1 == crate::link::OriginTag::OverflowTrap
+                            {
+                                func.inst_meta[ii].1 = crate::link::OriginTag::UserWork;
+                            }
+                        }
+                    }
                 }
             }
-            if safe { Some((lp, lo)) } else { None }
-        } else {
-            None
+        }
+        let mut end_loads = [(ValueId::NONE, 0i64); 8];
+        let mut end_loads_len = 0usize;
+        while alive_loads != 0 {
+            let li = alive_loads.trailing_zeros() as usize;
+            alive_loads &= alive_loads - 1;
+            end_loads[end_loads_len] = raw_end_loads[li];
+            end_loads_len += 1;
+        }
+        let inv_loads = &end_loads[..end_loads_len];
+
+        let is_iv_or_ext = |v: ValueId, val_def: &[u32], insts: &[Inst]| -> bool {
+            v == iv
+                || matches!(
+                    op_of(v, val_def, insts),
+                    Some(Op::ZExt(s) | Op::SExt(s)) if s == iv
+                )
+        };
+        let is_iv_plus_one = |v: ValueId, val_def: &[u32], insts: &[Inst]| -> bool {
+            let inner = match op_of(v, val_def, insts) {
+                Some(Op::ZExt(s) | Op::SExt(s)) => s,
+                _ => v,
+            };
+            match op_of(inner, val_def, insts) {
+                Some(Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b)) => {
+                    (is_iv_or_ext(a, val_def, insts)
+                        && matches!(op_of(b, val_def, insts), Some(Op::ConstInt(1))))
+                        || (is_iv_or_ext(b, val_def, insts)
+                            && matches!(op_of(a, val_def, insts), Some(Op::ConstInt(1))))
+                }
+                _ => false,
+            }
+        };
+        let check_bound_ok = |bound_v: ValueId, val_def: &[u32], insts: &[Inst]| -> bool {
+            if ubs.contains(&bound_v) {
+                return true;
+            }
+            if let Some(Op::ZExt(s) | Op::SExt(s)) = op_of(bound_v, val_def, insts) {
+                if ubs.contains(&s) {
+                    return true;
+                }
+            }
+            if let (Some(e), Some(Op::ConstInt(l))) = (end_const, op_of(bound_v, val_def, insts)) {
+                if l >= 0 && e <= l {
+                    return true;
+                }
+            }
+            if !inv_loads.is_empty() {
+                let load_addr = match op_of(bound_v, val_def, insts) {
+                    Some(Op::Load { ptr, offset }) => Some(norm_addr(ptr, offset as i64, val_def, insts)),
+                    Some(Op::ZExt(s) | Op::SExt(s)) => match op_of(s, val_def, insts) {
+                        Some(Op::Load { ptr, offset }) => {
+                            Some(norm_addr(ptr, offset as i64, val_def, insts))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(addr) = load_addr {
+                    if inv_loads.contains(&addr) {
+                        return true;
+                    }
+                }
+            }
+            false
         };
 
-        // Elide proven-in-bounds `ICmp(Ult, iv_ext, bound)` checks in `body_start..=max_back`.
+        // 2. Elide proven-in-bounds `ICmp(Ult, iv_ext, bound)` and 1-element slice
+        //    `And(ICmp(Ule, iv_ext, iv_ext+1), ICmp(Ule, iv_ext+1, bound))` checks in `body_start..=max_back`.
         for bi in body_start..=max_back {
             let Term::BrIf {
                 cond: bcond,
@@ -406,53 +599,42 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) {
             else {
                 continue;
             };
-            let Some(Op::ICmp(ICmpCond::Ult, idx_v, bound_v)) =
-                op_of(bcond, &scratch.val_slot, &func.insts)
-            else {
-                continue;
+            let elide = match op_of(bcond, &scratch.val_slot, &func.insts) {
+                Some(Op::ICmp(ICmpCond::Ult, idx_v, bound_v)) => {
+                    is_iv_or_ext(idx_v, &scratch.val_slot, &func.insts)
+                        && check_bound_ok(bound_v, &scratch.val_slot, &func.insts)
+                }
+                Some(Op::And(c1, c2)) => {
+                    let is_pair = |a: ValueId, b: ValueId| -> bool {
+                        let Some(Op::ICmp(ICmpCond::Ule, lo, hi1)) =
+                            op_of(a, &scratch.val_slot, &func.insts)
+                        else {
+                            return false;
+                        };
+                        let Some(Op::ICmp(ICmpCond::Ule, hi2, bound_v)) =
+                            op_of(b, &scratch.val_slot, &func.insts)
+                        else {
+                            return false;
+                        };
+                        hi1 == hi2
+                            && is_iv_or_ext(lo, &scratch.val_slot, &func.insts)
+                            && is_iv_plus_one(hi1, &scratch.val_slot, &func.insts)
+                            && check_bound_ok(bound_v, &scratch.val_slot, &func.insts)
+                    };
+                    is_pair(c1, c2) || is_pair(c2, c1)
+                }
+                _ => false,
             };
-            let idx_matches = idx_v == iv
-                || matches!(
-                    op_of(idx_v, &scratch.val_slot, &func.insts),
-                    Some(Op::ZExt(s) | Op::SExt(s)) if s == iv
-                );
-            if !idx_matches {
-                continue;
-            }
-            let bound_ok = bound_v == end_v
-                || end_trunc_src == Some(bound_v)
-                || matches!(
-                    op_of(bound_v, &scratch.val_slot, &func.insts),
-                    Some(Op::ZExt(s) | Op::SExt(s)) if s == end_v
-                )
-                || matches!(
-                    (end_const, op_of(bound_v, &scratch.val_slot, &func.insts)),
-                    (Some(e), Some(Op::ConstInt(l))) if l >= 0 && e <= l
-                )
-                || if let Some((lp, lo)) = end_load {
-                    match op_of(bound_v, &scratch.val_slot, &func.insts) {
-                        Some(Op::Load { ptr, offset }) => {
-                            norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts) == (lp, lo)
-                        }
-                        Some(Op::ZExt(s) | Op::SExt(s)) => match op_of(s, &scratch.val_slot, &func.insts) {
-                            Some(Op::Load { ptr, offset }) => {
-                                norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts) == (lp, lo)
-                            }
-                            _ => false,
-                        },
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-            if bound_ok {
+            if elide {
                 func.blocks[bi].term = Term::Br {
                     target: bok,
                     args: then_args,
                 };
+                cfg_simplified = true;
             }
         }
     }
+    cfg_simplified
 }
 
 fn pass_jump_thread(func: &mut IrFunc, scratch: &mut OptScratch) {
@@ -517,6 +699,16 @@ fn pass_jump_thread(func: &mut IrFunc, scratch: &mut OptScratch) {
 // Promotes single-block, non-escaping `StackSlot`s that are only accessed via
 // direct `Load`/`Store` at offset 0 of a uniform scalar `IrType` into SSA values!
 
+fn scalar_byte_size(ty: IrType) -> Option<i32> {
+    match ty {
+        IrType::I8 => Some(1),
+        IrType::I16 => Some(2),
+        IrType::I32 | IrType::F32 => Some(4),
+        IrType::I64 | IrType::F64 | IrType::Ptr => Some(8),
+        _ => None,
+    }
+}
+
 fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
     let nslots = func.slots.len();
     let nvals = func.value_types.len();
@@ -529,10 +721,14 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
     scratch.val_slot.resize(nvals, u32::MAX);
     scratch.slot_block.clear();
     scratch.slot_block.resize(nslots, u32::MAX);
-    scratch.slot_ty.clear();
-    scratch.slot_ty.resize(nslots, IrType::Void);
     scratch.slot_eligible.clear();
     scratch.slot_eligible.resize(nslots, true);
+
+    // Up to 4 non-overlapping scalar fields `(offset, ty, stored)` per slot (reused in OptScratch: 0 allocs).
+    scratch.sroa_fields.clear();
+    scratch.sroa_fields.resize(nslots, [(0, IrType::Void, false); 4]);
+    scratch.sroa_nfields.clear();
+    scratch.sroa_nfields.resize(nslots, 0);
 
     for (bi, b) in func.blocks.iter().enumerate() {
         for inst in &func.insts[b.insts_range()] {
@@ -550,8 +746,52 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
         }
     }
 
-    let mut remaining_eligible = nslots;
-    // Check every use of every SlotAddr value: only Load/Store at offset 0 of uniform scalar type in same block!
+    let mut remaining_eligible = scratch.slot_eligible.iter().filter(|&&e| e).count();
+    if remaining_eligible == 0 {
+        return;
+    }
+
+    let find_or_add_field = |fields: &mut [(i32, IrType, bool); 4],
+                             nfields: &mut u8,
+                             off: i32,
+                             ty: IrType,
+                             is_store: bool|
+     -> bool {
+        let Some(sz) = scalar_byte_size(ty) else {
+            return false;
+        };
+        if off < 0 {
+            return false;
+        }
+        let n = *nfields as usize;
+        for f in &mut fields[..n] {
+            if f.0 == off {
+                if f.1 != ty {
+                    return false;
+                }
+                if is_store {
+                    f.2 = true;
+                    return true;
+                } else {
+                    // Require every Load to be preceded by a Store to the same field in the same block.
+                    return f.2;
+                }
+            }
+            let fsz = scalar_byte_size(f.1).unwrap_or(0);
+            if off < f.0 + fsz && f.0 < off + sz {
+                // Overlapping partial access.
+                return false;
+            }
+        }
+        if !is_store || n >= 4 {
+            return false;
+        }
+        fields[n] = (off, ty, true);
+        *nfields = (n + 1) as u8;
+        true
+    };
+
+    // Check every use of every SlotAddr value: only non-overlapping scalar Load/Store in the same block!
     for (bi, b) in func.blocks.iter().enumerate() {
         for inst in &func.insts[b.insts_range()] {
             match inst.op {
@@ -560,18 +800,15 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
                     if !scratch.slot_eligible[s] {
                         continue;
                     }
-                    if offset != 0
-                        || scratch.slot_block[s] != bi as u32
-                        || matches!(inst.ty, IrType::Void | IrType::V128(_) | IrType::V256(_))
+                    if scratch.slot_block[s] != bi as u32
+                        || !find_or_add_field(
+                            &mut scratch.sroa_fields[s],
+                            &mut scratch.sroa_nfields[s],
+                            offset,
+                            inst.ty,
+                            false,
+                        )
                     {
-                        scratch.slot_eligible[s] = false;
-                        remaining_eligible -= 1;
-                        if remaining_eligible == 0 {
-                            return;
-                        }
-                    } else if scratch.slot_ty[s] == IrType::Void {
-                        scratch.slot_ty[s] = inst.ty;
-                    } else if scratch.slot_ty[s] != inst.ty {
                         scratch.slot_eligible[s] = false;
                         remaining_eligible -= 1;
                         if remaining_eligible == 0 {
@@ -593,18 +830,15 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
                     if !scratch.slot_eligible[s] {
                         continue;
                     }
-                    if offset != 0
-                        || scratch.slot_block[s] != bi as u32
-                        || matches!(vty, IrType::Void | IrType::V128(_) | IrType::V256(_))
+                    if scratch.slot_block[s] != bi as u32
+                        || !find_or_add_field(
+                            &mut scratch.sroa_fields[s],
+                            &mut scratch.sroa_nfields[s],
+                            offset,
+                            vty,
+                            true,
+                        )
                     {
-                        scratch.slot_eligible[s] = false;
-                        remaining_eligible -= 1;
-                        if remaining_eligible == 0 {
-                            return;
-                        }
-                    } else if scratch.slot_ty[s] == IrType::Void {
-                        scratch.slot_ty[s] = vty;
-                    } else if scratch.slot_ty[s] != vty {
                         scratch.slot_eligible[s] = false;
                         remaining_eligible -= 1;
                         if remaining_eligible == 0 {
@@ -644,8 +878,8 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
 
     scratch.replacements.clear();
     scratch.replacements.resize(nvals, ValueId::NONE);
-    scratch.cur_slot_val.clear();
-    scratch.cur_slot_val.resize(nslots, ValueId::NONE);
+    scratch.sroa_cur_val.clear();
+    scratch.sroa_cur_val.resize(nslots, [ValueId::NONE; 4]);
     let mut any_changed = false;
 
     for bi in 0..func.blocks.len() {
@@ -658,28 +892,37 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
             }
             let inst = func.insts[ii];
             match inst.op {
-                Op::Store {
-                    ptr,
-                    offset: 0,
-                    val,
-                } => {
+                Op::Store { ptr, offset, val } => {
                     let s = scratch.val_slot[ptr.0 as usize];
                     if s != u32::MAX && scratch.slot_eligible[s as usize] {
-                        scratch.cur_slot_val[s as usize] = val;
-                        func.insts[ii].op = Op::Nop;
-                        any_changed = true;
+                        let si = s as usize;
+                        let n = scratch.sroa_nfields[si] as usize;
+                        for fi in 0..n {
+                            if scratch.sroa_fields[si][fi].0 == offset {
+                                scratch.sroa_cur_val[si][fi] = val;
+                                func.insts[ii].op = Op::Nop;
+                                any_changed = true;
+                                break;
+                            }
+                        }
                     }
                 }
-                Op::Load { ptr, offset: 0 } => {
+                Op::Load { ptr, offset } => {
                     let s = scratch.val_slot[ptr.0 as usize];
-                    if s != u32::MAX
-                        && scratch.slot_eligible[s as usize]
-                        && scratch.cur_slot_val[s as usize] != ValueId::NONE
-                    {
-                        scratch.replacements[inst.dst.0 as usize] =
-                            scratch.cur_slot_val[s as usize];
-                        func.insts[ii].op = Op::Nop;
-                        any_changed = true;
+                    if s != u32::MAX && scratch.slot_eligible[s as usize] {
+                        let si = s as usize;
+                        let n = scratch.sroa_nfields[si] as usize;
+                        for fi in 0..n {
+                            if scratch.sroa_fields[si][fi].0 == offset
+                                && scratch.sroa_cur_val[si][fi] != ValueId::NONE
+                            {
+                                scratch.replacements[inst.dst.0 as usize] =
+                                    scratch.sroa_cur_val[si][fi];
+                                func.insts[ii].op = Op::Nop;
+                                any_changed = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -888,8 +1131,62 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
     }
 }
 
+/// Conservative signed `[min, max]` range for a value in `pass_const_fold_impl`.
+/// Uses only L1-hot `const_kind` + `const_vals` (zero extra arrays or IR lookups).
+#[inline]
+fn val_signed_range(
+    v: ValueId,
+    ty: IrType,
+    const_kind: &[u8],
+    const_vals: &[u64],
+) -> Option<(i128, i128)> {
+    let vi = v.0 as usize;
+    match const_kind[vi] {
+        CK_INT => {
+            let c = const_vals[vi];
+            let s = match ty {
+                IrType::I8 => (c as i8) as i128,
+                IrType::I16 => (c as i16) as i128,
+                IrType::I32 => (c as i32) as i128,
+                IrType::I64 => (c as i64) as i128,
+                _ => return None,
+            };
+            Some((s, s))
+        }
+        CK_ZEXT_I8 => Some((0, (1i128 << 8) - 1)),
+        CK_ZEXT_I16 => Some((0, (1i128 << 16) - 1)),
+        CK_ZEXT_I32 => Some((0, (1i128 << 32) - 1)),
+        CK_SEXT_I8 => Some((i8::MIN as i128, i8::MAX as i128)),
+        CK_SEXT_I16 => Some((i16::MIN as i128, i16::MAX as i128)),
+        CK_SEXT_I32 => Some((i32::MIN as i128, i32::MAX as i128)),
+        CK_AND_MASK => {
+            let raw = const_vals[vi];
+            let mask = match ty {
+                IrType::I8 => (raw as i8) as i128,
+                IrType::I16 => (raw as i16) as i128,
+                IrType::I32 => (raw as i32) as i128,
+                IrType::I64 => (raw as i64) as i128,
+                _ => return None,
+            };
+            if mask >= 0 { Some((0, mask)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn signed_ty_bounds(ty: IrType) -> Option<(i128, i128)> {
+    match ty {
+        IrType::I8 => Some((i8::MIN as i128, i8::MAX as i128)),
+        IrType::I16 => Some((i16::MIN as i128, i16::MAX as i128)),
+        IrType::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
+        IrType::I64 => Some((i64::MIN as i128, i64::MAX as i128)),
+        _ => None,
+    }
+}
+
 /// Fused single-sweep Constant Folding + Algebraic Simplification + optional Local CSE.
-fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut OptScratch) {
+fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
     let nvals = func.value_types.len();
     scratch.const_kind.clear();
     scratch.const_kind.resize(nvals, CK_NONE);
@@ -899,6 +1196,7 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
     scratch.replacements.clear();
     scratch.replacements.resize(nvals, ValueId::NONE);
     let mut any_replaced = false;
+    let mut cfg_simplified = false;
 
     let nblocks = func.blocks.len();
     if DO_CSE {
@@ -1109,6 +1407,16 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         scratch.replacements[d] = b;
                         any_replaced = true;
                         Some(Op::Nop)
+                    } else if let (Some((lo, hi)), Some((amin, amax)), Some((bmin, bmax))) = (
+                        signed_ty_bounds(ty),
+                        val_signed_range(a, ty, &scratch.const_kind, &scratch.const_vals),
+                        val_signed_range(b, ty, &scratch.const_kind, &scratch.const_vals),
+                    ) {
+                        if amin + bmin >= lo && amax + bmax <= hi {
+                            Some(Op::Add(a, b))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -1151,6 +1459,16 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         Some(Op::Nop)
                     } else if a == b {
                         Some(Op::ConstInt(0))
+                    } else if let (Some((lo, hi)), Some((amin, amax)), Some((bmin, bmax))) = (
+                        signed_ty_bounds(ty),
+                        val_signed_range(a, ty, &scratch.const_kind, &scratch.const_vals),
+                        val_signed_range(b, ty, &scratch.const_kind, &scratch.const_vals),
+                    ) {
+                        if amin - bmax >= lo && amax - bmin <= hi {
+                            Some(Op::Sub(a, b))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -1195,6 +1513,22 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         scratch.replacements[d] = b;
                         any_replaced = true;
                         Some(Op::Nop)
+                    } else if let (Some((lo, hi)), Some((amin, amax)), Some((bmin, bmax))) = (
+                        signed_ty_bounds(ty),
+                        val_signed_range(a, ty, &scratch.const_kind, &scratch.const_vals),
+                        val_signed_range(b, ty, &scratch.const_kind, &scratch.const_vals),
+                    ) {
+                        let p0 = amin * bmin;
+                        let p1 = amin * bmax;
+                        let p2 = amax * bmin;
+                        let p3 = amax * bmax;
+                        let pmin = p0.min(p1).min(p2).min(p3);
+                        let pmax = p0.max(p1).max(p2).max(p3);
+                        if pmin >= lo && pmax <= hi {
+                            Some(Op::Mul(a, b))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -1303,6 +1637,13 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         any_replaced = true;
                         Some(Op::Nop)
                     } else {
+                        if bk == CK_INT {
+                            scratch.const_kind[d] = CK_AND_MASK;
+                            scratch.const_vals[d] = bv as u64;
+                        } else if ak == CK_INT {
+                            scratch.const_kind[d] = CK_AND_MASK;
+                            scratch.const_vals[d] = av as u64;
+                        }
                         None
                     }
                 }
@@ -1461,6 +1802,12 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         };
                         Some(Op::ConstInt(r))
                     } else {
+                        scratch.const_kind[d] = match func.val_ty(a) {
+                            IrType::I8 => CK_SEXT_I8,
+                            IrType::I16 => CK_SEXT_I16,
+                            IrType::I32 => CK_SEXT_I32,
+                            _ => CK_NONE,
+                        };
                         None
                     }
                 }
@@ -1475,6 +1822,12 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         };
                         Some(Op::ConstInt(r))
                     } else {
+                        scratch.const_kind[d] = match func.val_ty(a) {
+                            IrType::I8 => CK_ZEXT_I8,
+                            IrType::I16 => CK_ZEXT_I16,
+                            IrType::I32 => CK_ZEXT_I32,
+                            _ => CK_NONE,
+                        };
                         None
                     }
                 }
@@ -1727,6 +2080,20 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                     _ => {}
                 }
                 func.insts[ii].op = fop;
+                if ii < func.inst_meta.len()
+                    && func.inst_meta[ii].1 == crate::link::OriginTag::OverflowTrap
+                    && !matches!(
+                        fop,
+                        Op::SAddTrap(..)
+                            | Op::UAddTrap(..)
+                            | Op::SSubTrap(..)
+                            | Op::USubTrap(..)
+                            | Op::SMulTrap(..)
+                            | Op::UMulTrap(..)
+                    )
+                {
+                    func.inst_meta[ii].1 = crate::link::OriginTag::UserWork;
+                }
                 if matches!(fop, Op::Nop) {
                     continue;
                 }
@@ -1814,10 +2181,12 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                     (else_bb, else_args)
                 };
                 func.blocks[bi].term = Term::Br { target, args };
+                cfg_simplified = true;
             }
         }
         active_chain_bb = bi as u32;
     }
+    cfg_simplified
 }
 
 #[inline]
@@ -2002,7 +2371,75 @@ fn pass_tail_call(func: &mut IrFunc) {
 // Pass 4: Dead Code Elimination (DCE, O(N) backward sweep)
 // ---------------------------------------------------------------------------
 
-fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch) {
+fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool) {
+    // 1. Remove unreachable blocks (e.g. trap blocks orphaned by bounds-check elimination),
+    //    only when an earlier pass actually folded a branch.
+    let nblocks = func.blocks.len();
+    if prune_unreachable && nblocks > 1 {
+        scratch.licm_min_pred.clear();
+        scratch.licm_min_pred.resize(nblocks, u32::MAX);
+        scratch.licm_max_pred.clear();
+        scratch.licm_min_pred[0] = 0;
+        scratch.licm_max_pred.push(0);
+        let mut wi = 0usize;
+        while wi < scratch.licm_max_pred.len() {
+            let bi = scratch.licm_max_pred[wi] as usize;
+            wi += 1;
+            let mut visit = |t: BlockId| {
+                let ti = t.0 as usize;
+                if ti < nblocks && scratch.licm_min_pred[ti] == u32::MAX {
+                    scratch.licm_min_pred[ti] = 0;
+                    scratch.licm_max_pred.push(ti as u32);
+                }
+            };
+            match func.blocks[bi].term {
+                Term::Br { target, .. } => visit(target),
+                Term::BrIf {
+                    then_bb, else_bb, ..
+                } => {
+                    visit(then_bb);
+                    visit(else_bb);
+                }
+                _ => {}
+            }
+        }
+        if scratch.licm_max_pred.len() < nblocks {
+            let mut new_idx = 0u32;
+            for bi in 0..nblocks {
+                if scratch.licm_min_pred[bi] != u32::MAX {
+                    scratch.licm_min_pred[bi] = new_idx;
+                    new_idx += 1;
+                } else {
+                    for ii in func.blocks[bi].insts_range() {
+                        func.insts[ii].op = Op::Nop;
+                        func.insts[ii].dst = ValueId::NONE;
+                    }
+                }
+            }
+            let mut write = 0usize;
+            for bi in 0..nblocks {
+                if scratch.licm_min_pred[bi] != u32::MAX {
+                    let mut blk = func.blocks[bi];
+                    match &mut blk.term {
+                        Term::Br { target, .. } => {
+                            *target = BlockId(scratch.licm_min_pred[target.0 as usize]);
+                        }
+                        Term::BrIf {
+                            then_bb, else_bb, ..
+                        } => {
+                            *then_bb = BlockId(scratch.licm_min_pred[then_bb.0 as usize]);
+                            *else_bb = BlockId(scratch.licm_min_pred[else_bb.0 as usize]);
+                        }
+                        _ => {}
+                    }
+                    func.blocks[write] = blk;
+                    write += 1;
+                }
+            }
+            func.blocks.truncate(write);
+        }
+    }
+
     let nvals = func.value_types.len();
     scratch.use_counts.clear();
     scratch.use_counts.resize(nvals, 0);

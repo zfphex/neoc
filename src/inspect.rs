@@ -140,7 +140,7 @@ pub fn build_fn_report(
                     });
                 }
             }
-            Loc::None => {}
+            Loc::None | Loc::Remat(_) => {}
         }
     }
     let mut spilled_vars: Vec<(u16, String)> = Vec::with_capacity(alloc.num_spills as usize);
@@ -1006,7 +1006,14 @@ pub fn inspect_typed_fn<I: SymInterner>(
 
     let target = TargetDesc::for_arch(opts.target);
     allocate_regs(&sc.ir, &target, &opts.opt, &mut sc.ra, &mut sc.alloc);
-    plan_frame_into(&sc.ir, &target, &sc.alloc, &opts.opt, &mut sc.frame);
+    plan_frame_into(
+        &sc.ir,
+        &target,
+        &sc.alloc,
+        &opts.opt,
+        &mut sc.ra,
+        &mut sc.frame,
+    );
 
     sc.code.clear();
     sc.code.enable_inspect();
@@ -1101,7 +1108,14 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
 
     let target = TargetDesc::for_arch(opts.target);
     allocate_regs(&sc.ir, &target, &opts.opt, &mut sc.ra, &mut sc.alloc);
-    plan_frame_into(&sc.ir, &target, &sc.alloc, &opts.opt, &mut sc.frame);
+    plan_frame_into(
+        &sc.ir,
+        &target,
+        &sc.alloc,
+        &opts.opt,
+        &mut sc.ra,
+        &mut sc.frame,
+    );
 
     let code_bytes = if sig.contracts.max_bytes.is_some() {
         sc.code.clear();

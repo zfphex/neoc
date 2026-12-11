@@ -8008,7 +8008,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 });
                 self.move_states.push(MoveState::Live);
                 self.out.stmt_locals[sid.0 as usize] = Some(lid);
-                self.scopes.push((*var, lid));
+                if self.interner.resolve_sym(*var) != "_" {
+                    self.scopes.push((*var, lid));
+                }
                 let prev_simd = if *is_simd {
                     self.simd_loop_depth += 1;
                     self.begin_simd_plan(lid, *iter, iter_ty, false, &[])

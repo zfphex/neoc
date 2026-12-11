@@ -2436,9 +2436,15 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     .alloc_stmt(StmtKind::LoopInfinite { body }, start.merge(end)),
             );
         }
-        // Iterator loop: `loop ident in expr (where expr)?:`
-        if self.peek() == TokKind::Ident && self.peek_at(1) == TokKind::KwIn {
-            let (var, _) = self.expect_ident("stmt.loop.unified")?;
+        // Iterator loop: `loop ident in expr (where expr)?:` (supports `_` wildcard)
+        if matches!(self.peek(), TokKind::Ident | TokKind::Underscore)
+            && self.peek_at(1) == TokKind::KwIn
+        {
+            let var = if self.eat(TokKind::Underscore) {
+                self.interner.intern_sym("_")
+            } else {
+                self.expect_ident("stmt.loop.unified")?.0
+            };
             self.bump(); // `in`
             let iter = self.parse_expr(0)?;
             let filter = if self.eat(TokKind::KwWhere) {
@@ -2478,7 +2484,11 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     fn parse_simd_loop_stmt(&mut self) -> Option<StmtId> {
         let start = self.expect(TokKind::KwSimd, "data.simd-loop")?;
         self.expect(TokKind::KwLoop, "data.simd-loop")?;
-        let (var, _) = self.expect_ident("data.simd-loop")?;
+        let var = if self.eat(TokKind::Underscore) {
+            self.interner.intern_sym("_")
+        } else {
+            self.expect_ident("data.simd-loop")?.0
+        };
         self.expect(TokKind::KwIn, "data.simd-loop")?;
         let iter = self.parse_expr(0)?;
         let filter = if self.eat(TokKind::KwWhere) {

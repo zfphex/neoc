@@ -6163,3 +6163,230 @@ fn main() -> i32:
     );
 }
 
+#[test]
+fn test_loop_wildcard_bce_stack_reuse_and_remat() {
+    // 1. `loop _ in 0..n:` (including nested wildcard loops)
+    let src_wildcard = r#"
+fn count_work(n: i32) -> i32:
+    mut acc = 0
+    loop _ in 0..n:
+        loop _ in 0..3:
+            acc += 1
+    return acc
+
+fn main() -> i32:
+    return count_work(5)
+"#;
+    assert_eq!(
+        run_jit_i32(src_wildcard, CompileOptions::default()).expect("loop _ in 0..n"),
+        15
+    );
+
+    // 2. Bounds-check & overflow-check elimination on `0..a.len.min(b.len)`,
+    //    constant-length array loop `0..3`, and constant string indexing/slicing.
+    let src_bce = r#"
+const ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+fn str_cmp_ci(a: str, b: str) -> i32:
+    n = a.len.min(b.len)
+    loop i in 0..n:
+        a_ch = a[i]
+        b_ch = b[i]
+        ca = select(a_ch >= 'A' && a_ch <= 'Z', a_ch | 32, a_ch)
+        cb = select(b_ch >= 'A' && b_ch <= 'Z', b_ch | 32, b_ch)
+        if ca != cb:
+            return (ca as i32) - (cb as i32)
+    return (a.len as i32) - (b.len as i32)
+
+fn sum_arr3(xs: [i32, 3], ys: [str, 3]) -> i32:
+    mut acc = 0
+    loop i in 0..3:
+        acc += xs[i]
+        acc += ys[i].len as i32
+    return acc
+
+fn count_alpha(target: u8) -> i32:
+    mut hits = 0
+    loop k in 0..26:
+        ch = ALPHABET[k]
+        s = ALPHABET[(k as u64)..((k + 1) as u64)]
+        if ch == target && s.len == 1:
+            hits += 1
+    return hits
+
+fn main() -> i32:
+    c = str_cmp_ci("Hello", "hello")
+    s = sum_arr3([10, 20, 30], ["a", "bb", "ccc"])
+    h = count_alpha('M')
+    return c + s + h
+"#;
+    let (prog_bce, ir_bce) =
+        compile_source_with_ir("bce.neo", src_bce, CompileOptions::default()).expect("compile bce");
+    assert_eq!(
+        run_jit_i32(src_bce, CompileOptions::default()).expect("run bce"),
+        67
+    );
+    for f in &ir_bce {
+        let name = prog_bce
+            .index
+            .interner
+            .resolve(prog_bce.index.fns[f.fn_id as usize].name);
+        if matches!(name, "str_cmp_ci" | "sum_arr3" | "count_alpha") {
+            let has_bounds_trap = f.blocks.iter().any(|b| {
+                f.insts[b.insts_range()].iter().any(|inst| {
+                    matches!(
+                        inst.op,
+                        neoc::ir::Op::CallRuntime {
+                            func: neoc::runtime::RuntimeFn::TrapBounds,
+                            ..
+                        }
+                    )
+                })
+            });
+            assert!(
+                !has_bounds_trap,
+                "expected 0 TrapBounds in `{name}`, but TrapBounds remained in IR"
+            );
+        }
+    }
+
+    // 3. Stack slot coloring + constant `set` builder `.rodata` folding:
+    //    many sequential `set` calls must not bloat the stack frame linearly.
+    let src_set = r#"
+struct Props:
+    a: i64 = 0
+    b: i64 = 1
+    c: i64 = 2
+    d: i64 = 3
+    e: i64 = 4
+    f: i64 = 5
+    g: i64 = 6
+    h: i64 = 7
+
+fn draw_box(x: i32) -> i32:
+    set ..Props as p
+    return x + (p.a + p.b + p.c + p.d + p.e + p.f + p.g + p.h) as i32
+
+fn draw_many(dyn_v: i64) -> i32:
+    mut s = 0
+    s += draw_box(1).a(10).b(20)
+    s += draw_box(2).a(dyn_v).c(30)
+    s += draw_box(3).a(dyn_v + 1).d(40)
+    s += draw_box(4).a(dyn_v + 2).e(50)
+    s += draw_box(5).a(dyn_v + 3).f(60)
+    s += draw_box(6).a(dyn_v + 4).g(70)
+    return s
+
+fn main() -> i32:
+    return draw_many(5)
+"#;
+    assert_eq!(
+        run_jit_i32(src_set, CompileOptions::default()).expect("run set coloring"),
+        483
+    );
+    let (prog_set, ir_set) =
+        compile_source_with_ir("set.neo", src_set, CompileOptions::default()).expect("compile set");
+    let draw_many_ir = ir_set
+        .iter()
+        .find(|f| {
+            prog_set
+                .index
+                .interner
+                .resolve(prog_set.index.fns[f.fn_id as usize].name)
+                == "draw_many"
+        })
+        .expect("draw_many");
+    let target = neoc::regalloc::TargetDesc::for_arch(neoc::config::TargetArch::AArch64);
+    let mut scratch = neoc::regalloc::RegAllocScratch::default();
+    let mut alloc = neoc::regalloc::RegAllocation::default();
+    neoc::regalloc::allocate_regs(
+        draw_many_ir,
+        &target,
+        &neoc::config::OptConfig::default(),
+        &mut scratch,
+        &mut alloc,
+    );
+    let frame = neoc::regalloc::plan_frame(
+        draw_many_ir,
+        &target,
+        &alloc,
+        &neoc::config::OptConfig::default(),
+    );
+    // 6 calls with 64-byte Props each would be >= 384 B without coloring; with coloring + rodata folding it's <= 192 B.
+    assert!(
+        frame.stack_size <= 192,
+        "expected draw_many stack_size <= 192 B with slot coloring, got {} B",
+        frame.stack_size
+    );
+
+    // 4. `OptConfig::none()` must bypass slot coloring (sequential layout) and match semantics.
+    let mut opts_none = CompileOptions::default();
+    opts_none.opt = neoc::config::OptConfig::none();
+    assert_eq!(
+        run_jit_i32(src_set, opts_none).expect("run set OptConfig::none"),
+        483
+    );
+
+    // 5. `val_signed_range` on `Op::And` with sign-bit mask must NOT elide `SSubTrap` on `i32`.
+    let src_and_trap = r#"
+fn mask_sub_i32(y: i32) -> i32:
+    x: i32 = y & (-2147483647 - 1)
+    return x - 100
+
+fn main() -> i32:
+    return mask_sub_i32(0)
+"#;
+    let (prog_and, ir_and) =
+        compile_source_with_ir("and_trap.neo", src_and_trap, CompileOptions::default())
+            .expect("compile and_trap");
+    let mask_fn = ir_and
+        .iter()
+        .find(|f| {
+            prog_and
+                .index
+                .interner
+                .resolve(prog_and.index.fns[f.fn_id as usize].name)
+                == "mask_sub_i32"
+        })
+        .expect("mask_sub_i32");
+    let has_ssub_trap = mask_fn.blocks.iter().any(|b| {
+        mask_fn.insts[b.insts_range()]
+            .iter()
+            .any(|inst| matches!(inst.op, neoc::ir::Op::SSubTrap(..)))
+    });
+    assert!(
+        has_ssub_trap,
+        "expected SSubTrap to remain for `(y & i32::MIN) - 100`"
+    );
+
+    // 6. Pressure-driven `Loc::Remat` under high live-across-call register pressure.
+    let src_remat = r#"
+fn helper(x: i64) -> i64:
+    return x + 1
+
+fn pressure_test(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i32:
+    k1: i64 = 10
+    k2: i64 = 20
+    k3: i64 = 30
+    k4: i64 = 40
+    k5: i64 = 50
+    r1 = helper(a + k1)
+    r2 = helper(b + k2)
+    r3 = helper(c + k3)
+    r4 = helper(d + k4)
+    r5 = helper(e + k5)
+    r6 = helper(f + r1 + r2)
+    r7 = helper(g + r3 + r4)
+    r8 = helper(h + r5)
+    return (a + b + c + d + e + f + g + h + k1 + k2 + k3 + k4 + k5 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8) as i32
+
+fn main() -> i32:
+    return pressure_test(1, 2, 3, 4, 5, 6, 7, 8)
+"#;
+    let res_opt =
+        run_jit_i32(src_remat, CompileOptions::default()).expect("run pressure_test default");
+    let res_none = run_jit_i32(src_remat, opts_none).expect("run pressure_test none");
+    assert_eq!(res_opt, res_none);
+}
+
+

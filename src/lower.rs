@@ -14260,11 +14260,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                     #[derive(Clone, Copy)]
                     enum EvalOv {
-                        Field(u16, ValueId),
+                        Field(u16, ValueId, Option<u64>),
                         Spread(SymId, ValueId),
                     }
                     let total_ov = ov_extra.len() + ov_len;
-                    let mut eval_arr = [EvalOv::Field(0, ValueId::NONE); 8];
+                    let mut eval_arr = [EvalOv::Field(0, ValueId::NONE, None); 8];
                     let mut eval_vec: Vec<EvalOv> = if total_ov > 8 {
                         Vec::with_capacity(total_ov)
                     } else {
@@ -14282,7 +14282,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     }
                                     None => self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1)),
                                 };
-                                EvalOv::Field(fidx, v)
+                                let cbits = self.ir.insts.last().and_then(|inst| {
+                                    if inst.dst == v {
+                                        match inst.op {
+                                            Op::ConstInt(c) => Some(c as u64),
+                                            Op::ConstFloat(bits) => Some(bits),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                });
+                                EvalOv::Field(fidx, v, cbits)
                             }
                             SetOv::Spread {
                                 alias,
@@ -14328,7 +14339,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                         last_spread = Some((oi, sp));
                                         has_field_after = false;
                                     }
-                                    EvalOv::Field(fidx, _)
+                                    EvalOv::Field(fidx, _, _)
                                         if (fidx as usize) >= group_start
                                             && (fidx as usize) < group_end =>
                                     {
@@ -14349,14 +14360,152 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             let m = self.index.type_meta(stid);
                             let sz = m.size;
                             let al = m.align;
-                            let slot = self.ir.new_slot(sz.max(1), al);
-                            let buf =
-                                self.ir
-                                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
                             let fields_meta = match &m.kind {
                                 TypeKind::Struct(sm) => sm.fields.as_slice(),
                                 _ => &[],
                             };
+
+                            // Single unified `.rodata` packing path for `last_spread.is_none()`:
+                            // packs defaults + any constant scalar overrides into `.rodata`.
+                            let mut rodata_baked = false;
+                            let mut rodata_id = DataId(u32::MAX);
+                            let mut rodata_all_zero = false;
+                            if last_spread.is_none() && sz > 0 && sz <= 1024 {
+                                let all_defaults_zero = (group_start..group_end).all(|gi| {
+                                    self.const_val_is_zero(target_sig.set_fields[gi].default_val)
+                                });
+                                let mut any_nonzero_const_ov = false;
+                                let mut any_dyn_ov = false;
+                                if all_defaults_zero {
+                                    for eov in eval_ovs {
+                                        if let EvalOv::Field(fidx, _, cbits) = *eov {
+                                            let gi = fidx as usize;
+                                            if gi >= group_start && gi < group_end {
+                                                match cbits {
+                                                    Some(0) => {}
+                                                    Some(_) => any_nonzero_const_ov = true,
+                                                    None => any_dyn_ov = true,
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if all_defaults_zero && !any_nonzero_const_ov && any_dyn_ov {
+                                    rodata_baked = true;
+                                    rodata_all_zero = true;
+                                } else {
+                                let mut packed = [0u8; 1024];
+                                let mut ok = true;
+                                for (fi, gi) in (group_start..group_end).enumerate() {
+                                    let sfield = &target_sig.set_fields[gi];
+                                    if let Some(fmeta) = fields_meta
+                                        .get(fi)
+                                        .filter(|f| f.name == sfield.name)
+                                        .or_else(|| {
+                                            fields_meta
+                                                .iter()
+                                                .find(|f| f.name == sfield.name)
+                                        })
+                                    {
+                                        let off = fmeta.offset as usize;
+                                        let fsz =
+                                            self.index.type_meta(fmeta.ty).size as usize;
+                                        if !self.try_pack_const_bytes(
+                                            sfield.default_val,
+                                            fmeta.ty,
+                                            &mut packed[off..off + fsz],
+                                        ) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    rodata_baked = true;
+                                    let mut has_dynamic_ov = false;
+                                    for (oi, eov) in eval_ovs.iter().enumerate() {
+                                        let EvalOv::Field(fidx, _, cbits) = *eov else {
+                                            continue;
+                                        };
+                                        let gi = fidx as usize;
+                                        if gi < group_start || gi >= group_end {
+                                            continue;
+                                        }
+                                        if eval_ovs[oi + 1..].iter().any(|later| {
+                                            matches!(*later, EvalOv::Field(lf, _, _) if lf == fidx)
+                                        }) {
+                                            continue;
+                                        }
+                                        let sfield = &target_sig.set_fields[gi];
+                                        let fi = gi - group_start;
+                                        let mut baked = false;
+                                        if let (Some(bits), Some(fmeta)) = (
+                                            cbits,
+                                            fields_meta
+                                                .get(fi)
+                                                .filter(|f| f.name == sfield.name)
+                                                .or_else(|| {
+                                                    fields_meta
+                                                        .iter()
+                                                        .find(|f| f.name == sfield.name)
+                                                }),
+                                        ) {
+                                            if self.index.is_scalar_ir(fmeta.ty) {
+                                                let fsz =
+                                                    self.index.type_meta(fmeta.ty).size as usize;
+                                                let off = fmeta.offset as usize;
+                                                if matches!(fsz, 1 | 2 | 4 | 8)
+                                                    && off + fsz <= sz as usize
+                                                {
+                                                    let le = bits.to_le_bytes();
+                                                    packed[off..off + fsz]
+                                                        .copy_from_slice(&le[..fsz]);
+                                                    baked = true;
+                                                }
+                                            }
+                                        }
+                                        if !baked {
+                                            has_dynamic_ov = true;
+                                        }
+                                    }
+
+                                    let bytes = &packed[..sz as usize];
+                                    rodata_all_zero = bytes.iter().all(|&b| b == 0);
+                                    if !has_dynamic_ov || !rodata_all_zero {
+                                        // Bounded O(1) tail dedup against recent `.rodata` blobs.
+                                        for (ri, existing) in
+                                            self.rodata.iter().enumerate().rev().take(64)
+                                        {
+                                            if existing.len() == bytes.len()
+                                                && existing.as_slice() == bytes
+                                            {
+                                                rodata_id = DataId(ri as u32);
+                                                break;
+                                            }
+                                        }
+                                        if rodata_id.0 == u32::MAX {
+                                            rodata_id = DataId(self.rodata.len() as u32);
+                                            self.rodata.push(bytes.to_vec());
+                                        }
+                                    }
+                                    if !has_dynamic_ov {
+                                        // All defaults + overrides are constant: pass `.rodata` pointer directly!
+                                        let dptr = self.ir.push_inst(
+                                            self.cur_bb,
+                                            IrType::Ptr,
+                                            Op::DataAddr(rodata_id),
+                                        );
+                                        self.vals_buf.push(dptr);
+                                        continue;
+                                    }
+                                }
+                                }
+                            }
+
+                            let slot = self.ir.new_slot(sz.max(1), al);
+                            let buf =
+                                self.ir
+                                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
 
                             let start_oi = if let Some((oi, sp)) = last_spread {
                                 self.ir.push_inst(
@@ -14369,145 +14518,99 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     },
                                 );
                                 oi + 1
-                            } else {
-                                // Try packing the default template into `.rodata` for a single Memcpy/MemZero.
-                                let all_zero = (group_start..group_end).all(|gi| {
-                                    self.const_val_is_zero(target_sig.set_fields[gi].default_val)
-                                });
-                                if all_zero {
-                                    if sz > 0 {
-                                        self.ir.push_inst(
-                                            self.cur_bb,
-                                            IrType::Void,
-                                            Op::MemZero { dst: buf, size: sz },
-                                        );
-                                    }
+                            } else if rodata_baked {
+                                if rodata_all_zero {
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Void,
+                                        Op::MemZero { dst: buf, size: sz },
+                                    );
                                 } else {
-                                    let mut packed = [0u8; 1024];
-                                    let mut ok = sz > 0 && sz <= 1024;
-                                    if ok {
-                                        for (fi, gi) in (group_start..group_end).enumerate() {
-                                            let sfield = &target_sig.set_fields[gi];
-                                            if let Some(fmeta) = fields_meta
-                                                .get(fi)
-                                                .filter(|f| f.name == sfield.name)
-                                                .or_else(|| {
-                                                    fields_meta
-                                                        .iter()
-                                                        .find(|f| f.name == sfield.name)
-                                                })
-                                            {
-                                                let off = fmeta.offset as usize;
-                                                let fsz =
-                                                    self.index.type_meta(fmeta.ty).size as usize;
-                                                if !self.try_pack_const_bytes(
-                                                    sfield.default_val,
-                                                    fmeta.ty,
-                                                    &mut packed[off..off + fsz],
-                                                ) {
-                                                    ok = false;
-                                                    break;
-                                                }
-                                            }
-                                        }
+                                    let dptr = self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Ptr,
+                                        Op::DataAddr(rodata_id),
+                                    );
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Void,
+                                        Op::Memcpy {
+                                            dst: buf,
+                                            src: dptr,
+                                            size: sz,
+                                        },
+                                    );
+                                }
+                                0
+                            } else {
+                                if sz >= 32 {
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Void,
+                                        Op::MemZero { dst: buf, size: sz },
+                                    );
+                                }
+                                for (fi, gi) in (group_start..group_end).enumerate() {
+                                    let sfield = &target_sig.set_fields[gi];
+                                    if sz >= 32 && self.const_val_is_zero(sfield.default_val) {
+                                        continue;
                                     }
-                                    if ok {
-                                        let bytes = &packed[..sz as usize];
-                                        let mut data_id = DataId(u32::MAX);
-                                        for (ri, existing) in self.rodata.iter().enumerate() {
-                                            if existing.as_slice() == bytes {
-                                                data_id = DataId(ri as u32);
-                                                break;
-                                            }
-                                        }
-                                        if data_id.0 == u32::MAX {
-                                            data_id = DataId(self.rodata.len() as u32);
-                                            self.rodata.push(bytes.to_vec());
-                                        }
-                                        let dptr = self.ir.push_inst(
-                                            self.cur_bb,
-                                            IrType::Ptr,
-                                            Op::DataAddr(data_id),
-                                        );
-                                        self.ir.push_inst(
-                                            self.cur_bb,
-                                            IrType::Void,
-                                            Op::Memcpy {
-                                                dst: buf,
-                                                src: dptr,
-                                                size: sz,
-                                            },
-                                        );
-                                    } else {
-                                        if sz >= 32 {
+                                    if let Some(fmeta) = fields_meta
+                                        .get(fi)
+                                        .filter(|f| f.name == sfield.name)
+                                        .or_else(|| {
+                                            fields_meta.iter().find(|f| f.name == sfield.name)
+                                        })
+                                    {
+                                        if self.index.is_scalar_ir(fmeta.ty) {
+                                            let v = self
+                                                .emit_const_val(sfield.default_val, fmeta.ty);
                                             self.ir.push_inst(
                                                 self.cur_bb,
                                                 IrType::Void,
-                                                Op::MemZero { dst: buf, size: sz },
+                                                Op::Store {
+                                                    ptr: buf,
+                                                    offset: fmeta.offset as i32,
+                                                    val: v,
+                                                },
                                             );
-                                        }
-                                        for (fi, gi) in (group_start..group_end).enumerate() {
-                                            let sfield = &target_sig.set_fields[gi];
-                                            if sz >= 32
-                                                && self.const_val_is_zero(sfield.default_val)
-                                            {
-                                                continue;
-                                            }
-                                            if let Some(fmeta) = fields_meta
-                                                .get(fi)
-                                                .filter(|f| f.name == sfield.name)
-                                                .or_else(|| {
-                                                    fields_meta
-                                                        .iter()
-                                                        .find(|f| f.name == sfield.name)
-                                                })
-                                            {
-                                                if self.index.is_scalar_ir(fmeta.ty) {
-                                                    let v = self.emit_const_val(
-                                                        sfield.default_val,
-                                                        fmeta.ty,
-                                                    );
-                                                    self.ir.push_inst(
-                                                        self.cur_bb,
-                                                        IrType::Void,
-                                                        Op::Store {
-                                                            ptr: buf,
-                                                            offset: fmeta.offset as i32,
-                                                            val: v,
-                                                        },
-                                                    );
-                                                } else {
-                                                    let dst_p = if fmeta.offset == 0 {
-                                                        buf
-                                                    } else {
-                                                        let off_v = self.ir.push_inst(
-                                                            self.cur_bb,
-                                                            IrType::Ptr,
-                                                            Op::ConstInt(fmeta.offset as i64),
-                                                        );
-                                                        self.ir.push_inst(
-                                                            self.cur_bb,
-                                                            IrType::Ptr,
-                                                            Op::Add(buf, off_v),
-                                                        )
-                                                    };
-                                                    self.emit_const_val_into(
-                                                        sfield.default_val,
-                                                        fmeta.ty,
-                                                        Some(dst_p),
-                                                    );
-                                                }
-                                            }
+                                        } else {
+                                            let dst_p = if fmeta.offset == 0 {
+                                                buf
+                                            } else {
+                                                let off_v = self.ir.push_inst(
+                                                    self.cur_bb,
+                                                    IrType::Ptr,
+                                                    Op::ConstInt(fmeta.offset as i64),
+                                                );
+                                                self.ir.push_inst(
+                                                    self.cur_bb,
+                                                    IrType::Ptr,
+                                                    Op::Add(buf, off_v),
+                                                )
+                                            };
+                                            self.emit_const_val_into(
+                                                sfield.default_val,
+                                                fmeta.ty,
+                                                Some(dst_p),
+                                            );
                                         }
                                     }
                                 }
                                 0
                             };
 
-                            for eov in &eval_ovs[start_oi..] {
-                                if let EvalOv::Field(fidx, val) = *eov {
+                            for (rel_oi, eov) in eval_ovs[start_oi..].iter().enumerate() {
+                                if let EvalOv::Field(fidx, val, cbits) = *eov {
                                     let gi = fidx as usize;
                                     if gi >= group_start && gi < group_end {
+                                        if rodata_baked
+                                            && eval_ovs[start_oi + rel_oi + 1..].iter().any(|l| {
+                                                matches!(*l, EvalOv::Field(lf, _, _) if lf == fidx)
+                                            })
+                                        {
+                                            continue;
+                                        }
                                         let sfield = &target_sig.set_fields[gi];
                                         let fi = gi - group_start;
                                         if let Some(fmeta) = fields_meta
@@ -14518,6 +14621,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                             })
                                         {
                                             if self.index.is_scalar_ir(fmeta.ty) {
+                                                let fsz =
+                                                    self.index.type_meta(fmeta.ty).size as usize;
+                                                if rodata_baked
+                                                    && cbits.is_some()
+                                                    && matches!(fsz, 1 | 2 | 4 | 8)
+                                                    && (fmeta.offset as usize) + fsz <= sz as usize
+                                                {
+                                                    continue;
+                                                }
                                                 self.ir.push_inst(
                                                     self.cur_bb,
                                                     IrType::Void,
@@ -14560,7 +14672,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         } else {
                             let mut sv = ValueId::NONE;
                             for eov in eval_ovs {
-                                if let EvalOv::Field(fidx, val) = *eov {
+                                if let EvalOv::Field(fidx, val, _) = *eov {
                                     if fidx as usize == si {
                                         sv = val;
                                     }
