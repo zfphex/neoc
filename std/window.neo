@@ -227,12 +227,6 @@ fn wait(win: Window):
     else:
         win.wait_for_event()
 
-fn clock_seconds() -> f64:
-    mut us: i64 = 0
-    unsafe:
-        us = neowin_clock_us()
-    return (us as f64) * 0.000001
-
 @inline
 fn scale_factor(win: Window) -> i32:
     return win.state_i32(5, 1)

@@ -2602,6 +2602,23 @@ fn emit_arm64_inst(
             asm!(e, "fsqrt {}, {}", rd.sd(f64), ra.sd(f64));
             store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
         }
+        Op::FFloor(a) | Op::FCeil(a) | Op::FRound(a) | Op::FTrunc(a) => {
+            let f64 = inst.ty == IrType::F64;
+            let rd = dst_fp_reg(dst_loc, FS0);
+            let ra = load_fp_reg(loc_of(a), FS0, f64, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let (base_f32, base_f64, mnem) = match inst.op {
+                Op::FCeil(_) => (0x1E24_C000u32, 0x1E64_C000u32, "frintp"),
+                Op::FFloor(_) => (0x1E25_4000u32, 0x1E65_4000u32, "frintm"),
+                Op::FTrunc(_) => (0x1E25_C000u32, 0x1E65_C000u32, "frintz"),
+                Op::FRound(_) => (0x1E26_4000u32, 0x1E66_4000u32, "frinta"),
+                _ => unreachable!(),
+            };
+            let base = if f64 { base_f64 } else { base_f32 };
+            e.emit(base | (ra.enc() << 5) | rd.enc());
+            asm!(e, "{} {}, {}", mnem, rd.sd(f64), ra.sd(f64));
+            store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
+        }
         Op::FFma(a, b, c) => {
             let f64 = inst.ty == IrType::F64;
             let la = loc_of(a);

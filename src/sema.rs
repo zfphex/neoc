@@ -816,6 +816,10 @@ impl ProgramIndex {
                 Some(match op {
                     VecOp::Push => format!("fn Vec[{t}].push(mut self, val: {t})"),
                     VecOp::Pop => format!("fn Vec[{t}].pop(mut self) -> Option[{t}]"),
+                    VecOp::Insert => format!("fn Vec[{t}].insert(mut self, idx: u64, val: {t})"),
+                    VecOp::Remove => format!("fn Vec[{t}].remove(mut self, idx: u64) -> {t}"),
+                    VecOp::IndexOf => format!("fn Vec[{t}].index_of(self, val: {t}) -> Option[u64]"),
+                    VecOp::Contains => format!("fn Vec[{t}].contains(self, val: {t}) -> bool"),
                     VecOp::Len => format!("fn Vec[{t}].len(self) -> u64"),
                     VecOp::Clear => format!("fn Vec[{t}].clear(mut self)"),
                     VecOp::Reserve => format!("fn Vec[{t}].reserve(mut self, cap: u64)"),
@@ -857,6 +861,19 @@ impl ProgramIndex {
                 StringOp::AsBytes => "fn String.as_bytes(self) -> [u8]".to_string(),
                 StringOp::IntoBytes => "fn String.into_bytes(own self) -> Vec[u8]".to_string(),
             }),
+            ResolvedCall::StrMethod { op, .. } => Some(match op {
+                StrOp::Hash => "fn str.hash(self) -> u64".to_string(),
+                StrOp::CmpIgnoreAsciiCase => {
+                    "fn str.cmp_ignore_ascii_case(self, other: str) -> i32".to_string()
+                }
+                StrOp::EqIgnoreAsciiCase => {
+                    "fn str.eq_ignore_ascii_case(self, other: str) -> bool".to_string()
+                }
+            }),
+            ResolvedCall::AsciiMethod { op, .. } => Some(match op {
+                AsciiOp::ToAsciiLower => "fn u8.to_ascii_lower(self) -> u8".to_string(),
+                AsciiOp::ToAsciiUpper => "fn u8.to_ascii_upper(self) -> u8".to_string(),
+            }),
             ResolvedCall::RegionMethod { op, .. } => Some(match op {
                 RegionOp::Checkpoint => "fn Region.checkpoint(self) -> u64".to_string(),
                 RegionOp::Format => {
@@ -888,6 +905,8 @@ impl ProgramIndex {
                     SliceOp::AsBytes => format!("fn [{t}].as_bytes(self) -> [u8]"),
                     SliceOp::GetUnchecked => format!("fn [{t}].get_unchecked(self, idx: u64) -> {t}"),
                     SliceOp::SetUnchecked => format!("fn mut [{t}].set_unchecked(mut self, idx: u64, val: {t})"),
+                    SliceOp::IndexOf => format!("fn [{t}].index_of(self, val: {t}) -> Option[u64]"),
+                    SliceOp::Contains => format!("fn [{t}].contains(self, val: {t}) -> bool"),
                 })
             }
             ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
@@ -4635,6 +4654,10 @@ pub struct LocalInfo {
 pub enum VecOp {
     Push,
     Pop,
+    Insert,
+    Remove,
+    IndexOf,
+    Contains,
     Len,
     Clear,
     Reserve,
@@ -4688,6 +4711,8 @@ pub enum SliceOp {
     CopyFrom,
     GetUnchecked,
     SetUnchecked,
+    IndexOf,
+    Contains,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4743,6 +4768,8 @@ pub enum PolyMathOp {
     Abs,
     Clamp,
     Fma,
+    Lerp,
+    Sign,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4750,6 +4777,19 @@ pub enum BitOp {
     Ctz,
     Clz,
     Popcnt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrOp {
+    Hash,
+    CmpIgnoreAsciiCase,
+    EqIgnoreAsciiCase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsciiOp {
+    ToAsciiLower,
+    ToAsciiUpper,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4985,6 +5025,14 @@ pub enum ResolvedCall {
         recv: ExprId,
         op: StringOp,
     },
+    StrMethod {
+        recv: ExprId,
+        op: StrOp,
+    },
+    AsciiMethod {
+        recv: ExprId,
+        op: AsciiOp,
+    },
     BuiltinDebug,
     UfcsDebug(ExprId),
     BuiltinAssert,
@@ -5116,6 +5164,7 @@ pub enum ResolvedField {
     TableRowSlice,
     ZipIter,
     StrLines(ExprId),
+    StrChars(ExprId),
     TableCol {
         tbl_ty: TypeId,
         col_idx: u16,
@@ -7928,6 +7977,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return TypeId::VOID;
                 }
                 let mut is_str_lines = false;
+                let mut is_str_chars = false;
                 let mut is_mask_indices = false;
                 if let ExprKind::Call { callee, args, .. } = self.ast.expr(*iter).kind {
                     if args.len == 0 {
@@ -7940,6 +7990,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     self.out.field_targets[iter.0 as usize] =
                                         ResolvedField::StrLines(recv);
                                     self.out.expr_types[iter.0 as usize] = TypeId::STR;
+                                }
+                            } else if mname == "chars" {
+                                let rty = self.check_expr(recv, None);
+                                if matches!(rty, TypeId::STR | TypeId::STRING) {
+                                    is_str_chars = true;
+                                    self.out.field_targets[iter.0 as usize] =
+                                        ResolvedField::StrChars(recv);
+                                    self.out.expr_types[iter.0 as usize] = TypeId::U32;
                                 }
                             } else if mname == "indices" {
                                 let rty = self.check_expr(recv, None);
@@ -7955,7 +8013,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let iter_ty = if is_str_lines {
                     TypeId::STR
-                } else if is_mask_indices {
+                } else if is_str_chars || is_mask_indices {
                     TypeId::U32
                 } else {
                     self.check_zip_iter(*iter, *is_simd, span)
@@ -7978,7 +8036,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let elem_ty = if is_str_lines {
                     TypeId::STR
-                } else if is_mask_indices {
+                } else if is_str_chars || is_mask_indices {
                     TypeId::U32
                 } else {
                     match &self.tmeta(iter_ty).kind {
@@ -11098,7 +11156,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             // Built-in container & slice methods (`Vec`, `Map`, `Region`, `Slice`, `Table`, `Channel`)
             match self.tmeta(recv_ty).kind.clone() {
                 TypeKind::Vec(elem_ty) => {
-                    let is_mut_op = matches!(mname, "push" | "pop" | "clear" | "reserve" | "resize" | "sort_by");
+                    let is_mut_op = matches!(mname, "push" | "pop" | "insert" | "remove" | "clear" | "reserve" | "resize" | "sort_by");
                     if is_mut_op {
                         if let Some((lid, field)) = self.resolve_place(base) {
                             if !self.out.locals[lid.0 as usize].is_mut {
@@ -11143,6 +11201,89 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "pop", 0, arg_list.len(), call);
                             return self.intern_local_option(elem_ty);
+                        }
+                        "insert" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Insert,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "insert", 2, arg_list.len(), call) {
+                                let it = self.check_expr(arg_list[0].expr, None);
+                                if !it.is_int() && it != TypeId::ERROR {
+                                    self.diags.error(arg_list[0].span, "types.index", "index must be an integer");
+                                }
+                                let at = self.check_expr(arg_list[1].expr, Some(elem_ty));
+                                self.consume_expr(arg_list[1].expr);
+                                if !self.types_compatible(at, elem_ty) {
+                                    let elem_s = self.fmt_ty(elem_ty);
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[1].span,
+                                        "types.vec",
+                                        format!("`Vec.insert` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
+                                    );
+                                }
+                            }
+                            return TypeId::VOID;
+                        }
+                        "remove" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Remove,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "remove", 1, arg_list.len(), call) {
+                                let it = self.check_expr(arg_list[0].expr, None);
+                                if !it.is_int() && it != TypeId::ERROR {
+                                    self.diags.error(arg_list[0].span, "types.index", "index must be an integer");
+                                }
+                            }
+                            return elem_ty;
+                        }
+                        "index_of" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::IndexOf,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "index_of", 1, arg_list.len(), call) {
+                                let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                                if !self.types_compatible(at, elem_ty) {
+                                    let elem_s = self.fmt_ty(elem_ty);
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.vec",
+                                        format!("`Vec.index_of` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
+                                    );
+                                }
+                            }
+                            return self.intern_local_option(TypeId::U64);
+                        }
+                        "contains" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Contains,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "contains", 1, arg_list.len(), call) {
+                                let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                                if !self.types_compatible(at, elem_ty) {
+                                    let elem_s = self.fmt_ty(elem_ty);
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.vec",
+                                        format!("`Vec.contains` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
+                                    );
+                                }
+                            }
+                            return TypeId::BOOL;
                         }
                         "len" => {
                             let call = ResolvedCall::VecMethod {
@@ -11494,6 +11635,44 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.consume_expr(base);
                             return self.intern_local_vec(TypeId::U8);
                         }
+                        "hash" => {
+                            let call = ResolvedCall::StrMethod { recv: base, op: StrOp::Hash };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "hash", 0, arg_list.len(), call);
+                            return TypeId::U64;
+                        }
+                        "cmp_ignore_ascii_case" => {
+                            let call = ResolvedCall::StrMethod { recv: base, op: StrOp::CmpIgnoreAsciiCase };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "cmp_ignore_ascii_case", 1, arg_list.len(), call) {
+                                let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
+                                if !self.types_compatible(at, TypeId::STR) {
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.string",
+                                        format!("`cmp_ignore_ascii_case` expects `str`, found `{got_s}`"),
+                                    );
+                                }
+                            }
+                            return TypeId::I32;
+                        }
+                        "eq_ignore_ascii_case" => {
+                            let call = ResolvedCall::StrMethod { recv: base, op: StrOp::EqIgnoreAsciiCase };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "eq_ignore_ascii_case", 1, arg_list.len(), call) {
+                                let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
+                                if !self.types_compatible(at, TypeId::STR) {
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.string",
+                                        format!("`eq_ignore_ascii_case` expects `str`, found `{got_s}`"),
+                                    );
+                                }
+                            }
+                            return TypeId::BOOL;
+                        }
                         _ => {}
                     }
                 }
@@ -11634,6 +11813,40 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         let s = self.intern_local_slice(elem, is_mut);
                         return self.intern_local_type(TypeKind::Tuple(vec![s, s]), 32, 8, !is_mut);
+                    }
+                    "index_of" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::IndexOf };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "index_of", 1, arg_list.len(), call) {
+                            let at = self.check_expr(arg_list[0].expr, Some(elem));
+                            if !self.types_compatible(at, elem) {
+                                let elem_s = self.fmt_ty(elem);
+                                let got_s = self.fmt_ty(at);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.slice",
+                                    format!("`slice.index_of` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
+                                );
+                            }
+                        }
+                        return self.intern_local_option(TypeId::U64);
+                    }
+                    "contains" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::Contains };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "contains", 1, arg_list.len(), call) {
+                            let at = self.check_expr(arg_list[0].expr, Some(elem));
+                            if !self.types_compatible(at, elem) {
+                                let elem_s = self.fmt_ty(elem);
+                                let got_s = self.fmt_ty(at);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.slice",
+                                    format!("`slice.contains` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
+                                );
+                            }
+                        }
+                        return TypeId::BOOL;
                     }
                     "as_ptr" => {
                         let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsPtr };
@@ -12110,6 +12323,56 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = call;
                     self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
                     return TypeId::U64;
+                }
+                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "hash" => {
+                    let call = ResolvedCall::StrMethod { recv: base, op: StrOp::Hash };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    self.check_builtin_arity(span, recv_ty, "hash", 0, arg_list.len(), call);
+                    return TypeId::U64;
+                }
+                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "cmp_ignore_ascii_case" => {
+                    let call = ResolvedCall::StrMethod { recv: base, op: StrOp::CmpIgnoreAsciiCase };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    if self.check_builtin_arity(span, recv_ty, "cmp_ignore_ascii_case", 1, arg_list.len(), call) {
+                        let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
+                        if !self.types_compatible(at, TypeId::STR) {
+                            let got_s = self.fmt_ty(at);
+                            self.diags.error(
+                                arg_list[0].span,
+                                "types.string",
+                                format!("`str.cmp_ignore_ascii_case` expects `str`, found `{got_s}`"),
+                            );
+                        }
+                    }
+                    return TypeId::I32;
+                }
+                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "eq_ignore_ascii_case" => {
+                    let call = ResolvedCall::StrMethod { recv: base, op: StrOp::EqIgnoreAsciiCase };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    if self.check_builtin_arity(span, recv_ty, "eq_ignore_ascii_case", 1, arg_list.len(), call) {
+                        let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
+                        if !self.types_compatible(at, TypeId::STR) {
+                            let got_s = self.fmt_ty(at);
+                            self.diags.error(
+                                arg_list[0].span,
+                                "types.string",
+                                format!("`str.eq_ignore_ascii_case` expects `str`, found `{got_s}`"),
+                            );
+                        }
+                    }
+                    return TypeId::BOOL;
+                }
+                TypeKind::Primitive if recv_ty == TypeId::U8 && mname == "to_ascii_lower" => {
+                    let call = ResolvedCall::AsciiMethod { recv: base, op: AsciiOp::ToAsciiLower };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    self.check_builtin_arity(span, recv_ty, "to_ascii_lower", 0, arg_list.len(), call);
+                    return TypeId::U8;
+                }
+                TypeKind::Primitive if recv_ty == TypeId::U8 && mname == "to_ascii_upper" => {
+                    let call = ResolvedCall::AsciiMethod { recv: base, op: AsciiOp::ToAsciiUpper };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    self.check_builtin_arity(span, recv_ty, "to_ascii_upper", 0, arg_list.len(), call);
+                    return TypeId::U8;
                 }
                 TypeKind::Primitive if recv_ty == TypeId::STR && mname == "as_ptr" => {
                     let call = ResolvedCall::SliceMethod { recv: base, elem_ty: TypeId::U8, op: SliceOp::AsPtr };
@@ -13282,7 +13545,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             if let Some(rt) = lookup_clock_intrinsic(name) {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
-                return TypeId::U64;
+                return if rt == RuntimeFn::ClockSeconds {
+                    TypeId::F64
+                } else {
+                    TypeId::U64
+                };
             }
             // Struct or Distinct newtype constructor `T(args...)`
             let cur_file = self.sig.header_span.file;
@@ -13587,9 +13854,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         let total_expected = match op {
-            PolyMathOp::Abs => 1,
+            PolyMathOp::Abs | PolyMathOp::Sign => 1,
             PolyMathOp::Min | PolyMathOp::Max => 2,
-            PolyMathOp::Clamp | PolyMathOp::Fma => 3,
+            PolyMathOp::Clamp | PolyMathOp::Fma | PolyMathOp::Lerp => 3,
         };
         let extra_expected = if receiver.is_some() {
             total_expected - 1
@@ -14664,6 +14931,8 @@ fn lookup_poly_math(name: &str) -> Option<PolyMathOp> {
         "abs" => PolyMathOp::Abs,
         "clamp" => PolyMathOp::Clamp,
         "fma" => PolyMathOp::Fma,
+        "lerp" => PolyMathOp::Lerp,
+        "sign" => PolyMathOp::Sign,
         _ => return None,
     })
 }
@@ -14679,6 +14948,11 @@ fn lookup_math_intrinsic(name: &str) -> Option<RuntimeFn> {
         "atan2" => RuntimeFn::MathAtan2,
         "sqrt" => RuntimeFn::MathSqrt,
         "pow" => RuntimeFn::MathPow,
+        "floor" => RuntimeFn::MathFloor,
+        "ceil" => RuntimeFn::MathCeil,
+        "round" => RuntimeFn::MathRound,
+        "trunc" => RuntimeFn::MathTrunc,
+        "exp" => RuntimeFn::MathExp,
         _ => return None,
     })
 }
@@ -14687,6 +14961,7 @@ fn lookup_clock_intrinsic(name: &str) -> Option<RuntimeFn> {
     Some(match name {
         "clock_cycles" => RuntimeFn::ClockCycles,
         "clock_nanos" => RuntimeFn::ClockNanos,
+        "clock_seconds" => RuntimeFn::ClockSeconds,
         "clock_frequency" => RuntimeFn::ClockFrequency,
         "timer_overhead" => RuntimeFn::TimerOverhead,
         _ => return None,

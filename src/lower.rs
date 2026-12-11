@@ -3694,6 +3694,60 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 vty,
                                 Op::VFma(vargs[0], vargs[1], vargs[2]),
                             ),
+                            PolyMathOp::Lerp => {
+                                let diff = self.ir.push_inst(
+                                    self.cur_bb,
+                                    vty,
+                                    Op::VSub(vargs[1], vargs[0]),
+                                );
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    vty,
+                                    Op::VFma(diff, vargs[2], vargs[0]),
+                                )
+                            }
+                            PolyMathOp::Sign => {
+                                let (z_s, p_s, n_s) = if ty.is_float() {
+                                    let ir_l = lower_scalar_type(self.index, ty);
+                                    let one_bits = if ir_l == IrType::F64 {
+                                        1.0f64.to_bits()
+                                    } else {
+                                        1.0f32.to_bits() as u64
+                                    };
+                                    let neg_bits = if ir_l == IrType::F64 {
+                                        (-1.0f64).to_bits()
+                                    } else {
+                                        (-1.0f32).to_bits() as u64
+                                    };
+                                    (
+                                        self.ir.push_inst(self.cur_bb, ir_l, Op::ConstFloat(0)),
+                                        self.ir.push_inst(self.cur_bb, ir_l, Op::ConstFloat(one_bits)),
+                                        self.ir.push_inst(self.cur_bb, ir_l, Op::ConstFloat(neg_bits)),
+                                    )
+                                } else {
+                                    let ir_l = lower_scalar_type(self.index, ty);
+                                    (
+                                        self.ir.push_inst(self.cur_bb, ir_l, Op::ConstInt(0)),
+                                        self.ir.push_inst(self.cur_bb, ir_l, Op::ConstInt(1)),
+                                        self.ir.push_inst(self.cur_bb, ir_l, Op::ConstInt(-1)),
+                                    )
+                                };
+                                let vz = self.ir.push_inst(self.cur_bb, vty, Op::VSplat(z_s));
+                                let vp = self.ir.push_inst(self.cur_bb, vty, Op::VSplat(p_s));
+                                let vn = self.ir.push_inst(self.cur_bb, vty, Op::VSplat(n_s));
+                                let gt = self.ir.push_inst(
+                                    self.cur_bb,
+                                    vty,
+                                    Op::VCmp(if unsigned { ICmpCond::Ugt } else { ICmpCond::Sgt }, vargs[0], vz),
+                                );
+                                if unsigned {
+                                    self.ir.push_inst(self.cur_bb, vty, Op::VSelect { mask: gt, a: vp, b: vz })
+                                } else {
+                                    let lt = self.ir.push_inst(self.cur_bb, vty, Op::VCmp(ICmpCond::Slt, vargs[0], vz));
+                                    let neg_or_z = self.ir.push_inst(self.cur_bb, vty, Op::VSelect { mask: lt, a: vn, b: vz });
+                                    self.ir.push_inst(self.cur_bb, vty, Op::VSelect { mask: gt, a: vp, b: neg_or_z })
+                                }
+                            }
                         }
                     }
                     ResolvedCall::Runtime(RuntimeFn::MathSqrt) => {
@@ -5516,6 +5570,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
         let mut slice_ptr_opt: Option<(ValueId, TypeId, bool)> = None;
         let mut str_lines_opt: Option<(ValueId, ValueId, ValueId)> = None;
+        let mut str_chars_opt: Option<(ValueId, ValueId, ValueId)> = None;
         let mut mask_indices = false;
         let (idx_ty, idx_ir, start_v, end_v) =
             if let ResolvedField::MaskIndices { recv, .. } = self.typed.field_targets[iter.0 as usize] {
@@ -5537,6 +5592,21 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(line_slot));
                 let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
                 str_lines_opt = Some((data_ptr, total_len, line_ptr));
+                (TypeId::U64, IrType::I64, zero, total_len)
+            } else if let ResolvedField::StrChars(recv) = self.typed.field_targets[iter.0 as usize] {
+                let sptr = self.lower_expr(recv);
+                let data_ptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: sptr, offset: 0 });
+                let total_len = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: sptr, offset: 8 });
+                let cp_slot = self.ir.new_slot(4, 4);
+                let cp_ptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(cp_slot));
+                let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                str_chars_opt = Some((data_ptr, total_len, cp_ptr));
                 (TypeId::U64, IrType::I64, zero, total_len)
             } else if let ExprKind::Binary(BinOp::Range, lo, hi) = self.ast.expr(iter).kind {
                 let lv = self.lower_expr(lo);
@@ -5667,6 +5737,23 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 },
             );
             self.local_vals[var_lid.0 as usize] = line_ptr;
+            next_pos
+        } else if let Some((data_ptr, total_len, cp_ptr)) = str_chars_opt {
+            let call_args = self
+                .ir
+                .push_args(&[data_ptr, total_len, cur_idx, cp_ptr]);
+            let next_pos = self.ir.push_inst(
+                self.cur_bb,
+                IrType::I64,
+                Op::CallRuntime {
+                    func: RuntimeFn::StrNextChar,
+                    args: call_args,
+                },
+            );
+            let cp_val = self
+                .ir
+                .push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: cp_ptr, offset: 0 });
+            self.local_vals[var_lid.0 as usize] = cp_val;
             next_pos
         } else {
             if let Some((sptr, elem_ty, is_slice)) = slice_ptr_opt {
@@ -7214,6 +7301,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             | ResolvedField::TableColGroup { .. }
             | ResolvedField::ViewCol { .. }
             | ResolvedField::StrLines(_)
+            | ResolvedField::StrChars(_)
             | ResolvedField::MaskIndices { .. }
             | ResolvedField::None => ValueId::NONE,
         }
@@ -8760,14 +8848,30 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         call_args: &[CallArg],
         ir_ty: IrType,
     ) -> ValueId {
-        if rt == RuntimeFn::MathSqrt && (ir_ty == IrType::F32 || ir_ty == IrType::F64) {
+        if matches!(
+            rt,
+            RuntimeFn::MathSqrt
+                | RuntimeFn::MathFloor
+                | RuntimeFn::MathCeil
+                | RuntimeFn::MathRound
+                | RuntimeFn::MathTrunc
+        ) && (ir_ty == IrType::F32 || ir_ty == IrType::F64)
+        {
             let arg_expr = receiver.or_else(|| call_args.first().map(|a| a.expr));
             if let Some(ae) = arg_expr {
                 let mut av = self.lower_expr(ae);
                 if self.ir.val_ty(av) != ir_ty {
                     av = self.ir.push_inst(self.cur_bb, ir_ty, Op::FloatCast(av));
                 }
-                return self.ir.push_inst(self.cur_bb, ir_ty, Op::FSqrt(av));
+                let op = match rt {
+                    RuntimeFn::MathSqrt => Op::FSqrt(av),
+                    RuntimeFn::MathFloor => Op::FFloor(av),
+                    RuntimeFn::MathCeil => Op::FCeil(av),
+                    RuntimeFn::MathRound => Op::FRound(av),
+                    RuntimeFn::MathTrunc => Op::FTrunc(av),
+                    _ => unreachable!(),
+                };
+                return self.ir.push_inst(self.cur_bb, ir_ty, op);
             }
         }
         let mut arg_vals = Vec::with_capacity(call_args.len() + usize::from(receiver.is_some()));
@@ -11281,7 +11385,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     };
                     let v128_ok = sz >= 16
                         && sz % 16 == 0
-                        && (!matches!(op, PolyMathOp::Fma) || lane_ty.is_float());
+                        && (!matches!(op, PolyMathOp::Fma | PolyMathOp::Lerp) || lane_ty.is_float())
+                        && !matches!(op, PolyMathOp::Sign);
                     if v128_ok {
                         if let Some(vlane) = vlane {
                             let vty = IrType::V128(vlane);
@@ -11335,6 +11440,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                         vty,
                                         Op::VFma(vvals[0], vvals[1], vvals[2]),
                                     ),
+                                    PolyMathOp::Lerp => {
+                                        let diff = self.ir.push_inst(
+                                            self.cur_bb,
+                                            vty,
+                                            Op::VSub(vvals[1], vvals[0]),
+                                        );
+                                        self.ir.push_inst(
+                                            self.cur_bb,
+                                            vty,
+                                            Op::VFma(diff, vvals[2], vvals[0]),
+                                        )
+                                    }
+                                    PolyMathOp::Sign => unreachable!(),
                                 };
                                 self.ir.push_inst(
                                     self.cur_bb,
@@ -11369,6 +11487,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         op_ir_ty,
                         Op::FFma(vals[0], vals[1], vals[2]),
                     ),
+                    PolyMathOp::Lerp => {
+                        if ty.is_float() {
+                            let diff = self.ir.push_inst(self.cur_bb, op_ir_ty, Op::FSub(vals[1], vals[0]));
+                            self.ir.push_inst(self.cur_bb, op_ir_ty, Op::FFma(diff, vals[2], vals[0]))
+                        } else {
+                            let diff = self.ir.push_inst(self.cur_bb, op_ir_ty, Op::Sub(vals[1], vals[0]));
+                            let prod = self.ir.push_inst(self.cur_bb, op_ir_ty, Op::Mul(diff, vals[2]));
+                            self.ir.push_inst(self.cur_bb, op_ir_ty, Op::Add(vals[0], prod))
+                        }
+                    }
+                    PolyMathOp::Sign => self.emit_poly_sign(vals[0], ty, op_ir_ty),
                 }
             }
             ResolvedCall::UfcsMathSinCos(receiver) => {
@@ -11652,6 +11781,67 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 _ => ValueId::NONE,
             },
+            ResolvedCall::StrMethod { recv, op } => {
+                let sp = self.lower_expr(recv);
+                let a_ptr = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: sp, offset: 0 });
+                let a_len = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: sp, offset: 8 });
+                match op {
+                    StrOp::Hash => {
+                        let args = self.ir.push_args(&[a_ptr, a_len]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::CallRuntime {
+                                func: RuntimeFn::StrHash,
+                                args,
+                            },
+                        )
+                    }
+                    StrOp::CmpIgnoreAsciiCase | StrOp::EqIgnoreAsciiCase => {
+                        let bp = self.lower_expr(call_args[0].expr);
+                        let b_ptr = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: bp, offset: 0 });
+                        let b_len = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: bp, offset: 8 });
+                        let args = self.ir.push_args(&[a_ptr, a_len, b_ptr, b_len]);
+                        let cmp = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I32,
+                            Op::CallRuntime {
+                                func: RuntimeFn::StrCmpCi,
+                                args,
+                            },
+                        );
+                        if matches!(op, StrOp::EqIgnoreAsciiCase) {
+                            let z = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
+                            self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, cmp, z))
+                        } else {
+                            cmp
+                        }
+                    }
+                }
+            }
+            ResolvedCall::AsciiMethod { recv, op } => {
+                let v = self.lower_expr(recv);
+                let (lo, hi) = match op {
+                    AsciiOp::ToAsciiLower => (b'A' as i64, b'Z' as i64),
+                    AsciiOp::ToAsciiUpper => (b'a' as i64, b'z' as i64),
+                };
+                let lo_v = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(lo));
+                let hi_v = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(hi));
+                let mask_v = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(32));
+                let ge = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Uge, v, lo_v));
+                let le = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, v, hi_v));
+                let in_range = self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(ge, le));
+                let flipped = self.ir.push_inst(self.cur_bb, IrType::I8, Op::Xor(v, mask_v));
+                self.emit_select(in_range, flipped, v, IrType::I8)
+            }
             ResolvedCall::StringMethod { recv, op } => {
                 let sp = self.lower_expr(recv);
                 match op {
@@ -12254,6 +12444,71 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             },
                         );
                         opt_ptr
+                    }
+                    VecOp::Insert => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let i64v = self.coerce_value(iv, TypeId::U64);
+                        let ev = self.lower_expr(call_args[1].expr);
+                        let ev = self.coerce_value(ev, elem_ty);
+                        let ep = self.spill_scalar_to_temp(ev, elem_ty);
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let r = self.ir.push_args(&[vp, eszv, i64v, ep]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecInsert,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    VecOp::Remove => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let i64v = self.coerce_value(iv, TypeId::U64);
+                        let em = self.tmeta(elem_ty).clone();
+                        let slot = self.ir.new_slot(em.size.max(1), em.align);
+                        let out_p = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let r = self.ir.push_args(&[vp, eszv, i64v, out_p]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecRemove,
+                                args: r,
+                            },
+                        );
+                        let sty = self.scalar_ty(elem_ty);
+                        if sty != IrType::Ptr
+                            || matches!(
+                                self.tmeta(elem_ty).kind,
+                                TypeKind::Ptr(_) | TypeKind::FnPtr(_)
+                            )
+                        {
+                            self.ir
+                                .push_inst(self.cur_bb, sty, Op::Load { ptr: out_p, offset: 0 })
+                        } else {
+                            out_p
+                        }
+                    }
+                    VecOp::IndexOf | VecOp::Contains => {
+                        let needle = self.lower_expr(call_args[0].expr);
+                        let needle = self.coerce_value(needle, elem_ty);
+                        let dp = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: vp, offset: 0 });
+                        let len = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 });
+                        let opt_ty = if matches!(op, VecOp::IndexOf) { Some(ty) } else { None };
+                        self.emit_slice_find(dp, len, needle, elem_ty, opt_ty)
                     }
                     VecOp::Len => {
                         self.ir
@@ -13027,6 +13282,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             );
                         }
                         ValueId::NONE
+                    }
+                    SliceOp::IndexOf | SliceOp::Contains => {
+                        let needle = self.lower_expr(call_args[0].expr);
+                        let needle = self.coerce_value(needle, elem_ty);
+                        let dp = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: sp, offset: 0 });
+                        let len = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: sp, offset: 8 });
+                        let opt_ty = if matches!(op, SliceOp::IndexOf) { Some(ty) } else { None };
+                        self.emit_slice_find(dp, len, needle, elem_ty, opt_ty)
                     }
                     SliceOp::AsBytes => {
                         let dp = self.ir.push_inst(
@@ -16009,6 +16276,180 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.ir.push_inst(self.cur_bb, ir_ty, Op::Neg(x))
         };
         self.emit_select(cond, neg, x, ir_ty)
+    }
+
+    fn emit_poly_sign(&mut self, x: ValueId, ty: TypeId, ir_ty: IrType) -> ValueId {
+        if ty.is_float() {
+            let zero = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstFloat(0));
+            let one_bits = if ir_ty == IrType::F64 {
+                1.0f64.to_bits()
+            } else {
+                1.0f32.to_bits() as u64
+            };
+            let neg_bits = if ir_ty == IrType::F64 {
+                (-1.0f64).to_bits()
+            } else {
+                (-1.0f32).to_bits() as u64
+            };
+            let one = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstFloat(one_bits));
+            let neg_one = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstFloat(neg_bits));
+            let gt = self.ir.push_inst(self.cur_bb, IrType::I8, Op::FCmp(FCmpCond::Gt, x, zero));
+            let lt = self.ir.push_inst(self.cur_bb, IrType::I8, Op::FCmp(FCmpCond::Lt, x, zero));
+            let neg_or_zero = self.emit_select(lt, neg_one, zero, ir_ty);
+            self.emit_select(gt, one, neg_or_zero, ir_ty)
+        } else if ty.is_unsigned_int() {
+            let zero = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(0));
+            let one = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(1));
+            let gt = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ugt, x, zero));
+            self.emit_select(gt, one, zero, ir_ty)
+        } else {
+            let zero = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(0));
+            let one = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(1));
+            let neg_one = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(-1));
+            let gt = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Sgt, x, zero));
+            let lt = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Slt, x, zero));
+            let neg_or_zero = self.emit_select(lt, neg_one, zero, ir_ty);
+            self.emit_select(gt, one, neg_or_zero, ir_ty)
+        }
+    }
+
+    fn emit_slice_find(
+        &mut self,
+        data_ptr: ValueId,
+        len: ValueId,
+        needle: ValueId,
+        elem_ty: TypeId,
+        ret_option_ty: Option<TypeId>,
+    ) -> ValueId {
+        let esz = self.tmeta(elem_ty).size.max(1) as i64;
+        let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+        let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+
+        let hdr_bb = self.ir.create_block(&[IrType::I64]);
+        let body_bb = self.ir.create_block(&[]);
+        let step_bb = self.ir.create_block(&[]);
+        let found_bb = self.ir.create_block(&[IrType::I64]);
+        let not_found_bb = self.ir.create_block(&[]);
+        let done_bb = if ret_option_ty.is_some() {
+            self.ir.create_block(&[IrType::Ptr])
+        } else {
+            self.ir.create_block(&[IrType::I8])
+        };
+
+        let init_a = self.ir.push_args(&[zero]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: init_a });
+
+        self.ir.begin_block(hdr_bb);
+        self.cur_bb = hdr_bb;
+        let cur_i = self.ir.block_param(hdr_bb, 0);
+        let in_bounds = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, cur_i, len));
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: in_bounds,
+                then_bb: body_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: not_found_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(body_bb);
+        self.cur_bb = body_bb;
+        let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(cur_i, eszv));
+        let ep = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(data_ptr, off));
+
+        let sty = self.scalar_ty(elem_ty);
+        let eq = if elem_ty == TypeId::STR || matches!(self.tmeta(elem_ty).kind, TypeKind::String) {
+            let a_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: ep, offset: 0 });
+            let a_len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: ep, offset: 8 });
+            let b_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: needle, offset: 0 });
+            let b_len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: needle, offset: 8 });
+            let cargs = self.ir.push_args(&[a_ptr, a_len, b_ptr, b_len]);
+            let cmp = self.ir.push_inst(
+                self.cur_bb,
+                IrType::I32,
+                Op::CallRuntime { func: RuntimeFn::StrCmp, args: cargs },
+            );
+            let z32 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
+            self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, cmp, z32))
+        } else if sty != IrType::Ptr
+            || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_) | TypeKind::FnPtr(_))
+        {
+            let ev = self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: ep, offset: 0 });
+            if elem_ty.is_float() {
+                self.ir.push_inst(self.cur_bb, IrType::I8, Op::FCmp(FCmpCond::Eq, ev, needle))
+            } else {
+                self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, ev, needle))
+            }
+        } else {
+            let mut acc = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+            for b in 0..esz {
+                let ab = self.ir.push_inst(self.cur_bb, IrType::I8, Op::Load { ptr: ep, offset: b as i32 });
+                let bb = self.ir.push_inst(self.cur_bb, IrType::I8, Op::Load { ptr: needle, offset: b as i32 });
+                let beq = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, ab, bb));
+                acc = self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(acc, beq));
+            }
+            acc
+        };
+
+        let found_a = self.ir.push_args(&[cur_i]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: eq,
+                then_bb: found_bb,
+                then_args: found_a,
+                else_bb: step_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(step_bb);
+        self.cur_bb = step_bb;
+        let next_i = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(cur_i, one));
+        let next_a = self.ir.push_args(&[next_i]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: next_a });
+
+        self.ir.begin_block(found_bb);
+        self.cur_bb = found_bb;
+        let found_idx = self.ir.block_param(found_bb, 0);
+        let found_res = if let Some(oty) = ret_option_ty {
+            let om = self.tmeta(oty).clone();
+            let slot = self.ir.new_slot(om.size.max(1), om.align);
+            let opt_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+            let tag1 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: 0, val: tag1 });
+            let p_off = align_up(1, om.align) as i32;
+            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: p_off, val: found_idx });
+            opt_ptr
+        } else {
+            self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1))
+        };
+        let fa = self.ir.push_args(&[found_res]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: done_bb, args: fa });
+
+        self.ir.begin_block(not_found_bb);
+        self.cur_bb = not_found_bb;
+        let nf_res = if let Some(oty) = ret_option_ty {
+            let om = self.tmeta(oty).clone();
+            let slot = self.ir.new_slot(om.size.max(1), om.align);
+            let opt_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+            let tag0 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: 0, val: tag0 });
+            opt_ptr
+        } else {
+            self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0))
+        };
+        let nfa = self.ir.push_args(&[nf_res]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: done_bb, args: nfa });
+
+        self.ir.begin_block(done_bb);
+        self.cur_bb = done_bb;
+        self.ir.block_param(done_bb, 0)
     }
 
     fn lower_short_circuit(&mut self, is_and: bool, lhs: ExprId, rhs: ExprId) -> ValueId {

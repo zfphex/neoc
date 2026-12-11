@@ -715,6 +715,11 @@ fn runtime_math_msl_name(rt: RuntimeFn) -> &'static str {
         RuntimeFn::MathAtan2 => "atan2",
         RuntimeFn::MathSqrt => "sqrt",
         RuntimeFn::MathPow => "pow",
+        RuntimeFn::MathFloor => "floor",
+        RuntimeFn::MathCeil => "ceil",
+        RuntimeFn::MathRound => "round",
+        RuntimeFn::MathTrunc => "trunc",
+        RuntimeFn::MathExp => "exp",
         _ => "sin",
     }
 }
@@ -1225,6 +1230,8 @@ impl<'a> BodyEmitter<'a> {
                     PolyMathOp::Abs => "abs",
                     PolyMathOp::Clamp => "clamp",
                     PolyMathOp::Fma => "fma",
+                    PolyMathOp::Lerp => "mix",
+                    PolyMathOp::Sign => "sign",
                 };
                 let _ = write!(self.out, "{fname}(");
                 self.emit_call_args(args, receiver, false);

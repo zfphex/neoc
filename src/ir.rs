@@ -245,6 +245,10 @@ pub enum Op {
     FNeg(ValueId),
     /// Scalar square root (`F32` / `F64`).
     FSqrt(ValueId),
+    FFloor(ValueId),
+    FCeil(ValueId),
+    FRound(ValueId),
+    FTrunc(ValueId),
     /// Scalar fused multiply-add: `a * b + c` (`F32` / `F64`).
     FFma(ValueId, ValueId, ValueId),
 
@@ -680,6 +684,10 @@ impl IrFunc {
             | Op::Popcnt(a)
             | Op::FNeg(a)
             | Op::FSqrt(a)
+            | Op::FFloor(a)
+            | Op::FCeil(a)
+            | Op::FRound(a)
+            | Op::FTrunc(a)
             | Op::SExt(a)
             | Op::ZExt(a)
             | Op::Trunc(a)
@@ -1670,6 +1678,34 @@ fn interp_call(
                             f64::from_bits(vals[a.0 as usize] as u64).sqrt().to_bits() as i64
                         } else {
                             f32::from_bits(vals[a.0 as usize] as u32).sqrt().to_bits() as u64 as i64
+                        }
+                    }
+                    Op::FFloor(a) => {
+                        if inst.ty == IrType::F64 {
+                            f64::from_bits(vals[a.0 as usize] as u64).floor().to_bits() as i64
+                        } else {
+                            f32::from_bits(vals[a.0 as usize] as u32).floor().to_bits() as u64 as i64
+                        }
+                    }
+                    Op::FCeil(a) => {
+                        if inst.ty == IrType::F64 {
+                            f64::from_bits(vals[a.0 as usize] as u64).ceil().to_bits() as i64
+                        } else {
+                            f32::from_bits(vals[a.0 as usize] as u32).ceil().to_bits() as u64 as i64
+                        }
+                    }
+                    Op::FRound(a) => {
+                        if inst.ty == IrType::F64 {
+                            f64::from_bits(vals[a.0 as usize] as u64).round().to_bits() as i64
+                        } else {
+                            f32::from_bits(vals[a.0 as usize] as u32).round().to_bits() as u64 as i64
+                        }
+                    }
+                    Op::FTrunc(a) => {
+                        if inst.ty == IrType::F64 {
+                            f64::from_bits(vals[a.0 as usize] as u64).trunc().to_bits() as i64
+                        } else {
+                            f32::from_bits(vals[a.0 as usize] as u32).trunc().to_bits() as u64 as i64
                         }
                     }
                     Op::FFma(a, b, c) => {
@@ -3252,8 +3288,14 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         RuntimeFn::MathAtan2 => f(0).atan2(f(1)).to_bits() as i64,
         RuntimeFn::MathSqrt => f(0).sqrt().to_bits() as i64,
         RuntimeFn::MathPow => f(0).powf(f(1)).to_bits() as i64,
+        RuntimeFn::MathFloor => f(0).floor().to_bits() as i64,
+        RuntimeFn::MathCeil => f(0).ceil().to_bits() as i64,
+        RuntimeFn::MathRound => f(0).round().to_bits() as i64,
+        RuntimeFn::MathTrunc => f(0).trunc().to_bits() as i64,
+        RuntimeFn::MathExp => f(0).exp().to_bits() as i64,
         RuntimeFn::ClockCycles => crate::runtime::rt_clock_cycles() as i64,
         RuntimeFn::ClockNanos => crate::runtime::rt_clock_nanos() as i64,
+        RuntimeFn::ClockSeconds => crate::runtime::rt_clock_seconds().to_bits() as i64,
         RuntimeFn::ClockFrequency => crate::runtime::rt_clock_frequency() as i64,
         RuntimeFn::TimerOverhead => crate::runtime::rt_timer_overhead() as i64,
         RuntimeFn::ProfileEnter | RuntimeFn::ProfileExit => 0,

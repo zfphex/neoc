@@ -1955,13 +1955,31 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         None
                     }
                 }
-                Op::FSqrt(a) => {
+                Op::FSqrt(a) | Op::FFloor(a) | Op::FCeil(a) | Op::FRound(a) | Op::FTrunc(a) => {
                     if scratch.const_kind[a.0 as usize] == CK_FLOAT {
                         let av = scratch.const_vals[a.0 as usize];
                         let bits = if ty == IrType::F32 {
-                            f32::from_bits(av as u32).sqrt().to_bits() as u64
+                            let x = f32::from_bits(av as u32);
+                            let y = match op {
+                                Op::FSqrt(_) => x.sqrt(),
+                                Op::FFloor(_) => x.floor(),
+                                Op::FCeil(_) => x.ceil(),
+                                Op::FRound(_) => x.round(),
+                                Op::FTrunc(_) => x.trunc(),
+                                _ => unreachable!(),
+                            };
+                            y.to_bits() as u64
                         } else {
-                            f64::from_bits(av).sqrt().to_bits()
+                            let x = f64::from_bits(av);
+                            let y = match op {
+                                Op::FSqrt(_) => x.sqrt(),
+                                Op::FFloor(_) => x.floor(),
+                                Op::FCeil(_) => x.ceil(),
+                                Op::FRound(_) => x.round(),
+                                Op::FTrunc(_) => x.trunc(),
+                                _ => unreachable!(),
+                            };
+                            y.to_bits()
                         };
                         Some(Op::ConstFloat(bits))
                     } else {
@@ -2561,6 +2579,10 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
         Op::FDiv(a, b) => Op::FDiv(r(a), r(b)),
         Op::FNeg(a) => Op::FNeg(r(a)),
         Op::FSqrt(a) => Op::FSqrt(r(a)),
+        Op::FFloor(a) => Op::FFloor(r(a)),
+        Op::FCeil(a) => Op::FCeil(r(a)),
+        Op::FRound(a) => Op::FRound(r(a)),
+        Op::FTrunc(a) => Op::FTrunc(r(a)),
         Op::FFma(a, b, c) => Op::FFma(r(a), r(b), r(c)),
         Op::ICmp(c, a, b) => Op::ICmp(c, r(a), r(b)),
         Op::FCmp(c, a, b) => Op::FCmp(c, r(a), r(b)),
@@ -2802,6 +2824,10 @@ fn clone_callee_op(
         Op::FDiv(a, b) => Op::FDiv(m(a), m(b)),
         Op::FNeg(a) => Op::FNeg(m(a)),
         Op::FSqrt(a) => Op::FSqrt(m(a)),
+        Op::FFloor(a) => Op::FFloor(m(a)),
+        Op::FCeil(a) => Op::FCeil(m(a)),
+        Op::FRound(a) => Op::FRound(m(a)),
+        Op::FTrunc(a) => Op::FTrunc(m(a)),
         Op::FFma(a, b, c) => Op::FFma(m(a), m(b), m(c)),
         Op::ICmp(c, a, b) => Op::ICmp(c, m(a), m(b)),
         Op::FCmp(c, a, b) => Op::FCmp(c, m(a), m(b)),

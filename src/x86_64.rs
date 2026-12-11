@@ -4264,6 +4264,70 @@ fn emit_x64_inst(
             );
             x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
         }
+        Op::FFloor(a) | Op::FCeil(a) | Op::FTrunc(a) => {
+            let is_f64 = inst.ty == IrType::F64;
+            let xa = x64_load_fp(alloc.loc(a), XFS1, is_f64, frame, buf);
+            let xd = x64_dst_fp(dst_loc, XFS0);
+            let imm8: u8 = match inst.op {
+                Op::FFloor(_) => 0x09,
+                Op::FCeil(_) => 0x0A,
+                Op::FTrunc(_) => 0x0B,
+                _ => unreachable!(),
+            };
+            let mut e = X64Enc::new(buf);
+            e.buf.emit_u8(0x66);
+            e.emit_rex(false, xd.hi(), false, xa.hi());
+            e.buf.emit_u8(0x0F);
+            e.buf.emit_u8(0x3A);
+            e.buf.emit_u8(if is_f64 { 0x0B } else { 0x0A });
+            e.emit_modrm(0b11, xd.low3(), xa.low3());
+            e.buf.emit_u8(imm8);
+            asm!(
+                e,
+                "{} {}, {}, {}",
+                if is_f64 { "roundsd" } else { "roundss" },
+                xd.name(),
+                xa.name(),
+                imm8
+            );
+            x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
+        }
+        Op::FRound(a) => {
+            // Ties away from zero: trunc(x + copysign(prev_half, x))
+            // prev_half = 0.5 - 1 ulp so ±0.49999997 stays 0 and ±0.5 rounds to ±1.
+            let is_f64 = inst.ty == IrType::F64;
+            let xa = x64_load_fp(alloc.loc(a), XFS1, is_f64, frame, buf);
+            let xd = x64_dst_fp(dst_loc, XFS0);
+            let mut e = X64Enc::new(buf);
+            // movq XS0, xa  (66 REX.W 0F 7E /r : r/m64 = XS0, reg = xa)
+            e.buf.emit_u8(0x66);
+            e.emit_rex(true, xa.hi(), false, XS0.hi());
+            e.buf.emit_bytes(&[0x0F, 0x7E]);
+            e.emit_modrm(0b11, xa.low3(), XS0.low3());
+            let (sign_mask, prev_half) = if is_f64 {
+                (0x8000_0000_0000_0000u64, 0x3FDF_FFFF_FFFF_FFFFu64)
+            } else {
+                (0x8000_0000u64, 0x3EFF_FFFFu64)
+            };
+            e.mov_imm64(XS1, sign_mask);
+            // and XS0, XS1 (48 21 /r: r/m64=XS0, reg=XS1)
+            e.emit_rex(true, XS1.hi(), false, XS0.hi());
+            e.buf.emit_u8(0x21);
+            e.emit_modrm(0b11, XS1.low3(), XS0.low3());
+            e.mov_imm64(XS1, prev_half);
+            // or XS0, XS1 (48 09 /r: r/m64=XS0, reg=XS1)
+            e.emit_rex(true, XS1.hi(), false, XS0.hi());
+            e.buf.emit_u8(0x09);
+            e.emit_modrm(0b11, XS1.low3(), XS0.low3());
+            e.movq_gx(XFS0, XS0);
+            e.addfp(is_f64, XFS0, xa);
+            e.buf.emit_u8(0x66);
+            e.emit_rex(false, xd.hi(), false, XFS0.hi());
+            e.buf.emit_bytes(&[0x0F, 0x3A, if is_f64 { 0x0B } else { 0x0A }]);
+            e.emit_modrm(0b11, xd.low3(), XFS0.low3());
+            e.buf.emit_u8(0x0B);
+            x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
+        }
         Op::FFma(a, b, c) => {
             let is_f64 = inst.ty == IrType::F64;
             #[cfg(target_arch = "x86_64")]

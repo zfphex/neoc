@@ -70,6 +70,11 @@ unsafe extern "C" {
     fn atan2(y: f64, x: f64) -> f64;
     fn sqrt(x: f64) -> f64;
     fn pow(x: f64, y: f64) -> f64;
+    fn floor(x: f64) -> f64;
+    fn ceil(x: f64) -> f64;
+    fn round(x: f64) -> f64;
+    fn trunc(x: f64) -> f64;
+    fn exp(x: f64) -> f64;
 }
 
 macro_rules! define_runtime_fns {
@@ -132,6 +137,8 @@ define_runtime_fns! {
     VecNew              => rt_vec_new,
     VecPush             => rt_vec_push,
     VecPop              => rt_vec_pop,
+    VecInsert           => rt_vec_insert,
+    VecRemove           => rt_vec_remove,
     VecReserve          => rt_vec_reserve,
     VecClear            => rt_vec_clear,
     VecResize           => rt_vec_resize,
@@ -232,6 +239,7 @@ define_runtime_fns! {
     // Profiling & Clock
     ClockCycles         => rt_clock_cycles,
     ClockNanos          => rt_clock_nanos,
+    ClockSeconds        => rt_clock_seconds,
     ClockFrequency      => rt_clock_frequency,
     TimerOverhead       => rt_timer_overhead,
     ProfileEnter        => rt_profile_enter,
@@ -257,6 +265,11 @@ define_runtime_fns! {
     MathAtan2           => atan2,
     MathSqrt            => sqrt,
     MathPow             => pow,
+    MathFloor           => floor,
+    MathCeil            => ceil,
+    MathRound           => round,
+    MathTrunc           => trunc,
+    MathExp             => exp,
 
     // Traps & Assertions
     TrapBounds          => rt_trap_bounds,
@@ -268,7 +281,10 @@ define_runtime_fns! {
     StringPushStr       => rt_string_push_str,
     StringFromUtf8      => rt_string_from_utf8,
     StrCmp              => rt_str_cmp,
+    StrCmpCi            => rt_str_cmp_ci,
+    StrHash             => rt_str_hash,
     StrNextLine         => rt_str_next_line,
+    StrNextChar         => rt_str_next_char,
     FmtBegin            => rt_fmt_begin,
     FmtEndString        => rt_fmt_end_string,
     FmtEndPush          => rt_fmt_end_push,

@@ -123,6 +123,52 @@ pub extern "C" fn rt_vec_pop(v: *mut NeoVec, elem_size: u64, out_ptr: *mut u8) -
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_insert(v: *mut NeoVec, elem_size: u64, idx: u64, elem_ptr: *const u8) {
+    unsafe {
+        let (len, cap) = {
+            let rv = &*v;
+            (rv.len, rv.cap)
+        };
+        if idx > len {
+            rt_trap_bounds();
+        }
+        if len == cap {
+            let next = if cap == 0 { 8 } else { cap * 2 };
+            rt_vec_reserve(v, elem_size, next);
+        }
+        let rv = &mut *v;
+        let esz = elem_size as usize;
+        let pos = idx as usize;
+        let cur_len = rv.len as usize;
+        let dst = rv.ptr.add(pos * esz);
+        if pos < cur_len {
+            std::ptr::copy(dst, dst.add(esz), (cur_len - pos) * esz);
+        }
+        std::ptr::copy_nonoverlapping(elem_ptr, dst, esz);
+        rv.len += 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_remove(v: *mut NeoVec, elem_size: u64, idx: u64, out_ptr: *mut u8) {
+    unsafe {
+        let rv = &mut *v;
+        if idx >= rv.len {
+            rt_trap_bounds();
+        }
+        let esz = elem_size as usize;
+        let pos = idx as usize;
+        let src = rv.ptr.add(pos * esz);
+        std::ptr::copy_nonoverlapping(src, out_ptr, esz);
+        rv.len -= 1;
+        let new_len = rv.len as usize;
+        if pos < new_len {
+            std::ptr::copy(src.add(esz), src, (new_len - pos) * esz);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_clear(v: *mut NeoVec) {
     unsafe {
         (*v).len = 0;
@@ -1446,6 +1492,11 @@ pub extern "C" fn rt_clock_nanos() -> u64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_clock_seconds() -> f64 {
+    rt_clock_nanos() as f64 * 1e-9
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_clock_cycles() -> u64 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -1661,6 +1712,131 @@ pub extern "C" fn rt_str_cmp(a_ptr: *const u8, a_len: u64, b_ptr: *const u8, b_l
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_str_cmp_ci(a_ptr: *const u8, a_len: u64, b_ptr: *const u8, b_len: u64) -> i32 {
+    let a = if a_len == 0 || a_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(a_ptr, a_len as usize) }
+    };
+    let b = if b_len == 0 || b_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(b_ptr, b_len as usize) }
+    };
+    let n = a.len().min(b.len());
+    for i in 0..n {
+        let ca = a[i].to_ascii_lowercase();
+        let cb = b[i].to_ascii_lowercase();
+        if ca != cb {
+            return if ca < cb { -1 } else { 1 };
+        }
+    }
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_str_hash(ptr: *const u8, len: u64) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h: u64 = len.wrapping_mul(K);
+    if len == 0 || ptr.is_null() {
+        return h;
+    }
+    let mut p = ptr;
+    let mut rem = len as usize;
+    unsafe {
+        while rem >= 8 {
+            let w = (p as *const u64).read_unaligned();
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            p = p.add(8);
+            rem -= 8;
+        }
+        if rem >= 4 {
+            let w = (p as *const u32).read_unaligned() as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            p = p.add(4);
+            rem -= 4;
+        }
+        if rem >= 2 {
+            let w = (p as *const u16).read_unaligned() as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            p = p.add(2);
+            rem -= 2;
+        }
+        if rem >= 1 {
+            let w = *p as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        }
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_str_next_char(
+    data: *const u8,
+    len: u64,
+    pos: u64,
+    out_cp: *mut u32,
+) -> u64 {
+    let total = len as usize;
+    let start = (pos as usize).min(total);
+    if start >= total || data.is_null() {
+        if !out_cp.is_null() {
+            unsafe { *out_cp = 0 };
+        }
+        return total as u64;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data.add(start), total - start) };
+    let b0 = slice[0];
+    if b0 < 0x80 {
+        unsafe { *out_cp = b0 as u32 };
+        return (start + 1) as u64;
+    }
+    let (cp, step) = if (b0 & 0xE0) == 0xC0 && slice.len() >= 2 && (slice[1] & 0xC0) == 0x80 {
+        let cp = (((b0 & 0x1F) as u32) << 6) | ((slice[1] & 0x3F) as u32);
+        if cp >= 0x80 { (cp, 2) } else { (0xFFFD, 1) }
+    } else if (b0 & 0xF0) == 0xE0
+        && slice.len() >= 3
+        && (slice[1] & 0xC0) == 0x80
+        && (slice[2] & 0xC0) == 0x80
+    {
+        let cp = (((b0 & 0x0F) as u32) << 12)
+            | (((slice[1] & 0x3F) as u32) << 6)
+            | ((slice[2] & 0x3F) as u32);
+        if cp >= 0x800 && !(0xD800..=0xDFFF).contains(&cp) {
+            (cp, 3)
+        } else {
+            (0xFFFD, 1)
+        }
+    } else if (b0 & 0xF8) == 0xF0
+        && slice.len() >= 4
+        && (slice[1] & 0xC0) == 0x80
+        && (slice[2] & 0xC0) == 0x80
+        && (slice[3] & 0xC0) == 0x80
+    {
+        let cp = (((b0 & 0x07) as u32) << 18)
+            | (((slice[1] & 0x3F) as u32) << 12)
+            | (((slice[2] & 0x3F) as u32) << 6)
+            | ((slice[3] & 0x3F) as u32);
+        if (0x10000..=0x10FFFF).contains(&cp) {
+            (cp, 4)
+        } else {
+            (0xFFFD, 1)
+        }
+    } else {
+        (0xFFFD, 1)
+    };
+    unsafe { *out_cp = cp };
+    (start + step) as u64
 }
 
 #[unsafe(no_mangle)]

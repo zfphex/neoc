@@ -221,8 +221,14 @@ const OP_RETURN_VALUE: u16 = 254;
 const OP_COPY_LOGICAL: u16 = 400;
 
 // GLSL.std.450 opcodes
+const GLSL_ROUND: u32 = 1;
+const GLSL_TRUNC: u32 = 3;
 const GLSL_FABS: u32 = 4;
 const GLSL_SABS: u32 = 5;
+const GLSL_FSIGN: u32 = 6;
+const GLSL_SSIGN: u32 = 7;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_CEIL: u32 = 9;
 const GLSL_SIN: u32 = 13;
 const GLSL_COS: u32 = 14;
 const GLSL_TAN: u32 = 15;
@@ -231,6 +237,7 @@ const GLSL_ACOS: u32 = 17;
 const GLSL_ATAN: u32 = 18;
 const GLSL_ATAN2: u32 = 25;
 const GLSL_POW: u32 = 26;
+const GLSL_EXP: u32 = 27;
 const GLSL_SQRT: u32 = 31;
 const GLSL_FMIN: u32 = 37;
 const GLSL_UMIN: u32 = 38;
@@ -241,6 +248,7 @@ const GLSL_SMAX: u32 = 42;
 const GLSL_FCLAMP: u32 = 43;
 const GLSL_UCLAMP: u32 = 44;
 const GLSL_SCLAMP: u32 = 45;
+const GLSL_FMIX: u32 = 46;
 
 // -- Low-level word helpers --------------------------------------------------------------
 
@@ -2778,6 +2786,14 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         }
                     }
                     PolyMathOp::Fma => 50, // GLSL.std.450 Fma
+                    PolyMathOp::Lerp => GLSL_FMIX,
+                    PolyMathOp::Sign => {
+                        if is_flt {
+                            GLSL_FSIGN
+                        } else {
+                            GLSL_SSIGN
+                        }
+                    }
                 };
                 self.emit_glsl_ext_from_tmp(glsl_op, base, ret_ty)
             }
@@ -2845,6 +2861,11 @@ fn runtime_math_glsl_op(rt: RuntimeFn) -> u32 {
         RuntimeFn::MathAtan2 => GLSL_ATAN2,
         RuntimeFn::MathSqrt => GLSL_SQRT,
         RuntimeFn::MathPow => GLSL_POW,
+        RuntimeFn::MathFloor => GLSL_FLOOR,
+        RuntimeFn::MathCeil => GLSL_CEIL,
+        RuntimeFn::MathRound => GLSL_ROUND,
+        RuntimeFn::MathTrunc => GLSL_TRUNC,
+        RuntimeFn::MathExp => GLSL_EXP,
         _ => GLSL_SIN,
     }
 }

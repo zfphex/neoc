@@ -1378,6 +1378,8 @@ fn hover_from_resolved_call(
         ResolvedCall::VecMethod { .. }
         | ResolvedCall::MapMethod { .. }
         | ResolvedCall::StringMethod { .. }
+        | ResolvedCall::StrMethod { .. }
+        | ResolvedCall::AsciiMethod { .. }
         | ResolvedCall::RegionMethod { .. }
         | ResolvedCall::SliceMethod { .. }
         | ResolvedCall::GpuPtrMethod { .. }
@@ -1423,6 +1425,8 @@ fn hover_from_resolved_call(
                 PolyMathOp::Abs => format!("fn abs(x: {t}) -> {t}"),
                 PolyMathOp::Clamp => format!("fn clamp(x: {t}, lo: {t}, hi: {t}) -> {t}"),
                 PolyMathOp::Fma => format!("fn fma(a: {t}, b: {t}, c: {t}) -> {t}"),
+                PolyMathOp::Lerp => format!("fn lerp(a: {t}, b: {t}, t: {t}) -> {t}"),
+                PolyMathOp::Sign => format!("fn sign(x: {t}) -> {t}"),
             };
             Some(format!(
                 "```neolang\n{sig}\n```\nBuilt-in polymorphic math intrinsic (callable free or via UFCS)."
@@ -1571,7 +1575,7 @@ fn hover_from_resolved_field(
     let index = &doc.index;
     let typed = &fa.typed;
     match rf {
-        ResolvedField::StrLines(_) => None,
+        ResolvedField::StrLines(_) | ResolvedField::StrChars(_) => None,
         ResolvedField::None => None,
         ResolvedField::GpuSlicePtr => Some("```neolang\n(property) ptr: Gpu[T]\n```".into()),
         ResolvedField::GpuBufferBlock => Some("```neolang\n(property) block: u32\n```".into()),

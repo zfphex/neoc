@@ -4,6 +4,7 @@ use neoui
 use file
 use str
 use audio
+use rand
 
 # Palette (strict 0xAARRGGBB, matching mu_gui2)
 const BODY: u32 = 0xFF0B0B0C
@@ -101,7 +102,7 @@ struct AppState:
     duration: f32 = 0.0
     volume: i32 = 72
     unmute_volume: i32 = 72
-    rng_state: u32 = 0x12345678
+    rng: Rng = Rng.seeded(0x12345678)
     queue_playing_idx: i32 = 0
     is_dragging: bool = false
     drag_idx: i32 = 0
@@ -214,19 +215,8 @@ struct RawSong:
     year: i32 = 0
     duration: f32 = 0.0
 
-fn str_cmp_ci(a: str, b: str) -> i32:
-    n = a.len.min(b.len)
-    loop i in 0..n:
-        a_ch = a[i]
-        b_ch = b[i]
-        ca = select(a_ch >= 'A' && a_ch <= 'Z', a_ch | 32, a_ch)
-        cb = select(b_ch >= 'A' && b_ch <= 'Z', b_ch | 32, b_ch)
-        if ca != cb:
-            return (ca as i32) - (cb as i32)
-    return (a.len as i32) - (b.len as i32)
-
 fn song_less(a: RawSong, b: RawSong) -> bool:
-    ac = str_cmp_ci(a.artist, b.artist)
+    ac = a.artist.cmp_ignore_ascii_case(b.artist)
     if ac != 0:
         return ac < 0
     if a.artist != b.artist:
@@ -240,8 +230,7 @@ fn song_less(a: RawSong, b: RawSong) -> bool:
 fn artist_letter(s: str) -> str:
     if s.len == 0:
         return "#"
-    c = s[0]
-    ch = select(c >= 'a' && c <= 'z', c ^ 32, c)
+    ch = s[0].to_ascii_upper()
     if ch >= 'A' && ch <= 'Z':
         idx = (ch - 'A') as u64
         return ALPHABET[idx..(idx + 1)]
@@ -416,10 +405,8 @@ fn play_song(mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], son
     a_idx = songs.artist_idx[song_id]
     if app.playing_artist != a_idx:
         load_artist_queue(app, queue, artists, a_idx)
-    loop i in 0..(queue.len as i32):
-        if queue[i] == song_id:
-            app.queue_playing_idx = i
-            break
+    if queue.index_of(song_id) is Some(idx):
+        app.queue_playing_idx = idx as i32
     start_song(app, songs, song_id)
 
 fn toggle_playback(mut app: AppState, songs: Table[Song]):
@@ -461,8 +448,7 @@ fn queue_next(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
         return
     mut next_idx = (app.queue_playing_idx + 1) % qlen
     if app.shuffle && qlen > 1:
-        app.rng_state = app.rng_state * 1664525 + 1013904223
-        pick = ((app.rng_state >> 8) as i32).abs() % (qlen - 1)
+        pick = app.rng.range(0, qlen - 1)
         next_idx = select(pick >= app.queue_playing_idx, pick + 1, pick)
     app.queue_playing_idx = next_idx
     start_song(app, songs, queue[next_idx])
@@ -549,7 +535,7 @@ fn draw_alpha_bar(mut ui: Ui, mut app: AppState, alpha_r: Rect, max_scroll: f32,
             paint_gradient_v3(ui, Rect(alpha_r.x, my - 70, 1, 140), g0, 0.0, e1, 0.5, g0, 1.0)
 
     with ui.flow_down().bounds(alpha_r).children_center():
-        step = round_i32(measure_text_height(ui, 10.0)).max(1)
+        step = (round(measure_text_height(ui, 10.0)) as i32).max(1)
         top_pad = ((alpha_r.h - step * 26) / 2).max(8)
         ui.gap(top_pad)
         loop k in 0..26:
@@ -576,8 +562,8 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
         .fg(TEXT)
         .selected_fg(TEXT)
         .font_size(16.0)
-    ltr_h = round_i32(measure_text_height(ui, 12.0)) + 16
-    art_h = round_i32(measure_text_height(ui, 16.0)) + 16
+    ltr_h = (round(measure_text_height(ui, 12.0)) as i32) + 16
+    art_h = (round(measure_text_height(ui, 16.0)) as i32) + 16
 
     with ui.flow_down()
         .bounds(bounds)
@@ -631,7 +617,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
         with ui.scroll(app.artist_scroll).bounds(artist_r).padlr(8):
             view_y0 = artist_r.y
             view_y1 = artist_r.bottom()
-            mut cur_y = view_y0 - round_i32(app.artist_scroll.offset + app.artist_scroll.stretch)
+            mut cur_y = view_y0 - (round(app.artist_scroll.offset + app.artist_scroll.stretch) as i32)
             mut last_letter = ""
             loop i in 0..(artists.count as i32):
                 ltr = artists.letter[i]
@@ -676,11 +662,11 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
         ui.gap(12)
 
         lib_r = ui.current_frame_bounds()
-        title_h = round_i32(measure_text_height(ui, 24.0))
+        title_h = round(measure_text_height(ui, 24.0)) as i32
         with ui.scroll(app.library_scroll):
             lib_y0 = lib_r.y
             lib_y1 = lib_r.bottom()
-            mut cur_y = lib_y0 - round_i32(app.library_scroll.offset + app.library_scroll.stretch)
+            mut cur_y = lib_y0 - (round(app.library_scroll.offset + app.library_scroll.stretch) as i32)
             alb_start = artists.album_start[a_idx]
             alb_cnt = artists.album_count[a_idx]
             loop ai in 0..alb_cnt:
@@ -771,16 +757,8 @@ fn update_queue_drag(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], list_r:
         centre = y + row_h_f * 0.5 - list_y + app.queue_scroll.offset
         target = ((centre / row_step_f) as i32).clamp(0, (qlen - 1).max(0))
         if target != app.drag_idx:
-            moved = queue[app.drag_idx]
-            if target > app.drag_idx:
-                loop k in app.drag_idx..target:
-                    queue[k] = queue[k + 1]
-            else:
-                mut k = app.drag_idx
-                loop k > target:
-                    queue[k] = queue[k - 1]
-                    k -= 1
-            queue[target] = moved
+            moved = queue.remove(app.drag_idx)
+            queue.insert(target, moved)
             if app.queue_playing_idx == app.drag_idx:
                 app.queue_playing_idx = target
             else if app.drag_idx < app.queue_playing_idx && target >= app.queue_playing_idx:
@@ -815,7 +793,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
                 is_drag = app.is_dragging && app.drag_idx == i
                 slot = ui.animate_f32(ANIM_QUEUE_BASE + (sid as u64), select(is_drag, carried, i as f32), select(is_drag, 0.0, 0.18), Ease.OutCubic)
                 ry_f = list_y + slot * row_step_f - scroll_off
-                ry = round_i32(ry_f)
+                ry = round(ry_f) as i32
                 if !is_drag && (ry + ROW_HEIGHT <= list_y0_i || ry >= list_y1_i):
                     ui.gap(ROW_STEP)
                     continue
@@ -823,7 +801,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
                 if is_drag:
                     with ui.place_down()
                         .x(list_r.x)
-                        .y(round_i32(list_y + (i as f32) * row_step_f - scroll_off))
+                        .y(round(list_y + (i as f32) * row_step_f - scroll_off) as i32)
                         .w(-36)
                         .h(ROW_HEIGHT)
                         .rad(8)
