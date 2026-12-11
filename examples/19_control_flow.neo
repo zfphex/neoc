@@ -13,8 +13,8 @@ fn main() -> i32:
     assert(clamp(42, 0, 10) == 10)
     assert(clamp(7, 0, 10) == 7)
 
-    # Expression-form `if`
+    # Inline value selection with `select(cond, a, b)`
     score = 85
-    grade = if score >= 80 then 1 else 0
+    grade = select(score >= 80, 1, 0)
     assert(grade == 1)
     return 0

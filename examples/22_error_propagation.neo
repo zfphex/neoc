@@ -1,29 +1,29 @@
-# Error Propagation: ?, or_return, and or_else (spec/05)
+# Error Propagation: ? and ?? (spec/05)
 
 fn parse_port(p: i32) -> Result[i32, i32]:
     if p <= 0 || p > 65535:
-        return Result.Err(1)
-    return Result.Ok(p)
+        return Err(1)
+    return Ok(p)
 
 fn connect_shorthand(p: i32) -> Result[i32, i32]:
     port = parse_port(p)?
-    return Result.Ok(port + 1)
+    return Ok(port + 1)
 
 fn connect_override(p: i32) -> Result[i32, i32]:
-    port = parse_port(p) or_return 500
-    return Result.Ok(port)
+    port = parse_port(p) ?? return Err(500)
+    return Ok(port)
 
 fn main() -> i32:
     # `?` propagates Err and unwraps Ok
-    assert((connect_shorthand(80) or_else -1) == 81)
-    assert((connect_shorthand(-5) or_else -1) == -1)
+    assert((connect_shorthand(80) ?? -1) == 81)
+    assert((connect_shorthand(-5) ?? -1) == -1)
 
-    # `or_return <err>` overrides the propagated error
+    # `?? return Err(...)` overrides the propagated error
     err_code = match connect_override(0):
-        Result.Ok(_): 0
-        Result.Err(e): e
+        Ok(_): 0
+        Err(e): e
     assert(err_code == 500)
 
-    # `or_else` provides a fallback value
-    assert((parse_port(-1) or_else 8080) == 8080)
+    # `??` provides a fallback value
+    assert((parse_port(-1) ?? 8080) == 8080)
     return 0

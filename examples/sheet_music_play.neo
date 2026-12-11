@@ -112,7 +112,7 @@ fn Synth.render(mut s: Synth, out: AudioOutput, secs: f64):
     mut done: u64 = 0
     loop done < total_frames:
         rem = total_frames - done
-        n_frames = if rem < chunk_frames then rem else chunk_frames
+        n_frames = select(rem < chunk_frames, rem, chunk_frames)
         n_samples = n_frames * (CHANNELS as u64)
         mut dst = buf.as_mut_slice()
 

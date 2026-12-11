@@ -260,7 +260,7 @@ fn framebuffer(win: Window) -> Ptr[u32]:
 fn framebuffer_slice(mut win: Window) -> mut [u32] from win:
     sw = win.scaled_width()
     sh = win.scaled_height()
-    count: u64 = if sw > 0 && sh > 0 then ((sw as i64) * (sh as i64)) as u64 else 0
+    count: u64 = select(sw > 0 && sh > 0, ((sw as i64) * (sh as i64)) as u64, 0)
     unsafe:
         return slice_from_raw_parts_mut(neowin_framebuffer(win.handle), count)
 
@@ -297,12 +297,12 @@ fn fill_rect(win: Window, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
         return
     w = win.scaled_width()
     h = win.scaled_height()
-    x0 = if rx > 0 then rx else 0
-    y0 = if ry > 0 then ry else 0
+    x0 = select(rx > 0, rx, 0)
+    y0 = select(ry > 0, ry, 0)
     x1_raw = rx + rw
     y1_raw = ry + rh
-    x1 = if x1_raw < w then x1_raw else w
-    y1 = if y1_raw < h then y1_raw else h
+    x1 = select(x1_raw < w, x1_raw, w)
+    y1 = select(y1_raw < h, y1_raw, h)
     if x0 >= x1 || y0 >= y1:
         return
     span_w = x1 - x0
@@ -336,7 +336,7 @@ fn pressed_keys(win: Window) -> [KeyCode] from win:
     unsafe:
         ptr = neowin_pressed_keys(win.handle, len_buf.as_slice().as_ptr())
         len = len_buf[0]
-        count: u64 = if len > 0 then len as u64 else 0
+        count: u64 = select(len > 0, len as u64, 0)
         return slice_from_raw_parts(ptr, count)
 
 fn scroll_events(win: Window) -> [ScrollEvent] from win:
@@ -344,7 +344,7 @@ fn scroll_events(win: Window) -> [ScrollEvent] from win:
     unsafe:
         ptr = neowin_scroll_events(win.handle, len_buf.as_slice().as_ptr())
         len = len_buf[0]
-        count: u64 = if len > 0 then len as u64 else 0
+        count: u64 = select(len > 0, len as u64, 0)
         return slice_from_raw_parts(ptr, count)
 
 fn is_escape_pressed(win: Window) -> bool:

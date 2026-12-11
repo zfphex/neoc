@@ -1106,8 +1106,8 @@ fn builtin_hover(name: &str) -> Option<&'static str> {
         "Soa" => "```neolang\nSoa[T, N]\n```\nStack/register-resident Structure-of-Arrays block of `N` structs (`Soa[T, N].load(slice)`, `block.store(mut_slice)`).",
         "Mask" => "```neolang\nMask[N]\n```\nBuilt-in `N`-lane SIMD predicate mask (`.select(a, b)`, `.bits()`, `.any()`, `.all()`, `.count()`, `.indices()`).",
         "Region" => "```neolang\nRegion(cap_bytes: i64)\n```\nLinear bump allocator arena with `checkpoint()` and `with` scope rollback.",
-        "Option" => "```neolang\nOption[T]\n```\nOptional value: `Option.Some(val)` or `Option.None`.",
-        "Result" => "```neolang\nResult[T, E]\n```\nFallible result: `Result.Ok(val)` or `Result.Err(err)`. Supports `?`, `or_return`, and `or_else`.",
+        "Option" => "```neolang\nOption[T]\n```\nOptional value: `Some(val)` or `None` (also `Option.Some` / `Option.None`). Supports `?`, `??`, and `is`.",
+        "Result" => "```neolang\nResult[T, E]\n```\nFallible result: `Ok(val)` or `Err(err)` (also `Result.Ok` / `Result.Err`). Supports `?`, `??`, and `is`.",
         "Handle" => "```neolang\nHandle[T]\n```\nGenerational slot-map handle referencing a row inside a `Table[T]`.",
         "Task" => "```neolang\nTask[T]\n```\nAsynchronous task returned by `spawn`; await result with `.join()` or poll with `.try_take()`.",
         "Atomic" => "```neolang\nAtomic[T](init)\n```\nLock-free scalar atomic (`i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`) with explicit `Ordering`, `.share()`, and `wait`/`notify_*` on `Atomic[u32]`.",
@@ -1426,6 +1426,12 @@ fn hover_from_resolved_call(
             };
             Some(format!(
                 "```neolang\n{sig}\n```\nBuilt-in polymorphic math intrinsic (callable free or via UFCS)."
+            ))
+        }
+        ResolvedCall::Select(ty) => {
+            let t = format_type(index, Some(typed), ty);
+            Some(format!(
+                "```neolang\nfn select(cond: bool, a: {t}, b: {t}) -> {t}\n```\nBuilt-in inline value selector."
             ))
         }
         ResolvedCall::BuiltinPrint { newline } => {
@@ -2974,9 +2980,9 @@ fn get_completions(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
 
     const KEYWORDS: &[&str] = &[
         "fn", "struct", "enum", "flags", "view", "const", "use", "extern", "mut",
-        "own", "if", "then", "else", "match", "loop", "in", "where", "return", "break", "continue",
+        "own", "if", "else", "is", "match", "loop", "in", "where", "return", "break", "continue",
         "defer", "with", "set", "simd", "par", "parallel", "spawn", "profile", "unsafe",
-        "or_return", "or_else", "as", "from", "true", "false",
+        "as", "from", "true", "false",
     ];
     for &kw in KEYWORDS {
         out.push(kw, completion_item_kind::KEYWORD, "keyword");
@@ -3163,8 +3169,8 @@ fn is_keyword_tok(kind: TokKind) -> bool {
             | TokKind::KwType
             | TokKind::KwExtern
             | TokKind::KwIf
-            | TokKind::KwThen
             | TokKind::KwElse
+            | TokKind::KwIs
             | TokKind::KwMatch
             | TokKind::KwLoop
             | TokKind::KwIn
@@ -3174,8 +3180,6 @@ fn is_keyword_tok(kind: TokKind) -> bool {
             | TokKind::KwDefer
             | TokKind::KwWith
             | TokKind::KwUnsafe
-            | TokKind::KwOrReturn
-            | TokKind::KwOrElse
             | TokKind::KwMut
             | TokKind::KwOwn
             | TokKind::KwFrom

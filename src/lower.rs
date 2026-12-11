@@ -3615,6 +3615,40 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let call = self.typed.call_targets[eid.0 as usize];
                 let call_args = &self.ast.call_args[args.as_usize()];
                 match call {
+                    ResolvedCall::Select(_) if call_args.len() == 3 => {
+                        let mask = self.lower_simd_mask(
+                            call_args[0].expr,
+                            step,
+                            var_lid,
+                            vi,
+                            slice_iter,
+                            col_ptrs,
+                            slice_ptrs,
+                            vlocals,
+                        );
+                        let tv = self.lower_simd_expr(
+                            call_args[1].expr,
+                            step,
+                            var_lid,
+                            vi,
+                            slice_iter,
+                            col_ptrs,
+                            slice_ptrs,
+                            vlocals,
+                        );
+                        let ev = self.lower_simd_expr(
+                            call_args[2].expr,
+                            step,
+                            var_lid,
+                            vi,
+                            slice_iter,
+                            col_ptrs,
+                            slice_ptrs,
+                            vlocals,
+                        );
+                        self.ir
+                            .push_inst(self.cur_bb, vty, Op::VSelect { mask, a: tv, b: ev })
+                    }
                     ResolvedCall::PolyMath { op, ty, receiver } => {
                         let mut vargs = Vec::with_capacity(call_args.len() + 1);
                         if let Some(recv) = receiver {
@@ -4064,6 +4098,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if let ExprKind::Ident(sym) = iast.expr(callee).kind {
                     let name = self.index.interner.resolve(sym);
                     let cargs = &iast.call_args[args.as_usize()];
+                    if name == "select" && cargs.len() == 3 {
+                        let (mask, _) =
+                            self.lower_inline_simd_expr(iast, cargs[0].expr, env, step, TypeId::BOOL);
+                        let (tv, tty) =
+                            self.lower_inline_simd_expr(iast, cargs[1].expr, env, step, hint_ty);
+                        let (ev, _) =
+                            self.lower_inline_simd_expr(iast, cargs[2].expr, env, step, tty);
+                        let rvty = self.ir.val_ty(tv);
+                        return (
+                            self.ir
+                                .push_inst(self.cur_bb, rvty, Op::VSelect { mask, a: tv, b: ev }),
+                            tty,
+                        );
+                    }
                     let mut vargs = Vec::with_capacity(cargs.len());
                     let mut arg_ty = hint_ty;
                     for (i, a) in cargs.iter().enumerate() {
@@ -6368,6 +6416,35 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 sptr
             }
             ExprKind::Ident(_) => {
+                if let ResolvedField::EnumUnitVariant { enum_ty, tag } =
+                    self.typed.field_targets[eid.0 as usize]
+                {
+                    if self.index.is_scalar_ir(enum_ty) {
+                        let et_ir = lower_scalar_type(self.index, enum_ty);
+                        return self.ir.push_inst(self.cur_bb, et_ir, Op::ConstInt(tag));
+                    }
+                    let meta = self.tmeta(enum_ty).clone();
+                    let slot = self.ir.new_slot(meta.size.max(1), meta.align);
+                    let ptr = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    let t_ir = if matches!(meta.kind, TypeKind::Option(_) | TypeKind::Result(..)) {
+                        IrType::I8
+                    } else {
+                        IrType::I32
+                    };
+                    let tv = self.ir.push_inst(self.cur_bb, t_ir, Op::ConstInt(tag));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr,
+                            offset: 0,
+                            val: tv,
+                        },
+                    );
+                    return ptr;
+                }
                 let lid = self.typed.expr_locals[eid.0 as usize].expect("ident local");
                 if self.typed.is_expr_move(eid) {
                     self.local_live[lid.0 as usize] = false;
@@ -6445,9 +6522,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.cast_value_with_kind(v, src_ty, ty, *kind)
             }
             ExprKind::Try(inner) => self.lower_error_prop(*inner, None, ty),
-            ExprKind::OrReturn(inner, ov) => self.lower_error_prop(*inner, *ov, ty),
-            ExprKind::OrElse(inner, fallback) => self.lower_or_else(*inner, *fallback, ty),
-            ExprKind::OrElseBlock(inner, stmts) => self.lower_or_else_block(*inner, *stmts, ty),
+            ExprKind::Coalesce(inner, fallback) => self.lower_or_else(*inner, *fallback, ty),
+            ExprKind::CoalesceBlock(inner, stmts) => self.lower_or_else_block(*inner, *stmts, ty),
+            ExprKind::Is { scrutinee, pat } => self.lower_is(*scrutinee, *pat),
             ExprKind::Unsafe { body } => {
                 let body = *body;
                 if body.len == 1 {
@@ -6464,12 +6541,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 then_stmts,
                 else_stmts,
             } => self.lower_if(*cond, *then_stmts, *else_stmts, ty),
-            ExprKind::IfLet {
-                pat,
-                scrutinee,
-                then_stmts,
-                else_stmts,
-            } => self.lower_if_let(*pat, *scrutinee, *then_stmts, *else_stmts, ty),
             ExprKind::Match { scrutinee, arms } => self.lower_match(*scrutinee, *arms, ty),
             ExprKind::Spawn(inner) => self.lower_spawn(*inner),
             ExprKind::ArrayLit(elems_range) => self.lower_array_lit(*elems_range, ty, dest),
@@ -11179,6 +11250,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 };
                 self.emit_tagged_value(res_ty, 1, call_args[0].expr, err_ty)
             }
+            ResolvedCall::Select(sel_ty) => {
+                let cv = self.lower_expr(call_args[0].expr);
+                let av = self.lower_expr(call_args[1].expr);
+                let av = self.coerce_value(av, sel_ty);
+                let bv = self.lower_expr(call_args[2].expr);
+                let bv = self.coerce_value(bv, sel_ty);
+                let s_ir = self.scalar_ty(sel_ty);
+                self.emit_select(cv, av, bv, s_ir)
+            }
             ResolvedCall::PolyMath { op, ty, receiver } => {
                 let mut exprs: Vec<ExprId> = Vec::with_capacity(call_args.len() + 1);
                 if let Some(recv) = receiver {
@@ -15156,161 +15236,122 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
-    fn lower_if_let(
-        &mut self,
-        pat: PatId,
-        scrutinee: ExprId,
-        then_stmts: IdRange,
-        else_stmts: IdRange,
-        result_ty: TypeId,
-    ) -> ValueId {
+    fn collect_pat_locals(&self, pid: PatId, out: &mut Vec<LocalId>) {
+        let pat = self.ast.pat(pid);
+        match pat.kind {
+            PatKind::Ident(sym) => {
+                if self.interner.resolve_sym(sym) == "None" {
+                    return;
+                }
+                if let Some((idx, _)) = self
+                    .typed
+                    .locals
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, l)| l.name == sym && l.span == pat.span)
+                {
+                    out.push(LocalId(idx as u32));
+                }
+            }
+            PatKind::Call(_, _, sub_range) => {
+                let sstart = sub_range.start as usize;
+                let slen = sub_range.len as usize;
+                for i in 0..slen {
+                    self.collect_pat_locals(self.ast.pat_ids[sstart + i], out);
+                }
+            }
+            PatKind::Or(alts) => {
+                if alts.len > 0 {
+                    self.collect_pat_locals(self.ast.pat_ids[alts.start as usize], out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_expr_is_locals(&self, eid: ExprId, out: &mut Vec<LocalId>) {
+        match &self.ast.expr(eid).kind {
+            ExprKind::Is { pat, .. } => self.collect_pat_locals(*pat, out),
+            ExprKind::Binary(BinOp::And, lhs, rhs) => {
+                self.collect_expr_is_locals(*lhs, out);
+                self.collect_expr_is_locals(*rhs, out);
+            }
+            ExprKind::Paren(inner) => self.collect_expr_is_locals(*inner, out),
+            _ => {}
+        }
+    }
+
+    fn zero_val_for_ir_ty(&mut self, ir_ty: IrType) -> ValueId {
+        match ir_ty {
+            IrType::F32 | IrType::F64 => {
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstFloat(0))
+            }
+            _ => self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(0)),
+        }
+    }
+
+    fn lower_is(&mut self, scrutinee: ExprId, pat: PatId) -> ValueId {
         let sty = self.typed.expr_types[scrutinee.0 as usize];
         let sval = self.lower_expr(scrutinee);
-        let unwrap_opt = matches!(self.ast.pat(pat).kind, PatKind::Ident(_))
-            && matches!(self.tmeta(sty).kind, TypeKind::Option(_));
-        let cond = if unwrap_opt {
-            let tag = self.ir.push_inst(
-                self.cur_bb,
-                IrType::I8,
-                Op::Load {
-                    ptr: sval,
-                    offset: 0,
-                },
-            );
-            let one = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
-            self.ir
-                .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, tag, one))
-        } else {
-            self.emit_pat_cond(pat, sval, sty)
-        };
-
-        let save_mark = self.saved_locals_stack.len();
-        self.saved_locals_stack.extend_from_slice(self.local_vals);
-        let n_locals = self.local_vals.len();
-        let yield_ir = self.scalar_ty(result_ty);
-        let produces = yield_ir != IrType::Void;
-
-        let mut_mark = self.mutated_buf.len();
-        let mut mask = 0u64;
-        self.collect_assigned_locals_mask(then_stmts, &mut mask);
-        self.collect_assigned_locals_mask(else_stmts, &mut mask);
-        let mut_end = self.finalize_mutated_from_mask(mut_mark, mask, Some(save_mark));
-
-        let tys_mark = self.tys_buf.len();
-        for i in mut_mark..mut_end {
-            let lid = self.mutated_buf[i];
-            self.tys_buf
-                .push(self.scalar_ty(self.typed.locals[lid.0 as usize].ty));
-        }
-        if produces {
-            self.tys_buf.push(yield_ir);
+        let cond = self.emit_pat_cond(pat, sval, sty);
+        let mut bound = Vec::new();
+        self.collect_pat_locals(pat, &mut bound);
+        if bound.is_empty() {
+            return cond;
         }
 
-        let then_bb = self.ir.create_block(&[]);
-        let else_bb = self.ir.create_block(&[]);
-        let join_bb = self.ir.create_block(&self.tys_buf[tys_mark..]);
-        self.tys_buf.truncate(tys_mark);
+        let bind_bb = self.ir.create_block(&[]);
+        let mut join_tys = Vec::with_capacity(1 + bound.len());
+        join_tys.push(IrType::I8);
+        for &lid in &bound {
+            join_tys.push(self.scalar_ty(self.typed.locals[lid.0 as usize].ty));
+        }
+        let join_bb = self.ir.create_block(&join_tys);
+
+        let mut false_vals = Vec::with_capacity(1 + bound.len());
+        false_vals.push(self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0)));
+        for &jt in &join_tys[1..] {
+            false_vals.push(self.zero_val_for_ir_ty(jt));
+        }
+        let false_args = self.ir.push_args(&false_vals);
 
         self.ir.set_term(
             self.cur_bb,
             Term::BrIf {
                 cond,
-                then_bb,
+                then_bb: bind_bb,
                 then_args: ArgRange::EMPTY,
-                else_bb,
-                else_args: ArgRange::EMPTY,
+                else_bb: join_bb,
+                else_args: false_args,
             },
         );
 
-        self.cur_bb = then_bb;
+        self.cur_bb = bind_bb;
         self.terminated = false;
-        self.ir.begin_block(then_bb);
-        if unwrap_opt {
-            let meta = self.tmeta(sty).clone();
-            if let TypeKind::Option(inner) = meta.kind {
-                let p_off = align_up(1, meta.align) as i32;
-                let pv = self.load_field_val(sval, p_off, inner);
-                self.emit_pat_bindings(pat, pv, inner);
-            }
-        } else {
-            self.emit_pat_bindings(pat, sval, sty);
+        self.ir.begin_block(bind_bb);
+        self.emit_pat_bindings(pat, sval, sty);
+        let mut true_vals = Vec::with_capacity(1 + bound.len());
+        true_vals.push(self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1)));
+        for &lid in &bound {
+            true_vals.push(self.local_vals[lid.0 as usize]);
         }
-        let tv = self.lower_block(then_stmts, false);
-        let then_ft = !self.terminated;
-        if then_ft {
-            let vm = self.vals_buf.len();
-            for i in mut_mark..mut_end {
-                let lid = self.mutated_buf[i];
-                self.vals_buf.push(self.local_vals[lid.0 as usize]);
-            }
-            if produces {
-                let v = self.coerce_value(tv.unwrap(), result_ty);
-                self.vals_buf.push(v);
-            }
-            let r = self.ir.push_args(&self.vals_buf[vm..]);
-            self.vals_buf.truncate(vm);
-            self.ir.set_term(
-                self.cur_bb,
-                Term::Br {
-                    target: join_bb,
-                    args: r,
-                },
-            );
-        }
-
-        self.local_vals
-            .copy_from_slice(&self.saved_locals_stack[save_mark..save_mark + n_locals]);
-        self.saved_locals_stack.truncate(save_mark);
-        self.cur_bb = else_bb;
-        self.terminated = false;
-        self.ir.begin_block(else_bb);
-        let ev = if else_stmts.len > 0 {
-            self.lower_block(else_stmts, false)
-        } else {
-            None
-        };
-        let else_ft = !self.terminated;
-        if else_ft {
-            let vm = self.vals_buf.len();
-            for i in mut_mark..mut_end {
-                let lid = self.mutated_buf[i];
-                self.vals_buf.push(self.local_vals[lid.0 as usize]);
-            }
-            if produces {
-                let v = self.coerce_value(ev.unwrap(), result_ty);
-                self.vals_buf.push(v);
-            }
-            let r = self.ir.push_args(&self.vals_buf[vm..]);
-            self.vals_buf.truncate(vm);
-            self.ir.set_term(
-                self.cur_bb,
-                Term::Br {
-                    target: join_bb,
-                    args: r,
-                },
-            );
-        }
+        let true_args = self.ir.push_args(&true_vals);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::Br {
+                target: join_bb,
+                args: true_args,
+            },
+        );
 
         self.cur_bb = join_bb;
-        self.ir.begin_block(join_bb);
-        if !then_ft && !else_ft {
-            self.mutated_buf.truncate(mut_mark);
-            self.ir.set_term(join_bb, Term::Unreachable);
-            self.terminated = true;
-            return ValueId::NONE;
-        }
         self.terminated = false;
-        let num_mut = mut_end - mut_mark;
-        for (idx, i) in (mut_mark..mut_end).enumerate() {
-            let lid = self.mutated_buf[i];
-            self.local_vals[lid.0 as usize] = self.ir.block_param(join_bb, idx);
+        self.ir.begin_block(join_bb);
+        for (i, &lid) in bound.iter().enumerate() {
+            self.local_vals[lid.0 as usize] = self.ir.block_param(join_bb, 1 + i);
         }
-        self.mutated_buf.truncate(mut_mark);
-        if produces {
-            self.ir.block_param(join_bb, num_mut)
-        } else {
-            ValueId::NONE
-        }
+        self.ir.block_param(join_bb, 0)
     }
 
     fn lower_match(&mut self, scrutinee: ExprId, arms: IdRange, result_ty: TypeId) -> ValueId {
@@ -15465,8 +15506,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     fn emit_pat_cond(&mut self, pid: PatId, sval: ValueId, sty: TypeId) -> ValueId {
         let pat = self.ast.pat(pid).clone();
         match pat.kind {
-            PatKind::Wildcard | PatKind::Ident(_) => {
+            PatKind::Wildcard => {
                 self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1))
+            }
+            PatKind::Ident(sym) => {
+                if self.interner.resolve_sym(sym) == "None" {
+                    self.emit_variant_tag_check(sym, sval, sty)
+                } else {
+                    self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1))
+                }
             }
             PatKind::Bool(b) => {
                 let c = self
@@ -15499,10 +15547,90 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Slt, sval, chi));
                 self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(ge, lt))
             }
-            PatKind::Qualified(_, vname) | PatKind::Call(_, Some(vname), _) => {
-                self.emit_variant_tag_check(vname, sval, sty)
+            PatKind::Qualified(_, vname) => self.emit_variant_tag_check(vname, sval, sty),
+            PatKind::Call(first, second, sub_range) => {
+                let vname = second.unwrap_or(first);
+                let tag_ok = self.emit_variant_tag_check(vname, sval, sty);
+                let sstart = sub_range.start as usize;
+                let slen = sub_range.len as usize;
+                let has_sub_check = (0..slen).any(|i| {
+                    let sp = self.ast.pat(self.ast.pat_ids[sstart + i]);
+                    match sp.kind {
+                        PatKind::Wildcard => false,
+                        PatKind::Ident(sym) => self.interner.resolve_sym(sym) == "None",
+                        _ => true,
+                    }
+                });
+                if !has_sub_check {
+                    return tag_ok;
+                }
+                let vstr = self.interner.resolve_sym(vname);
+                let mut fields_arr = [(0i32, TypeId::ERROR); 8];
+                let mut fields_len = 0usize;
+                let meta = self.tmeta(sty);
+                match &meta.kind {
+                    TypeKind::Option(inner) if vstr == "Some" => {
+                        fields_arr[0] = (align_up(1, meta.align) as i32, *inner);
+                        fields_len = 1;
+                    }
+                    TypeKind::Result(ok, err) => {
+                        let pty = if vstr == "Ok" { *ok } else { *err };
+                        fields_arr[0] = (align_up(1, meta.align) as i32, pty);
+                        fields_len = 1;
+                    }
+                    TypeKind::Enum(em) => {
+                        if let Some(v) = em.variants.iter().find(|v| v.name == vname) {
+                            let base_off = em.payload_offset;
+                            fields_len = v.payload.len().min(slen).min(8);
+                            for i in 0..fields_len {
+                                fields_arr[i] =
+                                    ((base_off + v.payload_offsets[i]) as i32, v.payload[i]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if fields_len == 0 {
+                    return tag_ok;
+                }
+                let sub_bb = self.ir.create_block(&[]);
+                let join_bb = self.ir.create_block(&[IrType::I8]);
+                let z = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+                let z_args = self.ir.push_args(&[z]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: tag_ok,
+                        then_bb: sub_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: join_bb,
+                        else_args: z_args,
+                    },
+                );
+                self.cur_bb = sub_bb;
+                self.terminated = false;
+                self.ir.begin_block(sub_bb);
+                let mut acc = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+                for i in 0..fields_len {
+                    let sp = self.ast.pat_ids[sstart + i];
+                    let (off, pt) = fields_arr[i];
+                    let pv = self.load_field_val(sval, off, pt);
+                    let sc = self.emit_pat_cond(sp, pv, pt);
+                    acc = self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(acc, sc));
+                }
+                let a_args = self.ir.push_args(&[acc]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: join_bb,
+                        args: a_args,
+                    },
+                );
+                self.cur_bb = join_bb;
+                self.terminated = false;
+                self.ir.begin_block(join_bb);
+                self.ir.block_param(join_bb, 0)
             }
-            PatKind::Call(vname, None, _) => self.emit_variant_tag_check(vname, sval, sty),
             PatKind::Or(alts) => {
                 let alt_ids: Vec<PatId> = self.ast.pat_ids[alts.as_usize()].to_vec();
                 let mut acc = self.emit_pat_cond(alt_ids[0], sval, sty);
@@ -15773,14 +15901,27 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn lower_short_circuit(&mut self, is_and: bool, lhs: ExprId, rhs: ExprId) -> ValueId {
         let lv = self.lower_expr(lhs);
+        let mut rhs_bound = Vec::new();
+        if is_and {
+            self.collect_expr_is_locals(rhs, &mut rhs_bound);
+        }
         let rhs_bb = self.ir.create_block(&[]);
-        let join_bb = self.ir.create_block(&[IrType::I8]);
-        let short_val = self.ir.push_inst(
+        let mut join_tys = Vec::with_capacity(1 + rhs_bound.len());
+        join_tys.push(IrType::I8);
+        for &lid in &rhs_bound {
+            join_tys.push(self.scalar_ty(self.typed.locals[lid.0 as usize].ty));
+        }
+        let join_bb = self.ir.create_block(&join_tys);
+        let mut short_vals = Vec::with_capacity(1 + rhs_bound.len());
+        short_vals.push(self.ir.push_inst(
             self.cur_bb,
             IrType::I8,
             Op::ConstInt(if is_and { 0 } else { 1 }),
-        );
-        let short_args = self.ir.push_args(&[short_val]);
+        ));
+        for &jt in &join_tys[1..] {
+            short_vals.push(self.zero_val_for_ir_ty(jt));
+        }
+        let short_args = self.ir.push_args(&short_vals);
         if is_and {
             self.ir.set_term(
                 self.cur_bb,
@@ -15808,7 +15949,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.terminated = false;
         self.ir.begin_block(rhs_bb);
         let rv = self.lower_expr(rhs);
-        let r_args = self.ir.push_args(&[rv]);
+        let mut r_vals = Vec::with_capacity(1 + rhs_bound.len());
+        r_vals.push(rv);
+        for &lid in &rhs_bound {
+            r_vals.push(self.local_vals[lid.0 as usize]);
+        }
+        let r_args = self.ir.push_args(&r_vals);
         self.ir.set_term(
             self.cur_bb,
             Term::Br {
@@ -15820,6 +15966,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.cur_bb = join_bb;
         self.terminated = false;
         self.ir.begin_block(join_bb);
+        for (i, &lid) in rhs_bound.iter().enumerate() {
+            self.local_vals[lid.0 as usize] = self.ir.block_param(join_bb, 1 + i);
+        }
         self.ir.block_param(join_bb, 0)
     }
 
@@ -16260,11 +16409,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         then_stmts,
                         else_stmts,
                         ..
-                    }
-                    | ExprKind::IfLet {
-                        then_stmts,
-                        else_stmts,
-                        ..
                     } => {
                         has_bc |= self.collect_assigned_locals_mask(then_stmts, mask);
                         has_bc |= self.collect_assigned_locals_mask(else_stmts, mask);
@@ -16494,23 +16638,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             | ExprKind::Cast(a, _, _)
             | ExprKind::Field(a, _)
             | ExprKind::Try(a)
-            | ExprKind::Spawn(a) => self.collect_expr_locals(*a, out),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::OrElse(a, b) => {
+            | ExprKind::Spawn(a)
+            | ExprKind::Is { scrutinee: a, .. } => self.collect_expr_locals(*a, out),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Coalesce(a, b) => {
                 self.collect_expr_locals(*a, out);
                 self.collect_expr_locals(*b, out);
             }
-            ExprKind::OrElseBlock(a, stmts) => {
+            ExprKind::CoalesceBlock(a, stmts) => {
                 self.collect_expr_locals(*a, out);
                 self.collect_stmts_locals(*stmts, out);
             }
             ExprKind::Unsafe { body } => {
                 self.collect_stmts_locals(*body, out);
-            }
-            ExprKind::OrReturn(a, ov) => {
-                self.collect_expr_locals(*a, out);
-                if let Some(v) = ov {
-                    self.collect_expr_locals(*v, out);
-                }
             }
             ExprKind::Call {
                 callee,
@@ -16541,16 +16680,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 else_stmts,
             } => {
                 self.collect_expr_locals(*cond, out);
-                self.collect_stmts_locals(*then_stmts, out);
-                self.collect_stmts_locals(*else_stmts, out);
-            }
-            ExprKind::IfLet {
-                scrutinee,
-                then_stmts,
-                else_stmts,
-                ..
-            } => {
-                self.collect_expr_locals(*scrutinee, out);
                 self.collect_stmts_locals(*then_stmts, out);
                 self.collect_stmts_locals(*else_stmts, out);
             }

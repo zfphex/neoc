@@ -563,9 +563,12 @@ pub enum ExprKind {
     Index(ExprId, ExprId),
     Cast(ExprId, TypeRefId, CastKind),
     Try(ExprId),
-    OrReturn(ExprId, Option<ExprId>),
-    OrElse(ExprId, ExprId),
-    OrElseBlock(ExprId, IdRange),
+    Coalesce(ExprId, ExprId),
+    CoalesceBlock(ExprId, IdRange),
+    Is {
+        scrutinee: ExprId,
+        pat: PatId,
+    },
     Unsafe {
         body: IdRange,
     },
@@ -575,12 +578,6 @@ pub enum ExprKind {
     ArrayLit(IdRange), // into `expr_ids`
     If {
         cond: ExprId,
-        then_stmts: IdRange,
-        else_stmts: IdRange,
-    },
-    IfLet {
-        pat: PatId,
-        scrutinee: ExprId,
         then_stmts: IdRange,
         else_stmts: IdRange,
     },

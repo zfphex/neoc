@@ -37,8 +37,8 @@ pub enum TokKind {
 
     // Keywords: Control Flow
     KwIf,
-    KwThen,
     KwElse,
+    KwIs,
     KwMatch,
     KwLoop,
     KwIn,
@@ -48,10 +48,6 @@ pub enum TokKind {
     KwDefer,
     KwWith,
     KwUnsafe,
-
-    // Keywords: Error Handling
-    KwOrReturn,
-    KwOrElse,
 
     // Keywords: Ownership & Views
     KwMut,
@@ -128,6 +124,7 @@ pub enum TokKind {
     DotDot,
     Arrow,
     Question,
+    QuestionQuestion,
     At,
 }
 
@@ -155,8 +152,8 @@ impl TokKind {
             TokKind::KwView => "keyword `view`",
             TokKind::KwExtern => "keyword `extern`",
             TokKind::KwIf => "keyword `if`",
-            TokKind::KwThen => "keyword `then`",
             TokKind::KwElse => "keyword `else`",
+            TokKind::KwIs => "keyword `is`",
             TokKind::KwMatch => "keyword `match`",
             TokKind::KwLoop => "keyword `loop`",
             TokKind::KwIn => "keyword `in`",
@@ -166,8 +163,6 @@ impl TokKind {
             TokKind::KwDefer => "keyword `defer`",
             TokKind::KwWith => "keyword `with`",
             TokKind::KwUnsafe => "keyword `unsafe`",
-            TokKind::KwOrReturn => "keyword `or_return`",
-            TokKind::KwOrElse => "keyword `or_else`",
             TokKind::KwMut => "keyword `mut`",
             TokKind::KwOwn => "keyword `own`",
             TokKind::KwFrom => "keyword `from`",
@@ -230,6 +225,7 @@ impl TokKind {
             TokKind::DotDot => "`..`",
             TokKind::Arrow => "`->`",
             TokKind::Question => "`?`",
+            TokKind::QuestionQuestion => "`??`",
             TokKind::At => "`@`",
         }
     }
@@ -673,8 +669,13 @@ pub fn lex_slice(
                 i += 1;
             }
             b'?' => {
-                out.push(TokKind::Question, i as u32, (i + 1) as u32);
-                i += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'?' {
+                    out.push(TokKind::QuestionQuestion, i as u32, (i + 2) as u32);
+                    i += 2;
+                } else {
+                    out.push(TokKind::Question, i as u32, (i + 1) as u32);
+                    i += 1;
+                }
             }
             b'@' => {
                 out.push(TokKind::At, i as u32, (i + 1) as u32);
@@ -888,6 +889,7 @@ fn classify_ident(w: &[u8]) -> TokKind {
             b"fn" => TokKind::KwFn,
             b"if" => TokKind::KwIf,
             b"in" => TokKind::KwIn,
+            b"is" => TokKind::KwIs,
             b"as" => TokKind::KwAs,
             _ => TokKind::Ident,
         },
@@ -900,7 +902,6 @@ fn classify_ident(w: &[u8]) -> TokKind {
             _ => TokKind::Ident,
         },
         4 => match w {
-            b"then" => TokKind::KwThen,
             b"else" => TokKind::KwElse,
             b"loop" => TokKind::KwLoop,
             b"simd" => TokKind::KwSimd,
@@ -931,7 +932,6 @@ fn classify_ident(w: &[u8]) -> TokKind {
             _ => TokKind::Ident,
         },
         7 => match w {
-            b"or_else" => TokKind::KwOrElse,
             b"profile" => TokKind::KwProfile,
             _ => TokKind::Ident,
         },
@@ -940,13 +940,6 @@ fn classify_ident(w: &[u8]) -> TokKind {
             b"parallel" => TokKind::KwParallel,
             _ => TokKind::Ident,
         },
-        9 => {
-            if w == b"or_return" {
-                TokKind::KwOrReturn
-            } else {
-                TokKind::Ident
-            }
-        }
         _ => TokKind::Ident,
     }
 }

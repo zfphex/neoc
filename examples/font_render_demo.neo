@@ -237,7 +237,7 @@ fn main() -> i32:
             renderer.gamma_correct = !renderer.gamma_correct
             dirty = true
         if win.is_key_pressed(KeyCode.C):
-            renderer.contrast = if renderer.contrast > 0.05 then 0.0 else 0.18
+            renderer.contrast = select(renderer.contrast > 0.05, 0.0, 0.18)
             dirty = true
         if win.is_key_pressed(KeyCode.Z):
             show_loupe = !show_loupe
@@ -292,9 +292,9 @@ fn main() -> i32:
                 "Mode: [2] BGR ClearType"
             else:
                 "Mode: [3] Grayscale AA"
-            gamma_lbl = if renderer.gamma_correct then " | [G] Gamma: Linear" else " | [G] Gamma: Naive sRGB"
-            contrast_lbl = if renderer.contrast > 0.05 then " | [C] Contrast: On" else " | [C] Contrast: Off"
-            loupe_lbl = if show_loupe then " | [Z] Loupe: On" else " | [Z] Loupe: Off"
+            gamma_lbl = select(renderer.gamma_correct, " | [G] Gamma: Linear", " | [G] Gamma: Naive sRGB")
+            contrast_lbl = select(renderer.contrast > 0.05, " | [C] Contrast: On", " | [C] Contrast: Off")
+            loupe_lbl = select(show_loupe, " | [Z] Loupe: On", " | [Z] Loupe: Off")
 
             mut bar_x = font_push_text(renderer, mode_lbl, 18.0, 28.0, 14.0, 0xFF93C5FD)
             bar_x = font_push_text(renderer, gamma_lbl, bar_x, 28.0, 14.0, 0xFFE2E8F0)

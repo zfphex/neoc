@@ -1856,25 +1856,6 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         Some(range)
     }
 
-    fn parse_if_block_or_diverge(&mut self) -> Option<IdRange> {
-        if self.peek() == TokKind::Newline {
-            self.parse_block()
-        } else if matches!(
-            self.peek(),
-            TokKind::KwBreak | TokKind::KwContinue | TokKind::KwReturn
-        ) {
-            let st = self.parse_stmt()?;
-            Some(self.arena.push_stmt_ids(&[st]))
-        } else {
-            self.diags.error(
-                self.cur_span(),
-                "expr.control.value",
-                "inline `if` expressions use `if cond then a else b`; `:` starts an indented block",
-            );
-            None
-        }
-    }
-
     fn parse_match_arm_body(&mut self) -> Option<IdRange> {
         if self.peek() == TokKind::Newline {
             self.parse_block()
@@ -2789,59 +2770,49 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     lhs = self.arena.alloc_expr(ExprKind::Cast(lhs, tid, kind), sp);
                     continue;
                 }
-                // Level 13: `or_return` / `or_else` (lowest infix precedence: bp = 1)
-                TokKind::KwOrReturn if 1 >= min_bp => {
-                    let kw_sp = self.bump().1;
-                    let override_err = if !matches!(
-                        self.peek(),
-                        TokKind::Newline
-                            | TokKind::Dedent
-                            | TokKind::RParen
-                            | TokKind::RBracket
-                            | TokKind::RBrace
-                            | TokKind::Colon
-                            | TokKind::Comma
-                            | TokKind::Eof
-                    ) {
-                        Some(self.parse_expr(2)?)
-                    } else {
-                        None
-                    };
-                    let end = override_err
-                        .map(|e| self.arena.expr(e).span)
-                        .unwrap_or(kw_sp);
-                    let sp = self.arena.expr(lhs).span.merge(end);
+                // Level 10: `expr is Pat` (same precedence as comparisons: bp = 7)
+                TokKind::KwIs if 7 >= min_bp => {
+                    self.bump();
+                    let pat = self.parse_pat()?;
+                    let sp = self.arena.expr(lhs).span.merge(self.arena.pat(pat).span);
                     lhs = self
                         .arena
-                        .alloc_expr(ExprKind::OrReturn(lhs, override_err), sp);
+                        .alloc_expr(ExprKind::Is { scrutinee: lhs, pat }, sp);
                     continue;
                 }
-                TokKind::KwOrElse if 1 >= min_bp => {
+                // Level 13: `??` / `??:` (lowest infix precedence: bp = 1)
+                TokKind::QuestionQuestion if 1 >= min_bp => {
                     self.bump();
                     if self.eat(TokKind::Colon) {
-                        let stmts = if self.peek() == TokKind::Newline {
-                            self.parse_block()?
-                        } else if matches!(
-                            self.peek(),
-                            TokKind::KwBreak | TokKind::KwContinue | TokKind::KwReturn
-                        ) {
-                            let st = self.parse_stmt()?;
-                            self.arena.push_stmt_ids(&[st])
-                        } else {
-                            let expr = self.parse_expr(0)?;
-                            let esp = self.arena.expr(expr).span;
-                            let st = self.arena.alloc_stmt(StmtKind::Expr(expr), esp);
-                            self.arena.push_stmt_ids(&[st])
-                        };
+                        if self.peek() != TokKind::Newline {
+                            self.diags.error(
+                                self.cur_span(),
+                                "expr.error.propagate",
+                                "inline `??:` is not supported; use `e ?? expr` or `e ?? return`, or start an indented block after `??:`",
+                            );
+                            return None;
+                        }
+                        let stmts = self.parse_block()?;
                         let end = self.cur_span();
                         let sp = self.arena.expr(lhs).span.merge(end);
                         lhs = self
                             .arena
-                            .alloc_expr(ExprKind::OrElseBlock(lhs, stmts), sp);
+                            .alloc_expr(ExprKind::CoalesceBlock(lhs, stmts), sp);
+                    } else if matches!(
+                        self.peek(),
+                        TokKind::KwBreak | TokKind::KwContinue | TokKind::KwReturn
+                    ) {
+                        let st = self.parse_stmt()?;
+                        let stmts = self.arena.push_stmt_ids(&[st]);
+                        let end = self.cur_span();
+                        let sp = self.arena.expr(lhs).span.merge(end);
+                        lhs = self
+                            .arena
+                            .alloc_expr(ExprKind::CoalesceBlock(lhs, stmts), sp);
                     } else {
                         let rhs = self.parse_expr(2)?;
                         let sp = self.arena.expr(lhs).span.merge(self.arena.expr(rhs).span);
-                        lhs = self.arena.alloc_expr(ExprKind::OrElse(lhs, rhs), sp);
+                        lhs = self.arena.alloc_expr(ExprKind::Coalesce(lhs, rhs), sp);
                     }
                     continue;
                 }
@@ -3186,40 +3157,18 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
 
     fn parse_if_expr(&mut self) -> Option<ExprId> {
         let start = self.expect(TokKind::KwIf, "expr.control.value")?;
-        // Detect `if Pattern in Expr:` / `if Pattern in Expr then ... else ...`
-        if self.looks_like_if_let() {
-            let pat = self.parse_pat()?;
-            self.expect(TokKind::KwIn, "expr.if-let.handles")?;
-            let scrutinee = self.parse_expr(0)?;
-            let (then_stmts, else_stmts) = if self.eat(TokKind::KwThen) {
-                self.parse_inline_if_branches()?
-            } else {
-                self.expect(TokKind::Colon, "expr.control.value")?;
-                let then_stmts = self.parse_if_block_or_diverge()?;
-                let else_stmts = self.parse_optional_else()?;
-                (then_stmts, else_stmts)
-            };
-            let end = self.cur_span();
-            return Some(self.arena.alloc_expr(
-                ExprKind::IfLet {
-                    pat,
-                    scrutinee,
-                    then_stmts,
-                    else_stmts,
-                },
-                start.merge(end),
-            ));
-        }
-
         let cond = self.parse_expr(0)?;
-        let (then_stmts, else_stmts) = if self.eat(TokKind::KwThen) {
-            self.parse_inline_if_branches()?
-        } else {
-            self.expect(TokKind::Colon, "expr.control.value")?;
-            let then_stmts = self.parse_if_block_or_diverge()?;
-            let else_stmts = self.parse_optional_else()?;
-            (then_stmts, else_stmts)
-        };
+        self.expect(TokKind::Colon, "expr.control.value")?;
+        if self.peek() != TokKind::Newline {
+            self.diags.error(
+                self.cur_span(),
+                "expr.control.value",
+                "inline `if` is not supported; `:` must be followed by an indented block (use `select(cond, a, b)` for inline value selection)",
+            );
+            return None;
+        }
+        let then_stmts = self.parse_block()?;
+        let else_stmts = self.parse_optional_else()?;
         let end = self.cur_span();
         Some(self.arena.alloc_expr(
             ExprKind::If {
@@ -3229,27 +3178,6 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             },
             start.merge(end),
         ))
-    }
-
-    fn parse_inline_if_branches(&mut self) -> Option<(IdRange, IdRange)> {
-        let then_expr = self.parse_expr(0)?;
-        let then_sp = self.arena.expr(then_expr).span;
-        let then_st = self.arena.alloc_stmt(StmtKind::Expr(then_expr), then_sp);
-        let then_stmts = self.arena.push_stmt_ids(&[then_st]);
-
-        self.expect(TokKind::KwElse, "expr.control.value")?;
-        let else_stmts = if self.peek() == TokKind::KwIf {
-            let nested = self.parse_if_expr()?;
-            let sp = self.arena.expr(nested).span;
-            let st = self.arena.alloc_stmt(StmtKind::Expr(nested), sp);
-            self.arena.push_stmt_ids(&[st])
-        } else {
-            let else_expr = self.parse_expr(0)?;
-            let sp = self.arena.expr(else_expr).span;
-            let st = self.arena.alloc_stmt(StmtKind::Expr(else_expr), sp);
-            self.arena.push_stmt_ids(&[st])
-        };
-        Some((then_stmts, else_stmts))
     }
 
     fn parse_optional_else(&mut self) -> Option<IdRange> {
@@ -3263,30 +3191,18 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 return Some(self.arena.push_stmt_ids(&[st]));
             }
             self.expect(TokKind::Colon, "expr.control.value")?;
+            if self.peek() != TokKind::Newline {
+                self.diags.error(
+                    self.cur_span(),
+                    "expr.control.value",
+                    "inline `else:` is not supported; `:` must be followed by an indented block",
+                );
+                return None;
+            }
             return self.parse_block();
         }
         self.pos = saved;
         Some(IdRange::EMPTY)
-    }
-
-    fn looks_like_if_let(&self) -> bool {
-        let mut depth = 0i32;
-        let mut i = self.pos;
-        while i < self.toks.len() {
-            match self.toks.kind(i) {
-                TokKind::LParen | TokKind::LBracket => depth += 1,
-                TokKind::RParen | TokKind::RBracket => depth -= 1,
-                TokKind::KwIn if depth == 0 => return true,
-                TokKind::Colon | TokKind::KwThen | TokKind::Newline | TokKind::Eof
-                    if depth == 0 =>
-                {
-                    return false
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        false
     }
 
     fn parse_unsafe_expr(&mut self) -> Option<ExprId> {
@@ -3507,10 +3423,10 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
 }
 
 /// Precedence table directly matching `spec/05_expressions_and_statements.typ`:
-/// Level 13: `or_return`, `or_else` (bp 1)
+/// Level 13: `??`, `??:` (bp 1)
 /// Level 12: `||` (bp 3, 4)
 /// Level 11: `&&` (bp 5, 6)
-/// Level 10: `== != < <= > >=` (bp 7, 8)
+/// Level 10: `== != < <= > >=`, `is Pat` (bp 7, 8)
 /// Level 9:  `..` (bp 9, 10)
 /// Level 8:  `|` (bp 11, 12)
 /// Level 7:  `^` (bp 13, 14)

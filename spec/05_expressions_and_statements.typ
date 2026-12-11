@@ -158,10 +158,10 @@ From highest to lowest precedence:
   [7], [Bitwise XOR: `^`], [Left],
   [8], [Bitwise OR: `|`], [Left],
   [9], [Range: `..`], [Non-assoc],
-  [10], [Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`], [Left],
+  [10], [Comparison / pattern test: `==`, `!=`, `<`, `<=`, `>`, `>=`, `is`], [Left],
   [11], [Logical AND: `&&`], [Left],
   [12], [Logical OR: `||`], [Left],
-  [13], [Error propagation / fallback: `or_return`, `or_else`], [Left],
+  [13], [Fallback / unwrap: `??`, `??:`], [Left],
 )
 
 #rule("expr.eval.order")[
@@ -232,19 +232,16 @@ From highest to lowest precedence:
     hardware reciprocal approximations via `rcpps`/`rsqrtps`/`frecpe`/`frsqrte`).
 ]
 
-=== `if`, `if let`, and `match` Expressions #status("Core v1")
+=== `if`, `is`, `select`, and `match` Expressions #status("Core v1")
 
 #syntax[
 ```
 IfExpr :
-      "if" Expr "then" Expr "else" ( IfExpr | Expr )
-    | "if" Expr ":" ( DivergeStmt NEWLINE | Block )
-      ( "else" ( IfExpr | ":" Block ) )?
+    "if" Expr ":" Block
+    ( "else" ( IfExpr | ":" Block ) )?
 
-IfLetExpr :
-      "if" Pattern "in" Expr "then" Expr "else" ( IfExpr | Expr )
-    | "if" Pattern "in" Expr ":" ( DivergeStmt NEWLINE | Block )
-      ( "else" ":" Block )?
+IsExpr :
+    Expr "is" Pattern
 
 MatchExpr :
     "match" Expr ":" NEWLINE
@@ -259,30 +256,32 @@ UnsafeExpr :
 ]
 
 #rule("expr.control.value")[
-  `if`, `if let`, `match`, and `unsafe:` MAY be used in expression position. Indented
-  blocks are introduced by `:` (`if cond: ...`, `unsafe: ...`), while inline conditional
-  expressions use `if cond then a else b` (and `if pat in expr then a else b`) without
-  colons. `unsafe:` is restricted to indented blocks (inline `unsafe: expr` is a syntax
-  error). Single-line `match` arms accept any single-line statement (expression,
-  assignment, `return`, `break`, or `continue`). When used as an expression, every branch
-  MUST evaluate to a compatible type (or diverge via `return`, `break`, `continue`), and
-  the final expression of each branch is its yielded value.
+  `if`, `match`, and `unsafe:` MAY be used in expression position. `:` always introduces
+  an indented block on the next line (`if cond:`, `else:`, `unsafe:`, `??:`); inline `if`
+  is not supported. For inline value selection, use the built-in `select(cond, a, b)`
+  intrinsic (which also lowers to vector blend inside `simd loop`). Single-line `match`
+  arms accept any single-line statement (expression, assignment, `return`, `break`, or
+  `continue`). When used as an expression, every branch MUST evaluate to a compatible
+  type (or diverge via `return`, `break`, `continue`), and the final expression of each
+  branch is its yielded value.
 ]
 
-#rule("expr.if-let.handles")[
-  `if row in table[handle]:` performs a generational validity check on `handle`; if
-  valid, `row` is bound to a scoped row reference for the `then` branch; otherwise the
-  `else` branch executes (if present).
+#rule("expr.is.pattern")[
+  `expr is Pattern` evaluates to `bool` and tests whether `expr` matches `Pattern`. Any
+  bindings introduced by `Pattern` remain in scope across the right-hand side of `&&`,
+  inside the `then` block of an enclosing `if` condition, and inside the body of an
+  enclosing `loop cond:` condition. The four built-in `Option`/`Result` constructors
+  `Some`, `None`, `Ok`, and `Err` MAY be written bare in both expressions and patterns;
+  all other enum variants remain explicitly qualified (`EnumName.Variant`).
 ]
 
-=== Error Propagation (`or_return`, `?`, `or_else`) #status("Core v1")
+=== Error Propagation (`?`, `??`) #status("Core v1")
 
 #syntax[
 ```
 ErrorExpr :
       Expr "?"
-    | Expr "or_return" Expr?
-    | Expr "or_else" ( Expr | ":" ( DivergeStmt | Expr | Block ) )
+    | Expr "??" ( DivergeStmt | Expr | ":" Block )
 
 DivergeStmt :
       "break"
@@ -293,26 +292,22 @@ DivergeStmt :
 
 #rule("expr.error.propagate")[
   Given an expression `e` of type `Result[T, E]` or `Option[T]`:
-  - *Direct propagation (`e?` and `e or_return`):*
+  - *Direct propagation (`e?`):*
     - When `e: Result[T, E]` in a function returning `Result[U, E]`, evaluates to `v: T` on
-      `Result.Ok(v)`, or runs all active `defer`, `Drop`, and `@scope_exit` cleanups in
-      LIFO order and returns `Result.Err(err)` on `Result.Err(err)`.
+      `Ok(v)`, or runs all active `defer`, `Drop`, and `@scope_exit` cleanups in
+      LIFO order and returns `Err(err)` on `Err(err)`.
     - When `e: Option[T]` in a function returning `Option[U]`, evaluates to `v: T` on
-      `Option.Some(v)`, or runs LIFO cleanups and returns `Option.None` on `Option.None`.
-  - *Error override & `Option` $->$ `Result` bridging (`e or_return override_err`):*
-    - Valid when the enclosing function returns `Result[U, E2]` and `override_err: E2`,
-      for either `e: Result[T, E1]` (mapping `Err(_)` to `Result.Err(override_err)`) or
-      `e: Option[T]` (bridging `Option.None` to `Result.Err(override_err)`).
-    - `override_err` is evaluated lazily (short-circuiting) only on the `Err`/`None` path,
-      followed by LIFO cleanups and early return.
-  - *Fallback & diverging `or_else`:*
-    - `e or_else fallback` evaluates to `v: T` on `Result.Ok(v)` / `Option.Some(v)`
-      without evaluating `fallback` (short-circuiting), and evaluates and yields
-      `fallback: T` on `Result.Err(_)` / `Option.None`.
-    - `e or_else:` accepts either a single-line diverging statement (`break`, `continue`,
-      `return ...`), a single-line fallback expression, or an indented `Block` whose tail
-      expression has type `T` or that diverges via `return`, `break`, or `continue`
-      (executing all active LIFO cleanups in exited scopes).
+      `Some(v)`, or runs LIFO cleanups and returns `None` on `None`.
+  - *Fallback & diverging `??`:*
+    - `e ?? fallback` evaluates to `v: T` on `Ok(v)` / `Some(v)` without evaluating
+      `fallback` (short-circuiting), and evaluates and yields `fallback: T` on `Err(_)` /
+      `None`.
+    - `e ?? return ...`, `e ?? break`, and `e ?? continue` execute the diverging
+      statement on `Err(_)` / `None` (running all active LIFO cleanups in exited scopes),
+      also serving for error conversion and `Option` $->$ `Result` bridging
+      (`e ?? return Err(my_err)`).
+    - `e ??:` followed by an indented `Block` yields a fallback value of type `T` or
+      diverges via `return`, `break`, or `continue`.
   - Any mismatched operand/return-type combination (such as bare `opt?` in a
     `Result`-returning function) is a compile-time error.
 ]

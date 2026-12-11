@@ -99,12 +99,12 @@ fn with_alpha(col: u32, a: u32) -> u32:
 
 @inline
 fn round_i32(x: f32) -> i32:
-    return if x >= 0.0 then (x + 0.5) as i32 else (x - 0.5) as i32
+    return select(x >= 0.0, (x + 0.5) as i32, (x - 0.5) as i32)
 
 @inline
 fn ceil_i32(x: f32) -> i32:
     i = x as i32
-    return if (i as f32) < x then i + 1 else i
+    return select((i as f32) < x, i + 1, i)
 
 @inline
 fn color_alpha(col: u32) -> u32:
@@ -812,7 +812,7 @@ fn push_rect(mut ui: Ui, rx: f32, ry: f32, rw: f32, rh: f32, color: u32, rad: f3
         border_color: u32 = 0
         border_sides: BorderSide = BorderSide.All
         depth: u8 = 0
-    z = if depth > 0 then depth else current_depth(ui)
+    z = select(depth > 0, depth, current_depth(ui))
     c = current_clip(ui)
     r_idx = ui.rects.push(RectCmd(
         x0: rx, y0: ry, x1: rx + rw, y1: ry + rh,
@@ -864,8 +864,14 @@ fn push_text_px_wh(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, px_size: 
     lh = font_line_height(ui.font_renderer, px_size)
     if ty + lh <= cy0 || ty >= cy1 || tx >= cx1:
         return
-    sh = if sh_hint != 0 then sh_hint else hash_str_64(txt)
-    tw = if tw_hint > 0.0 then tw_hint else measure_text_width_h(ui, txt, px_size, sh)
+    sh = if sh_hint != 0:
+        sh_hint
+    else:
+        hash_str_64(txt)
+    tw = if tw_hint > 0.0:
+        tw_hint
+    else:
+        measure_text_width_h(ui, txt, px_size, sh)
     if tx + tw + px_size <= cx0:
         return
     z = current_depth(ui)
@@ -892,7 +898,7 @@ fn push_text(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, font_scale: i32
 
 fn paint_rect(mut ui: Ui, r: Rect):
     set ..PaintProps as style
-    bt = if color_alpha(style.border) > 0 then style.border_thickness as f32 else 0.0
+    bt = select(color_alpha(style.border) > 0, style.border_thickness as f32, 0.0)
     push_rect(ui, r.x as f32, r.y as f32, r.w as f32, r.h as f32, style.bg, style.rad as f32).border_thickness(bt).border_color(style.border).border_sides(style.border_sides).depth(style.depth)
 
 fn paint_circle(mut ui: Ui, r: Rect, color: u32):
@@ -983,8 +989,8 @@ fn current_frame_bounds(ui: Ui) -> Rect:
     if ui.depth <= 0:
         return Rect(0, 0, ui.win_w, ui.win_h)
     with ui.frames[ui.depth - 1] as f:
-        base_w = if f.w > 0 then f.w else max(0, ((-f.clip.nx1) as i32) - f.x)
-        base_h = if f.h > 0 then f.h else max(0, ((-f.clip.ny1) as i32) - f.y)
+        base_w = select(f.w > 0, f.w, max(0, ((-f.clip.nx1) as i32) - f.x))
+        base_h = select(f.h > 0, f.h, max(0, ((-f.clip.ny1) as i32) - f.y))
         inner_x = f.x + f.pl
         inner_y = f.y + f.pt
         inner_w = max(0, base_w - f.pl - f.pr)
@@ -1003,11 +1009,11 @@ fn current_frame_bounds(ui: Ui) -> Rect:
             return Rect(inner_x, inner_y, inner_w, rem_h)
 
 fn Rect.split_h(r: Rect, size: i32) -> (Rect, Rect):
-    w = if size < 0 then max(0, r.w + size) else min(r.w, size)
+    w = select(size < 0, max(0, r.w + size), min(r.w, size))
     return Rect(r.x, r.y, w, r.h), Rect(r.x + w, r.y, max(0, r.w - w), r.h)
 
 fn Rect.split_v(r: Rect, size: i32) -> (Rect, Rect):
-    h = if size < 0 then max(0, r.h + size) else min(r.h, size)
+    h = select(size < 0, max(0, r.h + size), min(r.h, size))
     return Rect(r.x, r.y, r.w, h), Rect(r.x, r.y + h, r.w, max(0, r.h - h))
 
 fn Ui.split_h(ui: Ui, size: i32) -> (Rect, Rect):
@@ -1028,12 +1034,12 @@ fn advance_frame(mut ui: Ui, w: i32, h: i32, extra: i32):
     with mut ui.frames[ui.depth - 1] as f:
         if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
             step = h + extra
-            f.cursor_y += if f.flow == FlowDirection.Down then step else -step
+            f.cursor_y += select(f.flow == FlowDirection.Down, step, -step)
             f.max_child_w = max(f.max_child_w, w)
             f.max_child_h += step
         else:
             step = w + extra
-            f.cursor_x += if f.flow == FlowDirection.Right then step else -step
+            f.cursor_x += select(f.flow == FlowDirection.Right, step, -step)
             f.max_child_w += step
             f.max_child_h = max(f.max_child_h, h)
 
@@ -1050,27 +1056,27 @@ fn place_item(mut ui: Ui, req_w: i32, req_h: i32, intrinsic_w: i32, intrinsic_h:
     mut f_gap: i32 = 0
 
     with ui.frames[ui.depth - 1] as f:
-        base_w = if f.w > 0 then f.w else max(0, ((-f.clip.nx1) as i32) - f.x)
-        base_h = if f.h > 0 then f.h else max(0, ((-f.clip.ny1) as i32) - f.y)
+        base_w = select(f.w > 0, f.w, max(0, ((-f.clip.nx1) as i32) - f.x))
+        base_h = select(f.h > 0, f.h, max(0, ((-f.clip.ny1) as i32) - f.y))
         inner_x = f.x + f.pl
         inner_y = f.y + f.pt
         inner_w = max(0, base_w - f.pl - f.pr)
         inner_h = max(0, base_h - f.pt - f.pb)
-        al = if has_align then item_align else f.children_align
+        al = select(has_align, item_align, f.children_align)
         f_gap = f.gap
 
         if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
-            rem_h = if f.flow == FlowDirection.Down then max(0, (inner_y + inner_h) - f.cursor_y) else max(0, f.cursor_y - inner_y)
+            rem_h = select(f.flow == FlowDirection.Down, max(0, (inner_y + inner_h) - f.cursor_y), max(0, f.cursor_y - inner_y))
             cw = resolve_dim(req_w, inner_w, intrinsic_w)
             ch = resolve_dim(req_h, rem_h, intrinsic_h)
             off_x: i32 = match al:
                 Align.Center: max(0, (inner_w - cw) / 2)
                 Align.End: max(0, inner_w - cw)
                 _: 0
-            rx = if explicit_x != 0 then explicit_x else inner_x + off_x
-            ry = if explicit_y != 0 then explicit_y else if f.flow == FlowDirection.Down then f.cursor_y else f.cursor_y - ch
+            rx = select(explicit_x != 0, explicit_x, inner_x + off_x)
+            ry = select(explicit_y != 0, explicit_y, select(f.flow == FlowDirection.Down, f.cursor_y, f.cursor_y - ch))
         else:
-            rem_w = if f.flow == FlowDirection.Right then max(0, (inner_x + inner_w) - f.cursor_x) else max(0, f.cursor_x - inner_x)
+            rem_w = select(f.flow == FlowDirection.Right, max(0, (inner_x + inner_w) - f.cursor_x), max(0, f.cursor_x - inner_x))
             cw = resolve_dim(req_w, rem_w, intrinsic_w)
             ch = resolve_dim(req_h, inner_h, intrinsic_h)
             off_y: i32 = if f.h > 0:
@@ -1080,8 +1086,8 @@ fn place_item(mut ui: Ui, req_w: i32, req_h: i32, intrinsic_w: i32, intrinsic_h:
                     _: 0
             else:
                 0
-            rx = if explicit_x != 0 then explicit_x else if f.flow == FlowDirection.Right then f.cursor_x else f.cursor_x - cw
-            ry = if explicit_y != 0 then explicit_y else inner_y + off_y
+            rx = select(explicit_x != 0, explicit_x, select(f.flow == FlowDirection.Right, f.cursor_x, f.cursor_x - cw))
+            ry = select(explicit_y != 0, explicit_y, inner_y + off_y)
 
     if advance:
         advance_frame(ui, cw, ch, f_gap)
@@ -1093,14 +1099,14 @@ fn center_row_primitives(mut ui: Ui, r_start: u32, c_start: u32, t_start: u32, g
     if r_start < r_end:
         simd loop k in ui.rects.rows[r_start..r_end]:
             ch_h = ui.rects.y1[k] - ui.rects.y0[k]
-            dy = if ch_h > 0.0 && ch_h < fitted_h then (fitted_h - ch_h) * 0.5 else 0.0
+            dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
             ui.rects.y0[k] += dy
             ui.rects.y1[k] += dy
     c_end = ui.circles.count
     if c_start < c_end:
         simd loop k in ui.circles.rows[c_start..c_end]:
             ch_h = ui.circles.r[k] * 2.0
-            dy = if ch_h > 0.0 && ch_h < fitted_h then (fitted_h - ch_h) * 0.5 else 0.0
+            dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
             ui.circles.cy[k] += dy
     t_end = ui.tris.count
     if t_start < t_end:
@@ -1108,7 +1114,7 @@ fn center_row_primitives(mut ui: Ui, r_start: u32, c_start: u32, t_start: u32, g
             miny = min(ui.tris.ay[k], min(ui.tris.by[k], ui.tris.cy[k]))
             maxy = max(ui.tris.ay[k], max(ui.tris.by[k], ui.tris.cy[k]))
             ch_h = maxy - miny
-            dy = if ch_h > 0.0 && ch_h < fitted_h then (fitted_h - ch_h) * 0.5 else 0.0
+            dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
             ui.tris.ay[k] += dy
             ui.tris.by[k] += dy
             ui.tris.cy[k] += dy
@@ -1116,7 +1122,7 @@ fn center_row_primitives(mut ui: Ui, r_start: u32, c_start: u32, t_start: u32, g
     if g_start < g_end:
         simd loop k in ui.texts.rows[g_start..g_end]:
             ch_h = ui.texts.line_h[k]
-            dy = if ch_h > 0.0 && ch_h < fitted_h then (fitted_h - ch_h) * 0.5 else 0.0
+            dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
             ui.texts.y[k] += dy
 
 fn pop(mut ui: Ui):
@@ -1147,11 +1153,11 @@ fn pop(mut ui: Ui):
     f_mch = ui.frames[d].max_child_h
 
     is_vert = f_flow == FlowDirection.Down || f_flow == FlowDirection.Up
-    fitted_w = if !is_vert && f_mcw > f_gap && f_gap > 0 then f_mcw - f_gap else f_mcw
-    fitted_h = if is_vert && f_mch > f_gap && f_gap > 0 then f_mch - f_gap else f_mch
+    fitted_w = select(!is_vert && f_mcw > f_gap && f_gap > 0, f_mcw - f_gap, f_mcw)
+    fitted_h = select(is_vert && f_mch > f_gap && f_gap > 0, f_mch - f_gap, f_mch)
 
-    final_w = if f_w > 0 then f_w else fitted_w + f_pl + f_pr
-    final_h = if f_h > 0 then f_h else fitted_h + f_pt + f_pb
+    final_w = select(f_w > 0, f_w, fitted_w + f_pl + f_pr)
+    final_h = select(f_h > 0, f_h, fitted_h + f_pt + f_pb)
 
     paint_x0 = f_x - f_ml
     paint_y0 = f_y - f_mt
@@ -1227,21 +1233,21 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
     mb = resolve_edges(props.mar, props.martb, 0)
 
     has_bounds = props.bounds.w > 0 || props.bounds.h > 0
-    raw_w = if props.fillw then FILL else props.w
-    req_w = if has_bounds then props.bounds.w else if props.wh != 0 then props.wh else raw_w
-    req_h = if has_bounds then props.bounds.h else if props.wh != 0 then props.wh else props.h
-    exp_x = if has_bounds then props.bounds.x else props.x
-    exp_y = if has_bounds then props.bounds.y else props.y
-    ch_align = if props.children_center then Align.Center else props.children_align
+    raw_w = select(props.fillw, FILL, props.w)
+    req_w = select(has_bounds, props.bounds.w, select(props.wh != 0, props.wh, raw_w))
+    req_h = select(has_bounds, props.bounds.h, select(props.wh != 0, props.wh, props.h))
+    exp_x = select(has_bounds, props.bounds.x, props.x)
+    exp_y = select(has_bounds, props.bounds.y, props.y)
+    ch_align = select(props.children_center, Align.Center, props.children_align)
 
     # Root flow containers without explicit bounds/size fill the window by default;
     # scroll views also default to filling remaining parent bounds if size not given.
     fill_root = ui.depth == 0 && !has_bounds && advances_parent && req_w == 0 && req_h == 0
-    eff_w = if (is_scroll || fill_root) && req_w == 0 then FILL else req_w
-    eff_h = if (is_scroll || fill_root) && req_h == 0 then FILL else req_h
+    eff_w = select((is_scroll || fill_root) && req_w == 0, FILL, req_w)
+    eff_h = select((is_scroll || fill_root) && req_h == 0, FILL, req_h)
     # Reverse flows need a resolved axis size to start at the far edge
-    eff_w2 = if flow == FlowDirection.Left && eff_w == 0 then FILL else eff_w
-    eff_h2 = if flow == FlowDirection.Up && eff_h == 0 then FILL else eff_h
+    eff_w2 = select(flow == FlowDirection.Left && eff_w == 0, FILL, eff_w)
+    eff_h2 = select(flow == FlowDirection.Up && eff_h == 0, FILL, eff_h)
 
     mut rx: i32 = exp_x
     mut ry: i32 = exp_y
@@ -1263,20 +1269,20 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
     p_clip = current_clip(ui)
     mut clip = p_clip
     if is_scroll || props.clip:
-        cw = if rw > 0 then rw as f32 else max(0.0, (-p_clip.nx1) - (rx as f32))
-        ch = if rh > 0 then rh as f32 else max(0.0, (-p_clip.ny1) - (ry as f32))
+        cw = select(rw > 0, rw as f32, max(0.0, (-p_clip.nx1) - (rx as f32)))
+        ch = select(rh > 0, rh as f32, max(0.0, (-p_clip.ny1) - (ry as f32)))
         clip = Box4.from_rect(rx as f32, ry as f32, cw, ch).intersect(p_clip)
 
-    z = if props.depth > 0 then props.depth else current_depth(ui)
+    z = select(props.depth > 0, props.depth, current_depth(ui))
     has_border = color_alpha(props.border) > 0 || color_alpha(props.hover_border) > 0 || color_alpha(props.selected_border) > 0
     has_paint = has_border || color_alpha(props.bg) > 0 || color_alpha(props.hover) > 0 || color_alpha(props.selected) > 0
     mut idx: i32 = -1
     if has_paint:
-        bt = if has_border then props.border_thickness as f32 else 0.0
+        bt = select(has_border, props.border_thickness as f32, 0.0)
         idx = push_rect(ui, (rx - ml) as f32, (ry - mt) as f32, (rw + ml + mr) as f32, (rh + mt + mb) as f32, props.bg, props.rad as f32).border_thickness(bt).border_color(props.border).border_sides(props.border_sides).depth(z)
 
-    cx = if flow == FlowDirection.Left then rx + rw - pr else rx + pl
-    cy = if flow == FlowDirection.Up then ry + rh - pb else ry + pt - scroll_y
+    cx = select(flow == FlowDirection.Left, rx + rw - pr, rx + pl)
+    cy = select(flow == FlowDirection.Up, ry + rh - pb, ry + pt - scroll_y)
 
     ui.frames[ui.depth] = Frame(
         rect_idx: idx,
@@ -1388,7 +1394,7 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
         adist = abs(dist)
         if adist > AUTOSCROLL_DEAD_ZONE:
             speed = (pow(adist as f64, AUTOSCROLL_EXPONENT) as f32) * AUTOSCROLL_SPEED
-            dir: f32 = if dist > 0.0 then 1.0 else -1.0
+            dir: f32 = select(dist > 0.0, 1.0, -1.0)
             s.offset = (s.offset + speed * dir * dt).clamp(0.0, max_s)
             s.wheel_target = s.offset
             s.wheel_elapsed = 1000.0
@@ -1399,7 +1405,7 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
         if is_hovered:
             loop i in 0..ev_len:
                 ev = ui.scroll_events[i]
-                step = if ev.precise != 0 then 1.0 else s.wheel_step
+                step = select(ev.precise != 0, 1.0, s.wheel_step)
                 s.offset -= ev.delta_y * step
         s.offset = s.offset.clamp(0.0, max_s)
         s.stretch = 0.0
@@ -1429,8 +1435,11 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
             delta *= s.wheel_step
 
         if !scroll_phase_is_ended(ev.phase):
-            gap = if s.last_timestamp >= 0.0 then (ev.timestamp - s.last_timestamp) as f32 else 1000.0
-            s.velocity = if gap > 0.0 && gap < VELOCITY_TIMEOUT then delta / gap else 0.0
+            gap = select(s.last_timestamp >= 0.0, (ev.timestamp - s.last_timestamp) as f32, 1000.0)
+            s.velocity = if gap > 0.0 && gap < VELOCITY_TIMEOUT:
+                delta / gap
+            else:
+                0.0
             s.last_timestamp = ev.timestamp
 
         if ev.phase == ScrollPhase.Began:
@@ -1443,7 +1452,7 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
 
         # Discrete wheel notch: Chrome impulse ease-out smooth scroll (no rubber-band).
         if ev.phase == ScrollPhase.None:
-            base = if s.wheel_elapsed < WHEEL_DURATION then s.wheel_target else s.offset
+            base = select(s.wheel_elapsed < WHEEL_DURATION, s.wheel_target, s.offset)
             s.wheel_target = (base + delta).clamp(0.0, max_s)
             s.wheel_start = s.offset
             s.wheel_elapsed = 0.0
@@ -1451,7 +1460,7 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
 
         # Scrolling back toward content closes rubber-band stretch 1:1 with the finger.
         if s.stretch != 0.0 && ((delta > 0.0 && s.stretch < 0.0) || (delta < 0.0 && s.stretch > 0.0)):
-            d_sign: f32 = if delta > 0.0 then 1.0 else -1.0
+            d_sign: f32 = select(delta > 0.0, 1.0, -1.0)
             closed = min(abs(delta), abs(s.stretch)) * d_sign
             s.stretch += closed
             s.accumulated = s.stretch * RUBBER_BAND_STIFFNESS
@@ -1509,14 +1518,20 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
 fn scroll(mut ui: Ui, mut s: Scroll) -> i32:
     set ..BoxProps as style
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
-    view_b = if has_bounds then style.bounds else current_frame_bounds(ui)
+    view_b = if has_bounds:
+        style.bounds
+    else:
+        current_frame_bounds(ui)
     scroll_step(ui, s, view_b, style.elastic)
     return push_container(ui, FlowDirection.Down, style, true, true, round_i32(s.offset + s.stretch), s.slot)
 
 fn flow_scroll(mut ui: Ui, mut s: Scroll) -> i32:
     set ..BoxProps as style
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
-    view_b = if has_bounds then style.bounds else current_frame_bounds(ui)
+    view_b = if has_bounds:
+        style.bounds
+    else:
+        current_frame_bounds(ui)
     scroll_step(ui, s, view_b, style.elastic)
     return push_container(ui, FlowDirection.Down, style, true, true, round_i32(s.offset + s.stretch), s.slot)
 
@@ -1539,10 +1554,13 @@ fn rect(mut ui: Ui) -> State:
     mb = resolve_edges(style.mar, style.martb, 0)
 
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
-    raw_w = if style.fillw then FILL else style.w
-    req_w = if has_bounds then style.bounds.w else if style.wh != 0 then style.wh else raw_w
-    req_h = if has_bounds then style.bounds.h else if style.wh != 0 then style.wh else style.h
-    b = if has_bounds then style.bounds else place_item(ui, req_w, req_h, pl + pr, pt + pb, style.x, style.y, style.has_align, style.align, true)
+    raw_w = select(style.fillw, FILL, style.w)
+    req_w = select(has_bounds, style.bounds.w, select(style.wh != 0, style.wh, raw_w))
+    req_h = select(has_bounds, style.bounds.h, select(style.wh != 0, style.wh, style.h))
+    b = if has_bounds:
+        style.bounds
+    else:
+        place_item(ui, req_w, req_h, pl + pr, pt + pb, style.x, style.y, style.has_align, style.align, true)
 
     paint_b = Rect(b.x - ml, b.y - mt, b.w + ml + mr, b.h + mt + mb)
     inner_b = b.inset(pl, pt, pr, pb)
@@ -1560,7 +1578,7 @@ fn rect(mut ui: Ui) -> State:
     else if st.hovered && color_alpha(style.hover_border) > 0:
         bcol = style.hover_border
 
-    bt = if color_alpha(bcol) > 0 then style.border_thickness as f32 else 0.0
+    bt = select(color_alpha(bcol) > 0, style.border_thickness as f32, 0.0)
     if color_alpha(col) > 0 || bt > 0.0:
         push_rect(ui, paint_b.x as f32, paint_b.y as f32, paint_b.w as f32, paint_b.h as f32, col, style.rad as f32).border_thickness(bt).border_color(bcol).border_sides(style.border_sides).depth(style.depth)
     return st
@@ -1572,18 +1590,30 @@ fn text(mut ui: Ui, txt: str) -> State:
     pt = resolve_edges(style.pad, style.padtb, style.padt)
     pb = resolve_edges(style.pad, style.padtb, style.padb)
 
-    eff_px = if style.font_size > 0.0 then style.font_size else font_scale_to_px(ui, style.font_scale)
+    eff_px = if style.font_size > 0.0:
+        style.font_size
+    else:
+        font_scale_to_px(ui, style.font_scale)
 
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
-    raw_w = if style.fillw then FILL else style.w
-    req_w = if has_bounds then style.bounds.w else if style.wh != 0 then style.wh else raw_w
-    req_h = if has_bounds then style.bounds.h else if style.wh != 0 then style.wh else style.h
-    c_align = if style.content_right then Align.End else style.content_align
+    raw_w = select(style.fillw, FILL, style.w)
+    req_w = select(has_bounds, style.bounds.w, select(style.wh != 0, style.wh, raw_w))
+    req_h = select(has_bounds, style.bounds.h, select(style.wh != 0, style.wh, style.h))
+    c_align = select(style.content_right, Align.End, style.content_align)
     need_tw = req_w == 0 || c_align != Align.Start
-    sh = if need_tw && ui.has_font && (txt.len as i32) > 0 then hash_str_64(txt) else 0 as u64
-    tw = if need_tw then measure_text_width_h(ui, txt, eff_px, sh) else 0.0
+    sh = if need_tw && ui.has_font && (txt.len as i32) > 0:
+        hash_str_64(txt)
+    else:
+        0 as u64
+    tw = if need_tw:
+        measure_text_width_h(ui, txt, eff_px, sh)
+    else:
+        0.0
     th = measure_text_height(ui, eff_px)
-    b = if has_bounds then style.bounds else place_item(ui, req_w, req_h, ceil_i32(tw) + pl + pr, round_i32(th) + pt + pb, style.x, style.y, style.has_align, style.align, true)
+    b = if has_bounds:
+        style.bounds
+    else:
+        place_item(ui, req_w, req_h, ceil_i32(tw) + pl + pr, round_i32(th) + pt + pb, style.x, style.y, style.has_align, style.align, true)
     inner_b = b.inset(pl, pt, pr, pb)
     st = rect_state_inner(ui, b, inner_b)
 
@@ -1599,7 +1629,7 @@ fn text(mut ui: Ui, txt: str) -> State:
     else if st.hovered && color_alpha(style.hover_border) > 0:
         bcol = style.hover_border
 
-    bt = if color_alpha(bcol) > 0 then style.border_thickness as f32 else 0.0
+    bt = select(color_alpha(bcol) > 0, style.border_thickness as f32, 0.0)
     if color_alpha(col) > 0 || bt > 0.0:
         push_rect(ui, b.x as f32, b.y as f32, b.w as f32, b.h as f32, col, style.rad as f32).border_thickness(bt).border_color(bcol).border_sides(style.border_sides).depth(style.depth)
 
@@ -1624,9 +1654,9 @@ fn text(mut ui: Ui, txt: str) -> State:
 
 fn circle(mut ui: Ui) -> State:
     set ..BoxProps as style
-    raw_w = if style.fillw then FILL else style.w
-    req_w = if style.wh != 0 then style.wh else raw_w
-    req_h = if style.wh != 0 then style.wh else style.h
+    raw_w = select(style.fillw, FILL, style.w)
+    req_w = select(style.wh != 0, style.wh, raw_w)
+    req_h = select(style.wh != 0, style.wh, style.h)
     b = place_item(ui, req_w, req_h, 8, 8, style.x, style.y, style.has_align, style.align, true)
     st = rect_state(ui, b)
     mut col = style.bg
@@ -1688,7 +1718,7 @@ fn ease_eval(t: f32, ease_type: Ease) -> f32:
         _: t
 
 fn animate_f32(mut ui: Ui, id: u64, target: f32, duration: f32, ease_type: Ease) -> f32:
-    key = if id == 0 then 1 as u64 else id
+    key = select(id == 0, 1 as u64, id)
     mut idx = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 56) as i32
     mut found = -1
     loop probe in 0..MAX_ANIM_SLOTS:
@@ -1792,10 +1822,10 @@ fn prep_rects_simd(mut rects: Table[RectCmd], scale: f32, fb_w: i32, fb_h: i32):
         x1 = min(fw, min(rx1, rects.cx1[i]) * scale)
         y1 = min(fh, min(ry1, rects.cy1[i]) * scale)
         z: i32 = 0
-        rects.vx0[i] = if vis then x0 as i32 else z
-        rects.vy0[i] = if vis then y0 as i32 else z
-        rects.vx1[i] = if vis then x1 as i32 else z
-        rects.vy1[i] = if vis then y1 as i32 else z
+        rects.vx0[i] = select(vis, x0 as i32, z)
+        rects.vy0[i] = select(vis, y0 as i32, z)
+        rects.vx1[i] = select(vis, x1 as i32, z)
+        rects.vy1[i] = select(vis, y1 as i32, z)
 
 fn prep_circles_simd(mut circles: Table[CircleCmd], scale: f32, fb_w: i32, fb_h: i32):
     fw = fb_w as f32
@@ -1830,10 +1860,10 @@ fn prep_tris_simd(mut tris: Table[TriCmd], scale: f32, fb_w: i32, fb_h: i32):
         cx0 = tris.cx[i] * scale
         cy0 = tris.cy[i] * scale
         flip = ((bx0 - ax) * (cy0 - ay) - (by0 - ay) * (cx0 - ax)) < zero
-        bx = if flip then cx0 else bx0
-        by = if flip then cy0 else by0
-        cx = if flip then bx0 else cx0
-        cy = if flip then by0 else cy0
+        bx = select(flip, cx0, bx0)
+        by = select(flip, cy0, by0)
+        cx = select(flip, bx0, cx0)
+        cy = select(flip, by0, cy0)
 
         ex0 = bx - ax
         ey0 = by - ay
@@ -1845,9 +1875,9 @@ fn prep_tris_simd(mut tris: Table[TriCmd], scale: f32, fb_w: i32, fb_h: i32):
         len1 = sqrt(fma(ex1, ex1, ey1 * ey1))
         len2 = sqrt(fma(ex2, ex2, ey2 * ey2))
         ok = len0 > zero && len1 > zero && len2 > zero
-        inv0 = if ok then one / len0 else zero
-        inv1 = if ok then one / len1 else zero
-        inv2 = if ok then one / len2 else zero
+        inv0 = select(ok, one / len0, zero)
+        inv1 = select(ok, one / len1, zero)
+        inv2 = select(ok, one / len2, zero)
 
         dx0 = (zero - ey0) * inv0
         dy0 = ex0 * inv0
@@ -1875,10 +1905,10 @@ fn prep_tris_simd(mut tris: Table[TriCmd], scale: f32, fb_w: i32, fb_h: i32):
         max_x = max(ax, max(bx, cx)) + one
         max_y = max(ay, max(by, cy)) + one
         z: i32 = 0
-        tris.vx0[i] = if ok then max(sc_x0, min_x) as i32 else z
-        tris.vy0[i] = if ok then max(sc_y0, min_y) as i32 else z
-        tris.vx1[i] = if ok then min(sc_x1, max_x) as i32 else z
-        tris.vy1[i] = if ok then min(sc_y1, max_y) as i32 else z
+        tris.vx0[i] = select(ok, max(sc_x0, min_x) as i32, z)
+        tris.vy0[i] = select(ok, max(sc_y0, min_y) as i32, z)
+        tris.vx1[i] = select(ok, min(sc_x1, max_x) as i32, z)
+        tris.vy1[i] = select(ok, min(sc_y1, max_y) as i32, z)
 
 fn prep_texts_simd(mut texts: Table[TextRunCmd], scale: f32, fb_w: i32, fb_h: i32):
     fw = fb_w as f32
@@ -1923,18 +1953,30 @@ fn sample_grad(g: GradCmd, t: f32) -> u32:
     if t <= p0:
         return g.s0_col
     if t <= p1 || sc <= 2:
-        f = if p1 > p0 then ((t - p0) / (p1 - p0)).clamp(0.0, 1.0) else 1.0
+        f = if p1 > p0:
+            ((t - p0) / (p1 - p0)).clamp(0.0, 1.0)
+        else:
+            1.0
         return blend_color_rgba(g.s1_col, g.s0_col, f)
     p2 = g.s2_pos
     if t <= p2 || sc <= 3:
-        f = if p2 > p1 then ((t - p1) / (p2 - p1)).clamp(0.0, 1.0) else 1.0
+        f = if p2 > p1:
+            ((t - p1) / (p2 - p1)).clamp(0.0, 1.0)
+        else:
+            1.0
         return blend_color_rgba(g.s2_col, g.s1_col, f)
     p3 = g.s3_pos
     if t <= p3 || sc <= 4:
-        f = if p3 > p2 then ((t - p2) / (p3 - p2)).clamp(0.0, 1.0) else 1.0
+        f = if p3 > p2:
+            ((t - p2) / (p3 - p2)).clamp(0.0, 1.0)
+        else:
+            1.0
         return blend_color_rgba(g.s3_col, g.s2_col, f)
     p4 = g.s4_pos
-    f = if p4 > p3 then ((t - p3) / (p4 - p3)).clamp(0.0, 1.0) else 1.0
+    f = if p4 > p3:
+        ((t - p3) / (p4 - p3)).clamp(0.0, 1.0)
+    else:
+        1.0
     return blend_color_rgba(g.s4_col, g.s3_col, f)
 
 fn raster_rect_fb(mut fb: mut [u32], fb_w: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, rects: Table[RectCmd], grads: [GradCmd], idx: i32):
@@ -1994,10 +2036,13 @@ fn raster_rect_fb(mut fb: mut [u32], fb_w: i32, dx0: i32, dy0: i32, dx1: i32, dy
                         simd loop x in (0 as i32)..full_span:
                             fb[base + x] = blend_u32_fast(col, fb[base + x], a256)
                 else:
-                    dy = if sy < top_lim then (top_lim as f32) - ((sy as f32) + 0.5) else ((sy as f32) + 0.5) - (bot_lim as f32)
+                    dy = select(sy < top_lim, (top_lim as f32) - ((sy as f32) + 0.5), ((sy as f32) + 0.5) - (bot_lim as f32))
                     dy2 = dy * dy
                     if dy2 < (cr_f + 0.5) * (cr_f + 0.5):
-                        chord = if dy2 < r_sq then sqrt(r_sq - dy2) else 0.0
+                        chord = if dy2 < r_sq:
+                            sqrt(r_sq - dy2)
+                        else:
+                            0.0
                         inner_x0 = (px0 + cr) - (chord as i32)
                         inner_x1 = (px1 - cr) + (chord as i32)
                         sx0 = max(vx0, inner_x0)
@@ -2155,7 +2200,10 @@ fn raster_circle_fb(mut fb: mut [u32], fb_w: i32, dx0: i32, dy0: i32, dx1: i32, 
         dy2 = dy * dy
         if dy2 <= r_outer_sq:
             row_off = sy * fb_w
-            chord = if dy2 < r_sq then sqrt(r_sq - dy2) else 0.0
+            chord = if dy2 < r_sq:
+                sqrt(r_sq - dy2)
+            else:
+                0.0
             ix0 = ((cx - chord) as i32) + 1
             ix1 = (cx + chord) as i32
             sx0 = max(vx0, ix0)
@@ -2386,7 +2434,7 @@ fn init_tile_hashes_simd(mut curr: mut [u32], tile_count: i32, seed: u32):
 fn diff_tile_hashes_simd(curr: [u32], mut prev: mut [u32], mut dirty: mut [u8], tile_count: i32, force_all: u8):
     simd loop t in (0 as i32)..tile_count:
         ch = curr[t]
-        changed: u8 = if ch != prev[t] then 1 else 0
+        changed: u8 = select(ch != prev[t], 1, 0)
         dirty[t] = changed | force_all
         prev[t] = ch
 
@@ -2472,7 +2520,10 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
     cmd_count = ui.draw_cmds.len as i32
     loop ci in 0..cmd_count:
         tag = unsafe:
-            if use_sorted then ui.cache.sorted_cmds.get_unchecked(ci) else ui.draw_cmds.get_unchecked(ci)
+            if use_sorted:
+                ui.cache.sorted_cmds.get_unchecked(ci)
+            else:
+                ui.draw_cmds.get_unchecked(ci)
         kind = tag >> 30
         idx = (tag & CMD_IDX_MASK) as i32
         mut vx0 = 0
@@ -2537,7 +2588,7 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
                         ui.cache.curr_hashes.set_unchecked(t_idx, (cur_h ^ h) *% HASH_PRIME)
 
     # Step 3: Vectorized dirty-tile detection
-    force_u8: u8 = if ui.cache.force_full then 1 else 0
+    force_u8: u8 = select(ui.cache.force_full, 1, 0)
     diff_tile_hashes_simd(
         ui.cache.curr_hashes.as_slice(),
         ui.cache.prev_hashes.as_mut_slice(),
@@ -2617,7 +2668,10 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
         dy1 = dr0.y + dr0.h
         unsafe:
             loop ci in 0..cmd_count:
-                tag = if use_sorted then ui.cache.sorted_cmds.get_unchecked(ci) else ui.draw_cmds.get_unchecked(ci)
+                tag = if use_sorted:
+                    ui.cache.sorted_cmds.get_unchecked(ci)
+                else:
+                    ui.draw_cmds.get_unchecked(ci)
                 kind = tag >> 30
                 idx = (tag & CMD_IDX_MASK) as i32
                 if kind == CMD_RECT:
@@ -2633,13 +2687,44 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
     else:
         unsafe:
             loop ci in 0..cmd_count:
-                tag = if use_sorted then ui.cache.sorted_cmds.get_unchecked(ci) else ui.draw_cmds.get_unchecked(ci)
+                tag = if use_sorted:
+                    ui.cache.sorted_cmds.get_unchecked(ci)
+                else:
+                    ui.draw_cmds.get_unchecked(ci)
                 kind = tag >> 30
                 idx = (tag & CMD_IDX_MASK) as i32
-                vx0 = if kind == CMD_RECT then r_vx0.get_unchecked(idx) else if kind == CMD_TEXT then t_vx0.get_unchecked(idx) else if kind == CMD_CIRCLE then ui.circles.vx0[idx] else ui.tris.vx0[idx]
-                vy0 = if kind == CMD_RECT then r_vy0.get_unchecked(idx) else if kind == CMD_TEXT then t_vy0.get_unchecked(idx) else if kind == CMD_CIRCLE then ui.circles.vy0[idx] else ui.tris.vy0[idx]
-                vx1 = if kind == CMD_RECT then r_vx1.get_unchecked(idx) else if kind == CMD_TEXT then t_vx1.get_unchecked(idx) else if kind == CMD_CIRCLE then ui.circles.vx1[idx] else ui.tris.vx1[idx]
-                vy1 = if kind == CMD_RECT then r_vy1.get_unchecked(idx) else if kind == CMD_TEXT then t_vy1.get_unchecked(idx) else if kind == CMD_CIRCLE then ui.circles.vy1[idx] else ui.tris.vy1[idx]
+                vx0 = if kind == CMD_RECT:
+                    r_vx0.get_unchecked(idx)
+                else if kind == CMD_TEXT:
+                    t_vx0.get_unchecked(idx)
+                else if kind == CMD_CIRCLE:
+                    ui.circles.vx0[idx]
+                else:
+                    ui.tris.vx0[idx]
+                vy0 = if kind == CMD_RECT:
+                    r_vy0.get_unchecked(idx)
+                else if kind == CMD_TEXT:
+                    t_vy0.get_unchecked(idx)
+                else if kind == CMD_CIRCLE:
+                    ui.circles.vy0[idx]
+                else:
+                    ui.tris.vy0[idx]
+                vx1 = if kind == CMD_RECT:
+                    r_vx1.get_unchecked(idx)
+                else if kind == CMD_TEXT:
+                    t_vx1.get_unchecked(idx)
+                else if kind == CMD_CIRCLE:
+                    ui.circles.vx1[idx]
+                else:
+                    ui.tris.vx1[idx]
+                vy1 = if kind == CMD_RECT:
+                    r_vy1.get_unchecked(idx)
+                else if kind == CMD_TEXT:
+                    t_vy1.get_unchecked(idx)
+                else if kind == CMD_CIRCLE:
+                    ui.circles.vy1[idx]
+                else:
+                    ui.tris.vy1[idx]
                 if vx1 > vx0 && vy1 > vy0:
                     loop di in 0..dr_len:
                         dr = ui.cache.damage_rects[di]
@@ -2659,8 +2744,8 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
     return dirty_count
 
 fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
-    fb_w = if ui.win_fb_w > 0 then ui.win_fb_w else ui.window.scaled_width()
-    fb_h = if ui.win_fb_h > 0 then ui.win_fb_h else ui.window.scaled_height()
+    fb_w = select(ui.win_fb_w > 0, ui.win_fb_w, ui.window.scaled_width())
+    fb_h = select(ui.win_fb_h > 0, ui.win_fb_h, ui.window.scaled_height())
     if fb_w <= 0 || fb_h <= 0:
         ui.cache.force_full = true
         return false

@@ -4973,6 +4973,8 @@ pub enum ResolvedCall {
         ty: TypeId,
         receiver: Option<ExprId>,
     },
+    /// Built-in inline value selector `select(cond, a, b) -> T`.
+    Select(TypeId),
     /// `print` / `write` / `debug` / `assert`
     BuiltinPrint {
         newline: bool,
@@ -6801,11 +6803,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         then_stmts,
                         else_stmts,
                         ..
-                    }
-                    | ExprKind::IfLet {
-                        then_stmts,
-                        else_stmts,
-                        ..
                     } => {
                         self.check_par_loop_mutations(
                             then_stmts,
@@ -6881,20 +6878,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             | ExprKind::Try(base)
             | ExprKind::Cast(base, _, _)
             | ExprKind::Paren(base)
-            | ExprKind::Spawn(base) => {
+            | ExprKind::Spawn(base)
+            | ExprKind::Is { scrutinee: base, .. } => {
                 self.check_collect_uses_expr(base, collects);
             }
-            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::OrElse(a, b) => {
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Coalesce(a, b) => {
                 self.check_collect_uses_expr(a, collects);
                 self.check_collect_uses_expr(b, collects);
             }
-            ExprKind::OrReturn(a, b) => {
-                self.check_collect_uses_expr(a, collects);
-                if let Some(be) = b {
-                    self.check_collect_uses_expr(be, collects);
-                }
-            }
-            ExprKind::OrElseBlock(a, b) => {
+            ExprKind::CoalesceBlock(a, b) => {
                 self.check_collect_uses_expr(a, collects);
                 self.check_collect_uses_stmts(b, collects);
             }
@@ -6907,16 +6899,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 else_stmts,
             } => {
                 self.check_collect_uses_expr(cond, collects);
-                self.check_collect_uses_stmts(then_stmts, collects);
-                self.check_collect_uses_stmts(else_stmts, collects);
-            }
-            ExprKind::IfLet {
-                scrutinee,
-                then_stmts,
-                else_stmts,
-                ..
-            } => {
-                self.check_collect_uses_expr(scrutinee, collects);
                 self.check_collect_uses_stmts(then_stmts, collects);
                 self.check_collect_uses_stmts(else_stmts, collects);
             }
@@ -7287,6 +7269,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Call { .. } => {
                 let ok_call = match self.out.call_targets[eid.0 as usize] {
                     ResolvedCall::PolyMath { .. }
+                    | ResolvedCall::Select(_)
                     | ResolvedCall::Runtime(RuntimeFn::MathSqrt)
                     | ResolvedCall::UfcsRuntime {
                         func: RuntimeFn::MathSqrt,
@@ -7905,7 +7888,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "nested loops are forbidden inside `simd loop`",
                     );
                 }
-                let ct = self.check_expr(*cond, Some(TypeId::BOOL));
+                self.scope_depth += 1;
+                let mark = self.scopes.len();
+                let ct = self.check_cond_expr(*cond);
                 if ct != TypeId::BOOL && ct != TypeId::ERROR {
                     self.diags.error(
                         self.ast.expr(*cond).span,
@@ -7919,6 +7904,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
                 self.loop_local_mark = prev_loop_mark;
+                self.scopes.truncate(mark);
+                self.scope_depth -= 1;
                 TypeId::VOID
             }
             StmtKind::LoopFor {
@@ -8706,25 +8693,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::Paren(inner)
             | ExprKind::Index(inner, _)
-            | ExprKind::Try(inner)
-            | ExprKind::OrReturn(inner, _) => self.infer_slice_origin(inner),
-            ExprKind::OrElse(inner, fb) => {
+            | ExprKind::Try(inner) => self.infer_slice_origin(inner),
+            ExprKind::Coalesce(inner, fb) => {
                 let m1 = self.infer_slice_origin(inner)?;
                 let m2 = self.infer_slice_origin(fb)?;
                 Some(m1 | m2)
             }
-            ExprKind::OrElseBlock(inner, stmts) => {
+            ExprKind::CoalesceBlock(inner, stmts) => {
                 let m1 = self.infer_slice_origin(inner)?;
                 let m2 = self.infer_block_slice_origin(stmts)?;
                 Some(m1 | m2)
             }
             ExprKind::Unsafe { body } => self.infer_block_slice_origin(body),
             ExprKind::If {
-                then_stmts,
-                else_stmts,
-                ..
-            }
-            | ExprKind::IfLet {
                 then_stmts,
                 else_stmts,
                 ..
@@ -8838,6 +8819,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.accesses.push((lid, FieldPath::EMPTY, u64::MAX, 0));
                     }
                     lty
+                } else if self.interner.resolve_sym(*sym) == "None" {
+                    let ty = expected.unwrap_or(TypeId::ERROR);
+                    self.out.field_targets[eid.0 as usize] =
+                        ResolvedField::EnumUnitVariant { enum_ty: ty, tag: 0 };
+                    ty
                 } else if let Some((cty, cval)) = self.index.resolve_const_in_file(cur_file, *sym) {
                     self.out.expr_consts[eid.0 as usize] = Some(cval);
                     cty
@@ -9367,8 +9353,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 spread,
             } => self.check_call(eid, *callee, *args, *spread, expected, span),
             ExprKind::Try(inner) => self.check_error_prop(*inner, None, span),
-            ExprKind::OrReturn(inner, ov) => self.check_error_prop(*inner, *ov, span),
-            ExprKind::OrElse(inner, fallback) => {
+            ExprKind::Coalesce(inner, fallback) => {
                 let ity = self.check_expr(*inner, None);
                 let ok_ty = match self.tmeta(ity).kind {
                     TypeKind::Option(t) | TypeKind::Result(t, _) => t,
@@ -9376,7 +9361,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.diags.error(
                             span,
                             "expr.error.propagate",
-                            "`or_else` requires an `Option[T]` or `Result[T, E]` operand",
+                            "`??` requires an `Option[T]` or `Result[T, E]` operand",
                         );
                         TypeId::ERROR
                     }
@@ -9386,12 +9371,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.diags.error(
                         span,
                         "expr.error.propagate",
-                        "`or_else` fallback type must match success payload type",
+                        "`??` fallback type must match success payload type",
                     );
                 }
                 ok_ty
             }
-            ExprKind::OrElseBlock(inner, stmts) => {
+            ExprKind::CoalesceBlock(inner, stmts) => {
                 let ity = self.check_expr(*inner, None);
                 let ok_ty = match self.tmeta(ity).kind {
                     TypeKind::Option(t) | TypeKind::Result(t, _) => t,
@@ -9399,7 +9384,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.diags.error(
                             span,
                             "expr.error.propagate",
-                            "`or_else:` requires an `Option[T]` or `Result[T, E]` operand",
+                            "`??` requires an `Option[T]` or `Result[T, E]` operand",
                         );
                         TypeId::ERROR
                     }
@@ -9427,10 +9412,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.diags.error(
                         span,
                         "expr.error.propagate",
-                        "`or_else:` block must either yield the success payload type or diverge (`break`, `continue`, `return`)",
+                        "`??:` block must either yield the success payload type or diverge (`break`, `continue`, `return`)",
                     );
                 }
                 ok_ty
+            }
+            ExprKind::Is { scrutinee, pat } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "`is` pattern matching is forbidden inside `simd loop`",
+                    );
+                }
+                let sty = self.check_expr(*scrutinee, None);
+                self.scope_depth += 1;
+                let mark = self.scopes.len();
+                self.bind_pattern(*pat, sty);
+                self.scopes.truncate(mark);
+                self.scope_depth -= 1;
+                TypeId::BOOL
             }
             ExprKind::Unsafe { body } => {
                 if self.sig.gpu_stage.is_some() {
@@ -9582,26 +9583,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.diags.error(
                             span,
                             "data.simd-loop",
-                            "statement-level `if` branching is forbidden inside `simd loop`; use `where` or expression-form `if cond: a else: b`",
+                            "statement-level `if` branching is forbidden inside `simd loop`; use `where` or `select(cond, a, b)`",
                         );
                     }
                 }
                 self.check_if(*cond, *then_stmts, *else_stmts, expected)
-            }
-            ExprKind::IfLet {
-                pat,
-                scrutinee,
-                then_stmts,
-                else_stmts,
-            } => {
-                if self.simd_loop_depth > 0 {
-                    self.diags.error(
-                        span,
-                        "data.simd-loop",
-                        "`if ... in` branching is forbidden inside `simd loop`",
-                    );
-                }
-                self.check_if_let(*pat, *scrutinee, *then_stmts, *else_stmts, expected)
             }
             ExprKind::Match { scrutinee, arms } => {
                 if self.simd_loop_depth > 0 {
@@ -9665,7 +9651,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         match op {
-            BinOp::And | BinOp::Or => {
+            BinOp::And => {
+                self.scope_depth += 1;
+                let mark = self.scopes.len();
+                self.check_cond_expr(lhs);
+                if self.has_non_copy {
+                    let saved = self.move_states.clone();
+                    self.check_expr(rhs, Some(TypeId::BOOL));
+                    for i in 0..saved.len().min(self.move_states.len()) {
+                        if saved[i] != self.move_states[i] {
+                            self.move_states[i] = MoveState::MaybeMoved;
+                            self.out.locals[i].needs_drop_flag = true;
+                        }
+                    }
+                } else {
+                    self.check_expr(rhs, Some(TypeId::BOOL));
+                }
+                self.scopes.truncate(mark);
+                self.scope_depth -= 1;
+                TypeId::BOOL
+            }
+            BinOp::Or => {
                 self.check_expr(lhs, Some(TypeId::BOOL));
                 if self.has_non_copy {
                     let saved = self.move_states.clone();
@@ -12964,6 +12970,104 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if let Some(op) = lookup_poly_math(name) {
                 return self.check_poly_math_call(eid, op, None, &arg_list, span);
             }
+            // Built-in `Some(v)`, `Ok(v)`, `Err(e)` constructors
+            if name == "Some" && arg_list.len() == 1 {
+                let inner_exp = expected.and_then(|t| match self.tmeta(t).kind {
+                    TypeKind::Option(inner) => Some(inner),
+                    _ => None,
+                });
+                let vty = self.check_expr(arg_list[0].expr, inner_exp);
+                self.consume_expr(arg_list[0].expr);
+                let opt_ty = expected.unwrap_or_else(|| {
+                    let vm = self.tmeta(vty).clone();
+                    let align = vm.align.max(1);
+                    let p_off = (1u32 + align - 1) & !(align - 1);
+                    let size = ((p_off + vm.size) + align - 1) & !(align - 1);
+                    self.intern_local_type(TypeKind::Option(vty), size, align, vm.is_copy)
+                });
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::OptionSome(opt_ty);
+                return opt_ty;
+            }
+            if (name == "Ok" && arg_list.len() <= 1) || (name == "Err" && arg_list.len() == 1) {
+                let (ok_exp, err_exp) = match expected.map(|t| &self.tmeta(t).kind) {
+                    Some(TypeKind::Result(ok, err)) => (Some(*ok), Some(*err)),
+                    _ => (None, None),
+                };
+                if name == "Ok" {
+                    if let Some(arg) = arg_list.first() {
+                        self.check_expr(arg.expr, ok_exp);
+                        self.consume_expr(arg.expr);
+                    }
+                    let rt = expected.unwrap_or(TypeId::ERROR);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultOk(rt);
+                    return rt;
+                } else {
+                    self.check_expr(arg_list[0].expr, err_exp);
+                    self.consume_expr(arg_list[0].expr);
+                    let rt = expected.unwrap_or(TypeId::ERROR);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultErr(rt);
+                    return rt;
+                }
+            }
+            // Built-in `select(cond, a, b)` -> `T`
+            if name == "select" {
+                if arg_list.len() != 3 {
+                    self.diags.error(
+                        span,
+                        "expr.control.value",
+                        "`select` expects exactly 3 arguments: `select(cond, a, b)`",
+                    );
+                    return TypeId::ERROR;
+                }
+                let ct = self.check_expr(arg_list[0].expr, Some(TypeId::BOOL));
+                if ct != TypeId::BOOL && ct != TypeId::ERROR {
+                    self.diags.error(
+                        self.ast.expr(arg_list[0].expr).span,
+                        "expr.control.value",
+                        "`select` condition must have type `bool`",
+                    );
+                }
+                let ta = self.check_expr(arg_list[1].expr, expected);
+                let tb = self.check_expr(arg_list[2].expr, expected.or(Some(ta)));
+                let res_ty = if ta == tb {
+                    ta
+                } else if expected.is_none()
+                    && ta == TypeId::F64
+                    && tb == TypeId::F32
+                    && self.is_untyped_float_lit(arg_list[1].expr)
+                {
+                    self.check_expr(arg_list[1].expr, Some(TypeId::F32));
+                    TypeId::F32
+                } else if expected.is_none()
+                    && ta == TypeId::I32
+                    && tb.is_int()
+                    && matches!(self.ast.expr(arg_list[1].expr).kind, ExprKind::Int(_))
+                {
+                    self.check_expr(arg_list[1].expr, Some(tb));
+                    tb
+                } else if ta.can_widen_to(tb) {
+                    tb
+                } else if tb.can_widen_to(ta) {
+                    ta
+                } else if self.types_compatible(tb, ta) {
+                    ta
+                } else if self.types_compatible(ta, tb) {
+                    tb
+                } else {
+                    let as_s = self.fmt_ty(ta);
+                    let bs_s = self.fmt_ty(tb);
+                    self.diags.error(
+                        span,
+                        "expr.control.value",
+                        format!("`select` branch types do not match: `{as_s}` vs `{bs_s}`"),
+                    );
+                    ta
+                };
+                self.consume_expr(arg_list[1].expr);
+                self.consume_expr(arg_list[2].expr);
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::Select(res_ty);
+                return res_ty;
+            }
             // Built-in `splat(val)` -> `[T, N]` (`types.array.ops`)
             if name == "splat" {
                 if arg_list.len() != 1 {
@@ -14151,6 +14255,46 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
+    /// Type-checks a condition expression (`if cond:` / `loop cond:` / LHS of `&&`),
+    /// leaving any `expr is Pat` bindings in `self.scopes` for the caller to truncate.
+    fn check_cond_expr(&mut self, eid: ExprId) -> TypeId {
+        let expr = self.ast.expr(eid).clone();
+        let ty = match &expr.kind {
+            ExprKind::Is { scrutinee, pat } => {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        expr.span,
+                        "data.simd-loop",
+                        "`is` pattern matching is forbidden inside `simd loop`",
+                    );
+                }
+                let sty = self.check_expr(*scrutinee, None);
+                self.bind_pattern(*pat, sty);
+                TypeId::BOOL
+            }
+            ExprKind::Binary(BinOp::And, lhs, rhs) => {
+                self.check_cond_expr(*lhs);
+                if self.has_non_copy {
+                    let saved = self.move_states.clone();
+                    self.check_cond_expr(*rhs);
+                    for i in 0..saved.len().min(self.move_states.len()) {
+                        if saved[i] != self.move_states[i] {
+                            self.move_states[i] = MoveState::MaybeMoved;
+                            self.out.locals[i].needs_drop_flag = true;
+                        }
+                    }
+                } else {
+                    self.check_cond_expr(*rhs);
+                }
+                TypeId::BOOL
+            }
+            ExprKind::Paren(inner) => self.check_cond_expr(*inner),
+            _ => return self.check_expr(eid, Some(TypeId::BOOL)),
+        };
+        self.out.expr_types[eid.0 as usize] = ty;
+        ty
+    }
+
     fn check_if(
         &mut self,
         cond: ExprId,
@@ -14158,7 +14302,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         else_stmts: IdRange,
         expected: Option<TypeId>,
     ) -> TypeId {
-        let ct = self.check_expr(cond, Some(TypeId::BOOL));
+        self.scope_depth += 1;
+        let mark = self.scopes.len();
+        let ct = self.check_cond_expr(cond);
         if ct != TypeId::BOOL && ct != TypeId::ERROR {
             self.diags.error(
                 self.ast.expr(cond).span,
@@ -14169,6 +14315,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let (tt, et) = if self.has_non_copy {
             let saved_moves = self.move_states.clone();
             let tt = self.check_block(then_stmts, expected);
+            self.scopes.truncate(mark);
+            self.scope_depth -= 1;
             let then_moves = self.move_states.clone();
             for (i, st) in saved_moves.into_iter().enumerate() {
                 self.move_states[i] = st;
@@ -14190,6 +14338,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (tt, et)
         } else {
             let tt = self.check_block(then_stmts, expected);
+            self.scopes.truncate(mark);
+            self.scope_depth -= 1;
             let et = if else_stmts.len > 0 {
                 self.check_block(else_stmts, expected.or(Some(tt)))
             } else {
@@ -14223,45 +14373,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             tt
         } else {
             TypeId::VOID
-        }
-    }
-
-    fn check_if_let(
-        &mut self,
-        pat: PatId,
-        scrutinee: ExprId,
-        then_stmts: IdRange,
-        else_stmts: IdRange,
-        expected: Option<TypeId>,
-    ) -> TypeId {
-        let sty = self.check_expr(scrutinee, None);
-        self.scope_depth += 1;
-        let mark = self.scopes.len();
-        // `expr.if-let.handles`: bare `if row in opt_expr:` unwraps `Option[T]`!
-        let bind_ty = if matches!(self.ast.pat(pat).kind, PatKind::Ident(_)) {
-            match self.tmeta(sty).kind {
-                TypeKind::Option(inner) => inner,
-                _ => sty,
-            }
-        } else {
-            sty
-        };
-        self.bind_pattern(pat, bind_ty);
-        let tt = self.check_block(then_stmts, expected);
-        self.scopes.truncate(mark);
-        self.scope_depth -= 1;
-
-        if else_stmts.len == 0 {
-            TypeId::VOID
-        } else {
-            let et = self.check_block(else_stmts, expected.or(Some(tt)));
-            if tt == TypeId::NEVER {
-                et
-            } else if et == TypeId::NEVER {
-                tt
-            } else {
-                tt
-            }
         }
     }
 
@@ -14390,6 +14501,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let pat = self.ast.pat(pid);
         match pat.kind {
             PatKind::Ident(sym) => {
+                let name = self.interner.resolve_sym(sym);
+                if name == "None" {
+                    return;
+                }
                 let lid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
                     name: sym,
@@ -14467,7 +14582,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         };
         match &self.ast.pat(pid).kind {
-            PatKind::Wildcard | PatKind::Ident(_) => *has_wildcard = true,
+            PatKind::Wildcard => *has_wildcard = true,
+            PatKind::Ident(sym) => {
+                if self.interner.resolve_sym(*sym) == "None" {
+                    push_sym(*sym);
+                } else {
+                    *has_wildcard = true;
+                }
+            }
             PatKind::Bool(b) => bools[*b as usize] = true,
             PatKind::Qualified(_, v) => push_sym(*v),
             PatKind::Call(first, second, _) => push_sym(second.unwrap_or(*first)),

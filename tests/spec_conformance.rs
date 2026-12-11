@@ -308,9 +308,9 @@ flags Perm: u16:
 
 fn main() -> i32:
     p = Perm.Read | Perm.Exec
-    has_r = if p.has(Perm.Read) then 10 else 0
-    has_w = if p.has(Perm.Write) then 100 else 0
-    nz = if (p & Perm.Exec) != 0 then 5 else 0
+    has_r = select(p.has(Perm.Read), 10, 0)
+    has_w = select(p.has(Perm.Write), 100, 0)
+    nz = select((p & Perm.Exec) != 0, 5, 0)
     return (p.bits() as i32) + (Perm.ReadWrite as i32) + has_r + has_w + nz
 "#;
     // p = 1 | 4 = 5; ReadWrite = 3; has_r = 10; has_w = 0; nz = 5 -> 23
@@ -344,15 +344,15 @@ fn safe_div(a: i32, b: i32) -> Result[i32, i32]:
 
 fn compute(a: i32, b: i32) -> Result[i32, i32]:
     x = safe_div(a, b)?
-    y = safe_div(x, 2) or_return 77
+    y = safe_div(x, 2) ?? return Err(77)
     return Result.Ok(y + 1)
 
 fn main() -> i32:
-    ok_v = compute(40, 4) or_else 0
+    ok_v = compute(40, 4) ?? 0
     err_v = match compute(40, 0):
         Result.Ok(v): v
         Result.Err(e): e
-    fb = safe_div(10, 0) or_else 42
+    fb = safe_div(10, 0) ?? 42
     return ok_v + err_v + fb
 "#;
     // ok_v = 40/4/2 + 1 = 6; err_v = 99; fb = 42 -> 147
@@ -530,13 +530,13 @@ fn main() -> i32:
         sub = s[1..3]
         loop x in sub:
             sum += x
-    popped = v.pop() or_else 0
+    popped = v.pop() ?? 0
     v.clear()
 
     mut m = Map[i32, i32]()
     m.insert(7, 100)
     m.insert(8, 200)
-    got = m.get(7) or_else 0
+    got = m.get(7) ?? 0
     has8 = m.contains(8)
     m.remove(8)
     mlen = m.len() as i32
@@ -545,7 +545,7 @@ fn main() -> i32:
     with r.checkpoint():
         sum += 1
 
-    bonus = if has8 then 5 else 0
+    bonus = select(has8, 5, 0)
     return sum + popped + got + mlen + bonus
 "#;
     // sub = [20, 30] -> sum = 50; popped = 40; got = 100; mlen = 1; Region +1 -> sum=51; bonus=5 => 197
@@ -583,7 +583,7 @@ fn main() -> i32:
     c = (a + b) * 2.0
     same = (c == Vec4(22.0, 44.0, 66.0, 88.0)).all()
     diff = (c != a).any()
-    ok = if same && diff then 1 else 0
+    ok = select(same && diff, 1, 0)
     return (c.x + c.y + c.z + c.w) as i32 + ok
 "#;
     // 22+44+66+88 = 220 + 1 = 221
@@ -618,12 +618,12 @@ fn main() -> i32:
     frame(t, 3)
 
     mut found: i32 = 0
-    if row in t[h]:
+    if t[h] is Some(row):
         found = row.px
 
     t.destroy(h)
     mut stale: i32 = 0
-    if row in t[h]:
+    if t[h] is Some(row):
         stale = 999
 
     mut total: i32 = 0
@@ -1002,7 +1002,7 @@ fn phase6_reflection_profiling_ffi_packages_and_aot() {
 fn main() -> i32:
     s, c = sincos(0.0)
     t = clock_cycles()
-    ok = if t > 0 then 1 else 0
+    ok = select(t > 0, 1, 0)
     return (s * 100.0 + c * 100.0) as i32 + ok
 "#;
     assert_eq!(run_jit_i32(sc_src, CompileOptions::default()).unwrap(), 101);
@@ -1464,7 +1464,7 @@ fn main() -> i32:
         h = neowin_native_handle(0)
         k = neowin_key_state(0, 0x1B, 0)
         t = neowin_clock_us()
-    return (h as i32) + k + (if t >= 0 then 11 else 0)
+    return (h as i32) + k + select(t >= 0, 11, 0)
 "#;
         let res = run_jit_i32(
             null_handle_src,
@@ -2346,65 +2346,65 @@ fn maybe_val(i: i32) -> Option[i32]:
     return Option.None
 
 fn lookup_positive(i: i32) -> Result[i32, MyErr]:
-    v = maybe_val(i) or_return MyErr.Missing
+    v = maybe_val(i) ?? return Err(MyErr.Missing)
     if v < 0:
-        return Result.Err(MyErr.Negative)
-    return Result.Ok(v + 1)
+        return Err(MyErr.Negative)
+    return Ok(v + 1)
 
 fn early_exit_fn(x: i32) -> i32:
-    v = maybe_val(x) or_else: return 77
+    v = maybe_val(x) ?? return 77
     return v + 3
 
 fn main() -> i32:
-    # 1. Single-line diverging `or_else: continue` inside loop
+    # 1. Single-line diverging `?? continue` inside loop
     mut sum = 0
     loop i in 0..6:
-        v = maybe_val(i) or_else: continue
+        v = maybe_val(i) ?? continue
         sum += v
     # even i in 0..6: 0, 2, 4 => 0 + 20 + 40 = 60
 
-    # 2. Multi-line `or_else:` block that mutates then yields a fallback value
+    # 2. Multi-line `??:` block that mutates then yields a fallback value
     mut misses = 0
-    fb = maybe_val(3) or_else:
+    fb = maybe_val(3) ??:
         misses += 1
         5
     # fb = 5, misses = 1
 
-    # 3. Single-line `or_else: return ...`
+    # 3. Single-line `?? return ...`
     r1 = early_exit_fn(1) # 77
     r2 = early_exit_fn(2) # 23
 
-    # 4. Option -> Result bridging via `or_return MyErr.Missing`
+    # 4. Option -> Result bridging via `?? return Err(MyErr.Missing)`
     b1 = match lookup_positive(4):
-        Result.Ok(v): v
-        Result.Err(e): e as i32
+        Ok(v): v
+        Err(e): e as i32
     # Some(40) -> Ok(41)
 
     b2 = match lookup_positive(3):
-        Result.Ok(v): v
-        Result.Err(e): e as i32
+        Ok(v): v
+        Err(e): e as i32
     # None -> Err(MyErr.Missing) -> 10
 
     # 60 + 5 + 1 + 77 + 23 + 41 + 10 = 217
     return sum + fb + misses + r1 + r2 + b1 + b2
 "#;
     let res =
-        run_jit_i32(src, CompileOptions::default()).expect("JIT diverging or_else + bridging");
+        run_jit_i32(src, CompileOptions::default()).expect("JIT diverging ?? + bridging");
     assert_eq!(res, 217);
 
-    // Bare `opt?` in a Result-returning function must fail (must use `or_return err`).
+    // Bare `opt?` in a Result-returning function must fail (must use `?? return Err(...)`).
     expect_error_rule(
-        "fn f(o: Option[i32]) -> Result[i32, i32]:\n    v = o?\n    return Result.Ok(v)\nfn main():\n    _ = f(Option.None)\n",
+        "fn f(o: Option[i32]) -> Result[i32, i32]:\n    v = o?\n    return Ok(v)\nfn main():\n    _ = f(None)\n",
         "expr.error.propagate",
     );
     // Bare `res?` in an Option-returning function must fail.
     expect_error_rule(
-        "fn f(r: Result[i32, i32]) -> Option[i32]:\n    v = r?\n    return Option.Some(v)\nfn main():\n    _ = f(Result.Ok(1))\n",
+        "fn f(r: Result[i32, i32]) -> Option[i32]:\n    v = r?\n    return Some(v)\nfn main():\n    _ = f(Ok(1))\n",
         "expr.error.propagate",
     );
-    // Mismatched override error type in `opt or_return err` must fail.
+    // Inline `??: expr` is rejected (must use `?? expr` or indented block after `??:`).
     expect_error_rule(
-        "fn f(o: Option[i32]) -> Result[i32, i32]:\n    v = o or_return true\n    return Result.Ok(v)\nfn main():\n    _ = f(Option.None)\n",
+        "fn f(o: Option[i32]) -> i32:\n    return o ??: 0\nfn main():\n    _ = f(None)\n",
         "expr.error.propagate",
     );
 }
@@ -2474,7 +2474,7 @@ fn main() -> i32:
     # c2 = (3, 2, 1, 4)
     c.bgra = c
     # c is now (3, 2, 1, 4)
-    swiz_ok = if (c == c2).all() && (c.rrrr == Color(3.0)).all() then 10 else 0
+    swiz_ok = select((c == c2).all() && (c.rrrr == Color(3.0)).all(), 10, 0)
 
     # Integer @simd saturating & wrapping arithmetic (`Rgba8`)
     p1 = Rgba8(200, 10, 50, 255)
@@ -2485,7 +2485,7 @@ fn main() -> i32:
     # (100, 0, 0, 245)
     pwrap = p1 +% p2
     # (44, 30, 150, 9)
-    rgba_ok = if (psat == Rgba8(255, 30, 150, 255)).all() && (psub == Rgba8(100, 0, 0, 245)).all() && pwrap.r == 44 then 100 else 0
+    rgba_ok = select((psat == Rgba8(255, 30, 150, 255)).all() && (psub == Rgba8(100, 0, 0, 245)).all() && pwrap.r == 44, 100, 0)
 
     # `@op` overloading: Mat4 * Color, Mat4 * Mat4, Duration + Duration, -Duration, +=
     id = Mat4(
@@ -2588,7 +2588,7 @@ fn test_scalars() -> i32:
     mut scw = Score(250)
     scw +=% Score(20)
 
-    return if w8 == 14 && s8 == 255 && sub8 == 0 && (sc as u8) == 255 && (scw as u8) == 14 then 1 else 0
+    return select(w8 == 14 && s8 == 255 && sub8 == 0 && (sc as u8) == 255 && (scw as u8) == 14, 1, 0)
 
 fn test_simd_loops() -> i32:
     # Vectorized `simd loop` over `[u8]` (19 elements = 16-lane NEON/SSE2 + 3 scalar tail)
@@ -2608,9 +2608,9 @@ fn test_simd_loops() -> i32:
     s_px: [Rgba8, 5] = [p_s, p_s, p_s, p_s, p_s]
     blend_rgba(d_px.as_slice(), s_px.as_slice())
 
-    ok_b = if d_bytes[0] == 255 && d_bytes[18] == 255 then 10 else 0
-    ok_a = if d_audio[0] == 32767 && d_audio[9] == 32767 then 100 else 0
-    ok_p = if (d_px[0] == Rgba8(255, 30, 255, 255)).all() && (d_px[4] == Rgba8(255, 30, 255, 255)).all() then 1000 else 0
+    ok_b = select(d_bytes[0] == 255 && d_bytes[18] == 255, 10, 0)
+    ok_a = select(d_audio[0] == 32767 && d_audio[9] == 32767, 100, 0)
+    ok_p = select((d_px[0] == Rgba8(255, 30, 255, 255)).all() && (d_px[4] == Rgba8(255, 30, 255, 255)).all(), 1000, 0)
     return ok_b + ok_a + ok_p
 
 fn main() -> i32:
@@ -2718,14 +2718,14 @@ fn main() -> i32:
     # Negative upper bound `0..-5` must be a no-op (not trap!)
     mut arr: [i32, 4] = [1, 2, 3, 4]
     neg_range_noop(arr.as_slice(), -5)
-    neg_ok = if arr[0] == 1 && arr[3] == 4 then 10 else 0
+    neg_ok = select(arr[0] == 1 && arr[3] == 4, 10, 0)
 
     # High V128 register pressure (exercises V128 spilling/reloading on AArch64 & x86-64)
     mut hp_a: [f32, 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
     hp_b: [f32, 5] = [1.0, 1.0, 1.0, 1.0, 1.0]
     high_pressure(hp_a.as_slice(), hp_b.as_slice())
     # For a=1,b=1: v18 - v17 = v11 = 37; + v0(2) + v1(3) = 42!
-    hp_ok = if (hp_a[0] as i32) == 42 then 100 else 0
+    hp_ok = select((hp_a[0] as i32) == 42, 100, 0)
 
     # 39 + 15 + 10 + 100 = 164
     return sum64 + sum_cast + neg_ok + hp_ok
@@ -2748,7 +2748,7 @@ view SimView:
 fn step_physics(v: SimView, dt: f32, limit: f32):
     simd loop i in v.rows where v.active[i] && v.vx[i] > 0.0:
         dx = v.vx[i] * dt
-        clamped = if dx > limit then limit else dx
+        clamped = select(dx > limit, limit, dx)
         v.x[i] += clamped
 
 fn main() -> i32:
@@ -3636,7 +3636,7 @@ fn main() -> i32:
     x: f32 = 4.0
     a = 8.0 / x
     b = max(1.0, x)
-    c = if x > 0.0 then 3.0 else x
+    c = select(x > 0.0, 3.0, x)
     d = sqrt(x)
     s, co = x.sincos()
     total_f: f32 = a + b + c + d + (s * s + co * co)
@@ -4248,20 +4248,20 @@ fn test_batch2_frontend_and_sema_fixes() {
     // 2. `..` range operator is non-associative.
     expect_error_rule("fn main() -> i32:\n    loop i in 0..5..10:\n        _ = i\n    return 0\n", "expr.precedence");
 
-    // 3. `or_return` works before `]` and `:` stop tokens.
+    // 3. `?` works inside `[]` and `if` conditions.
     let or_ret_stop_src = r#"
 fn get_idx() -> Option[i32]:
-    return Option.Some(1)
+    return Some(1)
 fn get_flag() -> Option[bool]:
-    return Option.Some(true)
+    return Some(true)
 fn run() -> Option[i32]:
     arr = [10, 25, 30]
-    mut out = arr[get_idx() or_return]
-    if get_flag() or_return:
+    mut out = arr[get_idx()?]
+    if get_flag()?:
         out = out + 5
-    return Option.Some(out)
+    return Some(out)
 fn main() -> i32:
-    return run() or_else 0
+    return run() ?? 0
 "#;
     assert_eq!(
         run_jit_i32(or_ret_stop_src, CompileOptions::default()).unwrap(),
@@ -4393,7 +4393,7 @@ fn main() -> i32:
         "data.table.push-vs-spawn",
     );
     expect_error_rule(
-        "struct A:\n    x: i32\nstruct B:\n    y: i32\nfn main():\n    mut ta = Table[A]()\n    mut tb = Table[B]()\n    hb = tb.spawn(B(1))\n    if r in ta[hb]:\n        _ = r\n",
+        "struct A:\n    x: i32\nstruct B:\n    y: i32\nfn main():\n    mut ta = Table[A]()\n    mut tb = Table[B]()\n    hb = tb.spawn(B(1))\n    if ta[hb] is Some(r):\n        _ = r\n",
         "data.table.push-vs-spawn",
     );
 }
@@ -5193,9 +5193,13 @@ fn main() -> i32:
         CompileProfile::Native,
     );
 
-    // 2c. Old inline `if cond: a else: b` is rejected in favor of `if cond then a else b`.
+    // 2c. Inline `if` is rejected (`:` must start an indented block).
     expect_error_rule(
         "fn main() -> i32:\n    x = if true: 1 else: 2\n    return x\n",
+        "expr.control.value",
+    );
+    expect_error_rule(
+        "fn main() -> i32:\n    if true: return 1\n    return 0\n",
         "expr.control.value",
     );
 
@@ -5294,7 +5298,7 @@ fn calc(x: i32) -> i32:
     set:
         double: bool = false
         add_ten: bool = false
-    mut v = if double then x * 2 else x
+    mut v = select(double, x * 2, x)
     if add_ten:
         v += 10
     return v
@@ -5632,7 +5636,7 @@ fn main() -> i32:
 
     (packed, pcnt) = chunk.compact(is_star)
     # packed[0] = 42, packed[3] = 42, pcnt = 4
-    any_ok = if is_star.any() && !is_star.all() then 1 else 0
+    any_ok = select(is_star.any() && !is_star.all(), 1, 0)
     return cnt + idx_sum + (blended[0] as i32) + (blended[1] as i32) + (packed[0] as i32) + (pcnt as i32) + any_ok
 "#;
     // 4 + 25 + 10 + 99 + 42 + 4 + 1 = 185
@@ -6081,3 +6085,81 @@ fn main() -> i32:
         "conc.triple.type",
     );
 }
+
+#[test]
+fn test_unified_is_coalesce_select_and_bare_option_result() {
+    let src = r#"
+enum ErrKind: i32:
+    Empty = 1
+    Bad = 2
+
+fn maybe_num(x: i32) -> Option[i32]:
+    if x > 0:
+        return Some(x * 10)
+    return None
+
+fn checked_div(a: i32, b: i32) -> Result[i32, ErrKind]:
+    if b == 0:
+        return Err(ErrKind.Bad)
+    return Ok(a / b)
+
+fn main() -> i32:
+    mut acc = 0
+
+    # 1. `expr is Pat` with bare Some/None/Ok/Err and nested enum payload checks
+    if maybe_num(3) is Some(v):
+        acc += v
+    if maybe_num(0) is None:
+        acc += 1
+    assert(checked_div(10, 0) is Err(ErrKind.Bad))
+    assert(!(checked_div(10, 0) is Err(ErrKind.Empty)))
+
+    # 2. Chained `is` with `&&`-scoped bindings (both in `if` and as standalone bool)
+    if maybe_num(2) is Some(a) && maybe_num(4) is Some(b) && a + b == 60:
+        acc += a + b
+    ok_and = maybe_num(5) is Some(x) && x == 50
+    bad_and = maybe_num(0) is Some(x) && x == 0
+    assert(ok_and && !bad_and)
+
+    # 3. `is` in `loop cond:`
+    mut i = 3
+    loop maybe_num(i) is Some(k):
+        acc += k
+        i -= 1
+    # 30 + 20 + 10 = 60
+
+    # 4. `??`, `?? continue`, `?? break`, `??:` block
+    mut fb_sum = 0
+    loop j in 0..4:
+        val = maybe_num(j) ?? continue
+        fb_sum += val
+    # j=1,2,3 => 10 + 20 + 30 = 60
+    blk = maybe_num(0) ??:
+        acc += 2
+        7
+    assert(blk == 7)
+
+    # 5. `select(cond, a, b)` on scalars and str
+    s = select(ok_and, 100, 0)
+    lbl = select(bad_and, "no", "yes")
+    assert(lbl == "yes")
+
+    # 30 + 1 + 60 + 60 + 60 + 2 + 100 = 313
+    return acc + fb_sum + s
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("unified is/??/select"),
+        313
+    );
+
+    // Negative checks: removed syntax must be rejected.
+    expect_error_rule(
+        "fn main() -> i32:\n    return if true then 1 else 2\n",
+        "expr.control.value",
+    );
+    expect_error_rule(
+        "fn main() -> i32:\n    if true: return 1\n    return 0\n",
+        "expr.control.value",
+    );
+}
+

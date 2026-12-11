@@ -132,31 +132,33 @@ struct RawSong:
     track: i32 = 1
 
 fn song_less(a: RawSong, b: RawSong) -> bool:
-    if a.artist != b.artist: return a.artist < b.artist
-    if a.album != b.album: return a.album < b.album
-    if a.disc != b.disc: return a.disc < b.disc
+    if a.artist != b.artist:
+        return a.artist < b.artist
+    if a.album != b.album:
+        return a.album < b.album
+    if a.disc != b.disc:
+        return a.disc < b.disc
     return a.track < b.track
 
 fn main() -> i32:
     db_path = match env_var("APPDATA"):
-        Option.Some(d): format("%/mu/mu.db", d)
-        Option.None: return 1
-    text = match read_string(db_path):
-        Result.Ok(s): s
-        Result.Err(_): return 2
+        Some(d): format("%/mu/mu.db", d)
+        None: return 1
+    text = read_string(db_path) ?? return 2
     if text.len() == 0:
         return 3
     mut raw = Vec[RawSong]()
     loop line in text.lines():
-        if line.len == 0: continue
-        title, r1 = line.split_once("\t") or_else: continue
-        album, r2 = r1.split_once("\t") or_else: continue
-        artist, r3 = r2.split_once("\t") or_else: continue
-        disc, r4 = r3.split_once("\t") or_else: continue
-        track, _ = r4.split_once("\t") or_else: continue
+        if line.len == 0:
+            continue
+        title, r1 = line.split_once("\t") ?? continue
+        album, r2 = r1.split_once("\t") ?? continue
+        artist, r3 = r2.split_once("\t") ?? continue
+        disc, r4 = r3.split_once("\t") ?? continue
+        track, _ = r4.split_once("\t") ?? continue
         raw.push(RawSong(
             title: title, album: album, artist: artist,
-            disc: parse_i32(disc) or_else 0, track: parse_i32(track) or_else 0,
+            disc: parse_i32(disc) ?? 0, track: parse_i32(track) ?? 0,
         ))
     if raw.len < 1:
         return 4
@@ -196,7 +198,8 @@ fn i32_less(a: i32, b: i32) -> bool:
     return a < b
 
 fn pair_less(x: Pair, y: Pair) -> bool:
-    if x.a != y.a: return x.a < y.a
+    if x.a != y.a:
+        return x.a < y.a
     return x.b < y.b
 
 fn main() -> i32:
@@ -218,33 +221,18 @@ fn main() -> i32:
     assert(is_digit)
 
     # std/str.neo helpers
-    assert((parse_i32("-42") or_else 0) == -42)
-    assert((parse_i32("+17") or_else 0) == 17)
-    assert((parse_i32("-2147483648") or_else 0) == -2147483647 - 1)
-    e1 = match parse_i32(""):
-        Result.Err(ParseError.Empty): true
-        _: false
-    assert(e1)
-    e2 = match parse_i32("238.5"):
-        Result.Err(ParseError.Invalid): true
-        _: false
-    assert(e2)
-    e3 = match parse_i32("9999999999"):
-        Result.Err(ParseError.Overflow): true
-        _: false
-    assert(e3)
-    f = parse_f32("1.5") or_else 0.0
+    assert((parse_i32("-42") ?? 0) == -42)
+    assert((parse_i32("+17") ?? 0) == 17)
+    assert((parse_i32("-2147483648") ?? 0) == -2147483647 - 1)
+    assert(parse_i32("") is Err(ParseError.Empty))
+    assert(parse_i32("238.5") is Err(ParseError.Invalid))
+    assert(parse_i32("9999999999") is Err(ParseError.Overflow))
+    f = parse_f32("1.5") ?? 0.0
     assert(f > 1.4 && f < 1.6)
-    e4 = match parse_f32("."):
-        Result.Err(ParseError.Invalid): true
-        _: false
-    assert(e4)
-    h, t = "a=b=c".split_once("=") or_else ("", "")
+    assert(parse_f32(".") is Err(ParseError.Invalid))
+    h, t = "a=b=c".split_once("=") ?? ("", "")
     assert(h == "a" && t == "b=c")
-    e5 = match "abc".split_once("="):
-        Option.None: true
-        _: false
-    assert(e5)
+    assert("abc".split_once("=") is None)
 
     # Vec.sort_by on scalars and structs
     mut nums = Vec[i32]()

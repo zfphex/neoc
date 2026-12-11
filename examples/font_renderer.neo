@@ -97,12 +97,12 @@ struct FontRenderer:
 @inline
 fn floor_i32(x: f32) -> i32:
     i = x as i32
-    return if (i as f32) > x then i - 1 else i
+    return select((i as f32) > x, i - 1, i)
 
 @inline
 fn ceil_i32(x: f32) -> i32:
     i = x as i32
-    return if (i as f32) < x then i + 1 else i
+    return select((i as f32) < x, i + 1, i)
 
 # ------------------------------------------------------------------------------
 # 1. SIMD Utility & Rasterization Kernels
@@ -778,16 +778,16 @@ fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, pha
         dx_dy = (x1 - x0) / (y1 - y0)
         loop row in row0..(row1 + 1):
             rf = row as f32
-            sy0 = if y0 > rf then y0 else rf
-            sy1 = if y1 < rf + 1.0 then y1 else rf + 1.0
+            sy0 = select(y0 > rf, y0, rf)
+            sy1 = select(y1 < rf + 1.0, y1, rf + 1.0)
             dy = sy1 - sy0
             if dy <= 0.0:
                 continue
             sdy = dy * dir
             ex0 = x0 + (sy0 - y0) * dx_dy
             ex1 = x0 + (sy1 - y0) * dx_dy
-            lx = if ex0 < ex1 then ex0 else ex1
-            rx = if ex0 > ex1 then ex0 else ex1
+            lx = select(ex0 < ex1, ex0, ex1)
+            rx = select(ex0 > ex1, ex0, ex1)
             c0 = floor_i32(lx)
             c1 = floor_i32(rx)
             r_base = row * row_stride + SUBPIXEL_PAD
@@ -804,8 +804,8 @@ fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, pha
                 inv_span = 1.0 / (rx - lx)
                 loop c in c0..(c1 + 1):
                     cf = c as f32
-                    cx0 = if lx > cf then lx else cf
-                    cx1 = if rx < cf + 1.0 then rx else cf + 1.0
+                    cx0 = select(lx > cf, lx, cf)
+                    cx1 = select(rx < cf + 1.0, rx, cf + 1.0)
                     sub_sdy = sdy * ((cx1 - cx0) * inv_span)
                     if c < 0:
                         r.deltas[r_base] = r.deltas[r_base] + sub_sdy
