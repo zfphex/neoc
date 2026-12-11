@@ -219,8 +219,8 @@ fn str_cmp_ci(a: str, b: str) -> i32:
     loop i in 0..n:
         a_ch = a[i]
         b_ch = b[i]
-        ca = select(a_ch >= 'A' && a_ch <= 'Z', a_ch + 32, a_ch)
-        cb = select(b_ch >= 'A' && b_ch <= 'Z', b_ch + 32, b_ch)
+        ca = select(a_ch >= 'A' && a_ch <= 'Z', a_ch | 32, a_ch)
+        cb = select(b_ch >= 'A' && b_ch <= 'Z', b_ch | 32, b_ch)
         if ca != cb:
             return (ca as i32) - (cb as i32)
     return (a.len as i32) - (b.len as i32)
@@ -241,7 +241,7 @@ fn artist_letter(s: str) -> str:
     if s.len == 0:
         return "#"
     c = s[0]
-    ch = select(c >= 'a' && c <= 'z', c - 32, c)
+    ch = select(c >= 'a' && c <= 'z', c ^ 32, c)
     if ch >= 'A' && ch <= 'Z':
         idx = (ch - 'A') as u64
         return ALPHABET[idx..(idx + 1)]
