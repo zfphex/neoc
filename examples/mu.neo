@@ -6,16 +6,6 @@ use str
 use audio
 
 # Palette (strict 0xAARRGGBB, matching mu_gui2)
-const GRAY_100: u32 = 0xFFEDE9E5
-const GRAY_200: u32 = 0xFFCBC7C4
-const GRAY_300: u32 = 0xFFAAA6A2
-const GRAY_500: u32 = 0xFF5C5957
-const GRAY_600: u32 = 0xFF403F3E
-const GRAY_800: u32 = 0xFF1B1B1C
-const GRAY_850: u32 = 0xFF201F20
-const GRAY_900: u32 = 0xFF101011
-const GRAY_950: u32 = 0xFF0B0B0C
-
 const BODY: u32 = 0xFF0B0B0C
 const SIDEBAR: u32 = 0xFF101011
 const ROW_SELECTED: u32 = 0xFF201F20
@@ -28,8 +18,9 @@ const PLAY_HOVER: u32 = 0xFFAAA6A2
 const TEXT_SECONDARY: u32 = 0xFFCBC7C4
 const TEXT: u32 = 0xFFEDE9E5
 const TRACK_EMPTY: u32 = 0x1FEDE9E5
-
 const ACCENT: u32 = 0xFF9B84D9
+
+const ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 const ANIM_SIDEBAR: u64 = 1
 const ANIM_ALPHA_FADE: u64 = 2
@@ -98,12 +89,9 @@ struct AppState:
     artist_scroll: Scroll = Scroll(..default)
     library_scroll: Scroll = Scroll(..default)
     queue_scroll: Scroll = Scroll(..default)
-    playing_song: i32 = 0
-    has_playing_song: bool = false
+    playing_song: i32 = -1
     loaded_song: i32 = -1
-    has_loaded_song: bool = false
-    selected_song: i32 = 0
-    has_selected_song: bool = false
+    selected_song: i32 = -1
     playing_artist: i32 = -1
     playing: bool = false
     shuffle: bool = false
@@ -114,7 +102,6 @@ struct AppState:
     volume: i32 = 72
     unmute_volume: i32 = 72
     rng_state: u32 = 0x12345678
-    queue_len: i32 = 0
     queue_playing_idx: i32 = 0
     is_dragging: bool = false
     drag_idx: i32 = 0
@@ -132,69 +119,71 @@ struct AppState:
 # Custom fallback widgets (primitive rendering strictly inside laid-out boxes)
 # ------------------------------------------------------------------------------
 
-fn draw_icon_in(mut ui: Ui, kind: i32, r: Rect, fill: u32):
+fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
     s = (r.w.min(r.h) as f32) / 24.0
     rx = r.x as f32
     ry = r.y as f32
     dim = with_alpha(fill, 110)
-    if kind == (Icon.Panel as i32):
-        push_rect(ui, rx + 2.0 * s, ry + 4.0 * s, 20.0 * s, 16.0 * s, fill, 1.0)
-        push_rect(ui, rx + 4.0 * s, ry + 6.0 * s, 16.0 * s, 12.0 * s, SIDEBAR, 1.0)
-        push_rect(ui, rx + 4.0 * s, ry + 6.0 * s, 5.0 * s, 12.0 * s, fill, 1.0)
-    else if kind == (Icon.Library as i32):
-        push_rect(ui, rx + 3.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
-        push_rect(ui, rx + 9.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
-        push_rect(ui, rx + 15.0 * s, ry + 6.0 * s, 4.0 * s, 15.0 * s, fill, 1.0)
-        push_rect(ui, rx + 19.0 * s, ry + 7.0 * s, 3.0 * s, 14.0 * s, dim, 1.0)
-    else if kind == (Icon.Queue as i32):
-        push_rect(ui, rx + 3.0 * s, ry + 6.0 * s, 12.0 * s, (2.0 * s).max(1.0), fill, 1.0)
-        push_rect(ui, rx + 3.0 * s, ry + 11.0 * s, 12.0 * s, (2.0 * s).max(1.0), fill, 1.0)
-        push_rect(ui, rx + 3.0 * s, ry + 16.0 * s, 8.0 * s, (2.0 * s).max(1.0), dim, 1.0)
-        push_tri(ui, rx + 15.0 * s, ry + 11.0 * s, rx + 15.0 * s, ry + 20.0 * s, rx + 22.0 * s, ry + 15.0 * s, fill)
-    else if kind == (Icon.Playlist as i32):
-        push_rect(ui, rx + 3.0 * s, ry + 6.0 * s, 15.0 * s, (2.0 * s).max(1.0), fill, 1.0)
-        push_rect(ui, rx + 3.0 * s, ry + 11.0 * s, 15.0 * s, (2.0 * s).max(1.0), fill, 1.0)
-        push_rect(ui, rx + 3.0 * s, ry + 16.0 * s, 9.0 * s, (2.0 * s).max(1.0), dim, 1.0)
-        push_rect(ui, rx + 15.0 * s, ry + 16.0 * s, 7.0 * s, (2.0 * s).max(1.0), fill, 1.0)
-        push_rect(ui, rx + 17.0 * s, ry + 14.0 * s, (2.0 * s).max(1.0), 7.0 * s, fill, 1.0)
-    else if kind == (Icon.Settings as i32):
-        push_rect(ui, rx + 5.0 * s, ry + 3.0 * s, (2.0 * s).max(1.0), 18.0 * s, dim, 1.0)
-        push_rect(ui, rx + 12.0 * s, ry + 3.0 * s, (2.0 * s).max(1.0), 18.0 * s, dim, 1.0)
-        push_rect(ui, rx + 19.0 * s, ry + 3.0 * s, (2.0 * s).max(1.0), 18.0 * s, dim, 1.0)
-        push_rect(ui, rx + 3.0 * s, ry + 7.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
-        push_rect(ui, rx + 10.0 * s, ry + 13.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
-        push_rect(ui, rx + 17.0 * s, ry + 6.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
-    else if kind == (Icon.Shuffle as i32):
-        push_rect(ui, rx + 4.0 * s, ry + 7.0 * s, 13.0 * s, (2.0 * s).max(1.0), fill, 1.0)
-        push_rect(ui, rx + 7.0 * s, ry + 15.0 * s, 13.0 * s, (2.0 * s).max(1.0), fill, 1.0)
-        push_tri(ui, rx + 16.0 * s, ry + 4.0 * s, rx + 16.0 * s, ry + 12.0 * s, rx + 21.0 * s, ry + 8.0 * s, fill)
-        push_tri(ui, rx + 8.0 * s, ry + 12.0 * s, rx + 8.0 * s, ry + 20.0 * s, rx + 3.0 * s, ry + 16.0 * s, fill)
-    else if kind == (Icon.Pause as i32):
-        push_rect(ui, rx + 7.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
-        push_rect(ui, rx + 13.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
-    else if kind == (Icon.Play as i32):
-        push_tri(ui, rx + 6.0 * s, ry + 3.0 * s, rx + 6.0 * s, ry + 21.0 * s, rx + 21.0 * s, ry + 12.0 * s, fill)
-    else if kind == (Icon.Rewind as i32):
-        push_tri(ui, rx + 11.0 * s, ry + 3.0 * s, rx + 11.0 * s, ry + 21.0 * s, rx + 1.0 * s, ry + 12.0 * s, fill)
-        push_tri(ui, rx + 22.0 * s, ry + 3.0 * s, rx + 22.0 * s, ry + 21.0 * s, rx + 12.0 * s, ry + 12.0 * s, fill)
-    else if kind == (Icon.Forward as i32):
-        push_tri(ui, rx + 13.0 * s, ry + 3.0 * s, rx + 13.0 * s, ry + 21.0 * s, rx + 23.0 * s, ry + 12.0 * s, fill)
-        push_tri(ui, rx + 2.0 * s, ry + 3.0 * s, rx + 2.0 * s, ry + 21.0 * s, rx + 12.0 * s, ry + 12.0 * s, fill)
-    else if kind == (Icon.Volume as i32):
-        push_rect(ui, rx + 3.0 * s, ry + 9.0 * s, 4.0 * s, 6.0 * s, fill, 1.0)
-        push_rect(ui, rx + 14.0 * s, ry + 9.0 * s, (2.0 * s).max(1.0), 6.0 * s, dim, 1.0)
-        push_tri(ui, rx + 11.0 * s, ry + 3.0 * s, rx + 11.0 * s, ry + 21.0 * s, rx + 6.0 * s, ry + 12.0 * s, fill)
-    else if kind == (Icon.Repeat as i32):
-        ring = Rect((rx + 3.0 * s) as i32, (ry + 3.0 * s) as i32, (18.0 * s) as i32, (18.0 * s) as i32)
-        bt = (2.0 * s).max(1.0) as i32
-        rr = (9.0 * s).max(1.0) as i32
-        with ui.clipped(Rect(r.x, r.y, (12.0 * s) as i32, (24.0 * s) as i32)):
-            paint_rect(ui, ring).border(fill).border_thickness(bt).rad(rr)
-        with ui.clipped(Rect((rx + 12.0 * s) as i32, (ry + 9.0 * s) as i32, (12.0 * s) as i32, (15.0 * s) as i32)):
-            paint_rect(ui, ring).border(fill).border_thickness(bt).rad(rr)
-        push_tri(ui, rx + 12.0 * s, ry + 1.0 * s, rx + 12.0 * s, ry + 7.0 * s, rx + 18.0 * s, ry + 4.0 * s, fill)
+    stroke = (2.0 * s).max(1.0)
+    match kind:
+        Icon.Panel:
+            push_rect(ui, rx + 2.0 * s, ry + 4.0 * s, 20.0 * s, 16.0 * s, fill, 1.0)
+            push_rect(ui, rx + 4.0 * s, ry + 6.0 * s, 16.0 * s, 12.0 * s, SIDEBAR, 1.0)
+            push_rect(ui, rx + 4.0 * s, ry + 6.0 * s, 5.0 * s, 12.0 * s, fill, 1.0)
+        Icon.Library:
+            push_rect(ui, rx + 3.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
+            push_rect(ui, rx + 9.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
+            push_rect(ui, rx + 15.0 * s, ry + 6.0 * s, 4.0 * s, 15.0 * s, fill, 1.0)
+            push_rect(ui, rx + 19.0 * s, ry + 7.0 * s, 3.0 * s, 14.0 * s, dim, 1.0)
+        Icon.Queue:
+            push_rect(ui, rx + 3.0 * s, ry + 6.0 * s, 12.0 * s, stroke, fill, 1.0)
+            push_rect(ui, rx + 3.0 * s, ry + 11.0 * s, 12.0 * s, stroke, fill, 1.0)
+            push_rect(ui, rx + 3.0 * s, ry + 16.0 * s, 8.0 * s, stroke, dim, 1.0)
+            push_tri(ui, rx + 15.0 * s, ry + 11.0 * s, rx + 15.0 * s, ry + 20.0 * s, rx + 22.0 * s, ry + 15.0 * s, fill)
+        Icon.Playlist:
+            push_rect(ui, rx + 3.0 * s, ry + 6.0 * s, 15.0 * s, stroke, fill, 1.0)
+            push_rect(ui, rx + 3.0 * s, ry + 11.0 * s, 15.0 * s, stroke, fill, 1.0)
+            push_rect(ui, rx + 3.0 * s, ry + 16.0 * s, 9.0 * s, stroke, dim, 1.0)
+            push_rect(ui, rx + 15.0 * s, ry + 16.0 * s, 7.0 * s, stroke, fill, 1.0)
+            push_rect(ui, rx + 17.0 * s, ry + 14.0 * s, stroke, 7.0 * s, fill, 1.0)
+        Icon.Settings:
+            push_rect(ui, rx + 5.0 * s, ry + 3.0 * s, stroke, 18.0 * s, dim, 1.0)
+            push_rect(ui, rx + 12.0 * s, ry + 3.0 * s, stroke, 18.0 * s, dim, 1.0)
+            push_rect(ui, rx + 19.0 * s, ry + 3.0 * s, stroke, 18.0 * s, dim, 1.0)
+            push_rect(ui, rx + 3.0 * s, ry + 7.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+            push_rect(ui, rx + 10.0 * s, ry + 13.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+            push_rect(ui, rx + 17.0 * s, ry + 6.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+        Icon.Shuffle:
+            push_rect(ui, rx + 4.0 * s, ry + 7.0 * s, 13.0 * s, stroke, fill, 1.0)
+            push_rect(ui, rx + 7.0 * s, ry + 15.0 * s, 13.0 * s, stroke, fill, 1.0)
+            push_tri(ui, rx + 16.0 * s, ry + 4.0 * s, rx + 16.0 * s, ry + 12.0 * s, rx + 21.0 * s, ry + 8.0 * s, fill)
+            push_tri(ui, rx + 8.0 * s, ry + 12.0 * s, rx + 8.0 * s, ry + 20.0 * s, rx + 3.0 * s, ry + 16.0 * s, fill)
+        Icon.Pause:
+            push_rect(ui, rx + 7.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
+            push_rect(ui, rx + 13.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
+        Icon.Play:
+            push_tri(ui, rx + 6.0 * s, ry + 3.0 * s, rx + 6.0 * s, ry + 21.0 * s, rx + 21.0 * s, ry + 12.0 * s, fill)
+        Icon.Rewind:
+            push_tri(ui, rx + 11.0 * s, ry + 3.0 * s, rx + 11.0 * s, ry + 21.0 * s, rx + 1.0 * s, ry + 12.0 * s, fill)
+            push_tri(ui, rx + 22.0 * s, ry + 3.0 * s, rx + 22.0 * s, ry + 21.0 * s, rx + 12.0 * s, ry + 12.0 * s, fill)
+        Icon.Forward:
+            push_tri(ui, rx + 13.0 * s, ry + 3.0 * s, rx + 13.0 * s, ry + 21.0 * s, rx + 23.0 * s, ry + 12.0 * s, fill)
+            push_tri(ui, rx + 2.0 * s, ry + 3.0 * s, rx + 2.0 * s, ry + 21.0 * s, rx + 12.0 * s, ry + 12.0 * s, fill)
+        Icon.Volume:
+            push_rect(ui, rx + 3.0 * s, ry + 9.0 * s, 4.0 * s, 6.0 * s, fill, 1.0)
+            push_rect(ui, rx + 14.0 * s, ry + 9.0 * s, stroke, 6.0 * s, dim, 1.0)
+            push_tri(ui, rx + 11.0 * s, ry + 3.0 * s, rx + 11.0 * s, ry + 21.0 * s, rx + 6.0 * s, ry + 12.0 * s, fill)
+        Icon.Repeat:
+            ring = Rect((rx + 3.0 * s) as i32, (ry + 3.0 * s) as i32, (18.0 * s) as i32, (18.0 * s) as i32)
+            bt = stroke as i32
+            rr = (9.0 * s).max(1.0) as i32
+            with ui.clipped(Rect(r.x, r.y, (12.0 * s) as i32, (24.0 * s) as i32)):
+                paint_rect(ui, ring).border(fill).border_thickness(bt).rad(rr)
+            with ui.clipped(Rect((rx + 12.0 * s) as i32, (ry + 9.0 * s) as i32, (12.0 * s) as i32, (15.0 * s) as i32)):
+                paint_rect(ui, ring).border(fill).border_thickness(bt).rad(rr)
+            push_tri(ui, rx + 12.0 * s, ry + 1.0 * s, rx + 12.0 * s, ry + 7.0 * s, rx + 18.0 * s, ry + 4.0 * s, fill)
 
-fn icon(mut ui: Ui, kind: i32) -> State:
+fn icon(mut ui: Ui, kind: Icon) -> State:
     set ..BoxProps(wh: 32, pad: 4, rad: 8, hover: ROW_HOVER, fg: TEXT_TERTIARY, ..default) as style
     st = ui.rect().style(style)
     fg = select(style.is_selected && color_alpha(style.selected_fg) > 0, style.selected_fg, style.fg)
@@ -226,14 +215,12 @@ struct RawSong:
     duration: f32 = 0.0
 
 fn str_cmp_ci(a: str, b: str) -> i32:
-    n = select(a.len < b.len, a.len as i32, b.len as i32)
+    n = a.len.min(b.len)
     loop i in 0..n:
-        mut ca = a[i]
-        mut cb = b[i]
-        if ca >= 'A' && ca <= 'Z':
-            ca += 32
-        if cb >= 'A' && cb <= 'Z':
-            cb += 32
+        a_ch = a[i]
+        b_ch = b[i]
+        ca = select(a_ch >= 'A' && a_ch <= 'Z', a_ch + 32, a_ch)
+        cb = select(b_ch >= 'A' && b_ch <= 'Z', b_ch + 32, b_ch)
         if ca != cb:
             return (ca as i32) - (cb as i32)
     return (a.len as i32) - (b.len as i32)
@@ -253,16 +240,23 @@ fn song_less(a: RawSong, b: RawSong) -> bool:
 fn artist_letter(s: str) -> str:
     if s.len == 0:
         return "#"
-    mut ch = s[0]
-    if ch >= 'a' && ch <= 'z':
-        ch -= 32
+    c = s[0]
+    ch = select(c >= 'a' && c <= 'z', c - 32, c)
     if ch >= 'A' && ch <= 'Z':
         idx = (ch - 'A') as u64
-        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        return alphabet[idx..(idx + 1)]
+        return ALPHABET[idx..(idx + 1)]
     return "#"
 
-fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: Table[Album], mut songs: Table[Song]):
+fn format_duration(arena: Region, duration: f32) -> str:
+    dur_s = duration as i32
+    hrs = dur_s / 3600
+    mins = (dur_s % 3600) / 60
+    secs = dur_s % 60
+    if hrs > 0:
+        return arena.format("%02:%02:%02", hrs, mins, secs)
+    return arena.format("%02:%02", mins, secs)
+
+fn parse_mu_db(text: str) -> Vec[RawSong]:
     mut raw = Vec[RawSong]()
     loop line in text.lines():
         if line.len == 0:
@@ -283,8 +277,11 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
             path: path, gain: gain,
             year: parse_i32(year) ?? 0, duration: parse_f32(dur) ?? 0.0,
         ))
-
     raw.sort_by(song_less)
+    return raw
+
+fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: Table[Album], mut songs: Table[Song]):
+    raw = parse_mu_db(text)
 
     bgs: [u32, 8] = [0xFF1E2A32, 0xFF26353B, 0xFF2A2338, 0xFF2F2925, 0xFF24292E, 0xFF3A1E2D, 0xFF2E241F, 0xFF1E2638]
     accs: [u32, 8] = [0xFF62A8AC, 0xFFD9A05B, 0xFF9B84D9, 0xFFC89F7B, 0xFF8BA3B8, 0xFFE06C9F, 0xFFE58F54, 0xFF7A9CE0]
@@ -311,21 +308,13 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
                 rs = raw[k]
                 if year == 0 && rs.year != 0:
                     year = rs.year
-                dur_s = rs.duration as i32
-                hrs = dur_s / 3600
-                mins = (dur_s % 3600) / 60
-                secs = dur_s % 60
-                dstr = if hrs > 0:
-                    arena.format("%02:%02:%02", hrs, mins, secs)
-                else:
-                    arena.format("%02:%02", mins, secs)
                 songs.push(Song(
                     artist_idx: a_idx, album_idx: alb_idx,
                     track_str: arena.format("%02", rs.track),
                     title: rs.title, artist_album: aa,
                     path: rs.path, gain: rs.gain,
                     duration: rs.duration,
-                    dur_str: dstr,
+                    dur_str: format_duration(arena, rs.duration),
                     art_color: bg, art_accent: acc,
                 ))
                 k += 1
@@ -352,36 +341,33 @@ fn load_mu_db(text: str, arena: Region, mut artists: Table[Artist], mut albums: 
 fn load_artist_queue(mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], artist_idx: i32):
     queue.clear()
     if artist_idx < 0 || artist_idx >= (artists.count as i32):
-        app.queue_len = 0
         app.playing_artist = -1
         return
     start = artists.song_start[artist_idx]
     cnt = artists.song_count[artist_idx]
     loop i in 0..cnt:
         queue.push(start + i)
-    app.queue_len = cnt
     app.playing_artist = artist_idx
 
 fn pump_audio(mut app: AppState, max_chunks: i32, force: bool):
-    if app.dec.handle == 0 || app.out.handle == 0 || app.eof:
+    if app.dec.handle == 0 || app.out.handle == 0 || app.eof || app.pcm.len == 0:
         return
     chunk = app.pcm.len
-    if chunk == 0:
-        return
     target = (app.out_sr as u64) * (app.out_ch as u64)
-    mut chunks = 0
-    loop !app.eof && chunks < max_chunks && (force || app.out.buffered() < target) && app.out.writable() >= chunk:
+    loop c in 0..max_chunks:
+        if (!force && app.out.buffered() >= target) || app.out.writable() < chunk:
+            break
         mut dst = app.pcm.as_mut_slice()
         n = app.dec.read(dst)
         if n == 0:
             app.eof = true
-        else:
-            app.out.write(dst[0..n])
-        chunks += 1
+            break
+        app.out.write(dst[0..n])
 
 fn start_song(mut app: AppState, songs: Table[Song], song_id: i32):
     app.playing_song = song_id
-    app.has_playing_song = true
+    app.loaded_song = -1
+    app.playing = false
     app.is_seeking = false
     app.elapsed = 0.0
     app.duration = songs.duration[song_id]
@@ -391,62 +377,59 @@ fn start_song(mut app: AppState, songs: Table[Song], song_id: i32):
 
     audio_decoder_destroy(app.dec)
     match AudioDecoder.open(songs.path[song_id]):
-        Option.Some(new_dec):
-            app.dec = new_dec
-            sr = app.dec.sample_rate()
-            ch = app.dec.channels()
-            d = app.dec.duration_secs()
-            if d > 0.0:
-                app.duration = d as f32
-            if app.out.handle == 0 || app.out_sr != sr || app.out_ch != ch:
-                audio_destroy(app.out)
-                match audio_open("", sr, ch, 65536):
-                    Option.Some(new_out):
-                        app.out = new_out
-                        app.out_sr = sr
-                        app.out_ch = ch
-                    Option.None:
-                        app.out = AudioOutput(handle: 0)
-                        app.out_sr = 0
-                        app.out_ch = 0
-            if app.out.handle != 0:
-                app.out.flush()
-                app.out.reset_played_frames()
-                app.out.set_volume(((app.volume as f32) / 100.0) * app.track_gain)
-                app.out.set_paused(false)
-                app.pcm.resize((ch as u64) * 2048, 0.0)
-                app.loaded_song = song_id
-                app.has_loaded_song = true
-                app.playing = true
-                pump_audio(app, 12, true)
-            else:
-                app.has_loaded_song = false
-                app.playing = false
-        Option.None:
-            app.has_loaded_song = false
-            app.playing = false
+        Some(new_dec): app.dec = new_dec
+        None:
             if app.out.handle != 0:
                 app.out.flush()
                 app.out.set_paused(true)
+            return
+
+    sr = app.dec.sample_rate()
+    ch = app.dec.channels()
+    d = app.dec.duration_secs()
+    if d > 0.0:
+        app.duration = d as f32
+
+    if app.out.handle == 0 || app.out_sr != sr || app.out_ch != ch:
+        audio_destroy(app.out)
+        match audio_open("", sr, ch, 65536):
+            Some(new_out):
+                app.out = new_out
+                app.out_sr = sr
+                app.out_ch = ch
+            None:
+                app.out = AudioOutput(handle: 0)
+                app.out_sr = 0
+                app.out_ch = 0
+                return
+
+    app.out.flush()
+    app.out.reset_played_frames()
+    app.out.set_volume(((app.volume as f32) / 100.0) * app.track_gain)
+    app.out.set_paused(false)
+    app.pcm.resize((ch as u64) * 2048, 0.0)
+    app.loaded_song = song_id
+    app.playing = true
+    pump_audio(app, 12, true)
 
 fn play_song(mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], songs: Table[Song], song_id: i32):
     a_idx = songs.artist_idx[song_id]
     if app.playing_artist != a_idx:
         load_artist_queue(app, queue, artists, a_idx)
-    loop i in 0..app.queue_len:
+    loop i in 0..(queue.len as i32):
         if queue[i] == song_id:
             app.queue_playing_idx = i
             break
     start_song(app, songs, song_id)
 
 fn toggle_playback(mut app: AppState, songs: Table[Song]):
-    if !app.has_playing_song:
+    if app.playing_song < 0:
         return
     if app.playing:
         app.playing = false
         if app.out.handle != 0:
             app.out.set_paused(true)
-    else if !app.has_loaded_song || app.loaded_song != app.playing_song:
+    else if app.loaded_song != app.playing_song:
         start_song(app, songs, app.playing_song)
     else if app.out.handle != 0:
         app.out.set_paused(false)
@@ -463,30 +446,32 @@ fn set_app_volume(mut app: AppState, vol: i32):
 fn seek_to(mut app: AppState, secs: f32):
     target = secs.clamp(0.0, app.duration.max(0.0))
     app.elapsed = target
-    if app.dec.handle != 0 && app.out.handle != 0:
-        if app.dec.seek(target as f64):
-            app.out.flush()
-            app.out.reset_played_frames()
-            app.seek_base = target as f64
-            app.eof = false
-            if app.playing:
-                pump_audio(app, 12, true)
+    if app.dec.handle == 0 || app.out.handle == 0 || !app.dec.seek(target as f64):
+        return
+    app.out.flush()
+    app.out.reset_played_frames()
+    app.seek_base = target as f64
+    app.eof = false
+    if app.playing:
+        pump_audio(app, 12, true)
 
 fn queue_next(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
-    if app.queue_len <= 0:
+    qlen = queue.len as i32
+    if qlen <= 0:
         return
-    mut next_idx = (app.queue_playing_idx + 1) % app.queue_len
-    if app.shuffle && app.queue_len > 1:
+    mut next_idx = (app.queue_playing_idx + 1) % qlen
+    if app.shuffle && qlen > 1:
         app.rng_state = app.rng_state * 1664525 + 1013904223
-        pick = ((app.rng_state >> 8) as i32).abs() % (app.queue_len - 1)
+        pick = ((app.rng_state >> 8) as i32).abs() % (qlen - 1)
         next_idx = select(pick >= app.queue_playing_idx, pick + 1, pick)
     app.queue_playing_idx = next_idx
     start_song(app, songs, queue[next_idx])
 
 fn queue_prev(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
-    if app.queue_len <= 0:
+    qlen = queue.len as i32
+    if qlen <= 0:
         return
-    prev_idx = (app.queue_playing_idx + app.queue_len - 1) % app.queue_len
+    prev_idx = (app.queue_playing_idx + qlen - 1) % qlen
     app.queue_playing_idx = prev_idx
     start_song(app, songs, queue[prev_idx])
 
@@ -523,14 +508,19 @@ fn draw_rail(mut ui: Ui, mut app: AppState, bounds: Rect):
         .padtb(14)
         .padlr(11)
         .gap(4):
-        if icon(ui, Icon.Panel as i32).style(rail_btn).clicked:
+        if icon(ui, Icon.Panel).style(rail_btn).clicked:
             app.sidebar_active = true
 
         ui.gap(6)
 
         modes: [Mode, 4] = [Mode.Library, Mode.Queue, Mode.Playlist, Mode.Settings]
         loop m in modes:
-            if icon(ui, (Icon.Library as i32) + (m as i32))
+            ic = match m:
+                Mode.Library: Icon.Library
+                Mode.Queue: Icon.Queue
+                Mode.Playlist: Icon.Playlist
+                Mode.Settings: Icon.Settings
+            if icon(ui, ic)
                 .style(rail_btn)
                 .is_selected(app.selected_mode == m)
                 .clicked:
@@ -538,6 +528,34 @@ fn draw_rail(mut ui: Ui, mut app: AppState, bounds: Rect):
 
         ui.gap(10)
         ui.rect().h(1).fillw().bg(BORDER_DIM)
+
+fn draw_alpha_bar(mut ui: Ui, mut app: AppState, alpha_r: Rect, max_scroll: f32, cur_letter_b: u8):
+    paint_rect(ui, alpha_r).border(BORDER_DIM).border_sides(BorderSide.Left)
+
+    raw_pct = ui.drag_percentage_y(alpha_r)
+    if raw_pct >= 0.0:
+        pct = ((raw_pct - 0.03) / 0.90).clamp(0.0, 1.0)
+        scroll_jump(app.artist_scroll, pct * max_scroll)
+
+    fade = ui.animate_f32(ANIM_ALPHA_FADE, select(ui.hovered(alpha_r), 1.0, 0.0), 0.15, Ease.InOutSine)
+    if fade > 0.005:
+        my = ui.mouse_y as i32
+        g0 = rgba(155, 132, 217, 0)
+        g1 = rgba(155, 132, 217, (0.11 * fade * 255.0) as u32)
+        g2 = rgba(155, 132, 217, (0.30 * fade * 255.0) as u32)
+        e1 = rgba(199, 183, 240, (0.75 * fade * 255.0) as u32)
+        with ui.place_down().bounds(alpha_r).clip():
+            paint_gradient_v5(ui, Rect(alpha_r.x, my - 55, alpha_r.w, 110), g0, 0.0, g1, 0.21, g2, 0.5, g1, 0.79, g0, 1.0)
+            paint_gradient_v3(ui, Rect(alpha_r.x, my - 70, 1, 140), g0, 0.0, e1, 0.5, g0, 1.0)
+
+    with ui.flow_down().bounds(alpha_r).children_center():
+        step = round_i32(measure_text_height(ui, 10.0)).max(1)
+        top_pad = ((alpha_r.h - step * 26) / 2).max(8)
+        ui.gap(top_pad)
+        loop k in 0..26:
+            col = select(ALPHABET[k] == cur_letter_b, ACCENT, TEXT_TERTIARY)
+            ltr_s = ALPHABET[(k as u64)..((k + 1) as u64)]
+            ui.text(ltr_s).h(step).font_size(10.0).fg(col)
 
 fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: Rect):
     nav_row = flow_style()
@@ -575,7 +593,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
             .children_center():
             ui.text("mu").fg(TEXT).font_size(16.0)
             ui.rect().w(-30).h(1)
-            if icon(ui, Icon.Panel as i32)
+            if icon(ui, Icon.Panel)
                 .wh(30)
                 .pad(5)
                 .rad(6)
@@ -638,35 +656,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                     ui.gap(art_h)
                 cur_y += art_h
 
-        max_artist_scroll = ui.last_scroll.max_scroll
-        paint_rect(ui, alpha_r).border(BORDER_DIM).border_sides(BorderSide.Left)
-
-        raw_pct = ui.drag_percentage_y(alpha_r)
-        if raw_pct >= 0.0:
-            pct = ((raw_pct - 0.03) / 0.90).clamp(0.0, 1.0)
-            scroll_jump(app.artist_scroll, pct * max_artist_scroll)
-
-        fade = ui.animate_f32(ANIM_ALPHA_FADE, select(ui.hovered(alpha_r), 1.0, 0.0), 0.15, Ease.InOutSine)
-        if fade > 0.005:
-            my = ui.mouse_y as i32
-            g0 = rgba(155, 132, 217, 0)
-            g1 = rgba(155, 132, 217, (0.11 * fade * 255.0) as u32)
-            g2 = rgba(155, 132, 217, (0.30 * fade * 255.0) as u32)
-            e1 = rgba(199, 183, 240, (0.75 * fade * 255.0) as u32)
-            with ui.place_down().bounds(alpha_r).clip():
-                paint_gradient_v5(ui, Rect(alpha_r.x, my - 55, alpha_r.w, 110), g0, 0.0, g1, 0.21, g2, 0.5, g1, 0.79, g0, 1.0)
-                paint_gradient_v3(ui, Rect(alpha_r.x, my - 70, 1, 140), g0, 0.0, e1, 0.5, g0, 1.0)
-
-        with ui.flow_down().bounds(alpha_r).children_center():
-            step = round_i32(measure_text_height(ui, 10.0)).max(1)
-            top_pad = ((alpha_r.h - step * 26) / 2).max(8)
-            ui.gap(top_pad)
-            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-            loop k in 0..26:
-                ch_b = alphabet[k]
-                col = select(ch_b == cur_letter_b, ACCENT, TEXT_TERTIARY)
-                ltr_s = alphabet[(k as u64)..((k + 1) as u64)]
-                ui.text(ltr_s).h(step).font_size(10.0).fg(col)
+        draw_alpha_bar(ui, app, alpha_r, ui.last_scroll.max_scroll, cur_letter_b)
 
 fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], albums: Table[Album], songs: Table[Song], bounds: Rect):
     a_idx = app.selected_artist
@@ -715,8 +705,8 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
 
                             loop si in 0..s_cnt:
                                 sid = s_start + si
-                                is_play = app.has_playing_song && app.playing_song == sid
-                                is_sel = app.has_selected_song && app.selected_song == sid
+                                is_play = app.playing_song == sid
+                                is_sel = app.selected_song == sid
 
                                 with ui.flow_right()
                                     .fillw()
@@ -731,16 +721,12 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                                     ui.text(songs.track_str[sid]).font_size(16.0).fg(select(is_play, ACCENT, TEXT_MUTED))
                                     ui.text(songs.title[sid]).font_size(16.0).fg(select(is_play, TEXT, TEXT_SECONDARY))
                                     ui.text(songs.dur_str[sid]).font_size(16.0).fg(TEXT_MUTED).fillw().content_right()
-                                if ui.last.double_clicked:
+                                if ui.last.double_clicked || (ui.last.clicked && app.selected_song == sid):
                                     track_clicked = true
                                     play_song(app, queue, artists, songs, sid)
                                 else if ui.last.clicked:
                                     track_clicked = true
-                                    if app.has_selected_song && app.selected_song == sid:
-                                        play_song(app, queue, artists, songs, sid)
-                                    else:
-                                        app.selected_song = sid
-                                        app.has_selected_song = true
+                                    app.selected_song = sid
 
                                 if si + 1 < s_cnt:
                                     ui.gap(2)
@@ -755,74 +741,77 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                         ui.gap(49)
                     cur_y += 49
     if ui.mouse_pressed && !track_clicked:
-        app.has_selected_song = false
+        app.selected_song = -1
 
-fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], songs: Table[Song], bounds: Rect):
+fn update_queue_drag(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], list_r: Rect) -> f32:
+    if !app.is_dragging:
+        return 0.0
+    if !ui.mouse_down:
+        app.is_dragging = false
+        return 0.0
+    list_y = list_r.y as f32
+    list_bot = list_r.bottom() as f32
+    row_h_f = ROW_HEIGHT as f32
+    row_step_f = ROW_STEP as f32
+    qlen = queue.len as i32
+    y = (ui.mouse_y - app.drag_grab).clamp(list_y, (list_bot - row_h_f).max(list_y))
+    if ui.mouse_y >= list_y && ui.mouse_y <= list_bot:
+        prev_off = app.queue_scroll.offset
+        if ui.mouse_y < list_y + EDGE:
+            over = (list_y + EDGE - ui.mouse_y) / EDGE
+            app.queue_scroll.offset -= over * over * EDGE_SPEED * ui.dt
+        else if ui.mouse_y > list_bot - EDGE:
+            over = (ui.mouse_y - (list_bot - EDGE)) / EDGE
+            app.queue_scroll.offset += over * over * EDGE_SPEED * ui.dt
+        max_s = ((qlen as f32) * row_step_f - (list_r.h as f32)).max(0.0)
+        app.queue_scroll.offset = app.queue_scroll.offset.clamp(0.0, max_s)
+        if app.queue_scroll.offset != prev_off:
+            ui.animating = true
+
+        centre = y + row_h_f * 0.5 - list_y + app.queue_scroll.offset
+        target = ((centre / row_step_f) as i32).clamp(0, (qlen - 1).max(0))
+        if target != app.drag_idx:
+            moved = queue[app.drag_idx]
+            if target > app.drag_idx:
+                loop k in app.drag_idx..target:
+                    queue[k] = queue[k + 1]
+            else:
+                mut k = app.drag_idx
+                loop k > target:
+                    queue[k] = queue[k - 1]
+                    k -= 1
+            queue[target] = moved
+            if app.queue_playing_idx == app.drag_idx:
+                app.queue_playing_idx = target
+            else if app.drag_idx < app.queue_playing_idx && target >= app.queue_playing_idx:
+                app.queue_playing_idx -= 1
+            else if app.drag_idx > app.queue_playing_idx && target <= app.queue_playing_idx:
+                app.queue_playing_idx += 1
+            app.drag_idx = target
+    return (y - list_y + app.queue_scroll.offset) / row_step_f
+
+fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[Song], bounds: Rect):
     mut row_clicked = false
     with ui.flow_down().bounds(bounds).padlr(36).padtb(12):
         ui.text("Queue").fg(TEXT).font_size(42.0)
-        ui.text(format("% tracks", app.queue_len)).font_size(14.0).fg(TEXT_MUTED)
+        ui.text(format("% tracks", queue.len as i32)).font_size(14.0).fg(TEXT_MUTED)
         ui.gap(12)
         ui.rect().fillw().h(1).bg(BORDER_DIM)
         ui.gap(12)
 
         list_r = ui.current_frame_bounds()
         list_y = list_r.y as f32
-        list_bot = list_r.bottom() as f32
-        row_h_f = ROW_HEIGHT as f32
         row_step_f = ROW_STEP as f32
-        mut carried: f32 = 0.0
-
-        if app.is_dragging:
-            if !ui.mouse_down:
-                app.is_dragging = false
-            else:
-                low = list_y
-                high = (list_bot - row_h_f).max(list_y)
-                y = (ui.mouse_y - app.drag_grab).clamp(low, high)
-                if ui.mouse_y >= list_y && ui.mouse_y <= list_bot:
-                    prev_off = app.queue_scroll.offset
-                    if ui.mouse_y < list_y + EDGE:
-                        over = (list_y + EDGE - ui.mouse_y) / EDGE
-                        app.queue_scroll.offset -= over * over * EDGE_SPEED * ui.dt
-                    else if ui.mouse_y > list_bot - EDGE:
-                        over = (ui.mouse_y - (list_bot - EDGE)) / EDGE
-                        app.queue_scroll.offset += over * over * EDGE_SPEED * ui.dt
-                    max_s = ((app.queue_len as f32) * row_step_f - (list_r.h as f32)).max(0.0)
-                    app.queue_scroll.offset = app.queue_scroll.offset.clamp(0.0, max_s)
-                    if app.queue_scroll.offset != prev_off:
-                        ui.animating = true
-
-                    centre = y + row_h_f * 0.5 - list_y + app.queue_scroll.offset
-                    target = ((centre / row_step_f) as i32).clamp(0, (app.queue_len - 1).max(0))
-                    if target != app.drag_idx:
-                        moved = queue[app.drag_idx]
-                        if target > app.drag_idx:
-                            loop k in app.drag_idx..target:
-                                queue[k] = queue[k + 1]
-                        else:
-                            mut k = app.drag_idx
-                            loop k > target:
-                                queue[k] = queue[k - 1]
-                                k -= 1
-                        queue[target] = moved
-                        if app.queue_playing_idx == app.drag_idx:
-                            app.queue_playing_idx = target
-                        else if app.drag_idx < app.queue_playing_idx && target >= app.queue_playing_idx:
-                            app.queue_playing_idx -= 1
-                        else if app.drag_idx > app.queue_playing_idx && target <= app.queue_playing_idx:
-                            app.queue_playing_idx += 1
-                        app.drag_idx = target
-                carried = (y - list_y + app.queue_scroll.offset) / row_step_f
+        carried = update_queue_drag(ui, app, queue, list_r)
 
         scroll_off = app.queue_scroll.offset + app.queue_scroll.stretch
         list_y0_i = list_r.y
         list_y1_i = list_r.bottom()
         with ui.flow_scroll(app.queue_scroll).gap(ROW_GAP):
-            loop i in 0..app.queue_len:
+            loop i in 0..(queue.len as i32):
                 sid = queue[i]
-                is_play = app.queue_playing_idx == i && app.has_playing_song && app.playing_song == sid
-                is_sel = app.has_selected_song && app.selected_song == sid
+                is_play = app.queue_playing_idx == i && app.playing_song == sid
+                is_sel = app.selected_song == sid
                 is_drag = app.is_dragging && app.drag_idx == i
                 slot = ui.animate_f32(ANIM_QUEUE_BASE + (sid as u64), select(is_drag, carried, i as f32), select(is_drag, 0.0, 0.18), Ease.OutCubic)
                 ry_f = list_y + slot * row_step_f - scroll_off
@@ -838,7 +827,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                         .w(-36)
                         .h(ROW_HEIGHT)
                         .rad(8)
-                        .bg(GRAY_900):
+                        .bg(SIDEBAR):
                         ui.gap(0)
 
                 row_depth: u8 = select(is_drag, 1, 0)
@@ -848,7 +837,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                     .h(ROW_HEIGHT)
                     .depth(row_depth)
                     .children_center():
-                    row_bg: u32 = select(is_drag, GRAY_850, 0)
+                    row_bg: u32 = select(is_drag, ROW_SELECTED, 0)
                     row_hov: u32 = select(app.is_dragging, 0, ROW_HOVER)
                     with ui.flow_right()
                         .rad(8)
@@ -871,7 +860,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
 
                     ui.gap(12)
 
-                    handle_st = ui.rect().w(7).h(12).hover(GRAY_800).rad(4).mar(6)
+                    handle_st = ui.rect().w(7).h(12).hover(BORDER_DIM).rad(4).mar(6)
                     hx = handle_st.bounds.x as f32
                     hy = handle_st.bounds.y as f32
                     loop dr in 0..3:
@@ -879,26 +868,26 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table
                         push_rect(ui, hx, dy, 2.0, 2.0, TEXT_FAINT, 0.0)
                         push_rect(ui, hx + 5.0, dy, 2.0, 2.0, TEXT_FAINT, 0.0)
 
-                    if !app.is_dragging && ui.dragged(handle_st.bounds):
-                        app.is_dragging = true
-                        app.drag_idx = i
-                        app.drag_grab = ui.drag_start_y - ry_f
-                    else if !app.is_dragging && row_st.double_clicked:
-                        row_clicked = true
-                        app.queue_playing_idx = i
-                        start_song(app, songs, sid)
-                    else if !app.is_dragging && row_st.clicked:
-                        row_clicked = true
-                        app.selected_song = sid
-                        app.has_selected_song = true
+                    if !app.is_dragging:
+                        if ui.dragged(handle_st.bounds):
+                            app.is_dragging = true
+                            app.drag_idx = i
+                            app.drag_grab = ui.drag_start_y - ry_f
+                        else if row_st.double_clicked:
+                            row_clicked = true
+                            app.queue_playing_idx = i
+                            start_song(app, songs, sid)
+                        else if row_st.clicked:
+                            row_clicked = true
+                            app.selected_song = sid
     if ui.mouse_pressed && !row_clicked && !app.is_dragging:
-        app.has_selected_song = false
+        app.selected_song = -1
 
 fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[Song], bounds: Rect):
     paint_rect(ui, bounds).bg(SIDEBAR).border(BORDER_DIM).border_sides(BorderSide.Top)
     info_r, center_r, extras_r = split_hs3(bounds, 0.28, 0.44, 0.28)
 
-    if app.has_playing_song && app.playing_song >= 0 && app.playing_song < (songs.count as i32):
+    if app.playing_song >= 0 && app.playing_song < (songs.count as i32):
         sid = app.playing_song
         with ui.flow_right()
             .bounds(info_r)
@@ -923,11 +912,11 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
             .gap(10)
             .children_center()
             .clip():
-            if icon(ui, Icon.Shuffle as i32).fg(select(app.shuffle, ACCENT, TEXT_TERTIARY)).clicked:
+            if icon(ui, Icon.Shuffle).fg(select(app.shuffle, ACCENT, TEXT_TERTIARY)).clicked:
                 app.shuffle = !app.shuffle
-            if icon(ui, Icon.Rewind as i32).clicked:
+            if icon(ui, Icon.Rewind).clicked:
                 queue_prev(app, queue, songs)
-            play_kind = select(app.playing, Icon.Pause as i32, Icon.Play as i32)
+            play_kind = select(app.playing, Icon.Pause, Icon.Play)
             if icon(ui, play_kind)
                 .bg(TEXT)
                 .hover(PLAY_HOVER)
@@ -936,9 +925,9 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
                 .pad(4)
                 .clicked:
                 toggle_playback(app, songs)
-            if icon(ui, Icon.Forward as i32).clicked:
+            if icon(ui, Icon.Forward).clicked:
                 queue_next(app, queue, songs)
-            if icon(ui, Icon.Repeat as i32).fg(select(app.repeat, ACCENT, TEXT_TERTIARY)).clicked:
+            if icon(ui, Icon.Repeat).fg(select(app.repeat, ACCENT, TEXT_TERTIARY)).clicked:
                 app.repeat = !app.repeat
 
         with ui.flow_right()
@@ -950,18 +939,18 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
             el_s = app.elapsed.max(0.0) as i32
             ui.text(format("%02:%02", el_s / 60, el_s % 60)).w(36).font_size(13.0).fg(TEXT_MUTED).content_right()
             track = ui.rect().w(-46).h(4).bg(TRACK_EMPTY).rad(2)
-            outset = track.bounds.outer(0, 12)
-            seek_pct = ui.drag_percentage_x(outset)
+            seek_pct = ui.drag_percentage_x(track.bounds.outer(0, 12))
             if seek_pct >= 0.0:
                 app.is_seeking = true
                 app.elapsed = app.duration * seek_pct
             else if app.is_seeking && !ui.mouse_down:
                 app.is_seeking = false
                 seek_to(app, app.elapsed)
-            if app.has_playing_song && app.playing_song >= 0 && app.playing_song < (songs.count as i32):
-                ui.text(songs.dur_str[app.playing_song]).w(36).font_size(13.0).fg(TEXT_MUTED)
+            dur_label = if app.playing_song >= 0 && app.playing_song < (songs.count as i32):
+                songs.dur_str[app.playing_song]
             else:
-                ui.text("00:00").w(36).font_size(13.0).fg(TEXT_MUTED)
+                "00:00"
+            ui.text(dur_label).w(36).font_size(13.0).fg(TEXT_MUTED)
             ratio = if app.duration > 0.0:
                 (app.elapsed / app.duration).clamp(0.0, 1.0)
             else:
@@ -983,7 +972,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
         vol_pct = ui.drag_percentage_x(slider.bounds.outer(0, 12))
         if vol_pct >= 0.0:
             set_app_volume(app, (vol_pct * 100.0) as i32)
-        if icon(ui, Icon.Volume as i32).clicked:
+        if icon(ui, Icon.Volume).clicked:
             if app.volume > 0:
                 app.unmute_volume = app.volume
                 set_app_volume(app, 0)
@@ -1001,7 +990,7 @@ fn draw_settings_page(mut ui: Ui, bounds: Rect):
         .padlr(14)
         .padtb(8)
         .rad(6)
-        .bg(GRAY_900)
+        .bg(SIDEBAR)
         .hover(ROW_HOVER)
         .selected(ROW_SELECTED)
         .border(BORDER_DIM)
@@ -1018,20 +1007,11 @@ fn draw_settings_page(mut ui: Ui, bounds: Rect):
         ui.text("Subpixel Layout").fg(TEXT_SECONDARY)
         cur_layout = ui.font_config.subpixel_layout
         with ui.flow_right().gap(8):
-            if ui.text("RGB Subpixel")
-                .style(pill)
-                .is_selected(cur_layout == SubpixelLayout.RGB)
-                .clicked:
+            if ui.text("RGB Subpixel").style(pill).is_selected(cur_layout == SubpixelLayout.RGB).clicked:
                 ui.set_subpixel_layout(SubpixelLayout.RGB)
-            if ui.text("BGR Subpixel")
-                .style(pill)
-                .is_selected(cur_layout == SubpixelLayout.BGR)
-                .clicked:
+            if ui.text("BGR Subpixel").style(pill).is_selected(cur_layout == SubpixelLayout.BGR).clicked:
                 ui.set_subpixel_layout(SubpixelLayout.BGR)
-            if ui.text("Grayscale AA")
-                .style(pill)
-                .is_selected(cur_layout == SubpixelLayout.Grayscale)
-                .clicked:
+            if ui.text("Grayscale AA").style(pill).is_selected(cur_layout == SubpixelLayout.Grayscale).clicked:
                 ui.set_subpixel_layout(SubpixelLayout.Grayscale)
 
         ui.text("Blending & Contrast").fg(TEXT_SECONDARY)
@@ -1093,12 +1073,11 @@ fn main():
     load_mu_db(db_text, str_arena, artists, albums, songs)
 
     mut queue = Vec[i32]()
-    mut app = AppState(out: AudioOutput(handle: 0), dec: AudioDecoder(handle: 0), pcm: Vec[f32](), ..default)
+    mut app = AppState(..default)
     if artists.count > 0:
         load_artist_queue(app, queue, artists, app.selected_artist)
-        if app.queue_len > 0:
+        if queue.len > 0:
             app.playing_song = queue[0]
-            app.has_playing_song = true
             app.duration = songs.duration[app.playing_song]
 
     mut ui = ui_create("mu", 1200, 780)
@@ -1143,10 +1122,10 @@ fn main():
                 body_r, con_r = right_r.split_v(-84)
 
                 if app.selected_mode != Mode.Library && app.selected_mode != Mode.Queue:
-                    app.has_selected_song = false
+                    app.selected_song = -1
                 match app.selected_mode:
                     Mode.Library: draw_library(ui, app, queue, artists, albums, songs, body_r)
-                    Mode.Queue: draw_queue(ui, app, queue, artists, songs, body_r)
+                    Mode.Queue: draw_queue(ui, app, queue, songs, body_r)
                     Mode.Playlist: draw_placeholder_page(ui, "Playlist", body_r)
                     Mode.Settings: draw_settings_page(ui, body_r)
 
