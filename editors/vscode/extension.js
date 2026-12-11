@@ -522,6 +522,7 @@ function activate(context) {
     <button id="btnPin">Pin Baseline</button>
     <button id="btnDiff" style="display:none">Toggle Diff</button>
     <button id="btnRoll" class="active">Roll: VEC</button>
+    <button id="btnCopy">Copy Asm</button>
     <button id="btnTarget">Switch Target</button>
   </div>
   <div id="hdr" class="hdr">Place cursor inside a Neolang function...</div>
@@ -565,6 +566,14 @@ function activate(context) {
     render();
   };
   document.getElementById('btnTarget').onclick = () => vscode.postMessage({ type: 'selectTarget' });
+  document.getElementById('btnCopy').onclick = () => {
+    if (!cur) return;
+    const lines = cur.insns.map(insn => insn.isa === 'label' ? insn.text : ('    ' + insn.text));
+    vscode.postMessage({ type: 'copyText', text: lines.join('\\n') });
+    const btn = document.getElementById('btnCopy');
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = 'Copy Asm'; }, 1200);
+  };
 
   function fmtDelta(label, a, b, suffix) {
     const d = b - a;
@@ -573,14 +582,14 @@ function activate(context) {
   }
   function parseVecReg(text) {
     const t = text.trim();
-    const sp = t.search(/\s/);
+    const sp = t.search(/\\s/);
     if (sp < 0) return { defReg: -1, anyReg: -1, isStore: false };
     const mnem = t.slice(0, sp).toLowerCase();
     const ops = t.slice(sp + 1).trim();
-    const isStore = /^(str|st1|st2|st3|st4|stp|stur|vmov\w*|mov\w*)$/.test(mnem) && (mnem.startsWith('st') || ops.startsWith('['));
+    const isStore = /^(str|st1|st2|st3|st4|stp|stur|vmov\\w*|mov\\w*)$/.test(mnem) && (mnem.startsWith('st') || ops.startsWith('['));
     const firstOp = ops.split(',')[0] || '';
-    const firstMatch = firstOp.match(/\b(?:[vsdq]|xmm|ymm|zmm)(\d+)\b/i);
-    const anyMatch = ops.match(/\b(?:[vsdq]|xmm|ymm|zmm)(\d+)\b/i);
+    const firstMatch = firstOp.match(/\\b(?:[vsdq]|xmm|ymm|zmm)(\\d+)\\b/i);
+    const anyMatch = ops.match(/\\b(?:[vsdq]|xmm|ymm|zmm)(\\d+)\\b/i);
     return {
       defReg: (!isStore && firstMatch) ? parseInt(firstMatch[1], 10) : -1,
       anyReg: anyMatch ? parseInt(anyMatch[1], 10) : -1,
@@ -594,18 +603,18 @@ function activate(context) {
   };
   function parseGpReg(text, isArm) {
     const t = text.trim();
-    const sp = t.search(/\s/);
+    const sp = t.search(/\\s/);
     if (sp < 0) return { defReg: -1, anyReg: -1 };
     const mnem = t.slice(0, sp).toLowerCase();
     const ops = t.slice(sp + 1).trim();
     const isStore = mnem.startsWith('st') || ops.startsWith('[');
-    const re = isArm ? /\b[xw](\d+)\b/i : /\b(r(?:1[0-5]|[89])[dwb]?|r[abcd]x|e[abcd]x|[abcd][xl]|r[sb]p|e[sb]p|r[sd]i|e[sd]i)\b/i;
+    const re = isArm ? /\\b[xw](\\d+)\\b/i : /\\b(r(?:1[0-5]|[89])[dwb]?|r[abcd]x|e[abcd]x|[abcd][xl]|r[sb]p|e[sb]p|r[sd]i|e[sd]i)\\b/i;
     const toNum = m => {
       if (!m) return -1;
       if (isArm) { const n = parseInt(m[1], 10); return n <= 28 ? n : -1; }
       const k = m[1].toLowerCase();
       if (k in X64_GPR) return X64_GPR[k];
-      const rm = k.match(/^r(\d+)/);
+      const rm = k.match(/^r(\\d+)/);
       return rm ? parseInt(rm[1], 10) : -1;
     };
     const firstOp = ops.split(',')[0] || '';
@@ -813,6 +822,8 @@ function activate(context) {
         inspectPanel.webview.onDidReceiveMessage(msg => {
           if (msg.type === 'selectTarget') {
             vscode.commands.executeCommand('neolang.selectTarget');
+          } else if (msg.type === 'copyText' && typeof msg.text === 'string') {
+            vscode.env.clipboard.writeText(msg.text);
           } else if (msg.type === 'toggleFollow') {
             inspectFollowCursor = !!msg.enabled;
             if (inspectFollowCursor) {
