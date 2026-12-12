@@ -1609,21 +1609,107 @@ pub fn emit_arm64_with_mode(
 
         let b = &func.blocks[bi];
         let range = b.insts_range();
-        for ii in range.clone() {
-            if scratch.fused_skip[ii] {
+        let mut ii = range.start;
+        while ii < range.end {
+            let cur_ii = ii;
+            ii += 1;
+            if scratch.fused_skip[cur_ii] {
                 continue;
             }
-            let inst = func.insts[ii];
+            let inst = func.insts[cur_ii];
             if matches!(inst.op, Op::Nop) {
                 continue;
             }
             if buf.inspect_enabled() {
                 let (sp, orig) = func
                     .inst_meta
-                    .get(ii)
+                    .get(cur_ii)
                     .copied()
                     .unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork));
-                buf.set_inspect_ctx(ii as u32, sp, orig);
+                buf.set_inspect_ctx(cur_ii as u32, sp, orig);
+            }
+            if matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. }) {
+                let mut scan = ii;
+                while scan < range.end && matches!(func.insts[scan].op, Op::Nop) {
+                    scan += 1;
+                }
+                if scan < range.end && matches!(func.insts[scan].op, Op::CallRet(_)) {
+                    let mut call_no_dst = inst;
+                    call_no_dst.dst = ValueId::NONE;
+                    emit_arm64_inst(
+                        func,
+                        target,
+                        cur_locs,
+                        frame,
+                        cfg,
+                        aot,
+                        call_no_dst,
+                        bi as u32,
+                        &scratch.const_ints,
+                        &scratch.use_counts,
+                        &scratch.mul_defs,
+                        &scratch.def_inst,
+                        &scratch.def_block,
+                        &scratch.fused_skip,
+                        &mut overflow_trap_label,
+                        &mut scratch.tmp_copies,
+                        &mut scratch.resolved,
+                        buf,
+                    );
+                    scratch.tmp_copies.clear();
+                    if inst.dst != ValueId::NONE {
+                        let dloc = cur_locs[inst.dst.0 as usize];
+                        if dloc != Loc::None {
+                            let rloc = match TargetDesc::reg_class(inst.ty) {
+                                Some(RegClass::Gp) => Loc::Reg(PReg(target.gp_ret)),
+                                Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
+                                None => Loc::None,
+                            };
+                            if rloc != Loc::None {
+                                scratch.tmp_copies.push((dloc, rloc, inst.ty));
+                            }
+                        }
+                    }
+                    ii = scan;
+                    while ii < range.end {
+                        let rinst = func.insts[ii];
+                        if matches!(rinst.op, Op::Nop) {
+                            ii += 1;
+                            continue;
+                        }
+                        let Op::CallRet(idx) = rinst.op else {
+                            break;
+                        };
+                        if !scratch.fused_skip[ii] && rinst.dst != ValueId::NONE {
+                            let dloc = cur_locs[rinst.dst.0 as usize];
+                            if dloc != Loc::None {
+                                let rloc = match TargetDesc::reg_class(rinst.ty) {
+                                    Some(RegClass::Gp) => {
+                                        Loc::Reg(PReg(target.gp_rets[idx as usize]))
+                                    }
+                                    Some(RegClass::Fp) => {
+                                        Loc::Reg(PReg(target.fp_rets[idx as usize]))
+                                    }
+                                    None => Loc::None,
+                                };
+                                if rloc != Loc::None {
+                                    scratch.tmp_copies.push((dloc, rloc, rinst.ty));
+                                }
+                            }
+                        }
+                        ii += 1;
+                    }
+                    resolve_parallel_copies(
+                        &scratch.tmp_copies,
+                        PReg(S0.0),
+                        PReg(FS0.0),
+                        &mut scratch.resolved,
+                    );
+                    for &mv in &scratch.resolved {
+                        emit_arm64_move(mv.dst, mv.src, mv.ty, frame, cfg, buf);
+                    }
+                    continue;
+                }
             }
             emit_arm64_inst(
                 func,

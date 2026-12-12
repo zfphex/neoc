@@ -1668,23 +1668,26 @@ pub fn emit_x64_with_mode(
 
         let b = &func.blocks[bi];
         let range = b.insts_range();
-        for ii in range.clone() {
-            if fused_skip[ii] {
+        let mut ii = range.start;
+        while ii < range.end {
+            let cur_ii = ii;
+            ii += 1;
+            if fused_skip[cur_ii] {
                 continue;
             }
             if buf.inspect_enabled() {
                 let (sp, orig) = func
                     .inst_meta
-                    .get(ii)
+                    .get(cur_ii)
                     .copied()
                     .unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork));
-                buf.set_inspect_ctx(ii as u32, sp, orig);
+                buf.set_inspect_ctx(cur_ii as u32, sp, orig);
             }
-            if let Some((cc, ca, cb)) = fused_select_cmp[ii] {
-                if let Op::Select { a: sa, b: sb, .. } = func.insts[ii].op {
-                    let dst_loc = cur_alloc.loc(func.insts[ii].dst);
+            if let Some((cc, ca, cb)) = fused_select_cmp[cur_ii] {
+                if let Op::Select { a: sa, b: sb, .. } = func.insts[cur_ii].op {
+                    let dst_loc = cur_alloc.loc(func.insts[cur_ii].dst);
                     let cmp_64 = func.val_ty(ca).is_64();
-                    let sel_64 = matches!(func.insts[ii].ty, IrType::I64 | IrType::Ptr);
+                    let sel_64 = matches!(func.insts[cur_ii].ty, IrType::I64 | IrType::Ptr);
                     let rca = x64_load_gp(cur_alloc.loc(ca), XS0, cmp_64, frame, buf);
                     if let Some(c) =
                         const_ints[cb.0 as usize].filter(|&c| !cmp_64 || i32::try_from(c).is_ok())
@@ -1715,6 +1718,88 @@ pub fn emit_x64_with_mode(
                     continue;
                 }
             }
+            let inst = func.insts[cur_ii];
+            if matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. }) {
+                let mut scan = ii;
+                while scan < range.end && matches!(func.insts[scan].op, Op::Nop) {
+                    scan += 1;
+                }
+                if scan < range.end && matches!(func.insts[scan].op, Op::CallRet(_)) {
+                    let mut call_no_dst = inst;
+                    call_no_dst.dst = ValueId::NONE;
+                    emit_x64_inst(
+                        func,
+                        target,
+                        cur_alloc,
+                        frame,
+                        cfg,
+                        aot,
+                        call_no_dst,
+                        &const_ints,
+                        &vsplat_consts,
+                        &sib_addrs,
+                        &mut tmp_copies,
+                        &mut resolved,
+                        buf,
+                    );
+                    tmp_copies.clear();
+                    if inst.dst != ValueId::NONE {
+                        let dst_loc = cur_alloc.loc(inst.dst);
+                        if dst_loc != Loc::None {
+                            let ret_loc = match TargetDesc::reg_class(inst.ty) {
+                                Some(RegClass::Gp) => {
+                                    let r = Gpr(target.gp_ret);
+                                    match inst.ty {
+                                        IrType::I8 => X64Enc::new(buf).movzx_r8(r, r),
+                                        IrType::I16 => X64Enc::new(buf).movzx_r16(r, r),
+                                        _ => {}
+                                    }
+                                    Loc::Reg(PReg(target.gp_ret))
+                                }
+                                Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
+                                None => Loc::None,
+                            };
+                            if ret_loc != Loc::None {
+                                tmp_copies.push((dst_loc, ret_loc, inst.ty));
+                            }
+                        }
+                    }
+                    ii = scan;
+                    while ii < range.end {
+                        let rinst = func.insts[ii];
+                        if matches!(rinst.op, Op::Nop) {
+                            ii += 1;
+                            continue;
+                        }
+                        let Op::CallRet(idx) = rinst.op else {
+                            break;
+                        };
+                        if !fused_skip[ii] && rinst.dst != ValueId::NONE {
+                            let dloc = cur_alloc.loc(rinst.dst);
+                            if dloc != Loc::None {
+                                let rloc = match TargetDesc::reg_class(rinst.ty) {
+                                    Some(RegClass::Gp) => {
+                                        Loc::Reg(PReg(target.gp_rets[idx as usize]))
+                                    }
+                                    Some(RegClass::Fp) => {
+                                        Loc::Reg(PReg(target.fp_rets[idx as usize]))
+                                    }
+                                    None => Loc::None,
+                                };
+                                if rloc != Loc::None {
+                                    tmp_copies.push((dloc, rloc, rinst.ty));
+                                }
+                            }
+                        }
+                        ii += 1;
+                    }
+                    resolve_parallel_copies(&tmp_copies, PReg(XS0.0), PReg(XFS0.0), &mut resolved);
+                    for &mv in &resolved {
+                        emit_x64_move(mv.dst, mv.src, mv.ty, frame, cfg, buf);
+                    }
+                    continue;
+                }
+            }
             emit_x64_inst(
                 func,
                 target,
@@ -1722,7 +1807,7 @@ pub fn emit_x64_with_mode(
                 frame,
                 cfg,
                 aot,
-                func.insts[ii],
+                inst,
                 &const_ints,
                 &vsplat_consts,
                 &sib_addrs,
@@ -2446,7 +2531,11 @@ fn emit_x64_inst(
         Op::Trunc(a) => {
             let ra = x64_load_gp(alloc.loc(a), XS0, is_64, frame, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
-            X64Enc::new(buf).mov(is_64, rd, ra);
+            match inst.ty {
+                IrType::I8 => X64Enc::new(buf).movzx_r8(rd, ra),
+                IrType::I16 => X64Enc::new(buf).movzx_r16(rd, ra),
+                _ => X64Enc::new(buf).mov(is_64, rd, ra),
+            }
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::IntToFloat { src, signed } => {

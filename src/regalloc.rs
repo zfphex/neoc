@@ -242,15 +242,13 @@ pub struct RegAllocScratch {
     val_start: Vec<u32>,
     val_end: Vec<u32>,
     val_weight: Vec<u32>,
-    block_loop_depth: Vec<u8>,
+    val_def_lpos: Vec<u32>,
+    val_ext_block: Vec<u32>,
+    loop_forest: LoopForest,
     val_hint: Vec<Option<PReg>>,
     /// Coalescing peer: `peer[dst] = Some(src)` so `dst` inherits `src`'s assigned reg.
     val_peer: Vec<Option<ValueId>>,
     spill_ends: Vec<u32>,
-    live_in: Vec<u64>,
-    live_out: Vec<u64>,
-    use_bits: Vec<u64>,
-    def_bits: Vec<u64>,
     active: Vec<(u32, u32, PReg, ValueId)>, // (start, end, preg, val)
     has_gp: bool,
     has_fp: bool,
@@ -262,7 +260,6 @@ pub struct RegAllocScratch {
     slot_start: Vec<u32>,
     slot_end: Vec<u32>,
     slot_escaping: Vec<bool>,
-    slot_backedges: Vec<(u32, u32)>,
     slot_live: Vec<usize>,
     slot_active: Vec<(u32, u32, u32)>, // (end_pos, byte_start, byte_end)
     slot_conflicts: Vec<(u32, u32)>,
@@ -276,14 +273,12 @@ impl RegAllocScratch {
         self.val_start.clear();
         self.val_end.clear();
         self.val_weight.clear();
-        self.block_loop_depth.clear();
+        self.val_def_lpos.clear();
+        self.val_ext_block.clear();
+        self.loop_forest.clear();
         self.val_hint.clear();
         self.val_peer.clear();
         self.spill_ends.clear();
-        self.live_in.clear();
-        self.live_out.clear();
-        self.use_bits.clear();
-        self.def_bits.clear();
         self.active.clear();
         self.has_gp = false;
         self.has_fp = false;
@@ -293,7 +288,6 @@ impl RegAllocScratch {
         self.slot_start.clear();
         self.slot_end.clear();
         self.slot_escaping.clear();
-        self.slot_backedges.clear();
         self.slot_live.clear();
         self.slot_active.clear();
         self.slot_conflicts.clear();
@@ -353,7 +347,6 @@ fn compute_liveness(
 ) {
     let nblocks = func.blocks.len();
     let nvals = func.value_types.len();
-    let words = (nvals + 63) / 64;
 
     scratch.block_start.clear();
     scratch.block_end.clear();
@@ -364,24 +357,6 @@ fn compute_liveness(
     scratch.val_end.resize(nvals, 0);
     scratch.val_weight.clear();
     scratch.val_weight.resize(nvals, 0);
-    scratch.block_loop_depth.clear();
-    scratch.block_loop_depth.resize(nblocks, 0);
-    for (bi, b) in func.blocks.iter().enumerate() {
-        let targets: [Option<usize>; 2] = match b.term {
-            Term::Br { target, .. } => [Some(target.0 as usize), None],
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => [Some(then_bb.0 as usize), Some(else_bb.0 as usize)],
-            _ => [None, None],
-        };
-        for t in targets.into_iter().flatten() {
-            if t <= bi {
-                for lb in t..=bi {
-                    scratch.block_loop_depth[lb] = scratch.block_loop_depth[lb].saturating_add(1);
-                }
-            }
-        }
-    }
     scratch.val_hint.clear();
     scratch.val_hint.resize(nvals, None);
     scratch.val_peer.clear();
@@ -389,38 +364,44 @@ fn compute_liveness(
     scratch.slot_used_mask = 0;
     scratch.slot_used_valid = func.slots.len() <= 64;
 
-    let multi_block = nblocks > 1;
-    if multi_block {
-        scratch.live_in.clear();
-        scratch.live_in.resize(nblocks * words, 0);
-        scratch.live_out.clear();
-        scratch.live_out.resize(nblocks * words, 0);
-        scratch.use_bits.clear();
-        scratch.use_bits.resize(nblocks * words, 0);
-        scratch.def_bits.clear();
-        scratch.def_bits.resize(nblocks * words, 0);
+    if nblocks == 0 {
+        return;
     }
 
-    let set_bit = |bits: &mut [u64], bi: usize, v: ValueId| {
-        let vi = v.0 as usize;
-        bits[bi * words + (vi >> 6)] |= 1u64 << (vi & 63);
-    };
-    let has_bit = |bits: &[u64], bi: usize, v: ValueId| -> bool {
-        let vi = v.0 as usize;
-        (bits[bi * words + (vi >> 6)] & (1u64 << (vi & 63))) != 0
-    };
+    // Build Wei et al. loop forest and loop-grouped RPO layout (O(B), zero bitsets).
+    scratch.loop_forest.analyze(func);
+    let has_loops = scratch.loop_forest.loops.len() > 1;
+    if has_loops {
+        scratch.val_def_lpos.clear();
+        scratch.val_def_lpos.resize(nvals, u32::MAX);
+        scratch.val_ext_block.clear();
+        scratch.val_ext_block.resize(nvals, u32::MAX);
+    }
 
-    // Assign monotonic program points and build per-block use/def sets + hints.
+    // Single O(B + I) pass in loop-grouped RPO layout order:
+    // - assigns monotonic program points so every loop occupies a contiguous interval
+    // - records def/use endpoints, call positions, register hints, and loop-weighted spill priority
+    // - for any use inside a loop of a value defined outside that loop, extends the value's
+    //   end to the end of the outermost loop containing the use but not the definition (Kohn et al.).
     let mut pos = 0u32;
-    let mut has_backedge = false;
-    for (bi, b) in func.blocks.iter().enumerate() {
+    let layout = &scratch.loop_forest.layout;
+    let layout_loop = &scratch.loop_forest.layout_loop;
+    let block_depth = &scratch.loop_forest.block_depth;
+    let loops = &scratch.loop_forest.loops;
+
+    for li in 0..layout.len() {
+        let bi = layout[li] as usize;
+        let b = &func.blocks[bi];
+        let u_loop = layout_loop[li];
         scratch.block_start.push(pos);
+
         for (pi, &pv) in func.block_params[b.params_range()].iter().enumerate() {
-            if multi_block {
-                set_bit(&mut scratch.def_bits, bi, pv);
+            let pvi = pv.0 as usize;
+            scratch.val_start[pvi] = scratch.val_start[pvi].min(pos);
+            scratch.val_end[pvi] = scratch.val_end[pvi].max(pos);
+            if has_loops {
+                scratch.val_def_lpos[pvi] = li as u32;
             }
-            scratch.val_start[pv.0 as usize] = scratch.val_start[pv.0 as usize].min(pos);
-            scratch.val_end[pv.0 as usize] = scratch.val_end[pv.0 as usize].max(pos);
             if bi == 0 && cfg.reg_hints {
                 let ty = func.val_ty(pv);
                 let hint = match TargetDesc::reg_class(ty) {
@@ -428,24 +409,43 @@ fn compute_liveness(
                     Some(RegClass::Fp) => target.fp_args.get(pi).copied().map(PReg),
                     None => None,
                 };
-                scratch.val_hint[pv.0 as usize] = hint;
+                scratch.val_hint[pvi] = hint;
             }
         }
         pos += 2;
 
-        let blk_w = 1u32 << ((scratch.block_loop_depth[bi].min(3) as u32) * 3);
+        let blk_w = 1u32 << ((block_depth[bi].min(3) as u32) * 3);
         for inst in &func.insts[b.insts_range()] {
             if matches!(inst.op, Op::Nop) {
                 continue;
             }
             let cur_pos = pos;
             func.for_each_op_use(inst.op, |u| {
-                if multi_block && !has_bit(&scratch.def_bits, bi, u) {
-                    set_bit(&mut scratch.use_bits, bi, u);
+                let ui = u.0 as usize;
+                if cur_pos > scratch.val_end[ui] {
+                    scratch.val_end[ui] = cur_pos;
                 }
-                scratch.val_end[u.0 as usize] = scratch.val_end[u.0 as usize].max(cur_pos);
-                scratch.val_weight[u.0 as usize] =
-                    scratch.val_weight[u.0 as usize].saturating_add(blk_w);
+                scratch.val_weight[ui] = scratch.val_weight[ui].saturating_add(blk_w);
+                if u_loop != 0 {
+                    let d = scratch.val_def_lpos[ui];
+                    let mut lp = u_loop;
+                    let mut outer = 0u32;
+                    while lp != 0 {
+                        let linfo = loops[lp as usize];
+                        if linfo.contains_lpos(d) {
+                            break;
+                        }
+                        outer = lp;
+                        lp = linfo.parent;
+                    }
+                    if outer != 0 {
+                        let end_li = loops[outer as usize].end - 1;
+                        let cur_ext = scratch.val_ext_block[ui];
+                        if cur_ext == u32::MAX || end_li > cur_ext {
+                            scratch.val_ext_block[ui] = end_li;
+                        }
+                    }
+                }
             });
             if let Op::Call { args, .. }
             | Op::CallIndirect { args, .. }
@@ -511,30 +511,37 @@ fn compute_liveness(
             }
             if inst.dst != ValueId::NONE {
                 let dpos = cur_pos + 1;
-                if multi_block {
-                    set_bit(&mut scratch.def_bits, bi, inst.dst);
+                let di = inst.dst.0 as usize;
+                scratch.val_start[di] = scratch.val_start[di].min(dpos);
+                scratch.val_end[di] = scratch.val_end[di].max(dpos);
+                if has_loops {
+                    scratch.val_def_lpos[di] = li as u32;
                 }
-                scratch.val_start[inst.dst.0 as usize] =
-                    scratch.val_start[inst.dst.0 as usize].min(dpos);
-                scratch.val_end[inst.dst.0 as usize] =
-                    scratch.val_end[inst.dst.0 as usize].max(dpos);
                 if let Op::SlotAddr(sid) = inst.op {
                     if sid.0 < 64 {
                         scratch.slot_used_mask |= 1u64 << sid.0;
                     }
                 }
-                if cfg.reg_hints
-                    && matches!(
-                        inst.op,
-                        Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. }
-                    )
-                {
-                    let r = match TargetDesc::reg_class(inst.ty) {
-                        Some(RegClass::Gp) => Some(PReg(target.gp_ret)),
-                        Some(RegClass::Fp) => Some(PReg(target.fp_ret)),
-                        None => None,
-                    };
-                    scratch.val_hint[inst.dst.0 as usize] = r;
+                if cfg.reg_hints {
+                    match inst.op {
+                        Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. } => {
+                            let r = match TargetDesc::reg_class(inst.ty) {
+                                Some(RegClass::Gp) => Some(PReg(target.gp_ret)),
+                                Some(RegClass::Fp) => Some(PReg(target.fp_ret)),
+                                None => None,
+                            };
+                            scratch.val_hint[di] = r;
+                        }
+                        Op::CallRet(idx) => {
+                            let r = match TargetDesc::reg_class(inst.ty) {
+                                Some(RegClass::Gp) => target.gp_rets.get(idx as usize).copied().map(PReg),
+                                Some(RegClass::Fp) => target.fp_rets.get(idx as usize).copied().map(PReg),
+                                None => None,
+                            };
+                            scratch.val_hint[di] = r;
+                        }
+                        _ => {}
+                    }
                 }
             }
             pos += 2;
@@ -542,10 +549,30 @@ fn compute_liveness(
 
         let end_pos = pos;
         func.for_each_term_use(b.term, |u| {
-            if multi_block && !has_bit(&scratch.def_bits, bi, u) {
-                set_bit(&mut scratch.use_bits, bi, u);
+            let ui = u.0 as usize;
+            if end_pos > scratch.val_end[ui] {
+                scratch.val_end[ui] = end_pos;
             }
-            scratch.val_end[u.0 as usize] = scratch.val_end[u.0 as usize].max(end_pos);
+            if u_loop != 0 {
+                let d = scratch.val_def_lpos[ui];
+                let mut lp = u_loop;
+                let mut outer = 0u32;
+                while lp != 0 {
+                    let linfo = loops[lp as usize];
+                    if linfo.contains_lpos(d) {
+                        break;
+                    }
+                    outer = lp;
+                    lp = linfo.parent;
+                }
+                if outer != 0 {
+                    let end_li = loops[outer as usize].end - 1;
+                    let cur_ext = scratch.val_ext_block[ui];
+                    if cur_ext == u32::MAX || end_li > cur_ext {
+                        scratch.val_ext_block[ui] = end_li;
+                    }
+                }
+            }
         });
         if cfg.reg_hints {
             match b.term {
@@ -581,143 +608,8 @@ fn compute_liveness(
                 _ => {}
             }
         }
-        match b.term {
-            Term::Br { target, .. } => {
-                if (target.0 as usize) <= bi {
-                    has_backedge = true;
-                }
-            }
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => {
-                if (then_bb.0 as usize) <= bi || (else_bb.0 as usize) <= bi {
-                    has_backedge = true;
-                }
-            }
-            _ => {}
-        }
         scratch.block_end.push(end_pos);
         pos += 2;
-    }
-
-    // Fixed-point backward liveness over bitsets (skip completely for 1-block functions,
-    // and run a single exact backward pass for acyclic CFGs with no backedges!).
-    // Note: block parameters are in `def_bits[s]` and never in `use_bits[s]`, so they are
-    // already absent from `live_in[s]` without per-iteration clearing.
-    if multi_block {
-        if !has_backedge {
-            for bi in (0..nblocks).rev() {
-                let base = bi * words;
-                match func.blocks[bi].term {
-                    Term::Br { target, .. } => {
-                        let tbase = (target.0 as usize) * words;
-                        for w in 0..words {
-                            let new_out = scratch.live_in[tbase + w];
-                            let idx = base + w;
-                            scratch.live_out[idx] = new_out;
-                            scratch.live_in[idx] =
-                                scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
-                        }
-                    }
-                    Term::BrIf {
-                        then_bb, else_bb, ..
-                    } => {
-                        let tbase = (then_bb.0 as usize) * words;
-                        let ebase = (else_bb.0 as usize) * words;
-                        for w in 0..words {
-                            let new_out = scratch.live_in[tbase + w] | scratch.live_in[ebase + w];
-                            let idx = base + w;
-                            scratch.live_out[idx] = new_out;
-                            scratch.live_in[idx] =
-                                scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
-                        }
-                    }
-                    _ => {
-                        for w in 0..words {
-                            let idx = base + w;
-                            scratch.live_in[idx] = scratch.use_bits[idx];
-                        }
-                    }
-                }
-            }
-        } else {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for bi in (0..nblocks).rev() {
-                    let base = bi * words;
-                    match func.blocks[bi].term {
-                        Term::Br { target, .. } => {
-                            let tbase = (target.0 as usize) * words;
-                            for w in 0..words {
-                                let new_out = scratch.live_in[tbase + w];
-                                let idx = base + w;
-                                let new_in =
-                                    scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
-                                if new_out != scratch.live_out[idx] || new_in != scratch.live_in[idx]
-                                {
-                                    scratch.live_out[idx] = new_out;
-                                    scratch.live_in[idx] = new_in;
-                                    changed = true;
-                                }
-                            }
-                        }
-                        Term::BrIf {
-                            then_bb, else_bb, ..
-                        } => {
-                            let tbase = (then_bb.0 as usize) * words;
-                            let ebase = (else_bb.0 as usize) * words;
-                            for w in 0..words {
-                                let new_out =
-                                    scratch.live_in[tbase + w] | scratch.live_in[ebase + w];
-                                let idx = base + w;
-                                let new_in =
-                                    scratch.use_bits[idx] | (new_out & !scratch.def_bits[idx]);
-                                if new_out != scratch.live_out[idx] || new_in != scratch.live_in[idx]
-                                {
-                                    scratch.live_out[idx] = new_out;
-                                    scratch.live_in[idx] = new_in;
-                                    changed = true;
-                                }
-                            }
-                        }
-                        _ => {
-                            for w in 0..words {
-                                let idx = base + w;
-                                let new_in = scratch.use_bits[idx];
-                                if new_in != scratch.live_in[idx] {
-                                    scratch.live_in[idx] = new_in;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Extend every value's `[start, end]` across all blocks where it is live-in or live-out.
-        for bi in 0..nblocks {
-            let bs = scratch.block_start[bi];
-            let be = scratch.block_end[bi];
-            let base = bi * words;
-            for w in 0..words {
-                let in_w = scratch.live_in[base + w];
-                let out_w = scratch.live_out[base + w];
-                let mut both = in_w | out_w;
-                while both != 0 {
-                    let tz = both.trailing_zeros() as usize;
-                    let bit = 1u64 << tz;
-                    both &= both - 1;
-                    let vi = (w << 6) + tz;
-                    if vi < nvals {
-                        scratch.val_start[vi] = scratch.val_start[vi].min(bs);
-                        let ext = if (out_w & bit) != 0 { be } else { bs };
-                        scratch.val_end[vi] = scratch.val_end[vi].max(ext);
-                    }
-                }
-            }
-        }
     }
 
     // Build final live interval list.
@@ -738,7 +630,14 @@ fn compute_liveness(
         if start == u32::MAX {
             continue;
         }
-        let end = scratch.val_end[vi].max(start + 1);
+        let mut end = scratch.val_end[vi];
+        if has_loops {
+            let eb = scratch.val_ext_block[vi];
+            if eb != u32::MAX {
+                end = end.max(scratch.block_end[eb as usize]);
+            }
+        }
+        let end = end.max(start + 1);
         let Some(cls) = TargetDesc::reg_class(ty) else {
             continue;
         };
@@ -1404,6 +1303,7 @@ fn layout_stack_slots(
     scratch.slot_end.resize(nslots, 0);
     scratch.slot_escaping.clear();
     scratch.slot_escaping.resize(nslots, false);
+    scratch.loop_forest.analyze(func);
     scratch.block_start.clear();
     scratch.block_start.resize(nblocks, 0);
     scratch.block_end.clear();
@@ -1415,10 +1315,13 @@ fn layout_stack_slots(
     let slot_escaping = &mut scratch.slot_escaping;
     let block_start = &mut scratch.block_start;
     let block_end = &mut scratch.block_end;
+    let layout = &scratch.loop_forest.layout;
 
     let mut pos = 0u32;
-    for (bi, b) in func.blocks.iter().enumerate() {
-        block_start[bi] = pos;
+    for li in 0..layout.len() {
+        let bi = layout[li] as usize;
+        let b = &func.blocks[bi];
+        block_start[li] = pos;
         for inst in &func.insts[b.insts_range()] {
             if matches!(inst.op, Op::Nop) {
                 continue;
@@ -1530,7 +1433,7 @@ fn layout_stack_slots(
         }
         let tp = pos;
         pos += 1;
-        block_end[bi] = tp;
+        block_end[li] = tp;
         // Any slot address passed through a terminator (block arg or return) is conservatively escaping.
         func.for_each_term_use(b.term, |u| {
             let s = val_slot[u.0 as usize];
@@ -1548,39 +1451,17 @@ fn layout_stack_slots(
     }
     let total_pos = pos;
 
-    // Collect loop backedges `(hdr_start_pos, backedge_end_pos)` and extend slots live across headers.
-    scratch.slot_backedges.clear();
-    for (bi, b) in func.blocks.iter().enumerate() {
-        let mut check = |t: BlockId| {
-            let ti = t.0 as usize;
-            if ti <= bi && ti < nblocks {
-                scratch.slot_backedges.push((block_start[ti], block_end[bi]));
-            }
-        };
-        match b.term {
-            Term::Br { target, .. } => check(target),
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => {
-                check(then_bb);
-                check(else_bb);
-            }
-            _ => {}
-        }
-    }
-    if !scratch.slot_backedges.is_empty() {
-        let mut changed = true;
-        while changed {
-            changed = false;
+    // Extend slots live across loop headers using the exact loop forest (innermost-to-outermost).
+    if scratch.loop_forest.loops.len() > 1 {
+        for lp in scratch.loop_forest.loops[1..].iter().rev() {
+            let hdr_p = block_start[lp.begin as usize];
+            let back_p = block_end[(lp.end - 1) as usize];
             for s in 0..nslots {
                 if slot_start[s] == u32::MAX || slot_escaping[s] {
                     continue;
                 }
-                for &(hdr_p, back_p) in &scratch.slot_backedges {
-                    if slot_start[s] < hdr_p && slot_end[s] >= hdr_p && slot_end[s] < back_p {
-                        slot_end[s] = back_p;
-                        changed = true;
-                    }
+                if slot_start[s] < hdr_p && slot_end[s] >= hdr_p && slot_end[s] < back_p {
+                    slot_end[s] = back_p;
                 }
             }
         }
@@ -2030,5 +1911,146 @@ mod tests {
         }
         assert_eq!(regs[0], 20);
         assert_eq!(regs[1], 10);
+    }
+
+    #[test]
+    fn loop_forest_reordered_nested_and_irreducible() {
+        // 1. Reordered loop: entry=bb0 -> pre=bb1 -> hdr=bb3 -> body=bb2 -> hdr=bb3; hdr -> exit=bb4.
+        //    Notice `hdr (3) > body (2)` and `pre (1) != hdr - 1 (2)`.
+        let mut func = IrFunc::new();
+        func.param_types.push(IrType::I64);
+        func.ret_types.push(IrType::F64);
+        let bb0 = func.create_block(&[IrType::I64]);
+        let bb1 = func.create_block(&[]);
+        let bb2 = func.create_block(&[]);
+        let bb3 = func.create_block(&[IrType::I64, IrType::F64]);
+        let bb4 = func.create_block(&[IrType::F64]);
+
+        let n = func.block_param(bb0, 0);
+        func.begin_block(bb0);
+        let c0 = func.push_inst(bb0, IrType::I64, Op::ConstInt(0));
+        let f0 = func.push_inst(bb0, IrType::F64, Op::ConstFloat(0));
+        func.set_term(bb0, Term::Br { target: bb1, args: ArgRange::EMPTY });
+
+        func.begin_block(bb1);
+        let a_init = func.push_args(&[c0, f0]);
+        func.set_term(bb1, Term::Br { target: bb3, args: a_init });
+
+        // Body (bb2) has a loop-invariant non-zero ConstFloat and backedge to bb3.
+        let iv = func.block_param(bb3, 0);
+        let acc = func.block_param(bb3, 1);
+        func.begin_block(bb2);
+        let inv_f = func.push_inst(bb2, IrType::F64, Op::ConstFloat(1.5f64.to_bits()));
+        let acc2 = func.push_inst(bb2, IrType::F64, Op::FAdd(acc, inv_f));
+        let c1 = func.push_inst(bb2, IrType::I64, Op::ConstInt(1));
+        let iv2 = func.push_inst(bb2, IrType::I64, Op::Add(iv, c1));
+        let a_back = func.push_args(&[iv2, acc2]);
+        func.set_term(bb2, Term::Br { target: bb3, args: a_back });
+
+        // Header (bb3) branches to body (bb2) or exit (bb4).
+        func.begin_block(bb3);
+        let cond = func.push_inst(bb3, IrType::I8, Op::ICmp(ICmpCond::Slt, iv, n));
+        let a_exit = func.push_args(&[acc]);
+        func.set_term(
+            bb3,
+            Term::BrIf {
+                cond,
+                then_bb: bb2,
+                then_args: ArgRange::EMPTY,
+                else_bb: bb4,
+                else_args: a_exit,
+            },
+        );
+
+        let ret_v = func.block_param(bb4, 0);
+        func.begin_block(bb4);
+        let a_ret = func.push_args(&[ret_v]);
+        func.set_term(bb4, Term::Ret(a_ret));
+
+        verify_ir(&func).unwrap();
+
+        let mut lf = LoopForest::default();
+        lf.analyze(&func);
+        assert_eq!(lf.loops.len(), 2);
+        assert_eq!(lf.loops[1].header, 3);
+        assert!(!lf.loops[1].irreducible);
+        assert_eq!(lf.loops[1].end - lf.loops[1].begin, 2);
+        assert_eq!(lf.block_depth, vec![0, 0, 1, 1, 0]);
+        assert!(lf.loops[1].contains_lpos(lf.block_lpos[3]));
+        assert!(lf.loops[1].contains_lpos(lf.block_lpos[2]));
+        assert!(!lf.loops[1].contains_lpos(lf.block_lpos[4]));
+
+        // LICM must hoist `inv_f` into `bb1` even though `pre (1) != hdr - 1 (2)` and `hdr > body`.
+        let mut opt_scratch = crate::opt::OptScratch::new();
+        let cfg = OptConfig {
+            licm: true,
+            ..OptConfig::none()
+        };
+        crate::opt::run_ir_opts(&mut func, &cfg, &mut opt_scratch);
+        assert!(
+            func.insts[func.blocks[1].insts_range()]
+                .iter()
+                .any(|i| matches!(i.op, Op::ConstFloat(bits) if bits == 1.5f64.to_bits())),
+            "LICM should hoist ConstFloat into non-adjacent preheader bb1"
+        );
+
+        // Liveness must extend `n` (defined in bb0, used in header bb3) through the entire loop [bb3, bb2].
+        let target = TargetDesc::for_arch(TargetArch::X86_64);
+        let mut ra_scratch = RegAllocScratch::default();
+        let mut alloc = RegAllocation::default();
+        allocate_regs(&func, &target, &OptConfig::default(), &mut ra_scratch, &mut alloc);
+        let n_iv = alloc.intervals.iter().find(|iv| iv.val == n).unwrap();
+        let body_lpos = ra_scratch.loop_forest.block_lpos[2] as usize;
+        assert!(
+            n_iv.end >= ra_scratch.block_end[body_lpos],
+            "loop-invariant `n` must stay live through loop latch bb2"
+        );
+
+        // 2. Irreducible CFG: bb0 -> {bb1, bb2}, bb1 <-> bb2, bb2 -> bb3.
+        let mut irr = IrFunc::new();
+        irr.param_types.push(IrType::I64);
+        irr.ret_types.push(IrType::I64);
+        let e0 = irr.create_block(&[IrType::I64]);
+        let h1 = irr.create_block(&[]);
+        let h2 = irr.create_block(&[]);
+        let ex = irr.create_block(&[]);
+
+        let p = irr.block_param(e0, 0);
+        irr.begin_block(e0);
+        let z = irr.push_inst(e0, IrType::I64, Op::ConstInt(0));
+        let c = irr.push_inst(e0, IrType::I8, Op::ICmp(ICmpCond::Eq, p, z));
+        irr.set_term(
+            e0,
+            Term::BrIf {
+                cond: c,
+                then_bb: h1,
+                then_args: ArgRange::EMPTY,
+                else_bb: h2,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        irr.begin_block(h1);
+        irr.set_term(h1, Term::Br { target: h2, args: ArgRange::EMPTY });
+        irr.begin_block(h2);
+        let c2 = irr.push_inst(h2, IrType::I8, Op::ICmp(ICmpCond::Sgt, p, z));
+        irr.set_term(
+            h2,
+            Term::BrIf {
+                cond: c2,
+                then_bb: h1,
+                then_args: ArgRange::EMPTY,
+                else_bb: ex,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        irr.begin_block(ex);
+        let ra = irr.push_args(&[p]);
+        irr.set_term(ex, Term::Ret(ra));
+
+        verify_ir(&irr).unwrap();
+        lf.analyze(&irr);
+        assert_eq!(lf.loops.len(), 2);
+        assert!(lf.loops[1].irreducible);
+        allocate_regs(&irr, &target, &OptConfig::default(), &mut ra_scratch, &mut alloc);
     }
 }

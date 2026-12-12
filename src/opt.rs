@@ -57,6 +57,9 @@ pub struct OptScratch {
     sroa_fields: Vec<[(i32, IrType, bool); 4]>,
     sroa_nfields: Vec<u8>,
     sroa_cur_val: Vec<[ValueId; 4]>,
+    loop_forest: LoopForest,
+    hdr_edge_head: Vec<u32>,
+    hdr_edges: Vec<(u32, ArgRange, u32)>,
     licm_min_pred: Vec<u32>,
     licm_max_pred: Vec<u32>,
     licm_in_loop: Vec<u32>,
@@ -84,6 +87,9 @@ impl Default for OptScratch {
             sroa_fields: Vec::new(),
             sroa_nfields: Vec::new(),
             sroa_cur_val: Vec::new(),
+            loop_forest: LoopForest::default(),
+            hdr_edge_head: Vec::new(),
+            hdr_edges: Vec::new(),
             licm_min_pred: Vec::new(),
             licm_max_pred: Vec::new(),
             licm_in_loop: Vec::new(),
@@ -143,10 +149,14 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
         }
     }
     if cfg.licm && func.blocks.len() >= 3 {
-        cfg_simplified |= pass_loop_bce(func, scratch);
-        debug_verify(func, "loop_bce");
-        pass_licm(func, scratch);
-        debug_verify(func, "licm");
+        scratch.loop_forest.analyze(func);
+        if scratch.loop_forest.loops.len() > 1 {
+            build_header_pred_edges(func, scratch);
+            cfg_simplified |= pass_loop_bce(func, scratch);
+            debug_verify(func, "loop_bce");
+            pass_licm(func, scratch);
+            debug_verify(func, "licm");
+        }
     }
     if cfg.tail_call {
         pass_tail_call(func);
@@ -162,13 +172,54 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
     }
 }
 
+/// Builds a flat CSR-style list of incoming edges for every loop header (O(B), zero allocs).
+fn build_header_pred_edges(func: &IrFunc, scratch: &mut OptScratch) {
+    let nblocks = func.blocks.len();
+    scratch.hdr_edge_head.clear();
+    scratch.hdr_edge_head.resize(nblocks, u32::MAX);
+    scratch.hdr_edges.clear();
+    let num_reach = scratch.loop_forest.num_reachable;
+    for li in 0..num_reach {
+        let pi = scratch.loop_forest.layout[li];
+        let term = func.blocks[pi as usize].term;
+        let edges: [(BlockId, ArgRange); 2] = match term {
+            Term::Br { target, args } => [(target, args), (BlockId(u32::MAX), ArgRange::EMPTY)],
+            Term::BrIf {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => [(then_bb, then_args), (else_bb, else_args)],
+            _ => continue,
+        };
+        for (target, args) in edges {
+            let ti = target.0 as usize;
+            if ti >= nblocks {
+                continue;
+            }
+            let tlpos = scratch.loop_forest.block_lpos[ti] as usize;
+            if tlpos >= num_reach {
+                continue;
+            }
+            let tlp = scratch.loop_forest.layout_loop[tlpos] as usize;
+            if tlp != 0 && scratch.loop_forest.loops[tlp].header == target.0 {
+                let idx = scratch.hdr_edges.len() as u32;
+                let prev = scratch.hdr_edge_head[ti];
+                scratch.hdr_edges.push((pi, args, prev));
+                scratch.hdr_edge_head[ti] = idx;
+            }
+        }
+    }
+}
+
 /// Semantics-preserving loop induction-variable bounds-check elimination (O(N)).
 /// For canonical `loop iv in c..end` (c >= 0, step +1), elides `ICmp(Ult, iv, bound)`
 /// when `bound` is provably >= `end`.
 fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
     let nblocks = func.blocks.len();
     let nvals = func.value_types.len();
-    if nblocks < 3 || nvals == 0 {
+    if nblocks < 3 || nvals == 0 || scratch.loop_forest.loops.len() <= 1 {
         return false;
     }
     let mut cfg_simplified = false;
@@ -182,36 +233,6 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         }
     }
 
-    // Compute min/max predecessor block index per block (for single-entry loop check).
-    scratch.licm_min_pred.clear();
-    scratch.licm_min_pred.resize(nblocks, u32::MAX);
-    scratch.licm_max_pred.clear();
-    scratch.licm_max_pred.resize(nblocks, 0);
-    for (pi, b) in func.blocks.iter().enumerate() {
-        let p = pi as u32;
-        let mut mark = |succ: BlockId| {
-            let s = succ.0 as usize;
-            if s < nblocks {
-                if p < scratch.licm_min_pred[s] {
-                    scratch.licm_min_pred[s] = p;
-                }
-                if p > scratch.licm_max_pred[s] {
-                    scratch.licm_max_pred[s] = p;
-                }
-            }
-        };
-        match b.term {
-            Term::Br { target, .. } => mark(target),
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => {
-                mark(then_bb);
-                mark(else_bb);
-            }
-            _ => {}
-        }
-    }
-
     let op_of = |v: ValueId, val_def: &[u32], insts: &[Inst]| -> Option<Op> {
         let idx = *val_def.get(v.0 as usize)?;
         if idx == u32::MAX {
@@ -221,19 +242,35 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         }
     };
 
-    for hdr in 1..nblocks {
+    let nloops = scratch.loop_forest.loops.len();
+    for lp_idx in 1..nloops {
+        let lp = scratch.loop_forest.loops[lp_idx];
+        if lp.irreducible {
+            continue;
+        }
+        let hdr = lp.header as usize;
         if func.blocks[hdr].params_len == 0 {
             continue;
         }
         let iv = func.block_param(BlockId(hdr as u32), 0);
         let Term::BrIf {
-            cond, then_bb, ..
+            cond,
+            then_bb,
+            else_bb,
+            ..
         } = func.blocks[hdr].term
         else {
             continue;
         };
-        let body_start = then_bb.0 as usize;
-        if body_start <= hdr || body_start >= nblocks {
+        let then_i = then_bb.0 as usize;
+        let else_i = else_bb.0 as usize;
+        if then_i >= nblocks || else_i >= nblocks || then_i == hdr {
+            continue;
+        }
+        let then_lpos = scratch.loop_forest.block_lpos[then_i];
+        let else_lpos = scratch.loop_forest.block_lpos[else_i];
+        // `then_bb` must be the sole loop-body entry from `hdr`, and `else_bb` must exit `lp`.
+        if !lp.contains_lpos(then_lpos) || lp.contains_lpos(else_lpos) {
             continue;
         }
         let Some(Op::ICmp(cmp_cond, lhs, end_v)) = op_of(cond, &scratch.val_slot, &func.insts)
@@ -244,98 +281,55 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
             continue;
         }
 
-        let min_p = scratch.licm_min_pred[hdr];
-        let max_p = scratch.licm_max_pred[hdr] as usize;
-        if min_p == u32::MAX || (min_p as usize) >= hdr || max_p < body_start {
-            continue;
-        }
-        // Validate every edge into `hdr` (all predecessors lie in min_p..=max_p):
-        // - entry edges (p < hdr) pass ConstInt(c >= 0)
-        // - backedges (p >= hdr) pass Add/SAddTrap/UAddTrap(iv, ConstInt(1))
+        // Validate every reachable edge into `hdr`:
+        // - entry edges (from outside `lp`) pass ConstInt(c >= 0)
+        // - backedges (from inside `lp`) pass Add/SAddTrap/UAddTrap(iv, ConstInt(1))
         let mut has_entry = false;
-        let mut max_back = 0usize;
+        let mut has_backedge = false;
         let mut valid_iv = true;
-        for pi in (min_p as usize)..=max_p {
-            let b = &func.blocks[pi];
-            let mut check_edge = |target: BlockId, args: ArgRange| {
-                if target.0 as usize != hdr || !valid_iv {
-                    return;
-                }
-                if args.len == 0 {
-                    valid_iv = false;
-                    return;
-                }
-                let arg0 = func.args[args.start as usize];
-                if pi < hdr {
-                    has_entry = true;
-                    match op_of(arg0, &scratch.val_slot, &func.insts) {
-                        Some(Op::ConstInt(c)) if c >= 0 => {}
-                        _ => valid_iv = false,
+        let mut ei = scratch.hdr_edge_head[hdr];
+        while ei != u32::MAX {
+            let (pi, args, next) = scratch.hdr_edges[ei as usize];
+            ei = next;
+            if args.len == 0 {
+                valid_iv = false;
+                break;
+            }
+            let arg0 = func.args[args.start as usize];
+            let p_lpos = scratch.loop_forest.block_lpos[pi as usize];
+            if !lp.contains_lpos(p_lpos) {
+                has_entry = true;
+                match op_of(arg0, &scratch.val_slot, &func.insts) {
+                    Some(Op::ConstInt(c)) if c >= 0 => {}
+                    _ => {
+                        valid_iv = false;
+                        break;
                     }
-                } else {
-                    if pi > max_back {
-                        max_back = pi;
-                    }
-                    let ok = match op_of(arg0, &scratch.val_slot, &func.insts) {
-                        Some(
-                            Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b),
-                        ) => {
-                            (a == iv
+                }
+            } else {
+                has_backedge = true;
+                let ok = match op_of(arg0, &scratch.val_slot, &func.insts) {
+                    Some(Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b)) => {
+                        (a == iv
+                            && matches!(
+                                op_of(b, &scratch.val_slot, &func.insts),
+                                Some(Op::ConstInt(1))
+                            ))
+                            || (b == iv
                                 && matches!(
-                                    op_of(b, &scratch.val_slot, &func.insts),
+                                    op_of(a, &scratch.val_slot, &func.insts),
                                     Some(Op::ConstInt(1))
                                 ))
-                                || (b == iv
-                                    && matches!(
-                                        op_of(a, &scratch.val_slot, &func.insts),
-                                        Some(Op::ConstInt(1))
-                                    ))
-                        }
-                        _ => false,
-                    };
-                    if !ok {
-                        valid_iv = false;
                     }
+                    _ => false,
+                };
+                if !ok {
+                    valid_iv = false;
+                    break;
                 }
-            };
-            match b.term {
-                Term::Br { target, args } => check_edge(target, args),
-                Term::BrIf {
-                    then_bb,
-                    then_args,
-                    else_bb,
-                    else_args,
-                    ..
-                } => {
-                    check_edge(then_bb, then_args);
-                    check_edge(else_bb, else_args);
-                }
-                _ => {}
-            }
-            if !valid_iv {
-                break;
             }
         }
-        if !valid_iv || !has_entry || max_back < body_start {
-            continue;
-        }
-
-        // Single-entry loop region check: every non-trap block in body_start..=max_back must only be entered from hdr..=max_back.
-        // Shared `Term::Unreachable` trap blocks (e.g. `bounds_trap_bb`) cannot jump back into the loop, so ignore them.
-        let mut single_entry = true;
-        for bi in body_start..=max_back {
-            if matches!(func.blocks[bi].term, Term::Unreachable) {
-                continue;
-            }
-            if scratch.licm_min_pred[bi] != u32::MAX
-                && ((scratch.licm_min_pred[bi] as usize) < hdr
-                    || (scratch.licm_max_pred[bi] as usize) > max_back)
-            {
-                single_entry = false;
-                break;
-            }
-        }
-        if !single_entry {
+        if !valid_iv || !has_entry || !has_backedge {
             continue;
         }
 
@@ -436,15 +430,13 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
             }
         }
 
-        // Single fused scan over `hdr..=max_back`:
+        // Single fused scan over all blocks in `lp`:
         // - checks call/store invariance for all candidate `raw_end_loads` simultaneously via bitmask
-        // - elides `SAddTrap(iv, 1)` / `UAddTrap(iv, 1)` in `body_start..=max_back` (since `0 <= iv < end_v`)
+        // - elides `SAddTrap(iv, 1)` / `UAddTrap(iv, 1)` in body blocks (since `0 <= iv < end_v`)
         let mut alive_loads: u8 = ((1u16 << raw_loads_len) - 1) as u8;
-        for bi in hdr..=max_back {
-            if matches!(func.blocks[bi].term, Term::Unreachable) {
-                continue;
-            }
-            let in_body = bi >= body_start;
+        for li in lp.begin as usize..lp.end as usize {
+            let bi = scratch.loop_forest.layout[li] as usize;
+            let in_body = bi != hdr;
             let range = func.blocks[bi].insts_range();
             for ii in range {
                 let op = func.insts[ii].op;
@@ -588,8 +580,9 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         };
 
         // 2. Elide proven-in-bounds `ICmp(Ult, iv_ext, bound)` and 1-element slice
-        //    `And(ICmp(Ule, iv_ext, iv_ext+1), ICmp(Ule, iv_ext+1, bound))` checks in `body_start..=max_back`.
-        for bi in body_start..=max_back {
+        //    `And(ICmp(Ule, iv_ext, iv_ext+1), ICmp(Ule, iv_ext+1, bound))` checks in loop body blocks.
+        for li in (lp.begin as usize + 1)..lp.end as usize {
+            let bi = scratch.loop_forest.layout[li] as usize;
             let Term::BrIf {
                 cond: bcond,
                 then_bb: bok,
@@ -946,29 +939,9 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
     const MAX_HOISTED_SPLATS: usize = 16;
     let nblocks = func.blocks.len();
     let nvals = func.value_types.len();
-
-    // Precompute per-block [min_pred, max_pred] in a single O(B) pass (zero allocations).
-    scratch.licm_min_pred.clear();
-    scratch.licm_min_pred.resize(nblocks, u32::MAX);
-    scratch.licm_max_pred.clear();
-    scratch.licm_max_pred.resize(nblocks, 0);
-    for (pbi, pb) in func.blocks.iter().enumerate() {
-        let p = pbi as u32;
-        let targets: [Option<usize>; 2] = match pb.term {
-            Term::Br { target: t, .. } => [Some(t.0 as usize), None],
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => [Some(then_bb.0 as usize), Some(else_bb.0 as usize)],
-            _ => [None, None],
-        };
-        for t in targets.into_iter().flatten() {
-            if p < scratch.licm_min_pred[t] {
-                scratch.licm_min_pred[t] = p;
-            }
-            if p > scratch.licm_max_pred[t] {
-                scratch.licm_max_pred[t] = p;
-            }
-        }
+    let nloops = scratch.loop_forest.loops.len();
+    if nloops <= 1 {
+        return;
     }
 
     scratch.licm_hoisted.clear();
@@ -978,35 +951,35 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
         scratch.licm_in_loop.resize(nvals, 0);
     }
 
-    for bi in 1..nblocks {
-        let Term::Br { target, .. } = func.blocks[bi].term else {
-            continue;
-        };
-        let hdr = target.0 as usize;
-        if hdr == 0 || hdr >= bi {
+    // Walk loops innermost-to-outermost (reverse pre-order) so invariants hoist across nested loops.
+    for lp_idx in (1..nloops).rev() {
+        let lp = scratch.loop_forest.loops[lp_idx];
+        if lp.irreducible {
             continue;
         }
-        let pre = hdr - 1;
-        let is_preheader =
-            matches!(func.blocks[pre].term, Term::Br { target: t, .. } if t == target);
-        if !is_preheader {
-            continue;
-        }
-        // O(loop_size) exact dominance check via precomputed [min_pred, max_pred]:
-        // 1. Every predecessor of `hdr` outside `hdr..=bi` must be `pre` (`hdr - 1`).
-        // 2. No block outside `hdr..=bi` may jump into `(hdr + 1)..=bi` (no side entries).
-        if scratch.licm_min_pred[hdr] != pre as u32 || scratch.licm_max_pred[hdr] > bi as u32 {
-            continue;
-        }
-        let mut dom_ok = true;
-        for lb in (hdr + 1)..=bi {
-            let mn = scratch.licm_min_pred[lb];
-            if mn != u32::MAX && (mn < hdr as u32 || scratch.licm_max_pred[lb] > bi as u32) {
-                dom_ok = false;
-                break;
+        let hdr = lp.header as usize;
+
+        // Find unique reachable external predecessor of `hdr` (exact preheader check, no `hdr - 1` assumption).
+        let mut pre = u32::MAX;
+        let mut ext_preds = 0u32;
+        let mut ei = scratch.hdr_edge_head[hdr];
+        while ei != u32::MAX {
+            let (pi, _, next) = scratch.hdr_edges[ei as usize];
+            ei = next;
+            let p_lpos = scratch.loop_forest.block_lpos[pi as usize];
+            if !lp.contains_lpos(p_lpos) {
+                ext_preds += 1;
+                pre = pi;
             }
         }
-        if !dom_ok {
+        if ext_preds != 1 {
+            continue;
+        }
+        let is_preheader = matches!(
+            func.blocks[pre as usize].term,
+            Term::Br { target, .. } if target.0 == lp.header
+        );
+        if !is_preheader {
             continue;
         }
 
@@ -1018,7 +991,8 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
             scratch.licm_gen = 1;
         }
         let epoch = scratch.licm_gen;
-        for lb in hdr..=bi {
+        for li in lp.begin as usize..lp.end as usize {
+            let lb = scratch.loop_forest.layout[li] as usize;
             for &p in &func.block_params[func.blocks[lb].params_range()] {
                 scratch.licm_in_loop[p.0 as usize] = epoch;
             }
@@ -1029,10 +1003,10 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
             }
         }
         let mut hoisted_splats = 0usize;
-        // Re-hoist invariant instructions that an inner loop already hoisted into a preheader inside `hdr..=bi`.
+        // Re-hoist invariant instructions that an inner loop already hoisted into a preheader inside `lp`.
         for entry in &mut scratch.licm_hoisted {
-            let p = entry.0 as usize;
-            if p >= hdr && p <= bi {
+            let p_lpos = scratch.loop_forest.block_lpos[entry.0 as usize];
+            if lp.contains_lpos(p_lpos) {
                 let can_rehoist = match entry.1.op {
                     Op::ConstFloat(bits) if bits != 0 => true,
                     Op::VSplat(s) => {
@@ -1048,12 +1022,13 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                     if entry.1.dst != ValueId::NONE {
                         scratch.licm_in_loop[entry.1.dst.0 as usize] = 0;
                     }
-                    entry.0 = pre as u32;
-                    scratch.licm_pre_has_hoist[pre] = true;
+                    entry.0 = pre;
+                    scratch.licm_pre_has_hoist[pre as usize] = true;
                 }
             }
         }
-        for lb in hdr..=bi {
+        for li in lp.begin as usize..lp.end as usize {
+            let lb = scratch.loop_forest.layout[li] as usize;
             let range = func.blocks[lb].insts_range();
             for ii in range {
                 let inst = func.insts[ii];
@@ -1078,8 +1053,8 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                         .get(ii)
                         .copied()
                         .unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork));
-                    scratch.licm_hoisted.push((pre as u32, inst, meta.0, meta.1));
-                    scratch.licm_pre_has_hoist[pre] = true;
+                    scratch.licm_hoisted.push((pre, inst, meta.0, meta.1));
+                    scratch.licm_pre_has_hoist[pre as usize] = true;
                     func.insts[ii].dst = ValueId::NONE;
                     func.insts[ii].op = Op::Nop;
                 }

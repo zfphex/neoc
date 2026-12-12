@@ -3311,3 +3311,360 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         _ => return Err(format!("runtime fn {rt:?} requires native execution")),
     })
 }
+
+// ---------------------------------------------------------------------------
+// Wei et al. Loop Detection + Loop-Grouped RPO Layout (Zero-Allocation Scratch)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoopInfo {
+    /// BlockId of the loop header (`0` for the virtual root loop `loops[0]`).
+    pub header: u32,
+    /// Parent loop index in `LoopForest::loops` (`0` for root and top-level loops).
+    pub parent: u32,
+    /// Inclusive start index in `LoopForest::layout`.
+    pub begin: u32,
+    /// Exclusive end index in `LoopForest::layout`.
+    pub end: u32,
+    /// Nesting depth (`0` for root, `1` for outermost loops, etc.).
+    pub depth: u8,
+    /// True when Wei et al. detected a non-header re-entry into this loop.
+    pub irreducible: bool,
+}
+
+impl LoopInfo {
+    #[inline]
+    pub const fn contains_lpos(self, lpos: u32) -> bool {
+        lpos >= self.begin && lpos < self.end
+    }
+}
+
+/// Reusable linear-time loop forest and loop-grouped RPO layout.
+/// Shared by IR loop passes (`pass_loop_bce`, `pass_licm`) and register allocation liveness.
+#[derive(Debug, Default)]
+pub struct LoopForest {
+    /// Block indices in loop-grouped RPO order (reachable blocks `0..num_reachable`,
+    /// followed by any unreachable blocks so every block has a layout slot).
+    pub layout: Vec<u32>,
+    pub num_reachable: usize,
+    /// Inverse map: `block_lpos[bi]` = index in `layout`.
+    pub block_lpos: Vec<u32>,
+    /// `layout_loop[li]` = innermost loop index in `loops` for `layout[li]` (`0` = root).
+    pub layout_loop: Vec<u32>,
+    /// `block_depth[bi]` = loop nesting depth of block `bi` (`0` outside loops).
+    pub block_depth: Vec<u8>,
+    /// Pre-order loop tree (`parent < child`); `loops[0]` is the virtual root `[0..num_reachable)`.
+    pub loops: Vec<LoopInfo>,
+
+    // Internal reusable scratch buffers.
+    dfsp_pos: Vec<u32>,
+    iloop_header: Vec<u32>,
+    flags: Vec<u8>,
+    postorder: Vec<u32>,
+    dfs_stack: Vec<(u32, u8)>,
+    header_loop_id: Vec<u32>,
+    child_head: Vec<u32>,
+    child_tail: Vec<u32>,
+    child_next: Vec<u32>,
+    emit_stack: Vec<(u32, u32)>,
+}
+
+impl LoopForest {
+    pub fn clear(&mut self) {
+        self.layout.clear();
+        self.num_reachable = 0;
+        self.block_lpos.clear();
+        self.layout_loop.clear();
+        self.block_depth.clear();
+        self.loops.clear();
+    }
+
+    /// Runs iterative Wei et al. loop detection and builds a loop-grouped RPO layout
+    /// where every loop `L` occupies a contiguous slice `layout[L.begin..L.end]`.
+    pub fn analyze(&mut self, func: &IrFunc) {
+        const NONE: u32 = u32::MAX;
+        const FLAG_VISITED: u8 = 1;
+        const FLAG_HEADER: u8 = 2;
+        const FLAG_IRREDUCIBLE: u8 = 4;
+
+        let nblocks = func.blocks.len();
+        self.layout.clear();
+        self.block_lpos.clear();
+        self.layout_loop.clear();
+        self.block_depth.clear();
+        self.loops.clear();
+        self.num_reachable = 0;
+
+        if nblocks == 0 {
+            return;
+        }
+        if nblocks == 1 {
+            let self_loop = match func.blocks[0].term {
+                Term::Br { target, .. } => target.0 == 0,
+                Term::BrIf {
+                    then_bb, else_bb, ..
+                } => then_bb.0 == 0 || else_bb.0 == 0,
+                _ => false,
+            };
+            self.layout.push(0);
+            self.block_lpos.push(0);
+            self.num_reachable = 1;
+            self.loops.push(LoopInfo {
+                header: 0,
+                parent: 0,
+                begin: 0,
+                end: 1,
+                depth: 0,
+                irreducible: false,
+            });
+            if self_loop {
+                self.loops.push(LoopInfo {
+                    header: 0,
+                    parent: 0,
+                    begin: 0,
+                    end: 1,
+                    depth: 1,
+                    irreducible: false,
+                });
+                self.layout_loop.push(1);
+                self.block_depth.push(1);
+            } else {
+                self.layout_loop.push(0);
+                self.block_depth.push(0);
+            }
+            return;
+        }
+
+        // Step 1: Iterative Wei et al. DFS from entry block 0.
+        self.dfsp_pos.clear();
+        self.dfsp_pos.resize(nblocks, 0);
+        self.iloop_header.clear();
+        self.iloop_header.resize(nblocks, NONE);
+        self.flags.clear();
+        self.flags.resize(nblocks, 0);
+        self.postorder.clear();
+        self.dfs_stack.clear();
+
+        self.flags[0] = FLAG_VISITED;
+        self.dfsp_pos[0] = 1;
+        self.dfs_stack.push((0, 0));
+        let mut has_loops = false;
+
+        while let Some(&mut (b, ref mut si)) = self.dfs_stack.last_mut() {
+            // Visit `else_bb` before `then_bb` so `then_bb` lands earlier in RPO.
+            let next_succ = match func.blocks[b as usize].term {
+                Term::Br { target, .. } => {
+                    if *si == 0 {
+                        *si = 1;
+                        Some(target.0)
+                    } else {
+                        None
+                    }
+                }
+                Term::BrIf {
+                    then_bb, else_bb, ..
+                } => {
+                    if *si == 0 {
+                        *si = 1;
+                        Some(else_bb.0)
+                    } else if *si == 1 {
+                        *si = 2;
+                        if then_bb != else_bb {
+                            Some(then_bb.0)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some(s) = next_succ {
+                let su = s as usize;
+                if su >= nblocks {
+                    continue;
+                }
+                if (self.flags[su] & FLAG_VISITED) == 0 {
+                    self.flags[su] |= FLAG_VISITED;
+                    self.dfsp_pos[su] = (self.dfs_stack.len() as u32) + 1;
+                    self.dfs_stack.push((s, 0));
+                } else if self.dfsp_pos[su] > 0 {
+                    // Backedge to an ancestor on the DFS stack.
+                    self.flags[su] |= FLAG_HEADER;
+                    has_loops = true;
+                    tag_lhead(b, s, &mut self.iloop_header, &self.dfsp_pos);
+                } else {
+                    // Cross or forward edge to an already-finished node.
+                    let mut h = self.iloop_header[su];
+                    if h != NONE {
+                        if self.dfsp_pos[h as usize] > 0 {
+                            tag_lhead(b, h, &mut self.iloop_header, &self.dfsp_pos);
+                        } else {
+                            // Re-entry into an already-finished loop: irreducible.
+                            self.flags[h as usize] |= FLAG_IRREDUCIBLE;
+                            while h != NONE {
+                                h = self.iloop_header[h as usize];
+                                if h != NONE && self.dfsp_pos[h as usize] > 0 {
+                                    tag_lhead(b, h, &mut self.iloop_header, &self.dfsp_pos);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.dfs_stack.pop();
+                self.dfsp_pos[b as usize] = 0;
+                self.postorder.push(b);
+                let h = self.iloop_header[b as usize];
+                if let Some(&(parent, _)) = self.dfs_stack.last() {
+                    tag_lhead(parent, h, &mut self.iloop_header, &self.dfsp_pos);
+                }
+            }
+        }
+
+        self.num_reachable = self.postorder.len();
+        self.block_lpos.resize(nblocks, NONE);
+        self.block_depth.resize(nblocks, 0);
+        self.layout.reserve(nblocks);
+        self.layout_loop.reserve(nblocks);
+
+        if !has_loops {
+            // Fast path for acyclic CFGs: direct RPO, zero loop-grouping work.
+            self.loops.push(LoopInfo {
+                header: 0,
+                parent: 0,
+                begin: 0,
+                end: self.num_reachable as u32,
+                depth: 0,
+                irreducible: false,
+            });
+            for (li, &b) in self.postorder.iter().rev().enumerate() {
+                self.layout.push(b);
+                self.layout_loop.push(0);
+                self.block_lpos[b as usize] = li as u32;
+            }
+        } else {
+            // Step 2: Group blocks into per-loop RPO linked lists (O(B), zero per-loop allocs).
+            self.header_loop_id.clear();
+            self.header_loop_id.resize(nblocks, 0);
+            let mut num_loops = 1u32;
+            for &b in self.postorder.iter().rev() {
+                if (self.flags[b as usize] & FLAG_HEADER) != 0 {
+                    self.header_loop_id[b as usize] = num_loops;
+                    num_loops += 1;
+                }
+            }
+
+            self.child_head.clear();
+            self.child_head.resize(num_loops as usize, NONE);
+            self.child_tail.clear();
+            self.child_tail.resize(num_loops as usize, NONE);
+            self.child_next.clear();
+            self.child_next.resize(nblocks, NONE);
+
+            for &b in self.postorder.iter().rev() {
+                let ih = self.iloop_header[b as usize];
+                let owner = if ih == NONE {
+                    0
+                } else {
+                    self.header_loop_id[ih as usize] as usize
+                };
+                if self.child_head[owner] == NONE {
+                    self.child_head[owner] = b;
+                } else {
+                    self.child_next[self.child_tail[owner] as usize] = b;
+                }
+                self.child_tail[owner] = b;
+            }
+
+            // Step 3: Iterative pre-order walk of the loop tree to emit contiguous loop-grouped RPO.
+            self.loops.push(LoopInfo {
+                header: 0,
+                parent: 0,
+                begin: 0,
+                end: 0,
+                depth: 0,
+                irreducible: false,
+            });
+            self.emit_stack.clear();
+            self.emit_stack.push((0, self.child_head[0]));
+
+            while let Some(&mut (cur_lp, ref mut cur_b)) = self.emit_stack.last_mut() {
+                let b = *cur_b;
+                if b == NONE {
+                    self.loops[cur_lp as usize].end = self.layout.len() as u32;
+                    self.emit_stack.pop();
+                    continue;
+                }
+                *cur_b = self.child_next[b as usize];
+
+                let sub_old_lp = self.header_loop_id[b as usize];
+                if sub_old_lp != 0 {
+                    let parent_depth = self.loops[cur_lp as usize].depth;
+                    let new_lp_id = self.loops.len() as u32;
+                    let begin = self.layout.len() as u32;
+                    let depth = parent_depth.saturating_add(1);
+                    self.loops.push(LoopInfo {
+                        header: b,
+                        parent: cur_lp,
+                        begin,
+                        end: 0,
+                        depth,
+                        irreducible: (self.flags[b as usize] & FLAG_IRREDUCIBLE) != 0,
+                    });
+                    self.block_lpos[b as usize] = begin;
+                    self.block_depth[b as usize] = depth;
+                    self.layout.push(b);
+                    self.layout_loop.push(new_lp_id);
+                    self.emit_stack
+                        .push((new_lp_id, self.child_head[sub_old_lp as usize]));
+                } else {
+                    let lpos = self.layout.len() as u32;
+                    let depth = self.loops[cur_lp as usize].depth;
+                    self.block_lpos[b as usize] = lpos;
+                    self.block_depth[b as usize] = depth;
+                    self.layout.push(b);
+                    self.layout_loop.push(cur_lp);
+                }
+            }
+        }
+
+        // Append any unreachable blocks (possible when DCE is disabled) in loop 0.
+        if self.layout.len() < nblocks {
+            for bi in 0..nblocks {
+                if (self.flags[bi] & FLAG_VISITED) == 0 {
+                    let lpos = self.layout.len() as u32;
+                    self.block_lpos[bi] = lpos;
+                    self.layout.push(bi as u32);
+                    self.layout_loop.push(0);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn tag_lhead(b: u32, h: u32, iloop_header: &mut [u32], dfsp_pos: &[u32]) {
+    if b == h || h == u32::MAX {
+        return;
+    }
+    let mut cur1 = b;
+    let mut cur2 = h;
+    while cur1 != cur2 {
+        let ih = iloop_header[cur1 as usize];
+        if ih == u32::MAX {
+            iloop_header[cur1 as usize] = cur2;
+            break;
+        }
+        if dfsp_pos[ih as usize] < dfsp_pos[cur2 as usize] {
+            iloop_header[cur1 as usize] = cur2;
+            cur1 = cur2;
+            cur2 = ih;
+        } else {
+            cur1 = ih;
+        }
+    }
+}
