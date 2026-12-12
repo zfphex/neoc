@@ -3455,9 +3455,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             TypeId::I64
                         },
                     )
-                } else if vlane == V128Lane::I32x4
+                } else if (vlane == V128Lane::I32x4 || self.avx2_body)
                     && matches!(self.ir.val_ty(sv), IrType::I8 | IrType::I16)
                 {
+                    // AVX2 bodies splat into V256(I32x8); step==8 makes simd_lane_for
+                    // return I16x8 for i8/i16, so also coerce when avx2_body is set.
                     self.coerce_value(
                         sv,
                         if self.simd_is_unsigned(ety) {
@@ -4539,7 +4541,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 .ir
                 .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(avx_step as i64));
             // Guard AVX2 preheader so narrow spans (< 8 lanes, e.g. 5-7 px glyphs)
-            // skip all YMM splats and vzeroupper completely.
+            // skip all YMM splats completely.
             let enter_avx = if is_table_rows {
                 self.ir.push_inst(
                     self.cur_bb,
@@ -4656,7 +4658,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.cur_bb = avx_exit;
             self.terminated = false;
             let avx_out_i = self.ir.block_param(avx_exit, 0);
-            self.ir.push_inst(self.cur_bb, IrType::Void, Op::VZeroUpper);
+            // Do not emit Op::VZeroUpper here: V256 values hoisted above an outer
+            // scalar loop (fill color, glyph channels, blend masks) stay live in
+            // YMM registers across avx_exit. vzeroupper would zero lanes 4..7 and
+            // paint period-8 black stripes on every subsequent row. ABI-boundary
+            // vzeroupper is already emitted by the x86_64 backend when has_v256.
             let to_vec_guard = self.ir.push_args(&[avx_out_i]);
             self.ir.set_term(
                 self.cur_bb,

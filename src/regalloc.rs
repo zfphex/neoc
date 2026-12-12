@@ -242,6 +242,8 @@ pub struct RegAllocScratch {
     block_start: Vec<u32>,
     block_end: Vec<u32>,
     call_positions: Vec<u32>,
+    /// Program points of `Op::VZeroUpper` (clobbers YMM[128..255]; V256 must spill).
+    vzeroupper_positions: Vec<u32>,
     val_start: Vec<u32>,
     val_end: Vec<u32>,
     val_weight: Vec<u32>,
@@ -274,6 +276,7 @@ impl RegAllocScratch {
         self.block_start.clear();
         self.block_end.clear();
         self.call_positions.clear();
+        self.vzeroupper_positions.clear();
         self.val_start.clear();
         self.val_end.clear();
         self.val_weight.clear();
@@ -356,6 +359,7 @@ fn compute_liveness(
     scratch.block_start.clear();
     scratch.block_end.clear();
     scratch.call_positions.clear();
+    scratch.vzeroupper_positions.clear();
     scratch.val_start.clear();
     scratch.val_start.resize(nvals, u32::MAX);
     scratch.val_end.clear();
@@ -456,6 +460,9 @@ fn compute_liveness(
                     }
                 }
             });
+            if matches!(inst.op, Op::VZeroUpper) {
+                scratch.vzeroupper_positions.push(cur_pos);
+            }
             if let Op::Call { args, .. }
             | Op::CallIndirect { args, .. }
             | Op::CallRuntime { args, .. } = inst.op
@@ -654,7 +661,7 @@ fn compute_liveness(
             RegClass::Gp => scratch.has_gp = true,
             RegClass::Fp => scratch.has_fp = true,
         }
-        let crosses_call = if !has_calls {
+        let mut crosses_call = if !has_calls {
             false
         } else if scratch.call_positions.len() == 1 {
             let cp = scratch.call_positions[0];
@@ -663,13 +670,29 @@ fn compute_liveness(
             let idx = scratch.call_positions.partition_point(|&cp| cp <= start);
             idx < scratch.call_positions.len() && scratch.call_positions[idx] < end
         };
+        // VZeroUpper zeroes YMM upper halves without being a call; only V256
+        // intervals that span it must spill (GP / XMM low halves are intact).
+        let is_v256 = matches!(ty, IrType::V256(_));
+        if is_v256 && !scratch.vzeroupper_positions.is_empty() {
+            let crosses_vzu = if scratch.vzeroupper_positions.len() == 1 {
+                let zp = scratch.vzeroupper_positions[0];
+                start < zp && end > zp
+            } else {
+                let idx = scratch
+                    .vzeroupper_positions
+                    .partition_point(|&zp| zp <= start);
+                idx < scratch.vzeroupper_positions.len()
+                    && scratch.vzeroupper_positions[idx] < end
+            };
+            crosses_call |= crosses_vzu;
+        }
         out.intervals.push(LiveInterval {
             val: ValueId(vi as u32),
             cls,
             start,
             end,
             crosses_call,
-            is_v256: matches!(ty, IrType::V256(_)),
+            is_v256,
             hint: scratch.val_hint[vi],
         });
     }

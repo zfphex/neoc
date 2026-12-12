@@ -2843,6 +2843,52 @@ fn main() -> i32:
 }
 
 #[test]
+fn test_avx2_nested_loop_fill_no_vzeroupper_stripes() {
+    // Regression: mid-function `Op::VZeroUpper` in `avx_exit` zeroed lanes 4..7 of
+    // V256 splats that LICM had hoisted above an outer scalar `y` loop, painting
+    // period-8 black stripes on every row after the first (mu/neoui fill_rect).
+    let src = r#"
+fn fill_rows(mut fb: mut [u32], w: i32, h: i32, col: u32) -> i32:
+    mut bad = 0
+    loop y in 0..h:
+        base = y * w
+        simd loop x in 0..w:
+            fb[base + x] = col
+    loop i in 0..w * h:
+        if fb[i] != col:
+            bad += 1
+    return bad
+
+fn main() -> i32:
+    mut fb: [u32, 256] = splat(0)
+    # 32x8 = 256; width 32 forces AVX2 body (step 8) with SSE remainder disabled.
+    return fill_rows(fb.as_mut_slice(), 32, 8, 0xFF101011)
+"#;
+    if TargetArch::host() != TargetArch::X86_64 {
+        return;
+    }
+    let opts = CompileOptions {
+        target: TargetArch::X86_64,
+        target_simd_bytes: 32,
+        ..CompileOptions::default()
+    };
+    let (prog, ir_funcs) =
+        compile_source_with_ir("avx2_stripe.neo", src, opts).expect("compile nested fill");
+    assert!(
+        !ir_funcs.iter().any(|f| {
+            f.insts
+                .iter()
+                .any(|i| matches!(i.op, neoc::ir::Op::VZeroUpper))
+        }),
+        "avx_exit must not emit Op::VZeroUpper while V256 values may still be live"
+    );
+    let jit = JitMemory::from_code(&prog.linked.code).unwrap();
+    let entry_off = prog.linked.entry_offset.unwrap();
+    let bad = jit.call_i32(entry_off);
+    assert_eq!(bad, 0, "expected 0 mismatched pixels, got {bad} (period-8 AVX stripes?)");
+}
+
+#[test]
 fn test_static_assert_top_level_and_body() {
     let src = r#"
 @repr(c)

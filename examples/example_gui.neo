@@ -3,26 +3,59 @@ use window
 use neoui
 use file
 
-fn draw_body(mut ui: Ui):
-    ui.rect().bg(rgb(255, 0, 0)).wh(20)
+const BODY: str = "Text runs with a fixed width breaks at that width, otherwise text won't break"
+const HARD: str = "A newline in the string still breaks the line.\nThis line started after one."
+const LONG: str = "Supercalifragilisticexpialidocious breaks mid-word when no space fits."
+
+# fn draw_body(mut ui: Ui):
 
 @offthread
 fn main():
-    mut ui = ui_create("mu", 1200, 780)
-    ui.set_base_font_size(16.0)
-    ui.load_font("C:/Users/Bay/AppData/Local/Microsoft/Windows/Fonts/")
+    mut ui = ui_create("mu", 900, 700)
+    ui.set_base_font_size(15)
+    ui.load_font("C:/Users/Bay/AppData/Local/Microsoft/Windows/Fonts/NeoGrotesque-Regular.ttf")
 
+    bg = rgb(18, 18, 18)
+    panel = rgb(28, 28, 28)
+    dim = rgb(150, 150, 150)
+    accent = rgb(0, 122, 204)
+
+    mut width: i32 = 320
     loop ui.window.is_open():
+        mut pressed = false
         loop key in ui.window.pressed_keys():
+            pressed = true
             match key:
                 KeyCode.Escape: ui.window.close()
+                KeyCode.Left: width -= 4
+                KeyCode.Right: width += 4
                 _: continue
+            
+        width = width.clamp(60, 800)
 
-        if !ui.window.is_open():
-            break
+        if ui.input_changed() || pressed:
+            # draw_body(ui)
 
-        if ui.input_changed():
-            draw_body(ui)
+            with ui.flow_down().fillw().bg(bg).pad(20).gap(20):
+                ui.text("Left and right arrows resize the column").fg(dim).font_size(13)
+
+                with ui.flow_down().w(width + 24).bg(panel).pad(12).gap(8):
+                    ui.text(BODY).w(width)
+                    ui.text(HARD).w(width)
+                    ui.text(LONG).w(width)
+                
+                with ui.flow_down().bg(panel).pad(12).gap(8):
+                    ui.text("No width, so this run is as wide as its text").fg(dim)
+
+                # with ui.flow_right().fillw().gap(12):
+                #     loop label in [("left", BoxProps(..default)), ("center", BoxProps(..default))]:
+                #         debug(label.0)
+
+                label = "left"
+                ui.text(label).fg(dim).font_size(13)
+
+
+
             ui.draw().bg(0)
         else:
             ui.last_rendered = false
