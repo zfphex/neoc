@@ -1,0 +1,32 @@
+use ui
+use window
+use neoui
+use file
+
+fn draw_body(mut ui: Ui):
+    ui.rect().bg(rgb(255, 0, 0)).wh(20)
+
+@offthread
+fn main():
+    mut ui = ui_create("mu", 1200, 780)
+    ui.set_base_font_size(16.0)
+    ui.load_font("C:/Users/Bay/AppData/Local/Microsoft/Windows/Fonts/")
+
+    loop ui.window.is_open():
+        loop key in ui.window.pressed_keys():
+            match key:
+                KeyCode.Escape: ui.window.close()
+                _: continue
+
+        if !ui.window.is_open():
+            break
+
+        if ui.input_changed():
+            draw_body(ui)
+            ui.draw().bg(0)
+        else:
+            ui.last_rendered = false
+            ui.consec_renders = 0
+            ui.frame_begun = false
+
+        ui.wait()

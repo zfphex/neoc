@@ -2082,9 +2082,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 if !self.terminated {
                     self.emit_cleanups_to(0);
-                    if ret_count == 0
-                        && self.sret_ptr.is_none()
+                    // Void `main` is lowered with an implicit i32 exit code. A
+                    // `return <void-expr>` (e.g. `return print(...)`) must still
+                    // produce that exit code — same as fallthrough.
+                    if self.sret_ptr.is_none()
                         && !self.ir.ret_types.is_empty()
+                        && (ret_count == 0
+                            || (ret_count == 1 && ret_arr[0] == ValueId::NONE))
                     {
                         ret_arr[0] = self.ir.push_inst(
                             self.cur_bb,

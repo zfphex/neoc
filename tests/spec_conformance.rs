@@ -1498,6 +1498,19 @@ fn main():
             0
         );
 
+        // `return <void-expr>` in void main must still emit the implicit i32 exit code
+        // (regression: SROA panicked on ValueId::NONE in Ret).
+        let return_void_expr = r#"
+@offthread
+fn main():
+    return print("early exit")
+"#;
+        assert_eq!(
+            run_jit_i32(return_void_expr, CompileOptions::default())
+                .expect("return void expr in void main"),
+            0
+        );
+
         // `@offthread` on a non-main function is rejected by sema.
         let bad_offthread = r#"
 @offthread
