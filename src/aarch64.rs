@@ -1471,6 +1471,19 @@ pub fn emit_arm64_with_mode(
                 scratch.order.push(bi);
             }
         }
+    } else if cfg.peephole && nblocks > 2 && !alloc.block_order.is_empty() {
+        for &b in &alloc.block_order {
+            let bi = b as usize;
+            if !matches!(func.blocks[bi].term, Term::Unreachable | Term::None) {
+                scratch.order.push(bi);
+            }
+        }
+        for &b in &alloc.block_order {
+            let bi = b as usize;
+            if matches!(func.blocks[bi].term, Term::Unreachable | Term::None) {
+                scratch.order.push(bi);
+            }
+        }
     } else {
         for bi in 0..nblocks {
             scratch.order.push(bi);
@@ -4679,6 +4692,7 @@ mod tests {
             locs: Vec::new(),
             remats: Vec::new(),
             intervals: Vec::new(),
+            block_order: Vec::new(),
             num_spills: 4,
             has_calls: true,
             max_out_bytes: 16,

@@ -1457,42 +1457,17 @@ pub fn emit_x64_with_mode(
                 order.push(bi);
             }
         }
-    } else if cfg.peephole && nblocks > 2 {
-        let mut visited = vec![false; nblocks];
-        let mut work = Vec::with_capacity(nblocks.min(32));
-        work.push(0usize);
-        let is_cold = |bb: BlockId| matches!(func.blocks[bb.0 as usize].term, Term::Unreachable | Term::None);
-        while let Some(mut cur) = work.pop() {
-            while !visited[cur] {
-                visited[cur] = true;
-                order.push(cur);
-                match func.blocks[cur].term {
-                    Term::Br { target, .. } => {
-                        cur = target.0 as usize;
-                    }
-                    Term::BrIf {
-                        then_bb,
-                        else_bb,
-                        then_args,
-                        else_args,
-                        ..
-                    } => {
-                        let t = then_bb.0 as usize;
-                        let e = else_bb.0 as usize;
-                        let prefer_else = (then_args.len == 0 && else_args.len > 0)
-                            || (else_args.len == 0 && is_cold(then_bb) && !is_cold(else_bb));
-                        let (primary, secondary) = if prefer_else { (e, t) } else { (t, e) };
-                        if !visited[secondary] {
-                            work.push(secondary);
-                        }
-                        if !visited[primary] {
-                            cur = primary;
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
+    } else if cfg.peephole && nblocks > 2 && !alloc.block_order.is_empty() {
+        for &b in &alloc.block_order {
+            let bi = b as usize;
+            if !matches!(func.blocks[bi].term, Term::Unreachable | Term::None) {
+                order.push(bi);
+            }
+        }
+        for &b in &alloc.block_order {
+            let bi = b as usize;
+            if matches!(func.blocks[bi].term, Term::Unreachable | Term::None) {
+                order.push(bi);
             }
         }
     } else {
@@ -1656,6 +1631,7 @@ pub fn emit_x64_with_mode(
             },
             remats: Vec::new(),
             intervals: Vec::new(),
+            block_order: Vec::new(),
             num_spills: alloc.num_spills,
             used_callee_gp: Vec::new(),
             used_callee_fp: Vec::new(),

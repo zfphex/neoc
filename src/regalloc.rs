@@ -204,6 +204,8 @@ pub struct RegAllocation {
     pub locs: Vec<Loc>,
     pub remats: Vec<RematOp>,
     pub intervals: Vec<LiveInterval>,
+    /// Reachable blocks in loop-grouped RPO order (reused by backend code layout).
+    pub block_order: Vec<u32>,
     pub num_spills: u16,
     pub used_callee_gp: Vec<PReg>,
     pub used_callee_fp: Vec<PReg>,
@@ -218,6 +220,7 @@ impl RegAllocation {
         self.locs.clear();
         self.remats.clear();
         self.intervals.clear();
+        self.block_order.clear();
         self.num_spills = 0;
         self.used_callee_gp.clear();
         self.used_callee_fp.clear();
@@ -245,6 +248,7 @@ pub struct RegAllocScratch {
     val_def_lpos: Vec<u32>,
     val_ext_block: Vec<u32>,
     loop_forest: LoopForest,
+    loop_forest_valid: bool,
     val_hint: Vec<Option<PReg>>,
     /// Coalescing peer: `peer[dst] = Some(src)` so `dst` inherits `src`'s assigned reg.
     val_peer: Vec<Option<ValueId>>,
@@ -276,6 +280,7 @@ impl RegAllocScratch {
         self.val_def_lpos.clear();
         self.val_ext_block.clear();
         self.loop_forest.clear();
+        self.loop_forest_valid = false;
         self.val_hint.clear();
         self.val_peer.clear();
         self.spill_ends.clear();
@@ -363,6 +368,7 @@ fn compute_liveness(
     scratch.val_peer.resize(nvals, None);
     scratch.slot_used_mask = 0;
     scratch.slot_used_valid = func.slots.len() <= 64;
+    scratch.loop_forest_valid = false;
 
     if nblocks == 0 {
         return;
@@ -370,6 +376,9 @@ fn compute_liveness(
 
     // Build Wei et al. loop forest and loop-grouped RPO layout (O(B), zero bitsets).
     scratch.loop_forest.analyze(func);
+    scratch.loop_forest_valid = true;
+    out.block_order
+        .extend_from_slice(&scratch.loop_forest.layout[..scratch.loop_forest.num_reachable]);
     let has_loops = scratch.loop_forest.loops.len() > 1;
     if has_loops {
         scratch.val_def_lpos.clear();
@@ -1303,7 +1312,9 @@ fn layout_stack_slots(
     scratch.slot_end.resize(nslots, 0);
     scratch.slot_escaping.clear();
     scratch.slot_escaping.resize(nslots, false);
-    scratch.loop_forest.analyze(func);
+    if !scratch.loop_forest_valid || scratch.loop_forest.layout.len() != nblocks {
+        scratch.loop_forest.analyze(func);
+    }
     scratch.block_start.clear();
     scratch.block_start.resize(nblocks, 0);
     scratch.block_end.clear();
