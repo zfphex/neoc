@@ -53,197 +53,54 @@ fn main() -> i32:
 }
 
 #[test]
-fn test_ui_signature_sized_snapshots() {
+fn test_state_frame_level_invalidation_and_deferred_barriers() {
     let src = r#"
-struct DummyUi:
-    runs: i32
-
-struct BigPod:
-    data: [u64, 40]
-
-@state
-struct State:
-    value: i32
-
-@ui
-fn draw_big(mut ui: DummyUi, big: BigPod, tail: i32):
-    ui.runs += 1
-
-@ui
-fn draw_many(mut ui: DummyUi, a: State, b: State, c: State, d: State, e: State, f: State, g: State, h: State, last: State):
-    ui.runs += 1
-
-@ui
-fn draw_empty(mut ui: DummyUi):
-    ui.runs += 1
-
-fn main() -> i32:
-    ui_region_reset()
-    mut ui = DummyUi(runs: 0)
-    mut big = BigPod(data: splat(0))
-    first = State(value: 1)
-    mut last = State(value: 2)
-    draw_empty(mut ui)
-    draw_big(mut ui, big, 0)
-    draw_many(mut ui, first, first, first, first, first, first, first, first, last)
-    if ui.runs != 3:
-        return 1
-    draw_empty(mut ui)
-    draw_big(mut ui, big, 0)
-    draw_many(mut ui, first, first, first, first, first, first, first, first, last)
-    if ui.runs != 3:
-        return 2
-    big.data[39] = 1
-    draw_big(mut ui, big, 0)
-    draw_big(mut ui, big, 1)
-    if ui.runs != 5:
-        return 3
-    last.value += 1
-    draw_many(mut ui, first, first, first, first, first, first, first, first, last)
-    draw_many(mut ui, first, first, first, first, first, first, first, first, last)
-    if ui.runs != 6:
-        return 4
-    return 0
-"#;
-    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
-}
-
-#[test]
-fn test_ui_purity_warnings() {
-
-    // `clock_cycles()` inside `@ui` produces `ui.purity` warning
-    let impure = r#"
-struct DummyUi:
-    runs: i32
-
-@ui
-fn draw_impure(mut ui: DummyUi):
-    _ = clock_cycles()
-    ui.runs += 1
-
-fn main() -> i32:
-    return 0
-"#;
-    let compiled = compile_source("impure.neo", impure, CompileOptions::default()).unwrap();
-    assert!(
-        compiled.diags.items().iter().any(|d| d.rule == Some("ui.purity")),
-        "expected ui.purity warning"
-    );
-
-    // `@ui(always)` suppresses `ui.purity` warning
-    let always_ok = r#"
-struct DummyUi:
-    runs: i32
-
-@ui(always)
-fn draw_always(mut ui: DummyUi):
-    _ = clock_cycles()
-    ui.runs += 1
-
-fn main() -> i32:
-    return 0
-"#;
-    let compiled = compile_source("always.neo", always_ok, CompileOptions::default()).unwrap();
-    assert!(
-        !compiled.diags.items().iter().any(|d| d.rule == Some("ui.purity")),
-        "unexpected ui.purity warning on @ui(always)"
-    );
-}
-
-#[test]
-fn test_ui_auto_skip_deferred_barriers_and_table_auto_read_mask() {
-    let src = r#"
-struct DummyUi:
-    hud_runs: i32 = 0
-    inv_runs: i32 = 0
+struct Stats:
+    hp: i32 = 100
 
 @state
 struct PlayerState:
-    hp: i32 = 100
+    stats: Stats = Stats(hp: 100)
     mana: i32 = 50
 
-struct ItemRow:
-    price: i32 = 0
-    secret: i32 = 0
+fn bump_stats(mut s: Stats):
+    s.hp += 5
 
-@ui
-fn draw_hud(mut ui: DummyUi, mut player: PlayerState, trigger_heal: bool):
-    ui.hud_runs += 1
+fn draw_hud(mut player: PlayerState, trigger_heal: bool):
     if trigger_heal:
-        player.hp += 10
-
-@ui
-fn draw_prices(mut ui: DummyUi, items: Table[ItemRow]):
-    ui.inv_runs += 1
-    mut sum: i32 = 0
-    loop i in 0..items.count:
-        sum += items.price[i]
-    _ = sum
+        player.stats.hp += 10
 
 fn main() -> i32:
-    ui_region_reset()
-    mut ui = DummyUi(..default)
-    mut player = PlayerState(hp: 100, mana: 50)
-    mut items = Table[ItemRow]()
-    items.push(ItemRow(price: 10, secret: 1))
-
-    # Frame 1: first run executes both @ui functions
     _ = ui_frame_begin()
-    draw_hud(mut ui, mut player, false)
-    draw_prices(mut ui, items)
-    assert(ui.hud_runs == 1)
-    assert(ui.inv_runs == 1)
+    mut player = PlayerState(stats: Stats(hp: 100), mana: 50)
+    assert(ui_frame_begin() == 0)
 
-    # Frame 2: passing `mut player` without writing MUST NOT self-dirty -> both skip!
-    _ = ui_frame_begin()
-    draw_hud(mut ui, mut player, false)
-    draw_prices(mut ui, items)
-    assert(ui.hud_runs == 1)
-    assert(ui.inv_runs == 1)
+    # Passing `mut player` without writing MUST NOT dirty the frame mask
+    draw_hud(mut player, false)
+    assert(ui_frame_begin() == 0)
 
-    # Frame 3: mutate an UNREAD column (`items.secret`) -> `draw_prices` still skips!
-    items.secret[0] = 99
-    _ = ui_frame_begin()
-    draw_prices(mut ui, items)
-    assert(ui.inv_runs == 1)
+    # Mutating `player.stats.hp` inside a callee dirties the frame mask
+    draw_hud(mut player, true)
+    assert(player.stats.hp == 110)
+    assert(ui_frame_begin() != 0)
+    assert(ui_frame_begin() == 0)
 
-    # Frame 4: mutate a READ column (`items.price`) -> `draw_prices` re-runs!
-    items.price[0] = 25
-    _ = ui_frame_begin()
-    draw_prices(mut ui, items)
-    assert(ui.inv_runs == 2)
+    # External field write dirties the frame mask
+    player.mana = 40
+    assert(ui_frame_begin() != 0)
+    assert(ui_frame_begin() == 0)
 
-    # Frame 5: clean again -> skips!
-    _ = ui_frame_begin()
-    draw_prices(mut ui, items)
-    assert(ui.inv_runs == 2)
+    # Passing a non-@state sub-struct `mut player.stats` to a helper dirties the frame mask
+    bump_stats(mut player.stats)
+    assert(player.stats.hp == 115)
+    assert(ui_frame_begin() != 0)
+    assert(ui_frame_begin() == 0)
 
-    # Frame 6: mutate `player.hp` externally -> hoisted write barrier dirties `draw_hud`!
-    player.hp = 80
-    _ = ui_frame_begin()
-    draw_hud(mut ui, mut player, false)
-    assert(ui.hud_runs == 2)
-
-    # Frame 7: clean again -> `draw_hud` skips!
-    _ = ui_frame_begin()
-    draw_hud(mut ui, mut player, false)
-    assert(ui.hud_runs == 2)
-
-    # Frame 8: trigger heal inside `draw_hud` -> runs and mutates `player.hp` to 90
-    _ = ui_frame_begin()
-    draw_hud(mut ui, mut player, true)
-    assert(ui.hud_runs == 3)
-    assert(player.hp == 90)
-
-    # Frame 9: `player` was dirtied inside Frame 8 -> next frame sees updated epoch
-    _ = ui_frame_begin()
-    draw_hud(mut ui, mut player, false)
-    assert(ui.hud_runs == 4)
-
-    # Frame 10: clean again -> skips!
-    _ = ui_frame_begin()
-    draw_hud(mut ui, mut player, false)
-    assert(ui.hud_runs == 4)
+    # Struct spread update dirties the frame mask
+    player = PlayerState(..player, mana: 25)
+    assert(player.stats.hp == 115 && player.mana == 25)
+    assert(ui_frame_begin() != 0)
+    assert(ui_frame_begin() == 0)
 
     return 0
 "#;
@@ -261,7 +118,7 @@ use ui.font_atlas
 use ui.layout
 
 fn main() -> i32:
-    ui_region_reset()
+    _ = ui_frame_begin()
     mut ui = ui_new(256, 256, 1.0)
 
     # Frame 1: emit a button at (0, 0) size 80x32

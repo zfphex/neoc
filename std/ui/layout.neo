@@ -1088,7 +1088,7 @@ fn ui_end_frame(mut ui: Ui):
     tile_grid_bin_hits(mut ui.tiles, ui.hits)
 
 # Fast idle gate: runs single-tile hit-test and checks global dirty mask.
-# Returns `true` when the frame is completely idle (0 `@ui` regions need to run).
+# Returns `true` when the frame is completely idle (no `@state` / `Table` mutations or input changes).
 fn ui_idle_check(mut ui: Ui, mx: f32, my: f32, mclick: bool) -> bool:
     new_hover = tile_hit_test(ui.tiles, ui.hits, mx * ui.dpi, my * ui.dpi)
     dirty_mask = ui_frame_begin()

@@ -1,34 +1,32 @@
 #import "template.typ": *
 
-= User Interface (`@state`, `@ui`, and `std.ui`) #status("v2")
+= User Interface (`@state` and `std.ui`) #status("v2")
 
 This chapter specifies Neolang's data-oriented user interface architecture, combining
-compiler-tracked reactive invalidation (`@state` and `@ui`), zero-closure indentation-scoped
-layout (`@scope_exit` + `with`), a flat Structure-of-Arrays primitive table (`Table[UiPrim]`),
-$32 times 32$ dirty-tile damage tracking, and pixel-parity CPU SIMD and native `@gpu`
-compute rendering.
+compiler-tracked frame-level invalidation (`@state` and `NEO_UI_DIRTY_MASK`), zero-closure
+indentation-scoped layout (`@scope_exit` + `with`), a flat Structure-of-Arrays primitive table
+(`Table[UiPrim]`), $32 times 32$ dirty-tile damage tracking, and pixel-parity CPU SIMD and
+native `@gpu` compute rendering.
 
-== Reactive State and UI Regions (`@state` & `@ui`)
+== Reactive State Invalidation (`@state`)
 
 #syntax[
 ```
 StateAttr :
     "@state" NEWLINE
-
-UiAttr :
-    "@ui" ( "(" "always" ")" )? NEWLINE
 ```
 ]
 
 #rule("ui.state.layout")[
-  The `@state` attribute marks a `struct` for fine-grained reactive UI invalidation:
+  The `@state` attribute marks a `struct` for frame-level reactive UI invalidation:
   - A `@state` struct is affine (non-`Copy`) and CANNOT be combined with `@repr(c)` or
     `@simd` (compile-time error `ui.state.layout`).
-  - The compiler appends a hidden, 8-byte-aligned 24-byte trailing header
-    `{ epoch: u64, region_mask: u64, state_id: u64 }` to the struct layout.
-  - Mutating fields of a `@state` struct emits compiler-hoisted write barriers that
-    increment `epoch` and atomically OR `region_mask` into the global `NEO_UI_DIRTY_MASK`
-    bitset.
+  - Mutating fields of a `@state` struct (or updating it via struct spread) emits
+    compiler-hoisted write barriers that atomically set a dirty bit in the global
+    `NEO_UI_DIRTY_MASK` bitset.
+  - Passing a whole `mut s: State` to a Neolang function does NOT eagerly dirty
+    `NEO_UI_DIRTY_MASK`; write barriers fire only when fields are actually mutated (or when
+    a sub-field is passed `mut` to a helper or an `extern:` call).
 ]
 
 #rule("ui.table.reactive")[
@@ -43,49 +41,16 @@ UiAttr :
     table and propagates `region_mask` into `NEO_UI_DIRTY_MASK`.
 ]
 
-#rule("ui.fn.sig")[
-  Functions annotated with `@ui` or `@ui(always)` obey the following signature rules:
-  - The first parameter MUST be a mutable struct (`mut ui: Ui`); otherwise the compiler
-    emits `ui.fn.sig`.
-  - Under `@ui` (tracked mode), every subsequent non-`Copy` struct parameter MUST be
-    marked `@state`; passing an untracked non-`Copy` struct emits `ui.param.state`.
-]
-
-#rule("ui.region.cache")[
-  Tracked `@ui` functions are automatically memoized in a thread-local region cache keyed by
-  `(fn_id, state_id)`:
-  - On entry, the compiler-emitted prologue checks:
-    1. The `epoch` of each `@state` parameter.
-    2. The `struct_epoch` and `dirty_cols` of each `Table[T]` parameter, masked against the
-       compiler-inferred per-parameter column read mask—mutations to columns not read by the
-       `@ui` function do NOT invalidate the region.
-    3. A compiler-sized packed byte snapshot of all `Copy` value parameters.
-  - When all tracked dependencies match the cached snapshot and the region's bit in the
-    current frame dirty mask is clear, the function skips execution in $O(1)$.
-  - Write barriers on `mut` `@state` parameters are deferred until actual field writes, so
-    passing `mut s: State` to a `@ui` function without mutating it does NOT self-dirty the
-    region.
-]
-
-#rule("ui.purity")[
-  Calling untracked hardware clock intrinsics (`clock_cycles()`, `clock_nanos()`,
-  `clock_frequency()`, `timer_overhead()`) or `extern:` functions inside a tracked `@ui`
-  function emits a `ui.purity` warning. Annotating the function with `@ui(always)` (which
-  bypasses region memoization and runs every frame) or `@allow(ui_untracked)` suppresses the
-  warning.
-]
-
 #rule("ui.intrinsics")[
-  The compiler provides four built-in UI runtime intrinsics:
-  - `ui_frame_begin() -> u64` — atomically snapshots and clears `NEO_UI_DIRTY_MASK` for the
-    upcoming frame and resets the active `@ui` parent stack.
-  - `ui_region_reset()` — clears the thread-local `@ui` region cache and global dirty mask
-    (for tests or window recreation).
+  The compiler provides three built-in UI runtime intrinsics:
+  - `ui_frame_begin() -> u64` — atomically snapshots and clears `NEO_UI_DIRTY_MASK`. Used
+    both by `ui_idle_check` (to skip idle frames) and after an immediate-mode build pass (to
+    detect same-frame `@state` mutations that require a second layout pass).
   - `ui_debug_damage() -> bool` / `ui_set_debug_damage(on: bool)` — queries or toggles the
     live dirty-tile damage heat map (also enabled at launch via `--ui-debug-damage`).
 ]
 
-== Example: Reactive `@state` and `@ui` Regions
+== Example: Frame-Level `@state` Invalidation
 
 ```python
 @state
@@ -93,11 +58,6 @@ struct PlayerState:
     hp:   i32 = 100
     mana: i32 = 50
 
-struct ItemRow:
-    price:  i32 = 0
-    secret: i32 = 0
-
-@ui
 fn draw_hud(mut ui: Ui, mut f: UiFont, mut player: PlayerState):
     with ui.flow_down(12.0, 0.0):
         label = ui.frame_arena.format("HP: %", player.hp)
@@ -105,14 +65,6 @@ fn draw_hud(mut ui: Ui, mut f: UiFont, mut player: PlayerState):
         if ui_button_label(mut ui, mut f, "Heal +10", 15.0, 120.0, 36.0,
                            UI_GREEN, 0xFF66BB6A, UI_WHITE, 8.0):
             player.hp += 10
-
-@ui
-fn draw_prices(mut ui: Ui, mut f: UiFont, items: Table[ItemRow]):
-    # Only reads `items.price`; mutating `items.secret` will NOT re-run this region.
-    mut sum: i32 = 0
-    loop i in 0..items.count:
-        sum += items.price[i]
-    ui_text(mut ui, mut f, ui.frame_arena.format("Total: %", sum), 16.0, UI_WHITE)
 ```
 
 == Shared Primitive Schema (`std.ui.schema`)

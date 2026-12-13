@@ -174,16 +174,12 @@ define_runtime_fns! {
     TableAppend         => rt_table_append,
     TableDrop           => rt_table_drop,
 
-    // UI Dirty Mask, Region Cache & `@state` IDs
+    // UI Dirty Mask & Debug Damage
     UiDirtyMaskTake     => rt_ui_dirty_mask_take,
     UiDirtyMaskOr       => rt_ui_dirty_mask_or,
     UiFrameBegin        => rt_ui_frame_begin,
-    UiRegionBegin       => rt_ui_region_begin,
-    UiRegionEnd         => rt_ui_region_end,
-    UiRegionReset       => rt_ui_region_reset,
     UiDebugDamage       => rt_ui_debug_damage,
     UiSetDebugDamage    => rt_ui_set_debug_damage,
-    NextStateId         => rt_next_state_id,
 
     // Concurrency Primitives (`spec/08`)
     // Atomic[T]

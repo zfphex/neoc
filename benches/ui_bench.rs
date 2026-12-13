@@ -2,7 +2,7 @@
 //!
 //! Run with: `cargo run --release --bin ui_bench`
 //! Measures:
-//!   1. Idle hover gate (`ui_idle_check`) & `@ui` auto-skip latency (ns/op & cycles/op).
+//!   1. Idle hover gate (`ui_idle_check`) latency (ns/op & cycles/op).
 //!   2. 10,000-row clipped `virtual_list` scroll + layout + binning + rasterization.
 //!   3. CPU SIMD dirty-tile rasterization + DamageRect blit vs GPU `@gpu(compute, 8, 8, 1)`
 //!      sweep across dirty tile counts (1..full screen) at 1280x720 and 1920x1080 to find
@@ -27,15 +27,6 @@ extern:
 fn clock_us() -> i64:
     unsafe:
         return neowin_clock_us()
-
-@state
-struct BenchState:
-    counter: i32 = 0
-
-@ui
-fn bench_panel(mut ui: Ui, mut st: BenchState):
-    _ = st.counter
-    ui_rect(mut ui, 40.0, 20.0, UI_BLUE, 4.0)
 
 # Simulates a CPU DamageRect blit of dirty 32x32 tiles from `src` to a persistent window framebuffer `dst`.
 fn cpu_damage_rect_blit(src: [u32], mut dst: mut [u32], g: TileGrid):
@@ -171,17 +162,15 @@ fn run_crossover_sweep(mut f: UiFont, mut g: Gpu, w: u32, h: u32):
     gpu_renderer_free(mut gpu_r, mut g)
 
 fn main() -> i32:
-    ui_region_reset()
+    _ = ui_frame_begin()
     ui_set_debug_damage(false)
     mut f = ui_font_load_system()
     mut g = gpu_create()
 
-    # 1. Idle Hover Gate & @ui Auto-Skip (100,000 iterations)
+    # 1. Idle Hover Gate (100,000 iterations)
     mut ui = ui_new(1280, 720, 1.0)
-    mut st = BenchState(counter: 1)
     ui_begin_frame(mut ui, 1280, 720, -1.0, -1.0, false, false)
     _ = ui_button(mut ui, 100.0, 32.0, UI_BLUE, UI_ACCENT, 4.0)
-    bench_panel(mut ui, mut st)
     ui_end_frame(mut ui)
 
     n_fast: i64 = 100000
@@ -199,20 +188,8 @@ fn main() -> i32:
     idle_ns = ((t1 - t0) * 1000) / n_fast
     idle_cyc = (c1 - c0) / (n_fast as u64)
 
-    c2 = clock_cycles()
-    t2 = clock_us()
-    i = 0
-    loop i < n_fast:
-        bench_panel(mut ui, mut st)
-        i += 1
-    t3 = clock_us()
-    c3 = clock_cycles()
-    skip_ns = ((t3 - t2) * 1000) / n_fast
-    skip_cyc = (c3 - c2) / (n_fast as u64)
-
     print("=== Microbenchmarks (100k iters, --release) ===")
     print("  ui_idle_check : % ns/op (% cyc/op)", idle_ns, idle_cyc)
-    print("  @ui auto-skip : % ns/op (% cyc/op)", skip_ns, skip_cyc)
 
     # 2. 10,000-row clipped virtual_list (layout + binning + CPU vs GPU rasterization)
     mut v_ui = ui_new(1280, 720, 1.0)

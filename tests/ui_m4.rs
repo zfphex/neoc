@@ -13,7 +13,7 @@ use ui.layout
 use ui.render_cpu
 
 fn main() -> i32:
-    ui_region_reset()
+    _ = ui_frame_begin()
     ui_set_debug_damage(false)
     mut ui = ui_new(320, 128, 1.0)
     mut cpu = cpu_renderer_new(320, 128, UI_DARK_BG)
@@ -108,24 +108,13 @@ use ui.schema
 use ui.tiles
 use ui.layout
 
-@state
-struct BenchState:
-    counter: i32 = 0
-
-@ui
-fn bench_panel(mut ui: Ui, mut st: BenchState):
-    _ = st.counter
-    ui_rect(mut ui, 40.0, 20.0, UI_BLUE, 4.0)
-
 fn main() -> i32:
-    ui_region_reset()
+    _ = ui_frame_begin()
     mut ui = ui_new(1280, 720, 1.0)
-    mut st = BenchState(counter: 1)
 
-    # Seed one button + one @ui panel
+    # Seed one button
     ui_begin_frame(mut ui, 1280, 720, -1.0, -1.0, false, false)
     _ = ui_button(mut ui, 100.0, 32.0, UI_BLUE, UI_ACCENT, 4.0)
-    bench_panel(mut ui, mut st)
     ui_end_frame(mut ui)
 
     # 1. Idle hover gate benchmark (10,000 iterations)
@@ -140,16 +129,7 @@ fn main() -> i32:
     assert(idle_hits == 10000)
     idle_cycles_per_call = (t1 - t0) / 10000
 
-    # 2. `@ui` auto-skip benchmark (10,000 iterations)
-    t2 = clock_cycles()
-    i = 0
-    loop i < 10000:
-        bench_panel(mut ui, mut st)
-        i += 1
-    t3 = clock_cycles()
-    skip_cycles_per_call = (t3 - t2) / 10000
-
-    # 3. 10,000-row virtual_list O(1) windowing benchmark (10,000 scroll steps)
+    # 2. 10,000-row virtual_list O(1) windowing benchmark (10,000 scroll steps)
     mut scroll = ScrollState(offset_y: 0.0, velocity_y: 0.0, row_h: 28.0)
     t4 = clock_cycles()
     i = 0
@@ -163,11 +143,10 @@ fn main() -> i32:
     assert(row_acc > 0)
     vlist_cycles_per_call = (t5 - t4) / 10000
 
-    print("UI M4 bench: idle_gate=% cyc/op, ui_auto_skip=% cyc/op, virtual_list=% cyc/op", idle_cycles_per_call, skip_cycles_per_call, vlist_cycles_per_call)
+    print("UI M4 bench: idle_gate=% cyc/op, virtual_list=% cyc/op", idle_cycles_per_call, vlist_cycles_per_call)
 
     # Sanity regression bounds (generous for debug/CI hosts, catches accidental O(N) regressions)
     assert(idle_cycles_per_call < 5000)
-    assert(skip_cycles_per_call < 5000)
     assert(vlist_cycles_per_call < 1000)
     return 0
 "#;

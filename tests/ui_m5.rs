@@ -12,7 +12,7 @@ use ui.layout
 use ui.render_cpu
 
 fn main() -> i32:
-    ui_region_reset()
+    _ = ui_frame_begin()
     mut ui = ui_new(320, 240, 1.0)
     mut f = ui_font_load_system()
     mut cpu = cpu_renderer_new(320, 240, UI_DARK_BG)

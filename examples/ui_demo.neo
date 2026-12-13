@@ -85,12 +85,14 @@ fn draw_demo(
                     vol_i = (state.volume + 0.5) as i32
                     vol_label = ui.frame_arena.format("Master Volume: % pct", vol_i)
                     ui_text(mut ui, mut f, vol_label, 14.0, 0xFF94A3B8)
-                    state.volume = ui_slider(mut ui, 330.0, 24.0, state.volume, 0.0, 100.0)
+                    new_vol = ui_slider(mut ui, 330.0, 24.0, state.volume, 0.0, 100.0)
+                    if new_vol != state.volume:
+                        state.volume = new_vol
 
                     # Checkbox toggling live dirty-tile heat map
-                    prev_heat = state.debug_heat
-                    state.debug_heat = ui_checkbox(mut ui, mut f, "Show Dirty-Tile Heat Map", 15.0, state.debug_heat)
-                    if state.debug_heat != prev_heat:
+                    new_heat = ui_checkbox(mut ui, mut f, "Show Dirty-Tile Heat Map", 15.0, state.debug_heat)
+                    if new_heat != state.debug_heat:
+                        state.debug_heat = new_heat
                         ui_set_debug_damage(state.debug_heat)
 
                     # Backend toggle button: Purple = GPU Compute, Orange = CPU SIMD
@@ -130,7 +132,7 @@ fn draw_demo(
 
 @offthread
 fn main():
-    ui_region_reset()
+    _ = ui_frame_begin()
     mut win = window_create("Neolang UI Demo [Widgets + 10k Virtual List + CPU/GPU]", 820, 500)
     init_w = win.scaled_width() as u32
     init_h = win.scaled_height() as u32
@@ -237,10 +239,9 @@ fn main():
         prev_w = w_u32
         prev_h = h_u32
 
-        hp_before = state.hp
-        gpu_before = state.use_gpu
-        heat_before = state.debug_heat
+        prev_heat = state.debug_heat
 
+        _ = ui_frame_begin()
         ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, mclick)
         mut si: u64 = 0
         loop si < scroll_evs.len:
@@ -258,12 +259,13 @@ fn main():
 
         draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll)
 
-        if state.hp != hp_before || state.use_gpu != gpu_before || state.debug_heat != heat_before:
-            switched_backend = state.use_gpu != prev_use_gpu || state.debug_heat != heat_before
+        if ui_frame_begin() != 0:
+            switched_backend = state.use_gpu != prev_use_gpu || state.debug_heat != prev_heat
             ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, false)
             if full_redraw || switched_backend:
                 tile_grid_mark_all_dirty(mut ui.tiles)
             draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll)
+            _ = ui_frame_begin()
         else if state.use_gpu != prev_use_gpu:
             tile_grid_mark_all_dirty(mut ui.tiles)
 
