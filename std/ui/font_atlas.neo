@@ -12,6 +12,7 @@ const UI_ATLAS_PIXELS: i32 = 262144
 const UI_GLYPH_CACHE_CAP: i32 = 4096
 const UI_GLYPH_CACHE_MAX: i32 = 2800
 const UI_GLYPH_CACHE_MASK: u64 = 4095
+const UI_SHAPED_RUN_CAP: u32 = 256
 
 const UI_SUBPIXEL_PHASES: i32 = 3
 const UI_SUBPIXEL_PAD: i32 = 2
@@ -29,6 +30,20 @@ struct UiAtlasGlyph:
     bearing_y: i32 = 0
     advance:   f32 = 0.0
 
+struct ShapedRunKey:
+    text_hash:   u64 = 0
+    size_px_x16: u32 = 0
+    max_w_x16:   u32 = 0
+
+struct ShapedRun:
+    key:         ShapedRunKey = ShapedRunKey(..default)
+    width:       f32 = 0.0
+    height:      f32 = 0.0
+    glyph_start: u32 = 0
+    glyph_count: u32 = 0
+    last_frame:  u64 = 0
+    occupied:    bool = false
+
 struct UiFont:
     font:       Font
     metrics:    FontMetrics
@@ -45,6 +60,11 @@ struct UiFont:
     glyphs:     Table[UiAtlasGlyph]
     cache_keys: Vec[u64]
     cache_vals: Vec[i32]
+    # Content-addressed shaped-run LRU cache
+    runs:       Vec[ShapedRun]
+    run_frame:  u64
+    run_hits:   u64
+    run_misses: u64
     # Reusable SoA rasterizer scratch buffers (zero steady-state allocs)
     q_x0:       Vec[f32]
     q_y0:       Vec[f32]
@@ -73,24 +93,31 @@ fn ui_ceil_i32(x: f32) -> i32:
     return select((i as f32) < x, i + 1, i)
 
 fn ui_font_new(f: Font) -> UiFont:
-    m = font_metrics(f)
-
+    mut m = FontMetrics(..default)
     mut ascii_gid = Vec[u32]()
     mut ascii_adv = Vec[i32]()
     loop i in 0..128:
         ascii_gid.push(0)
         ascii_adv.push(0)
-    has_kern = font_fill_ascii_gids(f, ascii_gid.as_mut_slice())
-    loop i in 0..128:
-        gid = ascii_gid[i]
-        if gid != 0 || i == 32:
-            gm = font_glyph_metrics(f, gid)
-            ascii_adv[i] = gm.advance
-
+    mut has_kern = false
     mut ascii_kern = Vec[i32]()
-    if has_kern:
-        ascii_kern.resize(16384, 0)
-        _ = font_fill_ascii_kern(f, ascii_gid.as_slice(), ascii_kern.as_mut_slice())
+    if font_is_valid(f):
+        m = font_metrics(f)
+        has_kern = font_fill_ascii_gids(f, ascii_gid.as_mut_slice())
+        loop i in 0..128:
+            gid = ascii_gid[i]
+            if gid != 0 || i == 32:
+                gm = font_glyph_metrics(f, gid)
+                ascii_adv[i] = gm.advance
+        if has_kern:
+            ascii_kern.resize(16384, 0)
+            _ = font_fill_ascii_kern(f, ascii_gid.as_slice(), ascii_kern.as_mut_slice())
+
+    mut runs = Vec[ShapedRun]()
+    mut ri: u32 = 0
+    loop ri < UI_SHAPED_RUN_CAP:
+        runs.push(ShapedRun(..default))
+        ri += 1
 
     mut atlas = Vec[u32]()
     atlas.resize(UI_ATLAS_PIXELS as u64, 0)
@@ -130,6 +157,10 @@ fn ui_font_new(f: Font) -> UiFont:
         glyphs: Table[UiAtlasGlyph](),
         cache_keys: ckeys,
         cache_vals: cvals,
+        runs: runs,
+        run_frame: 1,
+        run_hits: 0,
+        run_misses: 0,
         q_x0: q_x0,
         q_y0: q_y0,
         q_cx: q_cx,
@@ -192,8 +223,14 @@ fn ui_font_reset_atlas(mut r: UiFont):
 
 @inline
 fn ui_font_line_height(r: UiFont, px_size: f32) -> f32:
+    if !font_is_valid(r.font) || r.metrics.units_per_em == 0:
+        return px_size * 1.25
     scale = px_size / (r.metrics.units_per_em as f32)
     return ((r.metrics.ascender - r.metrics.descender + r.metrics.line_gap) as f32) * scale
+
+@inline
+fn ui_font_next_frame(mut r: UiFont):
+    r.run_frame += 1
 
 @inline
 fn ui_font_ascender(r: UiFont, px_size: f32) -> f32:
@@ -219,6 +256,77 @@ fn ui_font_measure_width(r: UiFont, text: str, px_size: f32) -> f32:
             prev_ascii = -1
         i += 1
     return pen_x
+
+# Looks up or measures a wrapped text run by content hash (zero heap string allocations).
+# Uses real TrueType font metrics when a font is loaded, with monospace fallback otherwise.
+# Returns `(width, height, was_cache_hit)`.
+fn ui_font_measure_wrapped(
+    mut r: UiFont,
+    text: str,
+    px_size: f32,
+    max_width: f32,
+) -> (f32, f32, bool):
+    h = text.hash()
+    sz_q = (px_size * 16.0) as u32
+    mw_q = (max_width * 16.0) as u32
+    cap = r.runs.len
+    line_h = ui_font_line_height(r, px_size)
+    if cap == 0:
+        mut est_w = ui_font_measure_width(r, text, px_size)
+        mut est_h = line_h
+        if max_width > 0.0 && est_w > max_width:
+            lines = ((est_w / max_width) as u32) + 1
+            est_w = max_width
+            est_h = (lines as f32) * line_h
+        return (est_w, est_h, false)
+
+    # Probe 8-way associative window from hash slot, evicting LRU on miss
+    base = (h % cap) as u64
+    mut evict_slot = base
+    mut oldest_frame: u64 = 0xFFFFFFFFFFFFFFFF
+
+    mut probe: u64 = 0
+    loop probe < 8 && probe < cap:
+        idx = (base + probe) % cap
+        mut entry = r.runs[idx]
+        if entry.occupied:
+            if entry.key.text_hash == h && entry.key.size_px_x16 == sz_q && entry.key.max_w_x16 == mw_q:
+                entry.last_frame = r.run_frame
+                r.runs[idx] = entry
+                r.run_hits += 1
+                return (entry.width, entry.height, true)
+            if entry.last_frame < oldest_frame:
+                oldest_frame = entry.last_frame
+                evict_slot = idx
+        else:
+            evict_slot = idx
+            oldest_frame = 0
+            break
+        probe += 1
+
+    # Cache miss: compute wrapped metrics using real TrueType advances & kerning
+    r.run_misses += 1
+    mut est_w = ui_font_measure_width(r, text, px_size)
+    mut est_h = line_h
+    if max_width > 0.0 && est_w > max_width:
+        lines = ((est_w / max_width) as u32) + 1
+        est_w = max_width
+        est_h = (lines as f32) * line_h
+
+    r.runs[evict_slot] = ShapedRun(
+        key: ShapedRunKey(
+            text_hash: h,
+            size_px_x16: sz_q,
+            max_w_x16: mw_q,
+        ),
+        width: est_w,
+        height: est_h,
+        glyph_start: 0,
+        glyph_count: text.len as u32,
+        last_frame: r.run_frame,
+        occupied: true,
+    )
+    return (est_w, est_h, false)
 
 @inline
 fn ui_glyph_key(gid: u32, size_q: u32, phase: i32) -> u64:

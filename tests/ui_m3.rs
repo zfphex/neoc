@@ -218,3 +218,124 @@ fn main() -> i32:
     let exit_code = jit.call_i32(compiled.linked.entry_offset.expect("entry"));
     assert_eq!(exit_code, 0);
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+fn test_std_ui_cpu_pixels_direct_bgra8_upload_blit() {
+    let src = r#"
+use gpu
+use ui.schema
+use ui.tiles
+use ui.layout
+use ui.render_cpu
+use ui.render_gpu
+
+fn main() -> i32:
+    mut ui = ui_new(64, 64, 1.0)
+    mut cpu = cpu_renderer_new(64, 64, UI_DARK_BG)
+    mut g = gpu_create()
+    mut gpu_r = gpu_renderer_new(mut g, 64, 64, UI_DARK_BG)
+
+    ui_begin_frame(mut ui, 64, 64, -1.0, -1.0, false, false)
+    tile_grid_mark_all_dirty(mut ui.tiles)
+    with ui.flow_right(0.0, 0.0):
+        ui_rect(mut ui, 20.0, 64.0, UI_RED, 0.0)
+        ui_rect(mut ui, 20.0, 64.0, UI_GREEN, 0.0)
+        ui_rect(mut ui, 24.0, 64.0, UI_BLUE, 0.0)
+    ui_end_frame(mut ui)
+
+    rendered = cpu_render_dirty_tiles(mut cpu, ui.tiles, ui.prims)
+    assert(rendered > 0)
+
+    # Direct BGRA8_UNORM texture upload from ARGB8888 (little-endian BGRA) CPU pixels
+    cpu_tex = g.texture_create_init_u32(64, 64, FORMAT_BGRA8_UNORM, USAGE_SAMPLED, cpu.pixels.as_slice())
+    dst_tex = g.texture_create(64, 64, FORMAT_RGBA8_UNORM, USAGE_COLOR | USAGE_SAMPLED)
+    blit_root = UiBlitRoot(
+        src: cpu_tex.sampled(),
+        samp: gpu_r.samp.sampler_id(),
+        uv_scale: f32x2(1.0, 1.0),
+    )
+    with g.submit_scope():
+        with g.render_texture(dst_tex, 0.0, 0.0, 0.0, 1.0):
+            g.draw(gpu_r.vs_blit, gpu_r.fs_blit, DRAW_OPAQUE, blit_root.as_bytes(), 0, 3)
+    g.wait_last()
+
+    mut out_bytes = Vec[u8]()
+    out_bytes.resize(64 * 64 * 4, 0)
+    assert(g.texture_read(dst_tex, mut out_bytes))
+
+    # Sample interior of RED (x=10), GREEN (x=30), BLUE (x=50) at y=32
+    xs: [u64, 3] = [10, 30, 50]
+    mut k: u64 = 0
+    loop k < 3:
+        px = xs[k]
+        idx = (32 as u64) * 64 + px
+        cpx = cpu.pixels[idx]
+        cr = ((cpx >> 16) & 0xFF) as u8
+        cg = ((cpx >> 8) & 0xFF) as u8
+        cb = (cpx & 0xFF) as u8
+        ca = ((cpx >> 24) & 0xFF) as u8
+        off = idx * 4
+        assert(out_bytes[off] == cr)
+        assert(out_bytes[off + 1] == cg)
+        assert(out_bytes[off + 2] == cb)
+        assert(out_bytes[off + 3] == ca)
+        k += 1
+
+    # Frame 2: overwrite the same persistent BGRA8 texture in-place via texture_write_u32
+    ui_begin_frame(mut ui, 64, 64, -1.0, -1.0, false, false)
+    tile_grid_mark_all_dirty(mut ui.tiles)
+    with ui.flow_right(0.0, 0.0):
+        ui_rect(mut ui, 20.0, 64.0, UI_BLUE, 0.0)
+        ui_rect(mut ui, 20.0, 64.0, UI_RED, 0.0)
+        ui_rect(mut ui, 24.0, 64.0, UI_GREEN, 0.0)
+    ui_end_frame(mut ui)
+    _ = cpu_render_dirty_tiles(mut cpu, ui.tiles, ui.prims)
+    assert(g.texture_write_u32(cpu_tex, cpu.pixels.as_slice()))
+    with g.submit_scope():
+        with g.render_texture(dst_tex, 0.0, 0.0, 0.0, 1.0):
+            g.draw(gpu_r.vs_blit, gpu_r.fs_blit, DRAW_OPAQUE, blit_root.as_bytes(), 0, 3)
+    g.wait_last()
+    assert(g.texture_read(dst_tex, mut out_bytes))
+
+    k = 0
+    loop k < 3:
+        px = xs[k]
+        idx = (32 as u64) * 64 + px
+        cpx = cpu.pixels[idx]
+        cr = ((cpx >> 16) & 0xFF) as u8
+        cg = ((cpx >> 8) & 0xFF) as u8
+        cb = (cpx & 0xFF) as u8
+        ca = ((cpx >> 24) & 0xFF) as u8
+        off = idx * 4
+        assert(out_bytes[off] == cr)
+        assert(out_bytes[off + 1] == cg)
+        assert(out_bytes[off + 2] == cb)
+        assert(out_bytes[off + 3] == ca)
+        k += 1
+
+    g.free_texture(cpu_tex)
+    g.free_texture(dst_tex)
+    gpu_renderer_free(mut gpu_r, mut g)
+    g.wait_idle()
+    g.gpu_destroy()
+    return 0
+"#;
+
+    let ws_tmp = std::path::PathBuf::from("examples/_tmp_ui_bgra_blit.neo");
+    std::fs::write(&ws_tmp, src).expect("write ws temp neo file");
+    let opts = CompileOptions {
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+    let res = compile_file(&ws_tmp, opts);
+    let _ = std::fs::remove_file(&ws_tmp);
+
+    let compiled = match res {
+        Ok(c) => c,
+        Err(e) => panic!("ui_bgra_blit compile_file failed:\n{e}"),
+    };
+    let jit = JitMemory::from_code(&compiled.linked.code).expect("jit failed");
+    let exit_code = jit.call_i32(compiled.linked.entry_offset.expect("entry"));
+    assert_eq!(exit_code, 0);
+}

@@ -258,6 +258,12 @@ mod imp {
                 }))
             })
         }
+        fn neolang_gpu_texture_write(handle: i64, tex_id: u32, src_ptr: *const u8, src_len: u64) -> i32 {
+            if src_ptr.is_null() || src_len == 0 { return 0; }
+            with_host(handle, 0, |h| {
+                log_err("texture write", 0, h.session.write_texture_id(tex_id, opt_slice(src_ptr, src_len)).map(|()| 1))
+            })
+        }
         fn neolang_gpu_texture_read(handle: i64, tex_id: u32, dst_ptr: *mut u8, dst_len: u64) -> i32 {
             if dst_ptr.is_null() || dst_len == 0 { return 0; }
             with_host(handle, 0, |h| {

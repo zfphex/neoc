@@ -11,7 +11,6 @@
 
 use ui.schema
 use ui.tiles
-use ui.text
 use ui.font_atlas
 
 const LAYOUT_FLOW_DOWN: u32   = 0
@@ -175,8 +174,6 @@ struct Ui:
     shift_down:     bool
     prims:          Table[UiPrim]
     glyph_buf:      Table[UiPrim]
-    anims:          Vec[AnimSlot]
-    regions:        Vec[RegionSlot]
     tiles:          TileGrid
     frame_arena:    Region
     boxes:          Table[LayoutBox]
@@ -209,8 +206,6 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         shift_down: false,
         prims: Table[UiPrim](),
         glyph_buf: Table[UiPrim](),
-        anims: Vec[AnimSlot](),
-        regions: Vec[RegionSlot](),
         tiles: tile_grid_new(w, h),
         frame_arena: Region(65536),
         boxes: Table[LayoutBox](),
@@ -229,7 +224,6 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         chars: Vec[u8](),
         anim_active: false,
     )
-    ui.anims.push(AnimSlot(..default))
     return ui
 
 # Feeds a scroll event (e.g. from `win.scroll_events()`) into the current frame.
@@ -1237,14 +1231,14 @@ fn ui_flex_rect(mut ui: Ui, weight: f32, cross_size: f32, color: u32, radius: f3
         ))
         ui_advance_est(mut ui, cross_size, 0.0)
 
-# Width-dependent wrapping text block backed by content-addressed `TextCache`.
+# Width-dependent wrapping text block backed by `UiFont`'s content-addressed shaped-run LRU.
 # Re-wraps dynamically in the forward layout pass if the parent's resolved width changes.
-fn ui_wrapped_text_box(mut ui: Ui, mut tc: TextCache, text: str, font_id: u32, size_px: f32, bg: u32) -> (f32, f32):
+fn ui_wrapped_text_box(mut ui: Ui, mut uf: UiFont, text: str, size_px: f32, bg: u32) -> (f32, f32):
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
     avail_w = parent_scope.est_w
-    w, h, _ = text_cache_measure(mut tc, text, font_id, size_px, avail_w)
-    unwrapped_w = (text.len as f32) * (size_px * 0.6)
-    line_h = size_px * 1.25
+    w, h, _ = ui_font_measure_wrapped(mut uf, text, size_px, avail_w)
+    unwrapped_w = ui_font_measure_width(uf, text, size_px)
+    line_h = ui_font_line_height(uf, size_px)
     ui.boxes.push(LayoutBox(
         parent: parent_scope.box_idx,
         box_flags: pack_box_flags(BOX_RECT, 0, 0, 0, SIZE_FIT, SIZE_FIT, BF_WRAPS_TEXT),

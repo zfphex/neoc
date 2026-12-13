@@ -118,48 +118,48 @@ fn draw_prices(mut ui: Ui, mut f: UiFont, items: Table[ItemRow]):
 == Shared Primitive Schema (`std.ui.schema`)
 
 #rule("ui.schema.prims")[
-  `std.ui.schema` defines `UiPrim`, a flat 16-column Structure-of-Arrays primitive row stored
+  `std.ui.schema` defines `UiPrim`, a flat 14-column Structure-of-Arrays primitive row stored
   in `Table[UiPrim]` (well within `Table[T]`'s 64-column limit):
   - Eight scalar geometry and clip columns (`x`, `y`, `w`, `h`, `clip_min_x`, `clip_min_y`,
     `clip_max_x`, `clip_max_y: f32`) enabling full-width SIMD layout and tile-binning sweeps.
   - Packed ARGB8888 `color: u32` and `border_color: u32` (`pack_rgba8(r, g, b, a)`),
-    per-corner `radii_packed: u32` (`pack_radii(tl, tr, br, bl)`), `meta_packed: u32`,
-    `border_w: f32`, bindless `tex: Tex2d`, `@packed uv: Vec4f`, and
+    per-corner `radii_packed: u32` (`pack_radii(tl, tr, br, bl)`), `meta_packed: u32`
+    (packing atlas coordinates for glyphs), `border_w: f32`, and
     `prim_flags: PrimFlags` (`RoundedRect`, `Border`, `Textured`, `Glyph`, `Clipped`).
-]
-
-#rule("ui.schema.aux")[
-  Supporting schema records separate animation and hierarchy metadata from primitive rows:
-  - `AnimSlot` — a 32-byte `@repr(c)` slot (`offset_x`, `offset_y`, `scale_x`, `scale_y`,
-    `tint`, `dirty`) mutated in $O(1)$ without re-running widget code.
-  - `GroupTransform` — deferred $O(1)$ translation record `(start_prim, end_prim, dx, dy, depth)`
-    for large containers.
-  - `RegionSlot` — persistent per-`@ui` region bounds and previous tile extents.
 ]
 
 == Scoped Layout, Input, and Core Widgets (`std.ui.layout`)
 
 #rule("ui.layout.scopes")[
-  `Ui` declares `@scope_exit(ui_scope_exit)`, allowing containers to be authored as
-  zero-closure indentation-scoped `with` blocks:
+  `Ui` declares `@scope_exit(ui_pop_box)`, allowing containers to be authored as
+  zero-closure indentation-scoped `with` blocks that push a `LayoutBox` onto the active
+  parent scope and pop it on block exit:
   - Flow and alignment: `with ui.flow_down(gap, pad):`, `with ui.flow_right(gap, pad):`,
-    and `with ui.center():`.
-  - Clipping and virtualization: `with ui.clip_rect(w, h):` (intersects child clip bounds
-    and hit-test rectangles) and `with ui.virtual_list(w, h, range):`.
-  - Two-pass flex containers: `with ui.flex_row(gap, pad):` and `with ui.flex_col(gap, pad):`.
+    `with ui.center():`, `with ui.align_right():`, and `with ui.align_bottom():`.
+  - Clipping, scrolling, and virtualization: `with ui.clip_rect(w, h):` (intersects child
+    clip bounds and hit-test rectangles), `with ui.scroll_area(mut scroll, w, h, content_h):`,
+    and `with ui.virtual_list(w, h, range):`.
+  - Single-pass flex containers: `with ui.flex_row(gap, pad):` and `with ui.flex_col(gap, pad):`.
 ]
 
-#rule("ui.layout.tiers")[
-  Layout resolution operates in two tiers to avoid general multi-pass constraint solving on
-  the common path:
-  - *Tier 1 (Single-Pass Flow & Centering):* Containers holding at most 64 primitives
-    (`TIER1_SIMD_THRESHOLD`) shift `prims.x` / `prims.y` in place via an L1d `simd loop` on
-    scope exit. Containers holding more than 64 primitives append a single `GroupTransform`
-    row in $O(1)$ that is resolved linearly at `ui_end_frame`.
-  - *Tier 2 (Two-Pass Bidirectional Flex):* Inside `with ui.flex_row(...)` or
-    `with ui.flex_col(...)`, a `loop pass in 0..2:` loop calling `ui_flex_pass(mut ui, pass)`
-    measures fixed and weighted (`ui_flex_rect`) children on pass `0` and places final
-    primitives on pass `1`.
+#rule("ui.layout.pipeline")[
+  Layout separates box declaration from primitive emission using a contiguous Structure-of-Arrays
+  `Table[LayoutBox]` arena (`ui.boxes`, 31 columns with bit-packed `box_flags`):
+  - *Build Pass (User Code Runs Once):* Containers and widgets append lightweight `LayoutBox`
+    rows (parent index, sizing modes `SIZE_FIT` / `SIZE_FIXED` / `SIZE_GROW`, padding, gap,
+    clipping, and widget payload) into `ui.boxes` without emitting primitives. Interactive
+    widgets resolve immediate hover/click state against the previous frame's resolved bounds
+    (`prev_hits` / `prev_scrolls`), falling back to a running scope estimate on frame 1.
+  - *Layout Pass (`ui_layout_boxes`, In-Place SoA Math):*
+    1. A reverse pass (`N - 1` down to `0`) computes bottom-up fit-content sizes, propagates
+       `SIZE_GROW` requirements to `SIZE_FIT` ancestors, and accumulates per-container fixed
+       sums and flex weight sums.
+    2. A forward pass (`0` to `N - 1`) resolves `SIZE_GROW` / flex dimensions, width-dependent
+       text wrapping, alignment and centering offsets, intersected clip rectangles, and final
+       `(x, y, w, h)` coordinates.
+  - *Emit Pass (`ui_emit_boxes`):* A single linear pass records resolved bounds for
+    interactive widgets and scroll viewports, culls zero-size or out-of-clip boxes, and emits
+    visible `UiPrim` rows and clipped `HitRect` entries at their exact final coordinates.
 ]
 
 #rule("ui.layout.dpi")[
@@ -176,18 +176,19 @@ fn draw_prices(mut ui: Ui, mut f: UiFont, items: Table[ItemRow]):
     hit-testing and checks active animations and reactive dirty bits; when `true`, the
     application may sleep on `win.wait_for_event()` with zero layout or rendering work.
   - *Frame Begin / Input / End:* `ui_begin_frame(mut ui, w, h, mx, my, mdown, mclick)`
-    resets per-frame primitive and hit tables; `ui_feed_scroll`, `ui_feed_key`, and
+    resets per-frame box, primitive, glyph, and hit tables; `ui_feed_scroll`, `ui_feed_key`, and
     `ui_feed_char` ingest window events; `with ui.frame_arena.checkpoint():` scopes
-    zero-allocation `ui.frame_arena.format(...)` strings; and `ui_end_frame(mut ui)`
-    resolves deferred `GroupTransform` rows, hashes primitives per $32 times 32$ tile against
-    the previous frame to mark dirty tiles, and bins primitives and hit rects into `ui.tiles`.
+    zero-allocation `ui.frame_arena.format(...)` strings; and `ui_end_frame(mut ui)` runs
+    `ui_layout_boxes`, emits visible primitives and hit rects via `ui_emit_boxes`, hashes
+    primitives per $32 times 32$ tile against the previous frame to mark dirty tiles, and bins
+    primitives and hit rects into `ui.tiles`.
   - *Animations:* `ui_hover_t(mut ui, speed, dt, hovered) -> f32` tracks smooth positional
     hover transitions and sets `ui.anim_active` while in motion.
 ]
 
 #rule("ui.layout.widgets")[
-  `std.ui.layout` provides core immediate-mode widgets built directly on `Table[UiPrim]`
-  and `TileGrid` hit-testing:
+  `std.ui.layout` provides core immediate-mode widgets backed by `Table[LayoutBox]`,
+  `Table[UiPrim]`, and `TileGrid` hit-testing:
   - `ui_rect`, `ui_badge`, `ui_button`, `ui_button_label`, `ui_text`, `ui_flex_rect`, and
     `ui_wrapped_text_box`.
   - `ui_checkbox` (click-to-toggle boolean state), `ui_slider` (click and pointer-captured
@@ -221,7 +222,7 @@ fn draw_prices(mut ui: Ui, mut f: UiFont, items: Table[ItemRow]):
   containing the pointer, honoring all active `clip_rect` bounds.
 ]
 
-== Text Shaping and Subpixel Glyph Atlas (`std.ui.font_atlas` & `std.ui.text`)
+== Text Shaping and Subpixel Glyph Atlas (`std.ui.font_atlas`)
 
 #rule("ui.text.atlas")[
   `UiFont` (`std.ui.font_atlas`, initialized via `ui_font_load_system`) rasterizes TrueType
@@ -235,10 +236,12 @@ fn draw_prices(mut ui: Ui, mut f: UiFont, items: Table[ItemRow]):
 ]
 
 #rule("ui.text.cache")[
-  `TextCache` (`std.ui.text`) caches shaped text measurements and line-wrap dimensions in a
-  flat content-addressed LRU slab keyed by `(hash(str), font_id, size_px_x16, max_w_x16)`.
-  Repeated frames and Tier 2 flex measuring passes hit the cache with zero heap string
-  allocations.
+  `UiFont` (`std.ui.font_atlas`: `ui_font_measure_wrapped`, `ui_font_next_frame`) caches
+  shaped text measurements and line-wrap dimensions in a flat content-addressed 8-way
+  associative LRU slab keyed by `(hash(str), size_px_x16, max_w_x16)`. Cache misses compute
+  dimensions from real TrueType advances, kerning, and line height (with monospace fallback
+  when no font outline is bound), backing `ui_wrapped_text_box` with zero heap string
+  allocations on repeated frames.
 ]
 
 == Dual-Compiled SDF Shading and CPU/GPU Rendering
@@ -265,9 +268,14 @@ fn draw_prices(mut ui: Ui, mut f: UiFont, items: Table[ItemRow]):
   `gpu_render_and_present_with_atlas`, `gpu_present_cpu_pixels`) executes the same
   dirty-tile pipeline on Metal 4 and Vulkan 1.4 via `@gpu(compute, 16, 16, 1)`
   (`ui_tile_compute`):
-  - All tile inputs are passed through a 120-byte `@repr(c)` `UiTileRoot` struct (within the
-    128-byte Vulkan push-constant limit) referencing device slices of `GpuUiPrim`,
-    `dirty_tiles`, per-tile bin offsets/counts/indices, and the shared glyph atlas.
+  - All tile inputs are passed through a 112-byte `@repr(c)` `UiTileRoot` struct (within the
+    128-byte Vulkan push-constant limit) referencing a `Gpu[GpuPrimCols]` descriptor over the
+    14 contiguous SoA primitive column buffers (uploaded directly from `Table[UiPrim]` with
+    zero CPU AoS repacking), `dirty_tiles`, per-tile bin offsets/counts/indices, and the
+    shared glyph atlas.
+  - `gpu_present_cpu_pixels` uploads CPU-rasterized ARGB8888 (little-endian BGRA8) pixels
+    directly into a persistent `FORMAT_BGRA8_UNORM` texture via `texture_write_u32` and
+    blits to the swapchain in a single submission without a compute unpack pass.
   - When `tiles.dirty_list.len == 0`, the renderer returns `0` with zero GPU command
     submissions or device wakeups.
   - Applications may initialize `GpuRenderer` asynchronously via `spawn` while rendering

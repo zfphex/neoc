@@ -5,9 +5,10 @@ use neoc::link::jit::JitMemory;
 #[test]
 fn test_std_ui_m4_tier2_flex_grow_wrapping_text_and_debug_damage() {
     let src = r#"
+use font
 use ui.schema
 use ui.tiles
-use ui.text
+use ui.font_atlas
 use ui.layout
 use ui.render_cpu
 
@@ -16,7 +17,7 @@ fn main() -> i32:
     ui_set_debug_damage(false)
     mut ui = ui_new(320, 128, 1.0)
     mut cpu = cpu_renderer_new(320, 128, UI_DARK_BG)
-    mut tc = text_cache_new(64, 128, 128)
+    mut uf = ui_font_new(Font(handle: 0))
 
     # Single-pass `flex_row` with 1 fixed child (44px) + 2 flex children (weights 1.0 and 2.0)
     # Total width = 320, gap = 8 * 2 = 16, fixed = 44 -> remaining = 260 -> unit = 260 / 3 = 86.6667
@@ -28,7 +29,7 @@ fn main() -> i32:
 
     # Wrapping text inside `flex_col` (user code runs once; forward pass resolves wrapping)
     with ui.flex_col(4.0, 0.0):
-        tw, th = ui_wrapped_text_box(mut ui, mut tc, "The quick brown fox jumps over the lazy dog repeatedly!", 0, 16.0, UI_PANEL_BG)
+        tw, th = ui_wrapped_text_box(mut ui, mut uf, "The quick brown fox jumps over the lazy dog repeatedly!", 16.0, UI_PANEL_BG)
         assert(tw <= 320.0 && th >= 39.0)
 
     # Offscreen / out-of-clip box must be culled during the emit pass
@@ -45,7 +46,7 @@ fn main() -> i32:
     assert(ui.prims.x[1] == 52.0 && ui.prims.w[1] > 86.6 && ui.prims.w[1] < 86.7)
     assert(ui.prims.w[2] > 173.3 && ui.prims.w[2] < 173.4)
     assert(ui.prims.y[3] == 32.0 && ui.prims.w[3] <= 320.0 && ui.prims.h[3] >= 39.0)
-    assert(tc.misses == 1)
+    assert(uf.run_misses == 1)
 
     # Verify `--ui-debug-damage` heat map:
     # 1 redraw -> cool cyan/green tint on tile 0, untouched tile 2 stays UI_DARK_BG.

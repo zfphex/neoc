@@ -254,10 +254,11 @@ fn main() -> i32:
 #[test]
 fn test_std_ui_m2_hit_test_idle_gate_hover_t_virtual_list_and_text_cache() {
     let src = r#"
+use font
 use ui.schema
 use ui.tiles
+use ui.font_atlas
 use ui.layout
-use ui.text
 
 fn main() -> i32:
     ui_region_reset()
@@ -293,16 +294,16 @@ fn main() -> i32:
     assert(vr.end == 7)
     assert(vr.sub_off < -13.9 && vr.sub_off > -14.1)
 
-    # Content-addressed text cache: miss on first call, 100% hit on repeat
-    mut tc = text_cache_new(64, 128, 128)
-    w1, h1, hit1 = text_cache_measure(mut tc, "HP: 100", 0, 16.0, 0.0)
+    # Content-addressed shaped-run cache on UiFont: miss on first call, 100% hit on repeat
+    mut uf = ui_font_new(Font(handle: 0))
+    w1, h1, hit1 = ui_font_measure_wrapped(mut uf, "HP: 100", 16.0, 0.0)
     assert(!hit1)
     assert(w1 > 0.0 && h1 > 0.0)
-    text_cache_next_frame(mut tc)
-    w2, h2, hit2 = text_cache_measure(mut tc, "HP: 100", 0, 16.0, 0.0)
+    ui_font_next_frame(mut uf)
+    w2, h2, hit2 = ui_font_measure_wrapped(mut uf, "HP: 100", 16.0, 0.0)
     assert(hit2)
     assert(w1 == w2 && h1 == h2)
-    assert(tc.hits == 1 && tc.misses == 1)
+    assert(uf.run_hits == 1 && uf.run_misses == 1)
 
     return 0
 "#;

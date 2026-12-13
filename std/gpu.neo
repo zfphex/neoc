@@ -84,6 +84,7 @@ extern:
     fn neolang_gpu_buffer_free(handle: i64, block: u32)
     fn neolang_gpu_texture_create(handle: i64, width: u32, height: u32, format: i32, usage: u32, out_bindless: Ptr[u32]) -> i32
     fn neolang_gpu_texture_create_init(handle: i64, width: u32, height: u32, format: i32, usage: u32, init_ptr: Ptr[u8], init_len: u64, out_bindless: Ptr[u32]) -> i32
+    fn neolang_gpu_texture_write(handle: i64, tex_id: u32, src_ptr: Ptr[u8], src_len: u64) -> i32
     fn neolang_gpu_texture_read(handle: i64, tex_id: u32, dst_ptr: Ptr[u8], dst_len: u64) -> i32
     fn neolang_gpu_texture_free(handle: i64, tex_id: u32)
     fn neolang_gpu_sampler_create(handle: i64, out_bindless: Ptr[u32]) -> i32
@@ -228,6 +229,26 @@ fn texture_create_init(gpu: Gpu, width: u32, height: u32, format: i32, usage: u3
     unsafe:
         tid = neolang_gpu_texture_create_init(gpu.handle, width, height, format, usage, data.as_ptr(), data.len as u64, slot.as_slice().as_ptr())
     return GpuTexture(id: tid as u32, width: width, height: height, format: format, bindless: slot[0])
+
+fn texture_create_init_u32(gpu: Gpu, width: u32, height: u32, format: i32, usage: u32, data: [u32]) -> GpuTexture:
+    mut slot = Vec[u32]()
+    slot.push(0)
+    mut tid: i32 = -1
+    unsafe:
+        tid = neolang_gpu_texture_create_init(gpu.handle, width, height, format, usage, data.as_ptr() as Ptr[u8], (data.len as u64) * 4, slot.as_slice().as_ptr())
+    return GpuTexture(id: tid as u32, width: width, height: height, format: format, bindless: slot[0])
+
+fn texture_write(gpu: Gpu, tex: GpuTexture, data: [u8]) -> bool:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_gpu_texture_write(gpu.handle, tex.id, data.as_ptr(), data.len as u64)
+    return ok != 0
+
+fn texture_write_u32(gpu: Gpu, tex: GpuTexture, data: [u32]) -> bool:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_gpu_texture_write(gpu.handle, tex.id, data.as_ptr() as Ptr[u8], (data.len as u64) * 4)
+    return ok != 0
 
 fn texture_read(gpu: Gpu, tex: GpuTexture, mut dst: Vec[u8]) -> bool:
     mut ok: i32 = 0
