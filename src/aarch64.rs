@@ -2509,22 +2509,42 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).udiv(is_64, rd, ra, rb);
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::SRem(a, b) => {
+        Op::SRem(a, b) | Op::URem(a, b) => {
+            let is_signed = matches!(inst.op, Op::SRem(..));
             let rd = dst_gp_reg(dst_loc, S0);
             let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
             let rb = load_gp_reg(loc_of(b), S1, is_64, frame, buf);
-            let mut e = Arm64Enc::new(buf);
-            e.sdiv(is_64, S0, ra, rb);
-            e.msub(is_64, rd, S0, rb, ra);
-            store_if_spilled_gp(dst_loc, rd, frame, buf);
-        }
-        Op::URem(a, b) => {
-            let rd = dst_gp_reg(dst_loc, S0);
-            let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
-            let rb = load_gp_reg(loc_of(b), S1, is_64, frame, buf);
-            let mut e = Arm64Enc::new(buf);
-            e.udiv(is_64, S0, ra, rb);
-            e.msub(is_64, rd, S0, rb, ra);
+            let q_reg = if ra != S0 && rb != S0 {
+                Some(S0)
+            } else if ra != S1 && rb != S1 {
+                Some(S1)
+            } else if rd != ra && rd != rb {
+                Some(rd)
+            } else {
+                None
+            };
+            if let Some(q) = q_reg {
+                let mut e = Arm64Enc::new(buf);
+                if is_signed {
+                    e.sdiv(is_64, q, ra, rb);
+                } else {
+                    e.udiv(is_64, q, ra, rb);
+                }
+                e.msub(is_64, rd, q, rb, ra);
+            } else {
+                // Both `a` (in S0) and `b` (in S1) were reloaded from spill slots, and `rd` aliases one of them.
+                {
+                    let mut e = Arm64Enc::new(buf);
+                    if is_signed {
+                        e.sdiv(is_64, S0, ra, rb);
+                    } else {
+                        e.udiv(is_64, S0, ra, rb);
+                    }
+                    e.mul(is_64, S0, S0, rb);
+                }
+                let ra2 = load_gp_reg(loc_of(a), S1, is_64, frame, buf);
+                Arm64Enc::new(buf).sub(is_64, rd, ra2, S0);
+            }
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::And(a, b) => {
