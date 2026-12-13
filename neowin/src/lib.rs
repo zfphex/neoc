@@ -136,6 +136,7 @@ pub(crate) struct SharedState {
     pub open: AtomicBool,
     pub scaled_wh: AtomicU64,
     pub presented_wh: AtomicU64,
+    #[cfg(target_os = "windows")]
     pub present_event: AtomicUsize,
     pub resize_waiting: AtomicBool,
     pub scale: AtomicI32,
@@ -160,6 +161,7 @@ impl SharedState {
             open: AtomicBool::new(true),
             scaled_wh: AtomicU64::new(pack_xy(sw, sh)),
             presented_wh: AtomicU64::new(0),
+            #[cfg(target_os = "windows")]
             present_event: AtomicUsize::new(0),
             resize_waiting: AtomicBool::new(false),
             scale: AtomicI32::new(s),

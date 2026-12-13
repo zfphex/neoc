@@ -14,6 +14,36 @@ mod imp {
         frame_skipped: bool,
     }
 
+    struct SurfaceRequest {
+        handle: i64,
+        native_view: i64,
+        width: u32,
+        height: u32,
+        depth_fmt: i32,
+        result: i64,
+    }
+
+    extern "C" fn create_surface(raw: *mut u8) {
+        // The caller owns the request and waits synchronously for this callback.
+        let req = unsafe { &mut *raw.cast::<SurfaceRequest>() };
+        let cfg = if req.depth_fmt >= 0 {
+            SurfaceConfig::default().with_depth(decode_format(req.depth_fmt))
+        } else {
+            SurfaceConfig::default()
+        };
+        req.result = with_host(req.handle, 0, |h| {
+            let surface =
+                h.session
+                    .gpu_mut()
+                    .surface(req.native_view as isize, req.width, req.height, cfg);
+            log_err(
+                "surface create",
+                0,
+                surface.map(|s| Box::into_raw(Box::new(s)) as usize as i64),
+            )
+        });
+    }
+
     #[inline(always)]
     fn with_host<T>(handle: i64, default: T, f: impl FnOnce(&mut GpuHost) -> T) -> T {
         if handle == 0 {
@@ -254,15 +284,16 @@ mod imp {
         }
         fn neolang_gpu_surface_create(handle: i64, native_view: i64, width: u32, height: u32, depth_fmt: i32) -> i64 {
             if native_view == 0 { return 0; }
-            let cfg = if depth_fmt >= 0 {
-                SurfaceConfig::default().with_depth(decode_format(depth_fmt))
-            } else {
-                SurfaceConfig::default()
-            };
-            with_host(handle, 0, |h| {
-                log_err("surface create", 0, h.session.gpu_mut().surface(native_view as isize, width, height, cfg)
-                    .map(|surf| Box::into_raw(Box::new(surf)) as usize as i64))
-            })
+            let mut req = SurfaceRequest { handle, native_view, width, height, depth_fmt, result: 0 };
+            let data = std::ptr::from_mut(&mut req).cast();
+            // Metal attaches a CAMetalLayer to the NSView, which belongs to AppKit's main thread.
+            #[cfg(all(target_os = "macos", feature = "window"))]
+            if neowin::is_offthread_active() {
+                neowin::dispatch_main_sync(create_surface, data);
+                return req.result;
+            }
+            create_surface(data);
+            req.result
         }
         fn neolang_gpu_surface_destroy(surface: i64) {
             if surface != 0 {

@@ -2448,46 +2448,56 @@ fn emit_arm64_inst(
                         e.subs(is_64, rd, ra, rb);
                         emit_cond_trap(&mut e, 0x2, 0x3, overflow_trap_label);
                     }
-                    Op::SMulTrap(..) => {
+                    Op::SMulTrap(..) | Op::UMulTrap(..) => {
                         if !is_64 {
-                            e.smull(S0, ra, rb);
-                            e.sxtw(S1, S0);
-                            e.cmp(true, S0, S1);
-                            emit_cond_trap(&mut e, 0x0, 0x1, overflow_trap_label);
-                            e.mov(false, rd, S0);
+                            if signed {
+                                e.smull(S0, ra, rb);
+                                e.sxtw(S1, S0);
+                            } else {
+                                e.umull(S0, ra, rb);
+                                e.lsr_imm(true, S1, S0, 32);
+                            }
                         } else {
-                            e.smulh(S1, ra, rb);
-                            e.mul(true, S0, ra, rb);
-                            e.cmp_asr63(S1, S0);
-                            emit_cond_trap(&mut e, 0x0, 0x1, overflow_trap_label);
-                            e.mov(true, rd, S0);
+                            // MUL and MULH both need the original operands. If the RHS
+                            // was reloaded into S1, compute the low half before replacing it.
+                            let lo = if rd != ra { rd } else { S0 };
+                            if rb == S1 {
+                                e.mul(true, lo, ra, rb);
+                                if lo == ra {
+                                    // Both inputs and the result use scratch registers.
+                                    e.fmov_gp_to_fp(true, FS0, lo);
+                                    load_gp_reg(loc_of(a), S0, true, frame, e.buf);
+                                }
+                            }
+                            if signed {
+                                e.smulh(S1, ra, rb);
+                            } else {
+                                e.umulh(S1, ra, rb);
+                            }
+                            if rb != S1 {
+                                e.mul(true, rd, ra, rb);
+                            } else if lo == ra {
+                                e.fmov_fp_to_gp(true, rd, FS0);
+                            } else if lo != rd {
+                                e.mov(true, rd, lo);
+                            }
                         }
-                    }
-                    Op::UMulTrap(..) => {
-                        if !is_64 {
-                            e.umull(S0, ra, rb);
-                            e.lsr_imm(true, S1, S0, 32);
-                            if e.buf.len() < 512 * 1024 {
-                                let lbl = *overflow_trap_label
-                                    .get_or_insert_with(|| e.buf.new_label());
-                                e.cbnz(true, S1, lbl);
+                        if signed {
+                            if is_64 {
+                                e.cmp_asr63(S1, rd);
                             } else {
-                                e.cbz_imm(true, S1, 2);
-                                e.brk(0xFFF0);
+                                e.cmp(true, S0, S1);
                             }
-                            e.mov(false, rd, S0);
+                            emit_cond_trap(&mut e, 0x0, 0x1, overflow_trap_label);
+                        } else if e.buf.len() < 512 * 1024 {
+                            let lbl = *overflow_trap_label.get_or_insert_with(|| e.buf.new_label());
+                            e.cbnz(true, S1, lbl);
                         } else {
-                            e.umulh(S1, ra, rb);
-                            e.mul(true, S0, ra, rb);
-                            if e.buf.len() < 512 * 1024 {
-                                let lbl = *overflow_trap_label
-                                    .get_or_insert_with(|| e.buf.new_label());
-                                e.cbnz(true, S1, lbl);
-                            } else {
-                                e.cbz_imm(true, S1, 2);
-                                e.brk(0xFFF0);
-                            }
-                            e.mov(true, rd, S0);
+                            e.cbz_imm(true, S1, 2);
+                            e.brk(0xFFF0);
+                        }
+                        if !is_64 {
+                            e.mov(false, rd, S0);
                         }
                     }
                     _ => unreachable!(),
@@ -4784,6 +4794,42 @@ mod tests {
         assert!(w.contains(&0xF900_03FF));
         // Large-frame epilogue ends with `ldp x29, x30, [sp], #16`.
         assert_eq!(*w.last().unwrap(), 0xA8C1_7BFD);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm64_checked_multiply_with_spilled_operands() {
+        use crate::driver::run_jit_i32;
+        use std::fmt::Write;
+
+        // Keep enough inputs and products live to spill both operands of MULH.
+        const N: usize = 38;
+        for (ty, start) in [("i64", -16), ("u64", 23)] {
+            let mut src = format!("fn products(x: {ty}) -> {ty}:\n");
+            let mut expected = 0;
+            for i in 0..N {
+                writeln!(src, "    a{i} = x + {i}").unwrap();
+            }
+            for i in 0..N {
+                let next = (i + 1) % N;
+                writeln!(src, "    b{i} = a{i} * a{next}").unwrap();
+                expected += (start + i as i32) * (start + next as i32);
+            }
+            let sum = (0..N)
+                .map(|i| format!("b{i}"))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            writeln!(
+                src,
+                "    return {sum}\n\nfn main() -> i32:\n    return products({start}) as i32"
+            )
+            .unwrap();
+            assert_eq!(
+                run_jit_i32(&src, Default::default()).unwrap(),
+                expected,
+                "{ty}"
+            );
+        }
     }
 
     #[cfg(target_arch = "aarch64")]

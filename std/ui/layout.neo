@@ -174,7 +174,8 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
 
 fn ui_anim_alloc(mut ui: Ui) -> u32:
     idx = ui.anims.len as u32
-    ui.anims.push(AnimSlot(..default))
+    # Upload the identity tint even if the first frame has no scroll offset.
+    ui.anims.push(AnimSlot(dirty: 1, ..default))
     return idx
 
 fn ui_anim_set_offset(

@@ -426,6 +426,8 @@ fn main() -> i32:
     tile_grid_clear_dirty(mut ui2.tiles)
     assert(cpu2.pixels[(15 * (w as u64)) + 20] == UI_WHITE)
     assert(cpu2.pixels[(55 * (w as u64)) + 20] == UI_DARK_BG)
+    # A newly allocated slot must already have its identity tint before the first scroll.
+    verify_parity(cpu2, gpu_r2, mut g, w, h)
 
     # Shift down by 40px and tint red via AnimSlot ONLY (0 layout!)
     ui_anim_set_offset(mut ui2, aidx, 0.0, 40.0, 0.0, 0.0, 120.0, 100.0)

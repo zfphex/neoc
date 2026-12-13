@@ -772,17 +772,13 @@ impl<'a> BodyEmitter<'a> {
             }
             StmtKind::Assign { target, op, value, .. } => {
                 self.write_indent();
+                // Both implicit declarations and reassignments have a local ID.
+                // Only the binding statement should introduce a new MSL variable.
                 if matches!(op, AssignOp::Assign)
-                    && self
-                        .cf
-                        .typed
-                        .stmt_locals
-                        .get(sid.0 as usize)
-                        .and_then(|x| *x)
-                        .is_some()
+                    && let Some(lid) = self.cf.typed.stmt_locals[sid.0 as usize]
+                    && self.cf.typed.locals[lid.0 as usize].span == self.cf.ast.stmt(sid).span
                 {
-                    let vty = self.cf.typed.expr_types[value.0 as usize];
-                    self.write_ty(vty);
+                    self.write_ty(self.cf.typed.locals[lid.0 as usize].ty);
                     self.out.push(' ');
                 }
                 self.emit_lvalue(*target);

@@ -470,6 +470,37 @@ fn main() -> i32:
     assert_eq!(res, 510);
 }
 
+#[cfg(target_vendor = "apple")]
+#[test]
+fn msl_branch_assignment_updates_outer_local() {
+    use neoc::driver::compile_source;
+    use neoc::sema::CompiledShader;
+
+    let src = r#"
+struct Root:
+    pixels: GpuSliceRw[u32]
+
+@gpu(compute)
+fn paint(root: Gpu[Root]):
+    mut color: u32 = 0
+    if root.pixels.len > 0:
+        sample_color = root.pixels[0]
+        color = sample_color
+        root.pixels[0] = color
+"#;
+    let prog = compile_source("<test>", src, native_opts())
+        .unwrap_or_else(|d| panic!("shader compilation failed: {:?}", d.items()));
+    let CompiledShader::Msl(msl) = &prog.index.gpu_shaders[0].1 else {
+        panic!("expected Metal shader");
+    };
+    assert!(msl.contains("uint sample_color = "), "{msl}");
+    assert!(
+        msl.lines()
+            .any(|line| line.trim() == "color = sample_color;"),
+        "{msl}"
+    );
+}
+
 #[test]
 fn neolang_gpu_attr_restrictions_rejected() {
     use neoc::driver::compile_source;
