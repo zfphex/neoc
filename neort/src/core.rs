@@ -522,8 +522,6 @@ pub extern "C" fn rt_ui_dirty_mask_or(bits: u64) {
 }
 
 struct UiRegionEntry {
-    fn_id: u32,
-    state_id: u64,
     subtree_mask: u64,
     snapshot: std::ops::Range<usize>,
     num_epochs: u32,
@@ -531,6 +529,8 @@ struct UiRegionEntry {
 
 struct UiRegionCache {
     frame_dirty_mask: u64,
+    // Stable slot numbers survive index rehashing and slot vector growth.
+    index: rustc_hash::FxHashMap<(u32, u64), usize>,
     slots: Vec<UiRegionEntry>,
     // Each region owns a packed [epoch bytes | Copy input bytes] range.
     // Offsets remain valid when new regions grow the arena.
@@ -542,6 +542,7 @@ thread_local! {
     static UI_REGION_CACHE: std::cell::UnsafeCell<UiRegionCache> = const {
         std::cell::UnsafeCell::new(UiRegionCache {
             frame_dirty_mask: 0,
+            index: rustc_hash::FxHashMap::with_hasher(rustc_hash::FxBuildHasher),
             slots: Vec::new(),
             snapshots: Vec::new(),
             parent_stack: Vec::new(),
@@ -568,6 +569,7 @@ pub extern "C" fn rt_ui_region_reset() {
     UI_REGION_CACHE.with(|cell| unsafe {
         let c = &mut *cell.get();
         c.frame_dirty_mask = 0;
+        c.index.clear();
         c.slots.clear();
         c.snapshots.clear();
         c.parent_stack.clear();
@@ -600,28 +602,16 @@ pub extern "C" fn rt_ui_region_begin(
             &[]
         };
 
-        let mut found: Option<usize> = None;
-        for (i, s) in c.slots.iter().enumerate() {
-            if s.fn_id == fn_id && s.state_id == state_id {
-                found = Some(i);
-                break;
-            }
+        let next_slot = c.slots.len();
+        let slot_idx = *c.index.entry((fn_id, state_id)).or_insert(next_slot);
+        let is_new = slot_idx == next_slot;
+        if is_new {
+            c.slots.push(UiRegionEntry {
+                subtree_mask: 1u64 << (slot_idx & 63),
+                snapshot: 0..0,
+                num_epochs,
+            });
         }
-
-        let slot_idx = match found {
-            Some(i) => i,
-            None => {
-                let idx = c.slots.len();
-                c.slots.push(UiRegionEntry {
-                    fn_id,
-                    state_id,
-                    subtree_mask: 1u64 << (idx & 63),
-                    snapshot: 0..0,
-                    num_epochs,
-                });
-                idx
-            }
-        };
 
         let slot_bit = 1u64 << (slot_idx & 63);
         let entry = &mut c.slots[slot_idx];
@@ -636,7 +626,7 @@ pub extern "C" fn rt_ui_region_begin(
         let child_dirty = (c.frame_dirty_mask & (entry.subtree_mask & !slot_bit)) != 0;
         let len = epochs.len() + pod.len();
         let same_layout = entry.snapshot.len() == len && entry.num_epochs == num_epochs;
-        if found.is_some() && same_layout && force_dirty == 0 && !child_dirty {
+        if !is_new && same_layout && force_dirty == 0 && !child_dirty {
             let (prev_epochs, prev_pod) = c.snapshots[entry.snapshot.clone()].split_at(epochs.len());
             if prev_epochs == epochs && prev_pod == pod {
                 return -1;
