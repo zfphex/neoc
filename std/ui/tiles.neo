@@ -23,6 +23,7 @@ struct TileGrid:
     tile_hashes:      Vec[u64]
     prev_tile_hashes: Vec[u64]
     prim_bounds:      Vec[u64]
+    dirty_prims:      Vec[u32]
     tile_counts:      Vec[u32]
     tile_offs:        Vec[u32]
     tile_prims:       Vec[u32]
@@ -83,6 +84,7 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
         tile_hashes: tile_hashes,
         prev_tile_hashes: prev_tile_hashes,
         prim_bounds: Vec[u64](),
+        dirty_prims: Vec[u32](),
         tile_counts: tile_counts,
         tile_offs: tile_offs,
         tile_prims: Vec[u32](),
@@ -172,9 +174,9 @@ fn tile_grid_mark_rect(mut g: TileGrid, x: f32, y: f32, w: f32, h: f32):
             tx += 1
         ty += 1
 
-# Extracts set bits from `dirty_words` via `ctz` into `dirty_list` and bins overlapping primitives
-# from `prims` into compact CSR lists (`tile_offs`, `tile_prims`).
-fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
+# Extracts set bits from `dirty_words` via `ctz` into `dirty_list` and updates heat map if enabled.
+# Returns `true` if at least one tile is dirty.
+fn tile_grid_extract_dirty(mut g: TileGrid) -> bool:
     g.dirty_list.clear()
     mut wi: u64 = 0
     loop wi < g.dirty_words.len:
@@ -190,7 +192,7 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
         wi += 1
 
     if g.dirty_list.len == 0:
-        return
+        return false
 
     # Update per-tile redraw heat map only when `--ui-debug-damage` is enabled
     if ui_debug_damage():
@@ -219,64 +221,10 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
                 nh = 255
             g.tile_heat[tidx] = nh
             dhi += 1
+    return true
 
-    # Pass 1: count primitives intersecting dirty tiles
-    pcount = prims.count as u32
-    mut pi: u32 = 0
-    loop pi < pcount:
-        px = prims.x[pi as u64]
-        py = prims.y[pi as u64]
-        pw = prims.w[pi as u64]
-        ph = prims.h[pi as u64]
-        cmin_x = prims.clip_min_x[pi as u64]
-        cmin_y = prims.clip_min_y[pi as u64]
-        cmax_x = prims.clip_max_x[pi as u64]
-        cmax_y = prims.clip_max_y[pi as u64]
-        if pw > 0.0 && ph > 0.0 && cmax_x > cmin_x && cmax_y > cmin_y:
-            mut x0 = px as i32
-            mut y0 = py as i32
-            mut x1 = (px + pw + 1.0) as i32
-            mut y1 = (py + ph + 1.0) as i32
-            cx0 = cmin_x as i32
-            cy0 = cmin_y as i32
-            cx1 = (cmax_x + 1.0) as i32
-            cy1 = (cmax_y + 1.0) as i32
-            if x0 < cx0:
-                x0 = cx0
-            if y0 < cy0:
-                y0 = cy0
-            if x1 > cx1:
-                x1 = cx1
-            if y1 > cy1:
-                y1 = cy1
-            if x0 < 0:
-                x0 = 0
-            if y0 < 0:
-                y0 = 0
-            if x1 > (g.width as i32):
-                x1 = g.width as i32
-            if y1 > (g.height as i32):
-                y1 = g.height as i32
-            if x1 > x0 && y1 > y0:
-                tx0 = (x0 as u32) >> 5
-                ty0 = (y0 as u32) >> 5
-                tx1 = ((x1 - 1) as u32) >> 5
-                ty1 = ((y1 - 1) as u32) >> 5
-                mut ty = ty0
-                loop ty <= ty1:
-                    row_base = ty * g.cols
-                    mut tx = tx0
-                    loop tx <= tx1:
-                        tidx = row_base + tx
-                        w_idx = (tidx >> 6) as u64
-                        bit = 1 as u64 << ((tidx & 63) as u64)
-                        if (g.dirty_words[w_idx] & bit) != 0:
-                            g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
-                        tx += 1
-                    ty += 1
-        pi += 1
-
-    # Prefix sum over dirty tiles
+# Prefix-sums `tile_counts` over `dirty_list` and scatters only `dirty_prims` using cached `prim_bounds`.
+fn tile_grid_scatter_dirty(mut g: TileGrid):
     mut total: u32 = 0
     mut di: u64 = 0
     loop di < g.dirty_list.len:
@@ -288,17 +236,52 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
 
     g.tile_prims.resize(total as u64, 0)
 
-    # Pass 2: scatter primitive indices into per-tile bins
-    pi = 0
+    mut dpi: u64 = 0
+    dp_len = g.dirty_prims.len
+    loop dpi < dp_len:
+        pi = g.dirty_prims[dpi]
+        b = g.prim_bounds[pi as u64]
+        tx0 = (b & 0xFFFF) as u32
+        ty0 = ((b >> 16) & 0xFFFF) as u32
+        tx1 = ((b >> 32) & 0xFFFF) as u32
+        ty1 = ((b >> 48) & 0xFFFF) as u32
+        mut ty = ty0
+        loop ty <= ty1:
+            row_base = ty * g.cols
+            mut tx = tx0
+            loop tx <= tx1:
+                tidx = row_base + tx
+                w_idx = (tidx >> 6) as u64
+                bit = (1 as u64) << ((tidx & 63) as u64)
+                if (g.dirty_words[w_idx] & bit) != 0:
+                    dst = g.tile_counts[tidx as u64]
+                    g.tile_prims[dst as u64] = pi
+                    g.tile_counts[tidx as u64] = dst + 1
+                tx += 1
+            ty += 1
+        dpi += 1
+
+# Extracts set bits from `dirty_words` via `ctz` into `dirty_list` and bins overlapping primitives
+# from `prims` into compact CSR lists (`tile_offs`, `tile_prims`) with single-pass float clamping.
+fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
+    if !tile_grid_extract_dirty(mut g):
+        return
+
+    # Pass 1: clamp once, cache packed tile bounds, count dirty tiles, and compact `dirty_prims`
+    pcount = prims.count as u32
+    g.prim_bounds.resize(pcount as u64, 0xFFFFFFFFFFFFFFFF)
+    g.dirty_prims.clear()
+    mut pi: u32 = 0
     loop pi < pcount:
-        px = prims.x[pi as u64]
-        py = prims.y[pi as u64]
-        pw = prims.w[pi as u64]
-        ph = prims.h[pi as u64]
-        cmin_x = prims.clip_min_x[pi as u64]
-        cmin_y = prims.clip_min_y[pi as u64]
-        cmax_x = prims.clip_max_x[pi as u64]
-        cmax_y = prims.clip_max_y[pi as u64]
+        pi_u = pi as u64
+        px = prims.x[pi_u]
+        py = prims.y[pi_u]
+        pw = prims.w[pi_u]
+        ph = prims.h[pi_u]
+        cmin_x = prims.clip_min_x[pi_u]
+        cmin_y = prims.clip_min_y[pi_u]
+        cmax_x = prims.clip_max_x[pi_u]
+        cmax_y = prims.clip_max_y[pi_u]
         if pw > 0.0 && ph > 0.0 && cmax_x > cmin_x && cmax_y > cmin_y:
             mut x0 = px as i32
             mut y0 = py as i32
@@ -329,6 +312,7 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
                 ty0 = (y0 as u32) >> 5
                 tx1 = ((x1 - 1) as u32) >> 5
                 ty1 = ((y1 - 1) as u32) >> 5
+                mut touched = false
                 mut ty = ty0
                 loop ty <= ty1:
                     row_base = ty * g.cols
@@ -336,14 +320,19 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
                     loop tx <= tx1:
                         tidx = row_base + tx
                         w_idx = (tidx >> 6) as u64
-                        bit = 1 as u64 << ((tidx & 63) as u64)
+                        bit = (1 as u64) << ((tidx & 63) as u64)
                         if (g.dirty_words[w_idx] & bit) != 0:
-                            dst = g.tile_counts[tidx as u64]
-                            g.tile_prims[dst as u64] = pi
-                            g.tile_counts[tidx as u64] = dst + 1
+                            g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
+                            touched = true
                         tx += 1
                     ty += 1
+                if touched:
+                    g.prim_bounds[pi_u] = (tx0 as u64) | ((ty0 as u64) << 16) | ((tx1 as u64) << 32) | ((ty1 as u64) << 48)
+                    g.dirty_prims.push(pi)
         pi += 1
+
+    # Pass 2: prefix sum + scatter only dirty-touching primitives (zero float math)
+    tile_grid_scatter_dirty(mut g)
 
 # Order-sensitive per-tile u64 hashing + dirty-tile extraction + single-bounds CSR binning.
 # Replaces fragile primitive-index diffing: immune to index shifts and removed primitives.
@@ -452,52 +441,12 @@ fn tile_grid_hash_and_bin(mut g: TileGrid, prims: Table[UiPrim]):
             g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
         ti += 1
 
-    # Extract dirty_list via ctz
-    g.dirty_list.clear()
-    mut wi: u64 = 0
-    loop wi < g.dirty_words.len:
-        mut word = g.dirty_words[wi]
-        base = (wi as u32) << 6
-        loop word != 0:
-            tz = ctz(word) as u32
-            tidx = base + tz
-            if tidx < g.num_tiles:
-                g.dirty_list.push(tidx)
-                g.tile_counts[tidx as u64] = 0
-            word = word & (word - 1)
-        wi += 1
-
-    if g.dirty_list.len == 0:
+    # Extract dirty_list via ctz and update heat map if enabled
+    if !tile_grid_extract_dirty(mut g):
         return
 
-    # Update per-tile redraw heat map only when `--ui-debug-damage` is enabled
-    if ui_debug_damage():
-        orig_dirty_len = g.dirty_list.len
-        mut hi: u64 = 0
-        loop hi < g.tile_heat.len:
-            cur_h = g.tile_heat[hi]
-            if cur_h > 0:
-                if cur_h > 12:
-                    g.tile_heat[hi] = cur_h - 12
-                else:
-                    g.tile_heat[hi] = 0
-                w_idx = hi >> 6
-                bit = (1 as u64) << (hi & 63)
-                if (g.dirty_words[w_idx] & bit) == 0:
-                    g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
-                    g.dirty_list.push(hi as u32)
-                    g.tile_counts[hi] = 0
-            hi += 1
-        mut dhi: u64 = 0
-        loop dhi < orig_dirty_len:
-            tidx = g.dirty_list[dhi] as u64
-            mut nh = g.tile_heat[tidx] + 48
-            if nh > 255:
-                nh = 255
-            g.tile_heat[tidx] = nh
-            dhi += 1
-
-    # Pass 2a: count primitives overlapping dirty tiles using cached bounds (zero float math)
+    # Pass 2a: count primitives overlapping dirty tiles and compact `dirty_prims` (zero float math)
+    g.dirty_prims.clear()
     pi = 0
     loop pi < pcount:
         b = g.prim_bounds[pi as u64]
@@ -506,6 +455,7 @@ fn tile_grid_hash_and_bin(mut g: TileGrid, prims: Table[UiPrim]):
             ty0 = ((b >> 16) & 0xFFFF) as u32
             tx1 = ((b >> 32) & 0xFFFF) as u32
             ty1 = ((b >> 48) & 0xFFFF) as u32
+            mut touched = false
             mut ty = ty0
             loop ty <= ty1:
                 row_base = ty * g.cols
@@ -516,46 +466,15 @@ fn tile_grid_hash_and_bin(mut g: TileGrid, prims: Table[UiPrim]):
                     bit = (1 as u64) << ((tidx & 63) as u64)
                     if (g.dirty_words[w_idx] & bit) != 0:
                         g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
+                        touched = true
                     tx += 1
                 ty += 1
+            if touched:
+                g.dirty_prims.push(pi)
         pi += 1
 
-    # Prefix sum over dirty tiles
-    mut total: u32 = 0
-    mut di: u64 = 0
-    loop di < g.dirty_list.len:
-        tidx = g.dirty_list[di] as u64
-        g.tile_offs[tidx] = total
-        total += g.tile_counts[tidx]
-        g.tile_counts[tidx] = g.tile_offs[tidx]
-        di += 1
-
-    g.tile_prims.resize(total as u64, 0)
-
-    # Pass 2b: scatter primitive indices into dirty tile bins using cached bounds
-    pi = 0
-    loop pi < pcount:
-        b = g.prim_bounds[pi as u64]
-        if b != 0xFFFFFFFFFFFFFFFF:
-            tx0 = (b & 0xFFFF) as u32
-            ty0 = ((b >> 16) & 0xFFFF) as u32
-            tx1 = ((b >> 32) & 0xFFFF) as u32
-            ty1 = ((b >> 48) & 0xFFFF) as u32
-            mut ty = ty0
-            loop ty <= ty1:
-                row_base = ty * g.cols
-                mut tx = tx0
-                loop tx <= tx1:
-                    tidx = row_base + tx
-                    w_idx = (tidx >> 6) as u64
-                    bit = (1 as u64) << ((tidx & 63) as u64)
-                    if (g.dirty_words[w_idx] & bit) != 0:
-                        dst = g.tile_counts[tidx as u64]
-                        g.tile_prims[dst as u64] = pi
-                        g.tile_counts[tidx as u64] = dst + 1
-                    tx += 1
-                ty += 1
-        pi += 1
+    # Pass 2b: prefix sum + scatter only dirty-touching primitives
+    tile_grid_scatter_dirty(mut g)
 
 # Bins interactive hit rects into 32x32 tile lists for O(1)-tile mouse hit-testing.
 fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
