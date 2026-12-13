@@ -319,6 +319,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         in_validated_simd_tail: false,
         enable_avx2: scratch.enable_avx2,
         avx2_body: false,
+        ui_dirty_mask_ptr: None,
     };
 
     // Register `own` non-Copy parameters for drop on scope exit (disarmed automatically if moved).
@@ -625,6 +626,18 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         ui_slot_val = Some(slot_idx);
     }
 
+    if !lowerer.typed.ui_dirty_barriers.is_empty() {
+        let p = lowerer.ir.push_inst(
+            lowerer.cur_bb,
+            IrType::Ptr,
+            Op::CallRuntime {
+                func: RuntimeFn::UiDirtyMaskPtr,
+                args: ArgRange::EMPTY,
+            },
+        );
+        lowerer.ui_dirty_mask_ptr = Some(p);
+    }
+
     let tail = lowerer.lower_block(body.stmts, true);
     if !lowerer.terminated {
         for &(tp, rmask) in &ui_table_clears {
@@ -811,6 +824,7 @@ struct Lowerer<'a, I: SymInterner> {
     in_validated_simd_tail: bool,
     enable_avx2: bool,
     avx2_body: bool,
+    ui_dirty_mask_ptr: Option<ValueId>,
 }
 
 impl<'a, I: SymInterner> Lowerer<'a, I> {
@@ -1596,15 +1610,28 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     offset: sh + 8,
                                 },
                             );
-                            let r = self.ir.push_args(&[rmask]);
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::CallRuntime {
-                                    func: RuntimeFn::UiDirtyMaskOr,
-                                    args: r,
-                                },
-                            );
+                            if let Some(dm_ptr) = self.ui_dirty_mask_ptr {
+                                let zero64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                                let nz = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, rmask, zero64));
+                                let or_bb = self.ir.create_block(&[]);
+                                let done_bb = self.ir.create_block(&[]);
+                                self.ir.set_term(self.cur_bb, Term::BrIf { cond: nz, then_bb: or_bb, then_args: ArgRange::EMPTY, else_bb: done_bb, else_args: ArgRange::EMPTY });
+                                self.ir.begin_block(or_bb);
+                                self.ir.push_inst(or_bb, IrType::Void, Op::AtomicOrRelaxed64 { ptr: dm_ptr, offset: 0, val: rmask });
+                                self.ir.set_term(or_bb, Term::Br { target: done_bb, args: ArgRange::EMPTY });
+                                self.ir.begin_block(done_bb);
+                                self.cur_bb = done_bb;
+                            } else {
+                                let r = self.ir.push_args(&[rmask]);
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::CallRuntime {
+                                        func: RuntimeFn::UiDirtyMaskOr,
+                                        args: r,
+                                    },
+                                );
+                            }
                         }
                         TypeKind::Table(_) => {
                             let dcols = self.ir.push_inst(
@@ -1636,15 +1663,28 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     offset: crate::runtime::TABLE_REGION_MASK_OFFSET as i32,
                                 },
                             );
-                            let r = self.ir.push_args(&[rmask]);
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::CallRuntime {
-                                    func: RuntimeFn::UiDirtyMaskOr,
-                                    args: r,
-                                },
-                            );
+                            if let Some(dm_ptr) = self.ui_dirty_mask_ptr {
+                                let zero64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                                let nz = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, rmask, zero64));
+                                let or_bb = self.ir.create_block(&[]);
+                                let done_bb = self.ir.create_block(&[]);
+                                self.ir.set_term(self.cur_bb, Term::BrIf { cond: nz, then_bb: or_bb, then_args: ArgRange::EMPTY, else_bb: done_bb, else_args: ArgRange::EMPTY });
+                                self.ir.begin_block(or_bb);
+                                self.ir.push_inst(or_bb, IrType::Void, Op::AtomicOrRelaxed64 { ptr: dm_ptr, offset: 0, val: rmask });
+                                self.ir.set_term(or_bb, Term::Br { target: done_bb, args: ArgRange::EMPTY });
+                                self.ir.begin_block(done_bb);
+                                self.cur_bb = done_bb;
+                            } else {
+                                let r = self.ir.push_args(&[rmask]);
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::CallRuntime {
+                                        func: RuntimeFn::UiDirtyMaskOr,
+                                        args: r,
+                                    },
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -13463,6 +13503,41 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         out
                     }
+                    GpuBufferOp::AsMutSlice => {
+                        let slot = self.ir.new_slot(16, 8);
+                        let out = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let cpu_addr = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: bp, offset: 24 },
+                        );
+                        let len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: bp, offset: 8 },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: out,
+                                offset: 0,
+                                val: cpu_addr,
+                            },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: out,
+                                offset: 8,
+                                val: len,
+                            },
+                        );
+                        out
+                    }
                     GpuBufferOp::Write => {
                         let cpu_addr = self.ir.push_inst(
                             self.cur_bb,
@@ -17636,6 +17711,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 in_validated_simd_tail: false,
                 enable_avx2: self.enable_avx2,
                 avx2_body: false,
+                ui_dirty_mask_ptr: None,
             };
             build(&mut sub, entry_bb);
             if !sub.terminated {

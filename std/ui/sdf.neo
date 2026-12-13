@@ -173,3 +173,14 @@ fn blend_subpixel_u32(dst: u32, fg: u32, cov_rgb: u32) -> u32:
     og_u = (dg + (fg_c - dg) * cg + 0.5) as u32
     ob_u = (db + (fb - db) * cb + 0.5) as u32
     return 0xFF000000 | ((or_u & 0xFF) << 16) | ((og_u & 0xFF) << 8) | (ob_u & 0xFF)
+
+# Dual-compiled ARGB8888 channel-wise tint multiply (`0xFFFFFFFF` is identity).
+@inline
+fn tint_u32(col: u32, tint: u32) -> u32:
+    if tint == 0xFFFFFFFF:
+        return col
+    a = (((col >> 24) & 0xFF) * ((tint >> 24) & 0xFF) + 127) / 255
+    r = (((col >> 16) & 0xFF) * ((tint >> 16) & 0xFF) + 127) / 255
+    g = (((col >> 8) & 0xFF) * ((tint >> 8) & 0xFF) + 127) / 255
+    b = ((col & 0xFF) * (tint & 0xFF) + 127) / 255
+    return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)

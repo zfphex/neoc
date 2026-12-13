@@ -44,6 +44,7 @@ fn draw_demo(
     mut state: DemoState,
     mut name_input: TextInputState,
     mut scroll: ScrollState,
+    list_anim: u32,
 ):
     with ui.frame_arena.checkpoint():
         with ui.center():
@@ -118,7 +119,10 @@ fn draw_demo(
                     ui_text(mut ui, mut f, list_hdr, 16.0, UI_WHITE)
 
                     vr = ui_virtual_list_update(ui, mut scroll, 10000, 320.0, 380.0)
-                    with ui.virtual_list(320.0, 380.0, vr):
+                    top_idx = ui.stack.len - 1
+                    lf = ui.stack[top_idx]
+                    ui_anim_set_offset(mut ui, list_anim, 0.0, vr.sub_off, lf.cursor_x, lf.cursor_y, 320.0, 380.0)
+                    with ui.virtual_list_anim(320.0, 380.0, list_anim):
                         mut r = vr.first
                         loop r < vr.end:
                             mut rcol = UI_PANEL_BG
@@ -142,6 +146,7 @@ fn main():
     mut gpu_r_slot = Vec[GpuRenderer]()
 
     mut ui = ui_new(init_w, init_h, 1.0)
+    list_anim = ui_anim_alloc(mut ui)
     mut font_atlas = ui_font_load_system()
     mut cpu = cpu_renderer_new(init_w, init_h, UI_DARK_BG)
     mut state = DemoState(hp: 6, max_hp: 10, volume: 65.0, debug_heat: ui_debug_damage(), use_gpu: false, gpu_ready: false)
@@ -255,14 +260,14 @@ fn main():
         if full_redraw:
             tile_grid_mark_all_dirty(mut ui.tiles)
 
-        draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll)
+        draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll, list_anim)
 
         if state.hp != hp_before || state.use_gpu != gpu_before || state.debug_heat != heat_before:
             switched_backend = state.use_gpu != prev_use_gpu || state.debug_heat != heat_before
             ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, false)
             if full_redraw || switched_backend:
                 tile_grid_mark_all_dirty(mut ui.tiles)
-            draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll)
+            draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll, list_anim)
         else if state.use_gpu != prev_use_gpu:
             tile_grid_mark_all_dirty(mut ui.tiles)
 
@@ -270,8 +275,9 @@ fn main():
         ui_end_frame(mut ui)
 
         if state.use_gpu && gpu_ready:
-            drawn = gpu_render_and_present_with_atlas(
+            drawn = gpu_render_regions_and_present(
                 mut gpu_r_slot[0], mut g, surf, ui.tiles, ui.prims,
+                mut ui.regions, mut ui.anims,
                 font_atlas.atlas.as_slice(), font_atlas.atlas_gen,
             )
             if drawn > 0:
@@ -280,8 +286,8 @@ fn main():
                 else:
                     win.mark_presented(w_u32 as i32, h_u32 as i32)
         else:
-            rendered = cpu_render_dirty_tiles_with_atlas(
-                mut cpu, ui.tiles, ui.prims,
+            rendered = cpu_render_dirty_tiles_full(
+                mut cpu, ui.tiles, ui.prims, ui.anims,
                 font_atlas.atlas.as_slice(),
             )
             if rendered > 0:

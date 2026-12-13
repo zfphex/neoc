@@ -956,6 +956,9 @@ impl ProgramIndex {
                         format!("fn GpuBuffer[{t}].write(self, offset: u64, data: [{t}])")
                     }
                     GpuBufferOp::Read => format!("fn GpuBuffer[{t}].read(self) -> Vec[{t}]"),
+                    GpuBufferOp::AsMutSlice => {
+                        format!("fn GpuBuffer[{t}].as_mut_slice(self) -> mut [{t}]")
+                    }
                     GpuBufferOp::Free => format!("fn GpuBuffer[{t}].free(self, ctx: GpuContext)"),
                 })
             }
@@ -5211,6 +5214,7 @@ pub enum GpuBufferOp {
     SliceRw,
     Write,
     Read,
+    AsMutSlice,
     Free,
 }
 
@@ -12464,6 +12468,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.check_builtin_arity(span, recv_ty, "read", 0, arg_list.len(), call);
                         return self.intern_local_vec(elem);
                     }
+                    "as_mut_slice" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::AsMutSlice };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "as_mut_slice", 0, arg_list.len(), call);
+                        return self.intern_local_slice(elem, true);
+                    }
                     "free" => {
                         let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Free };
                         self.out.call_targets[eid.0 as usize] = call;
@@ -13705,6 +13715,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] =
                     ResolvedCall::Runtime(RuntimeFn::UiFrameBegin);
                 return TypeId::U64;
+            }
+            if name == "ui_current_region" {
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::Runtime(RuntimeFn::UiCurrentRegion);
+                return TypeId::I64;
+            }
+            if name == "ui_dirty_mask_or" && arg_list.len() == 1 {
+                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::Runtime(RuntimeFn::UiDirtyMaskOr);
+                return TypeId::VOID;
+            }
+            if name == "ui_region_mark_dirty" && arg_list.len() == 1 {
+                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::Runtime(RuntimeFn::UiRegionMarkDirty);
+                return TypeId::VOID;
             }
             if name == "ui_region_reset" {
                 self.out.call_targets[eid.0 as usize] =

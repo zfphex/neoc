@@ -272,3 +272,192 @@ fn main() -> i32:
     let exit_code = jit.call_i32(compiled.linked.entry_offset.expect("entry"));
     assert_eq!(exit_code, 0);
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+fn test_retained_ui_regions_hover_dirtying_and_anim_slot_cpu_gpu_parity() {
+    let src = r#"
+use gpu
+use ui.schema
+use ui.tiles
+use ui.layout
+use ui.render_cpu
+use ui.render_gpu
+
+@state
+struct PanelAState:
+    col: u32 = UI_RED
+
+@state
+struct PanelBState:
+    col: u32 = UI_GREEN
+
+@ui
+fn panel_a(mut ui: Ui, st: PanelAState):
+    with ui.auto_region():
+        _ = ui_button(mut ui, 80.0, 40.0, st.col, UI_ACCENT, 4.0)
+
+@ui
+fn panel_b(mut ui: Ui, st: PanelBState):
+    with ui.auto_region():
+        ui_rect(mut ui, 80.0, 40.0, st.col, 4.0)
+
+fn abs_i32(v: i32) -> i32:
+    if v < 0:
+        return -v
+    return v
+
+fn verify_parity(cpu: CpuRenderer, gpu_r: GpuRenderer, mut g: Gpu, w: u32, h: u32):
+    mut gpu_bytes = Vec[u8]()
+    gpu_bytes.resize((gpu_r.tex_w as u64) * (gpu_r.tex_h as u64) * 4, 0)
+    ok = g.texture_read(gpu_r.surface_tex, mut gpu_bytes)
+    assert(ok)
+    mut max_delta: i32 = 0
+    mut py: u32 = 0
+    loop py < h:
+        mut px: u32 = 0
+        loop px < w:
+            cpx = cpu.pixels[(py * w + px) as u64]
+            cr = ((cpx >> 16) & 0xFF) as i32
+            cg = ((cpx >> 8) & 0xFF) as i32
+            cb = (cpx & 0xFF) as i32
+            ca = ((cpx >> 24) & 0xFF) as i32
+
+            g_off = ((py * gpu_r.tex_w + px) * 4) as u64
+            gr = gpu_bytes[g_off] as i32
+            gg = gpu_bytes[g_off + 1] as i32
+            gb = gpu_bytes[g_off + 2] as i32
+            ga = gpu_bytes[g_off + 3] as i32
+
+            dr = abs_i32(cr - gr)
+            dg = abs_i32(cg - gg)
+            db = abs_i32(cb - gb)
+            da = abs_i32(ca - ga)
+            if dr > max_delta:
+                max_delta = dr
+            if dg > max_delta:
+                max_delta = dg
+            if db > max_delta:
+                max_delta = db
+            if da > max_delta:
+                max_delta = da
+            px += 1
+        py += 1
+    assert(max_delta <= 1)
+
+fn main() -> i32:
+    ui_region_reset()
+    ui_set_debug_damage(false)
+    w: u32 = 256
+    h: u32 = 128
+    mut g = gpu_create()
+    if g.handle == 0:
+        return 0
+    mut ui = ui_new(w, h, 1.0)
+    mut cpu = cpu_renderer_new(w, h, UI_DARK_BG)
+    mut gpu_r = gpu_renderer_new(mut g, w, h, UI_DARK_BG)
+    mut st_a = PanelAState(col: UI_RED)
+    mut st_b = PanelBState(col: UI_GREEN)
+    empty_atlas: [u32, 0] = []
+
+    # Frame 1: both @ui regions run (first frame marks all tiles dirty to initialize GPU surface_tex)
+    _ = ui_frame_begin()
+    ui_begin_frame(mut ui, w, h, 200.0, 100.0, false, false)
+    tile_grid_mark_all_dirty(mut ui.tiles)
+    with ui.flow_right(16.0, 8.0):
+        panel_a(mut ui, st_a)
+        panel_b(mut ui, st_b)
+    ui_end_frame(mut ui)
+    assert(ui.regions[1].ran_frame == 1 && ui.regions[2].ran_frame == 1)
+    _ = cpu_render_dirty_tiles_full(mut cpu, ui.tiles, ui.prims, ui.anims, empty_atlas.as_slice())
+    _ = gpu_render_regions_offscreen(mut gpu_r, mut g, ui.tiles, ui.prims, mut ui.regions, mut ui.anims, empty_atlas.as_slice(), 0)
+    tile_grid_clear_dirty(mut ui.tiles)
+    verify_parity(cpu, gpu_r, mut g, w, h)
+    # Panel A at (8..88, 8..48) is red; Panel B at (104..184, 8..48) is green
+    assert(cpu.pixels[(20 * (w as u64)) + 40] == UI_RED)
+    assert(cpu.pixels[(20 * (w as u64)) + 140] == UI_GREEN)
+
+    # Frame 2: idle check returns true (0 regions run)
+    assert(ui_idle_check(mut ui, 200.0, 100.0, false))
+
+    # Frame 3: mutate ONLY Panel A state -> Panel A runs (frame 2), Panel B skips (still frame 1) and keeps its green pixels!
+    st_a.col = UI_BLUE
+    assert(!ui_idle_check(mut ui, 200.0, 100.0, false))
+    ui_begin_frame(mut ui, w, h, 200.0, 100.0, false, false)
+    with ui.flow_right(16.0, 8.0):
+        panel_a(mut ui, st_a)
+        panel_b(mut ui, st_b)
+    ui_end_frame(mut ui)
+    assert(ui.regions[1].ran_frame == 2 && ui.regions[2].ran_frame == 1)
+    _ = cpu_render_dirty_tiles_full(mut cpu, ui.tiles, ui.prims, ui.anims, empty_atlas.as_slice())
+    _ = gpu_render_regions_offscreen(mut gpu_r, mut g, ui.tiles, ui.prims, mut ui.regions, mut ui.anims, empty_atlas.as_slice(), 0)
+    tile_grid_clear_dirty(mut ui.tiles)
+    verify_parity(cpu, gpu_r, mut g, w, h)
+    assert(cpu.pixels[(20 * (w as u64)) + 40] == UI_BLUE)
+    assert(cpu.pixels[(20 * (w as u64)) + 140] == UI_GREEN)
+
+    # Frame 4: hover onto Panel A button -> targeted hover dirtying wakes ONLY Panel A (frame 3), NOT Panel B (still frame 1)!
+    assert(!ui_idle_check(mut ui, 40.0, 20.0, false))
+    ui_begin_frame(mut ui, w, h, 40.0, 20.0, false, false)
+    with ui.flow_right(16.0, 8.0):
+        panel_a(mut ui, st_a)
+        panel_b(mut ui, st_b)
+    ui_end_frame(mut ui)
+    assert(ui.regions[1].ran_frame == 3 && ui.regions[2].ran_frame == 1)
+    _ = cpu_render_dirty_tiles_full(mut cpu, ui.tiles, ui.prims, ui.anims, empty_atlas.as_slice())
+    _ = gpu_render_regions_offscreen(mut gpu_r, mut g, ui.tiles, ui.prims, mut ui.regions, mut ui.anims, empty_atlas.as_slice(), 0)
+    tile_grid_clear_dirty(mut ui.tiles)
+    verify_parity(cpu, gpu_r, mut g, w, h)
+    assert(cpu.pixels[(20 * (w as u64)) + 40] == UI_ACCENT)
+    assert(cpu.pixels[(20 * (w as u64)) + 140] == UI_GREEN)
+
+    # Frame 5: AnimSlot zero-layout offset + tint shift (CPU/GPU parity)
+    mut ui2 = ui_new(w, h, 1.0)
+    mut cpu2 = cpu_renderer_new(w, h, UI_DARK_BG)
+    mut gpu_r2 = gpu_renderer_new(mut g, w, h, UI_DARK_BG)
+    aidx = ui_anim_alloc(mut ui2)
+    ui_begin_frame(mut ui2, w, h, -1.0, -1.0, false, false)
+    tile_grid_mark_all_dirty(mut ui2.tiles)
+    with ui2.virtual_list_anim(120.0, 100.0, aidx):
+        ui_rect(mut ui2, 60.0, 30.0, UI_WHITE, 0.0)
+    ui_end_frame(mut ui2)
+    _ = cpu_render_dirty_tiles_full(mut cpu2, ui2.tiles, ui2.prims, ui2.anims, empty_atlas.as_slice())
+    _ = gpu_render_regions_offscreen(mut gpu_r2, mut g, ui2.tiles, ui2.prims, mut ui2.regions, mut ui2.anims, empty_atlas.as_slice(), 0)
+    tile_grid_clear_dirty(mut ui2.tiles)
+    assert(cpu2.pixels[(15 * (w as u64)) + 20] == UI_WHITE)
+    assert(cpu2.pixels[(55 * (w as u64)) + 20] == UI_DARK_BG)
+
+    # Shift down by 40px and tint red via AnimSlot ONLY (0 layout!)
+    ui_anim_set_offset(mut ui2, aidx, 0.0, 40.0, 0.0, 0.0, 120.0, 100.0)
+    ui_anim_set_tint(mut ui2, aidx, UI_RED, 0.0, 0.0, 120.0, 100.0)
+    tile_grid_bin_dirty_regions(mut ui2.tiles, ui2.prims, ui2.regions, ui2.anims)
+    _ = cpu_render_dirty_tiles_full(mut cpu2, ui2.tiles, ui2.prims, ui2.anims, empty_atlas.as_slice())
+    _ = gpu_render_regions_offscreen(mut gpu_r2, mut g, ui2.tiles, ui2.prims, mut ui2.regions, mut ui2.anims, empty_atlas.as_slice(), 0)
+    verify_parity(cpu2, gpu_r2, mut g, w, h)
+    assert(cpu2.pixels[(15 * (w as u64)) + 20] == UI_DARK_BG)
+    assert(cpu2.pixels[(55 * (w as u64)) + 20] == UI_RED)
+
+    gpu_renderer_free(mut gpu_r2, mut g)
+    gpu_renderer_free(mut gpu_r, mut g)
+    g.wait_idle()
+    g.gpu_destroy()
+    return 0
+"#;
+
+    let ws_tmp = std::path::PathBuf::from("examples/_tmp_ui_m5_regions_anim.neo");
+    std::fs::write(&ws_tmp, src).expect("write ws temp neo file");
+    let opts = CompileOptions {
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+    let res = compile_file(&ws_tmp, opts);
+    let _ = std::fs::remove_file(&ws_tmp);
+
+    let compiled = match res {
+        Ok(c) => c,
+        Err(e) => panic!("ui_m5 regions+anim compile_file failed:\n{e}"),
+    };
+    let jit = JitMemory::from_code(&compiled.linked.code).expect("jit failed");
+    let exit_code = jit.call_i32(compiled.linked.entry_offset.expect("entry"));
+    assert_eq!(exit_code, 0);
+}
