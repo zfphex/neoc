@@ -1,17 +1,22 @@
-# Interactive Single-Threaded SIMD UI Demo
-# Demonstrates `@state` write barriers, `@ui` auto-skip, single-tile idle gate (`ui_idle_check`),
-# Tier 1 `@scope_exit` layout, and 32x32 dirty-tile CPU rasterization.
+# Interactive Single-Threaded SIMD + Native GPU UI Demo (Milestones 1 + 2 + 3)
+# Press SPACE or click the bottom button to toggle live between CPU SIMD and GPU Compute.
 
 use window
+use gpu
 use ui.schema
 use ui.tiles
 use ui.layout
 use ui.render_cpu
+use ui.render_gpu
+
+const UI_PURPLE: u32 = 0xFF7C3AED
+const UI_ORANGE: u32 = 0xFFEA580C
 
 @state
 struct HudState:
-    hp:     i32 = 6
-    max_hp: i32 = 10
+    hp:      i32  = 6
+    max_hp:  i32  = 10
+    use_gpu: bool = true
 
 @ui
 fn draw_hud(mut ui: Ui, mut state: HudState, w: u32, h: u32, hovered_id: u32, mclick: bool):
@@ -35,7 +40,6 @@ fn draw_hud(mut ui: Ui, mut state: HudState, w: u32, h: u32, hovered_id: u32, mc
                     i += 1
 
             # Action buttons row: Damage (-), Heal (+), Reset
-            # Passing `mut state` does NOT self-dirty; barriers fire only inside clicked branches.
             with ui.flow_right(12.0, 0.0):
                 if ui_button(mut ui, 102.0, 42.0, UI_RED, 0xFFFF5252, 8.0):
                     if state.hp > 0:
@@ -46,16 +50,36 @@ fn draw_hud(mut ui: Ui, mut state: HudState, w: u32, h: u32, hovered_id: u32, mc
                 if ui_button(mut ui, 102.0, 42.0, UI_BLUE, 0xFF42A5F5, 8.0):
                     state.hp = 6
 
+            # Backend toggle button: Purple = GPU Compute, Orange = CPU SIMD
+            mut mode_bg: u32 = UI_ORANGE
+            mut mode_hover: u32 = 0xFFF97316
+            if state.use_gpu:
+                mode_bg = UI_PURPLE
+                mode_hover = 0xFF8B5CF6
+            if ui_button(mut ui, 330.0, 38.0, mode_bg, mode_hover, 8.0):
+                state.use_gpu = !state.use_gpu
+                if state.use_gpu:
+                    print("Renderer: GPU (@gpu(compute, 8, 8, 1))")
+                else:
+                    print("Renderer: CPU (single-threaded SIMD @stream)")
+
 @offthread
 fn main() -> i32:
     ui_region_reset()
-    mut win = window_create("Neolang UI Demo", 640, 420)
-    mut ui = ui_new(640, 420, 1.0)
-    mut cpu = cpu_renderer_new(640, 420, UI_DARK_BG)
-    mut state = HudState(hp: 6, max_hp: 10)
+    win = window_create_gpu("Neolang UI Demo [Space: Toggle CPU/GPU]", 640, 420)
+    mut g = gpu_create()
+    init_w = win.scaled_width() as u32
+    init_h = win.scaled_height() as u32
+    surf = g.surface_create(win.native_handle(), init_w, init_h)
+    mut ui = ui_new(init_w, init_h, 1.0)
+    mut cpu = cpu_renderer_new(init_w, init_h, UI_DARK_BG)
+    mut gpu_r = gpu_renderer_new(mut g, init_w, init_h, UI_DARK_BG)
+    mut state = HudState(hp: 6, max_hp: 10, use_gpu: true)
     mut first_frame = true
     mut prev_w: u32 = 0
     mut prev_h: u32 = 0
+
+    print("Renderer: GPU (@gpu(compute, 8, 8, 1)) - press Space or click bottom bar to toggle")
 
     loop win.is_open():
         win.poll_events()
@@ -68,6 +92,15 @@ fn main() -> i32:
             win.wait_for_event()
             continue
 
+        mut toggled = false
+        if win.is_space_pressed():
+            state.use_gpu = !state.use_gpu
+            toggled = true
+            if state.use_gpu:
+                print("Renderer: GPU (@gpu(compute, 8, 8, 1))")
+            else:
+                print("Renderer: CPU (single-threaded SIMD @stream)")
+
         w_u32 = sw as u32
         h_u32 = sh as u32
         resized = w_u32 != prev_w || h_u32 != prev_h
@@ -77,9 +110,7 @@ fn main() -> i32:
         mdown = win.is_mouse_down(MouseButton.Left)
         mclick = win.is_mouse_pressed(MouseButton.Left)
 
-        # Idle gate: single-tile hit-test + dirty mask check.
-        # Mouse moves that don't change hover exit immediately with 0 widget work and 0 rasterization.
-        if !first_frame && !resized && ui_idle_check(mut ui, mx, my, mclick):
+        if !first_frame && !resized && !toggled && ui_idle_check(mut ui, mx, my, mclick):
             win.wait_for_event()
             continue
 
@@ -94,17 +125,21 @@ fn main() -> i32:
 
         ui_end_frame(mut ui)
 
-        rendered = cpu_render_dirty_tiles(mut cpu, ui.tiles, ui.prims)
-        if rendered > 0:
-            mut fb = win.framebuffer_slice()
-            src = cpu.pixels.as_slice()
-            n = fb.len
-            if n == src.len && n > 0:
-                fb.copy_from(src)
-            win.present()
+        if state.use_gpu:
+            rendered = gpu_render_dirty_tiles(mut gpu_r, mut g, ui.tiles, ui.prims)
+            if rendered > 0:
+                gpu_blit_to_surface(gpu_r, mut g, surf, w_u32, h_u32)
+        else:
+            rendered = cpu_render_dirty_tiles(mut cpu, ui.tiles, ui.prims)
+            if rendered > 0:
+                gpu_present_cpu_pixels(mut gpu_r, mut g, surf, cpu.pixels.as_slice(), w_u32, h_u32)
 
         tile_grid_clear_dirty(mut ui.tiles)
         win.wait_for_event()
 
+    gpu_renderer_free(mut gpu_r, mut g)
+    g.wait_idle()
+    destroy_surface(surf)
+    g.gpu_destroy()
     win.close()
     return 0

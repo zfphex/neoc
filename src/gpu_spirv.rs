@@ -39,8 +39,8 @@ const CAP_TABLE: [u32; 14] = [
     4448, // 8: StorageBuffer8BitAccess
     5301, // 9: ShaderNonUniform
     5302, // 10: RuntimeDescriptorArray
-    5304, // 11: SampledImageArrayNonUniformIndexing
-    5305, // 12: StorageImageArrayNonUniformIndexing
+    5307, // 11: SampledImageArrayNonUniformIndexing
+    5309, // 12: StorageImageArrayNonUniformIndexing
     5347, // 13: PhysicalStorageBufferAddresses
 ];
 const CAP_BIT_SHADER: u32 = 1 << 0;
@@ -1497,11 +1497,13 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         .and_then(|x| *x)
                         .is_some();
                 if is_decl && let ExprKind::Ident(sym) = self.cf.ast.expr(target).kind {
-                    let vty = self.cf.typed.expr_types[value.0 as usize];
-                    let val = self.emit_expr(value);
-                    let (var_id, _) = self.alloc_local(Some(sym), vty);
-                    push_inst(&mut self.m.s.body, OP_STORE, &[var_id, val]);
-                    return;
+                    if !self.m.s.local_syms.contains(&sym) {
+                        let vty = self.cf.typed.expr_types[value.0 as usize];
+                        let val = self.emit_expr(value);
+                        let (var_id, _) = self.alloc_local(Some(sym), vty);
+                        push_inst(&mut self.m.s.body, OP_STORE, &[var_id, val]);
+                        return;
+                    }
                 }
                 let rhs = self.emit_expr(value);
                 self.emit_assign(target, op, rhs);
