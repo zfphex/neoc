@@ -1247,14 +1247,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let lty = self.typed.locals[lid.0 as usize].ty;
                     match &self.tmeta(lty).kind {
                         TypeKind::Struct(sm) if sm.is_state => {
+                            let mask_ptr = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Ptr,
+                                Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
+                            );
                             let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                            let r = self.ir.push_args(&[one]);
                             self.ir.push_inst(
                                 self.cur_bb,
                                 IrType::Void,
-                                Op::CallRuntime {
-                                    func: RuntimeFn::UiDirtyMaskOr,
-                                    args: r,
+                                Op::AtomicOrIfUnsetRelaxed64 {
+                                    ptr: mask_ptr,
+                                    offset: 0,
+                                    val: one,
                                 },
                             );
                         }
@@ -1288,13 +1293,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     offset: crate::runtime::TABLE_REGION_MASK_OFFSET as i32,
                                 },
                             );
-                            let r = self.ir.push_args(&[rmask]);
+                            let mask_ptr = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Ptr,
+                                Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
+                            );
                             self.ir.push_inst(
                                 self.cur_bb,
                                 IrType::Void,
-                                Op::CallRuntime {
-                                    func: RuntimeFn::UiDirtyMaskOr,
-                                    args: r,
+                                Op::AtomicOrIfUnsetRelaxed64 {
+                                    ptr: mask_ptr,
+                                    offset: 0,
+                                    val: rmask,
                                 },
                             );
                         }
@@ -11095,14 +11105,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                     }
                     if is_state {
+                        let mask_ptr = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
+                        );
                         let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                        let r = self.ir.push_args(&[one]);
                         self.ir.push_inst(
                             self.cur_bb,
                             IrType::Void,
-                            Op::CallRuntime {
-                                func: RuntimeFn::UiDirtyMaskOr,
-                                args: r,
+                            Op::AtomicOrIfUnsetRelaxed64 {
+                                ptr: mask_ptr,
+                                offset: 0,
+                                val: one,
                             },
                         );
                     }
@@ -11644,6 +11659,23 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             ResolvedCall::UfcsRuntime { func: rt, receiver } => {
                 self.emit_runtime_call_f32_compat(rt, Some(receiver), call_args, ir_ty)
+            }
+            ResolvedCall::Runtime(RuntimeFn::UiFrameBegin) => {
+                let mask_ptr = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Ptr,
+                    Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
+                );
+                let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I64,
+                    Op::AtomicSwapIfNonZeroRelaxed64 {
+                        ptr: mask_ptr,
+                        offset: 0,
+                        val: zero,
+                    },
+                )
             }
             ResolvedCall::Runtime(rt) => {
                 self.emit_runtime_call_f32_compat(rt, None, call_args, ir_ty)

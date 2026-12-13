@@ -2,7 +2,11 @@
 //!
 //! Run with: `cargo run --release --bin ui_bench`
 //! Measures:
-//!   1. Idle hover gate (`ui_idle_check`) latency (ns/op & cycles/op).
+//!   1. Inline reactive invalidation & idle hover gate microbenchmarks:
+//!      - `ui_frame_begin()` idle fast path (test-before-swap)
+//!      - `@state` write barrier hot path (test-before-atomic, bit already set)
+//!      - `@state` mutate + `ui_frame_begin()` dirty cycle (atomic slow path)
+//!      - `ui_idle_check` full idle hover gate
 //!   2. 10,000-row clipped `virtual_list` scroll + layout + binning + rasterization.
 //!   3. CPU SIMD dirty-tile rasterization + DamageRect blit vs GPU `@gpu(compute, 8, 8, 1)`
 //!      sweep across dirty tile counts (1..full screen) at 1280x720 and 1920x1080 to find
@@ -27,6 +31,48 @@ extern:
 fn clock_us() -> i64:
     unsafe:
         return neowin_clock_us()
+
+@state
+struct BenchState:
+    counter: i64
+    score: i64
+
+@noinline
+fn bench_bump_state(mut s: BenchState):
+    s.counter = s.counter + 1
+
+@noinline
+fn bench_set_state(mut s: BenchState, v: i64):
+    s.score = v
+
+@noinline
+fn bench_idle_frame_begin(n: i64) -> u64:
+    _ = ui_frame_begin()
+    mut acc: u64 = 0
+    mut i: i64 = 0
+    loop i < n:
+        acc = acc | ui_frame_begin()
+        i += 1
+    return acc
+
+@noinline
+fn bench_hot_state_barrier(mut s: BenchState, n: i64) -> i64:
+    mut i: i64 = 0
+    loop i < n:
+        bench_bump_state(mut s)
+        i += 1
+    return s.counter
+
+@noinline
+fn bench_dirty_cycle(mut s: BenchState, n: i64) -> u64:
+    _ = ui_frame_begin()
+    mut acc: u64 = 0
+    mut i: i64 = 0
+    loop i < n:
+        bench_set_state(mut s, i)
+        acc += ui_frame_begin()
+        i += 1
+    return acc
 
 # Simulates a CPU DamageRect blit of dirty 32x32 tiles from `src` to a persistent window framebuffer `dst`.
 fn cpu_damage_rect_blit(src: [u32], mut dst: mut [u32], g: TileGrid):
@@ -167,29 +213,65 @@ fn main() -> i32:
     mut f = ui_font_load_system()
     mut g = gpu_create()
 
-    # 1. Idle Hover Gate (100,000 iterations)
+    # 1. Reactive Invalidation & Idle Hover Gate Microbenchmarks
+    mut bstate = BenchState(counter: 0, score: 0)
     mut ui = ui_new(1280, 720, 1.0)
     ui_begin_frame(mut ui, 1280, 720, -1.0, -1.0, false, false)
     _ = ui_button(mut ui, 100.0, 32.0, UI_BLUE, UI_ACCENT, 4.0)
     ui_end_frame(mut ui)
 
-    n_fast: i64 = 100000
+    # Warmup
+    _ = bench_idle_frame_begin(10000)
+    _ = bench_hot_state_barrier(mut bstate, 10000)
+    _ = bench_dirty_cycle(mut bstate, 10000)
+    mut wi: i64 = 0
+    loop wi < 10000:
+        _ = ui_idle_check(mut ui, 500.0, 500.0, false)
+        wi += 1
+
+    n_barrier: i64 = 10000000
+    n_dirty: i64 = 2000000
+    n_idle: i64 = 1000000
+
+    bt0 = clock_nanos()
+    br1 = bench_idle_frame_begin(n_barrier)
+    bt1 = clock_nanos()
+    assert(br1 == 0)
+
+    bt2 = clock_nanos()
+    br2 = bench_hot_state_barrier(mut bstate, n_barrier)
+    bt3 = clock_nanos()
+    assert(br2 > 0)
+
+    bt4 = clock_nanos()
+    br3 = bench_dirty_cycle(mut bstate, n_dirty)
+    bt5 = clock_nanos()
+    assert(br3 == (n_dirty as u64))
+
+    _ = ui_frame_begin()
     c0 = clock_cycles()
-    t0 = clock_us()
+    t0 = clock_nanos()
     mut i: i64 = 0
     mut idle_hits: i64 = 0
-    loop i < n_fast:
+    loop i < n_idle:
         if ui_idle_check(mut ui, 500.0, 500.0, false):
             idle_hits += 1
         i += 1
-    t1 = clock_us()
+    t1 = clock_nanos()
     c1 = clock_cycles()
-    assert(idle_hits == n_fast)
-    idle_ns = ((t1 - t0) * 1000) / n_fast
-    idle_cyc = (c1 - c0) / (n_fast as u64)
+    assert(idle_hits == n_idle)
 
-    print("=== Microbenchmarks (100k iters, --release) ===")
-    print("  ui_idle_check : % ns/op (% cyc/op)", idle_ns, idle_cyc)
+    ps_frame_begin = ((bt1 - bt0) * 1000) / (n_barrier as u64)
+    ps_hot_barrier = ((bt3 - bt2) * 1000) / (n_barrier as u64)
+    ps_dirty_cycle = ((bt5 - bt4) * 1000) / (n_dirty as u64)
+    ps_idle_check = ((t1 - t0) * 1000) / (n_idle as u64)
+    idle_cyc = (c1 - c0) / (n_idle as u64)
+
+    print("=== Microbenchmarks (--release) ===")
+    print("  ui_frame_begin [idle]    : % ps/op (10M iters)", ps_frame_begin)
+    print("  @state barrier [hot]     : % ps/op (10M iters)", ps_hot_barrier)
+    print("  @state + frame [dirty]   : % ps/op (2M iters)", ps_dirty_cycle)
+    print("  ui_idle_check  [idle]    : % ps/op (% cyc/op, 1M iters)", ps_idle_check, idle_cyc)
 
     # 2. 10,000-row clipped virtual_list (layout + binning + CPU vs GPU rasterization)
     mut v_ui = ui_new(1280, 720, 1.0)

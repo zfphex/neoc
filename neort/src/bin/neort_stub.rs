@@ -129,7 +129,9 @@ fn main() {
             eprintln!("neort_stub: truncated import table");
             process::exit(1);
         }
-        let stub_off = u32::from_le_bytes(imp_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let raw_off = u32::from_le_bytes(imp_bytes[pos..pos + 4].try_into().unwrap());
+        let is_data_got = (raw_off & 0x8000_0000) != 0;
+        let stub_off = (raw_off & 0x7FFF_FFFF) as usize;
         let name_len = u16::from_le_bytes(imp_bytes[pos + 4..pos + 6].try_into().unwrap()) as usize;
         pos += 6;
         if pos + name_len > imp_bytes.len() {
@@ -149,10 +151,15 @@ fn main() {
 
         #[cfg(target_arch = "x86_64")]
         {
-            let disp = (slot_off as i64 - (stub_off as i64 + 6)) as i32;
-            code_buf[stub_off] = 0xFF;
-            code_buf[stub_off + 1] = 0x25;
-            code_buf[stub_off + 2..stub_off + 6].copy_from_slice(&disp.to_le_bytes());
+            if is_data_got {
+                let disp = (slot_off as i64 - (stub_off as i64 + 4)) as i32;
+                code_buf[stub_off..stub_off + 4].copy_from_slice(&disp.to_le_bytes());
+            } else {
+                let disp = (slot_off as i64 - (stub_off as i64 + 6)) as i32;
+                code_buf[stub_off] = 0xFF;
+                code_buf[stub_off + 1] = 0x25;
+                code_buf[stub_off + 2..stub_off + 6].copy_from_slice(&disp.to_le_bytes());
+            }
         }
 
         #[cfg(target_arch = "aarch64")]
@@ -163,12 +170,24 @@ fn main() {
             let page_delta = ((slot_va & !0xFFF) as i64 - (pc & !0xFFF) as i64) >> 12;
             let immlo = ((page_delta as u32) & 0x3) << 29;
             let immhi = (((page_delta as u32) >> 2) & 0x7FFFF) << 5;
-            let adrp = 0x9000_0010u32 | immlo | immhi;
             let page_off = ((slot_va & 0xFFF) as u32) >> 3;
-            let ldr = 0xF940_0210u32 | (page_off << 10);
-            code_buf[stub_off..stub_off + 4].copy_from_slice(&adrp.to_le_bytes());
-            code_buf[stub_off + 4..stub_off + 8].copy_from_slice(&ldr.to_le_bytes());
-            code_buf[stub_off + 8..stub_off + 12].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
+            if is_data_got {
+                let old_adrp =
+                    u32::from_le_bytes(code_buf[stub_off..stub_off + 4].try_into().unwrap());
+                let old_ldr =
+                    u32::from_le_bytes(code_buf[stub_off + 4..stub_off + 8].try_into().unwrap());
+                let rd = old_adrp & 0x1F;
+                let adrp = 0x9000_0000u32 | immlo | immhi | rd;
+                let ldr = (old_ldr & !(0xFFF << 10)) | (page_off << 10);
+                code_buf[stub_off..stub_off + 4].copy_from_slice(&adrp.to_le_bytes());
+                code_buf[stub_off + 4..stub_off + 8].copy_from_slice(&ldr.to_le_bytes());
+            } else {
+                let adrp = 0x9000_0010u32 | immlo | immhi;
+                let ldr = 0xF940_0210u32 | (page_off << 10);
+                code_buf[stub_off..stub_off + 4].copy_from_slice(&adrp.to_le_bytes());
+                code_buf[stub_off + 4..stub_off + 8].copy_from_slice(&ldr.to_le_bytes());
+                code_buf[stub_off + 8..stub_off + 12].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
+            }
         }
     }
 

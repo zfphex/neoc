@@ -24,6 +24,10 @@ pub enum RelocKind {
     Arm64RuntimeBranch26,
     /// x86-64 32-bit PC-relative `call` to a runtime entry point (`target_fn` = `RuntimeFn as u32`).
     X86RuntimeRel32,
+    /// AArch64 GOT load pair (`adrp rd, #0; ldr rd, [rd, #0]`) for a runtime data symbol (`target_fn` = `RuntimeData as u32`).
+    Arm64RuntimeDataGot,
+    /// x86-64 RIP-relative GOT/IAT load (`mov rd, [rip + disp32]`) for a runtime data symbol (`target_fn` = `RuntimeData as u32`).
+    X86RuntimeDataGot,
     /// Absolute 64-bit address patched into a movabs/data slot.
     Abs64,
 }
@@ -467,13 +471,22 @@ pub enum ImportLib {
     Runtime,
 }
 
-/// One external symbol imported via GOT/IAT stub in an AOT linked image.
+/// One external symbol imported via GOT/IAT stub or direct GOT data load in an AOT linked image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportEntry {
     pub name: String,
     pub lib: ImportLib,
-    /// Offset of the generated GOT/IAT jump stub inside `LinkedProgram::code`.
+    /// Offset of the generated GOT/IAT jump stub inside `LinkedProgram::code` (unused when `is_data` is true).
     pub stub_offset: usize,
+    /// True for imported data symbols (e.g. `NEO_UI_DIRTY_MASK`) loaded via `data_got_relocs`.
+    pub is_data: bool,
+}
+
+/// One inline GOT/IAT data-load site inside `LinkedProgram::code` referencing `imports[import_idx]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataGotReloc {
+    pub site_offset: usize,
+    pub import_idx: usize,
 }
 
 /// Source-line mapping entry for DWARF v4 `.debug_line` emission.
@@ -492,6 +505,7 @@ pub struct LinkedProgram {
     pub fn_offsets: Vec<usize>,
     pub entry_offset: Option<usize>,
     pub imports: Vec<ImportEntry>,
+    pub data_got_relocs: Vec<DataGotReloc>,
     pub fn_symbols: Vec<(String, usize)>,
     pub line_entries: Vec<LineEntry>,
     pub source_files: Vec<String>,
@@ -556,52 +570,64 @@ pub fn link_functions_full(
 
     // For AOT linking, append GOT/IAT jump stubs for every referenced runtime or extern symbol.
     let mut imports: Vec<ImportEntry> = Vec::new();
+    let mut data_got_relocs: Vec<DataGotReloc> = Vec::new();
     let mut import_map: FxHashMap<String, usize> = FxHashMap::default();
-    let mut ensure_import = |name: &str, lib: ImportLib, code: &mut Vec<u8>| -> usize {
+    let mut ensure_import = |name: &str, lib: ImportLib, is_data: bool, code: &mut Vec<u8>| -> usize {
         if let Some(&idx) = import_map.get(name) {
             return imports[idx].stub_offset;
         }
-        while code.len() & 3 != 0 {
-            code.push(0);
-        }
-        while code.len() & 15 != 0 {
+        let stub_offset = if is_data {
+            0
+        } else {
+            while code.len() & 3 != 0 {
+                code.push(0);
+            }
+            while code.len() & 15 != 0 {
+                match arch {
+                    TargetArch::X86_64 => code.push(0x90),
+                    TargetArch::AArch64 => code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+                }
+            }
+            let off = code.len();
             match arch {
-                TargetArch::X86_64 => code.push(0x90),
-                TargetArch::AArch64 => code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+                TargetArch::AArch64 => {
+                    // 12-byte GOT stub: `adrp x16, #0; ldr x16, [x16, #0]; br x16` (patched by emit_macho_64)
+                    code.extend_from_slice(&0x9000_0010u32.to_le_bytes()); // adrp x16, #0
+                    code.extend_from_slice(&0xF940_0210u32.to_le_bytes()); // ldr x16, [x16, #0]
+                    code.extend_from_slice(&0xD61F_0200u32.to_le_bytes()); // br x16
+                }
+                TargetArch::X86_64 => {
+                    // 6-byte RIP-relative indirect jump: `jmp qword ptr [rip + disp32]` + 2 nop padding
+                    code.extend_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90]);
+                }
             }
-        }
-        let stub_offset = code.len();
-        match arch {
-            TargetArch::AArch64 => {
-                // 12-byte GOT stub: `adrp x16, #0; ldr x16, [x16, #0]; br x16` (patched by emit_macho_64)
-                code.extend_from_slice(&0x9000_0010u32.to_le_bytes()); // adrp x16, #0
-                code.extend_from_slice(&0xF940_0210u32.to_le_bytes()); // ldr x16, [x16, #0]
-                code.extend_from_slice(&0xD61F_0200u32.to_le_bytes()); // br x16
-            }
-            TargetArch::X86_64 => {
-                // 6-byte RIP-relative indirect jump: `jmp qword ptr [rip + disp32]` + 2 nop padding
-                code.extend_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90]);
-            }
-        }
+            off
+        };
         let idx = imports.len();
         imports.push(ImportEntry {
             name: name.to_string(),
             lib,
             stub_offset,
+            is_data,
         });
         import_map.insert(name.to_string(), idx);
         stub_offset
     };
 
     if aot {
-        // Pre-allocate stubs for any referenced extern functions and runtime functions.
+        // Pre-allocate stubs for any referenced extern functions, runtime functions, and runtime data symbols.
         for buf in fn_bufs {
             for &rel in buf.relocs() {
                 match rel.kind {
                     RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => {
                         let rt = crate::runtime::RuntimeFn::from_u16(rel.target_fn as u16)
                             .ok_or_else(|| format!("invalid runtime fn id #{}", rel.target_fn))?;
-                        ensure_import(rt.symbol_name(), ImportLib::Runtime, &mut code);
+                        ensure_import(rt.symbol_name(), ImportLib::Runtime, false, &mut code);
+                    }
+                    RelocKind::Arm64RuntimeDataGot | RelocKind::X86RuntimeDataGot => {
+                        let rd = crate::runtime::RuntimeData::from_u16(rel.target_fn as u16)
+                            .ok_or_else(|| format!("invalid runtime data id #{}", rel.target_fn))?;
+                        ensure_import(rd.symbol_name(), ImportLib::Runtime, true, &mut code);
                     }
                     RelocKind::Arm64Branch26
                     | RelocKind::X86Rel32
@@ -609,7 +635,7 @@ pub fn link_functions_full(
                     | RelocKind::X86FnRipRel32 => {
                         if let Some(Some(ext_name)) = extern_fn_names.get(rel.target_fn as usize) {
                             let lib = classify_import_lib(ext_name);
-                            let stub_off = ensure_import(ext_name, lib, &mut code);
+                            let stub_off = ensure_import(ext_name, lib, false, &mut code);
                             fn_offsets[rel.target_fn as usize] = stub_off;
                         }
                     }
@@ -684,6 +710,15 @@ pub fn link_functions_full(
                         .map_err(|_| format!("x86_64 fn rip-rel overflow: {delta}"))?;
                     code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
                 }
+                RelocKind::Arm64RuntimeDataGot | RelocKind::X86RuntimeDataGot => {
+                    let rd = crate::runtime::RuntimeData::from_u16(rel.target_fn as u16)
+                        .ok_or_else(|| format!("invalid runtime data id #{}", rel.target_fn))?;
+                    let import_idx = import_map[rd.symbol_name()];
+                    data_got_relocs.push(DataGotReloc {
+                        site_offset: site,
+                        import_idx,
+                    });
+                }
                 RelocKind::Abs64 => {
                     return Err("Abs64 relocation requires runtime base address".into());
                 }
@@ -698,6 +733,7 @@ pub fn link_functions_full(
         fn_offsets,
         entry_offset,
         imports,
+        data_got_relocs,
         fn_symbols: Vec::new(),
         line_entries: Vec::new(),
         source_files: Vec::new(),
@@ -1116,6 +1152,8 @@ pub mod jit {
                         }
                         RelocKind::Arm64RuntimeBranch26
                         | RelocKind::X86RuntimeRel32
+                        | RelocKind::Arm64RuntimeDataGot
+                        | RelocKind::X86RuntimeDataGot
                         | RelocKind::Abs64 => {}
                     }
                 }
@@ -1584,6 +1622,8 @@ pub fn link_worker_chunks(
                 }
                 RelocKind::Arm64RuntimeBranch26
                 | RelocKind::X86RuntimeRel32
+                | RelocKind::Arm64RuntimeDataGot
+                | RelocKind::X86RuntimeDataGot
                 | RelocKind::Abs64 => {}
             }
         }
@@ -1597,6 +1637,7 @@ pub fn link_worker_chunks(
         fn_offsets,
         entry_offset,
         imports: Vec::new(),
+        data_got_relocs: Vec::new(),
         fn_symbols: Vec::new(),
         line_entries: Vec::new(),
         source_files: Vec::new(),
@@ -1856,9 +1897,12 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         0
     };
 
-    // Patch GOT jump stubs inside `__text` now that `data_vmaddr` is known.
+    // Patch GOT jump stubs and inline GOT data loads inside `__text` now that `data_vmaddr` is known.
     if has_imports {
         for (idx, imp) in prog.imports.iter().enumerate() {
+            if imp.is_data {
+                continue;
+            }
             let stub_off = imp.stub_offset;
             let stub_vmaddr = TEXT_VMADDR + TEXT_OFF + stub_off as u64;
             let got_vmaddr = data_vmaddr + (idx as u64) * 8;
@@ -1884,6 +1928,34 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
                     text_code[stub_off] = 0xFF;
                     text_code[stub_off + 1] = 0x25;
                     text_code[stub_off + 2..stub_off + 6].copy_from_slice(&disp.to_le_bytes());
+                }
+            }
+        }
+        for rel in &prog.data_got_relocs {
+            let site_off = rel.site_offset;
+            let site_vmaddr = TEXT_VMADDR + TEXT_OFF + site_off as u64;
+            let got_vmaddr = data_vmaddr + (rel.import_idx as u64) * 8;
+            match prog.arch {
+                TargetArch::AArch64 => {
+                    let old_adrp =
+                        u32::from_le_bytes(text_code[site_off..site_off + 4].try_into().unwrap());
+                    let old_ldr = u32::from_le_bytes(
+                        text_code[site_off + 4..site_off + 8].try_into().unwrap(),
+                    );
+                    let rd = old_adrp & 0x1F;
+                    let page_delta = ((got_vmaddr >> 12) as i64) - ((site_vmaddr >> 12) as i64);
+                    let u = page_delta as u32;
+                    let immlo = u & 0x3;
+                    let immhi = (u >> 2) & 0x7_FFFF;
+                    let adrp = 0x9000_0000u32 | (immlo << 29) | (immhi << 5) | rd;
+                    let imm12 = ((got_vmaddr & 0xFFF) >> 3) as u32;
+                    let ldr = (old_ldr & !(0xFFF << 10)) | (imm12 << 10);
+                    text_code[site_off..site_off + 4].copy_from_slice(&adrp.to_le_bytes());
+                    text_code[site_off + 4..site_off + 8].copy_from_slice(&ldr.to_le_bytes());
+                }
+                TargetArch::X86_64 => {
+                    let disp = (got_vmaddr as i64 - (site_vmaddr as i64 + 4)) as i32;
+                    text_code[site_off..site_off + 4].copy_from_slice(&disp.to_le_bytes());
                 }
             }
         }
@@ -2422,9 +2494,14 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
     }
 
     // 3. Undefined external symbols + branch stubs + relocations
-    let mut reloc_bytes = Vec::with_capacity(prog.imports.len() * 8);
+    let mut reloc_bytes = Vec::with_capacity((prog.imports.len() + prog.data_got_relocs.len() * 2) * 8);
+    let mut sym_indices = Vec::with_capacity(prog.imports.len());
     for imp in &prog.imports {
         let sym_idx = push_sym(&imp.name, 0x01, 0, 0); // N_UNDF | N_EXT
+        sym_indices.push(sym_idx);
+        if imp.is_data {
+            continue;
+        }
         let stub_off = imp.stub_offset;
         match prog.arch {
             TargetArch::AArch64 => {
@@ -2451,6 +2528,30 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
             }
         }
     }
+    for rel in &prog.data_got_relocs {
+        let sym_idx = sym_indices[rel.import_idx];
+        match prog.arch {
+            TargetArch::AArch64 => {
+                // ARM64_RELOC_GOT_LOAD_PAGE21 (r_type = 5), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
+                let r_page: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (5 << 28);
+                reloc_bytes.extend_from_slice(&(rel.site_offset as i32).to_le_bytes());
+                reloc_bytes.extend_from_slice(&r_page.to_le_bytes());
+                // ARM64_RELOC_GOT_LOAD_PAGEOFF12 (r_type = 6), r_extern = 1, r_length = 2 (4B), r_pcrel = 0
+                let r_off: u32 = (sym_idx & 0x00FF_FFFF) | (2 << 25) | (1 << 27) | (6 << 28);
+                reloc_bytes.extend_from_slice(&((rel.site_offset + 4) as i32).to_le_bytes());
+                reloc_bytes.extend_from_slice(&r_off.to_le_bytes());
+            }
+            TargetArch::X86_64 => {
+                // X86_64_RELOC_GOT_LOAD (r_type = 3), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
+                let r_info: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28);
+                reloc_bytes.extend_from_slice(&(rel.site_offset as i32).to_le_bytes());
+                reloc_bytes.extend_from_slice(&r_info.to_le_bytes());
+            }
+        }
+    }
+    let nreloc = (reloc_bytes.len() / 8) as u32;
 
     while strtab_bytes.len() & 7 != 0 {
         strtab_bytes.push(0);
@@ -2506,8 +2607,8 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
     out.extend_from_slice(&text_size.to_le_bytes()); // size
     out.extend_from_slice(&text_fileoff.to_le_bytes()); // offset
     out.extend_from_slice(&4u32.to_le_bytes()); // align = 2^4 = 16
-    out.extend_from_slice(&if prog.imports.is_empty() { 0u32 } else { reloc_fileoff }.to_le_bytes());
-    out.extend_from_slice(&(prog.imports.len() as u32).to_le_bytes()); // nreloc
+    out.extend_from_slice(&if nreloc == 0 { 0u32 } else { reloc_fileoff }.to_le_bytes());
+    out.extend_from_slice(&nreloc.to_le_bytes()); // nreloc
     out.extend_from_slice(&0x8000_0400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
     out.extend_from_slice(&0u32.to_le_bytes()); // reserved1
     out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
@@ -2761,6 +2862,9 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
     text[exit_disp_off..exit_disp_off + 4].copy_from_slice(&exit_disp.to_le_bytes());
 
     for (idx, imp) in prog.imports.iter().enumerate() {
+        if imp.is_data {
+            continue;
+        }
         let (di, si) = imp_slot_loc[idx];
         let slot_rva = rdata_rva + (iat_offsets[di] + si * 8) as u32;
         let stub_rip = TEXT_RVA + (imp.stub_offset as u32) + 6;
@@ -2768,6 +2872,13 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
         text[imp.stub_offset] = 0xFF;
         text[imp.stub_offset + 1] = 0x25;
         text[imp.stub_offset + 2..imp.stub_offset + 6].copy_from_slice(&disp.to_le_bytes());
+    }
+    for rel in &prog.data_got_relocs {
+        let (di, si) = imp_slot_loc[rel.import_idx];
+        let slot_rva = rdata_rva + (iat_offsets[di] + si * 8) as u32;
+        let site_rip = TEXT_RVA + (rel.site_offset as u32) + 4;
+        let disp = (slot_rva as i64 - site_rip as i64) as i32;
+        text[rel.site_offset..rel.site_offset + 4].copy_from_slice(&disp.to_le_bytes());
     }
 
     let rdata_vsize = rdata.len() as u32;
@@ -2887,17 +2998,35 @@ pub fn emit_stub_bundle(
         .map_err(|_| "compiled code exceeds 4 GiB".to_string())?;
     let entry_off = u32::try_from(prog.entry_offset.unwrap_or(0))
         .map_err(|_| "entry offset exceeds 4 GiB".to_string())?;
-    let import_count = u32::try_from(prog.imports.len())
+    let fn_import_count = prog.imports.iter().filter(|i| !i.is_data).count();
+    let import_count = u32::try_from(fn_import_count + prog.data_got_relocs.len())
         .map_err(|_| "import count exceeds u32".to_string())?;
 
     out.extend_from_slice(&prog.code);
     for imp in &prog.imports {
+        if imp.is_data {
+            continue;
+        }
         let stub_off = u32::try_from(imp.stub_offset)
             .map_err(|_| "import stub offset exceeds 4 GiB".to_string())?;
         let name_bytes = imp.name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| format!("import symbol name too long: `{}`", imp.name))?;
         out.extend_from_slice(&stub_off.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+    }
+    for rel in &prog.data_got_relocs {
+        let site_off = u32::try_from(rel.site_offset)
+            .map_err(|_| "data got reloc offset exceeds 2 GiB".to_string())?;
+        if (site_off & 0x8000_0000) != 0 {
+            return Err("data got reloc offset exceeds 2 GiB".to_string());
+        }
+        let imp = &prog.imports[rel.import_idx];
+        let name_bytes = imp.name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| format!("import symbol name too long: `{}`", imp.name))?;
+        out.extend_from_slice(&(site_off | 0x8000_0000).to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(name_bytes);
     }

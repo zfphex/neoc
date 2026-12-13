@@ -281,6 +281,8 @@ pub enum Op {
     DataAddr(DataId),
     /// Loads the code address of compiled function `fn_id` (PIC PC-relative in JIT & AOT).
     FnAddr(u32),
+    /// Loads the address of a runtime static data symbol (direct imm64 in JIT, GOT load in AOT).
+    RuntimeDataAddr(crate::runtime::RuntimeData),
     Load {
         ptr: ValueId,
         offset: i32,
@@ -337,6 +339,20 @@ pub enum Op {
     },
     /// Inline relaxed 64-bit atomic bitwise-OR into `[ptr + offset]` (`lock or` / `stset`).
     AtomicOrRelaxed64 {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+    },
+    /// Test-before-atomic relaxed 64-bit bitwise-OR into `[ptr + offset]`:
+    /// `if (load_relaxed([ptr + offset]) & val) != val { atomic_or_relaxed([ptr + offset], val) }`.
+    AtomicOrIfUnsetRelaxed64 {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+    },
+    /// Test-before-atomic relaxed 64-bit swap on `[ptr + offset]`:
+    /// `if load_relaxed([ptr + offset]) != 0 { atomic_swap_relaxed([ptr + offset], val) } else { 0 }`.
+    AtomicSwapIfNonZeroRelaxed64 {
         ptr: ValueId,
         offset: i32,
         val: ValueId,
@@ -689,6 +705,7 @@ impl IrFunc {
             | Op::SlotAddr(_)
             | Op::DataAddr(_)
             | Op::FnAddr(_)
+            | Op::RuntimeDataAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
             | Op::VZeroUpper
@@ -761,6 +778,8 @@ impl IrFunc {
             | Op::Store { ptr: a, val: b, .. }
             | Op::StoreRelaxed64 { ptr: a, val: b, .. }
             | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
+            | Op::AtomicOrIfUnsetRelaxed64 { ptr: a, val: b, .. }
+            | Op::AtomicSwapIfNonZeroRelaxed64 { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
             | Op::VStreamStore { ptr: a, val: b, .. }
@@ -1341,7 +1360,11 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: load ptr must have type Ptr"));
             }
         }
-        Op::Store { ptr, .. } | Op::StoreRelaxed64 { ptr, .. } | Op::AtomicOrRelaxed64 { ptr, .. } => {
+        Op::Store { ptr, .. }
+        | Op::StoreRelaxed64 { ptr, .. }
+        | Op::AtomicOrRelaxed64 { ptr, .. }
+        | Op::AtomicOrIfUnsetRelaxed64 { ptr, .. }
+        | Op::AtomicSwapIfNonZeroRelaxed64 { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
                 return Err(format!("bb{bi}: store ptr must have type Ptr"));
             }
@@ -1356,7 +1379,7 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: memzero dst must have type Ptr"));
             }
         }
-        Op::DataAddr(_) | Op::FnAddr(_) => {
+        Op::DataAddr(_) | Op::FnAddr(_) | Op::RuntimeDataAddr(_) => {
             if inst.ty != IrType::Ptr {
                 return Err(format!("bb{bi}: data_addr/fn_addr must produce Ptr"));
             }
@@ -1825,6 +1848,7 @@ fn interp_call(
                     Op::SlotAddr(slot) => slot_addrs[slot.0 as usize],
                     Op::DataAddr(did) => data_addrs[did.0 as usize],
                     Op::FnAddr(fid) => fid as i64,
+                    Op::RuntimeDataAddr(rd) => rd.addr() as i64,
                     Op::Load { ptr, offset } | Op::LoadRelaxed64 { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = inst.ty.byte_size() as usize;
@@ -1846,6 +1870,38 @@ fn interp_call(
                         let cur = u64::from_le_bytes(buf) | (vals[val.0 as usize] as u64);
                         mem[addr..addr + 8].copy_from_slice(&cur.to_le_bytes());
                         0
+                    }
+                    Op::AtomicOrIfUnsetRelaxed64 { ptr, offset, val } => {
+                        let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let bits = vals[val.0 as usize] as u64;
+                        if addr + 8 <= mem.len() {
+                            let mut buf = [0u8; 8];
+                            buf.copy_from_slice(&mem[addr..addr + 8]);
+                            let cur = u64::from_le_bytes(buf);
+                            if (cur & bits) != bits {
+                                mem[addr..addr + 8].copy_from_slice(&(cur | bits).to_le_bytes());
+                            }
+                        } else if addr == crate::runtime::RuntimeData::UiDirtyMask.addr() {
+                            crate::runtime::rt_ui_dirty_mask_or(bits);
+                        }
+                        0
+                    }
+                    Op::AtomicSwapIfNonZeroRelaxed64 { ptr, offset, val } => {
+                        let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let new_v = vals[val.0 as usize] as u64;
+                        if addr + 8 <= mem.len() {
+                            let mut buf = [0u8; 8];
+                            buf.copy_from_slice(&mem[addr..addr + 8]);
+                            let cur = u64::from_le_bytes(buf);
+                            if cur != 0 {
+                                mem[addr..addr + 8].copy_from_slice(&new_v.to_le_bytes());
+                            }
+                            cur as i64
+                        } else if addr == crate::runtime::RuntimeData::UiDirtyMask.addr() {
+                            crate::runtime::rt_ui_frame_begin() as i64
+                        } else {
+                            0
+                        }
                     }
                     Op::Memcpy { dst, src, size } => {
                         let d = vals[dst.0 as usize] as usize;

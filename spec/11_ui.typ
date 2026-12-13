@@ -22,8 +22,10 @@ StateAttr :
   - A `@state` struct is affine (non-`Copy`) and CANNOT be combined with `@repr(c)` or
     `@simd` (compile-time error `ui.state.layout`).
   - Mutating fields of a `@state` struct (or updating it via struct spread) emits
-    compiler-hoisted write barriers that atomically set a dirty bit in the global
-    `NEO_UI_DIRTY_MASK` bitset.
+    compiler-hoisted inline write barriers using a relaxed test-before-atomic fast path:
+    `if (load_relaxed(NEO_UI_DIRTY_MASK) & bits) != bits { atomic_or_relaxed(bits) }`. Once
+    a dirty bit is set in the current frame, subsequent barriers skip the atomic RMW
+    (`stset` / `lock or`) with zero runtime calls or caller-saved register clobbers.
   - Passing a whole `mut s: State` to a Neolang function does NOT eagerly dirty
     `NEO_UI_DIRTY_MASK`; write barriers fire only when fields are actually mutated (or when
     a sub-field is passed `mut` to a helper or an `extern:` call).
@@ -43,9 +45,12 @@ StateAttr :
 
 #rule("ui.intrinsics")[
   The compiler provides three built-in UI runtime intrinsics:
-  - `ui_frame_begin() -> u64` — atomically snapshots and clears `NEO_UI_DIRTY_MASK`. Used
-    both by `ui_idle_check` (to skip idle frames) and after an immediate-mode build pass (to
-    detect same-frame `@state` mutations that require a second layout pass).
+  - `ui_frame_begin() -> u64` — lowered inline with a relaxed test-before-swap fast path
+    (`if load_relaxed(NEO_UI_DIRTY_MASK) != 0 { atomic_swap_relaxed(0) } else { 0 }`) that
+    atomically snapshots and clears `NEO_UI_DIRTY_MASK` without an atomic RMW or runtime call
+    on idle frames. Used both by `ui_idle_check` (to skip idle frames) and after an
+    immediate-mode build pass (to detect same-frame `@state` mutations that require a second
+    layout pass).
   - `ui_debug_damage() -> bool` / `ui_set_debug_damage(on: bool)` — queries or toggles the
     live dirty-tile damage heat map (also enabled at launch via `--ui-debug-damage`).
 ]

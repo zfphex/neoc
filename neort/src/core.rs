@@ -503,22 +503,36 @@ pub extern "C" fn rt_ui_set_debug_damage(on: u8) {
     NEO_UI_DEBUG_DAMAGE.store(on != 0, Ordering::Relaxed);
 }
 
+#[inline(always)]
+fn ui_dirty_mask_or_fast(bits: u64) {
+    if (NEO_UI_DIRTY_MASK.load(Ordering::Relaxed) & bits) != bits {
+        NEO_UI_DIRTY_MASK.fetch_or(bits, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+fn ui_dirty_mask_take_fast() -> u64 {
+    if NEO_UI_DIRTY_MASK.load(Ordering::Relaxed) != 0 {
+        NEO_UI_DIRTY_MASK.swap(0, Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_ui_dirty_mask_take() -> u64 {
-    NEO_UI_DIRTY_MASK.swap(0, Ordering::Relaxed)
+    ui_dirty_mask_take_fast()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_ui_dirty_mask_or(bits: u64) {
-    if bits != 0 {
-        NEO_UI_DIRTY_MASK.fetch_or(bits, Ordering::Relaxed);
-    }
+    ui_dirty_mask_or_fast(bits);
 }
 
 /// Atomically snapshots and clears `NEO_UI_DIRTY_MASK` for the upcoming UI frame.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_ui_frame_begin() -> u64 {
-    NEO_UI_DIRTY_MASK.swap(0, Ordering::Relaxed)
+    ui_dirty_mask_take_fast()
 }
 
 /// Byte offsets of UI dirty-tracking fields inside `NeoTableHeader`.
@@ -688,9 +702,7 @@ pub extern "C" fn rt_table_clear(tbl: *mut u8) {
         t.dirty_cols = !0u64;
         t.struct_epoch = t.struct_epoch.wrapping_add(1);
         let rmask = t.region_mask.load(Ordering::Relaxed);
-        if rmask != 0 {
-            NEO_UI_DIRTY_MASK.fetch_or(rmask, Ordering::Relaxed);
-        }
+        ui_dirty_mask_or_fast(rmask);
         let cold = &mut *t.cold;
         cold.slots.clear();
         cold.dense_to_slot.clear();
@@ -730,9 +742,7 @@ pub extern "C" fn rt_table_push_row(
         hdr.dirty_cols = !0u64;
         hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
         let rmask = hdr.region_mask.load(Ordering::Relaxed);
-        if rmask != 0 {
-            NEO_UI_DIRTY_MASK.fetch_or(rmask, Ordering::Relaxed);
-        }
+        ui_dirty_mask_or_fast(rmask);
         idx as u32
     }
 }
@@ -830,9 +840,7 @@ pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
         hdr.dirty_cols = !0u64;
         hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
         let rmask = hdr.region_mask.load(Ordering::Relaxed);
-        if rmask != 0 {
-            NEO_UI_DIRTY_MASK.fetch_or(rmask, Ordering::Relaxed);
-        }
+        ui_dirty_mask_or_fast(rmask);
         cold.slots[slot_idx as usize].generation = generation.wrapping_add(1);
         cold.slots[slot_idx as usize].dense_idx = cold.free_head;
         cold.free_head = slot_idx;
@@ -869,9 +877,7 @@ pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
         hdr.dirty_cols = !0u64;
         hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
         let rmask = hdr.region_mask.load(Ordering::Relaxed);
-        if rmask != 0 {
-            NEO_UI_DIRTY_MASK.fetch_or(rmask, Ordering::Relaxed);
-        }
+        ui_dirty_mask_or_fast(rmask);
     }
 }
 
@@ -1567,9 +1573,7 @@ pub extern "C" fn rt_triple_swap(ptr: *mut u8) -> u8 {
                 }
                 nh.dirty_cols = !0u64;
                 nh.struct_epoch = nh.struct_epoch.wrapping_add(1);
-                if rmask != 0 {
-                    NEO_UI_DIRTY_MASK.fetch_or(rmask, Ordering::Relaxed);
-                }
+                ui_dirty_mask_or_fast(rmask);
             }
         }
         1
