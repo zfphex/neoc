@@ -53,26 +53,63 @@ fn main() -> i32:
 }
 
 #[test]
-fn test_ui_param_size_limit_and_purity_warnings() {
-    // Non-@state struct > 256 bytes rejected in @ui
-    let too_big = r#"
+fn test_ui_signature_sized_snapshots() {
+    let src = r#"
 struct DummyUi:
     runs: i32
 
 struct BigPod:
     data: [u64, 40]
 
+@state
+struct State:
+    value: i32
+
 @ui
-fn draw_big(mut ui: DummyUi, big: BigPod):
+fn draw_big(mut ui: DummyUi, big: BigPod, tail: i32):
+    ui.runs += 1
+
+@ui
+fn draw_many(mut ui: DummyUi, a: State, b: State, c: State, d: State, e: State, f: State, g: State, h: State, last: State):
+    ui.runs += 1
+
+@ui
+fn draw_empty(mut ui: DummyUi):
     ui.runs += 1
 
 fn main() -> i32:
+    ui_region_reset()
+    mut ui = DummyUi(runs: 0)
+    mut big = BigPod(data: splat(0))
+    first = State(value: 1)
+    mut last = State(value: 2)
+    draw_empty(mut ui)
+    draw_big(mut ui, big, 0)
+    draw_many(mut ui, first, first, first, first, first, first, first, first, last)
+    if ui.runs != 3:
+        return 1
+    draw_empty(mut ui)
+    draw_big(mut ui, big, 0)
+    draw_many(mut ui, first, first, first, first, first, first, first, first, last)
+    if ui.runs != 3:
+        return 2
+    big.data[39] = 1
+    draw_big(mut ui, big, 0)
+    draw_big(mut ui, big, 1)
+    if ui.runs != 5:
+        return 3
+    last.value += 1
+    draw_many(mut ui, first, first, first, first, first, first, first, first, last)
+    draw_many(mut ui, first, first, first, first, first, first, first, first, last)
+    if ui.runs != 6:
+        return 4
     return 0
 "#;
-    let err = compile_source("too_big.neo", too_big, CompileOptions::default())
-        .err()
-        .expect("expected error");
-    assert!(err.has_rule("ui.param.state"), "expected ui.param.state, got:\n{err}");
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+}
+
+#[test]
+fn test_ui_purity_warnings() {
 
     // `clock_cycles()` inside `@ui` produces `ui.purity` warning
     let impure = r#"

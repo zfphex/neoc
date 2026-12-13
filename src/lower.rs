@@ -338,7 +338,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     }
 
     // `@ui` auto-skip prologue: snapshots `@state` epochs, `Table[T]` epochs/dirty columns,
-    // and <= 256B `Copy` POD params, skipping the body in O(1) when unchanged.
+    // and `Copy` inputs. Both snapshot sizes are fixed by the function signature.
     let mut ui_slot_val: Option<ValueId> = None;
     let mut ui_table_clears: Vec<(ValueId, u64)> = Vec::new();
     if sig.ui_mode == crate::sema::UiMode::Tracked && sig.ret_ty == TypeId::VOID {
@@ -383,7 +383,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
                         .unwrap_or(!0u64);
                     table_ptrs.push((pval, rmask));
                 }
-                _ if pm.is_copy && pm.size > 0 && pod_total + pm.size <= 256 => {
+                _ if pm.is_copy && pm.size > 0 => {
                     pod_params.push((pval, p.ty, pod_total));
                     pod_total += pm.size;
                 }
@@ -391,7 +391,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
             }
         }
 
-        let num_epochs = (state_ptrs.len() + table_ptrs.len()).min(8);
+        let num_epochs = state_ptrs.len() + table_ptrs.len();
         let mut force_dirty_64 = lowerer
             .ir
             .push_inst(lowerer.cur_bb, IrType::I64, Op::ConstInt(0));
@@ -402,9 +402,6 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
                 .push_inst(lowerer.cur_bb, IrType::Ptr, Op::SlotAddr(ep_slot));
             let mut ei = 0i32;
             for &(sp, sh) in &state_ptrs {
-                if ei >= 8 {
-                    break;
-                }
                 let ep = lowerer.ir.push_inst(
                     lowerer.cur_bb,
                     IrType::I64,
@@ -422,9 +419,6 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
                 ei += 1;
             }
             for &(tp, rmask) in &table_ptrs {
-                if ei >= 8 {
-                    break;
-                }
                 let sep = lowerer.ir.push_inst(
                     lowerer.cur_bb,
                     IrType::I64,

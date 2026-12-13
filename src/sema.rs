@@ -1628,14 +1628,13 @@ impl ProgramIndex {
                             for p in params.iter().skip(1) {
                                 let pm = self.type_meta(p.ty);
                                 if let TypeKind::Struct(sm) = &pm.kind {
-                                    if !sm.is_state && (!pm.is_copy || pm.size > 256) {
+                                    if !sm.is_state && !pm.is_copy {
                                         diags.error(
                                             p.span,
                                             "ui.param.state",
                                             format!(
-                                                "`@ui` parameter `{}` is a non-Copy or > 256-byte struct ({} B); mark the struct `@state`",
-                                                self.interner.resolve(p.name),
-                                                pm.size
+                                                "`@ui` parameter `{}` is a non-Copy struct; mark the struct `@state`",
+                                                self.interner.resolve(p.name)
                                             ),
                                         );
                                     }

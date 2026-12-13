@@ -525,16 +525,16 @@ struct UiRegionEntry {
     fn_id: u32,
     state_id: u64,
     subtree_mask: u64,
-    epochs: [u64; 8],
-    num_epochs: u8,
-    pod_bytes: [u8; 256],
-    pod_len: u16,
-    valid: bool,
+    snapshot: std::ops::Range<usize>,
+    num_epochs: u32,
 }
 
 struct UiRegionCache {
     frame_dirty_mask: u64,
     slots: Vec<UiRegionEntry>,
+    // Each region owns a packed [epoch bytes | Copy input bytes] range.
+    // Offsets remain valid when new regions grow the arena.
+    snapshots: Vec<u8>,
     parent_stack: Vec<usize>,
 }
 
@@ -543,6 +543,7 @@ thread_local! {
         std::cell::UnsafeCell::new(UiRegionCache {
             frame_dirty_mask: 0,
             slots: Vec::new(),
+            snapshots: Vec::new(),
             parent_stack: Vec::new(),
         })
     };
@@ -568,6 +569,7 @@ pub extern "C" fn rt_ui_region_reset() {
         let c = &mut *cell.get();
         c.frame_dirty_mask = 0;
         c.slots.clear();
+        c.snapshots.clear();
         c.parent_stack.clear();
     });
 }
@@ -586,15 +588,14 @@ pub extern "C" fn rt_ui_region_begin(
 ) -> i64 {
     UI_REGION_CACHE.with(|cell| unsafe {
         let c = &mut *cell.get();
-        let n_ep = (num_epochs as usize).min(8);
-        let epochs = if n_ep > 0 && !epochs_ptr.is_null() {
-            std::slice::from_raw_parts(epochs_ptr, n_ep)
+        let epochs = if num_epochs > 0 && !epochs_ptr.is_null() {
+            let len = num_epochs as usize * std::mem::size_of::<u64>();
+            std::slice::from_raw_parts(epochs_ptr.cast::<u8>(), len)
         } else {
             &[]
         };
-        let n_pod = (pod_len as usize).min(256);
-        let pod = if n_pod > 0 && !pod_ptr.is_null() {
-            std::slice::from_raw_parts(pod_ptr, n_pod)
+        let pod = if pod_len > 0 && !pod_ptr.is_null() {
+            std::slice::from_raw_parts(pod_ptr, pod_len as usize)
         } else {
             &[]
         };
@@ -615,11 +616,8 @@ pub extern "C" fn rt_ui_region_begin(
                     fn_id,
                     state_id,
                     subtree_mask: 1u64 << (idx & 63),
-                    epochs: [0; 8],
-                    num_epochs: 0,
-                    pod_bytes: [0; 256],
-                    pod_len: 0,
-                    valid: false,
+                    snapshot: 0..0,
+                    num_epochs,
                 });
                 idx
             }
@@ -636,27 +634,49 @@ pub extern "C" fn rt_ui_region_begin(
 
         let entry = &mut c.slots[slot_idx];
         let child_dirty = (c.frame_dirty_mask & (entry.subtree_mask & !slot_bit)) != 0;
-        if entry.valid
-            && force_dirty == 0
-            && !child_dirty
-            && entry.num_epochs as usize == n_ep
-            && entry.pod_len as usize == n_pod
-            && &entry.epochs[..n_ep] == epochs
-            && &entry.pod_bytes[..n_pod] == pod
-        {
-            return -1;
+        let len = epochs.len() + pod.len();
+        let same_layout = entry.snapshot.len() == len && entry.num_epochs == num_epochs;
+        if found.is_some() && same_layout && force_dirty == 0 && !child_dirty {
+            let (prev_epochs, prev_pod) = c.snapshots[entry.snapshot.clone()].split_at(epochs.len());
+            if prev_epochs == epochs && prev_pod == pod {
+                return -1;
+            }
         }
 
-        entry.epochs[..n_ep].copy_from_slice(epochs);
-        entry.num_epochs = n_ep as u8;
-        entry.pod_bytes[..n_pod].copy_from_slice(pod);
-        entry.pod_len = n_pod as u16;
-        entry.valid = true;
+        if entry.snapshot.len() != len {
+            let start = c.snapshots.len();
+            c.snapshots.resize(start + len, 0);
+            entry.snapshot = start..start + len;
+        }
+        entry.num_epochs = num_epochs;
+        let dst = &mut c.snapshots[entry.snapshot.clone()];
+        dst[..epochs.len()].copy_from_slice(epochs);
+        dst[epochs.len()..].copy_from_slice(pod);
         entry.subtree_mask |= slot_bit;
 
         c.parent_stack.push(slot_idx);
         slot_idx as i64
     })
+}
+
+#[test]
+fn ui_snapshot_storage_tracks_payload_size() {
+    let epoch = 12u64;
+    let input = [1u8; 3];
+    for _ in 0..2 {
+        for id in 0..100 {
+            let slot = rt_ui_region_begin(1, id, &epoch, 1, input.as_ptr(), 3, 0);
+            rt_ui_region_end(slot);
+        }
+        UI_REGION_CACHE.with(|cell| unsafe {
+            let cache = &*cell.get();
+            assert_eq!(cache.snapshots.len(), 100 * (8 + 3));
+        });
+    }
+    rt_ui_region_reset();
+    UI_REGION_CACHE.with(|cell| unsafe {
+        assert!((*cell.get()).snapshots.is_empty());
+    });
 }
 
 /// `@ui` function epilogue: pops parent region stack and propagates child subtree bits upward.
