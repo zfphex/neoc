@@ -739,6 +739,18 @@ fn ui_layout_boxes(mut ui: Ui):
 
         fi += 1
 
+# Pre-rounds a pixel-space clip bound to its exact pixel-center integer boundary:
+# pixel `x` (center `x + 0.5`) satisfies `x + 0.5 >= v` iff `x >= ui_round_clip_px(v)`,
+# and `x + 0.5 < v` iff `x < ui_round_clip_px(v)`.
+@inline
+fn ui_round_clip_px(v: f32) -> f32:
+    if v <= 0.0:
+        return 0.0
+    mut iv = v as i32
+    if (iv as f32) + 0.5 < v:
+        iv += 1
+    return iv as f32
+
 # Emits buffered relative glyphs for a box at `(ox_px, oy_px)` with clip rect `(cmin_x, cmin_y, cmax_x, cmax_y)`.
 fn ui_emit_glyph_run(
     mut ui: Ui,
@@ -753,10 +765,15 @@ fn ui_emit_glyph_run(
     clipped: bool,
 ):
     d = ui.dpi
-    c0x = cmin_x * d
-    c0y = cmin_y * d
-    c1x = cmax_x * d
-    c1y = cmax_y * d
+    mut c0x = cmin_x * d
+    mut c0y = cmin_y * d
+    mut c1x = cmax_x * d
+    mut c1y = cmax_y * d
+    if clipped:
+        c0x = ui_round_clip_px(c0x)
+        c0y = ui_round_clip_px(c0y)
+        c1x = ui_round_clip_px(c1x)
+        c1y = ui_round_clip_px(c1y)
     mut gi = g_start as u64
     g_end = (g_start + g_count) as u64
     loop gi < g_end:
@@ -1130,10 +1147,16 @@ fn ui_put_shape(mut ui: Ui, shape: UiPrim, _depth: u32, radius: f32):
     p.y *= d
     p.w *= d
     p.h *= d
-    p.clip_min_x *= d
-    p.clip_min_y *= d
-    p.clip_max_x *= d
-    p.clip_max_y *= d
+    if ((p.prim_flags as u32) & 16) != 0:
+        p.clip_min_x = ui_round_clip_px(p.clip_min_x * d)
+        p.clip_min_y = ui_round_clip_px(p.clip_min_y * d)
+        p.clip_max_x = ui_round_clip_px(p.clip_max_x * d)
+        p.clip_max_y = ui_round_clip_px(p.clip_max_y * d)
+    else:
+        p.clip_min_x *= d
+        p.clip_min_y *= d
+        p.clip_max_x *= d
+        p.clip_max_y *= d
     p.border_w *= d
     r = min(radius * d, 255.0)
     p.radii_packed = pack_radii(r, r, r, r)

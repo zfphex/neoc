@@ -99,16 +99,12 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
     mut bi = start
     loop bi < end:
         p_idx = root.tile_prims[bi]
-        cmin_x = cols_p.clip_min_x[p_idx]
-        cmin_y = cols_p.clip_min_y[p_idx]
-        cmax_x = cols_p.clip_max_x[p_idx]
-        cmax_y = cols_p.clip_max_y[p_idx]
-        if fx1 >= cmin_x && fx0 < cmax_x && fy1 >= cmin_y && fy0 < cmax_y:
+        pflags = cols_p.prim_flags[p_idx] as u32
+        if (pflags & 16) == 0:
             px = cols_p.x[p_idx]
             py = cols_p.y[p_idx]
             pw = cols_p.w[p_idx]
             ph = cols_p.h[p_idx]
-            pflags = cols_p.prim_flags[p_idx] as u32
             if (pflags & 8) != 0:
                 gx = px as i32
                 gy = py as i32
@@ -123,17 +119,17 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
                     ay = ((pmeta >> 16) & 0xFFFF) as i32
                     sx1 = sx0 + 1
                     sy1 = sy0 + 1
-                    if sy0 >= 0 && sy0 < gh && fy0 >= cmin_y && fy0 < cmax_y:
+                    if sy0 >= 0 && sy0 < gh:
                         row_a = (ay + sy0) * 512 + ax
-                        if sx0 >= 0 && sx0 < gw && fx0 >= cmin_x && fx0 < cmax_x:
+                        if sx0 >= 0 && sx0 < gw:
                             c00 = blend_subpixel_u32(c00, pcol, root.atlas[(row_a + sx0) as u32])
-                        if sx1 >= 0 && sx1 < gw && fx1 >= cmin_x && fx1 < cmax_x:
+                        if sx1 >= 0 && sx1 < gw:
                             c10 = blend_subpixel_u32(c10, pcol, root.atlas[(row_a + sx1) as u32])
-                    if sy1 >= 0 && sy1 < gh && fy1 >= cmin_y && fy1 < cmax_y:
+                    if sy1 >= 0 && sy1 < gh:
                         row_b = (ay + sy1) * 512 + ax
-                        if sx0 >= 0 && sx0 < gw && fx0 >= cmin_x && fx0 < cmax_x:
+                        if sx0 >= 0 && sx0 < gw:
                             c01 = blend_subpixel_u32(c01, pcol, root.atlas[(row_b + sx0) as u32])
-                        if sx1 >= 0 && sx1 < gw && fx1 >= cmin_x && fx1 < cmax_x:
+                        if sx1 >= 0 && sx1 < gw:
                             c11 = blend_subpixel_u32(c11, pcol, root.atlas[(row_b + sx1) as u32])
             else if fx1 >= px - 1.0 && fx0 <= px + pw + 1.0 && fy1 >= py - 1.0 && fy0 <= py + ph + 1.0:
                 pcol = cols_p.color[p_idx]
@@ -152,23 +148,93 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
                 if r3 > r_max_u:
                     r_max_u = r3
                 inset = (r_max_u as f32) + pbw + 1.0
-                if ((pcol >> 24) & 0xFF) == 255 && fx0 >= px + inset && fx1 <= px + pw - inset && fy0 >= py + inset && fy1 <= py + ph - inset && fx0 >= cmin_x && fx1 < cmax_x && fy0 >= cmin_y && fy1 < cmax_y:
+                if ((pcol >> 24) & 0xFF) == 255 && fx0 >= px + inset && fx1 <= px + pw - inset && fy0 >= py + inset && fy1 <= py + ph - inset:
                     solid = (pcol & 0x00FFFFFF) | 0xFF000000
                     c00 = solid
                     c10 = solid
                     c01 = solid
                     c11 = solid
                 else:
-                    if fy0 >= cmin_y && fy0 < cmax_y && fy0 >= py - 1.0 && fy0 <= py + ph + 1.0:
-                        if fx0 >= cmin_x && fx0 < cmax_x && fx0 >= px - 1.0 && fx0 <= px + pw + 1.0:
+                    if fy0 >= py - 1.0 && fy0 <= py + ph + 1.0:
+                        if fx0 >= px - 1.0 && fx0 <= px + pw + 1.0:
                             c00 = shade_rounded_rect(c00, fx0, fy0, px, py, pw, ph, pcol, pbcol, pbw, pradii)
-                        if fx1 >= cmin_x && fx1 < cmax_x && fx1 >= px - 1.0 && fx1 <= px + pw + 1.0:
+                        if fx1 >= px - 1.0 && fx1 <= px + pw + 1.0:
                             c10 = shade_rounded_rect(c10, fx1, fy0, px, py, pw, ph, pcol, pbcol, pbw, pradii)
-                    if fy1 >= cmin_y && fy1 < cmax_y && fy1 >= py - 1.0 && fy1 <= py + ph + 1.0:
-                        if fx0 >= cmin_x && fx0 < cmax_x && fx0 >= px - 1.0 && fx0 <= px + pw + 1.0:
+                    if fy1 >= py - 1.0 && fy1 <= py + ph + 1.0:
+                        if fx0 >= px - 1.0 && fx0 <= px + pw + 1.0:
                             c01 = shade_rounded_rect(c01, fx0, fy1, px, py, pw, ph, pcol, pbcol, pbw, pradii)
-                        if fx1 >= cmin_x && fx1 < cmax_x && fx1 >= px - 1.0 && fx1 <= px + pw + 1.0:
+                        if fx1 >= px - 1.0 && fx1 <= px + pw + 1.0:
                             c11 = shade_rounded_rect(c11, fx1, fy1, px, py, pw, ph, pcol, pbcol, pbw, pradii)
+        else:
+            cmin_x = cols_p.clip_min_x[p_idx]
+            cmin_y = cols_p.clip_min_y[p_idx]
+            cmax_x = cols_p.clip_max_x[p_idx]
+            cmax_y = cols_p.clip_max_y[p_idx]
+            if fx1 >= cmin_x && fx0 < cmax_x && fy1 >= cmin_y && fy0 < cmax_y:
+                px = cols_p.x[p_idx]
+                py = cols_p.y[p_idx]
+                pw = cols_p.w[p_idx]
+                ph = cols_p.h[p_idx]
+                if (pflags & 8) != 0:
+                    gx = px as i32
+                    gy = py as i32
+                    gw = pw as i32
+                    gh = ph as i32
+                    sx0 = (px0 as i32) - gx
+                    sy0 = (py0 as i32) - gy
+                    if sx0 + 1 >= 0 && sx0 < gw && sy0 + 1 >= 0 && sy0 < gh && root.atlas_len >= 262144:
+                        pcol = cols_p.color[p_idx]
+                        pmeta = cols_p.meta_packed[p_idx]
+                        ax = (pmeta & 0xFFFF) as i32
+                        ay = ((pmeta >> 16) & 0xFFFF) as i32
+                        sx1 = sx0 + 1
+                        sy1 = sy0 + 1
+                        if sy0 >= 0 && sy0 < gh && fy0 >= cmin_y && fy0 < cmax_y:
+                            row_a = (ay + sy0) * 512 + ax
+                            if sx0 >= 0 && sx0 < gw && fx0 >= cmin_x && fx0 < cmax_x:
+                                c00 = blend_subpixel_u32(c00, pcol, root.atlas[(row_a + sx0) as u32])
+                            if sx1 >= 0 && sx1 < gw && fx1 >= cmin_x && fx1 < cmax_x:
+                                c10 = blend_subpixel_u32(c10, pcol, root.atlas[(row_a + sx1) as u32])
+                        if sy1 >= 0 && sy1 < gh && fy1 >= cmin_y && fy1 < cmax_y:
+                            row_b = (ay + sy1) * 512 + ax
+                            if sx0 >= 0 && sx0 < gw && fx0 >= cmin_x && fx0 < cmax_x:
+                                c01 = blend_subpixel_u32(c01, pcol, root.atlas[(row_b + sx0) as u32])
+                            if sx1 >= 0 && sx1 < gw && fx1 >= cmin_x && fx1 < cmax_x:
+                                c11 = blend_subpixel_u32(c11, pcol, root.atlas[(row_b + sx1) as u32])
+                else if fx1 >= px - 1.0 && fx0 <= px + pw + 1.0 && fy1 >= py - 1.0 && fy0 <= py + ph + 1.0:
+                    pcol = cols_p.color[p_idx]
+                    pbcol = cols_p.border_color[p_idx]
+                    pbw = cols_p.border_w[p_idx]
+                    pradii = cols_p.radii_packed[p_idx]
+                    r0 = pradii & 0xFF
+                    r1 = (pradii >> 8) & 0xFF
+                    r2 = (pradii >> 16) & 0xFF
+                    r3 = (pradii >> 24) & 0xFF
+                    mut r_max_u = r0
+                    if r1 > r_max_u:
+                        r_max_u = r1
+                    if r2 > r_max_u:
+                        r_max_u = r2
+                    if r3 > r_max_u:
+                        r_max_u = r3
+                    inset = (r_max_u as f32) + pbw + 1.0
+                    if ((pcol >> 24) & 0xFF) == 255 && fx0 >= px + inset && fx1 <= px + pw - inset && fy0 >= py + inset && fy1 <= py + ph - inset && fx0 >= cmin_x && fx1 < cmax_x && fy0 >= cmin_y && fy1 < cmax_y:
+                        solid = (pcol & 0x00FFFFFF) | 0xFF000000
+                        c00 = solid
+                        c10 = solid
+                        c01 = solid
+                        c11 = solid
+                    else:
+                        if fy0 >= cmin_y && fy0 < cmax_y && fy0 >= py - 1.0 && fy0 <= py + ph + 1.0:
+                            if fx0 >= cmin_x && fx0 < cmax_x && fx0 >= px - 1.0 && fx0 <= px + pw + 1.0:
+                                c00 = shade_rounded_rect(c00, fx0, fy0, px, py, pw, ph, pcol, pbcol, pbw, pradii)
+                            if fx1 >= cmin_x && fx1 < cmax_x && fx1 >= px - 1.0 && fx1 <= px + pw + 1.0:
+                                c10 = shade_rounded_rect(c10, fx1, fy0, px, py, pw, ph, pcol, pbcol, pbw, pradii)
+                        if fy1 >= cmin_y && fy1 < cmax_y && fy1 >= py - 1.0 && fy1 <= py + ph + 1.0:
+                            if fx0 >= cmin_x && fx0 < cmax_x && fx0 >= px - 1.0 && fx0 <= px + pw + 1.0:
+                                c01 = shade_rounded_rect(c01, fx0, fy1, px, py, pw, ph, pcol, pbcol, pbw, pradii)
+                            if fx1 >= cmin_x && fx1 < cmax_x && fx1 >= px - 1.0 && fx1 <= px + pw + 1.0:
+                                c11 = shade_rounded_rect(c11, fx1, fy1, px, py, pw, ph, pcol, pbcol, pbw, pradii)
         bi += 1
 
     if debug_damage != 0:

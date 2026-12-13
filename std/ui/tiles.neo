@@ -370,61 +370,74 @@ fn tile_grid_hash_and_bin(mut g: TileGrid, prims: Table[UiPrim]):
         py = prims.y[pi_u]
         pw = prims.w[pi_u]
         ph_f = prims.h[pi_u]
-        cmin_x = prims.clip_min_x[pi_u]
-        cmin_y = prims.clip_min_y[pi_u]
-        cmax_x = prims.clip_max_x[pi_u]
-        cmax_y = prims.clip_max_y[pi_u]
+        pflags = prims.prim_flags[pi_u] as u32
+        is_clipped = (pflags & 16) != 0
         mut packed_b: u64 = 0xFFFFFFFFFFFFFFFF
-        if pw > 0.0 && ph_f > 0.0 && cmax_x > cmin_x && cmax_y > cmin_y:
+        if pw > 0.0 && ph_f > 0.0:
             mut x0 = px as i32
             mut y0 = py as i32
             mut x1 = (px + pw + 1.0) as i32
             mut y1 = (py + ph_f + 1.0) as i32
-            cx0 = cmin_x as i32
-            cy0 = cmin_y as i32
-            cx1 = (cmax_x + 1.0) as i32
-            cy1 = (cmax_y + 1.0) as i32
-            if x0 < cx0:
-                x0 = cx0
-            if y0 < cy0:
-                y0 = cy0
-            if x1 > cx1:
-                x1 = cx1
-            if y1 > cy1:
-                y1 = cy1
-            if x0 < 0:
-                x0 = 0
-            if y0 < 0:
-                y0 = 0
-            if x1 > (g.width as i32):
-                x1 = g.width as i32
-            if y1 > (g.height as i32):
-                y1 = g.height as i32
-            if x1 > x0 && y1 > y0:
-                tx0 = (x0 as u32) >> 5
-                ty0 = (y0 as u32) >> 5
-                tx1 = ((x1 - 1) as u32) >> 5
-                ty1 = ((y1 - 1) as u32) >> 5
-                packed_b = (tx0 as u64) | ((ty0 as u64) << 16) | ((tx1 as u64) << 32) | ((ty1 as u64) << 48)
+            mut cmin_x: f32 = 0.0
+            mut cmin_y: f32 = 0.0
+            mut cmax_x: f32 = 0.0
+            mut cmax_y: f32 = 0.0
+            mut visible = true
+            if is_clipped:
+                cmin_x = prims.clip_min_x[pi_u]
+                cmin_y = prims.clip_min_y[pi_u]
+                cmax_x = prims.clip_max_x[pi_u]
+                cmax_y = prims.clip_max_y[pi_u]
+                if cmax_x <= cmin_x || cmax_y <= cmin_y:
+                    visible = false
+                else:
+                    cx0 = cmin_x as i32
+                    cy0 = cmin_y as i32
+                    cx1 = (cmax_x + 1.0) as i32
+                    cy1 = (cmax_y + 1.0) as i32
+                    if x0 < cx0:
+                        x0 = cx0
+                    if y0 < cy0:
+                        y0 = cy0
+                    if x1 > cx1:
+                        x1 = cx1
+                    if y1 > cy1:
+                        y1 = cy1
+            if visible:
+                if x0 < 0:
+                    x0 = 0
+                if y0 < 0:
+                    y0 = 0
+                if x1 > (g.width as i32):
+                    x1 = g.width as i32
+                if y1 > (g.height as i32):
+                    y1 = g.height as i32
+                if x1 > x0 && y1 > y0:
+                    tx0 = (x0 as u32) >> 5
+                    ty0 = (y0 as u32) >> 5
+                    tx1 = ((x1 - 1) as u32) >> 5
+                    ty1 = ((y1 - 1) as u32) >> 5
+                    packed_b = (tx0 as u64) | ((ty0 as u64) << 16) | ((tx1 as u64) << 32) | ((ty1 as u64) << 48)
 
-                mut ph: u64 = 0x517CC1B727220A95
-                ph = ui_hash_mix(ph, ui_q64(px) | (ui_q64(py) << 32))
-                ph = ui_hash_mix(ph, ui_q64(pw) | (ui_q64(ph_f) << 32))
-                ph = ui_hash_mix(ph, ui_q64(cmin_x) | (ui_q64(cmin_y) << 32))
-                ph = ui_hash_mix(ph, ui_q64(cmax_x) | (ui_q64(cmax_y) << 32))
-                ph = ui_hash_mix(ph, (prims.color[pi_u] as u64) | ((prims.border_color[pi_u] as u64) << 32))
-                ph = ui_hash_mix(ph, (prims.radii_packed[pi_u] as u64) | ((prims.meta_packed[pi_u] as u64) << 32))
-                ph = ui_hash_mix(ph, ui_q64(prims.border_w[pi_u]) | (((prims.prim_flags[pi_u] as u32) as u64) << 32))
+                    mut ph: u64 = 0x517CC1B727220A95
+                    ph = ui_hash_mix(ph, ui_q64(px) | (ui_q64(py) << 32))
+                    ph = ui_hash_mix(ph, ui_q64(pw) | (ui_q64(ph_f) << 32))
+                    if is_clipped:
+                        ph = ui_hash_mix(ph, ui_q64(cmin_x) | (ui_q64(cmin_y) << 32))
+                        ph = ui_hash_mix(ph, ui_q64(cmax_x) | (ui_q64(cmax_y) << 32))
+                    ph = ui_hash_mix(ph, (prims.color[pi_u] as u64) | ((prims.border_color[pi_u] as u64) << 32))
+                    ph = ui_hash_mix(ph, (prims.radii_packed[pi_u] as u64) | ((prims.meta_packed[pi_u] as u64) << 32))
+                    ph = ui_hash_mix(ph, ui_q64(prims.border_w[pi_u]) | ((pflags as u64) << 32))
 
-                mut ty = ty0
-                loop ty <= ty1:
-                    row_base = ty * g.cols
-                    mut tx = tx0
-                    loop tx <= tx1:
-                        tidx = (row_base + tx) as u64
-                        g.tile_hashes[tidx] = ui_hash_mix(g.tile_hashes[tidx], ph)
-                        tx += 1
-                    ty += 1
+                    mut ty = ty0
+                    loop ty <= ty1:
+                        row_base = ty * g.cols
+                        mut tx = tx0
+                        loop tx <= tx1:
+                            tidx = (row_base + tx) as u64
+                            g.tile_hashes[tidx] = ui_hash_mix(g.tile_hashes[tidx], ph)
+                            tx += 1
+                        ty += 1
         g.prim_bounds[pi_u] = packed_b
         pi += 1
 
