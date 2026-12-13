@@ -134,10 +134,10 @@ impl ScrollRing {
 /// Lock-free shared state written by Thread 0 and drained by the app thread.
 pub(crate) struct SharedState {
     pub open: AtomicBool,
-    pub width: AtomicI32,
-    pub height: AtomicI32,
-    pub scaled_w: AtomicI32,
-    pub scaled_h: AtomicI32,
+    pub scaled_wh: AtomicU64,
+    pub presented_wh: AtomicU64,
+    pub present_event: AtomicUsize,
+    pub resize_waiting: AtomicBool,
     pub scale: AtomicI32,
     pub mouse_xy: AtomicU64,
     pub mouse_down: AtomicU32,
@@ -158,10 +158,10 @@ impl SharedState {
         let sh = (height * s).max(1);
         Self {
             open: AtomicBool::new(true),
-            width: AtomicI32::new(width.max(1)),
-            height: AtomicI32::new(height.max(1)),
-            scaled_w: AtomicI32::new(sw),
-            scaled_h: AtomicI32::new(sh),
+            scaled_wh: AtomicU64::new(pack_xy(sw, sh)),
+            presented_wh: AtomicU64::new(0),
+            present_event: AtomicUsize::new(0),
+            resize_waiting: AtomicBool::new(false),
             scale: AtomicI32::new(s),
             mouse_xy: AtomicU64::new(pack_xy(-1, -1)),
             mouse_down: AtomicU32::new(0),
@@ -253,10 +253,7 @@ impl SharedState {
         let sw = scaled_w.max(1);
         let sh = scaled_h.max(1);
         self.scale.store(s, Ordering::Relaxed);
-        self.scaled_w.store(sw, Ordering::Relaxed);
-        self.scaled_h.store(sh, Ordering::Relaxed);
-        self.width.store((sw / s).max(1), Ordering::Relaxed);
-        self.height.store((sh / s).max(1), Ordering::Relaxed);
+        self.scaled_wh.store(pack_xy(sw, sh), Ordering::Relaxed);
         self.bump_event();
     }
 
@@ -317,11 +314,10 @@ impl Window {
     pub fn create(title: &str, width: i32, height: i32, gpu: bool) -> Self {
         let inner = platform::PlatformWindow::create(title, width.max(1), height.max(1), gpu);
         let shared = inner.shared();
-        let w = shared.width.load(Ordering::Relaxed);
-        let h = shared.height.load(Ordering::Relaxed);
-        let sw = shared.scaled_w.load(Ordering::Relaxed);
-        let sh = shared.scaled_h.load(Ordering::Relaxed);
-        let scale = shared.scale.load(Ordering::Relaxed);
+        let (sw, sh) = unpack_xy(shared.scaled_wh.load(Ordering::Relaxed));
+        let scale = shared.scale.load(Ordering::Relaxed).max(1);
+        let w = (sw / scale).max(1);
+        let h = (sh / scale).max(1);
         Self {
             inner,
             state: FrameState {
@@ -353,11 +349,10 @@ impl Window {
         self.last_event_seq = shared.event_seq.load(Ordering::Acquire);
 
         let open = i32::from(shared.open.load(Ordering::Relaxed));
-        let width = shared.width.load(Ordering::Relaxed);
-        let height = shared.height.load(Ordering::Relaxed);
-        let scaled_w = shared.scaled_w.load(Ordering::Relaxed);
-        let scaled_h = shared.scaled_h.load(Ordering::Relaxed);
-        let scale = shared.scale.load(Ordering::Relaxed);
+        let (scaled_w, scaled_h) = unpack_xy(shared.scaled_wh.load(Ordering::Relaxed));
+        let scale = shared.scale.load(Ordering::Relaxed).max(1);
+        let width = (scaled_w / scale).max(1);
+        let height = (scaled_h / scale).max(1);
         let (mouse_x, mouse_y) = unpack_xy(shared.mouse_xy.load(Ordering::Relaxed));
         let mouse_down = shared.mouse_down.load(Ordering::Relaxed) as i32;
         let mouse_pressed = shared.mouse_pressed.swap(0, Ordering::Relaxed) as i32;
@@ -379,8 +374,6 @@ impl Window {
                 bits &= bits - 1;
             }
         }
-
-        self.inner.sync_framebuffer(scaled_w, scaled_h);
 
         self.state = FrameState {
             open,
@@ -406,12 +399,23 @@ impl Window {
 
     #[inline]
     pub fn framebuffer_mut(&mut self) -> *mut u32 {
+        self.inner.sync_framebuffer(self.state.scaled_w, self.state.scaled_h);
         self.inner.framebuffer_ptr()
     }
 
     #[inline]
     pub fn present(&mut self, rects: &[Rect]) {
         self.inner.present(rects);
+        self.mark_presented(self.state.scaled_w, self.state.scaled_h);
+    }
+
+    #[inline]
+    pub fn mark_presented(&self, w: i32, h: i32) {
+        let shared = self.inner.shared();
+        shared.presented_wh.store(pack_xy(w, h), Ordering::SeqCst);
+        if shared.resize_waiting.load(Ordering::SeqCst) {
+            self.inner.signal_present();
+        }
     }
 
     #[inline]

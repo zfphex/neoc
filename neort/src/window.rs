@@ -108,6 +108,12 @@ mod imp {
             }
         }
 
+        fn neowin_mark_presented(handle: i64, width: i32, height: i32) {
+            if let Some(w) = as_win(handle) {
+                w.mark_presented(width, height);
+            }
+        }
+
         fn neowin_wait(handle: i64, mode: i32, timeout_ms: i32) {
             if let Some(w) = as_win(handle) {
                 if mode == 1 {

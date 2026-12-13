@@ -158,19 +158,97 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
                                 lx += 1
                             ly += 1
                 else:
+                    mut has_solid = false
+                    mut sx0 = lx1
+                    mut sx1 = lx0
+                    mut sy0 = ly1
+                    mut sy1 = ly0
+                    if ((pcol >> 24) & 0xFF) == 255:
+                        mut r_max_u: u32 = 0
+                        if pradii != 0:
+                            r0 = pradii & 0xFF
+                            r1 = (pradii >> 8) & 0xFF
+                            r2 = (pradii >> 16) & 0xFF
+                            r3 = (pradii >> 24) & 0xFF
+                            r_max_u = r0
+                            if r1 > r_max_u:
+                                r_max_u = r1
+                            if r2 > r_max_u:
+                                r_max_u = r2
+                            if r3 > r_max_u:
+                                r_max_u = r3
+                        inset = (r_max_u as f32) + pbw + 1.0
+                        in_min_x = px + inset
+                        in_max_x = px + pw - inset
+                        in_min_y = py + inset
+                        in_max_y = py + ph - inset
+                        if in_max_x > in_min_x && in_max_y > in_min_y:
+                            mut ix0 = in_min_x as i32
+                            if (ix0 as f32) + 0.5 < in_min_x:
+                                ix0 += 1
+                            mut iy0 = in_min_y as i32
+                            if (iy0 as f32) + 0.5 < in_min_y:
+                                iy0 += 1
+                            mut ix1 = (in_max_x as i32) + 1
+                            if ((ix1 - 1) as f32) + 0.5 > in_max_x:
+                                ix1 -= 1
+                            mut iy1 = (in_max_y as i32) + 1
+                            if ((iy1 - 1) as f32) + 0.5 > in_max_y:
+                                iy1 -= 1
+                            sx0 = ix0 - (tile_x0 as i32)
+                            sy0 = iy0 - (tile_y0 as i32)
+                            sx1 = ix1 - (tile_x0 as i32)
+                            sy1 = iy1 - (tile_y0 as i32)
+                            if sx0 < lx0:
+                                sx0 = lx0
+                            if sy0 < ly0:
+                                sy0 = ly0
+                            if sx1 > lx1:
+                                sx1 = lx1
+                            if sy1 > ly1:
+                                sy1 = ly1
+                            if sx1 > sx0 && sy1 > sy0:
+                                has_solid = true
+
                     mut ly = ly0
                     loop ly < ly1:
-                        fy = ((tile_y0 as i32) + ly) as f32 + 0.5
                         row_off = (ly as u32) << 5
-                        mut lx = lx0
-                        loop lx < lx1:
-                            fx = ((tile_x0 as i32) + lx) as f32 + 0.5
-                            idx = (row_off + (lx as u32)) as u64
-                            tile[idx] = shade_rounded_rect(
-                                tile[idx], fx, fy, px, py, pw, ph,
-                                pcol, pbcol, pbw, pradii,
-                            )
-                            lx += 1
+                        if has_solid && ly >= sy0 && ly < sy1:
+                            if sx0 > lx0 || sx1 < lx1:
+                                fy = ((tile_y0 as i32) + ly) as f32 + 0.5
+                                mut lx = lx0
+                                loop lx < sx0:
+                                    fx = ((tile_x0 as i32) + lx) as f32 + 0.5
+                                    idx = (row_off + (lx as u32)) as u64
+                                    tile[idx] = shade_rounded_rect(
+                                        tile[idx], fx, fy, px, py, pw, ph,
+                                        pcol, pbcol, pbw, pradii,
+                                    )
+                                    lx += 1
+                                lx = sx1
+                                loop lx < lx1:
+                                    fx = ((tile_x0 as i32) + lx) as f32 + 0.5
+                                    idx = (row_off + (lx as u32)) as u64
+                                    tile[idx] = shade_rounded_rect(
+                                        tile[idx], fx, fy, px, py, pw, ph,
+                                        pcol, pbcol, pbw, pradii,
+                                    )
+                                    lx += 1
+                            base = (row_off + (sx0 as u32)) as i64
+                            span_w = (sx1 - sx0) as i64
+                            simd loop x in 0..span_w:
+                                tile[base + x] = pcol
+                        else:
+                            fy = ((tile_y0 as i32) + ly) as f32 + 0.5
+                            mut lx = lx0
+                            loop lx < lx1:
+                                fx = ((tile_x0 as i32) + lx) as f32 + 0.5
+                                idx = (row_off + (lx as u32)) as u64
+                                tile[idx] = shade_rounded_rect(
+                                    tile[idx], fx, fy, px, py, pw, ph,
+                                    pcol, pbcol, pbw, pradii,
+                                )
+                                lx += 1
                         ly += 1
             bi += 1
 

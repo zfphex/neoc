@@ -68,6 +68,7 @@ pub struct OptScratch {
     licm_pre_has_hoist: Vec<bool>,
     licm_new_insts: Vec<Inst>,
     licm_new_meta: Vec<(crate::span::Span, crate::link::OriginTag)>,
+    licm_pre_fconsts: Vec<(IrType, u64, ValueId)>,
     ebb_loads: Vec<(u32, i32, u8, ValueId)>,
     ebb_known: Vec<(ValueId, u8)>,
 }
@@ -98,6 +99,7 @@ impl Default for OptScratch {
             licm_pre_has_hoist: Vec::new(),
             licm_new_insts: Vec::new(),
             licm_new_meta: Vec::new(),
+            licm_pre_fconsts: Vec::new(),
             ebb_loads: Vec::new(),
             ebb_known: Vec::new(),
         }
@@ -1074,6 +1076,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                 .licm_new_meta
                 .reserve(func.inst_meta.len() + scratch.licm_hoisted.len());
         }
+        let mut any_remapped = false;
         for (bidx, blk) in func.blocks.iter_mut().enumerate() {
             let start = scratch.licm_new_insts.len() as u32;
             let old_range = blk.insts_range();
@@ -1087,8 +1090,30 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
             }
             if scratch.licm_pre_has_hoist[bidx] {
                 let target_pre = bidx as u32;
+                scratch.licm_pre_fconsts.clear();
                 for &(p, inst, sp, orig) in &scratch.licm_hoisted {
                     if p == target_pre {
+                        if let Op::ConstFloat(bits) = inst.op {
+                            let mut dup = ValueId::NONE;
+                            for &(ty, b, v) in &scratch.licm_pre_fconsts {
+                                if ty == inst.ty && b == bits {
+                                    dup = v;
+                                    break;
+                                }
+                            }
+                            if dup != ValueId::NONE {
+                                if !any_remapped {
+                                    scratch.replacements.clear();
+                                    scratch
+                                        .replacements
+                                        .resize(func.value_types.len(), ValueId::NONE);
+                                    any_remapped = true;
+                                }
+                                scratch.replacements[inst.dst.0 as usize] = dup;
+                                continue;
+                            }
+                            scratch.licm_pre_fconsts.push((inst.ty, bits, inst.dst));
+                        }
                         scratch.licm_new_insts.push(inst);
                         if has_meta {
                             scratch.licm_new_meta.push((sp, orig));
@@ -1102,6 +1127,14 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
         std::mem::swap(&mut func.insts, &mut scratch.licm_new_insts);
         if has_meta {
             std::mem::swap(&mut func.inst_meta, &mut scratch.licm_new_meta);
+        }
+        if any_remapped {
+            for inst in &mut func.insts {
+                inst.op = rewrite_op_uses(inst.op, &scratch.replacements, &mut func.args);
+            }
+            for blk in &mut func.blocks {
+                rewrite_term_uses(&mut blk.term, &scratch.replacements, &mut func.args);
+            }
         }
     }
 }

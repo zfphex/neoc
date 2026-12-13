@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
-use crate::{Rect, ScrollEvent, ScrollPhase, SharedState};
+use crate::{pack_xy, Rect, ScrollEvent, ScrollPhase, SharedState};
 
 type Hwnd = *mut c_void;
 type Hdc = *mut c_void;
@@ -58,6 +58,9 @@ const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
 const COINIT_MULTITHREADED: u32 = 0x0;
 const INFINITE: u32 = 0xFFFF_FFFF;
+const QS_SENDMESSAGE: u32 = 0x0040;
+const PM_NOREMOVE: u32 = 0x0000;
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
 
 #[repr(C)]
 struct WndClassExW {
@@ -124,6 +127,10 @@ struct BitmapInfo {
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Hinstance;
     fn GetCurrentThreadId() -> u32;
+    fn CreateEventW(attrs: *mut c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut c_void;
+    fn SetEvent(handle: *mut c_void) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetTickCount64() -> u64;
 }
 
 #[link(name = "user32")]
@@ -149,6 +156,8 @@ unsafe extern "system" {
     fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
     fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
     fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+    fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> i32;
+    fn MsgWaitForMultipleObjectsEx(count: u32, handles: *const *mut c_void, ms: u32, wake_mask: u32, flags: u32) -> u32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> Lresult;
     fn PostQuitMessage(exit_code: i32);
@@ -375,6 +384,34 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
             if sw > 0 && sh > 0 {
                 let scale = shared.scale.load(Ordering::Relaxed);
                 shared.set_size(sw, sh, scale);
+                let prev_pres = shared.presented_wh.load(Ordering::Acquire);
+                let target = pack_xy(sw, sh);
+                if prev_pres != 0 && prev_pres != target && shared.open.load(Ordering::Acquire) {
+                    let ev = shared.present_event.load(Ordering::Acquire) as *mut c_void;
+                    if !ev.is_null() {
+                        shared.resize_waiting.store(true, Ordering::SeqCst);
+                        let start = unsafe { GetTickCount64() };
+                        while shared.presented_wh.load(Ordering::SeqCst) != target
+                            && shared.open.load(Ordering::SeqCst)
+                        {
+                            let elapsed = unsafe { GetTickCount64() }.wrapping_sub(start);
+                            if elapsed >= 24 {
+                                break;
+                            }
+                            let rem = (24 - elapsed) as u32;
+                            let r = unsafe {
+                                MsgWaitForMultipleObjectsEx(1, &ev, rem, QS_SENDMESSAGE, 0)
+                            };
+                            if r == WAIT_OBJECT_0 + 1 {
+                                let mut m: Msg = unsafe { std::mem::zeroed() };
+                                unsafe { PeekMessageW(&mut m, null_mut(), 0, 0, PM_NOREMOVE) };
+                            } else if r != WAIT_OBJECT_0 {
+                                break;
+                            }
+                        }
+                        shared.resize_waiting.store(false, Ordering::Release);
+                    }
+                }
             }
             0
         }
@@ -542,6 +579,8 @@ extern "C" fn destroy_on_main(raw: *mut u8) {
 impl PlatformWindow {
     pub fn create(title: &str, width: i32, height: i32, gpu: bool) -> Self {
         let shared = Box::new(SharedState::new(width, height, 1));
+        let ev = unsafe { CreateEventW(null_mut(), 0, 0, null()) };
+        shared.present_event.store(ev as usize, Ordering::Release);
         let mut title_w: Vec<u16> = title.encode_utf16().collect();
         title_w.push(0);
 
@@ -655,20 +694,41 @@ impl PlatformWindow {
         }
     }
 
+    #[inline]
+    pub fn signal_present(&self) {
+        let ev = self.shared.present_event.load(Ordering::Acquire) as *mut c_void;
+        if !ev.is_null() {
+            unsafe {
+                SetEvent(ev);
+            }
+        }
+    }
+
     pub fn close(&mut self) {
         self.shared.open.store(false, Ordering::Relaxed);
         self.shared.bump_event();
+        self.signal_present();
     }
 }
 
 impl Drop for PlatformWindow {
     fn drop(&mut self) {
+        self.shared.open.store(false, Ordering::SeqCst);
+        self.signal_present();
+        while self.shared.resize_waiting.load(Ordering::SeqCst) {
+            self.signal_present();
+            std::thread::yield_now();
+        }
         let mut hwnd = self.hwnd;
         self.hwnd = null_mut();
         if !hwnd.is_null() {
             dispatch_main_sync(destroy_on_main, &mut hwnd as *mut Hwnd as *mut u8);
         }
         unsafe {
+            let ev = self.shared.present_event.swap(0, Ordering::AcqRel) as *mut c_void;
+            if !ev.is_null() {
+                CloseHandle(ev);
+            }
             if !self.dib.is_null() {
                 DeleteObject(self.dib);
             }

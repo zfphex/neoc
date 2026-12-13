@@ -145,6 +145,7 @@ extern:
     fn neowin_scroll_events(handle: i64, out_len: Ptr[i64]) -> Ptr[ScrollEvent]
     fn neowin_framebuffer(handle: i64) -> Ptr[u32]
     fn neowin_present(handle: i64, rects_ptr: Ptr[DamageRect], count: i64)
+    fn neowin_mark_presented(handle: i64, width: i32, height: i32)
     fn neowin_wait(handle: i64, mode: i32, timeout_ms: i32)
     fn neowin_clock_us() -> i64
 
@@ -203,6 +204,10 @@ fn present_rects(win: Window, rects: [DamageRect]):
         return
     unsafe:
         neowin_present(win.handle, rects.as_ptr(), rects.len as i64)
+
+fn mark_presented(win: Window, width: i32, height: i32):
+    unsafe:
+        neowin_mark_presented(win.handle, width, height)
 
 fn wait_for_vsync(win: Window):
     unsafe:

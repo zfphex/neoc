@@ -270,10 +270,15 @@ fn main():
         ui_end_frame(mut ui)
 
         if state.use_gpu && gpu_ready:
-            _ = gpu_render_and_present_with_atlas(
+            drawn = gpu_render_and_present_with_atlas(
                 mut gpu_r_slot[0], mut g, surf, ui.tiles, ui.prims,
                 font_atlas.atlas.as_slice(), font_atlas.atlas_gen,
             )
+            if drawn > 0:
+                if g.last_ticket == 0:
+                    need_redraw = true
+                else:
+                    win.mark_presented(w_u32 as i32, h_u32 as i32)
         else:
             rendered = cpu_render_dirty_tiles_with_atlas(
                 mut cpu, ui.tiles, ui.prims,
@@ -282,6 +287,10 @@ fn main():
             if rendered > 0:
                 if gpu_ready:
                     gpu_present_cpu_pixels(mut gpu_r_slot[0], mut g, surf, cpu.pixels.as_slice(), w_u32, h_u32)
+                    if g.last_ticket == 0:
+                        need_redraw = true
+                    else:
+                        win.mark_presented(w_u32 as i32, h_u32 as i32)
                 else:
                     mut fb = win.framebuffer_slice()
                     px = cpu.pixels.as_slice()
@@ -291,13 +300,16 @@ fn main():
                             fb[i] = px[i]
                     win.present()
 
-        tile_grid_clear_dirty(mut ui.tiles)
-        if resized || mdown || has_scroll:
-            win.wait_for_vsync()
-        else if gpu_pending:
-            win.wait_for_event_timeout(16)
-        else:
-            win.wait_for_event()
+        if !need_redraw:
+            tile_grid_clear_dirty(mut ui.tiles)
+
+        if !(resized && gpu_ready):
+            if need_redraw || gpu_pending:
+                win.wait_for_event_timeout(16)
+            else if resized || mdown || has_scroll:
+                win.wait_for_vsync()
+            else:
+                win.wait_for_event()
 
     ui_font_destroy(mut font_atlas)
     if gpu_ready:

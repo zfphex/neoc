@@ -27,6 +27,7 @@ impl PlatformWindow {
     pub fn framebuffer_ptr(&self) -> *mut u32 { std::ptr::null_mut() }
     pub fn sync_framebuffer(&mut self, _w: i32, _h: i32) {}
     pub fn present(&mut self, _rects: &[Rect]) {}
+    pub fn signal_present(&self) {}
     pub fn wait_for_vsync(&self) {}
     pub fn close(&mut self) {}
 }

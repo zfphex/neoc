@@ -738,6 +738,8 @@ impl PlatformWindow {
         dispatch_main_sync(present_on_main, &mut args as *mut PresentArgs as *mut u8);
     }
 
+    pub fn signal_present(&self) {}
+
     pub fn wait_for_vsync(&self) {
         let cur = VSYNC_SEQ.load(Ordering::Acquire);
         let guard = VSYNC_WAKE.0.lock().unwrap();
