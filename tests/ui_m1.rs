@@ -174,12 +174,14 @@ fn main() -> i32:
     mut ui = ui_new(128, 128, 1.0)
     mut cpu = cpu_renderer_new(128, 128, UI_DARK_BG)
 
-    # Frame 1: Tier 1 @scope_exit centering with <= 64 prims (in-place SIMD shift)
+    # Frame 1: Flat LayoutBox centering (no primitives emitted until ui_end_frame)
     ui_begin_frame(mut ui, 128, 128, -1.0, -1.0, false, false)
     with ui.center():
         with ui.flow_right(8.0, 0.0):
             ui_rect(mut ui, 32.0, 32.0, UI_RED, 0.0)
             ui_rect(mut ui, 32.0, 32.0, UI_BLUE, 0.0)
+    assert(ui.prims.count == 0)
+    assert(ui.boxes.count == 5)
     ui_end_frame(mut ui)
 
     # Total centered width = 32 + 8 + 32 = 72 -> x0 = (128 - 72) / 2 = 28, y0 = (128 - 32) / 2 = 48
@@ -203,15 +205,17 @@ fn main() -> i32:
     idle_rendered = cpu_render_dirty_tiles(mut cpu, ui.tiles, ui.prims)
     assert(idle_rendered == 0)
 
-    # Frame 2: Tier 1 > 64 prims exercises GroupTransform deferred O(1) path
+    # Frame 2: Large centered container (> 64 boxes) resolved in one reverse + forward pass
     ui_begin_frame(mut ui, 128, 128, -1.0, -1.0, false, false)
     with ui.center():
         mut k: u32 = 0
         loop k < 70:
             ui_rect(mut ui, 20.0, 1.0, UI_GREEN, 0.0)
             k += 1
-    assert(ui.group_xforms.count == 1)
+    assert(ui.prims.count == 0)
+    assert(ui.boxes.count == 72)
     ui_end_frame(mut ui)
+    assert(ui.prims.count == 70)
     assert(ui.prims.x[0] == 54.0)
     assert(ui.prims.y[0] == 29.0)
 

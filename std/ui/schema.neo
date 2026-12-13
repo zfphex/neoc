@@ -51,14 +51,6 @@ struct AnimSlot:
 
 static_assert(size_of(AnimSlot) == 32)
 
-# Deferred O(1) group shift for Tier 1 containers holding > 64 primitives.
-struct GroupTransform:
-    start_prim: u32 = 0
-    end_prim:   u32 = 0
-    dx:         f32 = 0.0
-    dy:         f32 = 0.0
-    depth:      u32 = 0
-
 # Persistent per-@ui region record with power-of-two capacity slack in Table[UiPrim].
 struct RegionSlot:
     fn_id:         u32 = 0

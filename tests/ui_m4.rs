@@ -18,29 +18,34 @@ fn main() -> i32:
     mut cpu = cpu_renderer_new(320, 128, UI_DARK_BG)
     mut tc = text_cache_new(64, 128, 128)
 
-    # Tier 2 bidirectional `flex_row` with 1 fixed child (44px) + 2 flex children (weights 1.0 and 2.0)
+    # Single-pass `flex_row` with 1 fixed child (44px) + 2 flex children (weights 1.0 and 2.0)
     # Total width = 320, gap = 8 * 2 = 16, fixed = 44 -> remaining = 260 -> unit = 260 / 3 = 86.6667
     ui_begin_frame(mut ui, 320, 128, -1.0, -1.0, false, false)
     with ui.flex_row(8.0, 0.0):
-        loop pass in 0..2:
-            ui_flex_pass(mut ui, pass)
-            ui_rect(mut ui, 44.0, 32.0, UI_RED, 0.0)
-            ui_flex_rect(mut ui, 1.0, 32.0, UI_GREEN, 0.0)
-            ui_flex_rect(mut ui, 2.0, 32.0, UI_BLUE, 0.0)
-    assert(ui.prims.count == 3)
+        ui_rect(mut ui, 44.0, 32.0, UI_RED, 0.0)
+        ui_flex_rect(mut ui, 1.0, 32.0, UI_GREEN, 0.0)
+        ui_flex_rect(mut ui, 2.0, 32.0, UI_BLUE, 0.0)
+
+    # Wrapping text inside `flex_col` (user code runs once; forward pass resolves wrapping)
+    with ui.flex_col(4.0, 0.0):
+        tw, th = ui_wrapped_text_box(mut ui, mut tc, "The quick brown fox jumps over the lazy dog repeatedly!", 0, 16.0, UI_PANEL_BG)
+        assert(tw <= 320.0 && th >= 39.0)
+
+    # Offscreen / out-of-clip box must be culled during the emit pass
+    with ui.clip_rect(40.0, 20.0):
+        ui_rect(mut ui, 40.0, 20.0, UI_RED, 0.0)
+        ui_rect(mut ui, 40.0, 20.0, UI_BLUE, 0.0)
+
+    # No primitives emitted until ui_end_frame runs Layout + Emit passes
+    assert(ui.prims.count == 0)
+    ui_end_frame(mut ui)
+
+    assert(ui.prims.count == 5)
     assert(ui.prims.x[0] == 0.0 && ui.prims.w[0] == 44.0)
     assert(ui.prims.x[1] == 52.0 && ui.prims.w[1] > 86.6 && ui.prims.w[1] < 86.7)
     assert(ui.prims.w[2] > 173.3 && ui.prims.w[2] < 173.4)
-
-    # Wrapping text inside Tier 2 measuring pass caches shaped run on Pass 0, hits cache on Pass 1
-    with ui.flex_col(4.0, 0.0):
-        loop pass in 0..2:
-            ui_flex_pass(mut ui, pass)
-            tw, th = ui_wrapped_text_box(mut ui, mut tc, "The quick brown fox jumps over the lazy dog repeatedly!", 0, 16.0, UI_PANEL_BG)
-            assert(tw <= 320.0 && th >= 39.0)
-    assert(tc.misses == 1 && tc.hits == 1)
-
-    ui_end_frame(mut ui)
+    assert(ui.prims.y[3] == 32.0 && ui.prims.w[3] <= 320.0 && ui.prims.h[3] >= 39.0)
+    assert(tc.misses == 1)
 
     # Verify `--ui-debug-damage` heat map:
     # 1 redraw -> cool cyan/green tint on tile 0, untouched tile 2 stays UI_DARK_BG.
