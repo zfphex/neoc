@@ -14,6 +14,7 @@
   (slug: "08_concurrency_and_parallelism", href: "08_concurrency_and_parallelism.html", num: "08", title: "Concurrency & Parallelism"),
   (slug: "09_reflection_profiling_ffi", href: "09_reflection_profiling_ffi.html", num: "09", title: "Reflection, Profiling & FFI"),
   (slug: "10_gpu_programming", href: "10_gpu_programming.html", num: "10", title: "Native GPU Programming (v2)"),
+  (slug: "11_ui", href: "11_ui.html", num: "11", title: "User Interface (v2)"),
 )
 
 #let theme-init-js = "
