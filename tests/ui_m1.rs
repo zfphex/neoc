@@ -236,3 +236,71 @@ fn main() -> i32:
     let exit_code = jit.call_i32(compiled.linked.entry_offset.expect("entry"));
     assert_eq!(exit_code, 0);
 }
+
+#[test]
+fn test_std_ui_per_tile_hash_damage_immunity() {
+    let src = r#"
+use ui.schema
+use ui.tiles
+use ui.layout
+
+fn main() -> i32:
+    mut ui = ui_new(128, 128, 1.0)
+
+    # Frame 1: single rect in bottom-right tile (tile 15: x=96..120, y=96..120)
+    ui_begin_frame(mut ui, 128, 128, -1.0, -1.0, false, false)
+    ui_put_shape(mut ui, UiPrim(x: 96.0, y: 96.0, w: 24.0, h: 24.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_BLUE, ..default), 0, 0.0)
+    ui_end_frame(mut ui)
+    assert(ui.tiles.dirty_list.len == 16)
+    tile_grid_clear_dirty(mut ui.tiles)
+
+    # Frame 2: identical frame -> 0 dirty tiles
+    ui_begin_frame(mut ui, 128, 128, -1.0, -1.0, false, false)
+    ui_put_shape(mut ui, UiPrim(x: 96.0, y: 96.0, w: 24.0, h: 24.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_BLUE, ..default), 0, 0.0)
+    ui_end_frame(mut ui)
+    assert(ui.tiles.dirty_list.len == 0)
+
+    # Frame 3: insert a tooltip rect in top-left tile (tile 0) BEFORE the bottom-right rect.
+    # Primitive index of bottom-right rect shifts 0 -> 1, yet ONLY tile 0 should be dirty!
+    ui_begin_frame(mut ui, 128, 128, -1.0, -1.0, false, false)
+    ui_put_shape(mut ui, UiPrim(x: 4.0, y: 4.0, w: 20.0, h: 20.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_RED, ..default), 0, 0.0)
+    ui_put_shape(mut ui, UiPrim(x: 96.0, y: 96.0, w: 24.0, h: 24.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_BLUE, ..default), 0, 0.0)
+    ui_end_frame(mut ui)
+    assert(ui.tiles.dirty_list.len == 1)
+    assert(ui.tiles.dirty_list[0] == 0)
+    tile_grid_clear_dirty(mut ui.tiles)
+
+    # Frame 4: swap Z-order of two overlapping rects in tile 0 -> tile 0 must be dirty!
+    ui_begin_frame(mut ui, 128, 128, -1.0, -1.0, false, false)
+    ui_put_shape(mut ui, UiPrim(x: 4.0, y: 4.0, w: 20.0, h: 20.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_RED, ..default), 0, 0.0)
+    ui_put_shape(mut ui, UiPrim(x: 8.0, y: 8.0, w: 16.0, h: 16.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_GREEN, ..default), 0, 0.0)
+    ui_put_shape(mut ui, UiPrim(x: 96.0, y: 96.0, w: 24.0, h: 24.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_BLUE, ..default), 0, 0.0)
+    ui_end_frame(mut ui)
+    assert(ui.tiles.dirty_list.len == 1 && ui.tiles.dirty_list[0] == 0)
+    tile_grid_clear_dirty(mut ui.tiles)
+
+    ui_begin_frame(mut ui, 128, 128, -1.0, -1.0, false, false)
+    ui_put_shape(mut ui, UiPrim(x: 8.0, y: 8.0, w: 16.0, h: 16.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_GREEN, ..default), 0, 0.0)
+    ui_put_shape(mut ui, UiPrim(x: 4.0, y: 4.0, w: 20.0, h: 20.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_RED, ..default), 0, 0.0)
+    ui_put_shape(mut ui, UiPrim(x: 96.0, y: 96.0, w: 24.0, h: 24.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_BLUE, ..default), 0, 0.0)
+    ui_end_frame(mut ui)
+    assert(ui.tiles.dirty_list.len == 1 && ui.tiles.dirty_list[0] == 0)
+    tile_grid_clear_dirty(mut ui.tiles)
+
+    # Frame 5: remove both top-left rects -> ONLY tile 0 dirty, tile 15 stays clean!
+    ui_begin_frame(mut ui, 128, 128, -1.0, -1.0, false, false)
+    ui_put_shape(mut ui, UiPrim(x: 96.0, y: 96.0, w: 24.0, h: 24.0, clip_min_x: 0.0, clip_min_y: 0.0, clip_max_x: 128.0, clip_max_y: 128.0, color: UI_BLUE, ..default), 0, 0.0)
+    ui_end_frame(mut ui)
+    assert(ui.tiles.dirty_list.len == 1 && ui.tiles.dirty_list[0] == 0)
+
+    return 0
+"#;
+    let ws_tmp = std::path::PathBuf::from("examples/_tmp_ui_tile_hash_test.neo");
+    std::fs::write(&ws_tmp, src).expect("write ws temp neo file");
+    let res = compile_file(&ws_tmp, CompileOptions::default());
+    let _ = std::fs::remove_file(&ws_tmp);
+    let compiled = res.expect("compile_file failed");
+    let jit = JitMemory::from_code(&compiled.linked.code).expect("jit failed");
+    let exit_code = jit.call_i32(compiled.linked.entry_offset.expect("entry"));
+    assert_eq!(exit_code, 0);
+}

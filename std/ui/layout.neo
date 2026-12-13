@@ -74,13 +74,16 @@ struct LayoutFrame:
     clip_depth:      u32 = 0
     fixed_w:         f32 = -1.0
     fixed_h:         f32 = -1.0
+    hit_start:       u32 = 0
+    hit_dx:          f32 = 0.0
+    hit_dy:          f32 = 0.0
+    align_slot:      i32 = -1
 
 @scope_exit(ui_scope_exit)
 struct Ui:
     win_w:           f32
     win_h:           f32
     dpi:             f32
-    prev_dpi:        f32
     mouse_x:         f32
     mouse_y:         f32
     mouse_down:      bool
@@ -95,17 +98,9 @@ struct Ui:
     tiles:           TileGrid
     frame_arena:     Region
     stack:           Vec[LayoutFrame]
-    prev_clip_depth: Vec[u32]
-    prev_x:          Vec[f32]
-    prev_y:          Vec[f32]
-    prev_w:          Vec[f32]
-    prev_h:          Vec[f32]
-    prev_cmin_x:     Vec[f32]
-    prev_cmin_y:     Vec[f32]
-    prev_cmax_x:     Vec[f32]
-    prev_cmax_y:     Vec[f32]
-    prev_color:      Vec[u32]
-    prev_meta:       Vec[u32]
+    align_cursor:    u32
+    align_dx:        Vec[f32]
+    align_dy:        Vec[f32]
     hits:            Table[HitRect]
     hovered_id:      u32
     active_id:       u32
@@ -123,7 +118,6 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         win_w: (w as f32) / scale,
         win_h: (h as f32) / scale,
         dpi: scale,
-        prev_dpi: scale,
         mouse_x: -1.0,
         mouse_y: -1.0,
         mouse_down: false,
@@ -138,17 +132,9 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         tiles: tile_grid_new(w, h),
         frame_arena: Region(65536),
         stack: Vec[LayoutFrame](),
-        prev_clip_depth: Vec[u32](),
-        prev_x: Vec[f32](),
-        prev_y: Vec[f32](),
-        prev_w: Vec[f32](),
-        prev_h: Vec[f32](),
-        prev_cmin_x: Vec[f32](),
-        prev_cmin_y: Vec[f32](),
-        prev_cmax_x: Vec[f32](),
-        prev_cmax_y: Vec[f32](),
-        prev_color: Vec[u32](),
-        prev_meta: Vec[u32](),
+        align_cursor: 0,
+        align_dx: Vec[f32](),
+        align_dy: Vec[f32](),
         hits: Table[HitRect](),
         hovered_id: 0,
         active_id: 0,
@@ -196,38 +182,11 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
     ui.keys.clear()
     ui.chars.clear()
     tile_grid_resize(mut ui.tiles, w, h)
-    # Snapshot previous frame's final shifted geometry + clip + color for hit-testing & damage diff
-    prev_cnt = ui.prims.count as u64
-    ui.prev_clip_depth.clear()
-    ui.prev_x.clear()
-    ui.prev_y.clear()
-    ui.prev_w.clear()
-    ui.prev_h.clear()
-    ui.prev_cmin_x.clear()
-    ui.prev_cmin_y.clear()
-    ui.prev_cmax_x.clear()
-    ui.prev_cmax_y.clear()
-    ui.prev_color.clear()
-    ui.prev_meta.clear()
-    mut si: u64 = 0
-    loop si < prev_cnt:
-        ui.prev_clip_depth.push(ui.prim_clip_depth[si])
-        ui.prev_x.push(ui.prims.x[si])
-        ui.prev_y.push(ui.prims.y[si])
-        ui.prev_w.push(ui.prims.w[si])
-        ui.prev_h.push(ui.prims.h[si])
-        ui.prev_cmin_x.push(ui.prims.clip_min_x[si])
-        ui.prev_cmin_y.push(ui.prims.clip_min_y[si])
-        ui.prev_cmax_x.push(ui.prims.clip_max_x[si])
-        ui.prev_cmax_y.push(ui.prims.clip_max_y[si])
-        ui.prev_color.push(ui.prims.color[si])
-        ui.prev_meta.push(ui.prims.meta_packed[si])
-        si += 1
-
     ui.prims.clear()
     ui.prim_clip_depth.clear()
     ui.hits.clear()
     ui.group_xforms.clear()
+    ui.align_cursor = 0
     ui.hover_cursor = 0
     ui.anim_active = false
     ui.measuring = false
@@ -258,6 +217,10 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
         clip_depth: 0,
         fixed_w: -1.0,
         fixed_h: -1.0,
+        hit_start: 0,
+        hit_dx: 0.0,
+        hit_dy: 0.0,
+        align_slot: -1,
     ))
 
 fn ui_push_container(mut ui: Ui, dir: u32, align_x: u32, align_y: u32, gap: f32, pad: f32) -> i32:
@@ -271,6 +234,16 @@ fn ui_push_container(mut ui: Ui, dir: u32, align_x: u32, align_y: u32, gap: f32,
         aw = 0.0
     if ah < 0.0:
         ah = 0.0
+    mut hit_dx = parent.hit_dx
+    mut hit_dy = parent.hit_dy
+    mut align_slot: i32 = -1
+    if align_x != ALIGN_START || align_y != ALIGN_START:
+        slot = ui.align_cursor as u64
+        align_slot = slot as i32
+        ui.align_cursor += 1
+        if slot < ui.align_dx.len:
+            hit_dx += ui.align_dx[slot]
+            hit_dy += ui.align_dy[slot]
     ui.stack.push(LayoutFrame(
         dir: dir,
         align_x: align_x,
@@ -297,6 +270,10 @@ fn ui_push_container(mut ui: Ui, dir: u32, align_x: u32, align_y: u32, gap: f32,
         clip_depth: parent.clip_depth,
         fixed_w: -1.0,
         fixed_h: -1.0,
+        hit_start: ui.hits.count as u32,
+        hit_dx: hit_dx,
+        hit_dy: hit_dy,
+        align_slot: align_slot,
     ))
     return ui.stack.len as i32
 
@@ -349,21 +326,21 @@ fn clip_rect(mut ui: Ui, w: f32, h: f32) -> i32:
         clip_depth: new_depth,
         fixed_w: w,
         fixed_h: h,
+        hit_start: ui.hits.count as u32,
+        hit_dx: parent.hit_dx,
+        hit_dy: parent.hit_dy,
+        align_slot: -1,
     ))
     return ui.stack.len as i32
 
-# A centered viewport is shifted after layout. Use its last rendered clip for
-# scrolling when the first child still belongs to a viewport of the same size.
+# A centered/aligned viewport is shifted after layout; offset hit check by inherited alignment shift.
 fn ui_scroll_hovered(ui: Ui, x0: f32, y0: f32, x1: f32, y1: f32) -> bool:
-    i = ui.prims.count as u64
-    if i < ui.prev_x.len && ui.prev_clip_depth[i] == (ui.stack.len as u32):
-        left = ui.prev_cmin_x[i] / ui.prev_dpi
-        top = ui.prev_cmin_y[i] / ui.prev_dpi
-        right = ui.prev_cmax_x[i] / ui.prev_dpi
-        bottom = ui.prev_cmax_y[i] / ui.prev_dpi
-        if right - left == x1 - x0 && bottom - top == y1 - y0:
-            return ui.mouse_x >= left && ui.mouse_x < right && ui.mouse_y >= top && ui.mouse_y < bottom
-    return ui.mouse_x >= x0 && ui.mouse_x < x1 && ui.mouse_y >= y0 && ui.mouse_y < y1
+    parent = ui.stack[ui.stack.len - 1]
+    left = x0 + parent.hit_dx
+    top = y0 + parent.hit_dy
+    right = x1 + parent.hit_dx
+    bottom = y1 + parent.hit_dy
+    return ui.mouse_x >= left && ui.mouse_x < right && ui.mouse_y >= top && ui.mouse_y < bottom
 
 # Clipped vertical scroll container (`with ui.scroll_area(mut scroll, w, h, content_h):`).
 fn scroll_area(mut ui: Ui, mut scroll: ScrollState, w: f32, h: f32, content_h: f32) -> i32:
@@ -423,6 +400,10 @@ fn scroll_area(mut ui: Ui, mut scroll: ScrollState, w: f32, h: f32, content_h: f
         clip_depth: new_depth,
         fixed_w: w,
         fixed_h: h,
+        hit_start: ui.hits.count as u32,
+        hit_dx: parent.hit_dx,
+        hit_dy: parent.hit_dy,
+        align_slot: -1,
     ))
     return ui.stack.len as i32
 
@@ -506,6 +487,10 @@ fn virtual_list(mut ui: Ui, w: f32, h: f32, vr: VirtualRange) -> i32:
         clip_depth: new_depth,
         fixed_w: w,
         fixed_h: h,
+        hit_start: ui.hits.count as u32,
+        hit_dx: parent.hit_dx,
+        hit_dy: parent.hit_dy,
+        align_slot: -1,
     ))
     return ui.stack.len as i32
 
@@ -586,32 +571,47 @@ fn ui_scope_exit(mut ui: Ui, _depth: i32):
         else if f.align_y == ALIGN_END && f.avail_h > f.content_h:
             dy = f.avail_h - f.content_h
 
-        if prim_cnt > 0 && (dx != 0.0 || dy != 0.0):
-            dx *= ui.dpi
-            dy *= ui.dpi
-            if prim_cnt <= TIER1_SIMD_THRESHOLD:
-                start_i = f.prim_start as i64
-                end_i = prim_end as i64
-                simd loop i in start_i..end_i:
-                    ui.prims.x[i] = ui.prims.x[i] + dx
-                    ui.prims.y[i] = ui.prims.y[i] + dy
-                mut ci = f.prim_start as u64
-                end_u = prim_end as u64
-                loop ci < end_u:
-                    if ui.prim_clip_depth[ci] > my_depth:
-                        ui.prims.clip_min_x[ci] = ui.prims.clip_min_x[ci] + dx
-                        ui.prims.clip_max_x[ci] = ui.prims.clip_max_x[ci] + dx
-                        ui.prims.clip_min_y[ci] = ui.prims.clip_min_y[ci] + dy
-                        ui.prims.clip_max_y[ci] = ui.prims.clip_max_y[ci] + dy
-                    ci += 1
-            else:
-                ui.group_xforms.push(GroupTransform(
-                    start_prim: f.prim_start,
-                    end_prim: prim_end,
-                    dx: dx,
-                    dy: dy,
-                    depth: my_depth,
-                ))
+        if f.align_slot >= 0:
+            slot = f.align_slot as u64
+            if slot >= ui.align_dx.len:
+                ui.align_dx.resize(slot + 1, 0.0)
+                ui.align_dy.resize(slot + 1, 0.0)
+            ui.align_dx[slot] = dx
+            ui.align_dy[slot] = dy
+
+        if dx != 0.0 || dy != 0.0:
+            dx_px = dx * ui.dpi
+            dy_px = dy * ui.dpi
+            if prim_cnt > 0:
+                if prim_cnt <= TIER1_SIMD_THRESHOLD:
+                    start_i = f.prim_start as i64
+                    end_i = prim_end as i64
+                    simd loop i in start_i..end_i:
+                        ui.prims.x[i] = ui.prims.x[i] + dx_px
+                        ui.prims.y[i] = ui.prims.y[i] + dy_px
+                    mut ci = f.prim_start as u64
+                    end_u = prim_end as u64
+                    loop ci < end_u:
+                        if ui.prim_clip_depth[ci] > my_depth:
+                            ui.prims.clip_min_x[ci] = ui.prims.clip_min_x[ci] + dx_px
+                            ui.prims.clip_max_x[ci] = ui.prims.clip_max_x[ci] + dx_px
+                            ui.prims.clip_min_y[ci] = ui.prims.clip_min_y[ci] + dy_px
+                            ui.prims.clip_max_y[ci] = ui.prims.clip_max_y[ci] + dy_px
+                        ci += 1
+                else:
+                    ui.group_xforms.push(GroupTransform(
+                        start_prim: f.prim_start,
+                        end_prim: prim_end,
+                        dx: dx_px,
+                        dy: dy_px,
+                        depth: my_depth,
+                    ))
+            hit_end = ui.hits.count as u64
+            mut hi = f.hit_start as u64
+            loop hi < hit_end:
+                ui.hits.x[hi] = ui.hits.x[hi] + dx_px
+                ui.hits.y[hi] = ui.hits.y[hi] + dy_px
+                hi += 1
 
         # Advance parent layout cursor by this container's outer bounds (or fixed viewport bounds)
         mut total_w = f.content_w + f.pad * 2.0
@@ -666,99 +666,9 @@ fn ui_end_frame(mut ui: Ui):
             ci += 1
         gi += 1
 
-    # Mark dirty tiles ONLY for primitives whose geometry, clip, or color changed since last frame
-    pcount = ui.prims.count as u64
-    prev_cnt = ui.prev_x.len
-    mut pi: u64 = 0
-    loop pi < pcount:
-        nx = ui.prims.x[pi]
-        ny = ui.prims.y[pi]
-        nw = ui.prims.w[pi]
-        nh = ui.prims.h[pi]
-        ncmin_x = ui.prims.clip_min_x[pi]
-        ncmin_y = ui.prims.clip_min_y[pi]
-        ncmax_x = ui.prims.clip_max_x[pi]
-        ncmax_y = ui.prims.clip_max_y[pi]
-        nc = ui.prims.color[pi]
-        nm = ui.prims.meta_packed[pi]
-        if pi >= prev_cnt:
-            mut rx0 = nx
-            mut ry0 = ny
-            mut rx1 = nx + nw
-            mut ry1 = ny + nh
-            if rx0 < ncmin_x:
-                rx0 = ncmin_x
-            if ry0 < ncmin_y:
-                ry0 = ncmin_y
-            if rx1 > ncmax_x:
-                rx1 = ncmax_x
-            if ry1 > ncmax_y:
-                ry1 = ncmax_y
-            if rx1 > rx0 && ry1 > ry0:
-                tile_grid_mark_rect(mut ui.tiles, rx0, ry0, rx1 - rx0, ry1 - ry0)
-        else:
-            ox = ui.prev_x[pi]
-            oy = ui.prev_y[pi]
-            ow = ui.prev_w[pi]
-            oh = ui.prev_h[pi]
-            ocmin_x = ui.prev_cmin_x[pi]
-            ocmin_y = ui.prev_cmin_y[pi]
-            ocmax_x = ui.prev_cmax_x[pi]
-            ocmax_y = ui.prev_cmax_y[pi]
-            oc = ui.prev_color[pi]
-            om = ui.prev_meta[pi]
-            if nx != ox || ny != oy || nw != ow || nh != oh || nc != oc || nm != om || ncmin_x != ocmin_x || ncmin_y != ocmin_y || ncmax_x != ocmax_x || ncmax_y != ocmax_y:
-                mut orx0 = ox
-                mut ory0 = oy
-                mut orx1 = ox + ow
-                mut ory1 = oy + oh
-                if orx0 < ocmin_x:
-                    orx0 = ocmin_x
-                if ory0 < ocmin_y:
-                    ory0 = ocmin_y
-                if orx1 > ocmax_x:
-                    orx1 = ocmax_x
-                if ory1 > ocmax_y:
-                    ory1 = ocmax_y
-                if orx1 > orx0 && ory1 > ory0:
-                    tile_grid_mark_rect(mut ui.tiles, orx0, ory0, orx1 - orx0, ory1 - ory0)
-                mut nrx0 = nx
-                mut nry0 = ny
-                mut nrx1 = nx + nw
-                mut nry1 = ny + nh
-                if nrx0 < ncmin_x:
-                    nrx0 = ncmin_x
-                if nry0 < ncmin_y:
-                    nry0 = ncmin_y
-                if nrx1 > ncmax_x:
-                    nrx1 = ncmax_x
-                if nry1 > ncmax_y:
-                    nry1 = ncmax_y
-                if nrx1 > nrx0 && nry1 > nry0:
-                    tile_grid_mark_rect(mut ui.tiles, nrx0, nry0, nrx1 - nrx0, nry1 - nry0)
-        pi += 1
-    # Mark tiles of any removed primitives from previous frame
-    mut ri = pcount
-    loop ri < prev_cnt:
-        mut rrx0 = ui.prev_x[ri]
-        mut rry0 = ui.prev_y[ri]
-        mut rrx1 = rrx0 + ui.prev_w[ri]
-        mut rry1 = rry0 + ui.prev_h[ri]
-        if rrx0 < ui.prev_cmin_x[ri]:
-            rrx0 = ui.prev_cmin_x[ri]
-        if rry0 < ui.prev_cmin_y[ri]:
-            rry0 = ui.prev_cmin_y[ri]
-        if rrx1 > ui.prev_cmax_x[ri]:
-            rrx1 = ui.prev_cmax_x[ri]
-        if rry1 > ui.prev_cmax_y[ri]:
-            rry1 = ui.prev_cmax_y[ri]
-        if rrx1 > rrx0 && rry1 > rry0:
-            tile_grid_mark_rect(mut ui.tiles, rrx0, rry0, rrx1 - rrx0, rry1 - rry0)
-        ri += 1
-
-    tile_grid_bin_dirty(mut ui.tiles, ui.prims)
+    # Per-tile u64 hashing replaces primitive-by-primitive diffing (immune to index shifts)
+    tile_grid_hash_and_bin(mut ui.tiles, ui.prims)
     tile_grid_bin_hits(mut ui.tiles, ui.hits)
-    ui.prev_dpi = ui.dpi
 
 # Fast idle gate: runs single-tile hit-test and checks global dirty mask.
 # Returns `true` when the frame is completely idle (0 `@ui` regions need to run).
@@ -918,33 +828,25 @@ fn ui_put_hit(mut ui: Ui, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32, widget_id:
     h = h_pt * ui.dpi
     ui.hits.push(HitRect(x: x, y: y, w: w, h: h, widget_id: widget_id))
 
-fn ui_widget_hit(ui: Ui, f: LayoutFrame, pidx: u64, w: f32, h: f32, inset_y: f32) -> (f32, f32, f32, f32, f32, bool):
-    mut hx = f.cursor_x
-    mut hy = f.cursor_y
-    mut hcmin_x = f.clip_min_x
-    mut hcmin_y = f.clip_min_y
-    mut hcmax_x = f.clip_max_x
-    mut hcmax_y = f.clip_max_y
-    if pidx < ui.prev_x.len && ui.prev_w[pidx] > 0.0:
-        hx = ui.prev_x[pidx] / ui.prev_dpi
-        hy = ui.prev_y[pidx] / ui.prev_dpi - inset_y
-        hcmin_x = ui.prev_cmin_x[pidx] / ui.prev_dpi
-        hcmin_y = ui.prev_cmin_y[pidx] / ui.prev_dpi
-        hcmax_x = ui.prev_cmax_x[pidx] / ui.prev_dpi
-        hcmax_y = ui.prev_cmax_y[pidx] / ui.prev_dpi
-    mut rx0 = hx
-    mut ry0 = hy
-    mut rx1 = hx + w
-    mut ry1 = hy + h
-    if rx0 < hcmin_x:
-        rx0 = hcmin_x
-    if ry0 < hcmin_y:
-        ry0 = hcmin_y
-    if rx1 > hcmax_x:
-        rx1 = hcmax_x
-    if ry1 > hcmax_y:
-        ry1 = hcmax_y
-    hovered = rx1 > rx0 && ry1 > ry0 && ui.mouse_x >= rx0 && ui.mouse_x < rx1 && ui.mouse_y >= ry0 && ui.mouse_y < ry1
+fn ui_widget_hit(ui: Ui, f: LayoutFrame, _pidx: u64, w: f32, h: f32, _inset_y: f32) -> (f32, f32, f32, f32, f32, bool):
+    mut rx0 = f.cursor_x
+    mut ry0 = f.cursor_y
+    mut rx1 = rx0 + w
+    mut ry1 = ry0 + h
+    if rx0 < f.clip_min_x:
+        rx0 = f.clip_min_x
+    if ry0 < f.clip_min_y:
+        ry0 = f.clip_min_y
+    if rx1 > f.clip_max_x:
+        rx1 = f.clip_max_x
+    if ry1 > f.clip_max_y:
+        ry1 = f.clip_max_y
+    hx = f.cursor_x + f.hit_dx
+    sx0 = rx0 + f.hit_dx
+    sy0 = ry0 + f.hit_dy
+    sx1 = rx1 + f.hit_dx
+    sy1 = ry1 + f.hit_dy
+    hovered = sx1 > sx0 && sy1 > sy0 && ui.mouse_x >= sx0 && ui.mouse_x < sx1 && ui.mouse_y >= sy0 && ui.mouse_y < sy1
     return (hx, rx0, ry0, rx1, ry1, hovered)
 
 fn ui_button(mut ui: Ui, w: f32, h: f32, bg: u32, hover_bg: u32, radius: f32) -> bool:

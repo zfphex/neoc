@@ -179,8 +179,8 @@ fn draw_prices(mut ui: Ui, mut f: UiFont, items: Table[ItemRow]):
     resets per-frame primitive and hit tables; `ui_feed_scroll`, `ui_feed_key`, and
     `ui_feed_char` ingest window events; `with ui.frame_arena.checkpoint():` scopes
     zero-allocation `ui.frame_arena.format(...)` strings; and `ui_end_frame(mut ui)`
-    resolves deferred `GroupTransform` rows, diffs primitives against the previous frame to
-    mark dirty tiles, and bins primitives and hit rects into `ui.tiles`.
+    resolves deferred `GroupTransform` rows, hashes primitives per $32 times 32$ tile against
+    the previous frame to mark dirty tiles, and bins primitives and hit rects into `ui.tiles`.
   - *Animations:* `ui_hover_t(mut ui, speed, dt, hovered) -> f32` tracks smooth positional
     hover transitions and sets `ui.anim_active` while in motion.
 ]
@@ -203,11 +203,15 @@ fn draw_prices(mut ui: Ui, mut f: UiFont, items: Table[ItemRow]):
 #rule("ui.tiles.grid")[
   `TileGrid` partitions the framebuffer into $32 times 32$-pixel tiles (`TILE_SHIFT = 5`,
   `TILE_SIZE = 32`):
-  - Dirty tiles are tracked in a zero-hash 64-bit-word bitset (`dirty_words`) compacted into
+  - Damage detection uses order-sensitive per-tile `u64` hashing (`tile_hashes` vs.
+    `prev_tile_hashes` via `tile_grid_hash_and_bin`): each primitive's geometry, clip rect,
+    and visual fields are mixed into every overlapped tile in Z-order, making invalidation
+    immune to primitive index shifts and automatic for removed primitives.
+  - Dirty tiles are OR'd into a zero-hash 64-bit-word bitset (`dirty_words`) compacted into
     `dirty_list` for rendering, with explicit helpers `tile_grid_mark_rect`,
     `tile_grid_mark_all_dirty`, `tile_grid_bin_dirty`, and `tile_grid_clear_dirty`.
   - Per-tile CSR-style index lists (`tile_counts`, `tile_offs`, `tile_prims`) bin only the
-    primitives overlapping each dirty tile.
+    primitives overlapping each dirty tile using cached tile bounds from the hash pass.
 ]
 
 #rule("ui.tiles.hit")[
