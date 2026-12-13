@@ -277,6 +277,7 @@ fn ensure_view_class() -> Class {
         class_addMethod(view_cls, sel(b"scrollWheel:\0"), on_scroll as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"windowShouldClose:\0"), on_window_should_close as *const c_void, b"c@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"windowDidResize:\0"), on_window_resize as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"windowDidChangeBackingProperties:\0"), on_window_resize as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
         objc_registerClassPair(view_cls);
         view_cls
     }

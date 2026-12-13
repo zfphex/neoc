@@ -45,6 +45,9 @@ const WM_APP_EXIT: u32 = 0x8002;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const SW_SHOW: i32 = 5;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
 const CW_USEDEFAULT: i32 = -0x8000_0000;
@@ -167,6 +170,8 @@ unsafe extern "system" {
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     fn GetClientRect(hwnd: Hwnd, rect: *mut WinRect) -> i32;
     fn AdjustWindowRectEx(rect: *mut WinRect, style: u32, menu: i32, ex_style: u32) -> i32;
+    fn AdjustWindowRectExForDpi(rect: *mut WinRect, style: u32, menu: i32, ex_style: u32, dpi: u32) -> i32;
+    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn GetMessageTime() -> i32;
     fn GetDC(hwnd: Hwnd) -> Hdc;
@@ -418,10 +423,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
         WM_DPICHANGED => {
             let dpi = ((wparam >> 16) & 0xFFFF) as i32;
             let scale = ((dpi + 48) / 96).max(1);
+            // SetWindowPos can deliver WM_SIZE synchronously on the new display.
+            shared.scale.store(scale, Ordering::Relaxed);
+            if lparam != 0 {
+                let r = unsafe { &*(lparam as *const WinRect) };
+                unsafe {
+                    SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
             let mut rc = WinRect { left: 0, top: 0, right: 0, bottom: 0 };
             unsafe { GetClientRect(hwnd, &mut rc) };
             shared.set_size((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1), scale);
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             shared.set_key((wparam & 0xFF) as i32, true);
@@ -553,10 +567,22 @@ extern "C" fn create_on_main(raw: *mut u8) {
         if DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dp, 4) != 0 {
             DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, dp, 4);
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, args.shared as isize);
-        ShowWindow(hwnd, SW_SHOW);
         let dpi = GetDpiForWindow(hwnd) as i32;
         let scale = if dpi > 0 { ((dpi + 48) / 96).max(1) } else { 1 };
+        // window_create takes logical client dimensions. The actual monitor is
+        // known once the HWND exists, so size the hidden window before showing it.
+        if scale > 1 {
+            let mut client = WinRect {
+                left: 0, top: 0,
+                right: args.width * scale, bottom: args.height * scale,
+            };
+            if AdjustWindowRectExForDpi(&mut client, style, 0, 0, dpi as u32) != 0 {
+                SetWindowPos(hwnd, null_mut(), 0, 0, client.right - client.left, client.bottom - client.top,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, args.shared as isize);
+        ShowWindow(hwnd, SW_SHOW);
         let mut crc = WinRect { left: 0, top: 0, right: args.width, bottom: args.height };
         GetClientRect(hwnd, &mut crc);
         args.out_hwnd = hwnd;

@@ -137,6 +137,47 @@ fn main() -> i32:
     assert(inp.buf.len == 3)
     assert(inp.buf[0] == 104 && inp.buf[1] == 105 && inp.buf[2] == 65)
 
+    # Move a centered widget from a 1x to a 2x display at the same logical size.
+    mut panel = ui_new(160, 120, 1.0)
+    anim = ui_anim_alloc(mut panel)
+    ui_begin_frame(mut panel, 160, 120, -1.0, -1.0, false, false)
+    with panel.center():
+        with panel.virtual_list_anim(60.0, 50.0, anim):
+            _ = ui_button(mut panel, 80.0, 20.0, UI_BLUE, UI_ACCENT, 4.0)
+            ui_text(mut panel, mut f, "H", 16.0, UI_WHITE)
+    ui_end_frame(mut panel)
+    assert(panel.prims.x[0] == 50.0 && panel.prims.y[0] == 35.0)
+
+    panel.dpi = 2.0
+    ui_begin_frame(mut panel, 320, 240, 105.0, 45.0, true, true)
+    with panel.center():
+        with panel.virtual_list_anim(60.0, 50.0, anim):
+            assert(ui_button(mut panel, 80.0, 20.0, UI_BLUE, UI_ACCENT, 4.0))
+            ui_text(mut panel, mut f, "H", 16.0, UI_WHITE)
+    ui_end_frame(mut panel)
+    assert(panel.prims.x[0] == 100.0 && panel.prims.y[0] == 70.0)
+    assert(panel.prims.w[0] == 160.0 && panel.prims.h[0] == 40.0)
+    assert(panel.prims.border_w[0] == 2.0 && panel.prims.radii_packed[0] == 0x08080808)
+    assert(panel.prims.clip_max_x[0] == 220.0 && panel.prims.clip_max_x[1] == 220.0)
+    # The glyph must be rasterized at 32 pixels and sampled at native resolution.
+    glyph = ui_glyph_cache_lookup(f, ui_glyph_key(f.ascii_gid[72], 128, 0))
+    assert(glyph >= 0)
+    assert(panel.prims.h[1] == (f.glyphs.height[glyph as u64] as f32))
+    assert(!ui_idle_check(mut panel, 105.0, 45.0, false))
+    assert(panel.hovered_id == 1)
+    assert(!ui_idle_check(mut panel, 115.0, 45.0, false))
+    assert(panel.hovered_id == 0)
+
+    # Scroll near the lower right edge of the aligned viewport.
+    mut rows = ScrollState(row_h: 20.0, ..default)
+    ui_begin_frame(mut panel, 320, 240, 105.0, 80.0, false, false)
+    ui_feed_scroll(mut panel, -3.5, 1)
+    with panel.center():
+        range, _ = ui_virtual_list_scroll_anim(mut panel, mut rows, anim, 100, 60.0, 50.0, 0)
+        assert(range.sub_off == -3.5)
+    assert(panel.anims[anim as u64].offset_y == -7.0)
+    ui_end_frame(mut panel)
+
     ui_font_destroy(mut f)
     return 0
 "#;

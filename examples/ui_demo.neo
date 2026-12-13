@@ -145,7 +145,7 @@ fn main():
     mut surf = GpuSurface(handle: 0)
     mut gpu_r_slot = Vec[GpuRenderer]()
 
-    mut ui = ui_new(init_w, init_h, 1.0)
+    mut ui = ui_new(init_w, init_h, win.scale_factor() as f32)
     list_anim = ui_anim_alloc(mut ui)
     mut font_atlas = ui_font_load_system()
     mut cpu = cpu_renderer_new(init_w, init_h, UI_DARK_BG)
@@ -218,13 +218,14 @@ fn main():
             else:
                 print("Renderer: CPU (single-threaded SIMD @stream)")
 
-        resized = w_u32 != prev_w || h_u32 != prev_h
-        mut sc_i = fi.scale
-        if sc_i < 1:
-            sc_i = 1
-        scale = sc_i as f32
-        mx = (fi.mouse_x as f32) * scale
-        my = (fi.mouse_y as f32) * scale
+        scale = max(fi.scale, 1) as f32
+        scale_changed = scale != ui.dpi
+        resized = w_u32 != prev_w || h_u32 != prev_h || scale_changed
+        if scale_changed:
+            ui.dpi = scale
+            ui_font_reset_atlas(mut font_atlas)
+        mx = fi.mouse_x as f32
+        my = fi.mouse_y as f32
         mdown = (fi.mouse_down & 1) != 0
         mclick = (fi.mouse_pressed & 1) != 0
 
