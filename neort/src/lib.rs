@@ -181,6 +181,8 @@ define_runtime_fns! {
     UiRegionBegin       => rt_ui_region_begin,
     UiRegionEnd         => rt_ui_region_end,
     UiRegionReset       => rt_ui_region_reset,
+    UiDebugDamage       => rt_ui_debug_damage,
+    UiSetDebugDamage    => rt_ui_set_debug_damage,
     NextStateId         => rt_next_state_id,
 
     // Concurrency Primitives (`spec/08`)

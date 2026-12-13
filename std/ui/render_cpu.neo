@@ -50,6 +50,7 @@ fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim])
     h_u32 = r.height
     mut out = r.pixels.as_mut_slice()
     mut tile = r.tile.as_mut_slice()
+    debug_dmg = ui_debug_damage()
 
     mut di: u64 = 0
     loop di < dirty_cnt:
@@ -108,6 +109,22 @@ fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim])
                         lx += 1
                     ly += 1
             bi += 1
+
+        # `--ui-debug-damage`: per-tile redraw heat map overlay (cool cyan -> green -> yellow -> hot red)
+        if debug_dmg:
+            heat = g.tile_heat[tidx as u64]
+            if heat > 0:
+                hcol = heat_map_color(heat)
+                border_col = hcol | 0xFF000000
+                mut k: u64 = 0
+                loop k < 1024:
+                    tile[k] = blend_over_u32(tile[k], hcol, 1.0)
+                    k += 1
+                mut border_i: u64 = 0
+                loop border_i < 32:
+                    tile[border_i] = border_col
+                    tile[border_i << 5] = border_col
+                    border_i += 1
 
         # Flush L1d tile scanlines to persistent backing buffer via non-temporal `@stream(unfenced)`
         mut copy_w: u32 = 32

@@ -116,3 +116,33 @@ fn shade_rounded_rect(
         return out
 
     return blend_over_u32(out, color, cov)
+
+# Dual-compiled debug damage heat map color (ARGB8888, translucent interior).
+# `heat` in 1..=255: cool cyan (low redraws) -> green -> yellow -> hot red (thrashing).
+@inline
+fn heat_map_color(heat: u32) -> u32:
+    if heat == 0:
+        return 0
+    mut h = heat
+    if h > 255:
+        h = 255
+    mut r: u32 = 0
+    mut g: u32 = 0
+    mut b: u32 = 0
+    if h <= 85:
+        t = h * 3
+        r = 0
+        g = (180 as u32) + (t * 75) / 255
+        b = (255 as u32) - t
+    else if h <= 170:
+        t = (h - 85) * 3
+        r = t
+        g = 255
+        b = 0
+    else:
+        t = (h - 170) * 3
+        r = 255
+        g = (255 as u32) - t
+        b = 0
+    a = (80 as u32) + (h * 80) / 255
+    return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)

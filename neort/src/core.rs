@@ -492,6 +492,17 @@ pub struct TableSlot {
 pub static NEO_UI_DIRTY_MASK: AtomicU64 = AtomicU64::new(0);
 
 static NEO_NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
+static NEO_UI_DEBUG_DAMAGE: AtomicBool = AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ui_debug_damage() -> u8 {
+    u8::from(NEO_UI_DEBUG_DAMAGE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ui_set_debug_damage(on: u8) {
+    NEO_UI_DEBUG_DAMAGE.store(on != 0, Ordering::Relaxed);
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_next_state_id() -> u64 {

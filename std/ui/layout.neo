@@ -5,6 +5,7 @@
 
 use ui.schema
 use ui.tiles
+use ui.text
 
 const LAYOUT_FLOW_DOWN: u32   = 0
 const LAYOUT_FLOW_RIGHT: u32  = 1
@@ -26,21 +27,24 @@ struct VirtualRange:
     sub_off: f32 = 0.0
 
 struct LayoutFrame:
-    dir:         u32 = 0
-    align_x:     u32 = 0
-    align_y:     u32 = 0
-    avail_x:     f32 = 0.0
-    avail_y:     f32 = 0.0
-    avail_w:     f32 = 0.0
-    avail_h:     f32 = 0.0
-    cursor_x:    f32 = 0.0
-    cursor_y:    f32 = 0.0
-    content_w:   f32 = 0.0
-    content_h:   f32 = 0.0
-    gap:         f32 = 0.0
-    pad:         f32 = 0.0
-    prim_start:  u32 = 0
-    child_count: u32 = 0
+    dir:             u32 = 0
+    align_x:         u32 = 0
+    align_y:         u32 = 0
+    avail_x:         f32 = 0.0
+    avail_y:         f32 = 0.0
+    avail_w:         f32 = 0.0
+    avail_h:         f32 = 0.0
+    cursor_x:        f32 = 0.0
+    cursor_y:        f32 = 0.0
+    content_w:       f32 = 0.0
+    content_h:       f32 = 0.0
+    gap:             f32 = 0.0
+    pad:             f32 = 0.0
+    prim_start:      u32 = 0
+    child_count:     u32 = 0
+    flex_weight_sum: f32 = 0.0
+    flex_fixed_sum:  f32 = 0.0
+    flex_unit:       f32 = 0.0
 
 @scope_exit(ui_scope_exit)
 struct Ui:
@@ -60,11 +64,15 @@ struct Ui:
     stack:        Vec[LayoutFrame]
     prev_x:       Vec[f32]
     prev_y:       Vec[f32]
+    prev_w:       Vec[f32]
+    prev_h:       Vec[f32]
+    prev_color:   Vec[u32]
     hits:         Table[HitRect]
     hovered_id:   u32
     hover_cursor: u32
     hover_vals:   Vec[f32]
     anim_active:  bool
+    measuring:    bool
 
 fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
     mut ui = Ui(
@@ -84,11 +92,15 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         stack: Vec[LayoutFrame](),
         prev_x: Vec[f32](),
         prev_y: Vec[f32](),
+        prev_w: Vec[f32](),
+        prev_h: Vec[f32](),
+        prev_color: Vec[u32](),
         hits: Table[HitRect](),
         hovered_id: 0,
         hover_cursor: 0,
         hover_vals: Vec[f32](),
         anim_active: false,
+        measuring: false,
     )
     ui.anims.push(AnimSlot(..default))
     return ui
@@ -101,14 +113,20 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
     ui.mouse_down = mdown
     ui.mouse_click = mclick
     tile_grid_resize(mut ui.tiles, w, h)
-    # Snapshot previous frame's final shifted coordinates for accurate hit-testing inside Tier 1 containers
+    # Snapshot previous frame's final shifted geometry + color for hit-testing & per-primitive damage diff
     prev_cnt = ui.prims.count as u64
     ui.prev_x.clear()
     ui.prev_y.clear()
+    ui.prev_w.clear()
+    ui.prev_h.clear()
+    ui.prev_color.clear()
     mut si: u64 = 0
     loop si < prev_cnt:
         ui.prev_x.push(ui.prims.x[si])
         ui.prev_y.push(ui.prims.y[si])
+        ui.prev_w.push(ui.prims.w[si])
+        ui.prev_h.push(ui.prims.h[si])
+        ui.prev_color.push(ui.prims.color[si])
         si += 1
 
     ui.prims.clear()
@@ -116,6 +134,7 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
     ui.group_xforms.clear()
     ui.hover_cursor = 0
     ui.anim_active = false
+    ui.measuring = false
     ui.stack.clear()
     ui.stack.push(LayoutFrame(
         dir: LAYOUT_FLOW_DOWN,
@@ -133,6 +152,9 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
         pad: 0.0,
         prim_start: 0,
         child_count: 0,
+        flex_weight_sum: 0.0,
+        flex_fixed_sum: 0.0,
+        flex_unit: 0.0,
     ))
 
 fn ui_push_container(mut ui: Ui, dir: u32, align_x: u32, align_y: u32, gap: f32, pad: f32) -> i32:
@@ -162,6 +184,9 @@ fn ui_push_container(mut ui: Ui, dir: u32, align_x: u32, align_y: u32, gap: f32,
         pad: pad,
         prim_start: ui.prims.count as u32,
         child_count: 0,
+        flex_weight_sum: 0.0,
+        flex_fixed_sum: 0.0,
+        flex_unit: 0.0,
     ))
     return ui.stack.len as i32
 
@@ -179,6 +204,46 @@ fn align_right(mut ui: Ui) -> i32:
 
 fn align_bottom(mut ui: Ui) -> i32:
     return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_END, 0.0, 0.0)
+
+# Tier 2 bidirectional `flex_grow` containers (two-pass via `ui.measuring: bool`).
+fn flex_row(mut ui: Ui, gap: f32, pad: f32) -> i32:
+    return ui_push_container(mut ui, LAYOUT_FLOW_RIGHT, ALIGN_START, ALIGN_START, gap, pad)
+
+fn flex_col(mut ui: Ui, gap: f32, pad: f32) -> i32:
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, gap, pad)
+
+# Switches between Pass 0 (Measure: `ui.measuring = true`, zero prim pushes) and
+# Pass 1 (Emit: computes `flex_unit` in registers, resets cursor, `ui.measuring = false`).
+fn ui_flex_pass(mut ui: Ui, pass: i32):
+    top_idx = ui.stack.len - 1
+    mut f = ui.stack[top_idx]
+    if pass == 0:
+        ui.measuring = true
+        f.flex_weight_sum = 0.0
+        f.flex_fixed_sum = 0.0
+        f.flex_unit = 0.0
+        f.child_count = 0
+    else:
+        ui.measuring = false
+        mut total_gap: f32 = 0.0
+        if f.child_count > 1:
+            total_gap = f.gap * ((f.child_count - 1) as f32)
+        mut avail_main = f.avail_h
+        if f.dir == LAYOUT_FLOW_RIGHT:
+            avail_main = f.avail_w
+        mut rem = avail_main - f.flex_fixed_sum - total_gap
+        if rem < 0.0:
+            rem = 0.0
+        if f.flex_weight_sum > 0.0:
+            f.flex_unit = rem / f.flex_weight_sum
+        else:
+            f.flex_unit = 0.0
+        f.cursor_x = f.avail_x
+        f.cursor_y = f.avail_y
+        f.content_w = 0.0
+        f.content_h = 0.0
+        f.child_count = 0
+    ui.stack[top_idx] = f
 
 # Tier 1 `@scope_exit`: resolves container alignment by shifting emitted primitives.
 # <= 64 prims: immediate L1d `simd loop` shift. > 64 prims: O(1) `GroupTransform` row.
@@ -255,18 +320,33 @@ fn ui_end_frame(mut ui: Ui):
             ui.prims.y[i] = ui.prims.y[i] + dy
         gi += 1
 
-    # Mark dirty tiles for all emitted primitives (M2 adds per-region skip & old/new bounds union)
-    pcount = ui.prims.count as u32
-    mut pi: u32 = 0
+    # Mark dirty tiles ONLY for primitives whose geometry or color changed since last frame
+    pcount = ui.prims.count as u64
+    prev_cnt = ui.prev_x.len
+    mut pi: u64 = 0
     loop pi < pcount:
-        tile_grid_mark_rect(
-            mut ui.tiles,
-            ui.prims.x[pi as u64],
-            ui.prims.y[pi as u64],
-            ui.prims.w[pi as u64],
-            ui.prims.h[pi as u64],
-        )
+        nx = ui.prims.x[pi]
+        ny = ui.prims.y[pi]
+        nw = ui.prims.w[pi]
+        nh = ui.prims.h[pi]
+        nc = ui.prims.color[pi]
+        if pi >= prev_cnt:
+            tile_grid_mark_rect(mut ui.tiles, nx, ny, nw, nh)
+        else:
+            ox = ui.prev_x[pi]
+            oy = ui.prev_y[pi]
+            ow = ui.prev_w[pi]
+            oh = ui.prev_h[pi]
+            oc = ui.prev_color[pi]
+            if nx != ox || ny != oy || nw != ow || nh != oh || nc != oc:
+                tile_grid_mark_rect(mut ui.tiles, ox, oy, ow, oh)
+                tile_grid_mark_rect(mut ui.tiles, nx, ny, nw, nh)
         pi += 1
+    # Mark tiles of any removed primitives from previous frame
+    mut ri = pcount
+    loop ri < prev_cnt:
+        tile_grid_mark_rect(mut ui.tiles, ui.prev_x[ri], ui.prev_y[ri], ui.prev_w[ri], ui.prev_h[ri])
+        ri += 1
 
     tile_grid_bin_dirty(mut ui.tiles, ui.prims)
     tile_grid_bin_hits(mut ui.tiles, ui.hits)
@@ -325,7 +405,15 @@ fn ui_virtual_list_range(scroll: ScrollState, count: u64, viewport_h: f32) -> Vi
 
 fn ui_rect(mut ui: Ui, w: f32, h: f32, color: u32, radius: f32):
     top_idx = ui.stack.len - 1
-    f = ui.stack[top_idx]
+    mut f = ui.stack[top_idx]
+    if ui.measuring:
+        if f.dir == LAYOUT_FLOW_RIGHT:
+            f.flex_fixed_sum += w
+        else:
+            f.flex_fixed_sum += h
+        f.child_count += 1
+        ui.stack[top_idx] = f
+        return
     px = f.cursor_x
     py = f.cursor_y
     ui.prims.push(UiPrim(
@@ -339,6 +427,31 @@ fn ui_rect(mut ui: Ui, w: f32, h: f32, color: u32, radius: f32):
         ..default
     ))
     ui_advance_cursor(mut ui, w, h)
+
+# Tier 2 flexible rectangle consuming `weight * f.flex_unit` along the container's main axis.
+fn ui_flex_rect(mut ui: Ui, weight: f32, cross_size: f32, color: u32, radius: f32):
+    top_idx = ui.stack.len - 1
+    mut f = ui.stack[top_idx]
+    if ui.measuring:
+        f.flex_weight_sum += weight
+        f.child_count += 1
+        ui.stack[top_idx] = f
+        return
+    main_sz = weight * f.flex_unit
+    mut w = cross_size
+    mut h = main_sz
+    if f.dir == LAYOUT_FLOW_RIGHT:
+        w = main_sz
+        h = cross_size
+    ui_rect(mut ui, w, h, color, radius)
+
+# Tier 2 width-dependent wrapping text block backed by content-addressed `TextCache`.
+fn ui_wrapped_text_box(mut ui: Ui, mut tc: TextCache, text: str, font_id: u32, size_px: f32, bg: u32) -> (f32, f32):
+    top_idx = ui.stack.len - 1
+    f = ui.stack[top_idx]
+    w, h, _ = text_cache_measure(mut tc, text, font_id, size_px, f.avail_w)
+    ui_rect(mut ui, w, h, bg, 2.0)
+    return (w, h)
 
 fn ui_badge(mut ui: Ui, w: f32, h: f32, bg: u32, border: u32, border_w: f32, radius: f32):
     top_idx = ui.stack.len - 1

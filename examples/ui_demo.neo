@@ -114,12 +114,14 @@ fn main() -> i32:
             win.wait_for_event()
             continue
 
+        full_redraw = first_frame || resized || toggled
         first_frame = false
         prev_w = w_u32
         prev_h = h_u32
 
         ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, mclick)
-        tile_grid_mark_all_dirty(mut ui.tiles)
+        if full_redraw:
+            tile_grid_mark_all_dirty(mut ui.tiles)
 
         draw_hud(mut ui, mut state, w_u32, h_u32, ui.hovered_id, mclick)
 
@@ -135,7 +137,8 @@ fn main() -> i32:
                 gpu_present_cpu_pixels(mut gpu_r, mut g, surf, cpu.pixels.as_slice(), w_u32, h_u32)
 
         tile_grid_clear_dirty(mut ui.tiles)
-        win.wait_for_event()
+        if !mclick:
+            win.wait_for_event()
 
     gpu_renderer_free(mut gpu_r, mut g)
     g.wait_idle()

@@ -26,6 +26,7 @@ struct TileGrid:
     hit_counts:  Vec[u32]
     hit_offs:    Vec[u32]
     hit_prims:   Vec[u32]
+    tile_heat:   Vec[u32]
 
 fn tile_grid_new(w: u32, h: u32) -> TileGrid:
     cols = (w + 31) >> 5
@@ -43,12 +44,14 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
     mut tile_offs = Vec[u32]()
     mut hit_counts = Vec[u32]()
     mut hit_offs = Vec[u32]()
+    mut tile_heat = Vec[u32]()
     i = 0
     loop i < nt:
         tile_counts.push(0)
         tile_offs.push(0)
         hit_counts.push(0)
         hit_offs.push(0)
+        tile_heat.push(0)
         i += 1
     tile_offs.push(0)
     hit_offs.push(0)
@@ -67,6 +70,7 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
         hit_counts: hit_counts,
         hit_offs: hit_offs,
         hit_prims: Vec[u32](),
+        tile_heat: tile_heat,
     )
 
 fn tile_grid_resize(mut g: TileGrid, w: u32, h: u32):
@@ -87,12 +91,14 @@ fn tile_grid_resize(mut g: TileGrid, w: u32, h: u32):
     g.tile_offs.clear()
     g.hit_counts.clear()
     g.hit_offs.clear()
+    g.tile_heat.clear()
     i = 0
     loop i < g.num_tiles:
         g.tile_counts.push(0)
         g.tile_offs.push(0)
         g.hit_counts.push(0)
         g.hit_offs.push(0)
+        g.tile_heat.push(0)
         i += 1
     g.tile_offs.push(0)
     g.hit_offs.push(0)
@@ -164,6 +170,34 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
 
     if g.dirty_list.len == 0:
         return
+
+    # Update per-tile redraw heat map only when `--ui-debug-damage` is enabled
+    if ui_debug_damage():
+        orig_dirty_len = g.dirty_list.len
+        mut hi: u64 = 0
+        loop hi < g.tile_heat.len:
+            cur_h = g.tile_heat[hi]
+            if cur_h > 0:
+                if cur_h > 12:
+                    g.tile_heat[hi] = cur_h - 12
+                else:
+                    g.tile_heat[hi] = 0
+                # Re-shade cooling tiles so heat fades back to clean background
+                w_idx = hi >> 6
+                bit = (1 as u64) << (hi & 63)
+                if (g.dirty_words[w_idx] & bit) == 0:
+                    g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
+                    g.dirty_list.push(hi as u32)
+                    g.tile_counts[hi] = 0
+            hi += 1
+        mut dhi: u64 = 0
+        loop dhi < orig_dirty_len:
+            tidx = g.dirty_list[dhi] as u64
+            mut nh = g.tile_heat[tidx] + 48
+            if nh > 255:
+                nh = 255
+            g.tile_heat[tidx] = nh
+            dhi += 1
 
     # Pass 1: count primitives intersecting dirty tiles
     pcount = prims.count as u32

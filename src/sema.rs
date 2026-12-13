@@ -13707,6 +13707,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ResolvedCall::Runtime(RuntimeFn::UiRegionReset);
                 return TypeId::VOID;
             }
+            if name == "ui_debug_damage" {
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::Runtime(RuntimeFn::UiDebugDamage);
+                return TypeId::BOOL;
+            }
+            if name == "ui_set_debug_damage" && arg_list.len() == 1 {
+                self.check_expr(arg_list[0].expr, Some(TypeId::BOOL));
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::Runtime(RuntimeFn::UiSetDebugDamage);
+                return TypeId::VOID;
+            }
             if let Some(rt) = lookup_clock_intrinsic(name) {
                 if self.sig.ui_mode == UiMode::Tracked && !self.sig.allow_ui_untracked {
                     self.diags.warning(
