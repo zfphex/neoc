@@ -177,9 +177,6 @@ define_runtime_fns! {
     // UI Dirty Mask, Region Cache & `@state` IDs
     UiDirtyMaskTake     => rt_ui_dirty_mask_take,
     UiDirtyMaskOr       => rt_ui_dirty_mask_or,
-    UiDirtyMaskPtr      => rt_ui_dirty_mask_ptr,
-    UiCurrentRegion     => rt_ui_current_region,
-    UiRegionMarkDirty   => rt_ui_region_mark_dirty,
     UiFrameBegin        => rt_ui_frame_begin,
     UiRegionBegin       => rt_ui_region_begin,
     UiRegionEnd         => rt_ui_region_end,

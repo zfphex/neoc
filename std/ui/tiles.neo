@@ -1,4 +1,4 @@
-# 32x32 Tile Grid, Zero-Hash Damage Bitset, Region-Culled Binning, and Contiguous Hit-Testing (`std/ui/tiles.neo`)
+# 32x32 Tile Grid, Zero-Hash Damage Bitset, and Per-Tile Primitive Binning (`std/ui/tiles.neo`)
 
 use ui.schema
 
@@ -11,30 +11,22 @@ struct HitRect:
     w:         f32 = 0.0
     h:         f32 = 0.0
     widget_id: u32 = 0
-    region_id: u32 = 0
 
 struct TileGrid:
-    width:           u32
-    height:          u32
-    cols:            u32
-    rows:            u32
-    num_tiles:       u32
-    dirty_words:     Vec[u64]
-    dirty_list:      Vec[u32]
-    tile_counts:     Vec[u32]
-    tile_offs:       Vec[u32]
-    tile_prims:      Vec[u32]
-    prim_tile_boxes: Vec[u32]
-    prim_vis_idx:    Vec[u32]
-    hit_counts:      Vec[u32]
-    hit_offs:        Vec[u32]
-    hit_x0:          Vec[f32]
-    hit_y0:          Vec[f32]
-    hit_x1:          Vec[f32]
-    hit_y1:          Vec[f32]
-    hit_id:          Vec[u32]
-    hit_region:      Vec[u32]
-    tile_heat:       Vec[u32]
+    width:       u32
+    height:      u32
+    cols:        u32
+    rows:        u32
+    num_tiles:   u32
+    dirty_words: Vec[u64]
+    dirty_list:  Vec[u32]
+    tile_counts: Vec[u32]
+    tile_offs:   Vec[u32]
+    tile_prims:  Vec[u32]
+    hit_counts:  Vec[u32]
+    hit_offs:    Vec[u32]
+    hit_prims:   Vec[u32]
+    tile_heat:   Vec[u32]
 
 fn tile_grid_new(w: u32, h: u32) -> TileGrid:
     cols = (w + 31) >> 5
@@ -75,16 +67,9 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
         tile_counts: tile_counts,
         tile_offs: tile_offs,
         tile_prims: Vec[u32](),
-        prim_tile_boxes: Vec[u32](),
-        prim_vis_idx: Vec[u32](),
         hit_counts: hit_counts,
         hit_offs: hit_offs,
-        hit_x0: Vec[f32](),
-        hit_y0: Vec[f32](),
-        hit_x1: Vec[f32](),
-        hit_y1: Vec[f32](),
-        hit_id: Vec[u32](),
-        hit_region: Vec[u32](),
+        hit_prims: Vec[u32](),
         tile_heat: tile_heat,
     )
 
@@ -129,56 +114,6 @@ fn tile_grid_clear_dirty(mut g: TileGrid):
         i += 1
     g.dirty_list.clear()
 
-fn tile_grid_mark_tile_rect(mut g: TileGrid, tx0: u32, ty0: u32, tx1: u32, ty1: u32):
-    if g.num_tiles == 0 || g.cols == 0 || g.rows == 0:
-        return
-    mut c0 = tx0
-    mut r0 = ty0
-    mut c1 = tx1
-    mut r1 = ty1
-    if c1 >= g.cols:
-        c1 = g.cols - 1
-    if r1 >= g.rows:
-        r1 = g.rows - 1
-    if c0 > c1 || r0 > r1:
-        return
-    mut ty = r0
-    loop ty <= r1:
-        row_base = ty * g.cols
-        mut tx = c0
-        loop tx <= c1:
-            tidx = row_base + tx
-            w_idx = (tidx >> 6) as u64
-            bit = (1 as u64) << ((tidx & 63) as u64)
-            g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
-            tx += 1
-        ty += 1
-
-fn tile_grid_any_dirty_in_rect(g: TileGrid, tx0: u32, ty0: u32, tx1: u32, ty1: u32) -> bool:
-    if g.num_tiles == 0 || g.cols == 0 || g.rows == 0:
-        return false
-    mut c1 = tx1
-    mut r1 = ty1
-    if c1 >= g.cols:
-        c1 = g.cols - 1
-    if r1 >= g.rows:
-        r1 = g.rows - 1
-    if tx0 > c1 || ty0 > r1:
-        return false
-    mut ty = ty0
-    loop ty <= r1:
-        row_base = ty * g.cols
-        mut tx = tx0
-        loop tx <= c1:
-            tidx = row_base + tx
-            w_idx = (tidx >> 6) as u64
-            bit = (1 as u64) << ((tidx & 63) as u64)
-            if (g.dirty_words[w_idx] & bit) != 0:
-                return true
-            tx += 1
-        ty += 1
-    return false
-
 fn tile_grid_mark_rect(mut g: TileGrid, x: f32, y: f32, w: f32, h: f32):
     if g.num_tiles == 0 || w <= 0.0 || h <= 0.0:
         return
@@ -201,10 +136,22 @@ fn tile_grid_mark_rect(mut g: TileGrid, x: f32, y: f32, w: f32, h: f32):
     ty0 = (y0 as u32) >> 5
     tx1 = ((x1 - 1) as u32) >> 5
     ty1 = ((y1 - 1) as u32) >> 5
-    tile_grid_mark_tile_rect(mut g, tx0, ty0, tx1, ty1)
 
-# Extracts set bits from `dirty_words` via `ctz` into `dirty_list` and updates heat map if enabled.
-fn tile_grid_collect_dirty(mut g: TileGrid) -> u64:
+    mut ty = ty0
+    loop ty <= ty1:
+        row_base = ty * g.cols
+        mut tx = tx0
+        loop tx <= tx1:
+            tidx = row_base + tx
+            w_idx = (tidx >> 6) as u64
+            bit = 1 as u64 << ((tidx & 63) as u64)
+            g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
+            tx += 1
+        ty += 1
+
+# Extracts set bits from `dirty_words` via `ctz` into `dirty_list` and bins overlapping primitives
+# from `prims` into compact CSR lists (`tile_offs`, `tile_prims`).
+fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
     g.dirty_list.clear()
     mut wi: u64 = 0
     loop wi < g.dirty_words.len:
@@ -220,8 +167,9 @@ fn tile_grid_collect_dirty(mut g: TileGrid) -> u64:
         wi += 1
 
     if g.dirty_list.len == 0:
-        return 0
+        return
 
+    # Update per-tile redraw heat map only when `--ui-debug-damage` is enabled
     if ui_debug_damage():
         orig_dirty_len = g.dirty_list.len
         mut hi: u64 = 0
@@ -232,6 +180,7 @@ fn tile_grid_collect_dirty(mut g: TileGrid) -> u64:
                     g.tile_heat[hi] = cur_h - 12
                 else:
                     g.tile_heat[hi] = 0
+                # Re-shade cooling tiles so heat fades back to clean background
                 w_idx = hi >> 6
                 bit = (1 as u64) << (hi & 63)
                 if (g.dirty_words[w_idx] & bit) == 0:
@@ -247,86 +196,64 @@ fn tile_grid_collect_dirty(mut g: TileGrid) -> u64:
                 nh = 255
             g.tile_heat[tidx] = nh
             dhi += 1
-    return g.dirty_list.len
 
-# Counts a range `[p_start .. p_end)` of primitives into dirty tiles and records their packed tile boxes
-# into `g.prim_vis_idx` / `g.prim_tile_boxes` so Pass 2 does zero AABB/clip math.
-fn tile_grid_count_range(
-    mut g: TileGrid,
-    prims: Table[UiPrim],
-    anims: Vec[AnimSlot],
-    p_start: u32,
-    p_end: u32,
-):
-    anim_len = anims.len
-    mut pi = p_start
-    loop pi < p_end:
-        pu = pi as u64
-        pw = prims.w[pu]
-        ph = prims.h[pu]
-        if pw > 0.0 && ph > 0.0:
-            cmin_x = prims.clip_min_x[pu]
-            cmin_y = prims.clip_min_y[pu]
-            cmax_x = prims.clip_max_x[pu]
-            cmax_y = prims.clip_max_y[pu]
-            if cmax_x > cmin_x && cmax_y > cmin_y:
-                mut px = prims.x[pu]
-                mut py = prims.y[pu]
-                aidx = prims.anim_idx[pu] as u64
-                if aidx != 0 && aidx < anim_len:
-                    px += anims[aidx].offset_x
-                    py += anims[aidx].offset_y
-                mut x0 = px as i32
-                mut y0 = py as i32
-                mut x1 = (px + pw + 1.0) as i32
-                mut y1 = (py + ph + 1.0) as i32
-                cx0 = cmin_x as i32
-                cy0 = cmin_y as i32
-                cx1 = (cmax_x + 1.0) as i32
-                cy1 = (cmax_y + 1.0) as i32
-                if x0 < cx0:
-                    x0 = cx0
-                if y0 < cy0:
-                    y0 = cy0
-                if x1 > cx1:
-                    x1 = cx1
-                if y1 > cy1:
-                    y1 = cy1
-                if x0 < 0:
-                    x0 = 0
-                if y0 < 0:
-                    y0 = 0
-                if x1 > (g.width as i32):
-                    x1 = g.width as i32
-                if y1 > (g.height as i32):
-                    y1 = g.height as i32
-                if x1 > x0 && y1 > y0:
-                    tx0 = (x0 as u32) >> 5
-                    ty0 = (y0 as u32) >> 5
-                    tx1 = ((x1 - 1) as u32) >> 5
-                    ty1 = ((y1 - 1) as u32) >> 5
-                    mut any_hit = false
-                    mut ty = ty0
-                    loop ty <= ty1:
-                        row_base = ty * g.cols
-                        mut tx = tx0
-                        loop tx <= tx1:
-                            tidx = row_base + tx
-                            w_idx = (tidx >> 6) as u64
-                            bit = (1 as u64) << ((tidx & 63) as u64)
-                            if (g.dirty_words[w_idx] & bit) != 0:
-                                g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
-                                any_hit = true
-                            tx += 1
-                        ty += 1
-                    if any_hit:
-                        g.prim_vis_idx.push(pi)
-                        g.prim_tile_boxes.push(
-                            (tx0 & 0xFF) | ((ty0 & 0xFF) << 8) | ((tx1 & 0xFF) << 16) | ((ty1 & 0xFF) << 24)
-                        )
+    # Pass 1: count primitives intersecting dirty tiles
+    pcount = prims.count as u32
+    mut pi: u32 = 0
+    loop pi < pcount:
+        px = prims.x[pi as u64]
+        py = prims.y[pi as u64]
+        pw = prims.w[pi as u64]
+        ph = prims.h[pi as u64]
+        cmin_x = prims.clip_min_x[pi as u64]
+        cmin_y = prims.clip_min_y[pi as u64]
+        cmax_x = prims.clip_max_x[pi as u64]
+        cmax_y = prims.clip_max_y[pi as u64]
+        if pw > 0.0 && ph > 0.0 && cmax_x > cmin_x && cmax_y > cmin_y:
+            mut x0 = px as i32
+            mut y0 = py as i32
+            mut x1 = (px + pw + 1.0) as i32
+            mut y1 = (py + ph + 1.0) as i32
+            cx0 = cmin_x as i32
+            cy0 = cmin_y as i32
+            cx1 = (cmax_x + 1.0) as i32
+            cy1 = (cmax_y + 1.0) as i32
+            if x0 < cx0:
+                x0 = cx0
+            if y0 < cy0:
+                y0 = cy0
+            if x1 > cx1:
+                x1 = cx1
+            if y1 > cy1:
+                y1 = cy1
+            if x0 < 0:
+                x0 = 0
+            if y0 < 0:
+                y0 = 0
+            if x1 > (g.width as i32):
+                x1 = g.width as i32
+            if y1 > (g.height as i32):
+                y1 = g.height as i32
+            if x1 > x0 && y1 > y0:
+                tx0 = (x0 as u32) >> 5
+                ty0 = (y0 as u32) >> 5
+                tx1 = ((x1 - 1) as u32) >> 5
+                ty1 = ((y1 - 1) as u32) >> 5
+                mut ty = ty0
+                loop ty <= ty1:
+                    row_base = ty * g.cols
+                    mut tx = tx0
+                    loop tx <= tx1:
+                        tidx = row_base + tx
+                        w_idx = (tidx >> 6) as u64
+                        bit = 1 as u64 << ((tidx & 63) as u64)
+                        if (g.dirty_words[w_idx] & bit) != 0:
+                            g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
+                        tx += 1
+                    ty += 1
         pi += 1
 
-fn tile_grid_scatter_cached(mut g: TileGrid):
+    # Prefix sum over dirty tiles
     mut total: u32 = 0
     mut di: u64 = 0
     loop di < g.dirty_list.len:
@@ -338,66 +265,64 @@ fn tile_grid_scatter_cached(mut g: TileGrid):
 
     g.tile_prims.resize(total as u64, 0)
 
-    vlen = g.prim_vis_idx.len
-    mut vi: u64 = 0
-    loop vi < vlen:
-        pi = g.prim_vis_idx[vi]
-        box_p = g.prim_tile_boxes[vi]
-        tx0 = box_p & 0xFF
-        ty0 = (box_p >> 8) & 0xFF
-        tx1 = (box_p >> 16) & 0xFF
-        ty1 = (box_p >> 24) & 0xFF
-        mut ty = ty0
-        loop ty <= ty1:
-            row_base = ty * g.cols
-            mut tx = tx0
-            loop tx <= tx1:
-                tidx = row_base + tx
-                w_idx = (tidx >> 6) as u64
-                bit = (1 as u64) << ((tidx & 63) as u64)
-                if (g.dirty_words[w_idx] & bit) != 0:
-                    dst = g.tile_counts[tidx as u64]
-                    g.tile_prims[dst as u64] = pi
-                    g.tile_counts[tidx as u64] = dst + 1
-                tx += 1
-            ty += 1
-        vi += 1
+    # Pass 2: scatter primitive indices into per-tile bins
+    pi = 0
+    loop pi < pcount:
+        px = prims.x[pi as u64]
+        py = prims.y[pi as u64]
+        pw = prims.w[pi as u64]
+        ph = prims.h[pi as u64]
+        cmin_x = prims.clip_min_x[pi as u64]
+        cmin_y = prims.clip_min_y[pi as u64]
+        cmax_x = prims.clip_max_x[pi as u64]
+        cmax_y = prims.clip_max_y[pi as u64]
+        if pw > 0.0 && ph > 0.0 && cmax_x > cmin_x && cmax_y > cmin_y:
+            mut x0 = px as i32
+            mut y0 = py as i32
+            mut x1 = (px + pw + 1.0) as i32
+            mut y1 = (py + ph + 1.0) as i32
+            cx0 = cmin_x as i32
+            cy0 = cmin_y as i32
+            cx1 = (cmax_x + 1.0) as i32
+            cy1 = (cmax_y + 1.0) as i32
+            if x0 < cx0:
+                x0 = cx0
+            if y0 < cy0:
+                y0 = cy0
+            if x1 > cx1:
+                x1 = cx1
+            if y1 > cy1:
+                y1 = cy1
+            if x0 < 0:
+                x0 = 0
+            if y0 < 0:
+                y0 = 0
+            if x1 > (g.width as i32):
+                x1 = g.width as i32
+            if y1 > (g.height as i32):
+                y1 = g.height as i32
+            if x1 > x0 && y1 > y0:
+                tx0 = (x0 as u32) >> 5
+                ty0 = (y0 as u32) >> 5
+                tx1 = ((x1 - 1) as u32) >> 5
+                ty1 = ((y1 - 1) as u32) >> 5
+                mut ty = ty0
+                loop ty <= ty1:
+                    row_base = ty * g.cols
+                    mut tx = tx0
+                    loop tx <= tx1:
+                        tidx = row_base + tx
+                        w_idx = (tidx >> 6) as u64
+                        bit = 1 as u64 << ((tidx & 63) as u64)
+                        if (g.dirty_words[w_idx] & bit) != 0:
+                            dst = g.tile_counts[tidx as u64]
+                            g.tile_prims[dst as u64] = pi
+                            g.tile_counts[tidx as u64] = dst + 1
+                        tx += 1
+                    ty += 1
+        pi += 1
 
-# Region-culled dirty binning: skips entire clean regions whose tile bounds do not intersect dirty tiles.
-fn tile_grid_bin_dirty_regions(
-    mut g: TileGrid,
-    prims: Table[UiPrim],
-    regions: Vec[RegionSlot],
-    anims: Vec[AnimSlot],
-):
-    if tile_grid_collect_dirty(mut g) == 0:
-        return
-    g.prim_vis_idx.clear()
-    g.prim_tile_boxes.clear()
-    rcount = regions.len
-    if rcount == 0:
-        tile_grid_count_range(mut g, prims, anims, 0, prims.count as u32)
-    else:
-        mut ri: u64 = 0
-        loop ri < rcount:
-            reg = regions[ri]
-            if reg.prim_count > 0 && reg.has_bounds != 0:
-                if tile_grid_any_dirty_in_rect(g, reg.min_tx, reg.min_ty, reg.max_tx, reg.max_ty):
-                    tile_grid_count_range(mut g, prims, anims, reg.prim_start, reg.prim_start + reg.prim_count)
-            ri += 1
-    tile_grid_scatter_cached(mut g)
-
-# Flat dirty binning (compatible with tests/benchmarks that do not pass regions or anims).
-fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
-    if tile_grid_collect_dirty(mut g) == 0:
-        return
-    g.prim_vis_idx.clear()
-    g.prim_tile_boxes.clear()
-    empty_anims = Vec[AnimSlot]()
-    tile_grid_count_range(mut g, prims, empty_anims, 0, prims.count as u32)
-    tile_grid_scatter_cached(mut g)
-
-# Bins interactive hit rects into contiguous per-tile SoA arrays for zero-indirection hit-testing.
+# Bins interactive hit rects into 32x32 tile lists for O(1)-tile mouse hit-testing.
 fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
     mut i: u64 = 0
     loop i < g.hit_counts.len:
@@ -406,22 +331,16 @@ fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
 
     hcount = hits.count as u32
     if hcount == 0 || g.num_tiles == 0:
-        g.hit_x0.clear()
-        g.hit_y0.clear()
-        g.hit_x1.clear()
-        g.hit_y1.clear()
-        g.hit_id.clear()
-        g.hit_region.clear()
+        g.hit_prims.clear()
         return
 
     mut hi: u32 = 0
     loop hi < hcount:
-        hu = hi as u64
-        hw = hits.w[hu]
-        hh = hits.h[hu]
+        hx = hits.x[hi as u64]
+        hy = hits.y[hi as u64]
+        hw = hits.w[hi as u64]
+        hh = hits.h[hi as u64]
         if hw > 0.0 && hh > 0.0:
-            hx = hits.x[hu]
-            hy = hits.y[hu]
             mut x0 = hx as i32
             mut y0 = hy as i32
             mut x1 = (hx + hw + 1.0) as i32
@@ -459,30 +378,19 @@ fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
         g.hit_counts[ti] = g.hit_offs[ti]
         ti += 1
 
-    tu = total as u64
-    g.hit_x0.resize(tu, 0.0)
-    g.hit_y0.resize(tu, 0.0)
-    g.hit_x1.resize(tu, 0.0)
-    g.hit_y1.resize(tu, 0.0)
-    g.hit_id.resize(tu, 0)
-    g.hit_region.resize(tu, 0)
+    g.hit_prims.resize(total as u64, 0)
 
     hi = 0
     loop hi < hcount:
-        hu = hi as u64
-        hw = hits.w[hu]
-        hh = hits.h[hu]
+        hx = hits.x[hi as u64]
+        hy = hits.y[hi as u64]
+        hw = hits.w[hi as u64]
+        hh = hits.h[hi as u64]
         if hw > 0.0 && hh > 0.0:
-            hx = hits.x[hu]
-            hy = hits.y[hu]
-            hx1 = hx + hw
-            hy1 = hy + hh
-            wid = hits.widget_id[hu]
-            rid = hits.region_id[hu]
             mut x0 = hx as i32
             mut y0 = hy as i32
-            mut x1 = (hx1 + 1.0) as i32
-            mut y1 = (hy1 + 1.0) as i32
+            mut x1 = (hx + hw + 1.0) as i32
+            mut y1 = (hy + hh + 1.0) as i32
             if x0 < 0:
                 x0 = 0
             if y0 < 0:
@@ -502,41 +410,35 @@ fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
                     mut tx = tx0
                     loop tx <= tx1:
                         tidx = (row_base + tx) as u64
-                        dst = g.hit_counts[tidx] as u64
-                        g.hit_x0[dst] = hx
-                        g.hit_y0[dst] = hy
-                        g.hit_x1[dst] = hx1
-                        g.hit_y1[dst] = hy1
-                        g.hit_id[dst] = wid
-                        g.hit_region[dst] = rid
-                        g.hit_counts[tidx] = (dst as u32) + 1
+                        dst = g.hit_counts[tidx]
+                        g.hit_prims[dst as u64] = hi
+                        g.hit_counts[tidx] = dst + 1
                         tx += 1
                     ty += 1
         hi += 1
 
-# Single-tile O(k) contiguous hit-test at (mx, my). Returns (widget_id, region_id).
-# Scans top-most z-order first with zero indirect gathers.
-fn tile_hit_test_full(g: TileGrid, mx: f32, my: f32) -> (u32, u32):
+# Single-tile O(k) hit-test at (mx, my). Returns top-most widget_id or 0 if none.
+fn tile_hit_test(g: TileGrid, hits: Table[HitRect], mx: f32, my: f32) -> u32:
     if mx < 0.0 || my < 0.0 || mx >= (g.width as f32) || my >= (g.height as f32):
-        return (0, 0)
+        return 0
     tx = (mx as u32) >> 5
     ty = (my as u32) >> 5
     tidx = (ty * g.cols + tx) as u64
     if tidx >= g.hit_offs.len:
-        return (0, 0)
+        return 0
     start = g.hit_offs[tidx]
     end = g.hit_counts[tidx]
     if start >= end:
-        return (0, 0)
-    mut bi = end
-    loop bi > start:
-        bi -= 1
-        bu = bi as u64
-        if mx >= g.hit_x0[bu] && mx < g.hit_x1[bu] && my >= g.hit_y0[bu] && my < g.hit_y1[bu]:
-            return (g.hit_id[bu], g.hit_region[bu])
-    return (0, 0)
-
-# Backwards-compatible wrapper returning only widget_id.
-fn tile_hit_test(g: TileGrid, _hits: Table[HitRect], mx: f32, my: f32) -> u32:
-    wid, _ = tile_hit_test_full(g, mx, my)
-    return wid
+        return 0
+    mut hit_id: u32 = 0
+    mut bi = start
+    loop bi < end:
+        hi = g.hit_prims[bi as u64] as u64
+        hx = hits.x[hi]
+        hy = hits.y[hi]
+        hw = hits.w[hi]
+        hh = hits.h[hi]
+        if mx >= hx && mx < hx + hw && my >= hy && my < hy + hh:
+            hit_id = hits.widget_id[hi]
+        bi += 1
+    return hit_id

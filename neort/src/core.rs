@@ -521,38 +521,6 @@ pub extern "C" fn rt_ui_dirty_mask_or(bits: u64) {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_dirty_mask_ptr() -> *mut u64 {
-    NEO_UI_DIRTY_MASK.as_ptr()
-}
-
-/// Returns the currently executing `@ui` region slot index, or `-1` outside `@ui`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_current_region() -> i64 {
-    UI_REGION_CACHE.with(|cell| unsafe {
-        (*cell.get())
-            .parent_stack
-            .last()
-            .copied()
-            .map(|i| i as i64)
-            .unwrap_or(-1)
-    })
-}
-
-/// Invalidates a specific `@ui` region slot (e.g. on hover transition) and marks its bit dirty
-/// so ancestor `@ui` regions also descend into it on the next frame.
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_region_mark_dirty(slot_idx: u32) {
-    let idx = slot_idx as usize;
-    UI_REGION_CACHE.with(|cell| unsafe {
-        let c = &mut *cell.get();
-        if idx < c.slots.len() {
-            c.slots[idx].valid = false;
-        }
-    });
-    NEO_UI_DIRTY_MASK.fetch_or(1u64 << (idx & 63), Ordering::Relaxed);
-}
-
 struct UiRegionEntry {
     fn_id: u32,
     state_id: u64,

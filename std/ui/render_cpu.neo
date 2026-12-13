@@ -45,17 +45,6 @@ fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim])
 # Rasterizes all dirty 32x32 tiles into `r.pixels` using single-threaded SIMD with RGB subpixel glyphs.
 # Returns the number of tiles rasterized (0 on idle frames).
 fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim], atlas: [u32]) -> u32:
-    empty_anims = Vec[AnimSlot]()
-    return cpu_render_dirty_tiles_full(mut r, g, prims, empty_anims, atlas)
-
-# Full single-threaded SIMD tile renderer with `AnimSlot` offsets/tints and RGB subpixel glyphs.
-fn cpu_render_dirty_tiles_full(
-    mut r: CpuRenderer,
-    g: TileGrid,
-    prims: Table[UiPrim],
-    anims: Vec[AnimSlot],
-    atlas: [u32],
-) -> u32:
     dirty_cnt = g.dirty_list.len
     if dirty_cnt == 0:
         return 0
@@ -67,7 +56,6 @@ fn cpu_render_dirty_tiles_full(
     mut out = r.pixels.as_mut_slice()
     mut tile = r.tile.as_mut_slice()
     debug_dmg = ui_debug_damage()
-    anim_len = anims.len
 
     mut di: u64 = 0
     loop di < dirty_cnt:
@@ -87,26 +75,20 @@ fn cpu_render_dirty_tiles_full(
         mut bi = start
         loop bi < end:
             pi = g.tile_prims[bi as u64] as u64
-            mut px = prims.x[pi]
-            mut py = prims.y[pi]
+            px = prims.x[pi]
+            py = prims.y[pi]
             pw = prims.w[pi]
             ph = prims.h[pi]
             cmin_x = prims.clip_min_x[pi]
             cmin_y = prims.clip_min_y[pi]
             cmax_x = prims.clip_max_x[pi]
             cmax_y = prims.clip_max_y[pi]
-            mut pcol = prims.color[pi]
+            pcol = prims.color[pi]
             pbcol = prims.border_color[pi]
             pbw = prims.border_w[pi]
             pradii = prims.radii_packed[pi]
             pmeta = prims.meta_packed[pi]
             pflags = prims.prim_flags[pi] as u32
-            aidx = prims.anim_idx[pi] as u64
-            if aidx != 0 && aidx < anim_len:
-                anim = anims[aidx]
-                px += anim.offset_x
-                py += anim.offset_y
-                pcol = tint_u32(pcol, anim.tint)
             is_glyph = (pflags & 8) != 0
 
             # Exact pixel-center clip bounds matching GPU: fx >= cmin_x && fx < cmax_x (fx = x + 0.5)
