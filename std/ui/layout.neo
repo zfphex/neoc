@@ -6,6 +6,7 @@
 use ui.schema
 use ui.tiles
 use ui.text
+use ui.font_atlas
 
 const LAYOUT_FLOW_DOWN: u32   = 0
 const LAYOUT_FLOW_RIGHT: u32  = 1
@@ -67,6 +68,7 @@ struct Ui:
     prev_w:       Vec[f32]
     prev_h:       Vec[f32]
     prev_color:   Vec[u32]
+    prev_meta:    Vec[u32]
     hits:         Table[HitRect]
     hovered_id:   u32
     hover_cursor: u32
@@ -95,6 +97,7 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         prev_w: Vec[f32](),
         prev_h: Vec[f32](),
         prev_color: Vec[u32](),
+        prev_meta: Vec[u32](),
         hits: Table[HitRect](),
         hovered_id: 0,
         hover_cursor: 0,
@@ -120,6 +123,7 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
     ui.prev_w.clear()
     ui.prev_h.clear()
     ui.prev_color.clear()
+    ui.prev_meta.clear()
     mut si: u64 = 0
     loop si < prev_cnt:
         ui.prev_x.push(ui.prims.x[si])
@@ -127,6 +131,7 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
         ui.prev_w.push(ui.prims.w[si])
         ui.prev_h.push(ui.prims.h[si])
         ui.prev_color.push(ui.prims.color[si])
+        ui.prev_meta.push(ui.prims.meta_packed[si])
         si += 1
 
     ui.prims.clear()
@@ -330,6 +335,7 @@ fn ui_end_frame(mut ui: Ui):
         nw = ui.prims.w[pi]
         nh = ui.prims.h[pi]
         nc = ui.prims.color[pi]
+        nm = ui.prims.meta_packed[pi]
         if pi >= prev_cnt:
             tile_grid_mark_rect(mut ui.tiles, nx, ny, nw, nh)
         else:
@@ -338,7 +344,8 @@ fn ui_end_frame(mut ui: Ui):
             ow = ui.prev_w[pi]
             oh = ui.prev_h[pi]
             oc = ui.prev_color[pi]
-            if nx != ox || ny != oy || nw != ow || nh != oh || nc != oc:
+            om = ui.prev_meta[pi]
+            if nx != ox || ny != oy || nw != ow || nh != oh || nc != oc || nm != om:
                 tile_grid_mark_rect(mut ui.tiles, ox, oy, ow, oh)
                 tile_grid_mark_rect(mut ui.tiles, nx, ny, nw, nh)
         pi += 1
@@ -508,3 +515,48 @@ fn ui_button(mut ui: Ui, w: f32, h: f32, bg: u32, hover_bg: u32, radius: f32) ->
     ))
     ui_advance_cursor(mut ui, w, h)
     return hovered && ui.mouse_click
+
+# Subpixel-AA text label widget backed by `UiFont`.
+fn ui_text(mut ui: Ui, mut f: UiFont, text: str, size_px: f32, color: u32):
+    top_idx = ui.stack.len - 1
+    mut lf = ui.stack[top_idx]
+    tw = ui_font_measure_width(f, text, size_px)
+    th = ui_font_line_height(f, size_px)
+    if ui.measuring:
+        if lf.dir == LAYOUT_FLOW_RIGHT:
+            lf.flex_fixed_sum += tw
+        else:
+            lf.flex_fixed_sum += th
+        lf.child_count += 1
+        ui.stack[top_idx] = lf
+        return
+    px = lf.cursor_x
+    py = lf.cursor_y
+    _ = ui_font_emit_text_prims(mut f, mut ui.prims, text, px, py, size_px, color)
+    ui_advance_cursor(mut ui, tw, th)
+
+# Rounded button with centered subpixel-AA text label.
+fn ui_button_label(
+    mut ui: Ui,
+    mut f: UiFont,
+    label: str,
+    size_px: f32,
+    w: f32,
+    h: f32,
+    bg: u32,
+    hover_bg: u32,
+    text_col: u32,
+    radius: f32,
+) -> bool:
+    top_idx = ui.stack.len - 1
+    lf = ui.stack[top_idx]
+    px = lf.cursor_x
+    py = lf.cursor_y
+    clicked = ui_button(mut ui, w, h, bg, hover_bg, radius)
+    if !ui.measuring:
+        tw = ui_font_measure_width(f, label, size_px)
+        th = ui_font_line_height(f, size_px)
+        tx = px + (w - tw) * 0.5
+        ty = py + (h - th) * 0.5
+        _ = ui_font_emit_text_prims(mut f, mut ui.prims, label, tx, ty, size_px, text_col)
+    return clicked

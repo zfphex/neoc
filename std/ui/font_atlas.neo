@@ -1,0 +1,600 @@
+# Subpixel-AA TrueType Glyph Atlas for `std/ui` (`std/ui/font_atlas.neo`)
+# Analytic signed-area scanline coverage + 5-tap energy-conserving ClearType FIR filter
+# packed into a shared 512x512 `0x00RRGGBB` shelf atlas used identically by CPU and GPU.
+
+use font
+use ui.schema
+
+const UI_ATLAS_W: i32 = 512
+const UI_ATLAS_H: i32 = 512
+const UI_ATLAS_PIXELS: i32 = 262144
+
+const UI_GLYPH_CACHE_CAP: i32 = 4096
+const UI_GLYPH_CACHE_MAX: i32 = 2800
+const UI_GLYPH_CACHE_MASK: u64 = 4095
+
+const UI_SUBPIXEL_PHASES: i32 = 3
+const UI_SUBPIXEL_PAD: i32 = 2
+
+const UI_FIR_W0: f32 = 0.36
+const UI_FIR_W1: f32 = 0.24
+const UI_FIR_W2: f32 = 0.08
+
+struct UiAtlasGlyph:
+    atlas_x:   i32 = 0
+    atlas_y:   i32 = 0
+    width:     i32 = 0
+    height:    i32 = 0
+    bearing_x: i32 = 0
+    bearing_y: i32 = 0
+    advance:   f32 = 0.0
+
+struct UiFont:
+    font:       Font
+    metrics:    FontMetrics
+    ascii_gid:  Vec[u32]
+    ascii_adv:  Vec[i32]
+    ascii_kern: Vec[i32]
+    has_kern:   bool
+    # Shared 512x512 RGB subpixel coverage atlas (`0x00RRGGBB` per texel, 1 MB)
+    atlas:      Vec[u32]
+    atlas_x:    i32
+    atlas_y:    i32
+    shelf_h:    i32
+    atlas_gen:  u32
+    glyphs:     Table[UiAtlasGlyph]
+    cache_keys: Vec[u64]
+    cache_vals: Vec[i32]
+    # Reusable SoA rasterizer scratch buffers (zero steady-state allocs)
+    q_x0:       Vec[f32]
+    q_y0:       Vec[f32]
+    q_cx:       Vec[f32]
+    q_cy:       Vec[f32]
+    q_x1:       Vec[f32]
+    q_y1:       Vec[f32]
+    q_segs:     Vec[i32]
+    e_ax:       Vec[f32]
+    e_ay:       Vec[f32]
+    e_bx:       Vec[f32]
+    e_by:       Vec[f32]
+    deltas:     Vec[f32]
+    cov_raw:    Vec[f32]
+    cov_fir:    Vec[f32]
+    contrast:   f32
+
+@inline
+fn ui_floor_i32(x: f32) -> i32:
+    i = x as i32
+    return select((i as f32) > x, i - 1, i)
+
+@inline
+fn ui_ceil_i32(x: f32) -> i32:
+    i = x as i32
+    return select((i as f32) < x, i + 1, i)
+
+fn ui_font_new(f: Font) -> UiFont:
+    m = font_metrics(f)
+
+    mut ascii_gid = Vec[u32]()
+    mut ascii_adv = Vec[i32]()
+    loop i in 0..128:
+        ascii_gid.push(0)
+        ascii_adv.push(0)
+    has_kern = font_fill_ascii_gids(f, ascii_gid.as_mut_slice())
+    loop i in 0..128:
+        gid = ascii_gid[i]
+        if gid != 0 || i == 32:
+            gm = font_glyph_metrics(f, gid)
+            ascii_adv[i] = gm.advance
+
+    mut ascii_kern = Vec[i32]()
+    if has_kern:
+        ascii_kern.resize(16384, 0)
+        _ = font_fill_ascii_kern(f, ascii_gid.as_slice(), ascii_kern.as_mut_slice())
+
+    mut atlas = Vec[u32]()
+    atlas.resize(UI_ATLAS_PIXELS as u64, 0)
+
+    mut ckeys = Vec[u64]()
+    mut cvals = Vec[i32]()
+    ckeys.resize(UI_GLYPH_CACHE_CAP as u64, 0)
+    cvals.resize(UI_GLYPH_CACHE_CAP as u64, -1)
+
+    mut q_x0 = Vec[f32]()
+    mut q_y0 = Vec[f32]()
+    mut q_cx = Vec[f32]()
+    mut q_cy = Vec[f32]()
+    mut q_x1 = Vec[f32]()
+    mut q_y1 = Vec[f32]()
+    mut q_segs = Vec[i32]()
+    q_x0.resize(256, 0.0)
+    q_y0.resize(256, 0.0)
+    q_cx.resize(256, 0.0)
+    q_cy.resize(256, 0.0)
+    q_x1.resize(256, 0.0)
+    q_y1.resize(256, 0.0)
+    q_segs.resize(256, 0)
+
+    return UiFont(
+        font: f,
+        metrics: m,
+        ascii_gid: ascii_gid,
+        ascii_adv: ascii_adv,
+        ascii_kern: ascii_kern,
+        has_kern: has_kern,
+        atlas: atlas,
+        atlas_x: 1,
+        atlas_y: 1,
+        shelf_h: 0,
+        atlas_gen: 1,
+        glyphs: Table[UiAtlasGlyph](),
+        cache_keys: ckeys,
+        cache_vals: cvals,
+        q_x0: q_x0,
+        q_y0: q_y0,
+        q_cx: q_cx,
+        q_cy: q_cy,
+        q_x1: q_x1,
+        q_y1: q_y1,
+        q_segs: q_segs,
+        e_ax: Vec[f32](),
+        e_ay: Vec[f32](),
+        e_bx: Vec[f32](),
+        e_by: Vec[f32](),
+        deltas: Vec[f32](),
+        cov_raw: Vec[f32](),
+        cov_fir: Vec[f32](),
+        contrast: 0.18,
+    )
+
+fn ui_font_load_system() -> UiFont:
+    paths: [str, 10] = [
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/consola.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Geneva.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ]
+    loop path in paths:
+        f = font_load(path)
+        if font_is_valid(f):
+            gid_a = font_glyph_id(f, 65)
+            gm = font_glyph_metrics(f, gid_a)
+            if gm.has_outline:
+                return ui_font_new(f)
+            font_destroy(f)
+    return ui_font_new(Font(handle: 0))
+
+fn ui_font_destroy(mut uf: UiFont):
+    if font_is_valid(uf.font):
+        font_destroy(uf.font)
+        uf.font = Font(handle: 0)
+
+fn ui_font_reset_atlas(mut r: UiFont):
+    mut at = r.atlas.as_mut_slice()
+    simd loop i in (0 as i32)..UI_ATLAS_PIXELS:
+        at[i] = 0
+    mut ck = r.cache_keys.as_mut_slice()
+    mut cv = r.cache_vals.as_mut_slice()
+    simd loop i in (0 as i32)..UI_GLYPH_CACHE_CAP:
+        ck[i] = 0
+        cv[i] = -1
+    r.glyphs.clear()
+    r.atlas_x = 1
+    r.atlas_y = 1
+    r.shelf_h = 0
+    r.atlas_gen += 1
+
+@inline
+fn ui_font_line_height(r: UiFont, px_size: f32) -> f32:
+    scale = px_size / (r.metrics.units_per_em as f32)
+    return ((r.metrics.ascender - r.metrics.descender + r.metrics.line_gap) as f32) * scale
+
+@inline
+fn ui_font_ascender(r: UiFont, px_size: f32) -> f32:
+    scale = px_size / (r.metrics.units_per_em as f32)
+    return (r.metrics.ascender as f32) * scale
+
+fn ui_font_measure_width(r: UiFont, text: str, px_size: f32) -> f32:
+    if !font_is_valid(r.font) || text.len == 0:
+        return (text.len as f32) * (px_size * 0.6)
+    scale = px_size / (r.metrics.units_per_em as f32)
+    mut pen_x: f32 = 0.0
+    mut prev_ascii: i32 = -1
+    tlen = text.len as i32
+    mut i: i32 = 0
+    loop i < tlen:
+        b = text[i] as i32
+        if b < 128:
+            if prev_ascii >= 0 && r.has_kern:
+                pen_x += (r.ascii_kern[prev_ascii * 128 + b] as f32) * scale
+            pen_x += (r.ascii_adv[b] as f32) * scale
+            prev_ascii = b
+        else:
+            prev_ascii = -1
+        i += 1
+    return pen_x
+
+@inline
+fn ui_glyph_key(gid: u32, size_q: u32, phase: i32) -> u64:
+    return 1 | ((gid as u64) << 1) | ((size_q as u64) << 20) | ((phase as u64) << 44)
+
+fn ui_glyph_cache_lookup(r: UiFont, key: u64) -> i32:
+    mut slot = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 52) & UI_GLYPH_CACHE_MASK
+    loop step in 0..UI_GLYPH_CACHE_CAP:
+        k = r.cache_keys[slot as u64]
+        if k == key:
+            return r.cache_vals[slot as u64]
+        if k == 0:
+            return -1
+        slot = (slot + 1) & UI_GLYPH_CACHE_MASK
+    return -1
+
+fn ui_glyph_cache_insert(mut r: UiFont, key: u64, val: i32):
+    mut slot = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 52) & UI_GLYPH_CACHE_MASK
+    loop step in 0..UI_GLYPH_CACHE_CAP:
+        k = r.cache_keys[slot as u64]
+        if k == 0 || k == key:
+            r.cache_keys[slot as u64] = key
+            r.cache_vals[slot as u64] = val
+            return
+        slot = (slot + 1) & UI_GLYPH_CACHE_MASK
+
+fn ui_font_rasterize_glyph(mut r: UiFont, gid: u32, px_size: f32, size_q: u32, phase: i32) -> i32:
+    key = ui_glyph_key(gid, size_q, phase)
+    existing = ui_glyph_cache_lookup(r, key)
+    if existing >= 0:
+        return existing
+
+    if (r.glyphs.count as i32) >= UI_GLYPH_CACHE_MAX:
+        ui_font_reset_atlas(mut r)
+
+    gm = font_glyph_metrics(r.font, gid)
+    scale = px_size / (r.metrics.units_per_em as f32)
+    adv_px = (gm.advance as f32) * scale
+
+    if !gm.has_outline:
+        idx = r.glyphs.push(UiAtlasGlyph(
+            atlas_x: 0, atlas_y: 0, width: 0, height: 0,
+            bearing_x: 0, bearing_y: 0, advance: adv_px,
+        )) as i32
+        ui_glyph_cache_insert(mut r, key, idx)
+        return idx
+
+    phase_px = (phase as f32) / (UI_SUBPIXEL_PHASES as f32)
+    fx0 = (gm.x0 as f32) * scale + phase_px
+    fx1 = (gm.x1 as f32) * scale + phase_px
+    fy0 = -(gm.y1 as f32) * scale
+    fy1 = -(gm.y0 as f32) * scale
+
+    ix0 = ui_floor_i32(fx0) - 1
+    ix1 = ui_ceil_i32(fx1) + 1
+    iy0 = ui_floor_i32(fy0)
+    iy1 = ui_ceil_i32(fy1)
+
+    gw = ix1 - ix0
+    gh = iy1 - iy0
+    if gw <= 0 || gh <= 0 || gw >= UI_ATLAS_W - 2 || gh >= UI_ATLAS_H - 2:
+        idx = r.glyphs.push(UiAtlasGlyph(
+            atlas_x: 0, atlas_y: 0, width: 0, height: 0,
+            bearing_x: ix0, bearing_y: iy0, advance: adv_px,
+        )) as i32
+        ui_glyph_cache_insert(mut r, key, idx)
+        return idx
+
+    mut cap = r.q_x0.len as i32
+    mut q_count = font_glyph_outline(
+        r.font, gid,
+        r.q_x0.as_mut_slice(), r.q_y0.as_mut_slice(),
+        r.q_cx.as_mut_slice(), r.q_cy.as_mut_slice(),
+        r.q_x1.as_mut_slice(), r.q_y1.as_mut_slice(),
+        cap,
+    )
+    if q_count < 0:
+        need = (-q_count) as u64
+        r.q_x0.resize(need, 0.0)
+        r.q_y0.resize(need, 0.0)
+        r.q_cx.resize(need, 0.0)
+        r.q_cy.resize(need, 0.0)
+        r.q_x1.resize(need, 0.0)
+        r.q_y1.resize(need, 0.0)
+        r.q_segs.resize(need, 0)
+        q_count = font_glyph_outline(
+            r.font, gid,
+            r.q_x0.as_mut_slice(), r.q_y0.as_mut_slice(),
+            r.q_cx.as_mut_slice(), r.q_cy.as_mut_slice(),
+            r.q_x1.as_mut_slice(), r.q_y1.as_mut_slice(),
+            need as i32,
+        )
+
+    if q_count <= 0:
+        idx = r.glyphs.push(UiAtlasGlyph(
+            atlas_x: 0, atlas_y: 0, width: 0, height: 0,
+            bearing_x: ix0, bearing_y: iy0, advance: adv_px,
+        )) as i32
+        ui_glyph_cache_insert(mut r, key, idx)
+        return idx
+
+    # 1. Transform curves into 3x horizontal subpixel space via SIMD
+    sx = scale * 3.0
+    sy = -scale
+    ox = (phase_px - (ix0 as f32)) * 3.0
+    oy = -(iy0 as f32)
+    if true:
+        mut qx0_s = r.q_x0.as_mut_slice()
+        mut qy0_s = r.q_y0.as_mut_slice()
+        mut qcx_s = r.q_cx.as_mut_slice()
+        mut qcy_s = r.q_cy.as_mut_slice()
+        mut qx1_s = r.q_x1.as_mut_slice()
+        mut qy1_s = r.q_y1.as_mut_slice()
+        simd loop i in (0 as i32)..q_count:
+            qx0_s[i] = fma(qx0_s[i], sx, ox)
+            qcx_s[i] = fma(qcx_s[i], sx, ox)
+            qx1_s[i] = fma(qx1_s[i], sx, ox)
+            qy0_s[i] = fma(qy0_s[i], sy, oy)
+            qcy_s[i] = fma(qcy_s[i], sy, oy)
+            qy1_s[i] = fma(qy1_s[i], sy, oy)
+
+    # 2. Wang subdivision + SIMD quadratic flattening
+    if (r.q_segs.len as i32) < q_count:
+        r.q_segs.resize(q_count as u64, 0)
+    mut total_edges: i32 = 0
+    loop q in 0..q_count:
+        ddx = abs(r.q_x0[q] - 2.0 * r.q_cx[q] + r.q_x1[q])
+        ddy = abs(r.q_y0[q] - 2.0 * r.q_cy[q] + r.q_y1[q])
+        dev = max(ddx, ddy)
+        mut segs: i32 = 1
+        if dev > 0.25:
+            segs = ui_ceil_i32(sqrt(dev * 2.0))
+            if segs < 1:
+                segs = 1
+            if segs > 16:
+                segs = 16
+        r.q_segs[q] = segs
+        total_edges += segs
+
+    need_e = (total_edges + 4) as u64
+    if r.e_ax.len < need_e:
+        r.e_ax.resize(need_e, 0.0)
+        r.e_ay.resize(need_e, 0.0)
+        r.e_bx.resize(need_e, 0.0)
+        r.e_by.resize(need_e, 0.0)
+
+    if true:
+        mut eax_s = r.e_ax.as_mut_slice()
+        mut eay_s = r.e_ay.as_mut_slice()
+        mut ebx_s = r.e_bx.as_mut_slice()
+        mut eby_s = r.e_by.as_mut_slice()
+        mut edge_off: i32 = 0
+        loop q in 0..q_count:
+            segs = r.q_segs[q]
+            p0x = r.q_x0[q]
+            p0y = r.q_y0[q]
+            cpx = r.q_cx[q]
+            cpy = r.q_cy[q]
+            p1x = r.q_x1[q]
+            p1y = r.q_y1[q]
+            if segs == 1:
+                eax_s[edge_off] = p0x
+                eay_s[edge_off] = p0y
+                ebx_s[edge_off] = p1x
+                eby_s[edge_off] = p1y
+            else:
+                inv_n = 1.0 / (segs as f32)
+                ax_c = p0x - 2.0 * cpx + p1x
+                bx_c = 2.0 * (cpx - p0x)
+                ay_c = p0y - 2.0 * cpy + p1y
+                by_c = 2.0 * (cpy - p0y)
+                simd loop k in (0 as i32)..segs:
+                    t0 = (k as f32) * inv_n
+                    t1 = ((k + 1) as f32) * inv_n
+                    eax_s[edge_off + k] = fma(t0, fma(t0, ax_c, bx_c), p0x)
+                    eay_s[edge_off + k] = fma(t0, fma(t0, ay_c, by_c), p0y)
+                    ebx_s[edge_off + k] = fma(t1, fma(t1, ax_c, bx_c), p0x)
+                    eby_s[edge_off + k] = fma(t1, fma(t1, ay_c, by_c), p0y)
+            edge_off += segs
+
+    # 3. Analytic signed-area scanline accumulation
+    sub_w = gw * 3
+    row_stride = ((sub_w + UI_SUBPIXEL_PAD * 2 + 4) + 3) & (~3)
+    buf_len = gh * row_stride
+    if (r.deltas.len as i32) < buf_len:
+        r.deltas.resize(buf_len as u64, 0.0)
+    if (r.cov_raw.len as i32) < row_stride:
+        r.cov_raw.resize(row_stride as u64, 0.0)
+        r.cov_fir.resize(row_stride as u64, 0.0)
+    if true:
+        mut del_s = r.deltas.as_mut_slice()
+        simd loop i in (0 as i32)..buf_len:
+            del_s[i] = 0.0
+
+    loop e in 0..total_edges:
+        mut x0 = r.e_ax[e]
+        mut y0 = r.e_ay[e]
+        mut x1 = r.e_bx[e]
+        mut y1 = r.e_by[e]
+        if y0 == y1:
+            continue
+        mut dir: f32 = 1.0
+        if y1 < y0:
+            dir = -1.0
+            tx = x0
+            ty = y0
+            x0 = x1
+            y0 = y1
+            x1 = tx
+            y1 = ty
+
+        mut row0 = ui_floor_i32(y0)
+        mut row1 = ui_floor_i32(y1)
+        if row1 < 0 || row0 >= gh:
+            continue
+        if row0 < 0:
+            row0 = 0
+        if row1 >= gh:
+            row1 = gh - 1
+
+        dx_dy = (x1 - x0) / (y1 - y0)
+        loop row in row0..(row1 + 1):
+            rf = row as f32
+            sy0 = select(y0 > rf, y0, rf)
+            sy1 = select(y1 < rf + 1.0, y1, rf + 1.0)
+            dy = sy1 - sy0
+            if dy <= 0.0:
+                continue
+            sdy = dy * dir
+            ex0 = x0 + (sy0 - y0) * dx_dy
+            ex1 = x0 + (sy1 - y0) * dx_dy
+            lx = select(ex0 < ex1, ex0, ex1)
+            rx = select(ex0 > ex1, ex0, ex1)
+            c0 = ui_floor_i32(lx)
+            c1 = ui_floor_i32(rx)
+            r_base = row * row_stride + UI_SUBPIXEL_PAD
+
+            if c0 == c1:
+                xm = 0.5 * (lx + rx)
+                if c0 < 0:
+                    r.deltas[r_base] = r.deltas[r_base] + sdy
+                else if c0 < sub_w:
+                    area = (1.0 - (xm - (c0 as f32))) * sdy
+                    r.deltas[r_base + c0] = r.deltas[r_base + c0] + area
+                    r.deltas[r_base + c0 + 1] = r.deltas[r_base + c0 + 1] + (sdy - area)
+            else:
+                inv_span = 1.0 / (rx - lx)
+                loop c in c0..(c1 + 1):
+                    cf = c as f32
+                    cx0 = select(lx > cf, lx, cf)
+                    cx1 = select(rx < cf + 1.0, rx, cf + 1.0)
+                    sub_sdy = sdy * ((cx1 - cx0) * inv_span)
+                    if c < 0:
+                        r.deltas[r_base] = r.deltas[r_base] + sub_sdy
+                    else if c < sub_w:
+                        xm = 0.5 * (cx0 + cx1)
+                        area = (1.0 - (xm - cf)) * sub_sdy
+                        r.deltas[r_base + c] = r.deltas[r_base + c] + area
+                        r.deltas[r_base + c + 1] = r.deltas[r_base + c + 1] + (sub_sdy - area)
+
+    # 4. Allocate shelf space in 512x512 atlas
+    if r.atlas_x + gw + 1 >= UI_ATLAS_W:
+        r.atlas_x = 1
+        r.atlas_y += r.shelf_h + 1
+        r.shelf_h = 0
+    if r.atlas_y + gh + 1 >= UI_ATLAS_H:
+        ui_font_reset_atlas(mut r)
+
+    ax = r.atlas_x
+    ay = r.atlas_y
+    r.atlas_x += gw + 1
+    if gh > r.shelf_h:
+        r.shelf_h = gh
+
+    # 5. Prefix sum -> SIMD clamp -> 5-tap ClearType FIR -> pack 0x00RRGGBB into atlas
+    r.cov_raw[0] = 0.0
+    r.cov_raw[1] = 0.0
+    r.cov_raw[UI_SUBPIXEL_PAD + sub_w] = 0.0
+    r.cov_raw[UI_SUBPIXEL_PAD + sub_w + 1] = 0.0
+    w0 = UI_FIR_W0
+    w1 = UI_FIR_W1
+    w2 = UI_FIR_W2
+    c_boost = r.contrast
+    loop row in 0..gh:
+        d_base = row * row_stride + UI_SUBPIXEL_PAD
+        mut acc: f32 = 0.0
+        loop sx_i in 0..sub_w:
+            acc += r.deltas[d_base + sx_i]
+            r.cov_raw[UI_SUBPIXEL_PAD + sx_i] = abs(acc).clamp(0.0, 1.0)
+        raw_s = r.cov_raw.as_slice()
+        mut fir_s = r.cov_fir.as_mut_slice()
+        m2 = UI_SUBPIXEL_PAD - 2
+        m1 = UI_SUBPIXEL_PAD - 1
+        p1 = UI_SUBPIXEL_PAD + 1
+        p2 = UI_SUBPIXEL_PAD + 2
+        simd loop i in (0 as i32)..sub_w:
+            c0 = raw_s[UI_SUBPIXEL_PAD + i]
+            c1 = raw_s[m1 + i] + raw_s[p1 + i]
+            c2 = raw_s[m2 + i] + raw_s[p2 + i]
+            fir_s[UI_SUBPIXEL_PAD + i] = fma(c2, w2, fma(c1, w1, c0 * w0)).clamp(0.0, 1.0)
+
+        dst_base = (ay + row) * UI_ATLAS_W + ax
+        loop px in 0..gw:
+            s_i = UI_SUBPIXEL_PAD + px * 3
+            r0 = r.cov_fir[s_i]
+            g0 = r.cov_fir[s_i + 1]
+            b0 = r.cov_fir[s_i + 2]
+            cr_u = (fma(c_boost, r0 * (1.0 - r0), r0).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+            cg_u = (fma(c_boost, g0 * (1.0 - g0), g0).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+            cb_u = (fma(c_boost, b0 * (1.0 - b0), b0).clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+            r.atlas[dst_base + px] = (cr_u << 16) | (cg_u << 8) | cb_u
+
+    idx = r.glyphs.push(UiAtlasGlyph(
+        atlas_x: ax, atlas_y: ay,
+        width: gw, height: gh,
+        bearing_x: ix0, bearing_y: iy0,
+        advance: adv_px,
+    )) as i32
+    ui_glyph_cache_insert(mut r, key, idx)
+    r.atlas_gen += 1
+    return idx
+
+# Emits `PrimFlags.Glyph` `UiPrim` rows into `prims` for `text` at top-left `(x, y)`.
+# Returns total horizontal advance width in pixels.
+fn ui_font_emit_text_prims(
+    mut f: UiFont,
+    mut prims: Table[UiPrim],
+    text: str,
+    x: f32,
+    y: f32,
+    px_size: f32,
+    color: u32,
+) -> f32:
+    if !font_is_valid(f.font) || text.len == 0:
+        return 0.0
+    scale = px_size / (f.metrics.units_per_em as f32)
+    size_q = (px_size * 4.0 + 0.5) as u32
+    base_y = y + ui_font_ascender(f, px_size)
+    mut pen_x = x
+    mut prev_ascii: i32 = -1
+    tlen = text.len as i32
+    mut i: i32 = 0
+    loop i < tlen:
+        b = text[i] as i32
+        if b < 128:
+            if prev_ascii >= 0 && f.has_kern:
+                pen_x += (f.ascii_kern[prev_ascii * 128 + b] as f32) * scale
+            gid = f.ascii_gid[b]
+            ix = ui_floor_i32(pen_x)
+            frac = pen_x - (ix as f32)
+            mut phase = (frac * (UI_SUBPIXEL_PHASES as f32)) as i32
+            if phase >= UI_SUBPIXEL_PHASES:
+                phase = UI_SUBPIXEL_PHASES - 1
+            if phase < 0:
+                phase = 0
+            g_idx = ui_font_rasterize_glyph(mut f, gid, px_size, size_q, phase)
+            gw = f.glyphs.width[g_idx as u64]
+            gh = f.glyphs.height[g_idx as u64]
+            if gw > 0 && gh > 0:
+                ax = f.glyphs.atlas_x[g_idx as u64] as u32
+                ay = f.glyphs.atlas_y[g_idx as u64] as u32
+                gx = (ix + f.glyphs.bearing_x[g_idx as u64]) as f32
+                gy = (ui_floor_i32(base_y) + f.glyphs.bearing_y[g_idx as u64]) as f32
+                prims.push(UiPrim(
+                    x: gx,
+                    y: gy,
+                    w: gw as f32,
+                    h: gh as f32,
+                    color: color,
+                    meta_packed: (ax & 0xFFFF) | ((ay & 0xFFFF) << 16),
+                    prim_flags: PrimFlags.Glyph,
+                    ..default
+                ))
+            pen_x += f.glyphs.advance[g_idx as u64]
+            prev_ascii = b
+        else:
+            prev_ascii = -1
+        i += 1
+    return pen_x - x

@@ -1,10 +1,12 @@
-# Interactive Single-Threaded SIMD + Native GPU UI Demo (Milestones 1 + 2 + 3)
+# Interactive Single-Threaded SIMD + Native GPU UI Demo with Subpixel-AA Text
 # Press SPACE or click the bottom button to toggle live between CPU SIMD and GPU Compute.
+# Run with `--ui-debug-damage` to see the per-tile redraw heat map.
 
 use window
 use gpu
 use ui.schema
 use ui.tiles
+use ui.font_atlas
 use ui.layout
 use ui.render_cpu
 use ui.render_gpu
@@ -18,14 +20,14 @@ struct HudState:
     max_hp:  i32  = 10
     use_gpu: bool = true
 
-@ui
-fn draw_hud(mut ui: Ui, mut state: HudState, w: u32, h: u32, hovered_id: u32, mclick: bool):
-    _ = w
-    _ = h
-    _ = hovered_id
-    _ = mclick
+fn draw_hud(mut ui: Ui, mut f: UiFont, mut state: HudState):
     with ui.center():
-        with ui.flow_down(18.0, 24.0):
+        with ui.flow_down(16.0, 24.0):
+            # Zero-allocation formatted header via `ui.frame_arena`
+            with mut ui.frame_arena:
+                hp_label = ui.frame_arena.format("Player Health: % / %", state.hp, state.max_hp)
+                ui_text(mut ui, mut f, hp_label, 22.0, UI_WHITE)
+
             # Status bar panel: 10 segmented HP pips
             with ui.flow_right(6.0, 0.0):
                 mut i: i32 = 0
@@ -39,24 +41,26 @@ fn draw_hud(mut ui: Ui, mut state: HudState, w: u32, h: u32, hovered_id: u32, mc
                     ui_badge(mut ui, 28.0, 22.0, pip_col, UI_WHITE, 1.0, 5.0)
                     i += 1
 
-            # Action buttons row: Damage (-), Heal (+), Reset
+            # Action buttons row with centered subpixel-AA text labels
             with ui.flow_right(12.0, 0.0):
-                if ui_button(mut ui, 102.0, 42.0, UI_RED, 0xFFFF5252, 8.0):
+                if ui_button_label(mut ui, mut f, "Damage -", 16.0, 102.0, 42.0, UI_RED, 0xFFFF5252, UI_WHITE, 8.0):
                     if state.hp > 0:
                         state.hp -= 1
-                if ui_button(mut ui, 102.0, 42.0, UI_GREEN, 0xFF66BB6A, 8.0):
+                if ui_button_label(mut ui, mut f, "Heal +", 16.0, 102.0, 42.0, UI_GREEN, 0xFF66BB6A, UI_WHITE, 8.0):
                     if state.hp < state.max_hp:
                         state.hp += 1
-                if ui_button(mut ui, 102.0, 42.0, UI_BLUE, 0xFF42A5F5, 8.0):
+                if ui_button_label(mut ui, mut f, "Reset", 16.0, 102.0, 42.0, UI_BLUE, 0xFF42A5F5, UI_WHITE, 8.0):
                     state.hp = 6
 
             # Backend toggle button: Purple = GPU Compute, Orange = CPU SIMD
             mut mode_bg: u32 = UI_ORANGE
             mut mode_hover: u32 = 0xFFF97316
+            mut mode_label = "Renderer: CPU SIMD (Click or Space)"
             if state.use_gpu:
                 mode_bg = UI_PURPLE
                 mode_hover = 0xFF8B5CF6
-            if ui_button(mut ui, 330.0, 38.0, mode_bg, mode_hover, 8.0):
+                mode_label = "Renderer: GPU Compute (Click or Space)"
+            if ui_button_label(mut ui, mut f, mode_label, 15.0, 330.0, 40.0, mode_bg, mode_hover, UI_WHITE, 8.0):
                 state.use_gpu = !state.use_gpu
                 if state.use_gpu:
                     print("Renderer: GPU (@gpu(compute, 8, 8, 1))")
@@ -72,22 +76,25 @@ fn main() -> i32:
     init_h = win.scaled_height() as u32
     surf = g.surface_create(win.native_handle(), init_w, init_h)
     mut ui = ui_new(init_w, init_h, 1.0)
+    mut font_atlas = ui_font_load_system()
     mut cpu = cpu_renderer_new(init_w, init_h, UI_DARK_BG)
     mut gpu_r = gpu_renderer_new(mut g, init_w, init_h, UI_DARK_BG)
     mut state = HudState(hp: 6, max_hp: 10, use_gpu: true)
     mut first_frame = true
+    mut need_redraw = true
     mut prev_w: u32 = 0
     mut prev_h: u32 = 0
+    mut prev_use_gpu = state.use_gpu
 
     print("Renderer: GPU (@gpu(compute, 8, 8, 1)) - press Space or click bottom bar to toggle")
 
     loop win.is_open():
-        win.poll_events()
-        if !win.is_open() || win.is_escape_pressed():
+        fi = win.poll_frame()
+        if fi.open == 0 || win.is_escape_pressed():
             break
 
-        sw = win.scaled_width()
-        sh = win.scaled_height()
+        sw = fi.scaled_w
+        sh = fi.scaled_h
         if sw <= 0 || sh <= 0:
             win.wait_for_event()
             continue
@@ -104,42 +111,68 @@ fn main() -> i32:
         w_u32 = sw as u32
         h_u32 = sh as u32
         resized = w_u32 != prev_w || h_u32 != prev_h
-        scale = win.scale_factor() as f32
-        mx = (win.mouse_x() as f32) * scale
-        my = (win.mouse_y() as f32) * scale
-        mdown = win.is_mouse_down(MouseButton.Left)
-        mclick = win.is_mouse_pressed(MouseButton.Left)
+        mut sc_i = fi.scale
+        if sc_i < 1:
+            sc_i = 1
+        scale = sc_i as f32
+        mx = (fi.mouse_x as f32) * scale
+        my = (fi.mouse_y as f32) * scale
+        mdown = (fi.mouse_down & 1) != 0
+        mclick = (fi.mouse_pressed & 1) != 0
 
-        if !first_frame && !resized && !toggled && ui_idle_check(mut ui, mx, my, mclick):
+        if !first_frame && !resized && !toggled && !need_redraw && !mclick && ui_idle_check(mut ui, mx, my, mclick):
             win.wait_for_event()
             continue
 
         full_redraw = first_frame || resized || toggled
         first_frame = false
+        need_redraw = false
         prev_w = w_u32
         prev_h = h_u32
+
+        hp_before = state.hp
+        gpu_before = state.use_gpu
 
         ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, mclick)
         if full_redraw:
             tile_grid_mark_all_dirty(mut ui.tiles)
 
-        draw_hud(mut ui, mut state, w_u32, h_u32, ui.hovered_id, mclick)
+        draw_hud(mut ui, mut font_atlas, mut state)
 
+        # If a button click mutated state or toggled CPU/GPU, re-emit immediately so the
+        # screen reflects the new HP/mode on this very click without waiting for another event.
+        if state.hp != hp_before || state.use_gpu != gpu_before:
+            switched_backend = state.use_gpu != prev_use_gpu
+            ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, false)
+            if full_redraw || switched_backend:
+                tile_grid_mark_all_dirty(mut ui.tiles)
+            draw_hud(mut ui, mut font_atlas, mut state)
+        else if state.use_gpu != prev_use_gpu:
+            tile_grid_mark_all_dirty(mut ui.tiles)
+
+        prev_use_gpu = state.use_gpu
         ui_end_frame(mut ui)
 
         if state.use_gpu:
-            rendered = gpu_render_dirty_tiles(mut gpu_r, mut g, ui.tiles, ui.prims)
-            if rendered > 0:
-                gpu_blit_to_surface(gpu_r, mut g, surf, w_u32, h_u32)
+            _ = gpu_render_and_present_with_atlas(
+                mut gpu_r, mut g, surf, ui.tiles, ui.prims,
+                font_atlas.atlas.as_slice(), font_atlas.atlas_gen,
+            )
         else:
-            rendered = cpu_render_dirty_tiles(mut cpu, ui.tiles, ui.prims)
+            rendered = cpu_render_dirty_tiles_with_atlas(
+                mut cpu, ui.tiles, ui.prims,
+                font_atlas.atlas.as_slice(),
+            )
             if rendered > 0:
                 gpu_present_cpu_pixels(mut gpu_r, mut g, surf, cpu.pixels.as_slice(), w_u32, h_u32)
 
         tile_grid_clear_dirty(mut ui.tiles)
-        if !mclick:
+        if resized:
+            win.wait_for_vsync()
+        else:
             win.wait_for_event()
 
+    ui_font_destroy(mut font_atlas)
     gpu_renderer_free(mut gpu_r, mut g)
     g.wait_idle()
     destroy_surface(surf)

@@ -18,23 +18,25 @@ struct GpuUiPrim:
     border_color: u32
     border_w:     f32
     radii_packed: u32
+    meta_packed:  u32
+    prim_flags:   u32
 
+# 120 bytes total (<= 128-byte Vulkan push-constant limit)
 @repr(c)
 struct UiTileRoot:
-    dst:          Tex2dRw
-    width:        u32
-    height:       u32
-    cols:         u32
-    bg:           u32
-    dirty_count:  u32
-    debug_damage: u32
-    _pad0:        u32
-    prims:        GpuSlice[GpuUiPrim]
+    dst:         Tex2dRw
+    wh_packed:   u32
+    cols_dbg:    u32
+    bg:          u32
+    dirty_count: u32
+    atlas_len:   u32
+    prims:       GpuSlice[GpuUiPrim]
     dirty_tiles: GpuSlice[u32]
     tile_offs:   GpuSlice[u32]
     tile_counts: GpuSlice[u32]
     tile_prims:  GpuSlice[u32]
-    tile_heat:   GpuSlice[u32]
+    tile_heat:   Gpu[u32]
+    atlas:       Gpu[u32]
 
 @repr(c)
 struct UiCopyRoot:
@@ -58,8 +60,9 @@ fn ui_copy_pixels_compute(root: Gpu[UiCopyRoot]):
 
 @repr(c)
 struct UiBlitRoot:
-    src:  Tex2d
-    samp: SamplerId
+    src:      Tex2d
+    samp:     SamplerId
+    uv_scale: f32x2
 
 struct UiBlitOut:
     pos: f32x4
@@ -73,9 +76,14 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
     if dirty_idx >= root.dirty_count:
         return
 
+    width = root.wh_packed & 0xFFFF
+    height = (root.wh_packed >> 16) & 0xFFFF
+    cols = root.cols_dbg & 0xFFFF
+    debug_damage = (root.cols_dbg >> 16) & 0xFFFF
+
     tidx = root.dirty_tiles[dirty_idx]
-    tx = tidx % root.cols
-    ty = tidx / root.cols
+    tx = tidx % cols
+    ty = tidx / cols
     tile_x0 = tx * 32
     tile_y0 = ty * 32
 
@@ -89,26 +97,39 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
     mut dy: u32 = 0
     loop dy < 4:
         py = tile_y0 + ly_base + dy
-        if py < root.height:
+        if py < height:
             fy = (py as f32) + 0.5
             mut dx: u32 = 0
             loop dx < 4:
                 px = tile_x0 + lx_base + dx
-                if px < root.width:
+                if px < width:
                     fx = (px as f32) + 0.5
                     mut col: u32 = bg_col
                     mut bi = start
                     loop bi < end:
                         pi = root.tile_prims[bi]
                         p = root.prims[pi]
-                        if fx >= p.x && fx <= p.x + p.w + 1.0 && fy >= p.y && fy <= p.y + p.h + 1.0:
+                        if (p.prim_flags & 8) != 0:
+                            gx = p.x as i32
+                            gy = p.y as i32
+                            gw = p.w as i32
+                            gh = p.h as i32
+                            sx = (px as i32) - gx
+                            sy = (py as i32) - gy
+                            if sx >= 0 && sx < gw && sy >= 0 && sy < gh && root.atlas_len >= 262144:
+                                ax = (p.meta_packed & 0xFFFF) as i32
+                                ay = ((p.meta_packed >> 16) & 0xFFFF) as i32
+                                aidx = ((ay + sy) * 512 + (ax + sx)) as u32
+                                cov = root.atlas[aidx]
+                                col = blend_subpixel_u32(col, p.color, cov)
+                        else if fx >= p.x && fx <= p.x + p.w + 1.0 && fy >= p.y && fy <= p.y + p.h + 1.0:
                             col = shade_rounded_rect(
                                 col, fx, fy,
                                 p.x, p.y, p.w, p.h,
                                 p.color, p.border_color, p.border_w, p.radii_packed,
                             )
                         bi += 1
-                    if root.debug_damage != 0:
+                    if debug_damage != 0:
                         heat = root.tile_heat[tidx]
                         if heat > 0:
                             hcol = heat_map_color(heat)
@@ -146,11 +167,14 @@ fn ui_blit_vs(root: Gpu[UiBlitRoot]) -> UiBlitOut:
 
 @gpu(fragment)
 fn ui_blit_fs(inp: UiBlitOut, root: Gpu[UiBlitRoot]) -> f32x4:
-    return root.src.sample(root.samp, inp.uv)
+    uv = f32x2(inp.uv.x * root.uv_scale.x, inp.uv.y * root.uv_scale.y)
+    return root.src.sample(root.samp, uv)
 
 struct GpuRenderer:
     width:       u32
     height:      u32
+    tex_w:       u32
+    tex_h:       u32
     bg:          u32
     cs_tiles:    GpuShader
     cs_copy:     GpuShader
@@ -164,6 +188,8 @@ struct GpuRenderer:
     counts_buf:  GpuBuffer[u32]
     bins_buf:    GpuBuffer[u32]
     heat_buf:    GpuBuffer[u32]
+    atlas_buf:   GpuBuffer[u32]
+    atlas_gen:   u32
     cpu_px_buf:  GpuBuffer[u32]
     stage_prims: Vec[GpuUiPrim]
 
@@ -172,14 +198,18 @@ fn gpu_renderer_new(mut g: Gpu, w: u32, h: u32, bg: u32) -> GpuRenderer:
     cs_copy = g.shader(ui_copy_pixels_compute)
     vs = g.shader(ui_blit_vs)
     fs = g.shader(ui_blit_fs)
-    tex = g.texture_create(w, h, FORMAT_RGBA8_UNORM, USAGE_STORAGE | USAGE_SAMPLED)
+    tex_w = ((w + 255) & (~255))
+    tex_h = ((h + 255) & (~255))
+    tex = g.texture_create(tex_w, tex_h, FORMAT_RGBA8_UNORM, USAGE_STORAGE | USAGE_SAMPLED)
     samp = g.sampler_create()
-    cols = (w + 31) >> 5
-    rows = (h + 31) >> 5
+    cols = (tex_w + 31) >> 5
+    rows = (tex_h + 31) >> 5
     nt = ((cols * rows) as u64) + 1
     return GpuRenderer(
         width: w,
         height: h,
+        tex_w: tex_w,
+        tex_h: tex_h,
         bg: bg,
         cs_tiles: cs,
         cs_copy: cs_copy,
@@ -193,6 +223,8 @@ fn gpu_renderer_new(mut g: Gpu, w: u32, h: u32, bg: u32) -> GpuRenderer:
         counts_buf: GpuBuffer[u32](g, nt),
         bins_buf: GpuBuffer[u32](g, 1024),
         heat_buf: GpuBuffer[u32](g, nt),
+        atlas_buf: GpuBuffer[u32](g, 64),
+        atlas_gen: 0,
         cpu_px_buf: GpuBuffer[u32](g, 64),
         stage_prims: Vec[GpuUiPrim](),
     )
@@ -204,6 +236,7 @@ fn gpu_renderer_free(mut r: GpuRenderer, mut g: Gpu):
     r.counts_buf.free(g)
     r.bins_buf.free(g)
     r.heat_buf.free(g)
+    r.atlas_buf.free(g)
     r.cpu_px_buf.free(g)
     g.free_sampler(r.samp)
     g.free_texture(r.surface_tex)
@@ -232,79 +265,163 @@ fn gpu_upload_prim_rows(mut r: GpuRenderer, mut g: Gpu, dst_row: u64, prims: Tab
             border_color: prims.border_color[i],
             border_w: prims.border_w[i],
             radii_packed: prims.radii_packed[i],
+            meta_packed: prims.meta_packed[i],
+            prim_flags: prims.prim_flags[i] as u32,
         ))
         i += 1
     r.prim_buf.write(dst_row, r.stage_prims.as_slice())
 
-# Dispatches `@gpu(compute, 8, 8, 1)` over dirty 32x32 tiles into `r.surface_tex`.
-# Returns 0 immediately (0 GPU wakeup) when `tiles.dirty_list.len == 0`.
+# Dispatches `@gpu(compute, 8, 8, 1)` over dirty 32x32 tiles into `r.surface_tex` (no glyph atlas).
 fn gpu_render_dirty_tiles(mut r: GpuRenderer, mut g: Gpu, tiles: TileGrid, prims: Table[UiPrim]) -> u32:
-    dirty_cnt = tiles.dirty_list.len
-    if dirty_cnt == 0:
-        return 0
+    empty: [u32, 0] = []
+    return gpu_render_dirty_tiles_with_atlas(mut r, mut g, tiles, prims, empty.as_slice(), 0)
 
-    if r.width != tiles.width || r.height != tiles.height:
+fn gpu_ensure_surface_tex(mut r: GpuRenderer, mut g: Gpu, w: u32, h: u32):
+    r.width = w
+    r.height = h
+    if w > r.tex_w || h > r.tex_h:
+        mut nw = r.tex_w
+        mut nh = r.tex_h
+        if w > nw:
+            nw = (w + 255) & (~255)
+        if h > nh:
+            nh = (h + 255) & (~255)
         g.free_texture(r.surface_tex)
-        r.width = tiles.width
-        r.height = tiles.height
-        r.surface_tex = g.texture_create(r.width, r.height, FORMAT_RGBA8_UNORM, USAGE_STORAGE | USAGE_SAMPLED)
+        r.tex_w = nw
+        r.tex_h = nh
+        r.surface_tex = g.texture_create(nw, nh, FORMAT_RGBA8_UNORM, USAGE_STORAGE | USAGE_SAMPLED)
 
-    # Upload primitives and dirty tile lists
+# Prepares GPU buffers for dirty tiles and builds `UiTileRoot` (shared by offscreen & windowed paths).
+fn gpu_prepare_dirty_tiles(
+    mut r: GpuRenderer,
+    mut g: Gpu,
+    tiles: TileGrid,
+    prims: Table[UiPrim],
+    atlas: [u32],
+    atlas_gen: u32,
+) -> UiTileRoot:
+    gpu_ensure_surface_tex(mut r, mut g, tiles.width, tiles.height)
+    dirty_cnt = tiles.dirty_list.len
+
+    # Lazy atlas upload: 0 bytes uploaded on steady-state frames when `atlas_gen` is unchanged
+    if atlas.len > 0 && atlas_gen != r.atlas_gen:
+        if atlas.len > r.atlas_buf.len:
+            r.atlas_buf.free(g)
+            r.atlas_buf = GpuBuffer[u32](g, atlas.len)
+        r.atlas_buf.write(0, atlas)
+        r.atlas_gen = atlas_gen
+
     pcount = prims.count as u64
     if pcount > 0:
         gpu_upload_prim_rows(mut r, mut g, 0, prims, 0, pcount)
 
     if dirty_cnt > r.dirty_buf.len:
+        mut nc = r.dirty_buf.len * 2
+        if nc < dirty_cnt:
+            nc = dirty_cnt
         r.dirty_buf.free(g)
-        r.dirty_buf = GpuBuffer[u32](g, dirty_cnt)
+        r.dirty_buf = GpuBuffer[u32](g, nc)
     r.dirty_buf.write(0, tiles.dirty_list.as_slice())
 
     if tiles.tile_offs.len > r.offs_buf.len:
+        mut nc = r.offs_buf.len * 2
+        if nc < tiles.tile_offs.len:
+            nc = tiles.tile_offs.len
         r.offs_buf.free(g)
-        r.offs_buf = GpuBuffer[u32](g, tiles.tile_offs.len)
+        r.offs_buf = GpuBuffer[u32](g, nc)
     r.offs_buf.write(0, tiles.tile_offs.as_slice())
 
     if tiles.tile_counts.len > r.counts_buf.len:
+        mut nc = r.counts_buf.len * 2
+        if nc < tiles.tile_counts.len:
+            nc = tiles.tile_counts.len
         r.counts_buf.free(g)
-        r.counts_buf = GpuBuffer[u32](g, tiles.tile_counts.len)
+        r.counts_buf = GpuBuffer[u32](g, nc)
     r.counts_buf.write(0, tiles.tile_counts.as_slice())
 
     if tiles.tile_prims.len > 0:
         if tiles.tile_prims.len > r.bins_buf.len:
+            mut nc = r.bins_buf.len * 2
+            if nc < tiles.tile_prims.len:
+                nc = tiles.tile_prims.len
             r.bins_buf.free(g)
-            r.bins_buf = GpuBuffer[u32](g, tiles.tile_prims.len)
+            r.bins_buf = GpuBuffer[u32](g, nc)
         r.bins_buf.write(0, tiles.tile_prims.as_slice())
 
     mut dbg_flag: u32 = 0
     if ui_debug_damage():
         dbg_flag = 1
         if tiles.tile_heat.len > r.heat_buf.len:
+            mut nc = r.heat_buf.len * 2
+            if nc < tiles.tile_heat.len:
+                nc = tiles.tile_heat.len
             r.heat_buf.free(g)
-            r.heat_buf = GpuBuffer[u32](g, tiles.tile_heat.len)
+            r.heat_buf = GpuBuffer[u32](g, nc)
         if tiles.tile_heat.len > 0:
             r.heat_buf.write(0, tiles.tile_heat.as_slice())
-    root = UiTileRoot(
+    return UiTileRoot(
         dst: r.surface_tex.storage(),
-        width: r.width,
-        height: r.height,
-        cols: tiles.cols,
+        wh_packed: (r.width & 0xFFFF) | ((r.height & 0xFFFF) << 16),
+        cols_dbg: (tiles.cols & 0xFFFF) | ((dbg_flag & 0xFFFF) << 16),
         bg: r.bg,
         dirty_count: dirty_cnt as u32,
-        debug_damage: dbg_flag,
-        _pad0: 0,
+        atlas_len: atlas.len as u32,
         prims: r.prim_buf.slice(),
         dirty_tiles: r.dirty_buf.slice(),
         tile_offs: r.offs_buf.slice(),
         tile_counts: r.counts_buf.slice(),
         tile_prims: r.bins_buf.slice(),
-        tile_heat: r.heat_buf.slice(),
+        tile_heat: r.heat_buf.ptr(),
+        atlas: r.atlas_buf.ptr(),
     )
 
+# Dispatches `@gpu(compute, 8, 8, 1)` over dirty 32x32 tiles with lazy RGB subpixel atlas sync (offscreen).
+fn gpu_render_dirty_tiles_with_atlas(
+    mut r: GpuRenderer,
+    mut g: Gpu,
+    tiles: TileGrid,
+    prims: Table[UiPrim],
+    atlas: [u32],
+    atlas_gen: u32,
+) -> u32:
+    dirty_cnt = tiles.dirty_list.len
+    if dirty_cnt == 0:
+        return 0
+    # Wait for prior in-flight frame before overwriting shared upload buffers / surface_tex
+    g.wait_last()
+    root = gpu_prepare_dirty_tiles(mut r, mut g, tiles, prims, atlas, atlas_gen)
     with g.submit_scope():
         g.dispatch(r.cs_tiles, root.as_bytes(), (dirty_cnt as u32) * 8, 8, 1)
         g.barrier()
-
     g.wait_last()
+    return dirty_cnt as u32
+
+# Single-submit windowed path: shades dirty tiles + barrier + blits to swapchain in ONE frame (zero CPU stall).
+fn gpu_render_and_present_with_atlas(
+    mut r: GpuRenderer,
+    mut g: Gpu,
+    surf: GpuSurface,
+    tiles: TileGrid,
+    prims: Table[UiPrim],
+    atlas: [u32],
+    atlas_gen: u32,
+) -> u32:
+    dirty_cnt = tiles.dirty_list.len
+    if dirty_cnt == 0:
+        return 0
+    # Wait for prior in-flight frame before overwriting shared upload buffers / surface_tex
+    g.wait_last()
+    root = gpu_prepare_dirty_tiles(mut r, mut g, tiles, prims, atlas, atlas_gen)
+    blit_root = UiBlitRoot(
+        src: r.surface_tex.sampled(),
+        samp: r.samp.sampler_id(),
+        uv_scale: f32x2((r.width as f32) / (r.tex_w as f32), (r.height as f32) / (r.tex_h as f32)),
+    )
+    with g.frame(surf, r.width, r.height):
+        g.dispatch(r.cs_tiles, root.as_bytes(), (dirty_cnt as u32) * 8, 8, 1)
+        g.barrier()
+        with g.render_surface(0.0, 0.0, 0.0, 1.0):
+            g.draw(r.vs_blit, r.fs_blit, DRAW_OPAQUE, blit_root.as_bytes(), 0, 3)
     return dirty_cnt as u32
 
 # Blits the persistent `r.surface_tex` UI surface to the window swapchain surface.
@@ -312,23 +429,25 @@ fn gpu_blit_to_surface(r: GpuRenderer, mut g: Gpu, surf: GpuSurface, w: u32, h: 
     blit_root = UiBlitRoot(
         src: r.surface_tex.sampled(),
         samp: r.samp.sampler_id(),
+        uv_scale: f32x2((w as f32) / (r.tex_w as f32), (h as f32) / (r.tex_h as f32)),
     )
     with g.frame(surf, w, h):
         with g.render_surface(0.0, 0.0, 0.0, 1.0):
             g.draw(r.vs_blit, r.fs_blit, DRAW_OPAQUE, blit_root.as_bytes(), 0, 3)
 
-# Uploads a CPU-rasterized ARGB8888 pixel slice into `r.surface_tex` and blits to `surf`.
+# Uploads a CPU-rasterized ARGB8888 pixel slice into `r.surface_tex` and blits to `surf` in ONE submit.
 fn gpu_present_cpu_pixels(mut r: GpuRenderer, mut g: Gpu, surf: GpuSurface, pixels: [u32], w: u32, h: u32):
-    if pixels.len == 0 || w == 0 || h == 0:
+    px_count = (w as u64) * (h as u64)
+    if px_count == 0 || pixels.len < px_count:
         return
-    if r.width != w || r.height != h:
-        g.free_texture(r.surface_tex)
-        r.width = w
-        r.height = h
-        r.surface_tex = g.texture_create(w, h, FORMAT_RGBA8_UNORM, USAGE_STORAGE | USAGE_SAMPLED)
-    if pixels.len > r.cpu_px_buf.len:
+    g.wait_last()
+    gpu_ensure_surface_tex(mut r, mut g, w, h)
+    if px_count > r.cpu_px_buf.len:
+        mut nc = r.cpu_px_buf.len * 2
+        if nc < px_count:
+            nc = px_count
         r.cpu_px_buf.free(g)
-        r.cpu_px_buf = GpuBuffer[u32](g, pixels.len)
+        r.cpu_px_buf = GpuBuffer[u32](g, nc)
     r.cpu_px_buf.write(0, pixels)
     copy_root = UiCopyRoot(
         dst: r.surface_tex.storage(),
@@ -337,8 +456,13 @@ fn gpu_present_cpu_pixels(mut r: GpuRenderer, mut g: Gpu, surf: GpuSurface, pixe
         _pad: 0,
         pixels: r.cpu_px_buf.slice(),
     )
-    with g.submit_scope():
+    blit_root = UiBlitRoot(
+        src: r.surface_tex.sampled(),
+        samp: r.samp.sampler_id(),
+        uv_scale: f32x2((w as f32) / (r.tex_w as f32), (h as f32) / (r.tex_h as f32)),
+    )
+    with g.frame(surf, w, h):
         g.dispatch(r.cs_copy, copy_root.as_bytes(), w, h, 1)
         g.barrier()
-    g.wait_last()
-    gpu_blit_to_surface(r, mut g, surf, w, h)
+        with g.render_surface(0.0, 0.0, 0.0, 1.0):
+            g.draw(r.vs_blit, r.fs_blit, DRAW_OPAQUE, blit_root.as_bytes(), 0, 3)

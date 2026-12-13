@@ -12006,7 +12006,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsPtr };
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
-                        if self.index.profile != CompileProfile::Native {
+                        if self.index.profile != CompileProfile::Native
+                            && !self.index.is_std_file(span.file)
+                        {
                             self.diags.error(
                                 span,
                                 "ffi.profiles",
@@ -12532,7 +12534,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let call = ResolvedCall::SliceMethod { recv: base, elem_ty: TypeId::U8, op: SliceOp::AsPtr };
                     self.out.call_targets[eid.0 as usize] = call;
                     self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
-                    if self.index.profile != CompileProfile::Native {
+                    if self.index.profile != CompileProfile::Native
+                        && !self.index.is_std_file(span.file)
+                    {
                         self.diags.error(
                             span,
                             "ffi.profiles",

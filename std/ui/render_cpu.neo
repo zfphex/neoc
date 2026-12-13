@@ -34,12 +34,17 @@ fn cpu_renderer_resize(mut r: CpuRenderer, w: u32, h: u32):
     r.width = w
     r.height = h
     total = (w as u64) * (h as u64)
-    r.pixels.clear()
-    r.pixels.resize(total, r.bg)
+    if r.pixels.len < total:
+        r.pixels.resize(total, r.bg)
 
-# Rasterizes all dirty 32x32 tiles into `r.pixels` using single-threaded SIMD.
-# Returns the number of tiles rasterized (0 on idle frames).
+# Rasterizes all dirty 32x32 tiles into `r.pixels` using single-threaded SIMD (no glyph atlas).
 fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim]) -> u32:
+    empty: [u32, 0] = []
+    return cpu_render_dirty_tiles_with_atlas(mut r, g, prims, empty.as_slice())
+
+# Rasterizes all dirty 32x32 tiles into `r.pixels` using single-threaded SIMD with RGB subpixel glyphs.
+# Returns the number of tiles rasterized (0 on idle frames).
+fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim], atlas: [u32]) -> u32:
     dirty_cnt = g.dirty_list.len
     if dirty_cnt == 0:
         return 0
@@ -78,12 +83,18 @@ fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim])
             pbcol = prims.border_color[pi]
             pbw = prims.border_w[pi]
             pradii = prims.radii_packed[pi]
+            pmeta = prims.meta_packed[pi]
+            pflags = prims.prim_flags[pi] as u32
+            is_glyph = (pflags & 8) != 0
 
             # Clamp primitive bounding box to local 32x32 tile coordinates
             mut lx0 = (px as i32) - (tile_x0 as i32)
             mut ly0 = (py as i32) - (tile_y0 as i32)
             mut lx1 = ((px + pw + 1.0) as i32) - (tile_x0 as i32)
             mut ly1 = ((py + ph + 1.0) as i32) - (tile_y0 as i32)
+            if is_glyph:
+                lx1 = ((px + pw) as i32) - (tile_x0 as i32)
+                ly1 = ((py + ph) as i32) - (tile_y0 as i32)
             if lx0 < 0:
                 lx0 = 0
             if ly0 < 0:
@@ -94,20 +105,41 @@ fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim])
                 ly1 = 32
 
             if lx1 > lx0 && ly1 > ly0:
-                mut ly = ly0
-                loop ly < ly1:
-                    fy = ((tile_y0 as i32) + ly) as f32 + 0.5
-                    row_off = (ly as u32) << 5
-                    mut lx = lx0
-                    loop lx < lx1:
-                        fx = ((tile_x0 as i32) + lx) as f32 + 0.5
-                        idx = (row_off + (lx as u32)) as u64
-                        tile[idx] = shade_rounded_rect(
-                            tile[idx], fx, fy, px, py, pw, ph,
-                            pcol, pbcol, pbw, pradii,
-                        )
-                        lx += 1
-                    ly += 1
+                if is_glyph:
+                    if atlas.len >= 262144:
+                        ax0 = (pmeta & 0xFFFF) as i32
+                        ay0 = ((pmeta >> 16) & 0xFFFF) as i32
+                        gx0 = px as i32
+                        gy0 = py as i32
+                        mut ly = ly0
+                        loop ly < ly1:
+                            sy = (tile_y0 as i32) + ly - gy0
+                            at_row = (ay0 + sy) * 512 + ax0
+                            row_off = (ly as u32) << 5
+                            mut lx = lx0
+                            loop lx < lx1:
+                                sx = (tile_x0 as i32) + lx - gx0
+                                cov = atlas[(at_row + sx) as u64]
+                                if cov != 0:
+                                    idx = (row_off + (lx as u32)) as u64
+                                    tile[idx] = blend_subpixel_u32(tile[idx], pcol, cov)
+                                lx += 1
+                            ly += 1
+                else:
+                    mut ly = ly0
+                    loop ly < ly1:
+                        fy = ((tile_y0 as i32) + ly) as f32 + 0.5
+                        row_off = (ly as u32) << 5
+                        mut lx = lx0
+                        loop lx < lx1:
+                            fx = ((tile_x0 as i32) + lx) as f32 + 0.5
+                            idx = (row_off + (lx as u32)) as u64
+                            tile[idx] = shade_rounded_rect(
+                                tile[idx], fx, fy, px, py, pw, ph,
+                                pcol, pbcol, pbw, pradii,
+                            )
+                            lx += 1
+                        ly += 1
             bi += 1
 
         # `--ui-debug-damage`: per-tile redraw heat map overlay (cool cyan -> green -> yellow -> hot red)

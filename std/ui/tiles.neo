@@ -76,32 +76,30 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
 fn tile_grid_resize(mut g: TileGrid, w: u32, h: u32):
     if g.width == w && g.height == h:
         return
+    new_cols = (w + 31) >> 5
+    new_rows = (h + 31) >> 5
     g.width = w
     g.height = h
-    g.cols = (w + 31) >> 5
-    g.rows = (h + 31) >> 5
-    g.num_tiles = g.cols * g.rows
+    if new_cols == g.cols && new_rows == g.rows:
+        tile_grid_mark_all_dirty(mut g)
+        return
+    g.cols = new_cols
+    g.rows = new_rows
+    g.num_tiles = new_cols * new_rows
     words = (g.num_tiles + 63) >> 6
     g.dirty_words.clear()
-    mut i: u32 = 0
-    loop i < words:
-        g.dirty_words.push(0xFFFFFFFFFFFFFFFF)
-        i += 1
+    g.dirty_words.resize(words as u64, 0xFFFFFFFFFFFFFFFF)
+    nt = g.num_tiles as u64
     g.tile_counts.clear()
+    g.tile_counts.resize(nt, 0)
     g.tile_offs.clear()
+    g.tile_offs.resize(nt + 1, 0)
     g.hit_counts.clear()
+    g.hit_counts.resize(nt, 0)
     g.hit_offs.clear()
+    g.hit_offs.resize(nt + 1, 0)
     g.tile_heat.clear()
-    i = 0
-    loop i < g.num_tiles:
-        g.tile_counts.push(0)
-        g.tile_offs.push(0)
-        g.hit_counts.push(0)
-        g.hit_offs.push(0)
-        g.tile_heat.push(0)
-        i += 1
-    g.tile_offs.push(0)
-    g.hit_offs.push(0)
+    g.tile_heat.resize(nt, 0)
 
 fn tile_grid_mark_all_dirty(mut g: TileGrid):
     mut i: u64 = 0

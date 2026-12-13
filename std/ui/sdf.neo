@@ -146,3 +146,30 @@ fn heat_map_color(heat: u32) -> u32:
         b = 0
     a = (80 as u32) + (h * 80) / 255
     return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+
+# Dual-compiled sRGB-space ClearType RGB subpixel glyph blend (`0x00RRGGBB` coverage texel).
+# Runs identically on CPU SIMD and GPU compute (`ui_tile_compute`) with zero dual-source blend state.
+@inline
+fn blend_subpixel_u32(dst: u32, fg: u32, cov_rgb: u32) -> u32:
+    if cov_rgb == 0:
+        return dst
+    fa_byte = (fg >> 24) & 0xFF
+    if fa_byte == 0:
+        return dst
+    cov_scale = ((fa_byte as f32) * (1.0 / 255.0)) * (1.0 / 255.0)
+    cr = (((cov_rgb >> 16) & 0xFF) as f32) * cov_scale
+    cg = (((cov_rgb >> 8) & 0xFF) as f32) * cov_scale
+    cb = ((cov_rgb & 0xFF) as f32) * cov_scale
+
+    fr = ((fg >> 16) & 0xFF) as f32
+    fg_c = ((fg >> 8) & 0xFF) as f32
+    fb = (fg & 0xFF) as f32
+
+    dr = ((dst >> 16) & 0xFF) as f32
+    dg = ((dst >> 8) & 0xFF) as f32
+    db = (dst & 0xFF) as f32
+
+    or_u = (dr + (fr - dr) * cr + 0.5) as u32
+    og_u = (dg + (fg_c - dg) * cg + 0.5) as u32
+    ob_u = (db + (fb - db) * cb + 0.5) as u32
+    return 0xFF000000 | ((or_u & 0xFF) << 16) | ((og_u & 0xFF) << 8) | (ob_u & 0xFF)
